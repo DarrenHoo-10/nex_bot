@@ -1,33 +1,15 @@
-// Live composer telemetry: combines TokenDance quota/overview snapshots with
-// per-session TTFT and live output TPS.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionView } from "../../../shared/cli-agents";
+import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionTelemetry, CliSessionView } from "../../../shared/cli-agents";
 import type {
   CliStatsOverviewResponse,
   CliStatsQuotaWindow,
   CliStatsQuotasResponse,
 } from "../../../shared/cli-stats";
-import { isFreshQuotaSample } from "../../../shared/cli-stats";
+import { isFreshQuotaSample, quotaHarnessAccounts } from "../../../shared/cli-stats";
+import { QUOTA_STATUS_LABELS } from "./quota-display";
 import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate";
-import { fetchStatsOverview, fetchStatsQuotas } from "./api";
-
-export const NEXAGENT_COMPANIONS_KEY = "nexagent.companions";
-
-export function readCompanionsEnabled(): boolean {
-  try {
-    return localStorage.getItem(NEXAGENT_COMPANIONS_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
-
-export function writeCompanionsEnabled(enabled: boolean): void {
-  try {
-    localStorage.setItem(NEXAGENT_COMPANIONS_KEY, enabled ? "1" : "0");
-  } catch {
-    // Storage unavailable.
-  }
-}
+import { useStatsCache, useStatsRequest } from "./stats-cache";
+import { useStatsToday } from "./TokenActivityCalendar";
 
 export interface QuotaWindowSummary {
   label: string;
@@ -38,10 +20,16 @@ export interface QuotaWindowSummary {
   scope?: string;
 }
 
-export interface QuotaProviderSummary {
+export interface QuotaAccountSummary {
   id: string;
   label: string;
   harnessId: string;
+  accountId?: string;
+  sources: string;
+  plan?: string;
+  sampledAt: number;
+  onDevice: boolean;
+  live: boolean;
   statusLabel: string;
   statusTone: "ok" | "tight" | "exhaust" | "idle";
   fiveHour?: QuotaWindowSummary;
@@ -55,10 +43,11 @@ export interface SessionTurnMetrics {
 }
 
 export interface ComposerTelemetryData {
-  fiveHour?: QuotaWindowSummary;
-  weekly?: QuotaWindowSummary;
-  providers: QuotaProviderSummary[];
-  preferredProviderId?: string;
+  accounts: QuotaAccountSummary[];
+  preferredAccountId?: string;
+  quotaMessage?: string;
+  refreshQuotas?(): void;
+  refreshing?: boolean;
   liveTps: number | null;
   ttftMs: number | null;
   cacheHitRate: number | null;
@@ -67,6 +56,10 @@ export interface ComposerTelemetryData {
 export interface WorkspaceTelemetryState {
   overview: CliStatsOverviewResponse | null;
   quotas: CliStatsQuotasResponse | null;
+  quotaError?: boolean;
+  quotaLoading?: boolean;
+  quotaDenied?: boolean;
+  refreshQuotas?(): void;
   refresh(): void;
 }
 
@@ -117,35 +110,15 @@ export function formatTpsNumber(tps: number | null | undefined): string {
   return tps.toFixed(0);
 }
 
-function normalizeProviderId(harnessId: string, windowProvider?: string): string {
-  if (/^(agy|antigravity)$/i.test(harnessId)) return "gemini";
-  const raw = (windowProvider || harnessId || "").toLowerCase();
-  if (raw.includes("gemini") || raw.includes("antigravity") || raw === "agy") return "gemini";
-  if (raw.includes("claude")) return "claude";
-  if (raw.includes("codex") || raw.includes("openai") || raw.includes("gpt")) return "codex";
-  if (raw.includes("zcode") || raw.includes("glm")) return "zcode";
-  return raw || "agent";
+function quotaEngine(engine: CliEngine): string {
+  if (engine === "agy") return "antigravity";
+  if (engine === "claude") return "claude-code";
+  return engine;
 }
 
-function providerLabel(id: string): string {
-  switch (id) {
-    case "gemini": return "Gemini";
-    case "claude": return "Claude";
-    case "codex": return "Codex";
-    case "zcode": return "ZCode";
-    default: return id.charAt(0).toUpperCase() + id.slice(1);
-  }
-}
-
-function engineToProviderId(engine?: CliEngine): string {
-  switch (engine) {
-    case "agy": return "gemini";
-    case "claude": return "claude";
-    case "codex": return "codex";
-    case "zcode": return "zcode";
-    default: return "claude";
-  }
-}
+const quotaLabels: Record<string, string> = {
+  antigravity: "Gemini", "claude-code": "Claude", codex: "Codex", zcode: "ZCode",
+};
 
 function friendlyWindowLabel(w: CliStatsQuotaWindow): string {
   if (w.windowMinutes === 300) return "5h窗口";
@@ -166,61 +139,54 @@ function paceSummary(windows: readonly QuotaWindowSummary[]): { label: string; t
   return { label: "空闲", tone: "idle" };
 }
 
-export function buildQuotaProviders(
-  quotas: CliStatsQuotasResponse | null,
-  deviceId?: string,
-  now = Date.now(),
-): QuotaProviderSummary[] {
-  if (!quotas?.configured || !quotas.devices?.length) return [];
-  const byProvider = new Map<string, { installationId: string; harnessId: string; windows: QuotaWindowSummary[] }>();
-
-  for (const device of quotas.devices) {
-    for (const agent of device.agents ?? []) {
-      if (deviceId && device.deviceId !== deviceId && device.installationId !== deviceId
-        && !agent.sources?.some(s => s.deviceId === deviceId || s.installationId === deviceId)) continue;
-      if (!["ready", "ok"].includes(agent.status) || !isFreshQuotaSample(Date.parse(agent.observedAt), now)) continue;
+/** Use the same owner-scoped accounts as the dashboard. Device affinity only affects the initial selection. */
+export function buildQuotaAccounts(
+  quotas: CliStatsQuotasResponse | null, deviceId?: string, now = Date.now(), failed = false,
+): QuotaAccountSummary[] {
+  if (!quotas?.configured) return [];
+  const result: QuotaAccountSummary[] = [];
+  for (const { harnessId, accounts } of quotaHarnessAccounts(quotas.devices)) {
+    for (const { id, agent, sources } of accounts) {
+      const sampledAt = Date.parse(agent.observedAt);
+      const windows: QuotaWindowSummary[] = [];
+      const split = harnessId === "antigravity" || new Set(agent.windows.map(w => w.provider)).size > 1;
       for (const win of agent.windows) {
         if (win.resetsAt && (win.resetsAt < 1e12 ? win.resetsAt * 1000 : win.resetsAt) <= now) continue;
-        const providerId = normalizeProviderId(agent.harnessId, win.provider);
-        const existing = byProvider.get(providerId);
-        if (existing && existing.installationId !== device.installationId) continue;
-        const scope = /^(agy|antigravity)$/i.test(agent.harnessId) && win.provider !== "Google" ? win.provider : undefined;
+        if (!Number.isFinite(win.usedPercent)) continue;
+        const scope = split && win.provider !== "Google" ? win.provider : undefined;
         const used = Math.max(0, Math.min(100, win.usedPercent));
-        const remaining = Math.round((100 - used) * 100) / 100;
-        const mapped: QuotaWindowSummary = {
+        windows.push({
           label: [friendlyWindowLabel(win), scope].filter(Boolean).join(" · "),
-          remainingPercent: remaining,
-          usedPercent: used,
-          windowMinutes: win.windowMinutes,
-          resetsIn: formatResetCountdown(win.resetsAt, now),
-          scope,
-        };
-        if (!existing) {
-          byProvider.set(providerId, { installationId: device.installationId, harnessId: agent.harnessId, windows: [mapped] });
-        } else if (!existing.windows.some((entry) => entry.label === mapped.label)) {
-          existing.windows.push(mapped);
-        }
+          usedPercent: used, remainingPercent: Math.round((100 - used) * 100) / 100,
+          windowMinutes: win.windowMinutes, resetsIn: formatResetCountdown(win.resetsAt, now), scope,
+        });
       }
+      // Freshness ranks the initial selection. The sample time identifies older readings.
+      const ready = agent.status === "ready" || agent.status === "ok";
+      const measured = ready || agent.status === "stale";
+      const readable = measured && windows.length > 0 && Number.isFinite(sampledAt) && sampledAt > 0;
+      const live = readable && ready && !failed && isFreshQuotaSample(sampledAt, now);
+      const status = !windows.length && agent.windows.length ? "expired" : measured ? "unavailable" : agent.status;
+      const pace = readable ? paceSummary(windows) : { label: QUOTA_STATUS_LABELS[status] ?? "暂不可用", tone: "idle" as const };
+      result.push({
+        id: JSON.stringify([harnessId, id]), harnessId, label: quotaLabels[harnessId] ?? harnessId,
+        accountId: agent.accountId, plan: agent.plan, sampledAt, live,
+        sources: sources.map(s => s.deviceName || s.installationId.slice(0, 8)).join("、"),
+        onDevice: !!deviceId && sources.some(s => s.deviceId === deviceId || s.installationId === deviceId),
+        statusLabel: pace.label, statusTone: pace.tone, windows: readable ? windows : [],
+        fiveHour: readable ? summaryWindow(windows, 300) : undefined,
+        weekly: readable ? summaryWindow(windows, 10080) : undefined,
+      });
     }
   }
-
-  const result: QuotaProviderSummary[] = [];
-  for (const [id, entry] of byProvider.entries()) {
-    const fiveHour = summaryWindow(entry.windows, 300);
-    const weekly = summaryWindow(entry.windows, 10080);
-    const status = paceSummary(entry.windows);
-    result.push({
-      id,
-      label: providerLabel(id),
-      harnessId: entry.harnessId,
-      statusLabel: status.label,
-      statusTone: status.tone,
-      fiveHour,
-      weekly,
-      windows: entry.windows,
-    });
-  }
   return result;
+}
+
+/** A pinned selection changes the quota view only. Prefer the current engine and device on first open. */
+export function selectedQuota(telemetry?: ComposerTelemetryData, selectedId?: string) {
+  const accounts = telemetry?.accounts ?? [];
+  return accounts.find(a => a.id === selectedId) ?? accounts.find(a => a.id === telemetry?.preferredAccountId)
+    ?? accounts.find(a => a.live) ?? accounts[0];
 }
 
 const MIN_TPS = 0.5;
@@ -247,70 +213,30 @@ export function deriveHistoricalTurnMetrics(_items: readonly CliItem[]) {
   return { ttftMs: null, recentTps: null, avgTps: null, streaming: false };
 }
 
-/** Shared workspace-level polling for cache hit rate and quotas. */
+/** Reuse the dashboard queries for the activity calendar and account quotas. */
 export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState {
-  const [overview, setOverview] = useState<CliStatsOverviewResponse | null>(null);
-  const [quotas, setQuotas] = useState<CliStatsQuotasResponse | null>(null);
-  const [tick, setTick] = useState(0);
-  const refreshedAt = useRef(0);
+  const cache = useStatsCache();
+  const day = useStatsToday();
+  const todayQuery = useMemo(() => ({ range: "today" as const, tzOffsetMinutes: -new Date().getTimezoneOffset() }), [day]);
+  const today = useStatsRequest(cache.overview, enabled, day, todayQuery);
+  const quotas = useStatsRequest(cache.quotas, enabled, day);
+  const overview = today.data;
 
+  // A completed turn is an automatic refresh and respects the same deadlines as polling.
   const refresh = useCallback(() => {
-    refreshedAt.current = 0;
-    setTick((n) => n + 1);
-  }, []);
+    today.refreshIfDue();
+    quotas.refreshIfDue();
+  }, [today.refreshIfDue, quotas.refreshIfDue]);
+  return useMemo(() => ({
+    overview, quotas: quotas.data, refresh, quotaError: !!quotas.error, quotaLoading: quotas.loading,
+    quotaDenied: quotas.denied, refreshQuotas: quotas.refresh,
+  }), [overview, quotas.data, refresh, quotas.error, quotas.loading, quotas.denied, quotas.refresh]);
+}
 
-  useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    const controller = new AbortController();
-    const tzOffsetMinutes = -new Date().getTimezoneOffset();
-
-    const load = async () => {
-      try {
-        const [todayOv, quotaRes] = await Promise.all([
-          fetchStatsOverview({ range: "today", tzOffsetMinutes }, controller.signal).catch(() => null),
-          fetchStatsQuotas(undefined, controller.signal).catch(() => null),
-        ]);
-        if (!alive) return;
-        if (todayOv || quotaRes) refreshedAt.current = Date.now();
-        if (quotaRes) setQuotas(quotaRes);
-
-        const hasTodayData = Boolean(
-          todayOv?.configured &&
-            todayOv.summary &&
-            (todayOv.summary.cacheHitRate.value !== null ||
-              (todayOv.summary.outputTps.p50 ?? todayOv.summary.outputTps.value) !== null),
-        );
-        if (hasTodayData && todayOv) {
-          setOverview(todayOv);
-          return;
-        }
-        if (todayOv?.configured) {
-          const fallbackOv = await fetchStatsOverview({ range: "7d", tzOffsetMinutes }, controller.signal).catch(() => null);
-          if (!alive) return;
-          setOverview(fallbackOv ?? todayOv);
-        }
-      } catch {
-        // Silent fallback: telemetry never disrupts chat.
-      }
-    };
-
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      await load();
-      if (alive) timer = setTimeout(poll, 60_000);
-    };
-    const remaining = refreshedAt.current + 60_000 - Date.now();
-    if (refreshedAt.current && remaining > 0) timer = setTimeout(poll, remaining);
-    else void poll();
-    return () => {
-      alive = false;
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [enabled, tick]);
-
-  return useMemo(() => ({ overview, quotas, refresh }), [overview, quotas, refresh]);
+interface LiveItemStream {
+  rate: LiveOutputRate;
+  text: string;
+  tokens: number;
 }
 
 interface LiveTracker {
@@ -319,84 +245,149 @@ interface LiveTracker {
   turnStartedAt: number | null;
   firstTokenAt: number | null;
   knownIds: Set<string>;
-  itemStreams: Map<string, LiveOutputRate>;
+  knownIdsReady: boolean;
+  itemStreams: Map<string, LiveItemStream>;
   ttftMs: number | null;
   liveTps: number | null;
   expiresAt: number;
 }
 
-function newTracker(sessionKey: CliSessionKey, state: CliSessionState, items: readonly CliItem[]): LiveTracker {
+function newTracker(sessionKey: CliSessionKey, state: CliSessionState): LiveTracker {
   return {
     sessionKey, prevState: state, turnStartedAt: null, firstTokenAt: null,
-    knownIds: new Set(items.map(item => item.id)), itemStreams: new Map(),
+    knownIds: new Set(), knownIdsReady: false, itemStreams: new Map(),
     ttftMs: null, liveTps: null, expiresAt: 0,
   };
 }
 
-/** Fallback for executors without stream telemetry: measure only observed growth of the same item. */
+/** Fallback for executors without stream telemetry: measure only observed growth of the same item.
+ * Skips local token estimation whenever upstream stream telemetry is already supplied. */
 export function useSessionTurnMetrics(
   sessionKey: CliSessionKey,
   state: CliSessionState,
   items: readonly CliItem[],
-): { metrics: SessionTurnMetrics; noteSend(): void } {
+  upstream?: CliSessionTelemetry,
+): { metrics: SessionTurnMetrics; noteSend(): void; observe(nextItems: readonly CliItem[]): void } {
   const trackerRef = useRef<LiveTracker | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestItemsRef = useRef<readonly CliItem[]>(items);
+  const prevPropItemsRef = useRef<readonly CliItem[]>(items);
+  const needTps = !upstream;
+  const needTtft = sanitizeTtft(upstream?.ttftMs) === null;
+  const configRef = useRef({ sessionKey, state, needTps, needTtft });
+  configRef.current = { sessionKey, state, needTps, needTtft };
   const [live, setLive] = useState<SessionTurnMetrics>({ ttftMs: null, liveTps: null });
 
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
   const noteSend = useCallback(() => {
+    const { sessionKey: key, state: curState, needTps: trackTps, needTtft: trackTtft } = configRef.current;
+    if (trackerRef.current?.sessionKey !== key) {
+      trackerRef.current = newTracker(key, curState);
+    }
     const tracker = trackerRef.current;
-    if (!tracker) return;
     tracker.turnStartedAt = Date.now();
     tracker.firstTokenAt = null;
-    tracker.knownIds = new Set(items.map(item => item.id));
+    if (trackTps || trackTtft) {
+      tracker.knownIds = new Set(latestItemsRef.current.map(item => item.id));
+      tracker.knownIdsReady = true;
+    } else {
+      tracker.knownIdsReady = false;
+      if (tracker.knownIds.size) tracker.knownIds.clear();
+    }
     tracker.itemStreams.clear();
     tracker.liveTps = null;
     tracker.expiresAt = 0;
+    clearTimer();
     setLive(prev => prev.liveTps === null ? prev : { ...prev, liveTps: null });
-  }, [items]);
+  }, [clearTimer]);
 
-  useEffect(() => {
-    if (trackerRef.current?.sessionKey !== sessionKey) {
-      trackerRef.current = newTracker(sessionKey, state, items);
+  const sync = useCallback((currentItems: readonly CliItem[]) => {
+    const { sessionKey: key, state: curState, needTps: trackTps, needTtft: trackTtft } = configRef.current;
+    if (trackerRef.current?.sessionKey !== key) {
+      trackerRef.current = newTracker(key, curState);
+      clearTimer();
     }
     const tracker = trackerRef.current;
+    if (!trackTps && (tracker.itemStreams.size > 0 || tracker.liveTps !== null || tracker.expiresAt !== 0)) {
+      tracker.itemStreams.clear();
+      tracker.liveTps = null;
+      tracker.expiresAt = 0;
+      clearTimer();
+    }
+    if (!trackTps && !trackTtft) {
+      tracker.prevState = curState;
+      tracker.knownIdsReady = false;
+      if (tracker.knownIds.size) tracker.knownIds.clear();
+      if (curState !== "running") {
+        tracker.turnStartedAt = null;
+        tracker.firstTokenAt = null;
+      }
+      const next = { liveTps: null, ttftMs: tracker.ttftMs };
+      setLive(prev => prev.liveTps === next.liveTps && prev.ttftMs === next.ttftMs ? prev : next);
+      return;
+    }
+
     const now = Date.now();
-    if (state === "running" && tracker.prevState !== "running" && tracker.turnStartedAt === null) {
+    if (curState === "running" && tracker.prevState !== "running" && tracker.turnStartedAt === null) {
       tracker.turnStartedAt = now;
       tracker.firstTokenAt = null;
-      tracker.knownIds = new Set(items.map(item => item.id));
+      tracker.knownIds = new Set(currentItems.map(item => item.id));
+      tracker.knownIdsReady = true;
       tracker.itemStreams.clear();
     }
-    tracker.prevState = state;
-    if (state === "running") {
-      for (const item of items) {
-        if (tracker.knownIds.has(item.id)) continue;
-        if (item.kind === "turn") {
-          tracker.knownIds.add(item.id);
-          for (const id of tracker.itemStreams.keys()) tracker.knownIds.add(id);
-          tracker.itemStreams.clear();
-          tracker.liveTps = null;
-          tracker.expiresAt = 0;
-          continue;
-        }
-        if (
-          tracker.turnStartedAt !== null &&
-          tracker.firstTokenAt === null &&
-          (item.kind === "assistant" || item.kind === "thinking" || item.kind === "tool")
-        ) {
-          tracker.firstTokenAt = now;
-          const ttft = sanitizeTtft(now - tracker.turnStartedAt);
-          if (ttft !== null) tracker.ttftMs = ttft;
-        }
-        if (item.kind !== "assistant" && item.kind !== "thinking") continue;
-        let rate = tracker.itemStreams.get(item.id);
-        if (!rate) {
-          rate = new LiveOutputRate();
-          tracker.itemStreams.set(item.id, rate);
-        }
-        const speed = rate.observe(now, estimateTokens(item.text));
-        if (speed !== null) {
-          tracker.liveTps = speed;
-          tracker.expiresAt = now + LIVE_TPS_WINDOW_MS;
+    tracker.prevState = curState;
+    if (curState === "running") {
+      if (!tracker.knownIdsReady) {
+        tracker.knownIds = new Set(currentItems.map(item => item.id));
+        tracker.knownIdsReady = true;
+      }
+      const waitingTtft = trackTtft && tracker.turnStartedAt !== null && tracker.firstTokenAt === null;
+      if (trackTps || waitingTtft) {
+        for (const item of currentItems) {
+          if (tracker.knownIds.has(item.id)) continue;
+          if (item.kind === "turn") {
+            tracker.knownIds.add(item.id);
+            for (const id of tracker.itemStreams.keys()) tracker.knownIds.add(id);
+            tracker.itemStreams.clear();
+            tracker.liveTps = null;
+            tracker.expiresAt = 0;
+            continue;
+          }
+          if (
+            trackTtft &&
+            tracker.turnStartedAt !== null &&
+            tracker.firstTokenAt === null &&
+            (item.kind === "assistant" || item.kind === "thinking" || item.kind === "tool")
+          ) {
+            tracker.firstTokenAt = now;
+            const ttft = sanitizeTtft(now - tracker.turnStartedAt);
+            if (ttft !== null) tracker.ttftMs = ttft;
+            if (!trackTps) break;
+          }
+          if (!trackTps || (item.kind !== "assistant" && item.kind !== "thinking")) continue;
+          let stream = tracker.itemStreams.get(item.id);
+          if (!stream) {
+            stream = { rate: new LiveOutputRate(), text: item.text, tokens: estimateTokens(item.text) };
+            tracker.itemStreams.set(item.id, stream);
+          } else {
+            if (stream.text === item.text) continue;
+            // estimateTokens is additive per code unit; only scan the appended suffix during normal streaming.
+            stream.tokens = item.text.startsWith(stream.text)
+              ? stream.tokens + estimateTokens(item.text.slice(stream.text.length))
+              : estimateTokens(item.text);
+            stream.text = item.text;
+          }
+          const speed = stream.rate.observe(now, stream.tokens);
+          if (speed !== null) {
+            tracker.liveTps = speed;
+            tracker.expiresAt = now + LIVE_TPS_WINDOW_MS;
+          }
         }
       }
     } else {
@@ -404,40 +395,60 @@ export function useSessionTurnMetrics(
       tracker.firstTokenAt = null;
       tracker.expiresAt = 0;
       tracker.itemStreams.clear();
-      tracker.knownIds = new Set(items.map(item => item.id));
+      tracker.knownIdsReady = false;
+      if (tracker.knownIds.size) tracker.knownIds.clear();
     }
 
     if (tracker.expiresAt <= now) tracker.liveTps = null;
     const next = { liveTps: tracker.liveTps, ttftMs: tracker.ttftMs };
     setLive(prev => prev.liveTps === next.liveTps && prev.ttftMs === next.ttftMs ? prev : next);
+    clearTimer();
     if (tracker.liveTps === null) return;
     // A paused stream may never send another transcript update to clear its last reading.
-    const timer = setTimeout(() => {
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
       tracker.liveTps = null;
       setLive(prev => prev.liveTps === null ? prev : { ...prev, liveTps: null });
-    }, tracker.expiresAt - now);
-    return () => clearTimeout(timer);
-  }, [sessionKey, items, state]);
+    }, Math.max(0, tracker.expiresAt - now));
+  }, [clearTimer]);
 
-  return { metrics: live, noteSend };
+  const observe = useCallback((nextItems: readonly CliItem[]) => {
+    latestItemsRef.current = nextItems;
+    sync(nextItems);
+  }, [sync]);
+
+  useEffect(() => {
+    if (items !== prevPropItemsRef.current) {
+      prevPropItemsRef.current = items;
+      latestItemsRef.current = items;
+    } else if (trackerRef.current && trackerRef.current.sessionKey !== sessionKey) {
+      latestItemsRef.current = items;
+    }
+    sync(latestItemsRef.current);
+  }, [sessionKey, state, items, needTps, needTtft, sync]);
+
+  useEffect(() => clearTimer, [clearTimer]);
+
+  return { metrics: live, noteSend, observe };
 }
 
 export function composeTelemetry(
   workspace: WorkspaceTelemetryState | undefined,
   turn: SessionTurnMetrics | undefined,
-  session: Pick<CliSessionView, "engine" | "deviceId" | "telemetry" | "online" | "state">,
-  now = Date.now(),
+  session: Pick<CliSessionView, "engine" | "deviceId" | "context" | "telemetry" | "online" | "state">,
 ): ComposerTelemetryData | undefined {
   const { engine, deviceId, telemetry: sessionTelemetry } = session;
-  const providers = buildQuotaProviders(workspace?.quotas ?? null, deviceId, now);
-  const targetProvider = engineToProviderId(engine);
-  const preferred = providers.find((p) => p.id === targetProvider);
+  const response = workspace?.quotas;
+  const failed = !!(workspace?.quotaError || response?.error);
+  const accounts = workspace?.quotaDenied ? [] : buildQuotaAccounts(response ?? null, deviceId, Date.now(), failed);
+  const matching = accounts.filter(a => a.harnessId === quotaEngine(engine));
+  const preferred = matching.find(a => a.onDevice && a.live) ?? matching.find(a => a.onDevice)
+    ?? matching.find(a => a.live) ?? matching[0];
+  const quotaMessage = workspace?.quotaDenied ? "无权查看额度"
+    : failed ? (accounts.length ? "刷新失败" : "额度读取失败") : undefined;
 
-  const summary = workspace?.overview?.configured ? workspace.overview.summary : undefined;
-  const rawCache = summary?.cacheHitRate?.value;
-  const cacheHitRate = typeof rawCache === "number" && Number.isFinite(rawCache)
-    ? Math.max(0, Math.min(100, rawCache <= 1 ? rawCache * 100 : rawCache))
-    : null;
+  const rate = session.context?.cacheHitRate;
+  const cacheHitRate = typeof rate === "number" && rate >= 0 && rate <= 1 ? rate * 100 : null;
 
   // Once the executor reports a stream end, a delayed transcript update must not revive it.
   let liveTps: number | null = null;
@@ -448,15 +459,14 @@ export function composeTelemetry(
   }
   const ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs) ?? sanitizeTtft(turn?.ttftMs) ?? null;
 
-  if (!providers.length && liveTps === null && cacheHitRate === null && ttftMs === null) {
+  if (!workspace && liveTps === null && cacheHitRate === null && ttftMs === null) {
     return undefined;
   }
 
   return {
-    fiveHour: preferred?.fiveHour,
-    weekly: preferred?.weekly,
-    providers,
-    preferredProviderId: preferred?.id,
+    accounts, preferredAccountId: preferred?.id, quotaMessage,
+    refreshQuotas: workspace?.quotaDenied ? undefined : workspace?.refreshQuotas,
+    refreshing: workspace?.quotaLoading,
     liveTps,
     ttftMs,
     cacheHitRate,

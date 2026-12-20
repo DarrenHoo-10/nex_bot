@@ -19,7 +19,7 @@ struct DictationComposerMorph<Content: View>: View {
             .background {
                 DictationOverlayHost(
                     controller: controller,
-                    isActive: controller.isActive,
+                    isActive: controller.showsOverlay,
                     isInteractive: controller.isEditing
                 )
             }
@@ -60,16 +60,19 @@ extension View {
         modifier(DictationComposerChrome(controller: controller, accent: accent, cornerRadius: cornerRadius))
     }
 
-    /// On iOS, turns an empty unfocused text field into a press-to-talk bar ("可按住 转文字")
-    /// where a quick tap focuses the field for typing and a short hold launches full-screen dictation.
+    /// A tap focuses the empty field, a hold starts dictation. The field can keep its own placeholder.
     func dictationHoldField(
         controller: DictationController,
         client: CoreClient?,
         draft: Binding<String>,
         focused: Bool,
         disabled: Bool = false,
+        suggestion: String? = nil,
+        onAcceptSuggestion: (() -> Void)? = nil,
+        keepPlaceholder: Bool = false,
         onTapToType: @escaping () -> Void,
         onSend: (() -> Void)? = nil,
+        onInsert: (() -> Void)? = nil,
         onError: @escaping (String) -> Void
     ) -> some View {
         #if os(iOS)
@@ -79,8 +82,12 @@ extension View {
             draft: draft,
             focused: focused,
             disabled: disabled,
+            suggestion: suggestion,
+            onAcceptSuggestion: onAcceptSuggestion,
+            keepPlaceholder: keepPlaceholder,
             onTapToType: onTapToType,
             onSend: onSend,
+            onInsert: onInsert,
             onError: onError
         ))
         #else
@@ -96,8 +103,13 @@ private struct DictationHoldFieldModifier: ViewModifier {
     @Binding var draft: String
     let focused: Bool
     let disabled: Bool
+    let suggestion: String?
+    let onAcceptSuggestion: (() -> Void)?
+    let keepPlaceholder: Bool
     let onTapToType: () -> Void
     let onSend: (() -> Void)?
+    /// Called right before the transcript lands in the draft, so the composer does not take it for a paste.
+    let onInsert: (() -> Void)?
     let onError: (String) -> Void
 
     @State private var holding = false
@@ -110,67 +122,107 @@ private struct DictationHoldFieldModifier: ViewModifier {
         client != nil && draft.isEmpty && !focused && !disabled && !controller.isActive
     }
 
+    private var activeSuggestion: String? {
+        guard let trimmed = suggestion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
     func body(content: Content) -> some View {
+        let currentSuggestion = activeSuggestion
         content
-            .opacity(showBar ? 0 : 1)
-            .overlay(alignment: .leading) {
+            .opacity(showBar && !keepPlaceholder ? 0 : 1)
+            .accessibilityHidden(showBar)
+            .overlay(alignment: currentSuggestion == nil ? .leading : .topLeading) {
                 if showBar || holding {
-                    HStack(spacing: 8) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 24, height: 24)
-                            .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
-                        Text("可按住 转文字")
-                            .font(.system(size: 15))
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .opacity(showBar ? 1 : 0)
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .updating($gestureActive) { _, state, _ in state = true }
-                            .onChanged { value in
-                                if pressOrigin == nil {
-                                    pressOrigin = value.startLocation
-                                    cancelledByMove = false
-                                    armHold()
+                    HStack(alignment: currentSuggestion == nil ? .center : .top, spacing: 8) {
+                        ZStack(alignment: currentSuggestion == nil ? .leading : .topLeading) {
+                            if let currentSuggestion {
+                                Text(currentSuggestion)
+                                    .font(Theme.font(14))
+                                    .foregroundStyle(Theme.muted.opacity(0.85))
+                                    .lineLimit(2)
+                                    .truncationMode(.tail)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            } else {
+                                HStack(spacing: 8) {
+                                    if !keepPlaceholder {
+                                        Image(systemName: "waveform")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .frame(width: 24, height: 24)
+                                            .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
+                                        Text("输入消息，或按住说话")
+                                            .font(Theme.font(15))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
                                 }
-                                if holding {
-                                    controller.updateDrag(
-                                        translation: value.translation,
-                                        locationX: value.location.x,
-                                        screenWidth: currentWindowWidth()
-                                    )
-                                } else if hypot(value.translation.width, value.translation.height) >= DictationController.shortTapMove {
-                                    cancelledByMove = true
+                                .foregroundStyle(Theme.muted)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                                .updating($gestureActive) { _, state, _ in state = true }
+                                .onChanged { value in
+                                    if pressOrigin == nil {
+                                        pressOrigin = value.startLocation
+                                        cancelledByMove = false
+                                        armHold()
+                                    }
+                                    if holding {
+                                        controller.updateDrag(translation: value.translation, location: value.location)
+                                    } else if hypot(value.translation.width, value.translation.height) >= DictationController.shortTapMove {
+                                        cancelledByMove = true
+                                        armTask?.cancel()
+                                        armTask = nil
+                                    }
+                                }
+                                .onEnded { value in
                                     armTask?.cancel()
                                     armTask = nil
+                                    pressOrigin = nil
+                                    if holding {
+                                        holding = false
+                                        controller.endHold(
+                                            translation: value.translation,
+                                            location: value.location,
+                                            onShortTap: onTapToType
+                                        )
+                                    } else if !cancelledByMove {
+                                        onTapToType()
+                                    }
+                                    cancelledByMove = false
                                 }
-                            }
-                            .onEnded { value in
-                                armTask?.cancel()
-                                armTask = nil
-                                pressOrigin = nil
-                                if holding {
-                                    holding = false
-                                    controller.endHold(
-                                        translation: value.translation,
-                                        locationX: value.location.x,
-                                        screenWidth: currentWindowWidth(),
-                                        onShortTap: onTapToType
+                        )
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("按住转文字，轻点输入文字")
+                        .accessibilityAction { onTapToType() }
+                        if currentSuggestion != nil, showBar {
+                            Button {
+                                if let onAcceptSuggestion { onAcceptSuggestion() } else { onTapToType() }
+                            } label: {
+                                Text("Tab")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Theme.muted)
+                                    .padding(.horizontal, 9)
+                                    .frame(minWidth: 40, minHeight: 26)
+                                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(Theme.border)
                                     )
-                                } else if !cancelledByMove {
-                                    onTapToType()
-                                }
-                                cancelledByMove = false
                             }
-                    )
-                    .accessibilityLabel("按住转文字，轻点输入文字")
-                    .accessibilityAction { onTapToType() }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("填入下一步建议")
+                        }
+                    }
+                    .padding(.horizontal, currentSuggestion == nil ? 8 : 14)
+                    .padding(.vertical, currentSuggestion == nil ? 0 : 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: currentSuggestion == nil ? .leading : .topLeading)
+                    .opacity(showBar ? 1 : 0)
                     .accessibilityHidden(!showBar)
                 }
             }
@@ -184,11 +236,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                     Task { @MainActor in
                         await Task.yield()
                         if controller.phase == .recording && !gestureActive && controller.inputMode == .hold {
-                            if controller.zone == .cancel || controller.awaitingPermission {
-                                controller.cancel()
-                            } else {
-                                controller.finish(send: false, edit: controller.zone == .edit)
-                            }
+                            controller.interruptHold()
                         }
                     }
                 }
@@ -212,9 +260,17 @@ private struct DictationHoldFieldModifier: ViewModifier {
                 mode: .hold,
                 onComplete: { text, shouldSend in
                     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        // Long dictation must not look like a paste: that turned the sent text into a pasted card
+                        // that went out again with the next message.
+                        onInsert?()
                         draft += text
                         if shouldSend {
-                            Task { @MainActor in onSend?() }
+                            // Like Web: send once, and only the draft this dictation produced.
+                            let expected = draft
+                            Task { @MainActor in
+                                guard draft == expected else { return }
+                                onSend?()
+                            }
                         }
                     }
                 },
@@ -280,7 +336,7 @@ private struct DictationBackdropView: View {
 
     private var bubbleStatusText: String {
         if controller.phase == .finishing { return "正在识别…" }
-        if controller.waitingMic { return "请允许使用麦克风" }
+        if controller.waitingMic { return "正在启动麦克风…" }
         if controller.slowConnect { return "连接中…" }
         if controller.heardSpeech { return "正在识别…" }
         return "请开始说话…"
@@ -289,18 +345,16 @@ private struct DictationBackdropView: View {
     private var cueText: String {
         let base: String
         if controller.phase == .finishing {
-            base = "整理中…"
+            if controller.awaitingEditTranscript { base = "识别后编辑" }
+            else { base = controller.zone == .send ? "识别后发送" : "识别后填入" }
         } else {
             switch controller.zone {
             case .cancel: base = "松手 取消"
             case .edit: base = "松手 编辑"
-            case .send:
-                if controller.waitingMic { base = "请允许使用麦克风" }
-                else if controller.slowConnect { base = "连接中…" }
-                else { base = controller.canSend ? "松手 发送" : "松手 填入" }
+            case .send: base = "松手 发送"
             }
         }
-        if controller.phase == .recording && controller.zone == .send && controller.elapsedSeconds >= DictationController.warnSeconds {
+        if controller.phase == .recording && controller.zone == .edit && controller.elapsedSeconds >= DictationController.warnSeconds {
             let remain = max(0, DictationController.maxSeconds - controller.elapsedSeconds)
             return "\(base) · 剩余 \(remain)s"
         }
@@ -310,8 +364,8 @@ private struct DictationBackdropView: View {
     private var cueColor: Color {
         switch controller.zone {
         case .cancel: return Color(red: 0.988, green: 0.647, blue: 0.647)
-        case .edit: return Color.white.opacity(0.92)
-        case .send: return Color.white.opacity(0.62)
+        case .edit: return Color.white.opacity(0.62)
+        case .send: return Self.sendColor
         }
     }
 
@@ -371,7 +425,7 @@ private struct DictationBackdropView: View {
                             ScrollView(.vertical, showsIndicators: false) {
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(controller.preview)
-                                        .font(.system(size: 19, weight: .medium))
+                                        .font(Theme.font(19, weight: .medium))
                                         .lineSpacing(4)
                                         .foregroundStyle(surfaceInk)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -386,15 +440,15 @@ private struct DictationBackdropView: View {
 
                         HStack(spacing: 8) {
                             waveBars
-                            Text(controller.isFinishing ? "整理中…" : "识别中")
-                                .font(.system(size: 12, weight: .semibold))
+                            Text("识别中")
+                                .font(Theme.font(12, weight: .semibold))
                         }
                         .foregroundStyle(surfaceInk.opacity(0.68))
                     } else {
                         HStack(spacing: 12) {
                             waveBars
                             Text(bubbleStatusText)
-                                .font(.system(size: 16, weight: .medium))
+                                .font(Theme.font(16, weight: .medium))
                                 .foregroundStyle(surfaceInk.opacity(0.8))
                         }
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
@@ -408,7 +462,7 @@ private struct DictationBackdropView: View {
                 .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
 
                 Text(cueText)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(Theme.font(14, weight: .medium))
                     .foregroundStyle(cueColor)
             }
             .padding(.horizontal, 24)
@@ -417,16 +471,22 @@ private struct DictationBackdropView: View {
 
             Spacer(minLength: 24)
 
-            // Bottom angled Cancel / Edit pills + curved hold dock
             VStack(spacing: 14) {
                 HStack {
                     zonePill(title: "取消", active: controller.zone == .cancel, activeBg: Self.cancelColor, activeFg: .white)
                         .rotationEffect(.degrees(-10))
                         .offset(y: controller.zone == .cancel ? 4 : 10)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                            controller.cancelTarget = $0.insetBy(dx: -18, dy: -18)
+                        }
                     Spacer(minLength: 48)
-                    zonePill(title: "编辑", active: controller.zone == .edit, activeBg: Self.editColor, activeFg: Self.editInk)
+                    zonePill(title: "发送", active: controller.zone == .send, activeBg: Self.sendColor, activeFg: Self.sendInk)
                         .rotationEffect(.degrees(10))
-                        .offset(y: controller.zone == .edit ? 4 : 10)
+                        .offset(y: controller.zone == .send ? 4 : 10)
+                        .opacity(controller.canSend ? 1 : 0.42)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                            controller.sendTarget = $0.insetBy(dx: -18, dy: -18)
+                        }
                 }
                 .frame(maxWidth: 460)
                 .padding(.horizontal, 20)
@@ -434,7 +494,7 @@ private struct DictationBackdropView: View {
                 ZStack {
                     DictationArcShape()
                         .fill(
-                            controller.zone == .send
+                            controller.zone == .edit
                                 ? AnyShapeStyle(LinearGradient(
                                     colors: [Color(white: 0.83), Color(white: 0.72)],
                                     startPoint: .top,
@@ -444,7 +504,7 @@ private struct DictationBackdropView: View {
                         )
                     Image(systemName: "waveform")
                         .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(controller.zone == .send ? Color(white: 0.12).opacity(0.56) : Color.white.opacity(0.5))
+                        .foregroundStyle(controller.zone == .edit ? Color(white: 0.12).opacity(0.56) : Color.white.opacity(0.5))
                         .padding(.bottom, safeBottom * 0.45)
                         .offset(y: 6)
                 }
@@ -465,15 +525,15 @@ private struct DictationBackdropView: View {
                 ZStack(alignment: .topLeading) {
                     if controller.editText.isEmpty {
                         Text("编辑或输入文字…")
-                            .font(.system(size: 18, weight: .medium))
+                            .font(Theme.font(18, weight: .medium))
                             .foregroundStyle(Self.editInk.opacity(0.38))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 8)
                             .allowsHitTesting(false)
                     }
 
-                    TextEditor(text: $controller.editText)
-                        .font(.system(size: 18, weight: .medium))
+                    TextEditor(text: Binding(get: { controller.editText }, set: { controller.updateEditText($0) }))
+                        .font(Theme.font(18, weight: .medium))
                         .foregroundStyle(Self.editInk)
                         .scrollContentBackground(.hidden)
                         .focused($editorFocused)
@@ -487,12 +547,16 @@ private struct DictationBackdropView: View {
                 .environment(\.colorScheme, .light)
                 .shadow(color: .black.opacity(0.34), radius: 22, y: 10)
 
+                if let error = controller.editError {
+                    Text(error).font(.callout).foregroundStyle(.white)
+                }
+
                 HStack(spacing: 12) {
                     Button {
                         controller.cancel()
                     } label: {
                         Text("取消")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(Theme.font(15, weight: .semibold))
                             .foregroundStyle(Color.white.opacity(0.9))
                             .frame(maxWidth: .infinity, minHeight: 46)
                             .background(Color.white.opacity(0.14), in: Capsule())
@@ -504,7 +568,7 @@ private struct DictationBackdropView: View {
                         controller.confirmEdit()
                     } label: {
                         Text("确认")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(Theme.font(15, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity, minHeight: 46)
                             .background(Color.white.opacity(0.24), in: Capsule())
@@ -518,7 +582,7 @@ private struct DictationBackdropView: View {
                         controller.sendEdit()
                     } label: {
                         Text("发送")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(Theme.font(15, weight: .semibold))
                             .foregroundStyle(Self.sendInk)
                             .frame(maxWidth: .infinity, minHeight: 46)
                             .background(Self.sendColor, in: Capsule())
@@ -554,7 +618,7 @@ private struct DictationBackdropView: View {
 
     private func zonePill(title: String, active: Bool, activeBg: Color, activeFg: Color) -> some View {
         Text(title)
-            .font(.system(size: 15, weight: .semibold))
+            .font(Theme.font(15, weight: .semibold))
             .foregroundStyle(active ? activeFg : Color.white.opacity(0.88))
             .frame(minWidth: 108, minHeight: 54)
             .padding(.horizontal, 14)

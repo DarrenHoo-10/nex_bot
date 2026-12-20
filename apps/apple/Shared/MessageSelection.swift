@@ -3,9 +3,60 @@ import CoreText
 import UniformTypeIdentifiers
 import NexClientKit
 
-private struct MessageSelectionRow: ViewModifier {
+/// Whole-message replies use a preview. Explicit selections quote every line.
+struct QuoteDraft: Equatable {
+    let author: String
+    let text: String
+    var isSelection = false
+
+    var prefix: String {
+        let body = isSelection
+            ? text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: "\n> ")
+            : String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(140))
+        return "> \(author)：\(body)\n\n"
+    }
+}
+
+@MainActor func senderLabel(_ message: AgentMessage, bot: Bot?, workspace: WorkspaceStore) -> String {
+    switch message.role {
+    case "user": return "我"
+    case "system": return "系统"
+    case "peer": return (message.a2aPeerID ?? message.senderBotID).flatMap { workspace.bot($0)?.name } ?? "同伴 Agent"
+    default: return bot?.name ?? "Agent"
+    }
+}
+
+/// One coordinate space and one selection menu per transcript. Only message
+/// Markdown carrying an agentAnnotationMessageID opts into native selection.
+struct ChatTextSelection: ViewModifier {
+    let scope: String
+    let selectingMessages: Bool
+    var canQuote = true
+    let onQuote: (_ messageID: String, _ text: String) -> Void
+    @State private var coordinator = AgentSelectionCoordinator()
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.agentSelectionCoordinator, coordinator)
+            .background(AgentCoordinateHostBridge(coordinator: coordinator))
+            .overlay {
+                AgentSelectionFloatingOverlay(
+                    coordinator: coordinator,
+                    onCopy: { copyAgentText($0) },
+                    onQuote: canQuote ? onQuote : nil
+                )
+            }
+            .onChange(of: scope) { coordinator.dismissAll() }
+            .onChange(of: selectingMessages) { coordinator.dismissAll() }
+            .onDisappear { coordinator.dismissAll() }
+    }
+}
+
+private struct MessageSelectionRow<Actions: View>: ViewModifier {
+    @Environment(\.agentSelectionCoordinator) private var textSelection
     let id: String
     @Binding var selection: Set<String>?
+    let actions: (() -> Actions)?
 
     func body(content: Content) -> some View {
         if let selected = selection {
@@ -22,18 +73,51 @@ private struct MessageSelectionRow: ViewModifier {
             }
             .accessibilityAddTraits(.isButton)
             .accessibilityValue(selected.contains(id) ? "已选择" : "未选择")
-        } else {
-            content.contentShape(Rectangle())
-                .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in selection = [id] })
+        } else if textSelection != nil {
+            // The row must not recognize a long press on the native text view
+            // before its selection handles appear. Keep whole-message actions
+            // on the surrounding space instead.
+            content.background { longPressTarget(Color.clear) }
+                .accessibilityActions { actions?() }
                 .accessibilityAction(named: "选择消息") { selection = [id] }
+        } else {
+            longPressTarget(content)
+                .accessibilityAction(named: "选择消息") { selection = [id] }
+        }
+    }
+
+    @ViewBuilder private func longPressTarget(_ target: some View) -> some View {
+        if let actions {
+            target.contentShape(Rectangle())
+                .contextMenu {
+                    actions()
+                    Button("多选", systemImage: "checkmark.circle") { selection = [id] }
+                }
+        } else {
+            target.contentShape(Rectangle())
+                .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in selection = [id] })
         }
     }
 }
 
 extension View {
-    func chatSelectable(_ id: String, selection: Binding<Set<String>?>) -> some View {
-        modifier(MessageSelectionRow(id: id, selection: selection))
+    func chatActionTrigger(_ id: String, active: Binding<String?>) -> some View {
+        let toggle = { active.wrappedValue = active.wrappedValue == id ? nil : id }
+        return contentShape(Rectangle())
+            .onTapGesture(perform: toggle)
+            .accessibilityAction(named: "切换消息操作") { toggle() }
     }
+
+    func chatSelectable(_ id: String, selection: Binding<Set<String>?>) -> some View {
+        modifier(MessageSelectionRow<EmptyView>(id: id, selection: selection, actions: nil))
+    }
+
+    #if os(iOS)
+    func chatSelectable<Actions: View>(_ id: String, selection: Binding<Set<String>?>,
+                                       @ViewBuilder actions: @escaping () -> Actions) -> some View {
+        modifier(MessageSelectionRow(id: id, selection: selection, actions: actions))
+    }
+    #endif
 }
 
 private struct TranscriptPDF: FileDocument {

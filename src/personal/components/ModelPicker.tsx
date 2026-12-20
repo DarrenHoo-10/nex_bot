@@ -3,9 +3,10 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefO
 import { Check, ChevronDown, Search, Square } from 'lucide-react';
 import { useCompactComposer } from "./use-compact-composer";
 
-type Catalog = { models: string[]; hasMore: boolean };
-export function ModelList({ models, value, selected, onSelect, onBulk, emptyLabel, allowCustom = false, autoFocus = false }: {
+type Catalog = { models: string[]; hasMore: boolean; names?: Record<string, string> };
+export function ModelList({ models, names, value, selected, onSelect, onBulk, emptyLabel, allowCustom = false, autoFocus = false }: {
   models: string[]; value?: string; selected?: Set<string>; onSelect: (id: string) => void;
+  names?: Record<string, string>;
   /** 全选 / 全不选 over the rows shown: every model, or only those matching the search. */
   onBulk?: (rows: string[], checked: boolean, filtered: boolean) => void;
   emptyLabel?: string; allowCustom?: boolean; autoFocus?: boolean;
@@ -15,9 +16,9 @@ export function ModelList({ models, value, selected, onSelect, onBulk, emptyLabe
   const rows = useMemo(() => {
     const all = [...new Set([...(emptyLabel ? [''] : []), ...models])];
     const terms = query.trim().toLowerCase().split(/\s+/);
-    return all.filter(model => terms.every(term => (model || emptyLabel || '').toLowerCase().includes(term)));
-  }, [models, query, emptyLabel]);
-  const custom = allowCustom && query.trim().length > 0 && query.trim().length <= 200 && !rows.includes(query.trim());
+    return all.filter(model => terms.every(term => (model ? `${model} ${names?.[model] ?? ''}` : emptyLabel ?? '').toLowerCase().includes(term)));
+  }, [models, names, query, emptyLabel]);
+  const custom = allowCustom && query.trim().length > 0 && query.trim().length <= 200 && !rows.some(model => model === query.trim() || names?.[model] === query.trim());
   const count = rows.length + Number(custom), height = Math.min(264, Math.max(44, count * 44));
   const start = Math.max(0, Math.floor(top / 44) - 3), end = Math.min(count, start + Math.ceil(height / 44) + 7);
   const move = (next: number) => {
@@ -49,7 +50,7 @@ export function ModelList({ models, value, selected, onSelect, onBulk, emptyLabe
           const index = start + offset, model = rows[index] ?? query.trim(), isCustom = index >= rows.length;
           const checked = selected ? selected.has(model) : model === value;
           return <div key={model} id={`${id}-${index}`} role="option" aria-selected={checked} aria-posinset={index + 1} aria-setsize={count} className="model-option" data-active={index === active} style={{ position: 'absolute', top: index * 44, height: 44 }} title={model || emptyLabel} onMouseDown={e => e.preventDefault()} onClick={() => onSelect(model)}>
-            {selected && (checked ? <Check size={17}/> : <Square size={17}/>)}<span>{isCustom ? `使用「${model}」` : model || emptyLabel}</span>{!selected && checked && <Check size={16}/>}
+            {selected && (checked ? <Check size={17}/> : <Square size={17}/>)}<span>{isCustom ? `使用「${model}」` : names?.[model] || model || emptyLabel}</span>{!selected && checked && <Check size={16}/>}
           </div>;
         })}
       </div>
@@ -58,7 +59,8 @@ export function ModelList({ models, value, selected, onSelect, onBulk, emptyLabe
   </div>;
 }
 
-export function ModelPicker({ value, onChange, models, loadModels, label = '选择模型', emptyLabel, name, disabled, open: controlledOpen, onOpenChange, anchorRef, selected, onBulk, allowCustom = true, displayValue, triggerClassName }: {
+export function ModelPicker({ value, onChange, models, names, loadModels, label = '选择模型', emptyLabel, name, disabled, open: controlledOpen, onOpenChange, anchorRef, selected, onBulk, allowCustom = true, displayValue, triggerClassName }: {
+  names?: Record<string, string>;
   displayValue?: string; triggerClassName?: string;
   selected?: Set<string>; onBulk?: (rows: string[], checked: boolean, filtered: boolean) => void; allowCustom?: boolean;
   anchorRef?: RefObject<HTMLElement | null>;
@@ -102,11 +104,13 @@ export function ModelPicker({ value, onChange, models, loadModels, label = '选�
     return () => { observer.disconnect(); window.removeEventListener('resize', position); document.removeEventListener('scroll', scroll, true); document.removeEventListener('pointerdown', outside); if (el.isConnected) el.hidePopover(); };
   }, [open, compact]); // eslint-disable-line react-hooks/exhaustive-deps
   const options = useMemo(() => [...new Set([...(value ? [value] : []), ...(models ?? catalog?.models ?? []), ...(selected ?? [])])], [value, selected, models, catalog]);
+  const labels = useMemo(() => catalog?.names ? { ...names, ...catalog.names } : names, [names, catalog]);
+  const caption = displayValue || labels?.[value] || value || emptyLabel || label;
   return <div className={anchorRef ? "model-picker model-picker-menu-only" : "model-picker"} ref={root}>
     {name && <input type="hidden" name={name} value={value}/>}
-    {!anchorRef && <button ref={trigger} type="button" className={triggerClassName ?? "model-picker-trigger"} title={displayValue || value || emptyLabel} aria-label={label} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}><span>{displayValue || value || emptyLabel || label}</span><ChevronDown size={15}/></button>}
+    {!anchorRef && <button ref={trigger} type="button" className={triggerClassName ?? "model-picker-trigger"} title={caption} aria-label={label} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}><span>{caption}</span><ChevronDown size={15}/></button>}
     {open && <div ref={panel} popover="manual" className="model-picker-popover" role="dialog" aria-label={label} tabIndex={-1} onKeyDown={e => { if (e.key === 'Escape' || (!compact && e.key === 'Tab')) { if (e.key === 'Escape') e.preventDefault(); e.stopPropagation(); setOpen(false); (anchorRef?.current ?? trigger.current)?.focus(); } }}>
-      <ModelList models={options} value={value} selected={selected} onBulk={disabled ? undefined : onBulk} emptyLabel={emptyLabel} allowCustom={allowCustom} onSelect={model => { if (disabled) return; onChange(model); if (!selected) { setOpen(false); (anchorRef?.current ?? trigger.current)?.focus(); } }}/>
+      <ModelList models={options} names={labels} value={value} selected={selected} onBulk={disabled ? undefined : onBulk} emptyLabel={emptyLabel} allowCustom={allowCustom} onSelect={model => { if (disabled) return; onChange(model); if (!selected) { setOpen(false); (anchorRef?.current ?? trigger.current)?.focus(); } }}/>
       {loading && <div className="model-picker-status" role="status">正在获取模型…</div>}
       {error && <div className="model-picker-status" role="alert">{error}</div>}
       {models == null && catalog?.hasMore && <div className="model-picker-status">服务仍有未返回的模型，可输入完整 ID。</div>}

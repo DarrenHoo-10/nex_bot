@@ -62,19 +62,20 @@ struct AgentTimelineView: View {
             HStack {
                 #if os(macOS)
                 ViewThatFits(in: .horizontal) {
-                    HStack { Text("时间线").font(.headline); Spacer(); navigation }
-                    VStack(alignment:.leading) { Text("时间线").font(.headline); navigation }
+                    HStack { Text("时间线").font(Theme.font(15, weight: .semibold)); Spacer(); navigation }
+                    VStack(alignment: .leading) { Text("时间线").font(Theme.font(15, weight: .semibold)); navigation }
                 }
                 #else
                 navigation
                 #endif
                 rangeMenu
                 expandAll
-            }.padding(10)
-            if let snapshot, snapshot.supportsSummaries {
-                Button(snapshot.summaryModel.map { "摘要 · " + $0 } ?? "设置摘要模型", action: openModelSettings)
-                    .font(.caption).padding(.horizontal,10).padding(.bottom,6)
             }
+            #if os(macOS)
+            .workspaceHeaderRow()
+            #else
+            .padding(10)
+            #endif
             Divider()
             if !error.isEmpty {
                 HStack { Text(error); Button("重试") { unsupported = false; refresh += 1 } }.padding()
@@ -483,7 +484,7 @@ private struct TimelineRowView: View {
     }
     private func ink(_ tone: TimelineTone) -> Color {
         switch tone {
-        case .live: Color.white
+        case .live: Theme.onInk
         case .wait: Theme.nexAgentWarn
         case .waited: Theme.nexAgentMuted
         case .done: Theme.nexAgentInk

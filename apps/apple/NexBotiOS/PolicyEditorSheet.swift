@@ -26,7 +26,7 @@ struct PolicyEditorSheet: View {
                                 Text(action.id).font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
                             }
                         }
-                        .tint(Theme.success).disabled(PolicyCatalog.universalActions.contains(action.id))
+                        .tint(Theme.brand).disabled(PolicyCatalog.universalActions.contains(action.id))
                     }
                 } footer: {
                     VStack(alignment: .leading, spacing: 8) {
@@ -51,6 +51,7 @@ struct PolicyEditorSheet: View {
             }
         }
         .presentationDetents([.large])
+        .presentationCornerRadius(IOSToneRadius.xl)
         .interactiveDismissDisabled(saving)
     }
 

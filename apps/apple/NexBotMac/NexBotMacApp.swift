@@ -7,11 +7,11 @@ enum InspectorTab: String, CaseIterable { case work = "工作", settings = "设�
 
 /// Categories of the Settings window. Raw values double as the `@AppStorage("nexbot.settingsCategory")` value.
 enum SettingsCategory: String, CaseIterable {
-    case account = "账号与登录设备", model = "模型", memory = "长期记忆", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     static let storageKey = "nexbot.settingsCategory"
     var icon: String {
         switch self {
-        case .account: "person"; case .model: "key"; case .memory: "sparkles"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
+        case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
         }
     }
 }
@@ -24,7 +24,7 @@ final class UIState {
     var composerFocusTick = 0
     var inspectorVisible = true
     var inspectorTab = InspectorTab.work
-    /// The left sidebar is open; closed it is an avatar-only dock. Persisted under the web key `nexbot.rail` ("0" = closed).
+    /// The left sidebar is open; closed it collapses to a compact dock. Persisted under the web key `nexbot.rail` ("0" = closed).
     static let railKey = "nexbot.rail"
     var railOpen = UserDefaults.standard.string(forKey: UIState.railKey) != "0" {
         didSet { UserDefaults.standard.set(railOpen ? "1" : "0", forKey: UIState.railKey) }
@@ -32,23 +32,35 @@ final class UIState {
     var accountMenuOpen = false
     /// The sidebar search text; non-empty replaces the contact list with message hits.
     var contactSearch = ""
-    /// 待办 and Agent 会话 take the place of the conversation; only one of them at a time.
-    var todosVisible = false { didSet { if todosVisible { agentsVisible = false } } }
-    var agentsVisible = false { didSet { if agentsVisible { todosVisible = false } } }
+    /// Top-level two-mode switch (`Bot`, `Agent`) at the top of the Mac sidebar.
+    enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent" }
+    /// One main pane at a time; switching back to NexBot restores the selected conversation.
+    enum Page { case conversation, todos, library, agents }
+    var page = Page.conversation
+    var agentsVisible: Bool { page == .agents }
+    var rootTab: RootTab { page == .agents ? .agent : .bot }
+    func selectTab(_ tab: RootTab) {
+        accountMenuOpen = false
+        switch tab {
+        case .bot:
+            if page != .conversation { page = .conversation }
+        case .agent:
+            page = .agents
+        }
+    }
+    func toggleMode() { page = agentsVisible ? .conversation : .agents }
     var agentTimeline = false
+    var agentBoard = false
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?
-    /// Width of the left sidebar in NexAgent mode, persisted under `nexagent.railWidth`.
-    static let agentRailWidthKey = "nexagent.railWidth"
-    var agentRailWidth: CGFloat = {
-        let saved = UserDefaults.standard.double(forKey: UIState.agentRailWidthKey)
-        return saved >= 220 && saved <= 520 ? CGFloat(saved) : 272
+    /// Both modes reuse the saved NexAgent width. Window constraints only affect the rendered width.
+    static let railWidthKey = "nexagent.railWidth"
+    static let railWidths: ClosedRange<CGFloat> = 220...520
+    var railWidth: CGFloat = {
+        let saved = CGFloat(UserDefaults.standard.double(forKey: UIState.railWidthKey))
+        return UIState.railWidths.contains(saved) ? saved : 320
     }() {
-        didSet {
-            let clamped = min(520, max(220, agentRailWidth))
-            if clamped != agentRailWidth { agentRailWidth = clamped; return }
-            UserDefaults.standard.set(Double(clamped), forKey: UIState.agentRailWidthKey)
-        }
+        didSet { UserDefaults.standard.set(Double(railWidth), forKey: UIState.railWidthKey) }
     }
     /// The open composer popover (＋ menu, permission or model); DEBUG commands set it for screenshots.
     var composerMenu: ComposerMenuKind?
@@ -59,12 +71,41 @@ final class UIState {
     /// Optional YYYY-MM-DD date deep-link for Settings -> 用量统计.
     var statsFocusDate: String?
     var statsFocusNonce = 0
+    /// Optional `document:<id>` / `memory:<id>` deep-link when opening the knowledge library from a reply reference card.
+    var libraryItemID: String?
+    /// Active in-place topic / external group conversation per Bot, shared between `ConversationView` and `InspectorWorkTab`.
+    var openTopics: [String: String] = [:]
+    /// Active NexAgent model owned by `MainView`, referenced weakly so Settings -> 通用 stays in sync with `AccountMenu`.
+    weak var activeAgents: CliAgentsModel?
+
+    func openTopic(botID: String, topicID: String) {
+        page = .conversation
+        openTopics[botID] = topicID
+    }
+
+    func closeTopic(botID: String) {
+        openTopics.removeValue(forKey: botID)
+    }
+
+    /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
+    func openLibrary(itemID: String? = nil) {
+        libraryItemID = itemID
+        page = .library
+    }
 
     /// Opens the Settings window, optionally at a category (e.g. 模型 from the 驱动模型 pill, 连接器 from the composer).
     func openSettings(_ category: SettingsCategory? = nil) {
         accountMenuOpen = false
         if let category { UserDefaults.standard.set(category.rawValue, forKey: SettingsCategory.storageKey) }
         settingsTick += 1
+    }
+    func openSettings(for destination: TaskAskConnectDestination) {
+        switch destination {
+        case .model: openSettings(.model)
+        case .secrets: openSettings(.secrets)
+        case .devices: openSettings(.devices)
+        case .connectors: openSettings(.connectors)
+        }
     }
     func openStatsDate(_ date: String) {
         statsFocusDate = date
@@ -73,12 +114,6 @@ final class UIState {
     }
     /// Shows the inspector at a tab (工作 after clicking a preview).
     func openInspector(_ tab: InspectorTab) { inspectorVisible = true; inspectorTab = tab }
-}
-
-/// App-wide appearance override stored in `@AppStorage("nexbot.dark")`: "system", "light" or "dark".
-enum AppearanceOverride {
-    static let key = "nexbot.dark"
-    static func scheme(_ raw: String) -> ColorScheme? { raw == "dark" ? .dark : raw == "light" ? .light : nil }
 }
 
 /// Quitting stops the bundled executor first (without revoking the device), so no `node` child is left behind.
@@ -92,6 +127,7 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        FloatingPanelController.shared.close()
         guard LocalDeviceController.shared.isRunning else { return .terminateNow }
         Task { @MainActor in
             await LocalDeviceController.shared.shutdown()
@@ -118,7 +154,16 @@ struct NexBotMacApp: App {
     @State private var preferences = ContactPreferences()
     @NSApplicationDelegateAdaptor(ExecutorAppDelegate.self) private var appDelegate
     @State private var device = LocalDeviceController.shared
-    @AppStorage(AppearanceOverride.key) private var appearance = "system"
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
+
+    init() {
+        AppAppearance.migrateLegacyIfNeeded()
+        AppFonts.register()
+    }
+
+    private var preferredScheme: ColorScheme? {
+        (AppAppearance(rawValue: appearance) ?? .system).colorScheme
+    }
 
     var body: some Scene {
         Window("NexBot", id: "main") {
@@ -127,7 +172,7 @@ struct NexBotMacApp: App {
                 .environment(ui)
                 .environment(preferences)
                 .environment(device)
-                .preferredColorScheme(AppearanceOverride.scheme(appearance))
+                .preferredColorScheme(preferredScheme)
                 .task {
                     device.attach(model)
                     #if DEBUG
@@ -141,7 +186,9 @@ struct NexBotMacApp: App {
         .defaultSize(width: 1440, height: 960)
         .commands {
             CommandGroup(replacing: .appSettings) {
-                Button("设置…") { ui.openSettings() }.keyboardShortcut(",", modifiers: .command)
+                Button("设置…") { ui.openSettings() }
+                    .keyboardShortcut(",", modifiers: .command)
+                    .disabled(model.workspace == nil)
             }
             CommandGroup(replacing: .newItem) {
                 Button("新消息") { ui.composerFocusTick += 1 }
@@ -149,6 +196,9 @@ struct NexBotMacApp: App {
                     .disabled(model.workspace == nil)
             }
             CommandGroup(after: .toolbar) {
+                Button(ui.railOpen ? "收起左栏" : "展开左栏") { ui.railOpen.toggle() }
+                    .keyboardShortcut("b", modifiers: .command)
+                    .disabled(model.workspace == nil || ui.page == .library)
                 Button("在会话中查找") { NotificationCenter.default.post(name: .nexSessionFind, object: nil) }
                     .keyboardShortcut("f", modifiers: .command)
                     .disabled(model.workspace == nil)
@@ -166,7 +216,7 @@ struct NexBotMacApp: App {
                 .environment(model)
                 .environment(ui)
                 .environment(device)
-                .preferredColorScheme(AppearanceOverride.scheme(appearance))
+                .preferredColorScheme(preferredScheme)
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1020, height: 760)
@@ -194,57 +244,35 @@ struct RootView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Group {
-            switch model.phase {
-            case .launching:
-                ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .resuming, .loggedOut:
+        LaunchSurface(model: model) {
+            if case .loggedOut = model.phase {
                 LoginView()
-            case .connected:
-                if let workspace = model.workspace {
-                    MainView(workspace: workspace)
-                        .environment(workspace)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+            } else if let workspace = model.workspace {
+                MainView(workspace: workspace)
+                    .environment(workspace)
             }
         }
         .frame(minWidth: 760, idealWidth: 1280, minHeight: 600, idealHeight: 880)
         .background(Theme.background)
         .background(WindowSizer())
-        .onChange(of: ui.settingsTick) { NSApp.activate(); openWindow(id: "settings") }
-    }
-}
-
-/// The account avatar of the web sidebar: blue gradient circle (emerald in NexAgent mode) with initial and green online dot.
-struct PersonAvatar: View {
-    var initial = "N"
-    var size: CGFloat = 34
-    var online = true
-    var agentMode = false
-
-    var body: some View {
-        let colors: [Color] = agentMode
-            ? [Color(hex: 0x38BA72), Color(hex: 0x097246)]
-            : [Color(hex: 0x5285FF), Color(hex: 0x2859DC)]
-        Circle()
-            .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
-            .frame(width: size, height: size)
-            .overlay(Text(initial).font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(.white))
-            .overlay(alignment: .bottomTrailing) {
-                if online { Circle().fill(Theme.success).frame(width: size * 0.3, height: size * 0.3)
-                    .overlay(Circle().stroke(Theme.background, lineWidth: 2)) }
-            }
-            .accessibilityHidden(true)
+        .onChange(of: ui.settingsTick) {
+            guard model.workspace != nil else { return }
+            NSApp.activate()
+            openWindow(id: "settings")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nexOpenGeneralSettings)) { _ in
+            guard model.workspace != nil else { return }
+            ui.openSettings(.general)
+        }
     }
 }
 
 extension WorkspaceStore {
     /// What an Agent's avatar and status line show.
     func companionState(_ botID: String) -> CompanionState {
-        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID }, connected: connection == .connected)
+        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection == .connected)
     }
-    func appearance(_ bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, firstID: bots.first?.id) }
+    func appearance(_ bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
 }
 
 /// Gives the main window the web UI's 1440 x 960 on first launch, then lets AppKit remember the user's size.

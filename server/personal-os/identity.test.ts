@@ -1,8 +1,7 @@
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { request as httpRequest, createServer } from "node:http";
-import { HindsightClient } from "./hindsight.ts";
+import { request as httpRequest } from "node:http";
 import path from "node:path";
 import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +18,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const f of fixtures.splice(0)) { await f.app.close(); await f.provider.close(); if (path.dirname(f.root) === os.tmpdir() && path.basename(f.root).startsWith("nex-login-fixture-")) rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
-async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider"> = {}) {
+async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider" | "userServiceSecret" | "publicOrigin"> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-login-fixture-")), provider = await startFakeIdentity(), key = randomBytes(32);
   provider.state.nexbotSessions = true;
   provider.state.maxAge = 120 * 86400;
@@ -214,10 +213,69 @@ describe("mandatory built-in account login", () => {
     for (let attempt = 0; attempt < 20; attempt++) expect((await start(trusted.app, "10.0.0.1")).status).not.toBe(429);
     expect((await start(trusted.app, "10.0.0.1")).status).toBe(429);
     expect((await start(trusted.app, "10.0.0.2")).status).not.toBe(429);
+
+    // Without trustProxy: direct loopback without proxy headers stays local, while untrusted proxy headers
+    // (including an empty header value) over HTTP must be rejected with 426 and bucketed together under "unknown".
+    const postRaw = (app: typeof trusted.app, data: unknown, headers: Record<string, string>) => new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+      const payload = JSON.stringify(data);
+      const target = new URL(app.origin + "/api/auth/start");
+      const req = httpRequest(
+        { hostname: target.hostname, port: target.port, path: target.pathname, method: "POST", headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), ...headers } },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            try { resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> }); }
+            catch { resolve({ status: res.statusCode ?? 0, body: {} }); }
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end(payload);
+    });
     const untrusted = await fixture();
-    expect((await start(untrusted.app, "203.0.113.9")).status).not.toBe(426);
-    for (let attempt = 0; attempt < 20; attempt++) await start(untrusted.app, `10.0.1.${attempt}`);
+    expect((await request(untrusted.app, "auth/start", { account: "owner@example.test", name: "合成设备" })).status).not.toBe(426);
+    expect((await postRaw(untrusted.app, { account: "owner@example.test", name: "合成设备" }, { "X-Forwarded-For": "" })).status).toBe(426);
+    expect((await start(untrusted.app, "203.0.113.9")).status).toBe(426);
+    for (let attempt = 0; attempt < 18; attempt++) expect((await start(untrusted.app, `10.0.1.${attempt}`)).status).toBe(426);
     expect((await start(untrusted.app, "10.0.2.1")).status).toBe(429);
+
+    // With a publicOrigin and missing trusted client IP (public Host + trustProxy=false):
+    // Core must never attest "127.0.0.1" to the user center and must rate-limit in the "unknown" bucket.
+    const secret = randomBytes(32);
+    const pub = await fixture({ publicOrigin: "https://bot.example.test", userServiceSecret: secret });
+    Object.assign(pub.provider.state, { coreSecret: secret, phone: true, nexbotSessions: true });
+    expect((await login(pub.app, await bootstrap(pub.app))).status).toBe(200);
+    pub.provider.state.attestations.length = 0;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const res = await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" });
+      expect(res.status).toBe(503);
+    }
+    expect(pub.provider.state.attestations).toEqual([]);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test" })).status).toBe(429);
+    // Direct local loopback uses its own bucket and is unaffected by the saturated "unknown" bucket.
+    expect((await request(pub.app, "auth/start", { account: "owner@example.test", name: "本机设备" })).status).toBe(200);
+
+    // With trustProxy=true and publicOrigin: a trusted proxy header supplying a loopback IP (127.0.0.1 / ::1)
+    // or an empty header value must also be rejected as untrusted (never attested, bucketed under "unknown"),
+    // while a valid public forwarded IP is attested normally.
+    await pub.app.close();
+    pub.app = await createPersonalApp({
+      dir: pub.root, key: pub.key, token: "synthetic-bootstrap", memoryRuntime: false,
+      identity: { fixtureOrigin: pub.provider.origin }, publicOrigin: "https://bot.example.test", trustProxy: true, userServiceSecret: secret,
+    });
+    pub.provider.state.attestations.length = 0;
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" })).status).toBe(503);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "::1" })).status).toBe(503);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "" })).status).toBe(503);
+    for (let attempt = 0; attempt < 17; attempt++) {
+      expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" })).status).toBe(503);
+    }
+    expect(pub.provider.state.attestations).toEqual([]);
+    expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" })).status).toBe(429);
+    const validForwarded = await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "203.0.113.42" });
+    expect(validForwarded.status).toBe(200);
+    expect(pub.provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/sms/code", ip: "203.0.113.42" });
   });
   it("locally revokes logout even if upstream is down, and leaves the other device logged in", async () => {
     const { app, provider } = await fixture(); const first = await login(app, await bootstrap(app)), second = await login(app);
@@ -292,21 +350,6 @@ describe("mandatory built-in account login", () => {
     await request(app, "auth/logout", {}, { Authorization: `Bearer ${owner.body.token}` }); finish!();
     expect(await pending).toBe(401); expect(app.store.get("SELECT id FROM bots WHERE name='禁止晚到写入'")).toBeUndefined();
   });
-  it("keeps old memory sources queued without login, then permits delivery after account authentication", async () => {
-    const { app } = await fixture(); let requests = 0;
-    const engine = createServer((_req, res) => { requests++; res.writeHead(503, { "Content-Type": "application/json" }); res.end('{}'); });
-    await new Promise<void>((resolve) => engine.listen(0, "127.0.0.1", resolve));
-    try {
-      const botId = app.store.createBot("历史记忆联系人");
-      app.runtime.memory.write(botId, { title: "合成旧记忆", content: "合成用户喜欢中文交流" });
-      app.runtime.memory.ledger.client = new HindsightClient(`http://127.0.0.1:${(engine.address() as { port: number }).port}`, "synthetic-hindsight");
-      await app.runtime.memory.ledger.flush();
-      expect(requests).toBe(0); expect(app.store.get("SELECT status FROM memory_transfers")!.status).toBe("queued");
-      await login(app, await bootstrap(app)); await app.runtime.memory.ledger.flush();
-      expect(requests).toBeGreaterThan(0);
-      expect(app.store.get("SELECT status FROM memory_transfers")!.status).toBe("queued");
-    } finally { app.runtime.memory.ledger.client = undefined; await new Promise<void>((resolve) => { engine.close(() => resolve()); engine.closeAllConnections(); }); }
-  });
   it("requires fresh validation on Core restart and preserves the mapped owner and agents", async () => {
     const f = await fixture(); const loginResult = await login(f.app, await bootstrap(f.app)); const botId = f.app.store.createBot("已有 Agent");
     await f.app.close(); f.provider.state.status = 401;
@@ -337,4 +380,225 @@ describe("mandatory built-in account login", () => {
       expect(app.store.get("SELECT status FROM tasks WHERE id=?", task.body.taskId)!.status).toMatch(/cancelling|cancelled/);
     } finally { await fake.close(); }
   }, 30_000);
+});
+
+describe("phone login", () => {
+  const userServiceSecret = randomBytes(32), ownerPhone = "+8613800000000";
+  async function linked() {
+    const f = await fixture({ userServiceSecret });
+    f.provider.state.coreSecret = userServiceSecret;
+    f.provider.state.phoneSubjects.set(ownerPhone, "synthetic-owner-uid");
+    expect((await login(f.app, await bootstrap(f.app))).status).toBe(200);
+    return f;
+  }
+  const wrongCode = (code: string | undefined) => code === "000000" ? "111111" : "000000";
+
+  it("is offered only when Core shares a secret with the user center", async () => {
+    const plain = await fixture();
+    expect((await request(plain.app, "client/identity")).body).toMatchObject({ loginMethods: ["password"] });
+    expect((await request(plain.app, "auth/start", { method: "sms", account: "13800000000" })).status).toBe(503);
+    const phone = await fixture({ userServiceSecret });
+    phone.provider.state.coreSecret = userServiceSecret;
+    expect((await request(phone.app, "client/identity")).body).toMatchObject({ loginMethods: ["password", "sms"] });
+    // The offer follows the user center (cached for five minutes).
+    const all = await fixture({ userServiceSecret });
+    Object.assign(all.provider.state, { coreSecret: userServiceSecret, google: true, apple: true, appleNative: true });
+    expect((await request(all.app, "client/identity")).body).toMatchObject({ loginMethods: ["password", "sms", "browser:google", "browser:apple", "apple"] });
+  });
+  it("texts a code for the attested client, lets a mistyped code be retried, then spends the transaction", async () => {
+    const { app, provider } = await linked();
+    // Password logins carry the attested address too.
+    expect(provider.state.attestations).toContainEqual({ route: "/v1/nexbot/login", ip: "127.0.0.1" });
+    const start = await request(app, "auth/start", { method: "sms", account: "138 0000 0000", name: "手机" });
+    expect(start.status).toBe(200);
+    expect(start.body).toMatchObject({ challenge: "sms_otp", resendAfterSeconds: 60 });
+    expect(start.body.expiresAt - Date.now()).toBeGreaterThan(9 * 60_000);
+    expect(provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/sms/code", ip: "127.0.0.1" });
+    const code = provider.state.codes.get(ownerPhone);
+    expect((await request(app, "auth/respond", { ...start.body, code: "12345" })).status).toBe(400);
+    expect((await request(app, "auth/respond", { ...start.body, code: wrongCode(code) })).status).toBe(401);
+    const signedIn = await request(app, "auth/respond", { ...start.body, code });
+    expect(signedIn.status).toBe(200);
+    expect(provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/login/sms", ip: "127.0.0.1" });
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${signedIn.body.token}` })).status).toBe(200);
+    expect(app.store.get("SELECT status,secret_ref FROM login_transactions WHERE id=?", start.body.transactionId)).toMatchObject({ status: "consumed", secret_ref: null });
+    expect((await request(app, "auth/respond", { ...start.body, code })).status).toBe(401);
+  });
+  it("keeps the workspace untouched until the verified phone is attached with the old password", async () => {
+    const { app, provider } = await linked();
+    provider.state.phoneSubjects.clear();
+    const start = await request(app, "auth/start", { method: "sms", account: ownerPhone });
+    const verified = await request(app, "auth/respond", { ...start.body, code: provider.state.codes.get(ownerPhone) });
+    expect(verified.body).toMatchObject({ status: "choose_account", provider: "phone" });
+    expect(verified.body).not.toHaveProperty("ticket");
+    expect(verified.cookie).toBeUndefined();
+    expect(provider.state.phoneSubjects.size).toBe(0);
+    const link = { ...verified.body, choice: "link", email: "owner@example.test", password: " synthetic password " };
+    expect((await request(app, "auth/respond", { ...link, bindingToken: start.body.bindingToken })).status).toBe(401);
+    expect((await request(app, "auth/respond", { ...link, password: "wrong" })).status).toBe(400);
+    expect(provider.state.phoneSubjects.size).toBe(0);
+    const signedIn = await request(app, "auth/respond", link);
+    expect(signedIn.body.token).toBeTruthy();
+    expect(provider.state.phoneSubjects.get(ownerPhone)).toBe("synthetic-owner-uid");
+    expect((await request(app, "auth/respond", { ...link, choice: "register" })).status).toBe(401);
+  });
+  it("requires the original authenticated session, password and OTP for a settings binding", async () => {
+    const { app, provider } = await linked();
+    provider.state.phoneSubjects.clear();
+    const session = { Authorization: `Bearer ${(await login(app)).body.token}` };
+    const other = { Authorization: `Bearer ${(await login(app)).body.token}` };
+    const target = { provider: "phone", phone: ownerPhone };
+    expect((await request(app, "account/link/start", { ...target, password: "wrong" }, session)).status).toBe(400);
+    const start = await request(app, "account/link/start", { ...target, password: " synthetic password " }, session);
+    const proof = { ...start.body, code: provider.state.codes.get(ownerPhone) };
+    expect((await request(app, "account/link/confirm", proof, other)).status).toBe(410);
+    expect((await request(app, "account/link/confirm", { ...proof, code: "000000" }, session)).status).toBe(400);
+    expect((await request(app, "account/link/confirm", proof, session)).body).toMatchObject({ status: "linked" });
+    expect((await request(app, "account/methods", {}, session)).body).toMatchObject({ phone: "**** 0000" });
+    expect((await request(app, "account/link/confirm", proof, session)).status).toBe(410);
+  });
+  it("closes the transaction after five wrong codes without asking the user center again", async () => {
+    const { app, provider } = await linked();
+    const start = await request(app, "auth/start", { method: "sms", account: ownerPhone });
+    const code = provider.state.codes.get(ownerPhone), before = provider.state.smsLoginCount;
+    for (let attempt = 0; attempt < 5; attempt++) expect((await request(app, "auth/respond", { ...start.body, code: wrongCode(code) })).status).toBe(401);
+    expect((await request(app, "auth/respond", { ...start.body, code })).status).toBe(401);
+    expect(provider.state.smsLoginCount - before).toBe(5);
+    expect(app.store.get("SELECT status,secret_ref FROM login_transactions WHERE id=?", start.body.transactionId)).toMatchObject({ status: "denied", secret_ref: null });
+  });
+  it("reports user-center refusals and keeps another account out of a single-account Core", async () => {
+    const { app, provider } = await linked();
+    const region = await request(app, "auth/start", { method: "sms", account: "+852 9123 4567" });
+    expect(region.status).toBe(400);
+    expect(region.body).toMatchObject({ error: "目前仅支持中国大陆手机号" });
+    expect((await request(app, "auth/start", { method: "sms", account: "not a phone" })).status).toBe(400);
+    const stranger = await request(app, "auth/start", { method: "sms", account: "13900000000" });
+    const verified = await request(app, "auth/respond", { ...stranger.body, code: provider.state.codes.get("+8613900000000") });
+    expect(verified.body).toMatchObject({ status: "choose_account", provider: "phone" });
+    const refused = await request(app, "auth/respond", { ...verified.body, choice: "register" });
+    expect(refused.status).toBe(403);
+    expect([...provider.sessions.values()].filter((session) => session.subject.startsWith("synthetic-phone-")).every((session) => !session.active)).toBe(true);
+    provider.state.coreSecret = undefined;
+    const closed = await request(app, "auth/start", { method: "sms", account: ownerPhone });
+    expect(closed.status).toBe(503);
+    expect(closed.body).toMatchObject({ error: "手机号登录暂未开放" });
+  });
+});
+
+describe("browser and Apple sign-in", () => {
+  const userServiceSecret = randomBytes(32);
+  async function linked() {
+    const f = await fixture({ userServiceSecret });
+    Object.assign(f.provider.state, { coreSecret: userServiceSecret, google: true, apple: true, appleNative: true });
+    expect((await login(f.app, await bootstrap(f.app))).status).toBe(200);
+    return f;
+  }
+  async function poll(app: Awaited<ReturnType<typeof createPersonalApp>>, start: { body: { transactionId: string; bindingToken: string } }) {
+    return request(app, "auth/poll", { transactionId: start.body.transactionId, bindingToken: start.body.bindingToken });
+  }
+  /** Plays the system browser: user-center authorize page, then Core's callback. */
+  async function browse(authorizeUrl: string) {
+    const consent = await fetch(authorizeUrl, { redirect: "manual" });
+    const callback = await fetch(consent.headers.get("location")!, { redirect: "manual" });
+    return { status: callback.status, html: await callback.text(), headers: callback.headers };
+  }
+  it("completes Google sign-in through the browser and hands the session to the polling client once", async () => {
+    const { app, provider } = await linked();
+    const start = await request(app, "auth/start", { method: "browser", provider: "google", name: "浏览器" });
+    expect(start.status).toBe(200);
+    const body = start.body as unknown as { authorizeUrl: string; pollIntervalSeconds: number; expiresAt: number };
+    const authorize = new URL(body.authorizeUrl);
+    expect(authorize.origin + authorize.pathname).toBe(provider.origin + "/nexbot/authorize");
+    expect(authorize.searchParams.get("redirect_uri")).toBe(app.origin + "/api/auth/callback");
+    expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authorize.searchParams.get("state")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(body.pollIntervalSeconds).toBeGreaterThan(0);
+    expect((await poll(app, start)).status).toBe(202);
+    const page = await browse(body.authorizeUrl);
+    expect(page.status).toBe(200);
+    expect(page.html).toContain("授权完成");
+    expect(page.html).not.toContain("nexbot://");
+    expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/token", ip: "127.0.0.1" });
+    const done = await poll(app, start);
+    expect(done.status).toBe(200);
+    expect(done.cookie).toMatch(/^nex=/);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${done.body.token}` })).status).toBe(200);
+    expect((await poll(app, start)).status).toBe(401);
+    // Reloading the callback page cannot redeem anything again.
+    expect((await browse(body.authorizeUrl)).html).toContain("登录未完成");
+  });
+  it("returns apps to the foreground, and ends cancelled or foreign sign-ins", async () => {
+    const { app, provider } = await linked();
+    const returning = await request(app, "auth/start", { method: "browser", provider: "apple", appReturn: true });
+    expect((await browse((returning.body as unknown as { authorizeUrl: string }).authorizeUrl)).html).toContain("nexbot://auth/complete");
+    provider.state.browserDeny = true;
+    const cancelled = await request(app, "auth/start", { method: "browser", provider: "google" });
+    expect((await browse((cancelled.body as unknown as { authorizeUrl: string }).authorizeUrl)).html).toContain("登录未完成");
+    expect((await poll(app, cancelled)).status).toBe(401);
+    provider.state.browserDeny = false; provider.state.browserSubject = "synthetic-other-uid";
+    const foreign = await request(app, "auth/start", { method: "browser", provider: "google" });
+    await browse((foreign.body as unknown as { authorizeUrl: string }).authorizeUrl);
+    expect((await poll(app, foreign)).status).toBe(403);
+    expect((await request(app, "auth/poll", { transactionId: foreign.body.transactionId, bindingToken: "forged" })).status).toBe(401);
+    expect((await request(app, "auth/start", { method: "browser", provider: "github" })).status).toBe(400);
+    provider.state.google = false;
+    const closed = await fixture({ userServiceSecret });
+    Object.assign(closed.provider.state, { coreSecret: userServiceSecret, nexbotSessions: true });
+    expect((await login(closed.app, await bootstrap(closed.app))).status).toBe(200);
+    expect((await request(closed.app, "auth/start", { method: "browser", provider: "google" })).status).toBe(503);
+  });
+  it("accepts a native Apple identity token only with the transaction's nonce, once", async () => {
+    const { app } = await linked();
+    const token = (sub: string, nonce: string) => ["header", Buffer.from(JSON.stringify({ sub, nonce: createHash("sha256").update(nonce).digest("hex") })).toString("base64url"), "signature"].join(".");
+    const start = await request(app, "auth/start", { method: "apple", name: "iPhone" });
+    expect(start.status).toBe(200);
+    const nonce = (start.body as unknown as { nonce: string; challenge: string }).nonce;
+    expect(start.body).toMatchObject({ challenge: "apple_id_token" });
+    const signedIn = await request(app, "auth/respond", { ...start.body, identityToken: token("synthetic-owner-uid", nonce), authorizationCode: "code", givenName: "合成" });
+    expect(signedIn.status).toBe(200);
+    expect((await request(app, "auth/respond", { ...start.body, identityToken: token("synthetic-owner-uid", nonce) })).status).toBe(401);
+    const other = await request(app, "auth/start", { method: "apple" });
+    expect((await request(app, "auth/respond", { ...other.body, identityToken: token("synthetic-owner-uid", "another nonce") })).status).toBe(401);
+    expect((await request(app, "auth/respond", { ...other.body, password: " synthetic password " })).status).toBe(401);
+  });
+  it("refuses to delete the owner's account on its own Core", async () => {
+    const { app, provider } = await linked();
+    const owner = await login(app);
+    const refused = await request(app, "account/delete", { confirm: "DELETE" }, { Authorization: `Bearer ${owner.body.token}` });
+    expect(refused.status).toBe(403);
+    expect(provider.state.deleteCount).toBe(0);
+    expect((await request(app, "account/delete", { confirm: "yes" }, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(400);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(200);
+  });
+  it("caps active client sessions at 10 and evicts the least-recently-active session on new login", async () => {
+    const { app } = await fixture({ trustProxy: true });
+    const first = await login(app, { ...(await bootstrap(app)), "X-Forwarded-For": "198.51.100.1" }, undefined, undefined, { name: "设备-1", clientInstanceId: "00000001-0000-4000-8000-000000000001" });
+    expect(first.status).toBe(200);
+    const sessions: Array<{ sessionId: string; token: string }> = [{ sessionId: first.body.sessionId, token: first.body.token }];
+    const baseTime = Date.now() - 100_000;
+    app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime, first.body.sessionId);
+    for (let i = 2; i <= 10; i++) {
+      const hex = i.toString(16).padStart(8, "0");
+      const res = await login(app, { "X-Forwarded-For": `198.51.100.${i}` }, undefined, undefined, { name: `设备-${i}`, clientInstanceId: `${hex}-0000-4000-8000-000000000001` });
+      expect(res.status).toBe(200);
+      app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime + i * 1_000, res.body.sessionId);
+      sessions.push({ sessionId: res.body.sessionId, token: res.body.token });
+    }
+    // Make 设备-2 the stalest session so eviction picks by last_seen_at, not insertion order.
+    app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime - 50_000, sessions[1]!.sessionId);
+
+    const eleventh = await login(app, { "X-Forwarded-For": "198.51.100.11" }, undefined, undefined, { name: "设备-11", clientInstanceId: "0000000b-0000-4000-8000-000000000001" });
+    expect(eleventh.status).toBe(200);
+    const listRes = await request(app, "clients", undefined, { Authorization: `Bearer ${eleventh.body.token}` });
+    expect(listRes.status).toBe(200);
+    const listBody = listRes.body as unknown as { sessions: Array<{ session_id: string }>; maxSessions: number };
+    expect(listBody.maxSessions).toBe(10);
+    expect(listBody.sessions).toHaveLength(10);
+    expect(listBody.sessions.map((s) => s.session_id)).not.toContain(sessions[1]!.sessionId);
+    expect(listBody.sessions.map((s) => s.session_id)).toContain(sessions[0]!.sessionId);
+    expect(listBody.sessions.map((s) => s.session_id)).toContain(eleventh.body.sessionId);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${sessions[1]!.token}` })).status).toBe(401);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${sessions[0]!.token}` })).status).toBe(200);
+  });
 });

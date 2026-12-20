@@ -4,6 +4,8 @@ import { assistantCompletion, jsonObject } from './assistant-model.ts';
 import { clipTokens } from './token-estimate.ts';
 import { hash, now, type CoreStore, type Row } from './store.ts';
 import type { MemoryModule } from './memory.ts';
+import { normalizeProjectKey } from './unified-memory.ts';
+import { MEMORY_DOC_MAX_CHARS } from './wiki-kb.ts';
 
 // NexAgent decisions (docs/plans/memory-v2.md section 8, the user's decision 3): what the user decides in coding sessions
 // (Claude Code, Codex, AGY through NexAgent) becomes part of the user's memory. While memory is on, at most every ten minutes,
@@ -41,11 +43,38 @@ export class NexAgentMemory {
   private checkedAt = 0;
   constructor(readonly store: CoreStore, readonly memory: MemoryModule) {}
 
+  private readMemorySettings(): { enabled: boolean; version: number } {
+    const row = this.store.get('SELECT enabled, version FROM workspace_memory_settings WHERE id=1');
+    return { enabled: Boolean(row?.enabled), version: Number(row?.version ?? 0) };
+  }
+
+  private isMemoryStillEnabled(expectedVersion?: number): boolean {
+    const current = this.readMemorySettings();
+    if (!current.enabled) return false;
+    if (expectedVersion !== undefined && current.version !== expectedVersion) return false;
+    return true;
+  }
+
+  /** Single unified periodic tick: extracts new NexAgent decisions and backfills pending vectors under one settings version guard. */
+  async tick(signal?: AbortSignal, at = now()): Promise<number> {
+    const startSettings = this.readMemorySettings();
+    if (signal?.aborted || !startSettings.enabled) return 0;
+    const added = await this.process(signal, at, { settingsVersion: startSettings.version, skipEmbed: true });
+    if (!signal?.aborted && this.isMemoryStillEnabled(startSettings.version)) {
+      await this.memory.unified
+        .embedPending(32, signal, () => this.isMemoryStillEnabled(startSettings.version))
+        .catch(() => {});
+    }
+    return added;
+  }
+
   /** Reads the next turns and records what they decided; returns how many lines were added. */
-  async process(signal?: AbortSignal, at = now()): Promise<number> {
+  async process(signal?: AbortSignal, at = now(), opts?: { settingsVersion?: number; skipEmbed?: boolean }): Promise<number> {
     if (at - this.checkedAt < NEXAGENT_INTERVAL_MS) return 0;
     this.checkedAt = at;
-    if (!this.store.get('SELECT enabled FROM workspace_memory_settings WHERE id=1')?.enabled) return 0;
+    const startSettings = this.readMemorySettings();
+    const expectedVersion = opts?.settingsVersion ?? startSettings.version;
+    if (signal?.aborted || !startSettings.enabled || startSettings.version !== expectedVersion) return 0;
     const state = this.store.get('SELECT * FROM cli_memory_state WHERE id=1') ?? { covered_until: 0, covered_turn: '', failures: 0, next_at: 0 };
     if (Number(state.next_at) > at) return 0;
     // The calls are paid by the workspace's first assistant, as session summaries are.
@@ -57,8 +86,12 @@ export class NexAgentMemory {
     const turns = rows.flatMap((row) => {
       let digest: TurnDigest;
       try { digest = JSON.parse(this.store.decrypt(String(row.digest_json))) as TurnDigest; } catch { return []; }
-      if (!digest.prompt?.trim() || looksSecret(digest.prompt)) return [];
-      return [{ ref: `cli:${row.session_key}:${row.turn_id}`, project: projectOf(row.cwd), session: clipTokens(String(row.title ?? ''), 30), prompt: clipTokens(digest.prompt, 400), reply: clipTokens(digest.reply ?? '', 150), at: Number(row.ended_at) }];
+      const project = projectOf(row.cwd);
+      if (!digest.prompt?.trim() || looksSecret(digest.prompt) || looksSecret(project)) return [];
+      const rawTitle = String(row.title ?? '');
+      const safeSession = rawTitle && looksSecret(rawTitle) ? '未命名会话' : clipTokens(rawTitle, 30);
+      const safeReply = digest.reply && looksSecret(digest.reply) ? '' : clipTokens(digest.reply ?? '', 150);
+      return [{ ref: `cli:${row.session_key}:${row.turn_id}`, project, session: safeSession, prompt: clipTokens(digest.prompt, 400), reply: safeReply, at: Number(row.ended_at) }];
     });
     let items: unknown[] = [];
     if (turns.length) {
@@ -68,35 +101,118 @@ export class NexAgentMemory {
         const result = jsonObject(answer);
         items = Array.isArray(result.items) ? result.items : [];
       } catch {
+        // Ignore failures from aborted requests or after memory settings changed/disabled; never write stale backoff.
+        if (signal?.aborted || !this.isMemoryStillEnabled(expectedVersion)) return 0;
         const failures = Number(state.failures) + 1;
         this.save({ ...state, failures, next_at: at + BACKOFF[Math.min(failures, BACKOFF.length) - 1] });
         return 0;
       }
     }
-    const byRef = new Map(turns.map((turn) => [turn.ref, turn])), added = new Map<string, Array<{ line: string; statement: string }>>();
+    if (signal?.aborted || !this.isMemoryStillEnabled(expectedVersion)) return 0;
+    const byRef = new Map(turns.map((turn) => [turn.ref, turn])), added = new Map<string, Array<{ ref: string; line: string; statement: string }>>();
     for (const raw of items) {
       if (!raw || typeof raw !== 'object') continue;
       const turn = byRef.get(String((raw as Row).ref)), statement = String((raw as Row).statement ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
       if (!turn || !statement || looksSecret(statement)) continue;
-      added.set(turn.project, [...(added.get(turn.project) ?? []), { statement, line: `- ${day(turn.at)} · ${statement}（${turn.session || '未命名会话'}）` }]);
+      added.set(turn.project, [...(added.get(turn.project) ?? []), { ref: turn.ref, statement, line: `- ${day(turn.at)} · ${statement}（${turn.session || '未命名会话'}）` }]);
     }
     const last = rows.at(-1)!;
     let count = 0;
+    let mirroredCount = 0;
     this.store.transaction(() => {
-      for (const [project, lines] of added) {
+      // Re-verify memory is still enabled (and unchanged in settings version) under write lock before mutating docs, mirrors, or cursor.
+      if (signal?.aborted || !this.isMemoryStillEnabled(expectedVersion)) return;
+      let spIndex = 0;
+      for (const [project, entries] of added) {
+        if (looksSecret(project)) continue;
         const documentId = nexagentDocument(project);
         const old = this.store.get("SELECT d.version,d.status,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?", documentId);
         if (old && old.status !== 'active') continue; // the owner deleted it: no more lines for this project
         const kept = String(old?.content ?? '').split('\n').filter((line) => line.startsWith('- '));
-        const fresh = lines.filter((one) => !kept.some((line) => line.includes(one.statement))).map((one) => one.line);
+        const freshEntries = entries.filter((one) => !looksSecret(one.line) && !kept.some((line) => line.includes(one.statement)));
+        const fresh = freshEntries.map((one) => one.line);
         if (!fresh.length) continue;
+        const docTitle = `NexAgent 决定 · ${project}`.slice(0, 200);
         const content = [`用户在 NexAgent 编码会话里做出的决定、规则和偏好（项目 ${project}）。`, ...[...kept, ...fresh].slice(-NEXAGENT_DOC_LINES)].join('\n');
-        this.memory.write(String(bot), { documentId, title: `NexAgent 决定 · ${project}`, content, scope: 'workspace', expectedVersion: Number(old?.version ?? 0) }, undefined, NEXAGENT_PURPOSE);
-        count += fresh.length;
+        if (!docTitle.trim() || !content.trim() || content.length > MEMORY_DOC_MAX_CHARS || looksSecret(docTitle) || looksSecret(content)) continue;
+        const normalizedProjectKey = normalizeProjectKey(project, { fromPath: true });
+        const sp = `nexagent_proj_${spIndex++}`;
+        this.store.run(`SAVEPOINT ${sp}`);
+        try {
+          this.memory.write(String(bot), { documentId, title: docTitle, content, scope: 'workspace', expectedVersion: Number(old?.version ?? 0) }, undefined, NEXAGENT_PURPOSE);
+          // Dual-track convergence inside the same project SAVEPOINT & transaction: mirror ONLY accepted,
+          // non-duplicated decisions into the unified pool atomically with the source doc and turn cursor,
+          // never resurrecting previously deleted/superseded entries.
+          let projMirrors = 0;
+          if (normalizedProjectKey) {
+            for (const one of freshEntries) {
+              const contentHash = hash(one.statement);
+              const prior = this.store.get(
+                `SELECT id, status FROM workspace_memories
+                 WHERE workspace_id=? AND owner_user_id=? AND scope='project' AND project_key=? AND content_hash=?
+                 LIMIT 1`,
+                this.store.workspace,
+                this.store.owner,
+                normalizedProjectKey,
+                contentHash,
+              );
+              if (prior) continue; // already exists (active, superseded, or deleted by owner)
+              const created = this.memory.unified.createSync({
+                scope: 'project',
+                projectKey: normalizedProjectKey,
+                kind: 'decision',
+                content: one.statement,
+                sourceKind: 'session_auto',
+                sourceRef: `doc:${documentId}:${one.ref}`.slice(0, 240),
+                actor: 'nexagent-auto',
+                syncEmbed: false,
+              });
+              if (created.created) projMirrors++;
+            }
+          }
+          this.store.run(`RELEASE SAVEPOINT ${sp}`);
+          count += fresh.length;
+          mirroredCount += projMirrors;
+        } catch (err) {
+          this.store.run(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.store.run(`RELEASE SAVEPOINT ${sp}`);
+          const msg = err instanceof Error ? err.message : String(err);
+          const deterministicInputErr =
+            msg.includes('疑似密钥') ||
+            msg.includes('凭据') ||
+            msg.includes('记忆已删除') ||
+            msg.includes('长度超出限制或为空') ||
+            msg.includes('无效的项目标识');
+          if (deterministicInputErr) continue;
+          throw err;
+        }
       }
       this.save({ covered_until: Number(last.ended_at), covered_turn: String(last.turn_id), failures: 0, next_at: 0 });
     });
+    if (!opts?.skipEmbed && mirroredCount > 0 && !signal?.aborted && this.isMemoryStillEnabled(expectedVersion)) {
+      await this.memory.unified
+        .embedPending(32, signal, () => this.isMemoryStillEnabled(expectedVersion))
+        .catch(() => {});
+    }
     return count;
+  }
+
+  /** Builds automatic session-start memory context for a coding agent working in `cwd` (bounded to 1200 chars). */
+  async autoContext(cwd: unknown, initialPrompt?: string, mode: 'index' | 'recall' | 'none' = 'index', signal?: AbortSignal): Promise<string> {
+    const startSettings = this.readMemorySettings();
+    if (signal?.aborted || !startSettings.enabled) return '';
+    if (initialPrompt && looksSecret(initialPrompt)) return '';
+    const project = projectOf(cwd);
+    const projectKey = project === '未知项目' ? null : normalizeProjectKey(project, { fromPath: true });
+    const raw = await this.memory.unified.buildAutoContext(
+      projectKey,
+      initialPrompt,
+      mode,
+      signal,
+      () => this.isMemoryStillEnabled(startSettings.version),
+    );
+    if (signal?.aborted || !this.isMemoryStillEnabled(startSettings.version)) return '';
+    return raw.length > 1200 ? `${raw.slice(0, 1199)}…` : raw;
   }
   private save(state: Row) {
     this.store.run('INSERT INTO cli_memory_state(id,covered_until,covered_turn,failures,next_at) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET covered_until=excluded.covered_until,covered_turn=excluded.covered_turn,failures=excluded.failures,next_at=excluded.next_at', Number(state.covered_until), String(state.covered_turn), Number(state.failures), Number(state.next_at));

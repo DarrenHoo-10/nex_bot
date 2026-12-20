@@ -42,7 +42,7 @@ export function FinanceChannelSettings({appId}: {appId: string}) {
         <button disabled={busy} onClick={() => void transfer("core")}>交给 NexBot</button>
         <button disabled={busy} onClick={() => void transfer("stock")}>交给 nex_stock</button>
       </> : <button disabled={busy} onClick={() => void transfer("paused")}>暂停收发以切换</button>}</div>
-      {channel.reports?.error && <p role="status">报告同步 · {channel.reports.error}</p>}
+      {channel.reports?.error && <p role="status">报告同步 · {userErrorText(channel.reports.error, "暂时无法同步")}</p>}
     </>}
     {error && <p role="alert" className="connector-feedback is-error">{error}</p>}
   </div>;

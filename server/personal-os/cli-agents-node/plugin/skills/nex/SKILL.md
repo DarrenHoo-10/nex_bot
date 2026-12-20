@@ -1,7 +1,11 @@
 ---
 name: nex
-description: NexAgent CLI（nex）：多 Agent 协作、密钥凭据（nex secret）与读取用户 NexBot 待办（nex todo）。当用户提及协作模式、凭据或要求查看 NexBot 待办时使用。
+description: NexAgent CLI（nex）：查看设备、在本机或跨设备另开独立会话（nex devices / nex open）、多 Agent 协作、密钥凭据（nex secret）与读取用户 NexBot 待办（nex todo）。
 ---
+
+When the user explicitly requests a separate NexAgent session, use `nex open <claude|codex|agy|zcode> [--text "first message" | --file <UTF-8 file>] [--model <id>] [--effort <level>]`. The new session has full access even if the caller is read-only or in plan mode. It opens in the current project by default. Use `nex open --list` for local harnesses.
+
+For another computer, run `nex devices` first. Select an online device by ID or unique name, e.g. `nex open codex --device "Mac Air" --cwd "~/Projects/app" --text "Review the changes"`. Quote the target directory so `~` expands on the target. Do not guess a remote path or silently switch devices. `--file` reads a local file and sends its contents. Return the target and session key; do not expect a report or retry an uncertain launch. Use `nex start` instead for collaboration.
 
 # NexAgent Multi-Agent Collaboration (`nex`)
 
@@ -25,3 +29,16 @@ When the user asks to collaborate with other agents, delegate implementation/rev
 
 - Read the user's NexBot todo list with `nex todo list [query] [--status open|all|todo|running|review|done] [--owner me|<bot>] [--date YYYY-MM-DD|today|overdue|undated] [--limit N] [--json]` (defaults to open/incomplete items; MCP tool: `nex_todo_list`).
 - Read full details, checklist steps, linked task result, and recent log entries of a single todo with `nex todo show <id> [--json]` (MCP tool: `nex_todo_show`).
+
+## Memory (`nex memory`)
+
+- Hybrid recall (BM25 + local vectors + rerank): `nex memory recall <query> [--project <repo>|auto|all] [--include-kb] [--limit N] [--json]` (MCP: `nex_memory_recall`).
+- Write and update (allowed by default; auto-deduplicated and queued for local embedding): `nex memory create --text "<content>" [--kind fact|decision|rule|lesson] [--project <repo>|auto|workspace]` and `nex memory update <id> --text "<content>" [--supersede] [--version N]`.
+- Delete requires explicit owner approval via NexBot card: `nex memory delete <id> [--version N]`.
+- Inspect health and embeddings: `nex memory list`, `nex memory show <id>`, `nex memory status`, `nex memory embed`.
+
+## Knowledge Base (`nex kb` · LLM Wiki)
+
+- Progressive disclosure: `nex kb list` → `nex kb toc <book>` → `nex kb read <book> [page]` or `nex kb search <query> [--book <book>]`.
+- Authoring (allowed by default): `nex kb create-book --title "<title>"`, `nex kb create --book <book> --title "<page>" --file <path> [--slug <slug>] [--index]`, `nex kb update <book> <page> --file <path>`. Prefer splitting large domains into focused 2,000–6,000 char pages linked with `[[page_slug]]` and checking link integrity with `nex kb links <book>`.
+- Delete requires explicit owner approval via NexBot card: `nex kb delete <book> [page] [--version N]`.

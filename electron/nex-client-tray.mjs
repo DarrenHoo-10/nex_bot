@@ -8,6 +8,7 @@ export function createClientTray({
   nativeImage,
   iconPath,
   getWindow,
+  floatMenu,
   onQuit = () => {},
   platform = process.platform,
 }) {
@@ -29,7 +30,10 @@ export function createClientTray({
   const refresh = () => {
     if (tray.isDestroyed?.()) return;
     // Control of this computer follows the login, so the menu has no pause item.
-    const items = [{ label: "打开 NexBot", click: show }, { type: "separator" }, { label: "退出 NexBot", click: onQuit }];
+    const floating = platform === "win32" ? floatMenu?.() : undefined;
+    const items = [{ label: "打开 NexBot", click: show }];
+    if (floating) items.push({ label: floating.open ? "关闭悬浮窗" : "显示悬浮球", click: floating.toggle });
+    items.push({ type: "separator" }, { label: "退出 NexBot", click: onQuit });
     tray.setToolTip("NexBot");
     tray.setContextMenu(Menu.buildFromTemplate(items));
   };

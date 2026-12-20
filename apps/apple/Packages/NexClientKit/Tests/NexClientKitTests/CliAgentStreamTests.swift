@@ -227,7 +227,10 @@ final class CliAgentStreamTests: XCTestCase {
         await eventually { await log.outputs.count == 1 }
         let messages = await log.messages
         XCTAssertEqual(messages.count, 1, "pong and unknown messages are swallowed")
-        if case .summary(let waiting, let running)? = messages.first { XCTAssertEqual([waiting, running], [2, 1]) } else { XCTFail("summary") }
+        if case .summary(let waiting, let running, let paused)? = messages.first {
+            XCTAssertEqual([waiting, running], [2, 1])
+            XCTAssertNil(paused)
+        } else { XCTFail("summary") }
         let outputs = await log.outputs
         XCTAssertEqual(outputs.first?.0, 3)
         XCTAssertEqual(outputs.first?.1, Data("hi".utf8))
@@ -283,6 +286,9 @@ final class CliAgentStreamTests: XCTestCase {
         let (stream, supply, gate, _) = makeStream([first, second], now: { clock.value })
         await stream.start()
         await eventually { await stream.currentStatus() == .open }
+        // Simulate the first full ping interval. A packet at connect time
+        // must not look like the response to the first ping.
+        clock.value += CliAgentStream.pingInterval
         await gate.releasePing()
         await eventually { first.sentTypes().contains("ping") }
         clock.value += 46
@@ -493,7 +499,7 @@ extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? sel
 final class CliAgentsModelTests: XCTestCase {
     final class Notes: CliNotifying {
         var sent: [(title: String, body: String, key: String)] = []
-        func notify(title: String, body: String, key: CliSessionKey) { sent.append((title, body, key)) }
+        func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) { sent.append((title, body, key)) }
     }
 
     struct Rig {
@@ -525,6 +531,48 @@ final class CliAgentsModelTests: XCTestCase {
         ["type": "list", "devices": [["id": "d1", "name": "办公室", "online": true]], "sessions": sessions]
     }
 
+    func testTerminalModeSurvivesFailedRecreation() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        func create() -> CliTerminalController? {
+            r.model.makeTerminal(key: key, mode: r.model.preferredTerminalMode(for: key))
+        }
+        XCTAssertEqual(r.model.preferredTerminalMode(for: key), .control)
+        r.model.setPreferredTerminalMode(.observe, for: key)
+        XCTAssertEqual(r.model.preferredTerminalMode(for: "d1:claude:s2"), .control)
+        r.model.suspend(background: true)
+        XCTAssertNil(create())
+        r.model.start()
+        let observer = try XCTUnwrap(create())
+        XCTAssertFalse(observer.wantsControl)
+        observer.stop()
+
+        r.model.setPreferredTerminalMode(.control, for: key)
+        let driver = try XCTUnwrap(create())
+        defer { driver.stop() }
+        driver.handle(.status(.open))
+        let request = try XCTUnwrap(driver.state.req)
+        driver.handle(.message(.termOpened(req: request, sid: 7, cols: 100, rows: 30, observe: true)))
+        XCTAssertEqual(driver.status, .observing)
+        XCTAssertTrue(driver.controlDeclined)
+        XCTAssertEqual(r.model.preferredTerminalMode(for: key), .control)
+    }
+
+    func testTerminalModeIsScopedToWorkspaceAndSession() throws {
+        let suite = "terminal-mode-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = StubCore().client()
+        func model(_ scope: String) -> CliAgentsModel {
+            CliAgentsModel(client: { client }, defaults: defaults, cacheScope: { scope })
+        }
+        let key = "d1:claude:s1"
+        model("a").setPreferredTerminalMode(.observe, for: key)
+        XCTAssertEqual(model("a").preferredTerminalMode(for: key), .observe)
+        XCTAssertEqual(model("b").preferredTerminalMode(for: key), .control)
+    }
+
     func testSnapshotThenPushedList() async {
         let r = await rig { _ in .json(["devices": [["id": "d1", "name": "办公室", "online": true]], "sessions": [cliSessionJSON()], "requests": []]) }
         await eventually { r.model.loaded }
@@ -536,6 +584,54 @@ final class CliAgentsModelTests: XCTestCase {
         await eventually { r.model.sessions.map(\.key) == ["d1:claude:s3"] }
         XCTAssertEqual(r.model.groups.first?.folders.first?.sessions.first?.state, .running)
         r.model.stop()
+    }
+
+    func testFailedSteerRefreshesThePendingEntry() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        r.model.openSession(key)
+        await eventually { r.socket.sentTypes().contains("sub.session") }
+        r.socket.push(["type": "queue", "queue": ["sessionKey": key, "paused": false, "entries": [
+            ["id": "q1", "version": 1, "text": "check", "status": "pending"]
+        ]]])
+        await eventually { r.model.queues[key]?.entries.count == 1 }
+        let entry = try XCTUnwrap(r.model.queues[key]?.entries.first)
+        r.core.handle { request in
+            if request.path == "/api/cli-agents/queue/steer" { return .json(["error": "offline"], status: 503) }
+            return .json(["queue": ["sessionKey": key, "paused": false, "entries": [
+                ["id": "q1", "version": 3, "text": "check", "status": "pending"]
+            ]]])
+        }
+        do {
+            _ = try await r.model.steerQueued(entry, in: key, questionId: nil, interruptWaiting: false)
+            XCTFail("Expected the failed steer to be reported")
+        } catch {}
+        await eventually { r.model.queues[key]?.entries.first?.version == 3 }
+        XCTAssertEqual(r.model.queues[key]?.entries.first?.status, "pending")
+    }
+
+    func testUncertainQueueWithdrawalDoesNotLeaveADeliveredBubble() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        r.model.openSession(key)
+        await eventually { r.socket.sentTypes().contains("sub.session") }
+        func push(_ entries: [[String: Any]]) {
+            r.socket.push(["type": "queue", "queue": ["sessionKey": key, "entries": entries, "paused": false]])
+        }
+        let local: [String: Any] = ["id": "local", "version": 3, "text": "one", "delivery": "queue", "status": "uncertain"]
+        let remote: [String: Any] = ["id": "remote", "version": 3, "text": "two", "delivery": "queue", "status": "uncertain"]
+        push([local, remote])
+        await eventually { r.model.queueAnchors[key]?.count == 2 }
+        push([local])
+        await eventually { r.model.queues[key]?.entries.count == 1 }
+        XCTAssertNil(r.model.queueAnchors[key]?["remote"])
+        let entry = try XCTUnwrap(r.model.queues[key]?.entries.first)
+        r.core.handle { _ in .json([:]) }
+        try await r.model.withdrawQueued(entry, in: key)
+        XCTAssertNil(r.model.queueAnchors[key]?["local"])
+        XCTAssertEqual(r.model.queues[key]?.entries, [])
     }
 
     func testQuickReturnReusesStreamAndMemoryDoesNotSuppressFallback() async {
@@ -943,6 +1039,48 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.stop()
     }
 
+    func testMobileNotificationsRequireAnExplicitRoot() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        var unknown = cliSessionJSON("d1:claude:unknown")
+        unknown.removeValue(forKey: "mobileNotify")
+        var worker = cliSessionJSON("d1:claude:worker")
+        worker["mobileNotify"] = false
+        var fork = cliSessionJSON("d1:claude:fork")
+        fork["forkOf"] = "s1"
+        var side = cliSessionJSON("d1:claude:side")
+        side["sideOf"] = "s1"
+        r.socket.push(listMessage([cliSessionJSON(), unknown, worker, fork, side]))
+        await eventually { r.model.sessions.count == 5 }
+        XCTAssertNotNil(r.model.mobileRoot("d1:claude:s1"))
+        for id in ["unknown", "worker", "fork", "side"] {
+            XCTAssertNil(r.model.mobileRoot("d1:claude:" + id))
+        }
+    }
+
+    #if os(iOS)
+    func testNotificationsNeverFallBackToTheRawSessionTitle() async {
+        let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "running")], "requests": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.sessions.count == 1 }
+        r.model.setNotifications(true)
+        r.model.isForeground = { false }
+        let key = "d1:claude:s1"
+        var view = CliAttentionView(key: key, phase: .working, rank: 30, counted: false, since: 1)
+        view.mobileTitle = "安全标题"
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 0, unread: 0)))
+        var waiting = cliSession(state: .waiting)
+        waiting.mobileNotify = true
+        r.model.handle(.message(.list(devices: [], sessions: [waiting])))
+        let request = cliRequest(expires: CliAgentsModel.currentMs() + 60_000)
+        r.model.handle(.message(.requests(key: key, requests: [request])))
+        view.phase = .asked
+        view.mobileTitle = nil
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 0, unread: 0)))
+        XCTAssertEqual(r.notes.sent.map { $0.title }, ["安全标题", "Agent 会话", "Agent 会话"])
+    }
+    #endif
+
     func testNotificationsOnlyWhenAwayAndNew() async {
         // the first look (the snapshot) is silent, even for a session that is already waiting
         let r = await rig { _ in .json(["devices": [["id": "d1", "name": "办公室", "online": true]],
@@ -955,14 +1093,28 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertTrue(r.notes.sent.isEmpty, "a session that was already waiting is not new")
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON(state: "waiting")], "removes": []])
         await eventually { r.notes.sent.count == 1 }
-        XCTAssertEqual(r.notes.sent[0].title, "修复登录"); XCTAssertEqual(r.notes.sent[0].body, "等你处理"); XCTAssertEqual(r.notes.sent[0].key, "d1:claude:s1")
+        #if os(iOS)
+        XCTAssertEqual(r.notes.sent[0].title, "Agent 会话")
+        XCTAssertEqual(r.notes.sent[0].body, "需要你确认一下")
+        #else
+        XCTAssertEqual(r.notes.sent[0].title, "修复登录")
+        XCTAssertEqual(r.notes.sent[0].body, "等你处理")
+        #endif
+        XCTAssertEqual(r.notes.sent[0].key, "d1:claude:s1")
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON(state: "waiting")], "removes": []])
         try? await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(r.notes.sent.count, 1, "still waiting is not new")
-        let request: [String: Any] = ["id": "r1", "key": "d1:claude:s1", "kind": "permission", "tool": "Bash", "summary": "rm -rf build", "createdAt": 1, "expiresAt": CliAgentsModel.currentMs() + 60_000]
+        let request: [String: Any] = ["id": "r1", "key": "d1:claude:s1", "kind": "permission", "tool": "Bash", "summary": "rm -rf build",
+                                      "mobileTitle": "安全标题", "mobilePreview": "需要清理构建目录", "createdAt": 1, "expiresAt": CliAgentsModel.currentMs() + 60_000]
         r.socket.push(["type": "requests", "key": "d1:claude:s1", "requests": [request]])
         await eventually { r.notes.sent.count == 2 }
+        #if os(iOS)
+        XCTAssertEqual(r.notes.sent[1].title, "安全标题")
+        XCTAssertEqual(r.notes.sent[1].body, "需要清理构建目录")
+        #else
+        XCTAssertEqual(r.notes.sent[1].title, "修复登录")
         XCTAssertEqual(r.notes.sent[1].body, "Bash rm -rf build")
+        #endif
         r.model.isForeground = { true }
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON("d1:claude:w", state: "idle")], "removes": []])
         await eventually { r.model.sessions.contains { $0.key == "d1:claude:w" && $0.state == .idle } }
@@ -983,5 +1135,30 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertTrue(CliAgentsModel(client: { client }, defaults: defaults).notificationsOn)
         model.select(nil)
         XCTAssertNil(CliAgentsModel(client: { client }, defaults: defaults).selectedKey)
+    }
+
+    func testAutomationPauseSyncsFromSummaryAndToggle() async throws {
+        let r = await rig { _ in
+            .json(["devices": [], "sessions": [], "requests": [], "paused": false])
+        }
+        r.core.handle { req in
+            switch (req.method, req.path) {
+            case ("GET", "/api/cli-agents"):
+                return .json(["devices": [], "sessions": [], "requests": [], "paused": false])
+            case ("PUT", "/api/cli-agents/pause"):
+                let paused = (req.json["paused"] as? Bool) ?? false
+                return .json(["paused": paused])
+            default:
+                return .json(["items": [], "more": false, "requests": []])
+            }
+        }
+        XCTAssertFalse(r.model.automationPaused)
+        r.socket.push(["type": "summary", "waiting": 0, "running": 0, "paused": true])
+        await eventually { r.model.automationPaused }
+        try await r.model.setAutomationPaused(false)
+        XCTAssertFalse(r.model.automationPaused)
+        XCTAssertEqual(r.core.recorded("/api/cli-agents/pause").last?.json["paused"] as? Bool, false)
+        r.model.stop()
+        XCTAssertFalse(r.model.automationPaused)
     }
 }

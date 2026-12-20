@@ -5,8 +5,12 @@ import SwiftUI
 struct ComposerTextEditor: NSViewRepresentable {
     @Binding var text: String
     var focused: FocusState<Bool>.Binding
+    /// Editor font passed in by the host so this file stays standalone for `ComposerTextEditorChecks`.
+    var font: NSFont = .systemFont(ofSize: 14)
     /// Called with a picture pasted from the clipboard (PNG bytes and a file name).
     var onPasteImage: (Data, String) -> Void = { _, _ in }
+    /// Called with a long plain-text paste (> 200 chars). Returning true consumes the paste without mutating the editor.
+    var onPasteLongText: (String) -> Bool = { _ in false }
     /// Called with the height of the laid-out text, so the composer can grow with wrapped and multi-line text.
     var onContentHeight: (CGFloat) -> Void = { _ in }
     /// Called whenever IME marked-text composition starts or finishes, so placeholders hide only during active IME input.
@@ -22,7 +26,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         editor.isRichText = false
         editor.drawsBackground = false
         editor.focusRingType = .none
-        editor.font = .systemFont(ofSize: 14)
+        editor.font = font
         editor.textColor = .labelColor
         editor.isVerticallyResizable = true
         editor.isHorizontallyResizable = false
@@ -38,8 +42,10 @@ struct ComposerTextEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let editor = scroll.documentView as? ComposerNSTextView else { return }
+        if editor.font != font { editor.font = font }
         editor.onKey = onKey
         editor.onPasteImage = onPasteImage
+        editor.onPasteLongText = onPasteLongText
         editor.onContentHeight = onContentHeight
         editor.onComposing = onComposing
         editor.onFocus = { focused.wrappedValue = $0 }
@@ -71,6 +77,7 @@ final class ComposerNSTextView: NSTextView {
     var onKey: (UInt16) -> Bool = { _ in false }
     var onFocus: (Bool) -> Void = { _ in }
     var onPasteImage: (Data, String) -> Void = { _, _ in }
+    var onPasteLongText: (String) -> Bool = { _ in false }
     var onContentHeight: (CGFloat) -> Void = { _ in }
     var onComposing: (Bool) -> Void = { _ in }
     private var reportedHeight: CGFloat = -1
@@ -101,10 +108,14 @@ final class ComposerNSTextView: NSTextView {
             for url in media { if let data = try? Data(contentsOf: url) { onPasteImage(data, url.lastPathComponent) } }
             return
         }
-        if files.isEmpty, board.availableType(from: [.png, .tiff]) != nil, let image = NSImage(pasteboard: board),
+        let hasNonEmptyText = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if files.isEmpty, !hasNonEmptyText, board.availableType(from: [.png, .tiff]) != nil, let image = NSImage(pasteboard: board),
            let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
             let stamp = Date().formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
             onPasteImage(png, "粘贴的图片 \(stamp.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")).png")
+            return
+        }
+        if files.isEmpty, let text = board.string(forType: .string), text.count > 200, onPasteLongText(text) {
             return
         }
         super.paste(sender)

@@ -10,7 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, summarizeUserMessage, type CliLiveIn, type CliSessionState } from "../../../shared/cli-agents.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
-import { claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
+import { revisedUserText } from "./regeneration.ts";
+import { claudeCacheHitRate, claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
 import { isPidAlive, processStartTimes, sameProcessStart, type ProcessStartOptions } from "./liveness.ts";
@@ -230,6 +231,8 @@ export interface ClaudeHistoryEntry {
   agentName?: string;
   /** first user text, whitespace collapsed, at most 60 characters */
   firstUser?: string;
+  /** epoch ms of the first record that has a timestamp */
+  firstTimestamp?: number;
   /** epoch ms of the last record that has a timestamp */
   lastTimestamp?: number;
   /** epoch ms the transcript file was created (mtime where the file system has no birth time) */
@@ -238,6 +241,7 @@ export interface ClaudeHistoryEntry {
   forkedFrom?: string;
   /** tokens the last main-thread request carried */
   contextUsed?: number;
+  cacheHitRate?: number;
   /** true when read from `<configDir>/archived-projects/` */
   archived?: boolean;
 }
@@ -277,6 +281,7 @@ export interface ScanHistoryOptions {
   cache?: HistoryCache;
   maxSessions?: number;
   historyDays?: number;
+  onError?: (error: unknown) => void;
 }
 
 /** Transcripts under `projects/*` (and archived transcripts under `archived-projects/*`),
@@ -299,7 +304,8 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
     let dirs: string[];
     try {
       dirs = (await readdir(rootDir, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => path.join(rootDir, d.name));
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") options.onError?.(error);
       return;
     }
     for (let i = 0; i < dirs.length; i += 16) {
@@ -308,7 +314,8 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
           let names: string[];
           try {
             names = await readdir(dir);
-          } catch {
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") options.onError?.(error);
             return;
           }
           for (const name of names) {
@@ -320,7 +327,8 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
             let info;
             try {
               info = await stat(file);
-            } catch {
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") options.onError?.(error);
               continue;
             }
             if (!info.isFile()) continue;
@@ -341,8 +349,12 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
     if (cached && cached.size === f.size && cached.mtimeMs === f.mtimeMs) {
       return cached.entry ? { ...cached.entry, ...(f.archived ? { archived: true } : {}) } : null;
     }
-    const entry = await parseTranscriptEdges(f.file, f.sessionId, f.size, f.mtimeMs, f.bornMs);
-    cache.set(f.file, { size: f.size, mtimeMs: f.mtimeMs, entry });
+    let failed = false;
+    const entry = await parseTranscriptEdges(f.file, f.sessionId, f.size, f.mtimeMs, f.bornMs, (error) => {
+      failed = true;
+      options.onError?.(error);
+    });
+    if (!failed) cache.set(f.file, { size: f.size, mtimeMs: f.mtimeMs, entry });
     return entry ? { ...entry, ...(f.archived ? { archived: true } : {}) } : null;
   };
   // Newest first, until `max` sessions that count: sidechain and SDK transcripts
@@ -412,7 +424,7 @@ function userText(record: Rec): string | undefined {
   }
   const kept = parts.filter((p) => p.trim() !== "" && !NOISE.test(p));
   if (kept.length === 0) return undefined;
-  return summarizeUserMessage(stripLocalCliMediaHints(kept.join("\n"))) || undefined;
+  return summarizeUserMessage(stripLocalCliMediaHints(revisedUserText(kept.join("\n")))) || undefined;
 }
 
 function shortTitle(raw: string): string {
@@ -457,6 +469,7 @@ export async function parseTranscriptEdges(
   size: number,
   mtimeMs: number,
   bornMs: number = mtimeMs,
+  onError?: (error: unknown) => void,
 ): Promise<ClaudeHistoryEntry | null> {
   let head: Rec[] = [];
   let tail: Rec[] = [];
@@ -480,6 +493,10 @@ export async function parseTranscriptEdges(
         if (typeof parent === "string" && parent !== sessionId && isCliNativeId(parent)) entry.forkedFrom = parent;
       }
       if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (entry.firstTimestamp === undefined && typeof rec.timestamp === "string") {
+        const ts = Date.parse(rec.timestamp);
+        if (Number.isFinite(ts) && ts > 0) entry.firstTimestamp = ts;
+      }
       if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
       if (!entry.entrypoint && text(rec.entrypoint)) entry.entrypoint = text(rec.entrypoint);
       if (!entry.version && text(rec.version)) entry.version = text(rec.version);
@@ -491,6 +508,12 @@ export async function parseTranscriptEdges(
     }
     let lastTs: number | undefined;
     let compacted = false;
+    const captureUsage = (usage: unknown) => {
+      const used = claudeUsed(usage);
+      if (!used) return;
+      entry.contextUsed = used;
+      entry.cacheHitRate = claudeCacheHitRate(usage);
+    };
     for (const rec of tail) {
       if (text(rec.entrypoint)) entry.lastEntrypoint = text(rec.entrypoint);
       if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
@@ -499,18 +522,21 @@ export async function parseTranscriptEdges(
       else if (rec.type === "system" && rec.subtype === "compact_boundary" && rec.isSidechain !== true) {
         compacted = true;
         entry.contextUsed = claudeCompactUsage(rec.compactMetadata).after || undefined;
-      } else if (rec.type === "assistant") {
+        entry.cacheHitRate = undefined;
+      } else if (rec.type === "assistant" && rec.isSidechain !== true) {
         const model = text(asRec(rec.message)?.model);
         if (model && model !== "<synthetic>") entry.model = model;
-        // a subagent's request counts against its own context, not the session's
-        const used = rec.isSidechain === true ? 0 : claudeUsed(asRec(rec.message)?.usage);
-        if (used) entry.contextUsed = used;
+        captureUsage(asRec(rec.message)?.usage);
       }
       if (typeof rec.timestamp === "string") {
         const ts = Date.parse(rec.timestamp);
         if (Number.isFinite(ts)) lastTs = ts;
       }
       if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (entry.firstTimestamp === undefined && typeof rec.timestamp === "string") {
+        const ts = Date.parse(rec.timestamp);
+        if (Number.isFinite(ts) && ts > 0) entry.firstTimestamp = ts;
+      }
       if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
     }
     // Large trailing attachment/system records can push the latest assistant record past EDGE_BYTES.
@@ -538,15 +564,12 @@ export async function parseTranscriptEdges(
             compacted = true;
             entry.contextUsed = claudeCompactUsage(rec.compactMetadata).after || undefined;
           }
-          if (rec.type !== "assistant") continue;
+          if (rec.type !== "assistant" || rec.isSidechain === true) continue;
           if (!entry.model) {
             const model = text(asRec(rec.message)?.model);
             if (model && model !== "<synthetic>") entry.model = model;
           }
-          if (!entry.contextUsed && !compacted && rec.isSidechain !== true) {
-            const used = claudeUsed(asRec(rec.message)?.usage);
-            if (used) entry.contextUsed = used;
-          }
+          if (!entry.contextUsed && !compacted) captureUsage(asRec(rec.message)?.usage);
           if (entry.contextUsed && entry.model) break;
         }
         cursor = nextFrom;
@@ -555,7 +578,8 @@ export async function parseTranscriptEdges(
     if (lastTs !== undefined) entry.lastTimestamp = lastTs;
     if (isClaudeOneShot(entry)) return null;
     return entry;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
     return null;
   } finally {
     await handle?.close().catch(() => {});
@@ -686,6 +710,8 @@ function row(
     transcript: entry?.transcript ?? "",
   };
   if (archived) result.archived = true;
+  const created = entry?.firstTimestamp ?? entry?.bornMs;
+  if (created !== undefined && created > 0) result.createdAt = Math.round(created);
   if (entry?.gitBranch) result.gitBranch = clipUnits(entry.gitBranch, CLI_LIMITS.gitBranch);
   if (live?.waitingFor) result.waitingFor = live.waitingFor;
   if (live?.liveIn) result.liveIn = live.liveIn;
@@ -695,7 +721,13 @@ function row(
     result.route = { via: "inbox", configDir: rawConfigDir, pid: live.pid, socketPath: live.messagingSocketPath, sessionId };
   }
   if (entry?.model) result.model = clipUnits(entry.model, CLI_LIMITS.model);
-  if (entry?.contextUsed) result.context = { used: entry.contextUsed, window: claudeWindow(rawConfigDir, entry.model, entry.contextUsed, process.env, sidebar?.model) };
+  if (entry?.contextUsed) {
+    result.context = {
+      used: entry.contextUsed,
+      window: claudeWindow(rawConfigDir, entry.model, entry.contextUsed, process.env, sidebar?.model),
+      ...(entry.cacheHitRate !== undefined ? { cacheHitRate: entry.cacheHitRate } : {}),
+    };
+  }
   const version = live?.version ?? entry?.version;
   if (version) result.cliVersion = clipUnits(version, CLI_LIMITS.cliVersion);
   return result;
@@ -717,13 +749,20 @@ async function findClaudeTranscripts(rootDir: string, sessionId: string): Promis
   let dirs: string[];
   try {
     dirs = (await readdir(rootDir, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch {
-    return matches;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return matches;
+    throw error;
   }
   for (const projectDir of dirs) {
     const file = path.join(rootDir, projectDir, `${sessionId}.jsonl`);
-    const info = await stat(file).catch(() => null);
-    if (info?.isFile()) {
+    let info;
+    try {
+      info = await stat(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      throw error;
+    }
+    if (info.isFile()) {
       matches.push({ projectDir, file, subdir: path.join(rootDir, projectDir, sessionId) });
     }
   }

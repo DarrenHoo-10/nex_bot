@@ -1,8 +1,9 @@
+import { apnsFromEnvironment } from "./apns.ts";
 import { OssAttachmentObjects } from './attachment-objects.ts';
 import { gmailFromEnvironment } from './gmail-provider.ts';
 import { githubFromEnvironment } from './github-provider.ts';
 import { OssReleaseMirror } from './client-updates.ts';
-import { retrievalDefaultsFromEnvironment } from './retrieval-config.ts';
+import { retrievalDefaultsFromEnvironment } from './retrieval-env.ts';
 import { randomBytes } from "node:crypto";
 import { openSync, closeSync, readFileSync, writeFileSync, mkdirSync, existsSync, lstatSync, unlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
@@ -24,6 +25,21 @@ export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.
     if (realpathSync(path.dirname(dir)) !== realpathSync(os.tmpdir()) || !path.basename(dir).startsWith("nex-service-fixture-") || !fixtureOrigin) throw new Error("测试身份只能用于明确创建的临时服务目录");
   } else if (env.NEX_IDENTITY_FIXTURE_URL) throw new Error("生产后端不能覆盖内置用户中心");
   return { command, dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
+}
+/** Shared with the user center (USER_SERVICE_NEXBOT_CORE_SECRET there); signs client addresses and enables phone login. */
+export function userServiceSecretFromEnvironment(env = process.env) {
+  const raw = env.NEX_CORE_USER_SERVICE_SECRET?.trim();
+  if (!raw) return undefined;
+  if (!/^(?:[0-9a-f]{2}){32,}$/i.test(raw)) throw new Error("NEX_CORE_USER_SERVICE_SECRET 必须是至少 32 字节的十六进制密钥");
+  return Buffer.from(raw, "hex");
+}
+/** Upper bound on account workspaces; unset means no limit. */
+export function maxWorkspacesFromEnvironment(env = process.env) {
+  const raw = env.NEX_CORE_MAX_WORKSPACES?.trim();
+  if (!raw) return undefined;
+  const value = Number(raw);
+  if (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) throw new Error("NEX_CORE_MAX_WORKSPACES 必须是正整数");
+  return value;
 }
 export function serviceVault(dir: string, supplied = process.env.NEX_CORE_VAULT_KEY): Buffer {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -77,6 +93,8 @@ async function initialCredentials(jsonInput: boolean) {
 }
 export async function runService(options: ServiceOptions) {
   const key = serviceVault(options.dir), release = serviceLock(options.dir);
+  const apns = options.command === "start" ? apnsFromEnvironment() : undefined;
+  if (options.command === "start" && !apns) process.stderr.write("APNs 未启用（配置缺失或无效）\n");
   let app: Awaited<ReturnType<typeof createPersonalApp>> | undefined;
   let stopping = false;
   let finish!: () => void;
@@ -91,7 +109,7 @@ export async function runService(options: ServiceOptions) {
       ? (await import(new URL("./workspaces" + extension, import.meta.url).href) as typeof import("./workspaces.ts")).createWorkspaceService
       : (await import(new URL("./index" + extension, import.meta.url).href) as { createPersonalApp: typeof createPersonalApp }).createPersonalApp;
     const resources = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    app = await start({ retrieval: retrievalDefaultsFromEnvironment(), gmail: gmailFromEnvironment(), github: githubFromEnvironment(), attachmentObjects: OssAttachmentObjects.fromEnvironment(), releaseMirror: OssReleaseMirror.fromEnvironment(), dir: options.dir, key, token: randomBytes(32).toString("base64url"), strictPort: true, host: options.command === "init" ? "127.0.0.1" : options.host, port: options.command === "init" ? 0 : options.port,
+    app = await start({ apns, userServiceSecret: userServiceSecretFromEnvironment(), maxWorkspaces: maxWorkspacesFromEnvironment(), retrieval: retrievalDefaultsFromEnvironment(), gmail: gmailFromEnvironment(), github: githubFromEnvironment(), attachmentObjects: OssAttachmentObjects.fromEnvironment(), releaseMirror: OssReleaseMirror.fromEnvironment(), dir: options.dir, key, token: randomBytes(32).toString("base64url"), strictPort: true, host: options.command === "init" ? "127.0.0.1" : options.host, port: options.command === "init" ? 0 : options.port,
       publicOrigin: options.command === "init" ? undefined : options.publicOrigin, trustProxy: options.command === "init" ? false : options.trustProxy, uiDir: path.join(resources, "ui"), ...(options.fixtureOrigin ? { identity: { fixtureOrigin: options.fixtureOrigin } } : {}) });
     if (stopping) return;
     if (options.command === "init") {
@@ -114,6 +132,7 @@ export async function runService(options: ServiceOptions) {
     process.off("SIGINT", stop); process.off("SIGTERM", stop); process.off("message", onMessage);
     try { if (app) await app.close(); }
     finally {
+      apns?.close();
       const file = path.join(options.dir, "service.json");
       if (existsSync(file) && JSON.parse(readFileSync(file, "utf8")).pid === process.pid) writeFileSync(file, JSON.stringify({ type: "stopped", pid: process.pid }), { mode: 0o600 });
       release();

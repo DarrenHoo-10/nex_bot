@@ -1,7 +1,8 @@
 import {useContext,useEffect,useMemo,useRef,useState} from "react";
-import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
-import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
-import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
+import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,KeyRound,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
+import type {CliAccountView,CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
+import {AGENT_LABEL,folderLabel,samePath,worktreeName} from "./session-model";
+import { terminalLabels } from "./terminal-i18n";
 import { sessionActivity, type ActivityEntry } from "../../../shared/cli-session-activity";
 import {useReview} from "./WorkbenchReview";
 import type { SavedSessionSummary } from "../../../shared/cli-timeline";
@@ -10,8 +11,20 @@ import type { CliStream } from "./stream";
 import { CliApiError, fetchSessionActivity, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
 import { parseFileRef, resolveFileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext } from "./file-open";
+import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
-interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;worktreeName?:string;source?:string;error?:string;project?:string}
+const GIT_REFRESH_MS = 10_000;
+
+function BranchName({name}: {name: string}) {
+  const [expanded, setExpanded] = useState(false);
+  const chars = Array.from(name);
+  const split = Math.max(Math.ceil(chars.length / 2), chars.length - 8);
+  return <button type="button" className="na-info-branch" title={name} aria-label={name} aria-expanded={expanded}
+    onClick={() => setExpanded(value => !value)}>
+    {expanded ? name : <><span>{chars.slice(0, split).join("")}</span><span>{chars.slice(split).join("")}</span></>}
+  </button>;
+}
+
 function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:ActivityEntry[];icon:typeof Activity;compact?:boolean}) {
   if (!entries.length) return null;
   return <details className="na-activity-group" data-compact={compact || undefined} open={title==="待办" || undefined}>
@@ -20,9 +33,10 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
       {entry.state==="已完成"?<CheckCircle2 size={13}/>:<Circle size={12}/>}<span title={compact ? entry.title : undefined}>{entry.title}</span><small>{entry.state}</small></li>)}</ul>
   </details>;
 }
-export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
+export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream,accounts,activeAccountId,onOpenAccountSwitch}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void;accounts?:readonly CliAccountView[];activeAccountId?:string;onOpenAccountSwitch?:()=>void}){
   const review=useReview(), checkout=review?.checkouts?.[session.cwd], openFile=useContext(CliFileOpenContext);
-  const [git,setGit]=useState<GitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
+  const deviceOnline = device?.online ?? session.online;
+  const [git,setGit]=useState<CliGitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
   const [saved,setSaved] = useState<{key:string; summary?:SavedSessionSummary}>();
   const [settingsRevision,setSettingsRevision] = useState(0);
   useEffect(() => {
@@ -97,31 +111,56 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
     if (open && session.online && remote?.key === session.key) return remote.activity;
     return { todos: [], agents: [], jobs: [] };
   }, [open, compact, remote, items, session.key, session.state, session.online]);
-  useEffect(()=>{
-    if(!open)return;
-    const controller=new AbortController();
-    setError("");setReading(true);
-    (async()=>{
-      try{
-        // the isolated preview asks its fixture; production asks the device
-        // that owns the repository, through the Core `git` route
-        const result:CliGitInfo&GitInfo = review?.gitInspector&&checkout
-          ? await (async()=>{
-              const response=await fetch("/__review/git?key="+encodeURIComponent(session.key),{signal:controller.signal});
-              if(!response.ok)throw Error("Git 状态读取失败");
-              return await response.json();
-            })()
-          : await fetchGit(session.key);
-        if(controller.signal.aborted)return;
-        setGit(result.source==="none"||result.source==="failed" ? null : result);
-        if(result.source==="none")setError("当前目录没有 Git 信息");
-        else if(result.source==="failed")setError(result.error||"Git 状态读取失败");
-        else setError("");
-      }catch{if(!controller.signal.aborted){setGit(null);setError("Git 状态读取失败")}}
-      finally{if(!controller.signal.aborted)setReading(false)}
-    })();
-    return ()=>controller.abort();
-  },[open,refresh,review?.gitInspector,session.key,checkout?.worktree]);
+  const previewGit = !!(review?.gitInspector && checkout);
+  useEffect(() => {
+    if (!open || !deviceOnline) {
+      setGit(null);
+      setError("");
+      setReading(false);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout>;
+    let current: AbortController | undefined;
+    const stop = () => {
+      clearTimeout(timer);
+      current?.abort();
+    };
+    const load = async () => {
+      stop();
+      if (document.visibilityState === "hidden") return;
+      current = new AbortController();
+      const { signal } = current;
+      setReading(true);
+      try {
+        let result: CliGitInfo;
+        if (previewGit) {
+          const response = await fetch("/__review/git?key=" + encodeURIComponent(session.key), { signal });
+          if (!response.ok) throw new Error("Git 状态读取失败");
+          result = await response.json();
+        } else {
+          result = await fetchGit(session.key, signal);
+        }
+        if (signal.aborted) return;
+        setGit(result.source === "none" || result.source === "failed" ? null : result);
+        setError(result.source === "none" ? "当前目录没有 Git 信息" : result.source === "failed" ? result.error || "Git 状态读取失败" : "");
+      } catch {
+        if (signal.aborted) return;
+        setGit(null);
+        setError("Git 状态读取失败");
+      } finally {
+        if (!signal.aborted) {
+          setReading(false);
+          timer = setTimeout(load, GIT_REFRESH_MS);
+        }
+      }
+    };
+    void load();
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      document.removeEventListener("visibilitychange", load);
+      stop();
+    };
+  }, [open, deviceOnline, refresh, previewGit, session.key, session.cwd, checkout?.worktree]);
   const branch=git?.branch || checkout?.branch || session.gitBranch?.trim();
   // the device's own answer first; otherwise what the path and the reported branch tell
   const linked=worktreeName(session.cwd);
@@ -136,12 +175,12 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
     : checkout ? (checkout.worktree===checkout.project?"主工作树":folderLabel(checkout.worktree))
     : linked ?? (branch ? "主工作树" : "");
   const deviceName = device?.name?.trim() || session.deviceId;
-  const deviceOnline = device ? device.online : session.online;
+  const labels = terminalLabels();
   return <aside className="na-info" aria-label="工作区信息">
     {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}
     <section className="na-info-card" aria-label="会话概览">
       <header><GitBranch size={15}/><strong>Git 工作区</strong><small>{AGENT_LABEL[session.engine]}</small>
-        {open && <button disabled={reading} aria-busy={reading} aria-label="刷新 Git 状态" title={reading?"正在读取…":"刷新 Git 状态"} onClick={()=>setRefresh(v=>v+1)}><RefreshCw className={reading?"na-busy-icon":undefined} size={14}/></button>}</header>
+        {open && <button disabled={reading || !deviceOnline} aria-busy={reading} aria-label="刷新 Git 状态" title={reading?"正在读取…":"刷新 Git 状态"} onClick={()=>setRefresh(v=>v+1)}><RefreshCw className={reading?"na-busy-icon":undefined} size={14}/></button>}</header>
       <div className="na-info-row">
         <Monitor size={15}/>
         <span>设备</span>
@@ -151,9 +190,28 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
         </div>
         {!deviceOnline ? <small>离线</small> : null}
       </div>
-      <div className="na-info-row"><GitBranch size={15}/><span>分支</span><b>{branch || "—"}</b>{git?.head ? <code>{git.head}</code> : null}</div>
+      {(() => {
+        const list = engineAccounts(accounts ?? device?.accounts, session.engine);
+        if (list.length <= 1) return null;
+        const current = resolveAccount(list, session.engine, activeAccountId ?? session.accountId);
+        return (
+          <div className="na-info-row">
+            <KeyRound size={15}/>
+            <span>账号</span>
+            <b title={current?.name}>{current?.name ?? "默认"}</b>
+            {onOpenAccountSwitch ? (
+              <button type="button" className="na-info-row-btn" onClick={onOpenAccountSwitch}>切换</button>
+            ) : null}
+          </div>
+        );
+      })()}
+      <div className="na-info-row">
+        <GitBranch size={15}/><span>分支</span>
+        {branch && open ? <BranchName key={branch} name={branch}/> : <b>—</b>}
+        {git?.head && <code>{git.head}</code>}
+      </div>
       <div className="na-info-row"><Layers size={15}/><span>工作树</span><b title={git?.worktree || linked || undefined}>{worktree || "—"}</b></div>
-      {git ? <details className="na-diff"><summary><FileDiff size={15}/><span>更改</span><b>{git.files.length} 个文件</b><em>+{git.added}</em><em>−{git.removed}</em></summary>
+      {git?.files ? <details className="na-diff"><summary><FileDiff size={15}/><span>更改</span><b>{git.files.length} 个文件</b>{git.added != null && <em>+{git.added}</em>}{git.removed != null && <em>−{git.removed}</em>}</summary>
         {git.files.length?<ul>{git.files.map(file=>{
           // porcelain names are relative to the worktree; a rename shows its new name
           const ref=openFile?parseFileRef(file.split(" -> ").pop()!.replace(/^"|"$/g,""),{loose:true}):undefined;
@@ -163,7 +221,7 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
       {(activity.todos.length + activity.agents.length + activity.jobs.length > 0) && <div className="na-info-activity"><ActivityGroup title="待办" entries={activity.todos} icon={ListChecks}/>
         <ActivityGroup title="子代理" entries={activity.agents} icon={Network}/><ActivityGroup title="后台任务" entries={activity.jobs} icon={Activity} compact/></div>}
       {onTerminalOpen && <footer>
-        <button disabled={!canAttach(session)} title={canAttach(session)?"连接当前会话的终端":"当前会话没有可连接的终端"} onClick={onTerminalOpen}><SquareTerminal size={15}/>打开远程终端</button>
+        <button type="button" title={labels.open} onClick={onTerminalOpen}><SquareTerminal size={15}/>{labels.open}</button>
       </footer>}
     </section>
   </aside>;

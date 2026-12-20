@@ -2,21 +2,26 @@
 // terminal stream routing. Everything runs against a disposable Core in a temp
 // directory and simulated devices; nothing touches a real account or device.
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
+import { CLI_OSS_MEDIA_TYPE, CLI_OSS_UPLOAD_THRESHOLD } from "../../../shared/cli-oss.ts";
+import { OssAttachmentObjects } from "../attachment-objects.ts";
+import { sealCliFile } from "../cli-oss.ts";
+import { downloadCliFile, downloadCliMedia } from "../cli-agents-node/attachment-download.ts";
 import { CliAgentRoutes } from "./routes.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { CoreStore } from "../store.ts";
 import { CliAgentHub, type CliLink, type StreamSink } from "./hub.ts";
 import { CliTranslation } from "./translation.ts";
+import { flushDeciderLog } from "../../decider/log.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
-import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, type CoreCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, parseCoreCliMessage, type CoreCliMessage } from "../../../shared/cli-agents.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -237,6 +242,25 @@ describe("session list", () => {
     expect(f.app.cliHub.list().devices[0]).toMatchObject({ id: device.id, online: false });
   });
 
+  it("publishes the terminal effort and pushes effort-only changes without assuming high for older executors", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "effort");
+    const key = keyOf(device, "worker");
+    const changes: (string | undefined)[] = [];
+    f.app.cliHub.onList(delta => {
+      for (const row of delta.upserts) if (row.key === key) changes.push(row.effort);
+    });
+    const row = wire("worker", { liveIn: "nexbot", terminal: "t1", model: "cpa/fixture" });
+    device.sessions([{ ...row, effort: "xhigh" }], { full: true });
+    await until(() => changes.length === 1, "worker listed");
+    expect((await f.call("cli-agents")).data.sessions[0]).toMatchObject({ model: "cpa/fixture", effort: "xhigh" });
+    device.sessions([{ ...row, effort: "medium" }]);
+    await until(() => changes.length === 2, "effort changed");
+    device.sessions([row]);
+    await until(() => changes.length === 3, "effort cleared");
+    expect(changes).toEqual(["xhigh", "medium", undefined]);
+  });
+
   it("shows how a session takes messages, follows the device's rows, and forgets it on removal and disconnect", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "via");
@@ -374,12 +398,17 @@ describe("assistant translation", () => {
     const translated = "仅在迁移成功后运行 `pnpm test`。否则，回滚。\n\n```sh\necho secret test command\n```";
     const itemsRoute = `cli-agents/items?key=${encodeURIComponent(key)}`;
     expect((await f.call(itemsRoute)).data.translationEnabled).toBeUndefined();
-    expect((await f.call("cli-agents/translation-settings", { version: 0, selection: { connectionId: minimax, model: "MiniMax-M3.1-Flash" } })).status).toBe(200);
+    expect((await f.call(itemsRoute)).data.translationAuto).toBeUndefined();
+    const savedSettings = await f.call("cli-agents/translation-settings", { version: 0, selection: { connectionId: minimax, model: "MiniMax-M3.1-Flash" } });
+    expect(savedSettings.status).toBe(200);
+    expect(savedSettings.data.auto).toBe(false);
     const page = await f.call(itemsRoute);
     expect(page.data.translationEnabled).toBe(true);
+    expect(page.data.translationAuto).toBe(false);
     device.send({ type: "cli.items", ref: "claude:a", items: [assistant] });
     await until(() => f.app.store.get("SELECT body FROM cli_agent_items WHERE session_key=? AND item_id=?", key, assistant.id), "cached");
     const body = { key, itemId: assistant.id, source };
+    const manualBody = { ...body, manual: true };
     expect((await f.call("cli-agents/translate", body, "bad-token")).status).toBe(401);
     expect((await f.call("cli-agents/translate", body)).data.translation).toBeNull();
     expect(requests).toHaveLength(0);
@@ -387,20 +416,23 @@ describe("assistant translation", () => {
     const ended = { kind: "turn", id: "ended", ts: 1002, phase: "ended" };
     device.send({ type: "cli.items", ref: "claude:a", items: [ended] });
     await until(() => f.app.store.get("SELECT body FROM cli_agent_items WHERE session_key=? AND item_id=?", key, ended.id), "turn ended");
-    const results = await Promise.all([f.call("cli-agents/translate", body), f.call("cli-agents/translate", body)]);
+    // By default automatic translation is gated off; non-manual calls return null without touching the provider.
+    expect((await f.call("cli-agents/translate", body)).data.translation).toBeNull();
+    expect(requests).toHaveLength(0);
+    const results = await Promise.all([f.call("cli-agents/translate", manualBody), f.call("cli-agents/translate", manualBody)]);
     expect(results.map(result => result.data.translation)).toEqual([translated, translated]);
-    expect((await f.call("cli-agents/translate", body)).data.translation).toBe(translated);
+    expect((await f.call("cli-agents/translate", manualBody)).data.translation).toBe(translated);
     expect(requests).toEqual([{
       prompt: "Only run [[NEX_0]] if the migration succeeds. Otherwise, roll back.",
       model: "MiniMax-M3.1-Flash", effort: "low", key: "Bearer minimax-fixture-key", path: "/v1/chat/completions",
     }]);
-    expect((await f.call("cli-agents/translate", { ...body, source: "a spoofed version" })).data.translation).toBeNull();
+    expect((await f.call("cli-agents/translate", { ...manualBody, source: "a spoofed version" })).data.translation).toBeNull();
     expect(requests).toHaveLength(1);
 
     expect((await f.call("cli-agents/translation-settings", {
       version: 1, selection: { connectionId: claude, model: "claude-fixture" },
     })).status).toBe(200);
-    expect((await f.call("cli-agents/translate", body)).data.translation).toBe(translated);
+    expect((await f.call("cli-agents/translate", manualBody)).data.translation).toBe(translated);
     expect(requests.at(-1)).toMatchObject({ model: "claude-fixture", key: "claude-fixture-key", path: "/anthropic/v1/messages" });
     expect(requests).toHaveLength(2);
 
@@ -408,11 +440,11 @@ describe("assistant translation", () => {
     const next = item(3, "Keep `src/cache.ts` as it is.");
     device.send({ type: "cli.items", ref: "claude:a", items: [next, { ...ended, id: "ended2", ts: 1004 }] });
     await until(() => f.app.store.get("SELECT body FROM cli_agent_items WHERE session_key=? AND item_id='ended2'", key), "second turn ended");
-    expect(await f.call("cli-agents/translate", { key, itemId: next.id, source: next.text })).toEqual({ status: 422, data: { error: "翻译失败" } });
+    expect(await f.call("cli-agents/translate", { key, itemId: next.id, source: next.text, manual: true })).toEqual({ status: 422, data: { error: "翻译失败" } });
     expect(requests.at(-1)?.prompt).not.toContain("src/cache.ts");
     expect((await f.call("cli-agents/translation-settings", { version: 2, selection: null })).status).toBe(200);
     expect((await f.call(itemsRoute)).data.translationEnabled).toBe(false);
-    expect((await f.call("cli-agents/translate", body)).data.translation).toBeNull();
+    expect((await f.call("cli-agents/translate", manualBody)).data.translation).toBeNull();
   });
 
   it("judges only eligible prose and keeps the session usable while Jev is pending", async () => {
@@ -426,10 +458,12 @@ describe("assistant translation", () => {
       apiKey: "translation-fixture-key", defaultModel: "fixture-model",
     });
     expect((await f.call("cli-agents/translation-settings", { version: 0, selection: { connectionId, model: "fixture-model" } })).status).toBe(200);
+    vi.stubEnv("NEX_CLI_AUTO_TRANSLATION", "1");
     vi.stubEnv("TYPESAFE_API_KEY", "jev-fixture-key");
     vi.stubEnv("NEX_TRANSLATION_JEV_CORE_ID", String(f.app.store.get("SELECT core_id FROM workspaces")?.core_id));
     vi.stubEnv("NEX_TRANSLATION_JEV_PROXY", "");
     cleanups.push(() => { vi.unstubAllEnvs(); });
+    expect((await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`)).data.translationAuto).toBe(true);
 
     const originalFetch = globalThis.fetch;
     const judgeRequests: Array<{ model: string; state: { paragraphs: Record<string, string> } }> = [];
@@ -449,15 +483,17 @@ describe("assistant translation", () => {
       }
       return originalFetch(input, init);
     });
+    cleanups.push(() => flushDeciderLog(f.app.store.dir));
     cleanups.push(() => { fetch.mockRestore(); });
 
-    const chinese = item(1, "全中文段落。\n\n```sh\necho sensitive fixture\n```");
+    const technical = item(0, "本机检查已结束。\n\n### Hook failed（P1）\n\n已检查 PowerShell 配置。");
+    const chinese = item(1, "全中文段落。\n\n```sh\necho sensitive fixture\n```\n\ngit push origin main");
     const paragraphs = [
       "修复完成。Tests pass. See `src/cache.ts`.", "已修复 React 页面。", "Perhaps a heading",
       "```sh\necho sensitive fixture\n```", "2026-11-25 10:00 private log line", "| internal header |\n| --- |\n| private row |",
     ];
     const mixed = item(2, paragraphs.join("\n\n"));
-    device.send({ type: "cli.items", ref: "claude:a", items: [chinese, mixed] });
+    device.send({ type: "cli.items", ref: "claude:a", items: [technical, chinese, mixed] });
     await until(() => f.app.store.get("SELECT 1 FROM cli_agent_items WHERE session_key=? AND item_id=?", key, mixed.id), "cached original");
     const translate = (reply: typeof mixed) => f.call("cli-agents/translate", { key, itemId: reply.id, source: reply.text });
     expect((await translate(mixed)).data.translation).toBeNull();
@@ -481,7 +517,7 @@ describe("assistant translation", () => {
     expect(Object.keys(judgeRequests[0]!.state.paragraphs)).toHaveLength(3);
     expect(prompts).toHaveLength(0);
     device.onOp = message => message.op === "read"
-      ? { ok: true, result: { items: [chinese, mixed, ended], more: false } }
+      ? { ok: true, result: { items: [technical, chinese, mixed, ended], more: false } }
       : defaultOp(message);
     const page = await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`);
     expect(page.data.items).toContainEqual(expect.objectContaining({ id: mixed.id, text: mixed.text }));
@@ -489,19 +525,58 @@ describe("assistant translation", () => {
     await until(() => f.app.cliHub.session(key)?.state === "idle", "ready for the next turn");
     expect((await f.call("cli-agents/send", { key, text: "Next prompt" })).status).toBe(200);
 
-    respondToJudge[0]!(Response.json({ answers: { p1: { type: "noul", noul: 0.7 }, p2: { type: "noul", noul: 0.1 } } }));
-    expect((await translation).data.translation).toBe([...paragraphs.slice(0, 2), "可能是个标题。", ...paragraphs.slice(3)].join("\n\n"));
+    const score = (noul: number) => ({ type: "noul", noul });
+    respondToJudge[0]!(Response.json({ answers: { message: score(0.94), p1: score(0.7), p2: score(0.1) } }));
+    const fallback = (await translation).data;
+    expect(fallback.translation).toBe([...paragraphs.slice(0, 2), "可能是个标题。", ...paragraphs.slice(3)].join("\n\n"));
+    expect(fallback).toMatchObject({ decidedBy: "rule", decision: "translate", retryAt: expect.any(Number) });
+    expect((await translate(mixed)).data).toEqual(fallback);
+    expect(judgeRequests).toHaveLength(1);
     expect(prompts).toEqual(["Perhaps a heading"]);
+    f.app.store.run("UPDATE cli_agent_translation_verdicts SET retry_at=1 WHERE session_key=? AND item_id=?", key, mixed.id);
     const retry = translate(mixed);
     await until(() => judgeRequests.length === 2, "Jev retry started");
-    respondToJudge[1]!(Response.json({ answers: {
-      p1: { type: "noul", noul: 0.7 }, p2: { type: "noul", noul: 0.1 }, p3: { type: "noul", noul: 0.69 },
-    } }));
-    expect((await retry).data.translation).toBe(["修复完成。测试通过。见 `src/cache.ts`。", ...paragraphs.slice(1)].join("\n\n"));
+    respondToJudge[1]!(Response.json({ answers: { message: score(0.92), p1: score(0.7), p2: score(0.1), p3: score(0.69) } }));
+    const judged = (await retry).data;
+    expect(judged.translation).toBe(["修复完成。测试通过。见 `src/cache.ts`。", ...paragraphs.slice(1)].join("\n\n"));
+    expect(judged).toMatchObject({ decidedBy: "jev", decision: "translate", confidence: 0.92, policyVersion: 2 });
+    expect(judged.retryAt).toBeUndefined();
     expect(prompts).toEqual(["Perhaps a heading", "修复完成。Tests pass. See [[NEX_0]]."]);
+
+    const hash = createHash("sha256").update(technical.text).digest("hex");
+    f.app.store.run(`INSERT INTO cli_agent_translation_verdicts(session_key,item_id,source_hash,verdict,offer_manual,decided_by,updated_at)
+      VALUES(?,?,?,'chinese',0,'rule',1)`, key, technical.id, hash);
+    const skipped = translate(technical);
+    await until(() => judgeRequests.length === 3, "technical message judgment");
+    expect(judgeRequests[2]!.state.paragraphs).toEqual({ p1: "Hook failed（P1）", p2: "已检查 PowerShell 配置。" });
+    respondToJudge[2]!(Response.json({ answers: { message: score(0.02), p1: score(0.95), p2: score(0.01) } }));
+    expect((await skipped).data).toMatchObject({ decision: "skip", decidedBy: "jev", translation: null, offerManual: false });
+    expect(prompts).toHaveLength(2);
+    const fresh = new CliTranslation(f.app.store);
+    expect(fresh.verdictsForItems(key, [{ ...technical, text: mixed.text }])).toEqual({});
+    expect(fresh.saveSettings({ version: 1, selection: { connectionId, model: "fixture-model" } }).version).toBe(2);
+    expect(await fresh.translate(technical.text, { sessionKey: key, itemId: technical.id })).toBeNull();
+    expect(await fresh.translate(mixed.text, { sessionKey: key, itemId: mixed.id })).toBe(judged.translation);
+    expect(prompts[2]).toBe("修复完成。Tests pass. See [[NEX_0]].");
+    expect(judgeRequests).toHaveLength(3);
+
+    let current = true;
+    const stale = fresh.translateDetailed("Please review the changed source.", {
+      sessionKey: key, itemId: technical.id, stillCurrent: () => current,
+    });
+    await until(() => judgeRequests.length === 4, "edited source judgment");
+    current = false;
+    respondToJudge[3]!(Response.json({ answers: { message: score(1), p1: score(1) } }));
+    expect(await stale).toEqual({ translation: null });
+    expect(fresh.verdictsForItems(key, [technical])[technical.id]).toMatchObject({ sourceHash: hash, decision: "skip", decidedBy: "jev" });
+    expect(prompts).toHaveLength(3);
+    device.send({ type: "cli.items", ref: "claude:a", items: [], removeIds: [technical.id] });
+    await until(() => !f.app.cliHub.cachedReply(key, technical.id), "explicitly removed reply");
+    expect(fresh.verdictsForItems(key, [technical])).toEqual({});
   });
 
   it("persists encrypted translations in SQLite and supports streaming settlement and manual trigger", async () => {
+    vi.stubEnv("NEX_CLI_AUTO_TRANSLATION", "1");
     vi.stubEnv("TYPESAFE_API_KEY", "");
     cleanups.push(() => { vi.unstubAllEnvs(); });
     let upstreamCalls = 0;
@@ -583,6 +658,12 @@ describe("assistant translation", () => {
     expect(waitingRes.data.translation).toBe(`中文译文：${waitingReply.text}`);
     expect(upstreamCalls).toBe(4);
 
+    const technical = "已检查。\n\nHook failed";
+    const translator = new CliTranslation(f.app.store);
+    expect(await translator.translate(technical, { manual: true })).toContain("中文译文");
+    expect(await translator.translate(technical)).toBeNull();
+    expect(upstreamCalls).toBe(5);
+
     // Clearing translation settings wipes persisted translations, while persisted verdicts remain for /items.
     expect((await f.call("cli-agents/translation-settings", { version: 1, selection: null })).status).toBe(200);
     expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_translations")?.n ?? 0)).toBe(0);
@@ -599,7 +680,10 @@ describe("assistant translation", () => {
       ? { ok: true, result: { items: [chineseReply], more: false } }
       : defaultOp(message);
     const itemsPage = await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`);
-    expect(itemsPage.data.translationVerdicts?.[chineseReply.id]).toEqual({ verdict: "chinese", offerManual: false, decidedBy: "rule" });
+    expect(itemsPage.data.translationVerdicts?.[chineseReply.id]).toMatchObject({
+      decision: "skip", verdict: "chinese", offerManual: false, decidedBy: "rule", policyVersion: 2,
+      sourceHash: expect.stringMatching(/^[a-f0-9]{64}$/), retryAt: expect.any(Number),
+    });
   });
 });
 
@@ -781,6 +865,23 @@ describe("transcript cache", () => {
 });
 
 describe("operations", () => {
+  it.each([
+    { engine: "claude", features: ["harnesses"], deadlineMs: 120_000 },
+    { engine: "agy", features: ["harnesses", "harnessUpgrade5m"], deadlineMs: 300_000 },
+  ])("sends a single $engine upgrade with a compatible $deadlineMs ms deadline", async ({ engine, features, deadlineMs }) => {
+    const f = await fixture();
+    const device = await connectDevice(f, "upgrade", { cap: { ...CAP, engines: [engine], features } });
+    device.onOp = (message) => message.op === "harness_upgrade"
+      ? { ok: true, result: { engine, ok: true, upgraded: false } }
+      : defaultOp(message);
+
+    const response = await f.call("cli-agents/harnesses/upgrade", { deviceId: device.id, engine });
+    expect(response).toMatchObject({ status: 200, data: { engine, ok: true, upgraded: false } });
+    const upgrades = device.ops("harness_upgrade");
+    expect(upgrades).toHaveLength(1);
+    expect(parseCoreCliMessage(upgrades[0])).toMatchObject({ args: { engine }, deadlineMs });
+  });
+
   it("returns the device result and maps a device error to its code", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "ops");
@@ -1331,7 +1432,7 @@ describe("summary", () => {
     const send = (seq: number, upserts: unknown[], full = false) => hub.fromDevice("dev1", { type: "cli.sessions", full, upserts, removes: [], seq });
 
     send(1, [wire("a", { state: "running" }), wire("b")], true);
-    expect(hub.summary()).toEqual({ waiting: 0, running: 1 });
+    expect(hub.summary()).toEqual({ waiting: 0, running: 1, paused: false });
     expect(changes()).toBe(base + 1);
 
     // A busy session rewriting its title or activity time is not a count change.
@@ -1340,12 +1441,12 @@ describe("summary", () => {
     expect(changes()).toBe(base + 1);
 
     send(4, [wire("a", { state: "waiting", waitingFor: "approval" })]);
-    expect(hub.summary()).toEqual({ waiting: 1, running: 0 });
+    expect(hub.summary()).toEqual({ waiting: 1, running: 0, paused: false });
     expect(changes()).toBe(base + 2);
 
     // Hidden sessions drop out of the counts.
     expect(hub.hide("dev1:claude:a", true)).toBe(true);
-    expect(hub.summary()).toEqual({ waiting: 0, running: 0 });
+    expect(hub.summary()).toEqual({ waiting: 0, running: 0, paused: false });
     expect(changes()).toBe(base + 3);
 
     // idle -> idle-like state changes that keep the counts do not fire either.
@@ -1355,7 +1456,7 @@ describe("summary", () => {
     hub.hide("dev1:claude:a", false);
     expect(changes()).toBe(base + 4);
     hub.deviceOffline("dev1");
-    expect(hub.summary()).toEqual({ waiting: 0, running: 0 });
+    expect(hub.summary()).toEqual({ waiting: 0, running: 0, paused: false });
     expect(changes()).toBe(base + 5);
   });
 
@@ -1372,6 +1473,116 @@ describe("summary", () => {
 
 describe("search, launch options and attachments", () => {
   const FULL = { ...CAP, features: ["search", "launchOptions", "attach"] };
+
+  function directFixture(f: Fixture) {
+    const objects = new Map<string, Buffer>();
+    const reads: string[] = [];
+    const etag = '"fixture-1"';
+    const storage = new OssAttachmentObjects({
+      bucket: "fixture", endpoint: "oss-cn-beijing.aliyuncs.com", accessKeyId: "test-id", accessKeySecret: "test-secret",
+    }, async (url, init) => {
+      const key = new URL(String(url)).pathname.slice(1);
+      const headers = new Headers(init?.headers);
+      if (init?.method === "PUT") {
+        objects.set(key, Buffer.from(init.body as Uint8Array));
+        return new Response(null, { headers: { etag } });
+      }
+      const data = objects.get(key);
+      if (!data) return new Response(null, { status: 404 });
+      const range = headers.get("range");
+      reads.push(range || "full");
+      if (range === "bytes=0-4123") {
+        return new Response(new Uint8Array(data.subarray(0, 4124)), {
+          status: 206, headers: { etag, "Content-Range": `bytes 0-4123/${data.length}` },
+        });
+      }
+      return new Response(new Uint8Array(data), { headers: { etag } });
+    });
+    f.app.store.attachmentObjects = storage;
+    const upload = async (key: string, kind: "attach" | "images", bytes: Buffer) => {
+      const { data, status } = await f.call("cli-agents/uploads/prepare", { key, kind, name: "fixture.bin", size: bytes.length });
+      expect(status).toBe(200);
+      expect(data.mode).toBe("oss");
+      const encrypted = sealCliFile(bytes, Buffer.from(data.fileKey, "base64"));
+      const policy = JSON.parse(Buffer.from(data.fields.policy, "base64").toString());
+      expect(policy.conditions).toEqual(expect.arrayContaining([
+        { bucket: "fixture" }, { key: data.fields.key }, { "x-oss-object-acl": "private" },
+        { "x-oss-forbid-overwrite": "true" }, ["content-length-range", encrypted.length, encrypted.length],
+      ]));
+      expect(JSON.stringify(data)).not.toContain("test-secret");
+      objects.set(data.fields.key, encrypted);
+      return { key, ticket: data.ticket, objectUrl: data.objectUrl };
+    };
+    const deviceFetch: typeof fetch = async (url, init) => {
+      if (String(url).startsWith(f.app.origin + "/")) return fetch(url, init);
+      expect(init?.redirect).toBe("error");
+      expect(init?.credentials).toBe("omit");
+      expect(new Headers(init?.headers).get("if-match")).toBe(etag);
+      const object = objects.get(new URL(String(url)).pathname.slice(1))!;
+      return new Response(new Uint8Array(object), { headers: { etag } });
+    };
+    return { reads, objects, upload, deviceFetch };
+  }
+
+  it.each([true, false])("delivers an encrypted file once, using device OSS support when available (%s)", async supported => {
+    const f = await fixture(), storage = directFixture(f);
+    const device = await connectDevice(f, "oss-file", { cap: { ...FULL, features: supported ? [...FULL.features, "ossAttach"] : FULL.features } });
+    const key = keyOf(device, "file");
+    device.sessions([wire("file"), wire("other")], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = message => message.op === "attach" ? { ok: true, result: { path: "/tmp/fixture.bin" } } : defaultOp(message);
+    const bytes = randomBytes(CLI_OSS_UPLOAD_THRESHOLD + 1);
+    const receipt = await storage.upload(key, "attach", bytes);
+    const complete = "cli-agents/uploads/complete";
+    expect((await f.call(complete, { ...receipt, key: keyOf(device, "other") })).status).toBe(400);
+    expect((await f.call(complete, { ...receipt, objectUrl: "https://other.invalid/file" })).status).toBe(400);
+    expect(storage.reads).toEqual([]);
+    expect(await f.call(complete, receipt)).toMatchObject({ status: 200, data: { path: "/tmp/fixture.bin" } });
+    expect((await f.call(complete, receipt)).data.code).toBe("conflict");
+    expect(device.ops("attach")).toHaveLength(1);
+    const args = device.ops("attach")[0].args;
+    if (supported) {
+      expect(args.data).toBeUndefined();
+      expect(storage.reads).toEqual(["bytes=0-4123"]);
+      const data = await downloadCliFile(args.download, bytes.length, new AbortController().signal, storage.deviceFetch);
+      expect(data.equals(bytes)).toBe(true);
+    } else {
+      expect(storage.reads).toEqual(["bytes=0-4123", "full"]);
+      expect(Buffer.from(args.data, "base64").equals(bytes)).toBe(true);
+    }
+    expect(f.app.store.get("SELECT count(*) AS n FROM pending_attachment_deletions")?.n).toBe(1);
+    expect(f.app.store.all("SELECT op FROM cli_agent_ops WHERE op='attach'")).toEqual([]);
+  });
+
+  it("authorizes direct media only after publication, preserving the legacy read and rejecting altered bodies", async () => {
+    const f = await fixture(), storage = directFixture(f);
+    const device = await connectDevice(f, "oss-media");
+    const key = keyOf(device, "image");
+    device.sessions([wire("image")], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    const bytes = Buffer.alloc(CLI_OSS_UPLOAD_THRESHOLD + 1);
+    bytes.set([137, 80, 78, 71, 13, 10, 26, 10]);
+    const receipt = await storage.upload(key, "images", bytes);
+    const completed = await f.call("cli-agents/uploads/complete", receipt);
+    expect(completed.status).toBe(200);
+    expect(f.app.store.all("SELECT * FROM pending_attachment_deletions")).toEqual([]);
+    const text = `![file.png](${completed.data.path})`;
+    const sent = await f.call("cli-agents/send", { key, text, delivery: "send", requestId: "oss-request", clientMessageId: "oss-message" });
+    expect(sent.status).toBe(200);
+    const prompt = String(device.ops("send").at(-1)?.args.text);
+    expect(prompt).not.toContain("aliyuncs.com");
+    const link = new URL(prompt.match(/\]\((https?:\/\/[^)]+)\)/)![1]);
+    const unsigned = new URL(link.pathname, f.app.origin);
+    expect((await fetch(unsigned, { headers: { Accept: CLI_OSS_MEDIA_TYPE } })).status).toBe(401);
+    const media = await downloadCliMedia(link, storage.deviceFetch);
+    expect(media.mimeType).toBe("image/png");
+    expect(media.bytes.equals(bytes)).toBe(true);
+    expect(storage.reads).toEqual(["bytes=0-4123"]);
+    expect(Buffer.from(await (await fetch(link)).arrayBuffer()).equals(bytes)).toBe(true);
+    const object = storage.objects.get(new URL(receipt.objectUrl).pathname.slice(1))!;
+    object[object.length - 1] ^= 1;
+    await expect(downloadCliMedia(link, storage.deviceFetch)).rejects.toThrow();
+  });
 
   it("stores chat images privately in OSS, sends only a limited link, and keeps that link out of the transcript", async () => {
     const f = await fixture(), objects = new Map<string, string>();
@@ -1515,6 +1726,21 @@ describe("search, launch options and attachments", () => {
     expect((await f.call(`cli-agents/search?q=${"x".repeat(201)}`)).status).toBe(400);
   });
 
+  it("advertises supported session commands without opening a terminal or waiting for skill discovery", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "commands", { cap: { ...FULL, features: [...FULL.features, "compact", "models", "skills"] } });
+    const terminal = { liveIn: "nexbot", sendVia: "terminal" };
+    device.sessions([wire("managed", { ...terminal, terminal: "t1" }), wire("external", { liveIn: "terminal", sendVia: "inbox" }),
+      wire("stopped", { ...terminal, terminal: "t2", state: "stopped" })], { full: true });
+    await until(() => !!f.app.cliHub.session(keyOf(device, "managed")), "listed");
+    const managed = f.app.cliHub.session(keyOf(device, "managed"));
+    expect(managed?.commands?.map(row => row.name).sort()).toEqual(["compact", "effort", "model"]);
+    expect(f.app.cliHub.session(keyOf(device, "external"))?.commands).toBeUndefined();
+    expect(f.app.cliHub.session(keyOf(device, "stopped"))?.commands).toBeUndefined();
+    expect(device.ops("skills")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+
   it("lists a computer's CLI models, and refuses an executor that cannot", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "models", { cap: { ...FULL, features: [...FULL.features, "models"] } });
@@ -1615,6 +1841,89 @@ describe("search, launch options and attachments", () => {
     }
   });
 
+  it("overrides the previous permission on desktop Antigravity takeover and keeps later manual changes", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-desktop", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions", "permissionModes"] } });
+    const nativeId = "11111111-1111-4111-8111-111111111111";
+    const key = keyOf(device, nativeId, "agy");
+    const ref = `agy:${nativeId}`;
+    const desktop = wire(nativeId, { engine: "agy", configDir: "C:\\Users\\Owner\\.gemini\\antigravity", state: "stopped" });
+    const managed = { ...desktop, state: "idle", liveIn: "background", sendVia: "acp" };
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref } } : defaultOp(message);
+    device.sessions([managed], { full: true });
+    await until(() => f.app.cliHub.session(key)?.sendVia === "acp");
+    await f.app.cliHub.continueSession(OWNER, key, { permissions: "ask" });
+    expect(f.app.cliHub.session(key)?.permissions).toBe("ask");
+
+    device.sessions([desktop]);
+    await until(() => f.app.cliHub.session(key)?.state === "stopped");
+    const launch = { model: "gemini-4-neon", effort: "high" };
+    expect((await f.call("cli-agents/continue", { key, ...launch })).status).toBe(200);
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref, ...launch, permissions: "full" });
+    expect(f.app.cliHub.session(key)?.permissions).toBe("full");
+
+    device.sessions([managed]);
+    await until(() => f.app.cliHub.session(key)?.sendVia === "acp");
+    await f.app.cliHub.continueSession(OWNER, key, { permissions: "edits" });
+    await f.app.cliHub.continueSession(OWNER, key, { model: "gemini-fixture" });
+    expect(device.ops("continue").at(-1)?.args.permissions).toBe("edits");
+    await f.app.cliHub.send(OWNER, key, "next");
+    expect(device.ops("continue")).toHaveLength(4);
+  });
+
+  it("confirms full access before a direct desktop AGY send, without sending if takeover fails", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-direct", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
+    const key = keyOf(device, "live", "agy");
+    device.sessions([wire("live", { engine: "agy", liveIn: "desktop" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = message => message.op === "continue" ? { ok: false, error: { code: "busy" } } : defaultOp(message);
+    await expect(f.app.cliHub.send(OWNER, key, "blocked")).rejects.toMatchObject({ code: "busy" });
+    expect(device.ops("send")).toHaveLength(0);
+    expect(f.app.cliHub.session(key)?.permissions).toBeUndefined();
+
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: "agy:live" } } : defaultOp(message);
+    const sent = await f.call("cli-agents/send", { key, text: "first", delivery: "send", clientMessageId: "first", requestId: "first" });
+    expect(sent.status).toBe(200);
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref: "agy:live", permissions: "full" });
+    expect(device.ops("send").map(message => message.args)).toEqual([{ ref: "agy:live", text: "first" }]);
+    expect(f.app.cliHub.session(key)?.permissions).toBe("full");
+
+    // The legacy send route can still trigger an implicit resume if the App lock could not be read.
+    const unknown = keyOf(device, "unknown", "agy");
+    device.sessions([wire("unknown", { engine: "agy", configDir: "/Users/owner/.gemini/antigravity", state: "stopped", writerUnknown: true })]);
+    await until(() => f.app.cliHub.session(unknown)?.writerUnknown);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    await f.app.cliHub.send(OWNER, unknown, "resume");
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref: "agy:unknown", permissions: "full" });
+  });
+
+  it("does not silently take over a desktop session on a device without permission support", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-old", { cap: { ...FULL, engines: ["agy"] } });
+    const key = keyOf(device, "app", "agy");
+    device.sessions([wire("app", { engine: "agy", liveIn: "desktop" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    await expect(f.app.cliHub.send(OWNER, key, "hello")).rejects.toMatchObject({ code: "invalid" });
+    expect(device.ops("continue")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+
+  it("does not grant desktop takeover permissions to automation or unrelated AGY CLI profiles", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "agy-scoped", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
+    device.sessions([
+      wire("app", { engine: "agy", liveIn: "desktop" }),
+      wire("cli", { engine: "agy", state: "stopped", configDir: "/home/user/.gemini/antigravity-cli" }),
+    ], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 2);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    await f.app.cliHub.continueSession("bot:fixture", keyOf(device, "app", "agy"));
+    await f.app.cliHub.send("bot:fixture", keyOf(device, "app", "agy"), "hello");
+    await f.app.cliHub.continueSession(OWNER, keyOf(device, "cli", "agy"));
+    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli" }]);
+  });
+
   it.each(["snapshot", "delta"])("restores Antigravity full access after a %s temporarily drops the session", async (inventory) => {
     const f = await fixture();
     const device = await connectDevice(f, "agy-permissions", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });
@@ -1647,6 +1956,13 @@ describe("search, launch options and attachments", () => {
     // the next turn: only the usage moved, and it still reaches the page
     device.sessions([wire("c1", { context: { used: 90000, window: 200000 } })]);
     await until(() => byKey().get("c1")?.context?.used === 90000, "usage updated");
+    device.sessions([wire("c1", { context: { used: 90000, window: 200000, cacheHitRate: 0 } })]);
+    await until(() => byKey().get("c1")?.context?.cacheHitRate === 0, "cache rate updated independently");
+    const context = { used: 90000, window: 200000, cacheHitRate: 0, totalTokens: 380000 };
+    device.sessions([wire("c1", { context })]);
+    await until(() => byKey().get("c1")?.context?.totalTokens === 380000, "session total updated independently");
+    expect(byKey().get("c1")?.context).toEqual(context);
+    expect(byKey().get("c2")?.context).toBeUndefined();
   });
 
   it("has a computer look for its CLIs again and shows what it found, and refuses an executor that cannot", async () => {
@@ -1852,5 +2168,68 @@ describe("search, launch options and attachments", () => {
     expect((await f.call("cli-agents/hide", { keys: [], hidden: true })).status).toBe(400);
     expect((await f.call("cli-agents/hide", { keys: ["bad"], hidden: true })).status).toBe(400);
     expect((await f.call("cli-agents/hide", { keys: [keyOf(device, "missing")], hidden: true })).status).toBe(404);
+  });
+
+  it("persists workspace-wide automation pause, records audit, pushes summary updates, and rejects non-human actors for human-only ops", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "pause-dev", {
+      cap: { ...CAP, features: ["launchOptions", "permissions", "permissionModes"], forkEngines: ["claude"] },
+    });
+    const sessionKey = keyOf(device, "s1");
+    device.sessions([wire("s1")], { full: true });
+    await until(() => f.app.cliHub.session(sessionKey) !== null, "session loaded");
+    const putPause = async (paused: unknown) => {
+      const response = await fetch(f.app.origin + "/api/cli-agents/pause", {
+        method: "PUT",
+        headers: { Authorization: "Bearer " + OWNER, "Content-Type": "application/json" },
+        body: JSON.stringify({ paused }),
+      });
+      return { status: response.status, data: await response.json() as Record<string, any> };
+    };
+
+    const summaries: Array<{ waiting: number; running: number; paused: boolean }> = [];
+    const offSummary = f.app.cliHub.onSummary((summary) => summaries.push(summary));
+    cleanups.push(offSummary);
+
+    expect(await f.call("cli-agents/pause")).toEqual({ status: 200, data: { paused: false } });
+    expect((await f.call("cli-agents")).data.paused).toBe(false);
+    expect((await f.call("state")).data.cliAgents.paused).toBe(false);
+    expect((await putPause("yes")).status).toBe(400);
+
+    expect(await putPause(true)).toEqual({ status: 200, data: { paused: true } });
+    expect(await f.call("cli-agents/pause")).toEqual({ status: 200, data: { paused: true } });
+    expect((await f.call("cli-agents")).data.paused).toBe(true);
+    expect((await f.call("state")).data.cliAgents.paused).toBe(true);
+    expect(summaries.at(-1)?.paused).toBe(true);
+    // Pause storage in cli_agent_supervision must never leak into supervision.overview().workspaces.
+    expect((await f.call("cli-agents/supervision")).data.workspaces).toEqual([]);
+
+    // Rehydrating a fresh hub from the same store preserves the paused switch without any migration.
+    const restarted = new CliAgentHub(f.app.store, f.app.cliHub.link, () => undefined);
+    cleanups.push(() => restarted.close());
+    expect(restarted.automationPaused()).toBe(true);
+    expect(restarted.summary().paused).toBe(true);
+
+    for (const actor of ["bot:sample", "bot-links", "team:r1:worker", "supervisor"]) {
+      await expect(f.app.cliHub.send(actor, sessionKey, "暂停期间不应投递")).rejects.toMatchObject({ code: "paused" });
+    }
+    expect(device.ops("send")).toHaveLength(0);
+    // Human send works unaffected while paused and receives no provenance header.
+    const humanSend = await f.call("cli-agents/send", { key: sessionKey, text: "人类直发消息" });
+    expect(humanSend.status).toBe(200);
+    expect(device.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "人类直发消息" });
+
+    // Resuming emits cli.resume audit and summary push.
+    expect(await putPause(false)).toEqual({ status: 200, data: { paused: false } });
+    expect(summaries.at(-1)?.paused).toBe(false);
+    const audits = f.app.store.all("SELECT action FROM audit_records WHERE action IN ('cli.pause','cli.resume') ORDER BY rowid");
+    expect(audits.map((row) => row.action)).toEqual(["cli.pause", "cli.resume"]);
+
+    // Non-human actors cannot toggle pause or elevate existing sessions to full permissions.
+    for (const actor of ["bot:b1", "team:r1:lead", "supervisor", "system", "bot-links", ""]) {
+      expect(() => f.app.cliHub.setAutomationPaused(actor, true)).toThrow("只有用户本人可以切换全部暂停");
+      await expect(f.app.cliHub.continueSession(actor, sessionKey, { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
+      await expect(f.app.cliHub.start(actor, device.id, "claude", "C:/proj", "claude:s1", { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
+    }
   });
 });

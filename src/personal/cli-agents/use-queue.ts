@@ -2,13 +2,13 @@
 // queue on subscribe and on every change (workbench plan section 3). The
 // snapshot also arrives over HTTP, so a reconnect heals from `fetchQueue`.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CliSessionKey } from "../../../shared/cli-agents";
+import { isHiddenQueueCommand, type CliSessionKey } from "../../../shared/cli-agents";
 import { fetchQueue, type CliQueue, type CliQueueEntry } from "./api";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 
-/** Only track chat bubbles here: a claimed command won't produce a matching user record. */
-export const isVisibleQueueEntry = (entry: CliQueueEntry) => !entry.command && (
+/** Only track chat bubbles here: claimed commands and internal `/model` / `/effort` switches won't produce a matching user record. */
+export const isVisibleQueueEntry = (entry: CliQueueEntry) => !entry.command && !isHiddenQueueCommand(entry.text) && (
   entry.status === "pending" || (entry.status === "claimed" && entry.delivery !== "send") || entry.status === "uncertain" || entry.status === "failed"
 );
 

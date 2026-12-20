@@ -60,6 +60,15 @@ interface Pool {
   /** The rows of this pool one assistant may see. */
   scope(store: CoreStore, botId: string): { where: string; args: string[] };
 }
+/** Excludes documents whose originating chat turn has a pending deletion review (shared by retrieval-index & wiki-kb). */
+export const documentVisibleSql = (alias = 'r') => `NOT EXISTS (
+  SELECT 1 FROM tool_calls tc
+  JOIN message_deletion_jobs mdj ON mdj.completed_at IS NULL
+  JOIN json_each(mdj.message_ids) mdjr
+  JOIN agent_messages mdm ON mdm.id = mdjr.value AND mdm.task_id = tc.task_id
+  WHERE tc.id = json_extract(${alias}.source_json, '$.callId')
+)`;
+
 const POOLS: Record<PoolKind, Pool> = {
   memory: {
     source: 'assistant_memories r',
@@ -80,7 +89,7 @@ const POOLS: Record<PoolKind, Pool> = {
   document: {
     source: 'memory_documents r JOIN memory_content c ON c.document_id=r.id',
     from: 'memory_search JOIN memory_documents r ON r.id=memory_search.document_id JOIN memory_content c ON c.document_id=r.id', select: 'r.*,c.content', fts: 'memory_search', columns: ['title', 'content'], bm25: 'bm25(memory_search,0.0,4.0,1.0)',
-    scope: (store) => ({ where: "r.workspace_id=? AND r.owner_user_id=? AND r.status='active'", args: [store.workspace, store.owner] }),
+    scope: (store) => ({ where: `r.workspace_id=? AND r.owner_user_id=? AND r.status='active' AND ${documentVisibleSql('r')}`, args: [store.workspace, store.owner] }),
   },
 };
 
@@ -172,7 +181,7 @@ export function storeVector(store: CoreStore, item: { kind: PoolKind; refId: str
 }
 
 /** Removes the vectors of items whose text changed or that were deleted, forgotten or redacted. */
-export function dropVectors(store: CoreStore, kind: PoolKind, ...ids: string[]) {
+export function dropVectors(store: CoreStore, kind: PoolKind | "workspace_memory", ...ids: string[]) {
   vectorCache(store).invalidate();
   for (const id of ids) store.run('DELETE FROM memory_vectors WHERE kind=? AND ref_id=?', kind, id);
 }

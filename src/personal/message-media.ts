@@ -15,6 +15,8 @@ export interface MessageImage {
   url: string;
   /** Inline preview or playback URL. */
   previewUrl: string;
+  /** Only present on an outgoing local bubble; never serialized into the message. */
+  localFile?: File;
   /** Name used when the media is saved. */
   name: string;
   alt: string;
@@ -86,8 +88,19 @@ function makeMedia(id: string, label: string, cli: boolean, kind: "image" | "vid
   }
   const alt = label.trim() || "图片";
   const url = `/api/attachments/${id}`;
-  if (cli) return { id: CLI_IMAGE_PREFIX + id, url: "", previewUrl: CLI_IMAGE_PREFIX + id, name: imageDownloadName(alt), alt };
+  if (cli) {
+    const base = CLI_IMAGE_PREFIX + id;
+    const name = imageDownloadName(alt);
+    return { id: base, url: `${base}?download=1&name=${encodeURIComponent(name)}`, previewUrl: base, name, alt };
+  }
   return { id, url, previewUrl: `${url}?preview=1&compact=1`, name: imageDownloadName(alt), alt };
+}
+
+/** Original image URL suitable for clipboard copy (full resolution with real image MIME). */
+export function imageCopyUrl(image: Pick<MessageImage, "url" | "previewUrl">): string {
+  if (image.previewUrl.startsWith(CLI_IMAGE_PREFIX)) return image.previewUrl.split("?")[0];
+  if (image.url) return image.url;
+  return image.previewUrl;
 }
 
 /** Markdown may put inline code beside attachment prose; never turn an example

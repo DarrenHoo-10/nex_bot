@@ -21,6 +21,7 @@ struct NativeGroupPanel: View {
     @State private var before: Int?
     @State private var history: NativeGroupHistory?
     @State private var messageSelection: Set<String>?
+    @State private var actionMessageID: String?
     @State private var editing: NativeGroup?
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
@@ -39,6 +40,7 @@ struct NativeGroupPanel: View {
     @State private var busy = false
     @State private var mutation = NativeGroupMutation()
     @State private var errorText = ""
+    @State private var lastSendFailed = false
     @State private var loadError = ""
     @State private var revision = 0
     @State private var optimisticMessages: [(afterSeq: Int, message: NativeGroupMessage)] = []
@@ -93,7 +95,18 @@ struct NativeGroupPanel: View {
             } else if loadError.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if !errorText.isEmpty || !loadError.isEmpty { Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(.red).padding(8) }
+            if !errorText.isEmpty || !loadError.isEmpty {
+                HStack(spacing: 8) {
+                    Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(.red)
+                    if lastSendFailed && !errorText.isEmpty && !busy && canSubmitSend {
+                        Button("重试") { send() }
+                            .font(.footnote.weight(.medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.brand)
+                    }
+                }
+                .padding(8)
+            }
         }
         #if os(macOS)
         .frame(minWidth: 540, idealWidth: 680, minHeight: 480, idealHeight: 670)
@@ -155,7 +168,7 @@ struct NativeGroupPanel: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 if let bot = workspace.bots.first(where: { $0.id == message.senderId }) {
-                                    AgentAvatar(appearance: .of(bot, firstID: workspace.bots.first?.id), size: 22)
+                                    AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 22)
                                 }
                                 Text(message.author).font(.caption.weight(.bold))
                             }
@@ -174,7 +187,9 @@ struct NativeGroupPanel: View {
                                 Button { download(file) } label: { Label(file.name, systemImage: "paperclip") }
                             }
                             messageActions(message, page)
-                        }.chatSelectable(message.id, selection: $messageSelection).id(message.id)
+                        }
+                        .chatActionTrigger(message.id, active: $actionMessageID)
+                        .chatSelectable(message.id, selection: $messageSelection).id(message.id)
                     }
                     Color.clear.frame(height: 1).id("group-bottom")
                         .onAppear { following = true }
@@ -182,6 +197,9 @@ struct NativeGroupPanel: View {
                 }.padding().frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
+            .onTapGesture { actionMessageID = nil }
+            .onChange(of: messageSelection != nil) { actionMessageID = nil }
+            .onChange(of: groupID) { actionMessageID = nil }
             .onChange(of: scrollToBottomTick) { _, _ in
                 following = true
                 proxy.scrollTo("group-bottom", anchor: .bottom)
@@ -197,7 +215,9 @@ struct NativeGroupPanel: View {
             let labels = ["pending": "Jev 正在选人", "choose": "请选择回复助手", "manual": "请 @ 助手", "stopped": "已停止"]
             if let note = m.note.isEmpty ? labels[m.route] : m.note { Text(note).foregroundStyle(.secondary) }
             if !page.group.archived {
-                Button("引用") { reply = m; assigning = nil }
+                if actionMessageID == m.id {
+                    Button("引用") { actionMessageID = nil; reply = m; assigning = nil }
+                }
                 if m.senderId == nil && ["manual", "quiet", "pending", "choose"].contains(m.route) {
                     Button("补 @") { assigning = m; reply = nil; targets = []; discussion = false }
                 }
@@ -279,8 +299,6 @@ struct NativeGroupPanel: View {
                     }
                 }
             }
-            .padding(dictating ? 10 : 0)
-            .background(dictating ? Theme.glassStrong : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 16)
             .onChange(of: groupID) { dictation.cancel() }
             .onChange(of: assigning?.id) { dictation.cancel() }
@@ -345,23 +363,25 @@ struct NativeGroupPanel: View {
         submit(op, fields)
     }
 
+    private var canSubmitSend: Bool {
+        if assigning != nil { return !targets.isEmpty }
+        let hasBody = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        return hasBody && (!discussion || (!summarizer.isEmpty && !targets.isEmpty))
+    }
+
     private func submit(_ op: String, _ fields: GroupFields, clear: Bool = false, optimisticID: String? = nil) {
         guard !busy else { return }
         busy = true
         errorText = ""
+        lastSendFailed = false
         let submittedDraft = draft
         let body = mutation.body(op, fields.merging(["groupId": .string(groupID)]) { _, value in value })
-        if clear && optimisticID != nil {
-            draft = ""
-            targets = []; reply = nil; assigning = nil
-            discussion = false; summarizer = ""; attachments = []; before = nil
-        }
         Task {
             defer { busy = false }
             do {
                 _ = try await groupRequest(workspace, op, body, as: NativeGroupAck.self)
                 mutation = NativeGroupMutation()
-                if clear && optimisticID == nil {
+                if clear {
                     if draft == submittedDraft { draft = "" }
                     targets = []; reply = nil; assigning = nil
                     discussion = false; summarizer = ""; attachments = []; before = nil
@@ -370,8 +390,8 @@ struct NativeGroupPanel: View {
             } catch {
                 if let optimisticID {
                     optimisticMessages.removeAll { $0.message.id == optimisticID }
-                    if draft.isEmpty { draft = submittedDraft }
                 }
+                if clear { lastSendFailed = true }
                 errorText = CoreError.wrap(error).message
             }
         }

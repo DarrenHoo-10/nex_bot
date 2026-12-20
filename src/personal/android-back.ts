@@ -9,6 +9,10 @@ export function closeTopLayer(): boolean {
   if (lightbox) { lightbox.click(); return true; }
   const preview = document.querySelector<HTMLButtonElement>('.html-preview-dialog [aria-label="关闭全屏预览"]');
   if (preview) { preview.click(); return true; }
+  const requestDetail = document.querySelector<HTMLButtonElement>('.na-request-detail-overlay button[aria-label="关闭详情"]');
+  if (requestDetail) { requestDetail.click(); return true; }
+  const requestModal = document.querySelector<HTMLButtonElement>('.na-request-modal-overlay button[aria-label="收起"]');
+  if (requestModal) { requestModal.click(); return true; }
   const modal = document.querySelector<HTMLDialogElement>("dialog[open]");
   if (modal) { modal.dispatchEvent(new Event("cancel", { cancelable: true })); return true; }
   const popover = document.querySelector<HTMLElement>(":popover-open");

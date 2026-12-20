@@ -1,0 +1,249 @@
+/* Tool steps as compact rows (docs/plans/2026-12-16-tone-ui-redesign.md §11, components/ToolSteps.tsx):
+   NexBot's 更多内容 and NexAgent's execution details. An icon that becomes a chevron on hover or when
+   open, a label, the argument as a chip, status only when it is not plain success. */
+
+@keyframes step-spin { to { rotate: 360deg; } }
+@keyframes step-open { from { opacity: 0; translate: 0 -3px; } }
+.step-spin { animation: step-spin 900ms linear infinite; }
+
+/* ---------- The mark: tool icon ↔ chevron ---------- */
+:is(.step-mark, .na-stage .cli-app .na-step-mark) {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: color-mix(in srgb, var(--foreground) 50%, transparent);
+}
+:is(.step-mark, .na-step-mark) > svg { grid-area: 1 / 1; transition: opacity 140ms var(--ease-out), rotate 200ms var(--ease-out); }
+:is(.step-mark-chevron, .na-stage .cli-app .na-step-mark .na-step-chevron) { opacity: 0; }
+.rk-workspace .step-row:is(:hover, [aria-expanded="true"]) .step-mark-icon,
+.na-stage .cli-app .cli-step.na-step:is([open], :has(> summary:hover)) .na-step-mark .na-step-icon:not(.step-spin) { opacity: 0; }
+.rk-workspace .step-row:is(:hover, [aria-expanded="true"]) .step-mark-chevron,
+.na-stage .cli-app .cli-step.na-step:is([open], :has(> summary:hover)) .na-step-mark .na-step-chevron { opacity: 1; }
+.rk-workspace .step-row[aria-expanded="true"] .step-mark-chevron,
+.na-stage .cli-app .cli-step.na-step[open] .na-step-mark .na-step-chevron { rotate: 90deg; transform: none; }
+/* a running step keeps its spinner; the chevron does not cover it */
+.na-stage .cli-app .cli-step.na-step .na-step-mark:has(.step-spin) .na-step-chevron { display: none; }
+
+/* ---------- NexBot: 更多内容 ---------- */
+.rk-workspace .message-progress .step-list { display: grid; gap: 1px; padding: 2px 0 0; border: 0; }
+.rk-workspace .message-progress .step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+.rk-workspace .message-progress .step-row:hover { background: var(--wash); }
+.rk-workspace .message-progress .step-row strong { flex: none; color: var(--foreground); font-weight: 500; }
+.rk-workspace .message-progress .step-row small { flex: none; margin-left: auto; color: var(--muted-foreground); font-size: 11.5px; }
+.rk-workspace .message-progress .step-row small:is([data-status="failed"], [data-status="rejected"]) { color: var(--destructive); }
+.rk-workspace .message-progress .step-item:is([data-status="failed"], [data-status="rejected"]) .step-mark { color: var(--destructive); }
+:is(.step-chip, .na-stage .cli-app .na-step-line) {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 7px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--secondary);
+  box-shadow: inset 0 0 0 0.5px var(--border);
+  color: color-mix(in srgb, var(--foreground) 72%, transparent);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 22px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:is(.step-chip, .na-stage .cli-app .na-step-line)[data-mono] { font-family: var(--font-mono); font-size: 11.5px; }
+.rk-workspace .message-progress .step-detail {
+  margin: 2px 0 8px 13px;
+  padding: 4px 0 4px 14px;
+  border-left: 1px solid var(--border);
+  animation: step-open 200ms var(--ease-out) both;
+}
+.rk-workspace .message-progress .step-prose { color: color-mix(in srgb, var(--foreground) 78%, transparent); font-size: 13px; }
+.rk-workspace .message-progress .step-prose .markdown > :first-child { margin-top: 0; }
+
+/* ---------- NexAgent: execution details ---------- */
+.na-stage .cli-app .cli-step.na-step > summary {
+  min-height: 30px;
+  padding: 0 8px 0 6px;
+  border-radius: 8px;
+  color: var(--na-ink);
+}
+.na-stage .cli-app .na-step-mark .na-step-icon { opacity: 1; }
+.na-stage .cli-app .cli-step.na-step[data-status="error"] .na-step-mark { color: var(--destructive); }
+.na-stage .cli-app .na-step-name { flex: none; color: var(--na-ink); font-size: 12.5px; font-weight: 500; }
+.na-stage .cli-app .na-step-line { flex: 0 1 auto; }
+.na-stage .cli-app .na-step-stat { display: inline-flex; flex: none; gap: 6px; font-family: var(--font-mono); font-size: 11.5px; }
+.na-stage .cli-app .na-step-stat em { font-style: normal; }
+.na-stage .cli-app .na-step-stat [data-kind="add"] { color: #1f8a5b; }
+.na-stage .cli-app .na-step-stat [data-kind="del"] { color: #d3423a; }
+.na-stage .cli-app[data-dark="1"] .na-step-stat [data-kind="add"] { color: #3dd68c; }
+.na-stage .cli-app[data-dark="1"] .na-step-stat [data-kind="del"] { color: #ff6b63; }
+.na-stage .cli-app .cli-step.na-step > summary > small { flex: none; margin-left: auto; color: var(--na-muted); font-size: 11.5px; }
+.na-stage .cli-app .cli-step.na-step > summary > time { flex: none; margin-left: auto; color: var(--na-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.na-stage .cli-app .cli-step.na-step > summary > small ~ time { margin-left: 8px; }
+.na-stage .cli-app .cli-step.na-step[open] > .na-step-card { animation: step-open 200ms var(--ease-out) both; }
+.na-stage .cli-app .na-step-card .code-block { margin: 8px 0 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .step-spin, .rk-workspace .message-progress .step-detail, .na-stage .cli-app .cli-step.na-step[open] > .na-step-card { animation: none; }
+}
+
+/* ---------- Selection bars (§11, after beautifului.dev's Selection Actions) ----------
+   NexBot: components/SelectionBar.tsx. NexAgent: the note menu of AnnotatedMessage. */
+@keyframes selection-bar-in { from { opacity: 0; translate: 0 -4px; scale: 0.98; } }
+.selection-bar,
+.na-stage .na-note-editor {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: var(--shadow-float);
+  color: var(--foreground);
+  animation: selection-bar-in 160ms var(--ease-out) both;
+}
+.na-stage .na-note-editor { background: var(--na-paper); box-shadow: var(--na-shadow-float); color: var(--na-ink); }
+.na-stage .na-note-editor .na-note-menu { display: flex; align-items: center; gap: 2px; }
+:is(.selection-bar, .na-stage .na-note-editor .na-note-menu) > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+:is(.selection-bar, .na-stage .na-note-editor .na-note-menu) > button:hover:not(:disabled) { background: var(--wash); }
+:is(.selection-bar, .na-stage .na-note-editor .na-note-menu) > button > svg { color: color-mix(in srgb, currentColor 65%, transparent); }
+.na-stage .na-note-editor .na-note-menu small { padding: 0 8px; color: var(--destructive); font-size: 12px; }
+/* writing a note: one field and its send key */
+.na-stage .na-note-editor[data-mode="write"] { padding: 4px 4px 4px 12px; border-radius: 14px; }
+.na-stage .na-note-editor .na-note-pill { display: flex; flex: 1; align-items: center; gap: 4px; min-width: 0; }
+.na-stage .na-note-editor .na-note-input { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; background: transparent; color: var(--na-ink); font: inherit; font-size: 13.5px; outline: none; box-shadow: none; }
+.na-stage .na-note-editor :is(.na-save-note, .na-delete-note) { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 9px; cursor: pointer; }
+.na-stage .na-note-editor .na-save-note { background: var(--na-accent-solid); color: var(--na-send-fg); }
+.na-stage .na-note-editor .na-save-note:disabled { background: var(--na-inset); color: var(--na-muted); cursor: default; }
+.na-stage .na-note-editor .na-delete-note { background: transparent; color: var(--na-muted); }
+.na-stage .na-note-editor .na-delete-note:hover { background: color-mix(in srgb, var(--destructive) 10%, transparent); color: var(--destructive); }
+
+@media (prefers-reduced-motion: reduce) {
+  .selection-bar, .na-stage .na-note-editor { animation: none; }
+}
+
+/* ---------- Agent screen: the latest screen a computer / phone step returned (§11.8) ---------- */
+.rk-workspace .agent-screen { margin: 6px 0 8px; width: min(340px, 100%); animation: tone-fade-up 380ms var(--ease-out) both; }
+.rk-workspace .agent-screen[data-kind="phone"] { width: min(168px, 60%); }
+.rk-workspace .agent-screen-frame {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 12px;
+  background: var(--trough, var(--secondary));
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 14%, transparent), 0 1px 2px rgba(26, 26, 23, 0.06), 0 6px 18px -8px rgba(26, 26, 23, 0.18);
+  cursor: zoom-in;
+  transition: box-shadow 150ms var(--ease-out), translate 150ms var(--ease-out);
+}
+.rk-workspace .agent-screen:not([data-loaded]) .agent-screen-frame { aspect-ratio: 16 / 10; cursor: default; }
+.rk-workspace .agent-screen[data-kind="phone"]:not([data-loaded]) .agent-screen-frame { aspect-ratio: 9 / 19.5; }
+.rk-workspace .agent-screen:not([data-loaded]) .agent-screen-frame:enabled { cursor: pointer; }
+.rk-workspace .agent-screen-frame img { display: block; width: 100%; height: auto; max-height: 360px; object-fit: contain; animation: tone-fade 260ms var(--ease-out) both; }
+.rk-workspace .agent-screen-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+}
+.rk-workspace .agent-screen-open {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-foreground, #fff);
+  font-size: 12.5px;
+  font-weight: 500;
+  opacity: 0;
+  translate: -50% calc(-50% + 4px);
+  transition: opacity 150ms var(--ease-out), translate 150ms var(--ease-out);
+  pointer-events: none;
+}
+.rk-workspace .agent-screen-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(17, 17, 16, 0);
+  transition: background-color 150ms var(--ease-out);
+  pointer-events: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover { box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 18%, transparent), 0 2px 4px rgba(26, 26, 23, 0.08), 0 12px 28px -10px rgba(26, 26, 23, 0.26); }
+  .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover::after { background: rgba(17, 17, 16, 0.16); }
+  .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover .agent-screen-open { opacity: 1; translate: -50% -50%; }
+}
+.rk-workspace .agent-screen-open { z-index: 1; }
+.rk-workspace .agent-screen figcaption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 7px;
+  padding: 0 2px;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.rk-workspace .agent-screen figcaption > span:first-of-type { flex: none; font-weight: 500; color: var(--foreground); }
+.rk-workspace .agent-screen-step { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rk-workspace .agent-screen-live {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--done);
+  animation: agent-screen-live 1.4s ease-in-out infinite;
+}
+@keyframes agent-screen-live { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace .agent-screen, .rk-workspace .agent-screen-frame img { animation: none; }
+  .rk-workspace .agent-screen-live { animation: none; }
+}

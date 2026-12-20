@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { createPortal } from "react-dom";
 import { ArrowUp, Copy, MessageSquarePlus, MessageSquareText, Trash2 } from "lucide-react";
 import type { Note } from "./WorkbenchReview";
+import { noteContext, noteOffset } from "./note-anchor";
 
 interface PinLayout {
   note: Note;
@@ -25,7 +26,7 @@ function samePins(a: readonly PinLayout[], b: readonly PinLayout[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (
-      a[i].note.id !== b[i].note.id
+      a[i].note !== b[i].note
       || a[i].num !== b[i].num
       || a[i].draft !== b[i].draft
       || Math.round(a[i].left) !== Math.round(b[i].left)
@@ -91,22 +92,25 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       if (!el || !root) return;
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const nodes: Array<{ text: Node; offset: number }> = [];
-      let at = 0;
+      let rendered = "";
       for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-        nodes.push({ text, offset: at });
-        at += text.textContent?.length || 0;
+        nodes.push({ text, offset: rendered.length });
+        rendered += text.textContent ?? "";
       }
       const rootRect = root.getBoundingClientRect();
       const ranges: Range[] = [];
       const nextPins: PinLayout[] = [];
       for (const entry of activeNotes) {
         const { note } = entry;
-        const start = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) > note.start);
-        const end = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) >= note.end);
+        const from = noteOffset(rendered, note);
+        if (from === undefined) continue;
+        const to = from + note.quote.length;
+        const start = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) > from);
+        const end = nodes.find((n) => n.offset + (n.text.textContent?.length || 0) >= to);
         if (!start || !end) continue;
         const r = document.createRange();
-        r.setStart(start.text, note.start - start.offset);
-        r.setEnd(end.text, note.end - end.offset);
+        r.setStart(start.text, from - start.offset);
+        r.setEnd(end.text, to - end.offset);
         if (r.toString() !== note.quote) continue;
         ranges.push(r);
         const rawRects = typeof r.getClientRects === "function" ? Array.from(r.getClientRects()) : [];
@@ -152,12 +156,21 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     before.selectNodeContents(el);
     before.setEnd(range.startContainer, range.startOffset);
     const start = before.toString().length;
-    const box = range.getBoundingClientRect();
-    const found = own.find((n) => n.start === start && n.quote === quote);
+    const end = start + quote.length;
+    const rendered = el.textContent ?? "";
+    const rawBox = range.getBoundingClientRect();
+    const firstRect = typeof range.getClientRects === "function"
+      ? Array.from(range.getClientRects()).find((rect) => rect.width > 0 || rect.height > 0)
+      : undefined;
+    const box = rawBox.width > 0 || rawBox.height > 0 ? rawBox : (firstRect ?? rawBox);
+    const found = own.find((n) => n.quote === quote && noteOffset(rendered, n) === start);
     setError("");
     setBody(found?.body || "");
     setEdit({
-      note: found || { id: crypto.randomUUID(), message: id, start, end: start + quote.length, quote, body: "", num: Math.max(0, ...notes.map((n) => n.num)) + 1 },
+      note: found || {
+        id: crypto.randomUUID(), message: id, start, end, quote, context: noteContext(rendered, start, end),
+        body: "", num: Math.max(0, ...notes.map((n) => n.num)) + 1,
+      },
       x: box.left,
       top: box.top,
       bottom: box.bottom,
@@ -168,10 +181,10 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
   const editor = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!edit) return;
-    const outside = (event: PointerEvent) => {
+    const outside = (event: Event) => {
       const target = event.target as Node | null;
       if (editor.current?.contains(target)) return;
-      if (target instanceof Element && target.closest(".na-ann-badge")) return;
+      if (rootRef.current?.querySelector('.na-ann-badge[data-active="1"]')?.contains(target)) return;
       setEdit(null);
     };
     const escape = (event: KeyboardEvent) => {
@@ -179,22 +192,31 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     };
     const selectionChanged = () => {
       const selection = document.getSelection();
-      if (!selection?.rangeCount || selection.isCollapsed || selection.toString() !== edit.note.quote) {
+      if (!selection?.rangeCount || selection.isCollapsed) {
         setEdit(null);
         return;
       }
       const range = selection.getRangeAt(0);
-      if (!content.current?.contains(range.startContainer) || !content.current.contains(range.endContainer)) setEdit(null);
+      if (
+        !content.current?.contains(range.startContainer)
+        || !content.current.contains(range.endContainer)
+        || range.toString() !== edit.note.quote
+      ) {
+        setEdit(null);
+      }
     };
     document.addEventListener("keydown", escape);
-    document.addEventListener("pointerdown", outside);
-    if (!edit.writing) {
+    document.addEventListener("pointerdown", outside, true);
+    // The selection menu opens on mouseup, just before the same gesture's click.
+    if (edit.writing) document.addEventListener("click", outside, true);
+    else {
       document.addEventListener("selectionchange", selectionChanged);
       selectionChanged();
     }
     return () => {
       document.removeEventListener("keydown", escape);
-      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("click", outside, true);
       document.removeEventListener("selectionchange", selectionChanged);
     };
   }, [edit]);
@@ -226,9 +248,6 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     getSelection()?.removeAllRanges();
   }
 
-  const anchoredIds = new Set(pins.map((p) => p.note.id));
-  const fallbackNotes = own.filter((n) => !anchoredIds.has(n.id));
-
   const openExisting = (note: Note, anchorEl: HTMLElement) => {
     if (edit?.writing && edit.note.id === note.id) {
       setEdit(null);
@@ -255,11 +274,20 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       const top = edit.top >= 64 ? edit.top - 54 : Math.min(edit.bottom + 10, vh - 60);
       return { left, top, width };
     }
-    const estWidth = onSide ? 268 : 168;
+    // the selection bar docks under the selected words, above them only near the bottom (§11)
+    const estWidth = onSide ? 300 : 190;
     const left = Math.max(10, Math.min(edit.x, vw - estWidth - 10));
-    const top = edit.top >= 56 ? edit.top - 46 : Math.min(edit.bottom + 8, vh - 52);
+    const top = edit.bottom + 8 + 44 < vh ? edit.bottom + 8 : Math.max(8, edit.top - 48);
     return { left, top };
   })() : undefined;
+
+  const dragCleanup = useRef<(() => void) | null>(null);
+  const selectRef = useRef(select);
+  selectRef.current = select;
+  useEffect(() => () => {
+    dragCleanup.current?.();
+    dragCleanup.current = null;
+  }, []);
 
   const isExistingNote = edit ? own.some((n) => n.id === edit.note.id) : false;
 
@@ -267,9 +295,24 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     <div ref={rootRef} className="na-annotated">
       <div
         ref={content}
-        onMouseUp={select}
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          dragCleanup.current?.();
+          const finish = () => {
+            dragCleanup.current = null;
+            selectRef.current();
+          };
+          window.addEventListener("mouseup", finish, { once: true });
+          dragCleanup.current = () => window.removeEventListener("mouseup", finish);
+        }}
+        onMouseUp={() => {
+          dragCleanup.current?.();
+          dragCleanup.current = null;
+          select();
+        }}
         onContextMenu={(e) => {
-          if (getSelection()?.toString()) {
+          const selection = getSelection();
+          if (selection && selection.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).toString().trim()) {
             e.preventDefault();
             select();
           }
@@ -295,25 +338,6 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
           {pin.num}
         </button>
       ))}
-      {fallbackNotes.length > 0 && (
-        <div className="na-ann-fallback">
-          {fallbackNotes.map((n) => {
-            const num = indexById?.get(n.id) ?? n.num;
-            return (
-              <button
-                key={n.id}
-                type="button"
-                className="na-ann-badge is-inline"
-                data-active={edit?.writing && edit.note.id === n.id ? "1" : undefined}
-                title={`${n.quote} — ${n.body}`}
-                onClick={(e) => openExisting(n, e.currentTarget)}
-              >
-                {num}
-              </button>
-            );
-          })}
-        </div>
-      )}
       {edit && createPortal(
         <div
           ref={editor}
@@ -333,9 +357,9 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
                     e.preventDefault();
-                    save();
+                    if (!e.repeat) save();
                   }
                 }}
               />
@@ -394,7 +418,8 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
             </div>
           )}
         </div>,
-        document.body,
+        // inside the stage, so the menu takes the workspace's colours and dark mode
+        rootRef.current?.closest(".workspace-stage") ?? document.body,
       )}
     </div>
   );

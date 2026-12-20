@@ -1,6 +1,35 @@
 import SwiftUI
 import NexClientKit
 
+struct WecomLogo: View {
+    let size: CGFloat
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                .fill(Color.white)
+                .overlay {
+                    RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                        .strokeBorder(Theme.border)
+                }
+            Image(systemName: "bubble.left.fill")
+                .font(.system(size: size * 0.44, weight: .regular))
+                .foregroundStyle(LinearGradient(colors: [Color(red: 0.23, green: 0.58, blue: 1.0), Color(red: 0.11, green: 0.40, blue: 0.90)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .offset(x: -size * 0.10, y: -size * 0.08)
+            Image(systemName: "bubble.right.fill")
+                .font(.system(size: size * 0.34, weight: .regular))
+                .foregroundStyle(Color.white)
+                .offset(x: size * 0.12, y: size * 0.11)
+            Image(systemName: "bubble.right.fill")
+                .font(.system(size: size * 0.28, weight: .regular))
+                .foregroundStyle(LinearGradient(colors: [Color(red: 0.28, green: 0.82, blue: 0.42), Color(red: 0.13, green: 0.66, blue: 0.29)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .offset(x: size * 0.12, y: size * 0.11)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 struct WecomConnectorView: View {
     let workspace: WorkspaceStore
     @State private var adding = false
@@ -14,7 +43,13 @@ struct WecomConnectorView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 #if os(macOS)
-                Text("企业微信").font(.title2.bold())
+                HStack(spacing: 12) {
+                    WecomLogo(size: 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("企业微信").font(.title2.bold())
+                        Text(apps.isEmpty ? "未连接" : "\(apps.count) 个机器人").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                }
                 Spacer()
                 #endif
                 if !apps.isEmpty && !adding {
@@ -28,7 +63,12 @@ struct WecomConnectorView: View {
                     HStack {
                         Text(app.displayName).font(.headline)
                         Spacer()
-                        Text(app.statusLabel).font(.caption).foregroundStyle(app.connection == "connected" ? Theme.success : Theme.muted)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(app.connection == "connected" ? Theme.success : app.connection == "error" ? Theme.danger : Theme.muted)
+                                .frame(width: 6, height: 6)
+                            Text(app.statusLabel).font(.caption).foregroundStyle(app.connection == "connected" ? Theme.success : app.connection == "error" ? Theme.danger : Theme.muted)
+                        }
                     }
                     if let error = app.error { Text(error).foregroundStyle(Theme.danger) }
                     if let editing, editing.id == app.id {
@@ -49,6 +89,7 @@ struct WecomConnectorView: View {
                                     LabeledContent("私聊绑定码", value: time.date < expiry ? code : "已失效").textSelection(.enabled)
                                 }
                             } else { LabeledContent("私聊绑定码", value: "已失效") }
+                            Text("在企微私聊机器人发送绑定码，15 分钟内有效。").font(.caption).foregroundStyle(Theme.muted)
                             Button("刷新绑定码") { run { try await workspace.refreshWecomCode(app) } }
                         }
                         HStack {
@@ -107,6 +148,11 @@ private struct WecomEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if app == nil {
+                Text("在企业微信「工作台 → 智能机器人」新建，选 API 模式 → 使用长连接，填入 BotID 与 Secret。")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
             TextField("BotID", text: $wecomBotID).disabled(app != nil)
             SecureField(app == nil ? "Secret" : "Secret（留空保留）", text: $secret)
             TextField("名称（选填）", text: $name)
@@ -115,6 +161,12 @@ private struct WecomEditor: View {
                 ForEach(bots) { bot in Text(bot.name).tag(bot.id) }
             }
             HStack {
+                if app == nil, let url = URL(string: "https://work.weixin.qq.com/wework_admin/frame#apps") {
+                    Link(destination: url) {
+                        Label("打开企微后台", systemImage: "arrow.up.right").font(.caption)
+                    }
+                    Spacer()
+                }
                 Button(app == nil ? "保存并连接" : "保存") { save(wecomBotID, secret, name, botID) }
                     .disabled(wecomBotID.isEmpty || botID.isEmpty || (app == nil && secret.isEmpty))
                 if canCancel { Button("取消", action: cancel) }

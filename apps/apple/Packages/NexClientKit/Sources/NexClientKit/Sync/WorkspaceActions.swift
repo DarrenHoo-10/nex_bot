@@ -24,6 +24,13 @@ extension WorkspaceStore {
         return try await act(refresh: false) { try await client.cachedImagePreview("/api/attachments/\(id)?preview=1&compact=1", workspaceID: scope) }
     }
 
+    /// Loads the full-resolution inline preview (`/api/attachments/<id>?preview=1`) for viewing original images.
+    public func attachmentFullImage(id: String) async throws -> Data {
+        guard id.wholeMatch(of: /[a-zA-Z0-9_-]+/) != nil else { throw CoreError(kind: .http, message: "图片不存在", status: 404) }
+        let scope = sync.map { "\($0.coreId)/\($0.privacyEpoch)" }
+        return try await act(refresh: false) { try await client.cachedImagePreview("/api/attachments/\(id)?preview=1", workspaceID: scope) }
+    }
+
     public func attachmentVideo(id: String, name: String = "视频.mp4") async throws -> (url: URL, contentType: String?) {
         guard id.wholeMatch(of: /[a-zA-Z0-9_-]+/) != nil else { throw CoreError(kind: .http, message: "视频不存在", status: 404) }
         let scope = sync.map { "\($0.coreId)/\($0.privacyEpoch)" }
@@ -48,7 +55,11 @@ extension WorkspaceStore {
     /// Creates an agent and returns its id (select it with ``select(_:)``).
     @discardableResult
     public func createAgent(name: String, instructions: String = "", appearance: AppearanceChoice? = nil) async throws -> String {
-        try await act { try await client.createBot(name: name, instructions: instructions, appearance: appearance) }
+        let id = try await act { try await client.createBot(name: name, instructions: instructions, appearance: appearance) }
+        // A competing refresh can supersede the post-create directory snapshot.
+        if !ended, bot(id) == nil, !Task.isCancelled { await refresh() }
+        if !ended { conversation(for: id).showNewConversationPreview() }
+        return id
     }
     /// Saves name and instructions; `expertise` is only sent when non-nil.
     public func updateIdentity(botID: String, name: String, instructions: String, expertise: [String]? = nil) async throws {
@@ -59,7 +70,10 @@ extension WorkspaceStore {
         let b = try currentBot(botID)
         try await act { try await client.updateAppearance(id: botID, appearance: choice, version: b.appearanceVersion) }
     }
-    /// Uploads a custom assistant avatar image (up to 10 MiB) and caches its bytes locally.
+    public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
+        try await act { try await client.updateUserAvatar(avatar) }
+    }
+    /// Uploads a custom avatar image (up to 10 MiB) and caches its bytes locally.
     public func uploadBotAvatar(data: Data) async throws -> String {
         let id = try await act(refresh: false) { try await client.uploadBotAvatar(data: data) }
         storeBotAvatar(id, data: data)
@@ -135,6 +149,7 @@ extension WorkspaceStore {
         }.data
     }
     public func cachedTopicFeed(botID: String, conversationID: String, before: Int? = nil, at: Int? = nil) async throws -> Feed {
+        guard pendingGeneration == nil else { throw CancellationError() }
         guard let expected = sync else {
             return try await client.topicFeed(botID: botID, conversationID: conversationID, before: before, at: at)
         }
@@ -142,16 +157,15 @@ extension WorkspaceStore {
         let key = "topic:" + botID + ":" + conversationID + ":" + (before.map { String($0) } ?? "recent")
         let cached = if let scope { await LocalContentCache.shared.load(Feed.self, scope: scope, key: key) } else { nil as Feed? }
         guard scope == contentCacheScope else { throw CancellationError() }
-        if let cached, cached.sync.sameGeneration(as: expected) {
-            if before != nil { return cached }
+        if var current = cached, current.sync.sameDurableStore(as: expected) {
             let topicHead = state?.historySeq ?? -1
-            if !topicCatchUpRequired && (cached.sync.cursor == expected.cursor || topicHead == (cached.messages.last?.seq ?? 0)) {
-                var current = cached
-                current.streaming = topicLiveReplies
+            if before != nil || (!topicCatchUpRequired && (current.sync.cursor == expected.cursor || topicHead == (current.messages.last?.seq ?? 0))) {
+                current.sync = expected
+                if before == nil { current.streaming = topicLiveReplies }
                 return current
             }
         }
-        let cachedRows = cached?.sync.sameGeneration(as: expected) == true ? cached?.messages ?? [] : []
+        let cachedRows = cached?.sync.sameDurableStore(as: expected) == true ? cached?.messages ?? [] : []
         let memory = before == nil ? cachedTopicMessages(botID: botID, topicID: conversationID) : []
         var messages = memory.isEmpty ? cachedRows : memory
         let watermark = at ?? messages.last?.row.int("created_at") ?? expected.at
@@ -195,6 +209,18 @@ extension WorkspaceStore {
         if let existing { draft.id = existing.id; draft.version = existing.version }
         return try await act { try await client.saveRoutine(draft) }
     }
+    /// Saves a prebuilt `RoutineDraft` (e.g. from one-sentence routine parsing).
+    @discardableResult
+    public func saveRoutine(_ draft: RoutineDraft) async throws -> String {
+        try await saveRoutine(
+            botID: draft.botID,
+            name: draft.name,
+            prompt: draft.prompt,
+            schedule: draft.schedule,
+            timeZone: draft.timeZone,
+            taskKind: draft.taskKind
+        )
+    }
     public func setRoutineEnabled(_ routine: Routine, enabled: Bool) async throws {
         let r = (try? currentRoutine(routine.id)) ?? routine
         try await act { try await client.toggleRoutine(id: r.id, version: r.version, enabled: enabled) }
@@ -217,9 +243,28 @@ extension WorkspaceStore {
 
     /// Stops a background job for good (its running round is cancelled; it takes no more input).
     public func stopJob(_ jobID: String) async throws { try await act { try await client.stopJob(jobID: jobID) } }
+    public func stopJob(_ job: Job) async throws { try await act { try await client.stopJob(jobID: job.id, expected: job) } }
+    public func jobHistory(botID: String, offset: Int) async throws -> JobHistoryPage {
+        try await act(refresh: false) {
+            try await client.get("/api/jobs/history", query: [("botId", botID), ("offset", String(offset))])
+        }
+    }
+    public func changeJobArchive(botID: String, jobs: [Job], restore: Bool, undoBatch: String? = nil) async throws -> JobArchiveReceipt {
+        let targets = try jobs.map { job -> JobArchiveBody.Target in
+            guard job.botID == botID, let task = job.taskID, let version = job.archiveVersion else {
+                throw missing("请刷新后台任务列表")
+            }
+            return JobArchiveBody.Target(id: job.id, taskId: task, version: version)
+        }
+        let body = JobArchiveBody(botId: botID, clientId: UUID().uuidString,
+                                  targets: undoBatch == nil ? targets : nil, batchId: undoBatch)
+        return try await act {
+            try await client.post(restore ? "/api/jobs/restore" : "/api/jobs/archive", body: body, as: JobArchiveReceipt.self)
+        }
+    }
     /// Retries a failed background job by sending "再试一次" to it (matches Web `JobReportCard`).
     public func retryJob(_ job: Job) async throws {
-        try await act { try await client.jobInput(jobID: job.id, text: "再试一次", clientID: UUID().uuidString) }
+        try await act { try await client.jobInput(jobID: job.id, text: "再试一次", clientID: UUID().uuidString, expected: job) }
     }
     /// Sends direct user input to a background job from the interactive JobChat view.
     public func sendJobInput(jobID: String, text: String, clientID: String = UUID().uuidString) async throws {
@@ -419,17 +464,35 @@ extension WorkspaceStore {
     public func listModels(provider: String, endpoint: String, apiKey: String = "") async throws -> ModelCatalog {
         try await act(refresh: false) { try await client.listModels(ModelCatalogQuery(provider: provider, endpoint: endpoint, apiKey: apiKey)) }
     }
-    /// Saves the memory plugin. Returns the new plugin state (check `restartRequired`).
-    @discardableResult
-    public func saveMemoryPlugin(enabled: Bool, endpoint: String = "", token: String = "") async throws -> MemoryPluginState {
-        try await act { try await client.saveMemoryPlugin(MemoryPluginSettings(enabled: enabled, endpoint: endpoint.isEmpty ? nil : endpoint, token: token.isEmpty ? nil : token)) }
-    }
-    /// Tests a configuration without saving it. Returns the provider id.
-    public func testMemoryPlugin(endpoint: String, token: String = "") async throws -> String {
-        try await act(refresh: false) { try await client.testMemoryPlugin(MemoryPluginSettings(enabled: true, endpoint: endpoint, token: token.isEmpty ? nil : token)) }
-    }
 
     // MARK: Memory
+
+    public func memoryLibrary() async throws -> MemoryLibrary {
+        try await act(refresh: false) { try await client.memoryLibrary() }
+    }
+
+    // Library changes never invalidate the conversation feed or start a workspace reload.
+    public func memoryShelf() async throws -> MemoryShelf {
+        try await act(refresh: false) { try await client.memoryShelf() }
+    }
+    public func memoryBook(id: String) async throws -> LibraryBook {
+        try await act(refresh: false) { try await client.memoryBook(id: id) }
+    }
+    public func searchLibrary(query: String) async throws -> [LibrarySearchHit] {
+        try await act(refresh: false) { try await client.searchLibrary(query: query) }
+    }
+    public func librarySources(bookID: String, revision: String) async throws -> [LibrarySource] {
+        try await act(refresh: false) { try await client.librarySources(bookID: bookID, revision: revision) }
+    }
+    public func initializeLibraryReading(revision: String) async throws {
+        try await act(refresh: false) { try await client.initializeLibraryReading(revision: revision) }
+    }
+    public func updateLibraryReading(_ update: LibraryReadingUpdate) async throws {
+        try await act(refresh: false) { try await client.updateLibraryReading(update) }
+    }
+    public func setLibraryComposition(enabled: Bool) async throws {
+        try await act(refresh: false) { try await client.setLibraryComposition(enabled: enabled) }
+    }
 
     /// Adds (`existing == nil`) or edits a memory. For an existing one the scope cannot change and its version is echoed.
     @discardableResult
@@ -554,9 +617,8 @@ extension WorkspaceStore {
 // MARK: - Per-assistant model, visible models and unified memory
 
 extension WorkspaceStore {
-    /// Sets the model one assistant chats with; `model == ""` follows the default model. Echoes the assistant's
-    /// `modelSelectionVersion` plus provider and endpoint of the current connection. Core refuses while the assistant has an
-    /// unfinished task (请等待当前任务结束或停止任务后切换模型) and when the version or connection is stale.
+    /// Sets the assistant's choice for new tasks. An empty model follows the provider default.
+    /// Core checks the connection and model selection version, not whether a task is running.
     public func setAgentModel(botID: String, model: String) async throws {
         guard let b = bot(botID) else { throw CoreError(kind: .unsupported, message: "Agent 不存在") }
         guard let config = state?.config else { throw CoreError(kind: .unsupported, message: "请先配置模型连接") }
@@ -594,8 +656,8 @@ extension WorkspaceStore {
     }
     /// Saves the unified memory switch and, when given, the memory model (`""` follows the account default model) and
     /// the backup model (`""` removes it). `version` is the ``MemorySummary/version`` the caller last saw.
-    public func saveMemorySettings(enabled: Bool, model: String? = nil, fallbackModel: String? = nil, version: Int) async throws -> MemorySummary {
-        do { return try await client.saveMemorySettings(enabled: enabled, model: model, fallbackModel: fallbackModel, version: version) } catch { throw report(error) }
+    public func saveMemorySettings(enabled: Bool, model: String? = nil, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, version: Int) async throws -> MemorySummary {
+        do { return try await client.saveMemorySettings(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, version: version) } catch { throw report(error) }
     }
 }
 
@@ -611,7 +673,9 @@ extension WorkspaceStore {
     public func updateConnection(_ connection: ModelConnection, enabled: Bool? = nil, defaultModel: String? = nil) async throws {
         try await saveConnection(id: connection.id, version: connection.version, name: connection.name, provider: connection.provider, endpoint: connection.endpoint, enabled: enabled ?? connection.enabled, defaultModel: defaultModel)
     }
-    public func setDefaultConnection(id: String) async throws { try await act { try await client.setDefaultConnection(id: id) } }
+    public func setDefaultConnection(id: String, model: String? = nil, version: Int? = nil) async throws {
+        try await act { try await client.setDefaultConnection(id: id, model: model, version: version) }
+    }
     public func removeConnection(_ connection: ModelConnection) async throws { try await act { try await client.removeConnection(id: connection.id, version: connection.version) } }
     public func saveModelOptions(connectionID: String, model: String, version: Int, imageInput: Bool, reasoning: [ReasoningLevel], contextWindow: Int?, maxOutputTokens: Int?) async throws {
         try await act { try await client.saveModelOptions(connectionID: connectionID, model: model, version: version, imageInput: imageInput, reasoning: reasoning, contextWindow: contextWindow, maxOutputTokens: maxOutputTokens) }
@@ -620,14 +684,47 @@ extension WorkspaceStore {
     public func listModels(connectionID: String) async throws -> ModelCatalog { try await act(refresh: false) { try await client.listModels(connectionID: connectionID) } }
     public func cliTranslationSettings() async throws -> CliTranslationSettings {
         let settings = try await act(refresh: false) { try await client.cliTranslationSettings() }
-        cliTranslationEnabled = settings.version > 0 && settings.available
+        cliTranslationState = settings
         return settings
     }
 
     public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int) async throws -> CliTranslationSettings {
         let settings = try await act(refresh: false) { try await client.saveCliTranslationSettings(selection, version: version) }
-        cliTranslationEnabled = settings.version > 0 && settings.available
+        cliTranslationState = settings
         return settings
+    }
+
+    public func cliNextStepSettings() async throws -> CliNextStepSettings {
+        cliNextStepReadGeneration &+= 1
+        let readGen = cliNextStepReadGeneration
+        let writeGen = cliNextStepWriteGeneration
+        let hadInFlightSave = cliNextStepInFlightSaves > 0
+        let settings = try await act(refresh: false) { try await client.cliNextStepSettings() }
+        if !Task.isCancelled &&
+            !hadInFlightSave &&
+            cliNextStepInFlightSaves == 0 &&
+            cliNextStepWriteGeneration == writeGen &&
+            cliNextStepReadGeneration == readGen {
+            cliNextStepState = settings
+            return settings
+        }
+        return cliNextStepState ?? settings
+    }
+
+    public func saveCliNextStepSettings(enabled: Bool) async throws -> CliNextStepSettings {
+        cliNextStepWriteGeneration &+= 1
+        cliNextStepReadGeneration &+= 1
+        let writeGen = cliNextStepWriteGeneration
+        cliNextStepInFlightSaves += 1
+        defer { cliNextStepInFlightSaves = max(0, cliNextStepInFlightSaves - 1) }
+        let settings = try await act(refresh: false) { try await client.saveCliNextStepSettings(enabled: enabled) }
+        if cliNextStepWriteGeneration == writeGen {
+            cliNextStepState = settings
+            cliNextStepWriteGeneration &+= 1
+            cliNextStepReadGeneration &+= 1
+            return settings
+        }
+        return cliNextStepState ?? settings
     }
 
     /// Saves which models a provider offers (`nil` = every model). `version` is the one the edit started from.
@@ -747,10 +844,10 @@ extension WorkspaceStore {
     }
 
     @discardableResult
-    public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
+    public func saveTodo(_ item: TodoItem, attachmentIds: [String]? = nil) async throws -> TodoItem {
         var draft = item
         if draft.date.isEmpty && !supportsTodoInbox { draft.date = todoToday }
-        return try await mutateTodos { try await client.saveTodo(draft) }
+        return try await mutateTodos { try await client.saveTodo(draft, attachmentIds: attachmentIds) }
     }
 
     public func actOnTodo(_ item: TodoItem, _ action: String, feedback: String? = nil) async throws {
@@ -777,6 +874,54 @@ extension WorkspaceStore {
                     result.failed += 1
                     if failure.status == 409 {
                         result.unattempted = editable.count - result.moved - result.failed
+                        break
+                    }
+                }
+            }
+            return result
+        }
+    }
+
+    public func batchActOnTodos(_ items: [TodoItem], action: String) async throws -> TodoBatchResult {
+        let eligible = items.filter { item in
+            if action == "complete" { return !item.runningAI && item.status != "done" }
+            if action == "reopen" { return !item.runningAI && item.status == "done" }
+            return true
+        }
+        return try await runTodoBatch(eligible, skipped: items.count - eligible.count) { item in
+            try await self.client.performTodoAction(TodoAction(item, action: action))
+        }
+    }
+
+    public func batchUpdateTodos(_ items: [TodoItem], date: String? = nil, priority: String? = nil) async throws -> TodoBatchResult {
+        let editable = items.filter { !$0.runningAI }
+        return try await runTodoBatch(editable, skipped: items.count - editable.count) { item in
+            var draft = item
+            if let date { draft.date = (date.isEmpty && !self.supportsTodoInbox) ? self.todoToday : date }
+            if let priority { draft.priority = priority }
+            _ = try await self.client.saveTodo(draft)
+        }
+    }
+
+    private func runTodoBatch(_ targets: [TodoItem], skipped: Int, work: @escaping @MainActor (TodoItem) async throws -> Void) async throws -> TodoBatchResult {
+        guard let generation = sync else { throw CancellationError() }
+        guard !targets.isEmpty else { return TodoBatchResult(skipped: skipped) }
+        return try await mutateTodos {
+            var result = TodoBatchResult(skipped: skipped)
+            for item in targets {
+                try Task.checkCancellation()
+                guard sync?.sameGeneration(as: generation) == true else { throw CancellationError() }
+                do {
+                    try await work(item)
+                    result.done += 1
+                } catch {
+                    let failure = CoreError.wrap(error)
+                    if failure.isCancellation || failure.endsSession || failure.kind == .identityChanged || failure.code == "identity_unavailable" {
+                        throw error
+                    }
+                    result.failed += 1
+                    if failure.status == 409 {
+                        result.unattempted = targets.count - result.done - result.failed
                         break
                     }
                 }

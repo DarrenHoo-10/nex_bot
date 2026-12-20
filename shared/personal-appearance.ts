@@ -1,10 +1,6 @@
-export const companionShapes = ["soft", "bean", "pebble", "bud"] as const;
-export const companionColors = ["teal", "ink", "blue", "clay", "plum"] as const;
-export const portraitIds = ["fox", "owl", "cat", "bear", "rabbit", "dog", "panda", "koala", "tiger", "deer", "penguin", "seal", "otter", "octopus", "frog", "robot", "astronaut", "star", "cloud", "sprout"] as const;
-export const graphicAvatarIds = ["female-03", "female-04", "female-05", "female-06", "female-07", "female-12", "male-01", "male-02", "male-03", "male-04", "male-05", "male-06", "secretary-01", "secretary-02", "secretary-03"] as const;
-export type GraphicAvatarId = typeof graphicAvatarIds[number];
-export const qAvatarIds = ['blue-maid','orange-flower','white-dragon','purple-cat','gold-bat'] as const;
-export type QAvatarId = typeof qAvatarIds[number];
+export const plushIds = ["blue", "green", "apricot", "iris", "petal", "slate"] as const;
+export type PlushId = typeof plushIds[number];
+
 export const CUSTOM_AVATAR_MAX_BYTES = 10 * 1024 * 1024;
 export const CUSTOM_AVATAR_PREFIX = "/api/bots/avatars/";
 export const CUSTOM_AVATAR_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
@@ -29,26 +25,85 @@ export function customAvatarId(pathname: string): string | undefined {
   return CUSTOM_AVATAR_ID_PATTERN.test(raw) ? raw : undefined;
 }
 
-export type Appearance =
-  | { kind: "companion"; shape: typeof companionShapes[number]; color: typeof companionColors[number] }
-  | { kind: "portrait"; id: typeof portraitIds[number] }
-  | { kind: "graphic"; id: GraphicAvatarId }
-  | { kind: "q"; id: QAvatarId }
-  | { kind: "custom"; id: string };
-export function defaultAppearance(botId = "", firstId = ""): Appearance {
-  if (!botId || botId === firstId) return { kind: "graphic", id: "secretary-01" };
+export type Appearance = { kind: "plush"; id: PlushId } | { kind: "custom"; id: string };
+
+export const userPortraits = [
+  { id: "shades", name: "墨镜" },
+  { id: "cap", name: "蓝帽" },
+  { id: "hoops", name: "金环" },
+  { id: "beanie", name: "红帽" },
+  { id: "breeze", name: "晚风" },
+  { id: "beat", name: "节拍" },
+] as const;
+export type UserPreset = typeof userPortraits[number];
+export type UserAppearance = { kind: "preset"; id: UserPreset["id"] } | { kind: "custom"; id: string };
+
+export interface UserAvatarPreference {
+  appearance: UserAppearance;
+  animated: boolean;
+  version: number;
+}
+
+export function parseUserAppearance(value: unknown): UserAppearance {
+  if (value && typeof value === "object" && "kind" in value && value.kind === "preset" && "id" in value) {
+    const preset = userPortraits.find(item => item.id === value.id);
+    if (preset) return { kind: "preset", id: preset.id };
+  }
+  if (value && typeof value === "object" && "kind" in value && value.kind === "custom" && "id" in value &&
+      typeof value.id === "string" && CUSTOM_AVATAR_ID_PATTERN.test(value.id)) return { kind: "custom", id: value.id };
+  throw new Error("请选择有效的头像");
+}
+
+// Only persisted drafts may use retired IDs. Never accept them as a new choice.
+export function storedUserAppearance(value: unknown): UserAppearance {
+  if (value && typeof value === "object" && "kind" in value && "id" in value && typeof value.id === "string") {
+    const previous: readonly string[] = value.kind === "plush" ? plushIds
+      : value.kind === "preset" ? ["star", "knot", "orbit", "bloom", "heart", "chrome", "fox", "frog", "shiba", "cat", "bunny", "bear"] : [];
+    const index = previous.indexOf(value.id);
+    if (index >= 0) return { kind: "preset", id: userPortraits[index % userPortraits.length].id };
+  }
+  return parseUserAppearance(value);
+}
+
+function stableSlot(key: string, count: number) {
   let seed = 0;
-  for (const ch of botId) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
-  return { kind: "companion", shape: companionShapes[seed % 4], color: companionColors[Math.floor(seed / 4) % 5] };
+  for (let i = 0; i < key.length; i++) seed = (seed * 31 + key.charCodeAt(i)) >>> 0;
+  return seed % count;
+}
+
+export function defaultUserAppearance(coreId: string): UserAppearance {
+  return { kind: "preset", id: userPortraits[stableSlot(coreId, userPortraits.length)].id };
+}
+
+export function defaultAppearance(botId = "", firstId = ""): Appearance {
+  if (!botId || botId === firstId) return { kind: "plush", id: "blue" };
+  return { kind: "plush", id: plushIds[stableSlot(botId, plushIds.length)] };
+}
+
+/** Stable default-color anchor: earliest-created Bot, unaffected by main-Bot pinning at the top of the list. */
+export function firstCreatedBotId(bots?: readonly { id?: unknown; created_at?: unknown }[]): string {
+  if (!bots?.length) return "";
+  let bestId = String(bots[0]?.id ?? "");
+  let bestAt = Number.POSITIVE_INFINITY;
+  let sawTimestamp = false;
+  for (const bot of bots) {
+    const raw = bot?.created_at;
+    const at = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+    if (!Number.isFinite(at)) continue;
+    const botId = String(bot.id ?? "");
+    if (!sawTimestamp || at < bestAt || (at === bestAt && botId < bestId)) {
+      sawTimestamp = true;
+      bestAt = at;
+      bestId = botId;
+    }
+  }
+  return bestId;
 }
 
 export function parseAppearance(value: unknown): Appearance {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("头像配置无效");
   const data = value as Record<string, unknown>;
-  if(data.kind==='q' && qAvatarIds.some(id=>id===data.id)) return {kind:'q',id:data.id as QAvatarId};
-  if (data.kind === "companion" && companionShapes.some((s) => s === data.shape) && companionColors.some((c) => c === data.color)) return { kind: "companion", shape: data.shape as typeof companionShapes[number], color: data.color as typeof companionColors[number] };
-  if (data.kind === "portrait" && portraitIds.some((id) => id === data.id)) return { kind: "portrait", id: data.id as typeof portraitIds[number] };
-  if (data.kind === "graphic" && graphicAvatarIds.some((id) => id === data.id)) return { kind: "graphic", id: data.id as GraphicAvatarId };
+  if (data.kind === "plush" && plushIds.some(id => id === data.id)) return { kind: "plush", id: data.id as PlushId };
   if (data.kind === "custom" && typeof data.id === "string" && CUSTOM_AVATAR_ID_PATTERN.test(data.id)) return { kind: "custom", id: data.id };
-  throw new Error("请选择有效的头像形状与颜色");
+  throw new Error("请选择有效的头像");
 }

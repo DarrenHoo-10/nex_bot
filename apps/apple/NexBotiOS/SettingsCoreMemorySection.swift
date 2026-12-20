@@ -30,7 +30,7 @@ struct CoreMemorySection: View {
                     .pickerStyle(.menu).labelsHidden()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 6).padding(.vertical, 4)
-                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .iosToneInset(radius: IOSToneRadius.md)
                 }
                 if !error.isEmpty { InlineBanner(text: error) }
                 if let view {
@@ -79,7 +79,12 @@ private struct CoreScopeForm: View {
             lines("主题索引", text: $topics)
             if !error.isEmpty { InlineBanner(text: error) }
             PrimaryButton(title: pending ? "保存中…" : "保存", busy: pending, brand: true, action: save).disabled(pending)
-            if saved { Label("已保存", systemImage: "checkmark").font(.subheadline.weight(.medium)).foregroundStyle(Theme.success) }
+            if saved {
+                HStack(spacing: 6) {
+                    IOSToneDoneCheckmark(size: 16)
+                    Text("已保存").font(.subheadline.weight(.medium)).foregroundStyle(Theme.done)
+                }
+            }
         }
         .disabled(pending)
         .padding(14).cardStyle()

@@ -1,7 +1,8 @@
 import { normalizeImageGenerationUrl } from '../../shared/image-generation.ts';
 import { decodeGeneratedImage } from '../generated-image.ts';
 import { attachmentLimit } from './chat-files.ts';
-import { text, type CoreStore } from './store.ts';
+import { hash, text, type CoreStore } from './store.ts';
+import { assertPublicUrlSync, createPublicFetch, PublicNetGuardError } from './net-guard.ts';
 
 export class ImageModels {
   constructor(readonly store: CoreStore) {}
@@ -26,13 +27,17 @@ export class ImageModels {
     if (!row) throw new Error(modelId === undefined ? '请先在设置的模型页选择生图模型' : '此模型未被选为生图模型，请重新读取模型列表');
     return row;
   }
-  /** The versions a generation started from; a provider or selection edited meanwhile makes the result stale. */
+  /** The general connection version also changes when switching the default chat model. */
   stamp(connectionId: string) {
-    return { connectionId, connection: Number(this.store.connection(connectionId)?.version ?? -1), selection: this.store.imageModelSelection(connectionId).version };
+    const transport = this.store.get(`SELECT c.provider_id, c.endpoint, c.display_name, s.ciphertext
+      FROM model_connections c JOIN secrets s ON s.id=c.credential_ref
+      WHERE c.id=? AND c.status='active' AND c.enabled=1`, connectionId);
+    const connection = transport ? hash(JSON.stringify(transport)) : null;
+    return { connectionId, connection, selection: this.store.imageModelSelection(connectionId).version };
   }
   unchanged(stamp: ReturnType<ImageModels['stamp']>) {
     const now = this.stamp(stamp.connectionId);
-    return now.connection === stamp.connection && now.selection === stamp.selection;
+    return stamp.connection !== null && now.connection === stamp.connection && now.selection === stamp.selection;
   }
   async generate(args: Record<string, unknown>, signal: AbortSignal) {
     const row = this.select(args.modelId), prompt = text(args.prompt, 16000);
@@ -40,14 +45,26 @@ export class ImageModels {
     const size = args.size === undefined ? '1024x1024' : text(args.size, 30);
     if (!['1024x1024', '1536x1024', '1024x1536', 'auto'].includes(size)) throw new Error('不支持的图片尺寸');
     const endpoint = normalizeImageGenerationUrl(connection.endpoint);
+    if (this.store.restrictPrivateNetwork) {
+      assertPublicUrlSync(endpoint, { allowHttp: false });
+    }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     headers.Authorization = `Bearer ${connection.apiKey}`;
     const timeout = AbortSignal.timeout(180000), combined = AbortSignal.any([signal, timeout]);
+    const requestFetch = this.store.restrictPrivateNetwork
+      ? createPublicFetch({
+          allowHttp: false,
+          ...(this.store.allowedPrivateModelHosts.length ? { allowPrivateHosts: this.store.allowedPrivateModelHosts } : {}),
+        })
+      : fetch;
     let response: Response;
     try {
-      response = await fetch(endpoint + '/images/generations', { method: 'POST', headers, redirect: 'error', signal: combined,
+      response = await requestFetch(endpoint + '/images/generations', { method: 'POST', headers, redirect: 'error', signal: combined,
         body: JSON.stringify({ model: row.model, prompt, n: 1, size, ...(/^gpt-image(?:-|$)/.test(String(row.model)) ? {} : { response_format: 'b64_json' }) }) });
-    } catch { throw new Error(signal.aborted ? '生图已停止' : timeout.aborted ? '生图请求超时' : '无法连接生图服务'); }
+    } catch (error) {
+      if (error instanceof PublicNetGuardError) throw error;
+      throw new Error(signal.aborted ? '生图已停止' : timeout.aborted ? '生图请求超时' : '无法连接生图服务');
+    }
     if (!response.ok) { await response.body?.cancel(); throw new Error(`生图服务返回 HTTP ${response.status}`); }
     const reader = response.body?.getReader();
     if (!reader) throw new Error('生图服务未返回图片');

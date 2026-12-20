@@ -137,6 +137,22 @@ describe("Background job conversation", () => {
     expect(container.textContent).not.toContain("换种说法再复述一遍");
     expect(container.querySelector(".job-chat-steps")!.textContent).toBe("1 项操作");
   });
+  it("keeps one safe failure notice after a partial answer and a failed job report", async () => {
+    const data = jobDetail("question");
+    const failure = '{"type":"error","error":{"type":"service_unavailable_error","message":"private detail"}}';
+    data.messages = [
+      { id: "brief", task_id: "t1", role: "user", content: "检查任务", created_at: 1000 },
+      { id: "partial", task_id: "t1", role: "assistant", content: "已完成第一步", created_at: 1100 },
+      { id: "failure", task_id: "t1", role: "system", content: failure, stream_progress: "正在读取", created_at: 1200 },
+    ];
+    data.reports = [{ id: "report", task_id: "t1", state: "failed", summary: failure, automatic: 1, created_at: 1201 }];
+    fixture.api.mockResolvedValue(data);
+    await mountJob();
+    expect(container.textContent).toContain("已完成第一步");
+    expect(container.querySelectorAll(".failure-notice")).toHaveLength(1);
+    expect(container.textContent).toContain("模型服务暂时繁忙");
+    expect(container.innerHTML).not.toMatch(/private detail|service_unavailable_error/);
+  });
   it("sends a message to the job as input and shows it at once", async () => {
     fixture.api.mockImplementation(async (route: string) => route === "jobs/input" ? { jobId: "j" } : jobDetail("question"));
     await mountJob();

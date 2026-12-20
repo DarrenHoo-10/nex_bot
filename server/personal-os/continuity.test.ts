@@ -87,24 +87,85 @@ describe('Continuous personal assistant and memory',()=>{
     const checkpoint=app.store.get('SELECT first_entry FROM context_checkpoints WHERE first_entry=last_entry')!;
     expect(app.agents.search(bot,'entry:'+checkpoint.first_entry)[0].content).toContain('OLDER-DETAIL');
   },60000);
-  it('leaves original results intact and reports the capacity error only when every summary failed and the request still does not fit',async()=>{
-    const {app,fake,bot}=await fixture();
+  function fillToolContext({app,fake,bot}:Fixture){
     const first=app.runtime.memory.write(bot,{title:'前期资料',content:'FAILURE-ORIGINAL '+ '资料'.repeat(9000)});
     const second=app.runtime.memory.write(bot,{title:'最新资料',content:'FAILURE-RECENT '+ '信息'.repeat(9000)});
     fake.scripts.push({action:'memory.read',args:{documentId:first.documentId}},{action:'memory.read',args:{documentId:second.documentId}});
+  }
+  it('recovers a 503 from the memory model with the chat model and continues without replaying tools',async()=>{
+    const f=await fixture(),{app,fake,bot}=f;
+    app.runtime.memory.personal.saveGlobal({version:0,enabled:false,model:'unavailable-memory'});
+    fillToolContext(f);
+    fake.setOverride(body=>body.model==='unavailable-memory'?new Response('synthetic outage',{status:503}):undefined);
+    const task=app.agents.send(bot,'继续','recover-compact').taskId;
+    await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',task)?.status==='succeeded',app);
+    expect(fake.requests.filter(row=>!row.stream).map(row=>row.model)).toEqual(['unavailable-memory','fixture-chat']);
+    expect(app.store.all("SELECT model,status FROM assistant_usage WHERE task_id=? AND purpose='compact' ORDER BY rowid",task)).toEqual([
+      {model:'unavailable-memory',status:'unknown'},{model:'fixture-chat',status:'succeeded'},
+    ]);
+    expect(app.store.all('SELECT target FROM compaction_failures')).toHaveLength(0);
+    expect(app.store.all('SELECT id FROM tool_calls WHERE task_id=?',task)).toHaveLength(2);
+    expect(JSON.stringify(fake.requests.at(-1))).toContain('工具结果摘要');
+    const checkpoint=app.store.get('SELECT first_entry FROM context_checkpoints WHERE task_id=?',task)!;
+    expect(app.agents.search(bot,'entry:'+checkpoint.first_entry)[0].content).toContain('FAILURE-ORIGINAL');
+  },60000);
+  it('continues with temporary references after all compression routes return 503 and never replays tools',async()=>{
+    const f=await fixture(),{app,fake,bot}=f;
+    app.runtime.memory.personal.saveGlobal({version:0,enabled:false,model:'private-memory',fallbackModel:'private-backup'});
+    fillToolContext(f);
+    fake.setOverride(body=>body.stream?undefined:new Response('private-response',{status:503}));
+    const task=app.agents.send(bot,'继续','compression-outage').taskId;
+    await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',task)?.status==='succeeded',app);
+    expect(fake.requests.filter(row=>!row.stream).map(row=>row.model)).toEqual(['private-memory','private-backup','fixture-chat']);
+    const answer=JSON.stringify(fake.requests.at(-1));
+    expect(answer).toContain('工具结果已临时收起');
+    expect(answer).toContain('FAILURE-RECENT');
+    expect(answer).not.toMatch(/FAILURE-ORIGINAL|private-response|private-memory/);
+    const ref=answer.match(/memory.search 查询 (entry:[a-f0-9]+)/)![1];
+    expect(app.agents.search(bot,ref)[0].content).toContain('FAILURE-ORIGINAL');
+    expect(app.store.all('SELECT id FROM tool_calls WHERE task_id=?',task)).toHaveLength(2);
+    expect(app.store.all('SELECT attempts FROM compaction_failures')).toEqual([{attempts:1}]);
+    expect(app.store.all('SELECT id FROM context_checkpoints')).toHaveLength(0);
+    expect(JSON.stringify(app.runtime.projection.load(runtimeOf(app,bot)))).not.toContain('工具结果已临时收起');
+    await wait(()=>!app.runtime.workers.size,app);
+    fake.setOverride(undefined);
+    await turn(app,bot,'恢复后继续','after-compression-outage');
+    expect(app.store.all('SELECT id FROM context_checkpoints').length).toBeGreaterThan(0);
+    expect(app.store.all('SELECT attempts FROM compaction_failures')).toHaveLength(0);
+    expect(app.store.all('SELECT id FROM tool_calls')).toHaveLength(2);
+    expect(app.agents.search(bot,ref)[0].content).toContain('FAILURE-ORIGINAL');
+  },120000);
+  it('does not install a truncated digest or a temporary local edit',async()=>{
+    const f=await fixture(),{app,fake,bot}=f;
+    fillToolContext(f);
     // The summarizer is cut off at its cap with far more than 30% of the original written: not a usable digest.
     fake.setOverride(body=>body.stream?undefined:{choices:[{message:{content:'长'.repeat(12000)},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:10}});
     const task=app.agents.send(bot,'保留原文，摘要失败不得丢弃内容','pressure-failure').taskId;
-    await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',task)?.status==='failed',app);
-    expect(app.store.get('SELECT result_summary FROM tasks WHERE id=?',task)?.result_summary).toContain('资料太多，超过了模型一次能读的量');
+    await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',task)?.status==='succeeded',app);
+    expect(JSON.stringify(fake.requests.at(-1))).toContain('工具结果已临时收起');
+    expect(app.store.get('SELECT last_error FROM compaction_failures')?.last_error).toContain('未完整结束');
     expect(app.store.all('SELECT * FROM context_checkpoints')).toHaveLength(0);
     const session=app.store.get('SELECT id FROM runtime_sessions WHERE bot_id=?',bot)!;
     const entries=app.runtime.projection.load(String(session.id))!;
     expect(entries.some(entry=>entry.type==='context_edit')).toBe(false);
     expect(JSON.stringify(entries)).toContain('FAILURE-ORIGINAL');expect(JSON.stringify(entries)).toContain('FAILURE-RECENT');
-    expect(fake.requests.filter(row=>row.stream)).toHaveLength(2);
+    expect(fake.requests.filter(row=>row.stream)).toHaveLength(3);
     // The failure is remembered against the result, with its backoff.
     expect(app.store.all('SELECT target,attempts FROM compaction_failures')).toHaveLength(1);
+  },60000);
+  it('keeps exact user requirements and shows a safe cause if those alone exceed capacity during an outage',async()=>{
+    const {app,bot,fake}=await fixture();
+    await turn(app,bot,'保留第一项要求。'+'甲'.repeat(19000),'outage-required-one');
+    fake.setOverride(body=>body.stream?undefined:new Response('private-response',{status:503}));
+    const task=await turn(app,bot,'同时保留第二项要求。'+'乙'.repeat(19000),'outage-required-two','failed');
+    const detail=String(app.store.get('SELECT result_summary FROM tasks WHERE id=?',task)?.result_summary);
+    expect(detail).toContain('上下文自动压缩失败（模型服务返回 HTTP 503）');
+    expect(detail).toContain('原文已保留');
+    expect(detail).not.toContain('private-response');
+    expect(streamed(fake)).toHaveLength(1);
+    const entries=JSON.stringify(app.runtime.projection.load(runtimeOf(app,bot)));
+    expect(entries).toContain('甲'.repeat(19000));
+    expect(entries).toContain('乙'.repeat(19000));
   },60000);
   it('pages an oversized result explicitly and retrieves original ranges without re-executing the source tool',async()=>{
     const {app,fake,bot}=await fixture();
@@ -165,6 +226,7 @@ describe('Continuous personal assistant and memory',()=>{
     const {app,fake,bot}=await fixture();
     const compact=await backlog(app,bot,fake,Array.from({length:5},(_,i)=>[`BACKLOG-REPLY-${i} `+'回答'.repeat(5000)]));
     expect(compact.length).toBeGreaterThanOrEqual(2);
+    expect(app.store.get('SELECT version FROM conversation_working_notes WHERE bot_id=?',bot)?.version).toBe(1);
     expect(JSON.stringify(compact[0])).toContain('BACKLOG-REPLY-0');expect(JSON.stringify(compact[0])).not.toContain('"role\\":\\"summary\\"');
     expect(JSON.stringify(compact.at(-1))).toContain('"role\\":\\"summary\\"');
     const last=JSON.stringify(fake.requests.filter(row=>row.stream).at(-1));
@@ -229,6 +291,116 @@ describe('Continuous personal assistant and memory',()=>{
     memory.saveGlobal({version:2,enabled:true,fallbackModel:''});
     expect(memory.summary()).toMatchObject({model:'fixture-memory',fallbackModel:''});expect(memory.fallback()).toBeUndefined();
     expect(app.runtime.tidyModel(bot)).not.toHaveProperty('fallback');
+    expect(app.runtime.tidyModel(bot)).toMatchObject({chatFallback:{model:'fixture-chat'},batchWindow:64000});
+  });
+  it('deduplicates compression retries, honors the chosen backup and does not extend retries to memory extraction',async()=>{
+    const {app,bot,fake}=await fixture();
+    const call={botId:bot,purpose:'compact',instruction:'summary',content:'source',model:'unavailable',chatFallback:{model:'fixture-chat'}};
+    fake.setOverride(body=>body.model==='unavailable'?new Response(null,{status:503}):undefined);
+    await assistantCompletion(app.store,{...call,fallback:{model:'available-backup'}});
+    expect(fake.requests.splice(0).map(request=>request.model)).toEqual(['unavailable','available-backup']);
+    await assistantCompletion(app.store,{...call,purpose:'maintain',fallback:{model:'unavailable'}});
+    expect(fake.requests.splice(0).map(request=>request.model)).toEqual(['unavailable','fixture-chat']);
+    await expect(assistantCompletion(app.store,{...call,purpose:'retain'})).rejects.toThrow('503');
+    expect(fake.requests.splice(0).map(request=>request.model)).toEqual(['unavailable']);
+    await expect(assistantCompletion(app.store,{...call,chatFallback:{model:'unavailable'}})).rejects.toThrow('503');
+    expect(fake.requests.splice(0).map(request=>request.model)).toEqual(['unavailable']);
+  });
+  it('routes memory and compaction to their saved connections, even with identical IDs and no provider default', async () => {
+    const {app,bot,fake}=await fixture(), other=await startFakePersonalMemory();
+    try {
+      const memory=app.runtime.memory.personal, model='fixture-memory';
+      const original=String(app.store.defaultConnection()!.id);
+      const connectionId=app.store.saveConnection({name:'Other',provider:'openai',endpoint:other.origin+'/v1',apiKey:'synthetic-only'});
+      app.store.saveModelOptions({connectionId,model,contextWindow:32000,version:0});
+      const saved=memory.saveGlobal({version:0,enabled:true,model,modelConnectionId:connectionId,
+        fallbackModel:model,fallbackConnectionId:original});
+      expect(saved).toMatchObject({modelConnectionId:connectionId,fallbackConnectionId:original});
+      expect(memory.window(memory.settings(bot))).toBe(8000);
+      const tidy=app.runtime.tidyModel(bot);
+      expect(tidy).toMatchObject({model,connectionId,contextWindow:32000,batchWindow:32000,
+        fallback:{model,connectionId:original},chatFallback:{connectionId:original,model:'fixture-chat'}});
+      const success={choices:[{finish_reason:'stop',message:{content:'{"ok":true}'}}],usage:{prompt_tokens:11,completion_tokens:4}};
+      other.setOverride(()=>success);
+      await expect(memory.call(memory.settings(bot),'extract','extract',{},new AbortController().signal)).resolves.toMatchObject({ok:true});
+      expect(fake.requests).toHaveLength(0);
+      other.setOverride(()=>new Response(null,{status:503}));
+      fake.setOverride(()=>success);
+      await memory.call(memory.settings(bot),'extract','extract',{},new AbortController().signal);
+      await assistantCompletion(app.store,{botId:bot,purpose:'compact',instruction:'summary',content:'source',...tidy});
+      expect(other.requests.map(r=>r.model)).toEqual([model,model,model]);
+      expect(fake.requests.map(r=>r.model)).toEqual([model,model]);
+      const version=Number(app.store.connection(connectionId)!.version);
+      app.store.saveConnection({id:connectionId,version,name:'Other',provider:'openai',endpoint:other.origin+'/v1',enabled:false});
+      expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model});
+      expect(()=>memory.saveGlobal({version:1,enabled:true,fallbackModel:model,fallbackConnectionId:connectionId})).toThrow('不可用');
+      app.store.removeConnection({id:connectionId,version:version+1});
+      expect(memory.summary()).toMatchObject({modelConnectionId:connectionId});
+      expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model});
+      expect(()=>memory.saveGlobal({version:1,enabled:true,model,modelConnectionId:connectionId})).toThrow('不可用');
+      memory.saveGlobal({version:1,enabled:true,fallbackModel:''});
+      expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model:'fixture-chat'});
+      await expect(memory.call(memory.settings(bot),'extract','extract',{},new AbortController().signal)).rejects.toThrow('记忆模型不可用');
+      expect(fake.requests).toHaveLength(2);
+    } finally { await other.close(); }
+  });
+  it('pins pre-migration model IDs to the provider that was default and leaves blank choices automatic', async () => {
+    const { app }=await fixture();
+    const id=app.store.saveConnection({name:'Selected',provider:'openai',endpoint:'https://selected.example.invalid/v1',
+      defaultModel:'model-on-second',apiKey:'synthetic-only'});
+    app.store.setDefaultConnection({id});
+    app.store.run("UPDATE workspace_memory_settings SET model='pinned',fallback_model='',version=7 WHERE id=1");
+    app.store.run('ALTER TABLE workspace_memory_settings DROP COLUMN model_connection_id');
+    app.store.run('ALTER TABLE workspace_memory_settings DROP COLUMN fallback_connection_id');
+    app.store.run('DELETE FROM schema_migrations WHERE version=95');
+    const {CoreStore}=await import('./store.ts');
+    for (let round=0;round<2;round++) {
+      const reopened=new CoreStore(app.store.dir,app.store.key,'synthetic-token');
+      try {
+        expect(reopened.get('SELECT * FROM workspace_memory_settings WHERE id=1')).toMatchObject({
+          model:'pinned',model_connection_id:id,fallback_connection_id:null,version:7,
+        });
+        if (!round) reopened.setDefaultConnection({id:'default'});
+      } finally { reopened.close(); }
+    }
+  });
+  it('updates both defaults atomically and preserves legacy bindings across switches, toggles and resets', async () => {
+    const {app,bot}=await fixture(), memory=app.runtime.memory.personal;
+    const original=String(app.store.defaultConnection()!.id);
+    const id=app.store.saveConnection({name:'Other',provider:'openai',endpoint:'https://second.example.invalid/v1',apiKey:'synthetic-only'});
+    const version=Number(app.store.connection(id)!.version);
+    memory.saveGlobal({version:0,enabled:false,model:'fixture-memory',fallbackModel:'backup'});
+    expect(()=>app.store.setDefaultConnection({id})).toThrow('选择默认模型');
+    expect(()=>app.store.setDefaultConnection({id,model:'other-model',version:version+1})).toThrow('已在其他设备修改');
+    expect(app.store.defaultConnection()?.id).toBe(original);
+    app.store.setDefaultConnection({id,model:'other-model',version});
+    expect(app.store.defaultConnection()).toMatchObject({id,default_model:'other-model'});
+    const saved=memory.saveGlobal({version:1,enabled:true,model:'fixture-memory'});
+    expect(saved).toMatchObject({modelConnectionId:original,fallbackConnectionId:original});
+    expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model:'fixture-memory'});
+    expect(app.store.modelConfig(bot).connectionId).toBe(original);
+    expect(app.store.modelConfig(app.store.createBot('合成新助手'))).toMatchObject({connectionId:id,model:'other-model'});
+    const cleared=memory.saveGlobal({version:2,enabled:true,model:'',fallbackModel:''});
+    expect(cleared).toMatchObject({modelConnectionId:null,fallbackConnectionId:null});
+    expect(app.runtime.tidyModel(bot)).toMatchObject({connectionId:original,model:'fixture-chat'});
+  });
+  it('uses the one-turn connection even when its model ID matches the failed memory model',async()=>{
+    const {app,bot,fake}=await fixture(),other=await startFakePersonalMemory();
+    try{
+      const model='fixture-chat';
+      const connectionId=app.store.saveConnection({name:'Other',provider:'openai',endpoint:other.origin+'/v1',defaultModel:model,apiKey:'synthetic-only'});
+      app.store.saveModelOptions({connectionId,model,contextWindow:32000,version:0});
+      app.runtime.memory.personal.saveGlobal({version:0,enabled:false,model});
+      vi.spyOn(app.runtime,'kick').mockImplementation(()=>{});
+      const {taskId}=app.agents.send(bot,'本轮换供应商','override-compact',undefined,{newConversation:true,modelSelection:{connectionId,model}});
+      const tidy=app.runtime.tidyModel(bot,taskId!);
+      expect(tidy).toMatchObject({contextWindow:64000,batchWindow:32000,chatFallback:{connectionId,model}});
+      expect(app.runtime.tidyModel(bot)).not.toHaveProperty('chatFallback');
+      fake.setOverride(()=>new Response(null,{status:503}));
+      await assistantCompletion(app.store,{botId:bot,taskId:taskId!,purpose:'compact',instruction:'summary',content:'source',...tidy});
+      expect(fake.requests.map(row=>row.model)).toEqual([model]);
+      expect(other.requests.map(row=>row.model)).toEqual([model]);
+    }finally{await other.close();}
   });
   it('uses one persistent switch for existing and future assistants and rejects stale changes',async()=>{
     const {app,bot}=await fixture(), memory=app.runtime.memory.personal;
@@ -418,11 +590,44 @@ describe('Continuous personal assistant and memory',()=>{
   // Three 10240-character turns put the raw estimate just below H and 90% of the 64,000-token window
   // (the count behind that line also carries the prompt, whose memory section is a few hundred tokens longer than it was; the broker description and prompt grew again with user topics, hence 10240 characters.)
   const ballast='合成资料'.repeat(2560);
+  it.each([false,true])('reuses the live chat prefix without exposing a summarizer tool proposal (proposal=%s)',async(propose)=>{
+    const {app,bot,fake}=await fixture();
+    app.runtime.memory.personal.saveGlobal({version:0,enabled:false,model:'fixture-memory'});
+    await turn(app,bot,'历史甲 '+ballast,'prefix-a');
+    const prior=await turn(app,bot,'历史乙 '+ballast,'prefix-b');
+    // Simulate a recent, substantial provider receipt, without retaining any payload in Core.
+    app.store.run("UPDATE model_invocations SET cache_read=input_tokens-100 WHERE run_id IN (SELECT id FROM task_runs WHERE task_id=?)",prior);
+    const previous=streamed(fake).at(-1)!;
+    fake.scripts.push(propose ? {action:'agent.directory',args:{}} : JSON.stringify({history:'合成历史摘要'}),'本轮回答');
+    const task=await turn(app,bot,'本轮目标 '+ballast,'prefix-c');
+    const prefix=streamed(fake).at(-2)!;
+    expect(prefix.model).toBe('fixture-chat');
+    expect(prefix.tools).toEqual(previous.tools);
+    const priorMessages=previous.messages as Wire[], messages=prefix.messages as Wire[];
+    const reminder=priorMessages.findIndex(m=>typeof m.content==='string'&&m.content.startsWith('<system-reminder>'));
+    expect(reminder).toBeGreaterThan(1);
+    expect(messages.slice(0,reminder)).toEqual(priorMessages.slice(0,reminder));
+    expect(JSON.stringify(messages.at(-1))).toContain('仅整理以上历史');
+    expect(JSON.stringify(messages)).not.toContain('本轮目标');
+    const answer=JSON.stringify(streamed(fake).at(-1));
+    expect(answer).toContain('本轮目标');
+    expect(answer).not.toContain('仅整理以上历史');
+    expect(app.store.all('SELECT id FROM tool_calls WHERE task_id=?',task)).toHaveLength(0);
+    expect(app.store.get('SELECT result_summary FROM tasks WHERE id=?',task)?.result_summary).toBe('本轮回答');
+    const usage=app.store.get("SELECT i.status FROM model_invocations i JOIN task_runs r ON r.id=i.run_id WHERE r.task_id=? AND i.purpose='compact'",task);
+    expect(usage?.status).toBe(propose?'failed':'succeeded');
+    if(propose)expect(fake.requests.some(row=>!row.stream&&row.model==='fixture-memory')).toBe(true);
+    else {
+      expect(answer).toContain('合成历史摘要');
+      expect(fake.requests.every(row=>row.stream)).toBe(true);
+    }
+  },120000);
   it('starts reduction on the calibrated count: a low ratio does not delay it past the raw 90% net, a high one brings it forward',async()=>{
-    // H of the 64,000-token window is 57,856. Without a ratio three of these turns (~54,000 raw) still fit.
+    // Three turns pass the live fold threshold before the 90% safety limit.
     const control=await fixture();
     for(const n of [0,1,2])await turn(control.app,control.bot,`第${n}轮 ${ballast}`,'control-'+n);
-    expect(control.app.store.all('SELECT * FROM context_checkpoints')).toHaveLength(0);
+    expect(control.app.store.all('SELECT * FROM context_checkpoints').length).toBeGreaterThan(0);
+    expect(JSON.stringify(streamed(control.fake).at(-1))).not.toContain('第0轮');
     // Receipts that read 30% above the estimate: the calibrated count reaches H first.
     const high=await fixture();
     high.fake.setUsageScale(1.3);high.app.store.calibration.record(high.app.store.modelConfig(),2600,2000);
@@ -465,7 +670,7 @@ describe('Continuous personal assistant and memory',()=>{
     expect(requests.length).toBeGreaterThan(2);
     for(const [index,messages] of requests.slice(1).entries())expect(JSON.stringify(messages.slice(0,requests[index].length))).toBe(JSON.stringify(requests[index]));
   };
-  it('never reduces between the soft threshold and the input budget: the request goes out as it is, however far above the threshold',async()=>{
+  it('does not start live reduction just because a low idle threshold was configured',async()=>{
     const {app,fake,bot}=await fixture();
     // S = 12,000 tokens; the input budget H is 160,000. Three results of ~13,500 tokens each put the context far above S.
     configure(app,fake,{contextWindow:200000,contextBudget:12000});
@@ -495,9 +700,9 @@ describe('Continuous personal assistant and memory',()=>{
     configure(app,fake,{contextWindow:1000000,contextBudget:null});
     expect(app.store.modelConfig().contextBudget).toBe(256000);
   });
-  it('reduces only a request that would not fit: it grows unreduced up to the input budget, then drops to the target, and the next turn adds no reduction',async()=>{
+  it('reduces earlier calls within a long turn under urgent pressure and leaves the next turn alone',async()=>{
     const {app,fake,bot}=await fixture();
-    // H = 53,856, S = 30,000, T = 12,000: requests grow through S unreduced; only the one that would not fit is reduced.
+    // The active turn can grow through the idle threshold before its own older calls are summarized.
     configure(app,fake,{contextWindow:60000,contextBudget:30000});
     expect(app.store.modelConfig().contextBudget).toBe(30000);
     const notes=Array.from({length:10},(_,i)=>bigDoc(app,bot,`STAGE-${i}`));
@@ -505,11 +710,11 @@ describe('Continuous personal assistant and memory',()=>{
     await turn(app,bot,'逐个读取资料','stage-one');
     const sizes=streamed(fake).map(row=>tokens(row));
     const first=sizes.findIndex((_,index)=>index>0&&sizes[index]<sizes[index-1]);
-    // Requests grow with each result, crossing the soft threshold without any reduction; only the one that would not fit is reduced.
+    // Earlier calls of the live turn stay intact until the urgent threshold.
     expect(first).toBeGreaterThan(1);
     expect(sizes.slice(0,first).some(size=>size>30000)).toBe(true);
     for(const size of sizes.slice(0,first))expect(size).toBeLessThan(53856+2000);
-    // The reduction goes down to the target (40% of S), not merely below the limit; the newest result is never summarized.
+    // The reduction works towards 35% of the window while retaining the latest tool group.
     expect(sizes[first]).toBeLessThan(sizes[first-1]-8000);
     const edits=app.runtime.projection.load(runtimeOf(app,bot))!.filter(entry=>entry.type==='context_edit');
     expect(edits.length).toBeGreaterThanOrEqual(2);

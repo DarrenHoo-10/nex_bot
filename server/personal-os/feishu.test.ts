@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPersonalApp } from "./index.ts";
+import { taskAudience } from "./memory-scope.ts";
 import { hash, id } from "./store.ts";
 import { startFakeFeishu, messageEvent, cardActionEvent } from "./testing/fake-feishu.ts";
 import { reportBody } from "./feishu/module.ts";
+import { defaultAppearance, plushIds } from "../../shared/personal-appearance.ts";
 import { startFakeModel } from "../runtime/pi/p0/fake-model.ts";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -37,8 +39,8 @@ async function fixture(profileAssets = false) {
   if (profileAssets) {
     mkdirSync(path.join(root, "feishu-avatars"));
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
-    writeFileSync(path.join(root, "feishu-avatars", "graphic-secretary-01.png"), png);
-    writeFileSync(path.join(root, "feishu-avatars", "portrait-fox.png"), png);
+    writeFileSync(path.join(root, "feishu-avatars", "plush-blue.png"), png);
+    writeFileSync(path.join(root, "feishu-avatars", "plush-apricot.png"), png);
   }
   const app = await startReachable(() => createPersonalApp({ dir: root, key, token, identity: false, memoryRuntime: false, ...(profileAssets ? { uiDir: root, publicOrigin: "https://nexbot.example.test" } : {}), feishu: { registerApp: fake.registerApp, transport: fake.createTransport, fetchImpl: proxyFetch } }));
   cleanup.push(() => app.close());
@@ -103,7 +105,7 @@ describe("feishu connector in disposable Core", () => {
     expect(missing.status).toBe(400);
     await f.connectFake();
     expect(f.fake.registrationRequests[0]).toMatchObject({
-      appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/graphic-secretary-01.png" },
+      appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/plush-blue.png" },
       addons: { scopes: { tenant: expect.arrayContaining(["application:application:patch"]) } },
     });
     const [app] = (await f.state()).apps;
@@ -112,7 +114,7 @@ describe("feishu connector in disposable Core", () => {
     expect((await f.state()).apps).toHaveLength(1);
 
     expect((await f.api("bots/update", { id: f.bot.id, version: f.bot.version, name: "开发助手" })).status).toBe(200);
-    expect((await f.api("bots/appearance", { id: f.bot.id, version: 0, appearance: { kind: "portrait", id: "fox" } })).status).toBe(200);
+    expect((await f.api("bots/appearance", { id: f.bot.id, version: 0, appearance: { kind: "plush", id: "apricot" } })).status).toBe(200);
     const profilePath = "/open-apis/application/v7/applications/cli_fake/base";
     await until(() => f.app.store.get("SELECT profile_status FROM personal_feishu_apps")?.profile_status === "publication");
     expect(f.fake.apiCalls.filter(call => call.path === profilePath).at(-1)).toMatchObject({
@@ -149,6 +151,9 @@ describe("feishu connector in disposable Core", () => {
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_1", chatId: "oc_chat1", senderOpenId: "ou_owner", content: JSON.stringify({ text: "帮我看看日程" }) }));
     await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_1'")?.task_id);
     const taskId = String(f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_1'")?.task_id);
+    expect(taskAudience(f.app.store, taskId)).toBe("private");
+    expect(f.app.store.get("SELECT p.audience,m.inline FROM personal_feishu_messages m JOIN agent_topics p ON p.conversation_id=m.conversation_id WHERE m.task_id=?", taskId))
+      .toEqual({ audience: "private", inline: 0 });
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
     await until(() => f.fake.sent.some((entry) => JSON.stringify(entry.body).includes("好的，已收到")));
     expect(f.fake.sent[0]).toMatchObject({ path: "reply" });
@@ -467,6 +472,101 @@ describe("feishu connector in disposable Core", () => {
     const duplicate = await f.api("feishu/save", { appId: "cli_two", appSecret: "x", brand: "feishu", botId: f.bot.id });
     expect(duplicate.status).not.toBe(200);
     expect(JSON.stringify(duplicate.body)).toContain("该应用已添加");
+
+    // The same group and message IDs belong to independent conversations for different apps.
+    f.app.runtime.kick = () => {};
+    f.fake.setChats([{ chatId: "oc_shared", name: "协作群" }]);
+    for (const { appId } of apps) {
+      f.fake.deliver(appId, messageEvent({
+        appId, chatId: "oc_shared", chatType: "group", messageId: "om_shared", senderOpenId: "ou_owner",
+        content: JSON.stringify({ text: "@_bot 进度" }), mentions: [{ key: "@_bot", id: { open_id: "ou_fake_bot" } }],
+      }));
+    }
+    const routed = () => f.app.store.all("SELECT conversation_id FROM personal_feishu_messages WHERE message_id='om_shared' AND state='routed'");
+    await until(() => routed().length === 2);
+    expect(new Set(routed().map(row => row.conversation_id)).size).toBe(2);
+  }, 60_000);
+
+  it("keeps a group member's reply to a legacy main-chat alias out of the owner's running task", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    const { agents, store, feishu } = f.app;
+    const botId = String(f.bot.id);
+    f.fake.setChats([{ chatId: "oc_legacy", name: "项目群" }]);
+    feishu.claimGroup({ appId: "cli_fake", chatId: "oc_legacy", actorOpenId: "ou_owner" });
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    f.model.scripts.push({ kind: "openai-text", text: "私人回复", waitFor: hold }, { kind: "openai-text", text: "群内回复" });
+    const main = agents.send(botId, "主人的私人任务", "owner-input");
+    try {
+      await until(() => f.model.requests.length === 1);
+      expect(agents.active(botId)).toMatchObject({ id: main.taskId, status: "running" });
+      store.run("INSERT INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id) VALUES('cli_fake','oc_legacy','om_old',?,'om_old')", main.conversationId);
+      f.fake.deliver("cli_fake", messageEvent({
+        messageId: "om_member", chatId: "oc_legacy", chatType: "group", senderOpenId: "ou_member",
+        parentId: "om_old", content: JSON.stringify({ text: "群里的追问" }),
+      }));
+      const routed = () => store.get("SELECT conversation_id,task_id,inline FROM personal_feishu_messages WHERE message_id='om_member'");
+      await until(() => !!routed()?.task_id);
+      const group = routed()!;
+      expect(group.conversation_id).not.toBe(main.conversationId);
+      expect(group.task_id).not.toBe(main.taskId);
+      expect(group.inline).toBe(1);
+      expect(taskAudience(store, group.task_id)).toBe("public");
+      expect(taskAudience(store, main.taskId)).toBe("private");
+      expect(agents.active(botId)?.id).toBe(main.taskId);
+      expect(store.all("SELECT client_message_id FROM conversation_inputs WHERE task_id=?", main.taskId)).toEqual([{ client_message_id: "owner-input" }]);
+      expect(store.get("SELECT conversation_id FROM feishu_topic_aliases WHERE alias='om_old'")?.conversation_id).toBe(main.conversationId);
+      await until(() => f.fake.sent.some(e => e.targetId === "om_member" && String(e.body.content).includes("群内回复")));
+      f.fake.deliver("cli_fake", messageEvent({ messageId: "om_unrelated", chatId: "oc_legacy", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "大家早" }) }));
+      await until(() => store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_unrelated'")?.state === "ignored");
+    } finally { release(); }
+    await until(() => store.get("SELECT status FROM tasks WHERE id=?", main.taskId)?.status === "succeeded");
+    expect(f.fake.sent.some(e => String(e.body.content).includes("私人回复"))).toBe(false);
+  }, 60_000);
+
+  it("queues unthreaded turns per group and links each accepted task to its own inline reply", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    const { store, feishu } = f.app;
+    await until(() => store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
+    f.fake.setChats([{ chatId: "oc_a", name: "甲群" }, { chatId: "oc_b", name: "乙群" }]);
+    for (const chatId of ["oc_a", "oc_b"]) feishu.claimGroup({ appId: "cli_fake", chatId, actorOpenId: "ou_owner" });
+    const deliver = (chatId: string, messageId: string) => f.fake.deliver("cli_fake", messageEvent({
+      messageId, chatId, chatType: "group", senderOpenId: "ou_member",
+      content: JSON.stringify({ text: "@_bot " + messageId }), mentions: [{ key: "@_bot", id: { open_id: "ou_fake_bot" } }],
+    }));
+    const routed = (id: string) => store.get("SELECT conversation_id,task_id,inline FROM personal_feishu_messages WHERE message_id=? AND state='routed'", id);
+    const reply = (id: string) => f.fake.sent.find(e => e.path === "reply" && e.targetId === id);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    f.model.scripts.push({ kind: "openai-text", text: "甲一", waitFor: hold }, { kind: "openai-text", text: "乙一" }, { kind: "openai-text", text: "甲二" });
+    try {
+      deliver("oc_a", "om_a1");
+      await until(() => f.model.requests.length === 1);
+      deliver("oc_a", "om_a2");
+      deliver("oc_b", "om_b1");
+      await until(() => !!routed("om_a2") && !!reply("om_b1"));
+      const first = routed("om_a1")!;
+      expect(routed("om_a2")).toEqual({ conversation_id: first.conversation_id, task_id: null, inline: 1 });
+      expect(store.get("SELECT status FROM agent_topic_inputs WHERE conversation_id=? AND task_id IS NULL", first.conversation_id)?.status).toBe("pending");
+      expect(routed("om_b1")!.conversation_id).not.toBe(first.conversation_id);
+      expect(reply("om_a2")).toBeUndefined();
+    } finally { release(); }
+    await until(() => !!reply("om_a1") && !!reply("om_a2"));
+    expect(routed("om_a2")!.task_id).not.toBe(routed("om_a1")!.task_id);
+    for (const [chatId, messageId, answer] of [["oc_a", "om_a1", "甲一"], ["oc_a", "om_a2", "甲二"], ["oc_b", "om_b1", "乙一"]]) {
+      const input = routed(messageId)!;
+      const clientId = `feishu:${hash(`cli_fake:${chatId}:${messageId}`)}`;
+      expect(input.inline).toBe(1);
+      expect(taskAudience(store, input.task_id)).toBe("public");
+      expect(store.get("SELECT conversation_id FROM tasks WHERE id=?", input.task_id)?.conversation_id).toBe(input.conversation_id);
+      expect(store.get("SELECT task_id FROM agent_topic_inputs WHERE client_id=?", clientId)?.task_id).toBe(input.task_id);
+      const { body } = reply(messageId)!;
+      expect(body.receive_id).toBe(chatId);
+      expect(body.reply_in_thread).toBeUndefined();
+      expect(String(body.content)).toContain(answer);
+    }
   }, 60_000);
 
   it("lists the bot's groups and applies each group's reply mode and context", async () => {
@@ -502,10 +602,13 @@ describe("feishu connector in disposable Core", () => {
     const system = JSON.stringify(f.model.requests.at(-1)?.body);
     expect(system).toContain("回答先给结论");
     const topics = (await f.api(`agents/topics?bot=${encodeURIComponent(String(f.bot.id))}`)).body as { topics: Array<{ conversationId: string; title: string; audience: string; sourceContext: Record<string, unknown> }> };
-    expect(topics.topics).toHaveLength(0);
+    expect(topics.topics).toMatchObject([{
+      conversationId: routed[0].conversation_id, audience: "public",
+      sourceContext: { channel: "feishu", appId: "cli_fake", chatId: "oc_team", chatType: "group", chatName: "投研群", inline: true },
+    }]);
   }, 60_000);
 
-  it("applies ambient trigger and toggles group thread replies in sync with NexBot topic mode", async () => {
+  it("keeps Feishu threads separate from inline group replies when the reply mode changes", async () => {
     const f = await fixture();
     await f.connectFake();
     await until(() => f.app.store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
@@ -519,9 +622,9 @@ describe("feishu connector in disposable Core", () => {
     // Ambient: answers without @, stays silent when someone else is @-mentioned.
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_m1", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "大家好" }) }));
     f.fake.deliver("cli_fake", messageEvent({ messageId: "om_m2", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "@_user_1 你看下" }), mentions: mention("ou_someone") }));
-    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_t1", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_a", content: JSON.stringify({ text: "话题里问" }) }));
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_t1", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_a", parentId: "om_m1", content: JSON.stringify({ text: "话题里问" }) }));
     await until(() => !!conversation("om_m1") && !!conversation("om_t1"));
-    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_t2", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_a", parentId: "om_t1", content: JSON.stringify({ text: "话题里继续" }) }));
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_t2", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_a", rootId: "om_m1", parentId: "om_t1", content: JSON.stringify({ text: "话题里继续" }) }));
     await until(() => !!conversation("om_t2"));
     expect(f.app.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_m2'")?.state).toBe("ignored");
     expect(f.app.store.get("SELECT inline FROM personal_feishu_messages WHERE message_id='om_m1'")?.inline).toBe(1);
@@ -536,8 +639,23 @@ describe("feishu connector in disposable Core", () => {
     expect(f.app.store.get("SELECT inline FROM personal_feishu_messages WHERE message_id='om_m3'")?.inline).toBe(0);
     expect(f.fake.sent.find((entry) => entry.path === "reply" && entry.targetId === "om_m3")?.body).toMatchObject({ reply_in_thread: true });
     const topicsAfter = (await f.api(`agents/topics?bot=${encodeURIComponent(String(f.bot.id))}`)).body as { topics: Array<{ conversationId: string; audience: string; sourceContext: Record<string, unknown> }> };
-    expect(topicsAfter.topics.find((topic) => topic.conversationId === conversation("om_m1"))).toBeUndefined();
+    expect(topicsAfter.topics.find((topic) => topic.conversationId === conversation("om_m1"))).toMatchObject({ audience: "public", sourceContext: { chatName: "混合群", inline: true } });
+    expect(conversation("om_m3")).not.toBe(conversation("om_m1"));
+    const threaded = topicsAfter.topics.find((topic) => topic.conversationId === conversation("om_t1"))!;
+    expect(threaded.audience).toBe("public");
+    expect(threaded.sourceContext.inline).toBeUndefined();
     expect(topicsAfter.topics.find((topic) => topic.conversationId === conversation("om_m3"))).toMatchObject({ audience: "public", sourceContext: { chatName: "混合群" } });
+
+    // A thread delivered before its root may already have claimed the root's message ID.
+    expect((await f.api("feishu/groups/save", { id, chatId: "oc_mix", trigger: "ambient", replyInThread: false, context: "", version: 3 })).status).toBe(200);
+    f.model.scripts.push({ kind: "openai-text", text: "话题回复" }, { kind: "openai-text", text: "群内回复" });
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_child", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", threadId: "omt_late", parentId: "om_late", content: JSON.stringify({ text: "先收到话题回复" }) }));
+    await until(() => !!conversation("om_child"));
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_late", chatId: "oc_mix", chatType: "group", senderOpenId: "ou_member", content: JSON.stringify({ text: "后收到原消息" }) }));
+    await until(() => !!conversation("om_late"));
+    expect(conversation("om_late")).toBe(conversation("om_m1"));
+    expect(conversation("om_child")).not.toBe(conversation("om_late"));
+    expect(f.app.store.get("SELECT conversation_id FROM feishu_topic_aliases WHERE alias='om_late'")?.conversation_id).toBe(conversation("om_child"));
   }, 60_000);
 
   it("requires an @ in every message when the group's trigger is 'always'", async () => {
@@ -629,7 +747,8 @@ describe("feishu connector in disposable Core", () => {
     await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "failed");
 
     expect(f.app.store.all("SELECT id FROM conversations WHERE title='通道通知'")).toHaveLength(0);
-    expect(f.app.store.all("SELECT conversation_id FROM agent_topics WHERE bot_id=?", f.bot.id)).toHaveLength(0);
+    expect(f.app.store.all("SELECT conversation_id FROM agent_topics WHERE bot_id=?", f.bot.id))
+      .toEqual([f.app.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId)]);
     expect(f.app.store.all("SELECT id FROM feishu_delivery_parts WHERE chat_id='oc_err' AND content LIKE '%出错了%'")).toHaveLength(0);
   }, 60_000);
 
@@ -777,5 +896,194 @@ describe("feishu connector in disposable Core", () => {
       content: JSON.stringify({ text: "哈哈我也想打牌" }),
     }));
     await until(() => f.app.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_human_on_old'")?.state === "ignored");
+  }, 60_000);
+
+  it("keeps the earliest-created Bot as the default blue avatar when contacts are reordered", async () => {
+    const f = await fixture(true);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
+    for (const color of plushIds) {
+      writeFileSync(path.join(f.app.store.dir, "feishu-avatars", `plush-${color}.png`), png);
+    }
+
+    const firstBotId = String(f.bot.id);
+    const firstCreatedAt = Number(f.app.store.get("SELECT created_at FROM bots WHERE id=?", firstBotId)!.created_at);
+    // A non-blue second Bot makes an accidental contacts()[0] anchor observable.
+    let newerBotId = "";
+    let newerColor = "blue";
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const candidate = f.app.store.createBot(`较新助手-${attempt}`);
+      f.app.agents.ensure(candidate);
+      f.app.store.run("UPDATE bots SET created_at=? WHERE id=?", firstCreatedAt + 10_000 + attempt, candidate);
+      const appearance = defaultAppearance(candidate, firstBotId);
+      if (appearance.kind === "plush" && appearance.id !== "blue") {
+        newerBotId = candidate;
+        newerColor = appearance.id;
+        break;
+      }
+    }
+    expect(newerBotId).toBeTruthy();
+    expect(newerColor).not.toBe("blue");
+
+    const contacts = f.app.agents.contacts.bind(f.app.agents);
+    const reordered = vi.spyOn(f.app.agents, "contacts").mockImplementation(compact => {
+      const rows = contacts(compact);
+      return [...rows.filter(bot => bot.id === newerBotId), ...rows.filter(bot => bot.id !== newerBotId)];
+    });
+    cleanup.push(async () => { reordered.mockRestore(); });
+    expect(f.app.agents.contacts()[0]?.id).toBe(newerBotId);
+
+    // Registration preset for the earliest-created Bot must still use plush-blue.png.
+    expect((await f.api("feishu/register/start", { botId: firstBotId })).status).toBe(200);
+    await until(() => f.fake.registrationRequests.length >= 1 && f.app.store.get("SELECT connection FROM personal_feishu_apps")?.connection === "connected");
+    expect(f.fake.registrationRequests[0]).toMatchObject({
+      appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/plush-blue.png" },
+    });
+
+    // The newer Bot keeps its own hash color even at the top of the list.
+    expect((await f.api("feishu/register/start", { botId: newerBotId })).status).toBe(200);
+    await until(() => f.fake.registrationRequests.length >= 2);
+    expect(f.fake.registrationRequests[1]).toMatchObject({
+      appPreset: { avatar: `https://nexbot.example.test/feishu-avatars/plush-${newerColor}.png` },
+    });
+  }, 30_000);
+
+  it("downloads message images via feishu_read as authorized attachments that can be saved onto todos", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    const [feishuApp] = (await f.state()).apps;
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
+    f.fake.setResource("om_hist_1", "img_hist_1", png, "image/png");
+
+    f.model.scripts.push(
+      {
+        kind: "openai-tool",
+        calls: [{
+          id: "feishu-img-read",
+          name: "broker",
+          args: JSON.stringify({
+            action: "connector.call",
+            connectorId: feishuApp.id,
+            connectorVersion: feishuApp.version,
+            tool: "feishu_read",
+            parameters: {
+              path: "/open-apis/im/v1/messages/om_hist_1/resources/img_hist_1",
+              params: { type: "image" },
+            },
+          }),
+        }],
+      },
+      {
+        kind: "openai-tool",
+        calls: [{
+          id: "save-todo-from-feishu-img",
+          name: "broker",
+          args: JSON.stringify({
+            action: "todo.save",
+            title: "修复飞书群反馈的界面问题",
+            description: "来自飞书历史截图反馈",
+          }),
+        }],
+      },
+      { kind: "openai-text", text: "已下载截图并记入待办" },
+    );
+
+    const taskId = f.app.agents.send(String(f.bot.id), "把飞书消息 om_hist_1 的截图下载并记为待办", "feishu-read-img-todo").taskId;
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
+
+    const readCall = f.app.store.get("SELECT result_json FROM tool_calls WHERE provider_tool_call_id='feishu-img-read'")!;
+    const readResult = JSON.parse(String(readCall.result_json)) as { text: string; images: Array<{ type: string; mimeType: string; data: string }> };
+    const meta = JSON.parse(readResult.text) as { attachmentId: string; url: string; name: string; mime: string };
+    expect(meta).toMatchObject({ attachmentId: expect.any(String), url: `/api/attachments/${meta.attachmentId}`, mime: "image/png" });
+    expect(readResult.images).toEqual([{ type: "image", mimeType: "image/png", data: png.toString("base64") }]);
+
+    const todos = f.app.todos.list();
+    expect(todos).toHaveLength(1);
+    expect(todos[0].attachments).toEqual([expect.objectContaining({ id: meta.attachmentId, mime: "image/png" })]);
+  }, 60_000);
+
+  it("propagates compact Feishu group channel context into todo.list, todo start prompt, and background job brief", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    await until(() => f.app.store.get("SELECT bot_open_id FROM personal_feishu_apps")?.bot_open_id === "ou_fake_bot");
+    f.fake.setChats([{ chatId: "oc_ctx_group", name: "产品反馈" }]);
+    f.app.store.run(
+      "INSERT OR REPLACE INTO feishu_group_settings(app_id,chat_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_fake", "oc_ctx_group", "产品反馈", Date.now(),
+    );
+    f.app.store.run(
+      "INSERT OR REPLACE INTO feishu_users(app_id,open_id,name,updated_at) VALUES(?,?,?,?)",
+      "cli_fake", "ou_owner", "李四", Date.now(),
+    );
+
+    f.model.scripts.push(
+      {
+        kind: "openai-tool",
+        calls: [{
+          id: "feishu-save-todo",
+          name: "broker",
+          args: JSON.stringify({
+            action: "todo.save",
+            title: "修复产品反馈页错位",
+            description: "来自群里反馈",
+            owner: String(f.bot.id),
+          }),
+        }],
+      },
+      { kind: "openai-text", text: "已记入待办" },
+    );
+
+    f.fake.deliver("cli_fake", messageEvent({
+      messageId: "om_ctx_1",
+      chatId: "oc_ctx_group",
+      chatType: "group",
+      senderOpenId: "ou_owner",
+      content: JSON.stringify({ text: "@_user_1 把这个问题记成待办" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_fake_bot" }, name: "秘书" }],
+    }));
+    await until(() => !!f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_ctx_1'")?.task_id);
+    const originTaskId = String(f.app.store.get("SELECT task_id FROM personal_feishu_messages WHERE message_id='om_ctx_1'")!.task_id);
+    await until(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", originTaskId)?.status === "succeeded");
+
+    // 1. todo.list broker tool exposes structured sourceChannel for the todo
+    const listOut = f.app.todos.tool({ id: "list-ctx", bot_id: f.bot.id, tool_name: "todo.list" }, {}) as {
+      items: Array<{ id: string; version: number; sourceChannel?: Record<string, unknown> }>;
+    };
+    expect(listOut.items).toHaveLength(1);
+    expect(listOut.items[0].sourceChannel).toMatchObject({
+      channel: "feishu",
+      chatType: "group",
+      chatId: "oc_ctx_group",
+      chatName: "产品反馈",
+      senderName: "李四",
+      senderId: "ou_owner",
+      messageId: "om_ctx_1",
+    });
+
+    // 2. Starting the todo includes compact native channel pointer in the todo job prompt
+    f.model.scripts.push({ kind: "openai-text", text: "待办已开始" });
+    f.app.todos.action(
+      { id: listOut.items[0].id, version: listOut.items[0].version, action: "start", clientId: "start-ctx-todo" },
+      f.app.store.session,
+    );
+    const todoJob = f.app.store.get("SELECT conversation_id FROM agent_jobs WHERE todo_id=?", listOut.items[0].id)!;
+    const todoPrompt = String(f.app.store.get("SELECT content FROM transcript WHERE conversation_id=? AND role='user' ORDER BY created_at ASC, rowid ASC LIMIT 1", todoJob.conversation_id)?.content ?? "");
+    expect(todoPrompt).toContain("来源通道：飞书群「产品反馈」");
+    expect(todoPrompt).toContain("chat_id: oc_ctx_group");
+    expect(todoPrompt).toContain("发送人: 李四 (ou_owner)");
+    expect(todoPrompt).toContain("message_id: om_ctx_1");
+
+    // 3. Direct background job started from the Feishu turn also includes the native channel hint in its brief
+    f.model.scripts.push({ kind: "openai-text", text: "后台处理完成" });
+    const bg = f.app.jobs.start({
+      botId: String(f.bot.id),
+      title: "排查飞书反馈",
+      originTaskId,
+      sourceKey: "feishu-bg-ctx-1",
+    });
+    const bgJob = f.app.store.get("SELECT conversation_id FROM agent_jobs WHERE id=?", bg.jobId)!;
+    const bgBrief = String(f.app.store.get("SELECT content FROM transcript WHERE conversation_id=? AND role='user' ORDER BY created_at ASC, rowid ASC LIMIT 1", bgJob.conversation_id)?.content ?? "");
+    expect(bgBrief).toContain("来源通道：飞书群「产品反馈」");
+    expect(bgBrief).toContain("chat_id: oc_ctx_group");
+    expect(bgBrief).toContain("message_id: om_ctx_1");
   }, 60_000);
 });

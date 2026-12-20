@@ -12,6 +12,126 @@ import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type 
 import { Vault } from "./vault.ts";
 import { isDeviceRead } from "./computer.ts";
 import { retentionKey } from "./call-retention.ts";
+import {
+  COMPUTER_PREVIEW_PROTOCOL_VERSION,
+  PREVIEW_MAX_JPEG_BYTES,
+  PREVIEW_MAX_SEQ,
+  isValidPreviewDimensions,
+  parseComputerPointer,
+  parseJpegDimensions,
+  type ComputerFrameMessage,
+  type ComputerPointer,
+  type ComputerPreviewControl,
+  type ComputerPreviewPausedMessage,
+  type ComputerPreviewPauseReason,
+} from "../../shared/computer-preview.ts";
+
+export interface ComputerStepEvent {
+  taskId: string;
+  deviceId: string;
+  callId: string;
+  args: Record<string, unknown>;
+  status: "running" | "done" | "failed" | "unknown";
+  at: number;
+  /** Where a finished pointer action landed in the window (NexComputer only). */
+  pointer?: ComputerPointer;
+}
+
+export interface ComputerPreviewSink {
+  deviceOnline(deviceId: string, supported: boolean): void;
+  deviceOffline(deviceId: string): void;
+  onFrame(deviceId: string, frame: ComputerFrameMessage, jpegBytes?: Uint8Array): void;
+  onPaused(deviceId: string, paused: ComputerPreviewPausedMessage): void;
+  onStep(step: ComputerStepEvent): void;
+}
+
+const PREVIEW_PAUSE_REASONS = new Set<ComputerPreviewPauseReason>([
+  "no_window",
+  "desktop_scope",
+  "window_gone",
+  "window_hidden",
+  "screen_locked",
+  "permission",
+  "capture_failed",
+]);
+const PREVIEW_MAX_JPEG_BASE64_LEN = Math.ceil(PREVIEW_MAX_JPEG_BYTES / 3) * 4;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function parseArgsObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || !raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFrameMessage; jpegBytes?: Uint8Array } | null {
+  if (typeof event.streamId !== "string" || event.streamId.length === 0 || event.streamId.length > 128) return null;
+  if (typeof event.seq !== "number" || !Number.isSafeInteger(event.seq) || event.seq < 0 || event.seq > PREVIEW_MAX_SEQ) return null;
+  if (typeof event.callId !== "string" || event.callId.length === 0 || event.callId.length > 128) return null;
+  if (event.generation !== undefined && (typeof event.generation !== "number" || !Number.isSafeInteger(event.generation) || event.generation < 1)) return null;
+  if (typeof event.capturedAt !== "number" || !Number.isFinite(event.capturedAt) || event.capturedAt < 0) return null;
+  if (!isValidPreviewDimensions(event.width, event.height)) return null;
+  const rawWin = event.window;
+  if (!rawWin || typeof rawWin !== "object" || Array.isArray(rawWin)) return null;
+  const win = rawWin as Record<string, unknown>;
+  if (typeof win.pid !== "number" || !Number.isSafeInteger(win.pid) || win.pid <= 0) return null;
+  if (typeof win.windowId !== "number" || !Number.isSafeInteger(win.windowId) || win.windowId <= 0) return null;
+  if (win.app !== undefined && typeof win.app !== "string") return null;
+  if (win.title !== undefined && typeof win.title !== "string") return null;
+
+  let jpegBytes: Uint8Array | undefined;
+  let jpeg: string | undefined;
+  if (event.jpeg !== undefined) {
+    if (typeof event.jpeg !== "string" || event.jpeg.length === 0 || event.jpeg.length > PREVIEW_MAX_JPEG_BASE64_LEN) return null;
+    if (event.jpeg.length % 4 === 1 || (event.jpeg.includes("=") && event.jpeg.length % 4 !== 0)) return null;
+    if (!BASE64_PATTERN.test(event.jpeg)) return null;
+    const decoded = Buffer.from(event.jpeg, "base64");
+    if (decoded.byteLength === 0 || decoded.byteLength > PREVIEW_MAX_JPEG_BYTES) return null;
+    const bytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const dims = parseJpegDimensions(bytes);
+    if (!dims || dims.width !== event.width || dims.height !== (event.height as number)) return null;
+    jpegBytes = bytes;
+    jpeg = event.jpeg;
+  }
+
+  return {
+    frame: {
+      type: "computer.frame",
+      streamId: event.streamId,
+      seq: event.seq,
+      callId: event.callId,
+      ...(typeof event.generation === "number" ? { generation: event.generation } : {}),
+      capturedAt: event.capturedAt,
+      window: {
+        pid: win.pid,
+        windowId: win.windowId,
+        ...(typeof win.app === "string" ? { app: win.app.slice(0, 200) } : {}),
+        ...(typeof win.title === "string" ? { title: win.title.slice(0, 500) } : {}),
+      },
+      width: event.width,
+      height: event.height as number,
+      ...(jpeg !== undefined ? { jpeg } : {}),
+    },
+    ...(jpegBytes ? { jpegBytes } : {}),
+  };
+}
+
+function parseComputerPaused(event: Record<string, unknown>): ComputerPreviewPausedMessage | null {
+  if (typeof event.streamId !== "string" || event.streamId.length === 0 || event.streamId.length > 128) return null;
+  if (event.callId !== undefined && (typeof event.callId !== "string" || event.callId.length === 0 || event.callId.length > 128)) return null;
+  if (event.generation !== undefined && (typeof event.generation !== "number" || !Number.isSafeInteger(event.generation) || event.generation < 1)) return null;
+  if (typeof event.reason !== "string" || !PREVIEW_PAUSE_REASONS.has(event.reason as ComputerPreviewPauseReason)) return null;
+  return {
+    type: "computer.preview.paused",
+    streamId: event.streamId,
+    ...(typeof event.callId === "string" ? { callId: event.callId } : {}),
+    ...(typeof event.generation === "number" ? { generation: event.generation } : {}),
+    reason: event.reason as ComputerPreviewPauseReason,
+  };
+}
 
 /** How long a device has to take a delivered call. Sent as a duration (`leaseMs`) so the device never has to compare its clock with Core's. */
 export const DEVICE_LEASE_MS = 30_000;
@@ -45,12 +165,18 @@ export function normalizeMachineId(value: unknown): string | undefined {
 
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
-  readonly pending = new Map<string, { resolve: (result: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout; deviceId: string }>();
+  readonly pending = new Map<string, { resolve: (result: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout; deviceId: string; taskId?: string; toolName?: string; args?: Record<string, unknown> }>();
   readonly wss = new WebSocketServer({ noServer: true, maxPayload: 36 * 1024 * 1024 });
   hostDeviceId?: string;
   leases?: DeviceLeases;
+  /** Recheck the sending conversation when a phone call leaves the per-device queue. */
+  phoneAllowed?: (taskId: string) => boolean;
   /** Agent mode: gets the `cli.*` traffic of devices that declared `cliAgents` in their hello. */
   cli?: CliAgentHub;
+  /** Live computer preview hub: receives frames, pause notices, step transitions and link state. */
+  computerPreview?: ComputerPreviewSink;
+  /** Dropped `computer.frame` / `computer.preview.paused` messages (undeclared device or invalid payload). */
+  droppedPreviewMessages = 0;
   /** Personal secret vault for transient secretMaterial delivery and double-masking. */
   vault?: Vault;
   /** Identifies whether a task originated from an external channel (e.g. Feishu) for vault audit channel tagging. */
@@ -59,8 +185,12 @@ export class DeviceGateway {
   private readonly callMasks = new Map<string, { entries: MaskEntry[]; expiresAt: number }>();
   /** devices whose current connection declared a valid `cliAgents` capability */
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
+  /** Devices whose current live connection declared `computerPreview: true` in its `hello`. */
+  private readonly computerPreviewCaps = new Set<string>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
   private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
+  /** HTTP Host header observed on each device's active DCP WebSocket upgrade. */
+  private readonly connectionHosts = new Map<string, string>();
   /** In-memory host load metrics reported periodically by connected dev machines. */
   private readonly telemetry = new Map<string, DeviceTelemetry>();
   private readonly cpuHistories = new Map<string, number[]>();
@@ -68,6 +198,8 @@ export class DeviceGateway {
   private readonly pairingCodes = new Map<string, { name: string; expiresAt: number }>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
+  /** A device was revoked; listeners clean up links and open dispatches for it. */
+  onDeviceRevoked?: (deviceId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
   onCollectorBootstrap?: (deviceId: string, deviceName: string) => Promise<CollectorBootstrapPayload | null>;
   private readonly alive = new Set<WebSocket>();
@@ -81,7 +213,11 @@ export class DeviceGateway {
   }
   heartbeat() {
     this.pruneExpiredCallMasks();
-    for (const ws of this.sockets.values()) {
+    for (const [deviceId, ws] of this.sockets) {
+      if (this.connectionSupported.get(ws)?.has("device.phone") && !this.phoneSessionActive(deviceId)) {
+        this.revoke(deviceId);
+        continue;
+      }
       if (!this.alive.delete(ws)) { ws.terminate(); continue; }
       if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
@@ -95,6 +231,51 @@ export class DeviceGateway {
   }
   telemetryOf(deviceId: string): DeviceTelemetry | undefined {
     return this.telemetry.get(deviceId);
+  }
+  rename(deviceId: string, rawName: unknown): string {
+    const row = this.store.get(
+      "SELECT d.id,d.session_id,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
+      deviceId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!row) throw new Error("设备不存在");
+    const cleaned = typeof rawName === "string" ? rawName.replace(/[\r\n\t\p{Cc}]/gu, " ").trim().slice(0, 80) : "";
+    let next = cleaned;
+    if (!next) {
+      let hostname = "";
+      if (typeof row.scope_json === "string" && row.scope_json) {
+        try {
+          const parsed = JSON.parse(row.scope_json) as { identity?: { hostname?: unknown } };
+          if (typeof parsed.identity?.hostname === "string") hostname = parsed.identity.hostname.trim().slice(0, 80);
+        } catch { /* ignore */ }
+      }
+      if (!hostname) throw new Error("请输入设备名称");
+      next = hostname;
+    }
+    this.store.transaction(() => {
+      this.store.run("UPDATE devices SET name=?,version=version+1 WHERE id=?", next, deviceId);
+      if (typeof row.session_id === "string" && row.session_id) {
+        this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", next, row.session_id);
+      }
+    });
+    return next;
+  }
+  /** Returns client session IDs currently attached to a live online device socket. */
+  onlineDeviceSessionIds(): ReadonlySet<string> {
+    const out = new Set<string>();
+    const rows = this.store.all(
+      "SELECT id,session_id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND session_id IS NOT NULL",
+      this.store.workspace,
+      this.store.owner,
+    );
+    for (const row of rows) {
+      const socket = this.sockets.get(String(row.id));
+      if (socket?.readyState === WebSocket.OPEN && typeof row.session_id === "string" && row.session_id) {
+        out.add(row.session_id);
+      }
+    }
+    return out;
   }
   managedDevices(
     sessions: readonly Row[],
@@ -125,14 +306,18 @@ export class DeviceGateway {
       const deviceId = String(row.id);
       const linkedSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : undefined;
       const linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
-      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
       let scope: { identity?: Record<string, unknown> } = {};
       if (typeof row.scope_json === "string" && row.scope_json) {
         try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
       }
       const platformRaw = String(row.platform);
-      const platform: ManagedDevicePlatform = platformRaw === "macos" || platformRaw === "linux" || platformRaw === "windows" ? platformRaw : "windows";
-      const online = this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
+      const phone = platformRaw === "android";
+      const platform: ManagedDevicePlatform = phone ? "mobile" : platformRaw === "macos" || platformRaw === "linux" ? platformRaw : "windows";
+      const socket = this.sockets.get(deviceId);
+      const online = socket?.readyState === WebSocket.OPEN && (!phone || this.connectionSupported.get(socket)?.has("device.phone") === true);
+      // A signed-in phone still counts as a client when access has been withdrawn locally.
+      if (phone && (!online || !linkedSession)) continue;
+      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
       const metrics = this.telemetry.get(deviceId);
       const workload = workloads.get(deviceId);
       const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
@@ -148,12 +333,12 @@ export class DeviceGateway {
         createdAt,
         item: {
           id: deviceId,
-          kind: "computer",
+          kind: phone ? "client" : "computer",
           deviceId,
           ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
           name: displayName,
           platform,
-          osLabel: formatOsLabel(platform, scope.identity),
+          osLabel: phone ? "Android" : formatOsLabel(platform, scope.identity),
           ...(hostname ? { hostname } : {}),
           online,
           isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
@@ -203,9 +388,16 @@ export class DeviceGateway {
     return entries.map((entry) => entry.item);
   }
   inventory() {
-    return this.store.all("SELECT d.id,d.name,d.platform,d.status,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at,d.id", this.store.workspace, this.store.owner).map((device) => {
+    return this.store.all(`SELECT d.id,d.name,d.platform,d.status,g.scope_json FROM devices d
+      LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared'
+      WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'
+      AND (d.platform!='android' OR EXISTS (SELECT 1 FROM user_sessions s WHERE s.id=d.session_id AND s.revoked_at IS NULL AND s.expires_at>?))
+      ORDER BY d.created_at,d.id`, this.store.workspace, this.store.owner, now()).map((device) => {
       const scope = device.scope_json ? JSON.parse(String(device.scope_json)) : {};
-      return { id: device.id, name: device.name, platform: device.platform, role: device.id === this.hostDeviceId ? "core" : "node", online: this.sockets.get(String(device.id))?.readyState === WebSocket.OPEN, identity: scope.identity ?? null, supported: scope.identity?.supported ?? [], granted: { info: scope.info === true, read: scope.read === true, exec: scope.exec === true, computer: scope.computer === true } };
+      const ws = this.sockets.get(String(device.id));
+      const phone = device.platform === "android";
+      const online = ws?.readyState === WebSocket.OPEN && (!phone || this.connectionSupported.get(ws)?.has("device.phone") === true);
+      return { id: device.id, name: device.name, platform: device.platform, role: device.id === this.hostDeviceId ? "core" : "node", online, identity: scope.identity ?? null, supported: scope.identity?.supported ?? [], granted: { info: scope.info === true, read: scope.read === true, exec: scope.exec === true, computer: scope.computer === true, ...(phone ? { phone: online && scope.phone === true } : {}) } };
     });
   }
   /** The owner registers `handleUpgrade` on the HTTP server (upgrade.ts), because /dcp/v1/connect and the Agent mode stream share the event. */
@@ -218,10 +410,20 @@ export class DeviceGateway {
     if (request.url !== "/dcp/v1/connect") { socket.destroy(); return; }
     const token = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
     const credential = this.store.get("SELECT * FROM device_credentials WHERE access_hash=? AND status='active' AND access_expires_at>?", hash(token), now());
-    const device = credential && this.store.get("SELECT id FROM devices WHERE id=? AND status='bound'", credential.device_id);
+    const device = credential && this.store.get("SELECT id,platform FROM devices WHERE id=? AND status='bound'", credential.device_id);
     if (!device || !credential) { socket.destroy(); return; }
-    this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws));
+    if (device.platform === "android") {
+      if (!this.phoneSessionActive(String(device.id))) { socket.destroy(); return; }
+      // A phone exchanges its login for a single-use socket ticket, never a persistent node token.
+      this.store.run("UPDATE device_credentials SET status='rotated' WHERE id=?", credential.id);
+    }
+    const host = typeof request.headers.host === "string" && request.headers.host.trim() ? request.headers.host.trim() : undefined;
+    this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws, host));
   };
+  /** The HTTP Host header used by the device's active DCP connection, if known. */
+  deviceHost(deviceId: string): string | undefined {
+    return this.connectionHosts.get(deviceId);
+  }
   /** A one-time code a Linux machine exchanges for its own device credential (`claimPairingCode`). */
   createPairingCode(name = "") {
     const at = now();
@@ -265,7 +467,7 @@ export class DeviceGateway {
           ) ?? this.store.get(
             `SELECT d.id FROM devices d
              JOIN client_sessions c ON c.session_id = d.session_id
-             WHERE d.workspace_id=? AND d.owner_user_id=? AND d.machine_id IS NULL AND c.client_instance_hash=?
+             WHERE d.workspace_id=? AND d.owner_user_id=? AND d.platform!='android' AND d.machine_id IS NULL AND c.client_instance_hash=?
              ORDER BY (d.status='bound') DESC, COALESCE(d.last_seen_at, d.created_at) DESC, d.created_at DESC
              LIMIT 1`,
             this.store.workspace,
@@ -278,7 +480,7 @@ export class DeviceGateway {
         reused = true;
         this.store.run("UPDATE device_credentials SET status='revoked' WHERE device_id=? AND status='active'", deviceId);
         this.store.run(
-          "UPDATE devices SET name=?,platform=?,status='bound',session_id=?,machine_id=?,revoked_at=NULL,version=version+1 WHERE id=?",
+          "UPDATE devices SET name=COALESCE(NULLIF(name,''),?),platform=?,status='bound',session_id=?,machine_id=?,revoked_at=NULL,version=version+1 WHERE id=?",
           text(name, 80),
           platform,
           sessionId ?? null,
@@ -305,7 +507,42 @@ export class DeviceGateway {
     if (reused) this.sockets.get(deviceId)?.close();
     this.changed(); return { deviceId, token };
   }
-  connect(deviceId: string, ws: WebSocket) {
+  private phoneSessionActive(deviceId: string) {
+    return !!this.store.get(`SELECT 1 FROM devices d JOIN user_sessions s ON s.id=d.session_id
+      JOIN client_sessions c ON c.session_id=s.id JOIN memberships m ON m.workspace_id=s.workspace_id AND m.user_id=s.user_id
+      JOIN users u ON u.id=s.user_id JOIN workspaces w ON w.id=s.workspace_id
+      WHERE d.id=? AND d.platform='android' AND d.status='bound' AND s.user_id=d.owner_user_id
+      AND s.workspace_id=d.workspace_id AND s.revoked_at IS NULL AND s.expires_at>?
+      AND m.status='active' AND u.status='active' AND w.status='active'`, deviceId, now());
+  }
+  closePhoneSession(sessionId: string) {
+    const phone = this.store.get("SELECT id FROM devices WHERE platform='android' AND session_id=? AND status='bound'", sessionId);
+    if (phone) this.revoke(String(phone.id));
+  }
+  phoneTicket(sessionId: string) {
+    const session = this.store.get(`SELECT c.name FROM client_sessions c JOIN user_sessions s ON c.session_id=s.id
+      WHERE s.id=? AND s.user_id=? AND s.workspace_id=? AND s.revoked_at IS NULL AND s.expires_at>?`, sessionId, this.store.owner, this.store.workspace, now());
+    if (!session) throw new Error("手机登录已失效");
+    const existing = this.store.get("SELECT id,status FROM devices WHERE session_id=? AND platform='android'", sessionId);
+    if (existing && existing.status !== "bound") throw new Error("手机授权已撤销，请重新登录");
+    const deviceId = existing ? String(existing.id) : id(), token = randomBytes(32).toString("base64url");
+    const issued = now(), expires = issued + 60_000;
+    this.store.transaction(() => {
+      if (!existing) {
+        this.store.insert("devices", { id: deviceId, ...this.store.scope(), name: session.name, platform: "android", protocol_version: "dcp/1", status: "bound", capabilities_json: "[]", session_id: sessionId, created_at: issued });
+        this.store.audit("device.pair", "device", deviceId, { platform: "android" });
+      }
+      // Rotate the same ticket row on network changes. There is no refresh credential on the phone.
+      const refreshHash = hash(randomBytes(32).toString("hex"));
+      const rotated = this.store.run(`UPDATE device_credentials SET generation=generation+1, access_hash=?, refresh_hash=?,
+        status='active', issued_at=?, access_expires_at=?, refresh_idle_expires_at=?, family_expires_at=? WHERE device_id=?`,
+        hash(token), refreshHash, issued, expires, expires, expires, deviceId);
+      if (!rotated.changes) this.store.insert("device_credentials", { id: id(), device_id: deviceId, family_id: id(), generation: 1, access_hash: hash(token), refresh_hash: refreshHash, status: "active", issued_at: issued, access_expires_at: expires, refresh_idle_expires_at: expires, family_expires_at: expires });
+    });
+    return { deviceId, token, coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id };
+  }
+  connect(deviceId: string, ws: WebSocket, host?: string) {
+    const phone = this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform === "android";
     const old = this.sockets.get(deviceId);
     if (old) {
       this.connectionSupported.delete(old);
@@ -315,12 +552,19 @@ export class DeviceGateway {
         this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
         this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
         pending.reject(new Error("设备连接中断，正在等待重新连接后核对执行结果"));
+        if (pending.toolName === "device.computer" && pending.taskId) {
+          this.computerPreview?.onStep({ taskId: pending.taskId, deviceId, callId, args: pending.args ?? {}, status: "unknown", at: now() });
+        }
       }
     }
     // The old connection's close handler skips cleanup once it is replaced, so connection-bound state is reset here.
     this.cliCaps.delete(deviceId);
+    this.computerPreviewCaps.delete(deviceId);
     this.cli?.deviceOffline(deviceId);
+    this.computerPreview?.deviceOffline(deviceId);
     this.sockets.set(deviceId, ws);
+    if (host) this.connectionHosts.set(deviceId, host);
+    else this.connectionHosts.delete(deviceId);
     this.alive.add(ws);
     ws.on("pong", () => this.alive.add(ws));
     ws.on("error", () => ws.terminate());
@@ -334,6 +578,10 @@ export class DeviceGateway {
           return;
         }
         const event = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (phone) {
+          const bound = this.connectionSupported.has(ws);
+          if (!this.phoneSessionActive(deviceId) || (bound ? event.type !== "result" && event.type !== "unknown" : event.type !== "hello")) throw new Error("Invalid phone message");
+        }
         if (typeof event.type === "string" && event.type.startsWith("cli.")) {
           if (!this.cliCaps.has(deviceId) || !this.cli) throw new Error("Agent mode was not declared");
           this.cli.fromDevice(deviceId, event);
@@ -342,6 +590,32 @@ export class DeviceGateway {
         if (event.type === "telemetry") {
           const parsed = parseDeviceTelemetry(event.metrics, now());
           if (parsed) this.recordTelemetry(deviceId, parsed);
+          return;
+        }
+        if (event.type === "computer.frame") {
+          if (!this.computerPreviewCaps.has(deviceId)) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          const parsed = parseComputerFrame(event);
+          if (!parsed) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          this.computerPreview?.onFrame(deviceId, parsed.frame, parsed.jpegBytes);
+          return;
+        }
+        if (event.type === "computer.preview.paused") {
+          if (!this.computerPreviewCaps.has(deviceId)) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          const parsed = parseComputerPaused(event);
+          if (!parsed) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          this.computerPreview?.onPaused(deviceId, parsed);
           return;
         }
         if (event.type === "revoke") {
@@ -373,18 +647,23 @@ export class DeviceGateway {
         if (event.type === "hello") {
           const version = Number(event.policyVersion);
           if (!Number.isSafeInteger(version) || version < 1) throw new Error("Invalid local policy");
+          if (phone !== (event.platform === "android") || (phone && (event.phone !== true || !this.phoneSessionActive(deviceId)))) throw new Error("Invalid device platform");
           const supplied = event.identity && typeof event.identity === "object" ? event.identity as Record<string, unknown> : {};
           const rawInstId = typeof supplied.tokendanceInstallationId === "string" ? supplied.tokendanceInstallationId.trim() : "";
-          const tokendanceInstallationId = /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
-          const rawOwner = supplied.collectorOwner;
+          const tokendanceInstallationId = !phone && /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
+          const rawOwner = phone ? undefined : supplied.collectorOwner;
           const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
           const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}) };
-          const cliAgents = event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
-          const scope = { root: "shared", info: identity.supported.includes("device.info"), read: true, exec: event.exec !== false, computer: event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity };
-          this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify([...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])]), now(), ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
-          // Backfill machine_id onto pre-migration bound devices from their active client_instance_hash
-          // so the next logout/re-login reuses the same device_id without creating a duplicate.
-          if (deviceId !== this.hostDeviceId) {
+          const cliAgents = phone || event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
+          // The pairing fixes the device class. An Android hello can never opt in
+          // to filesystem, shell, CLI agents, collectors or vault material.
+          if (phone) identity.supported = ["device.info", "device.phone"];
+          const scope = { root: "shared", info: identity.supported.includes("device.info"), read: !phone, exec: !phone && event.exec !== false, computer: !phone && event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity, ...(phone ? { phone: true } : {}) };
+          const capabilities = phone ? identity.supported : [...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])];
+          this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify(capabilities), now(), phone ? "android" : ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
+          // Backfill machine_id onto pre-migration bound computers from their active client_instance_hash.
+          // Phone grants expire with the login and must never be reused across sessions.
+          if (!phone && deviceId !== this.hostDeviceId) {
             const linked = this.store.get(
               `SELECT c.client_instance_hash FROM devices d
                JOIN client_sessions c ON c.session_id = d.session_id
@@ -410,16 +689,26 @@ export class DeviceGateway {
           this.store.run("INSERT INTO device_local_grants(device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES(?,'shared',?,?,?,?, 'active',?) ON CONFLICT(device_id,local_grant_id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,status='active',reported_at=excluded.reported_at", deviceId, this.store.workspace, this.store.owner, version, JSON.stringify(scope), now());
           this.store.run("UPDATE device_grants SET status='stale' WHERE device_id=? AND local_policy_version!=?", deviceId, version);
           this.connectionSupported.set(ws, new Set(identity.supported.map(String)));
-          ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner }));
-          const unresolved = this.store.all("SELECT d.id,t.argument_hash,k.status task_status FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'", deviceId);
-          for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
+          ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner, ...(phone ? { serverTime: now() } : {}) }));
+          const unresolved = this.store.all(`SELECT d.id,t.argument_hash,k.status task_status${phone ? ", CASE WHEN t.tool_name='device.info' THEN 'info' ELSE json_extract(t.arguments_json,'$.operation') END operation" : ""}
+            FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'`, deviceId);
+          if (!phone) for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
           if (unresolved.length) ws.send(JSON.stringify({ type: "reconcile", calls: unresolved }));
           if (cliAgents) this.cliCaps.set(deviceId, cliAgents); else this.cliCaps.delete(deviceId);
           this.cli?.deviceOnline(deviceId, cliAgents);
+          // Require explicit computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION so legacy
+          // nodes that only report a boolean (and ignore versioned allowedCallIds) stay disabled.
+          const computerPreview =
+            !phone &&
+            scope.computer &&
+            event.computerPreview === true &&
+            event.computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION;
+          if (computerPreview) this.computerPreviewCaps.add(deviceId); else this.computerPreviewCaps.delete(deviceId);
+          this.computerPreview?.deviceOnline(deviceId, computerPreview);
           this.changed();
         }
         if (event.type === "result") {
-          const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.argument_hash,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
+          const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.task_id,t.tool_name,t.argument_hash,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
           const wireJson = JSON.stringify(event.result), wireResultHash = hash(wireJson);
           if (event.resultHash !== wireResultHash) throw new Error("Result digest mismatch");
           if (!call) {
@@ -480,6 +769,19 @@ export class DeviceGateway {
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.resolve(storedResult); }
           // A lease kept for a stopped round's in-flight call can go now that the device has reported.
+          if (call.tool_name === "device.computer") {
+            const failedResult = event.failed === true || (!!storedResult && typeof storedResult === "object" && ((storedResult as { isError?: unknown }).isError === true || Boolean((storedResult as { error?: unknown }).error)));
+            const pointer = failedResult ? undefined : parseComputerPointer((storedResult as { structured?: { pointer?: unknown } } | null)?.structured?.pointer);
+            this.computerPreview?.onStep({
+              taskId: String(call.task_id),
+              deviceId,
+              callId,
+              args: parseArgsObject(call.arguments_json),
+              status: failedResult ? "failed" : "done",
+              at: now(),
+              ...(pointer ? { pointer } : {}),
+            });
+          }
           this.onCallSettled?.(callId);
           this.changed();
         }
@@ -488,9 +790,20 @@ export class DeviceGateway {
           this.callMasks.delete(callId);
           const outstanding = this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=? AND received_at IS NULL", callId, deviceId);
           if (!outstanding.changes) return;
+          const toolCall = this.store.get("SELECT task_id,tool_name,arguments_json FROM tool_calls WHERE id=? AND target_id=?", callId, deviceId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=? AND result_json IS NULL", callId, deviceId);
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.reject(new Error("设备运行中断，执行结果未知；请在设备上核实")); }
+          if (toolCall?.tool_name === "device.computer") {
+            this.computerPreview?.onStep({
+              taskId: String(toolCall.task_id),
+              deviceId,
+              callId,
+              args: parseArgsObject(toolCall.arguments_json),
+              status: "unknown",
+              at: now(),
+            });
+          }
           this.changed();
         }
       } catch { ws.close(1008, "Invalid DCP message"); }
@@ -500,14 +813,20 @@ export class DeviceGateway {
       this.connectionSupported.delete(ws);
       if (this.sockets.get(deviceId) === ws) {
         this.sockets.delete(deviceId);
+        this.connectionHosts.delete(deviceId);
         this.cliCaps.delete(deviceId);
+        this.computerPreviewCaps.delete(deviceId);
         this.cli?.deviceOffline(deviceId);
         for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
           clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
           this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
           pending.reject(new Error("设备连接中断，正在等待重新连接后核对执行结果"));
+          if (pending.toolName === "device.computer" && pending.taskId) {
+            this.computerPreview?.onStep({ taskId: pending.taskId, deviceId, callId, args: pending.args ?? {}, status: "unknown", at: now() });
+          }
         }
+        this.computerPreview?.deviceOffline(deviceId);
       }
       this.changed();
     });
@@ -519,7 +838,12 @@ export class DeviceGateway {
     const resources = leaseResources(String(call.tool_name), args);
     if (resources.length && this.leases) {
       const lease = this.leases.acquire(String(call.task_id), deviceId, resources);
-      if (!lease.ok) return Promise.resolve({ error: `${resourceNames[lease.resource] ?? lease.resource}正被「${lease.holder.label}」使用${lease.reason}`, waitingFor: waitingKey(deviceId, lease.resource) });
+      if (!lease.ok) {
+        if (call.tool_name === "device.computer") {
+          this.computerPreview?.onStep({ taskId: String(call.task_id), deviceId, callId: String(call.id), args, status: "failed", at: now() });
+        }
+        return Promise.resolve({ error: `${resourceNames[lease.resource] ?? lease.resource}正被「${lease.holder.label}」使用${lease.reason}`, waitingFor: waitingKey(deviceId, lease.resource) });
+      }
     }
     const previous = this.queues.get(deviceId) ?? Promise.resolve();
     const run = previous.catch(() => {}).then(() => this.executeNow(call, args));
@@ -532,8 +856,19 @@ export class DeviceGateway {
     const deviceId = String(call.target_id), ws = this.sockets.get(deviceId), local = this.store.get("SELECT * FROM device_local_grants WHERE device_id=? AND local_grant_id='shared' AND status='active'", deviceId);
     if (!ws || ws.readyState !== WebSocket.OPEN || !local) throw new Error(!ws || ws.readyState !== WebSocket.OPEN ? "设备离线，请确认设备上的 NexBot 已登录并在线" : "设备没有本地授权，请在设备上开启本机控制");
     if (local.policy_version !== JSON.parse(String(call.authorization_snapshot_json)).localPolicyVersion) throw new Error("设备本地权限版本已变化，旧批准无效");
-    const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; identity?: { supported?: unknown } };
-    if (call.tool_name === "device.computer" && !scope.computer) throw new Error("设备未启用屏幕控制");
+    const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; phone?: boolean; identity?: { supported?: unknown } };
+    if (scope.phone || call.tool_name === "device.phone") {
+      if (!scope.phone || !this.connectionSupported.get(ws)?.has("device.phone") || !this.phoneSessionActive(deviceId)) throw new Error("手机未授权或登录已失效");
+      if (call.tool_name !== "device.phone" && call.tool_name !== "device.info") throw new Error("手机不支持电脑操作");
+      if (call.tool_name === "device.phone" && !this.phoneAllowed?.(String(call.task_id))) throw new Error("仅允许从本人登录的 NexBot 私聊操作手机");
+      if (!this.store.get("SELECT 1 FROM tool_calls t JOIN tasks k ON k.id=t.task_id WHERE t.id=? AND t.status='executing' AND k.ended_at IS NULL AND k.status='running'", call.id)) throw new Error("手机任务已停止");
+    }
+    if (call.tool_name === "device.computer") {
+      if (!scope.computer) throw new Error("设备未启用屏幕控制");
+      if (!this.store.get("SELECT 1 FROM tool_calls t JOIN tasks k ON k.id=t.task_id WHERE t.id=? AND t.status='executing' AND k.ended_at IS NULL AND k.status='running'", call.id)) {
+        throw new Error("电脑任务已停止");
+      }
+    }
     const old = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", call.id);
     if (old?.result_json) return JSON.parse(String(old.result_json));
     if (old?.status === "unknown") { this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=?", call.id); throw new Error("设备执行结果未知，禁止重放"); }
@@ -607,22 +942,69 @@ export class DeviceGateway {
         this.callMasks.delete(String(call.id));
         this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
         this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
+        if (call.tool_name === "device.computer") {
+          this.computerPreview?.onStep({ taskId: String(call.task_id), deviceId, callId: String(call.id), args, status: "unknown", at: now() });
+        }
         reject(new Error("设备未返回确认，结果未知；不会自动再次执行"));
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "reconcile", calls: [{ id: call.id, argument_hash: call.argument_hash }] }));
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "reconcile", calls: [{ id: call.id, argument_hash: call.argument_hash, ...(scope.phone ? { operation: call.tool_name === "device.info" ? "info" : args.operation } : {}) }] }));
       }, DEVICE_DEADLINE_MS + 5_000);
-      this.pending.set(String(call.id), { resolve, reject, timer, deviceId });
+      this.pending.set(String(call.id), { resolve, reject, timer, deviceId, taskId: String(call.task_id), toolName: String(call.tool_name), args });
       ws.send(JSON.stringify({ type: "call", callId: call.id, canonicalEnvelope: call.canonical_envelope, argumentHash: call.argument_hash, localPolicyVersion: local.policy_version, leaseSeq: 1, leaseMs: DEVICE_LEASE_MS, leaseExpiresAt: leaseExpires, deadlineAt: deadline, args, ...(secretMaterial ? { secretMaterial } : {}) }));
+      if (call.tool_name === "device.computer") {
+        this.computerPreview?.onStep({ taskId: String(call.task_id), deviceId, callId: String(call.id), args, status: "running", at: issued });
+      }
     });
   }
   cancelTask(taskId: string) {
-    for (const call of this.store.all("SELECT d.id,d.device_id,t.argument_hash FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE t.task_id=? AND d.result_json IS NULL AND d.status IN ('delivered','running','unknown')", taskId)) {
+    for (const call of this.store.all("SELECT d.id,d.device_id,t.argument_hash,t.tool_name,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE t.task_id=? AND d.result_json IS NULL AND d.status IN ('delivered','running','unknown')", taskId)) {
       this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
       const ws = this.sockets.get(String(call.device_id));
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
       const pending = this.pending.get(String(call.id));
       this.callMasks.delete(String(call.id));
       if (pending) { clearTimeout(pending.timer); this.pending.delete(String(call.id)); pending.reject(new Error("用户停止了设备执行，等待设备确认结果")); }
+      if (call.tool_name === "device.computer") {
+        this.computerPreview?.onStep({
+          taskId,
+          deviceId: String(call.device_id),
+          callId: String(call.id),
+          args: parseArgsObject(call.arguments_json),
+          status: "unknown",
+          at: now(),
+        });
+      }
     }
+  }
+  /** A computer that lost its installation id pairs again as a new device and leaves its old,
+   * now unreachable record behind. Once `deviceId` has sent a full session list, an offline
+   * record with the same name and platform that holds any of the same native sessions (UUIDs
+   * generated on that machine) is the same computer: move its worktree names over and revoke it. */
+  retireSupersededBy(deviceId: string): string[] {
+    const self = this.store.get(
+      "SELECT name,platform FROM devices WHERE id=? AND status='bound' AND platform IN ('windows','macos','linux')",
+      deviceId,
+    );
+    if (!self) return [];
+    const stale = this.store.all(
+      `SELECT d.id FROM devices d
+       WHERE d.workspace_id=? AND d.owner_user_id=? AND d.id!=? AND d.status!='revoked' AND d.platform=? AND d.name=?
+         AND EXISTS (SELECT 1 FROM cli_agent_sessions old JOIN cli_agent_sessions mine
+           ON mine.device_id=? AND mine.engine=old.engine AND mine.native_id=old.native_id
+           WHERE old.device_id=d.id)`,
+      this.store.workspace, this.store.owner, deviceId, self.platform, self.name, deviceId,
+    ).map((row) => String(row.id)).filter((id) => id !== this.hostDeviceId && !this.sockets.has(id));
+    for (const staleId of stale) {
+      this.store.transaction(() => {
+        this.store.run(
+          `UPDATE cli_worktree_aliases SET device_id=? WHERE device_id=?
+             AND NOT EXISTS (SELECT 1 FROM cli_worktree_aliases mine WHERE mine.device_id=? AND mine.path_key=cli_worktree_aliases.path_key)`,
+          deviceId, staleId, deviceId,
+        );
+        this.store.audit("device.supersede", "device", staleId, { by: deviceId });
+      });
+      this.revoke(staleId);
+    }
+    return stale;
   }
   revoke(deviceId: string) {
     if (deviceId === this.hostDeviceId) throw new Error("主设备无需撤销配对；可在 Agent 工具权限中限制能力");
@@ -632,11 +1014,41 @@ export class DeviceGateway {
       this.store.run("UPDATE device_grants SET status='revoked' WHERE device_id=?", deviceId);
       this.store.run("UPDATE device_local_grants SET status='revoked' WHERE device_id=?", deviceId);
     });
+    this.computerPreviewCaps.delete(deviceId);
+    this.connectionHosts.delete(deviceId);
     this.sockets.get(deviceId)?.close();
     this.telemetry.delete(deviceId);
     this.cpuHistories.delete(deviceId);
     this.cli?.deviceRevoked(deviceId);
+    this.onDeviceRevoked?.(deviceId);
+    this.computerPreview?.deviceOffline(deviceId);
     this.changed();
+  }
+  isOnline(deviceId: string): boolean {
+    return this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
+  }
+  supportsComputerPreview(deviceId: string): boolean {
+    return this.isOnline(deviceId) && this.computerPreviewCaps.has(deviceId);
+  }
+  sendComputerPreview(
+    deviceId: string,
+    streamId: string,
+    active: boolean,
+    options?: { version?: number; allowedCallIds?: string[]; resync?: boolean },
+  ): boolean {
+    const ws = this.sockets.get(deviceId);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (active && !this.computerPreviewCaps.has(deviceId)) return false;
+    const control: ComputerPreviewControl = {
+      type: "computer.preview",
+      streamId,
+      active,
+      ...(options?.version !== undefined ? { version: options.version } : {}),
+      ...(options?.allowedCallIds !== undefined ? { allowedCallIds: options.allowedCallIds } : {}),
+      ...(options?.resync ? { resync: true } : {}),
+    };
+    ws.send(JSON.stringify(control));
+    return true;
   }
   /** Sends one Agent mode message to a device. Throws an error with `code = "device_offline"` when there is no open link or the device never declared `cliAgents`. */
   sendCli(deviceId: string, message: CoreCliMessage) {
@@ -652,5 +1064,5 @@ export class DeviceGateway {
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.cliCaps.has(deviceId)) throw Object.assign(new Error("设备离线"), { code: "device_offline" });
     return ws;
   }
-  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
+  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); this.computerPreviewCaps.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
 }

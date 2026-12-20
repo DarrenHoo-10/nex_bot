@@ -11,11 +11,32 @@ extension RowBacked {
     public var id: String { row.string("id") ?? "" }
 }
 
+public enum BotNotificationKind: String, Sendable {
+    case approval, reply, urgentReply
+
+    public var requiresReplyOptIn: Bool { self != .approval }
+    public var passive: Bool { self == .reply }
+}
+
 /// An agent contact (`bots[]` of `/api/state`, merged with the contact summary).
 public struct Bot: RowBacked {
     public let row: Row
     public init(row: Row) { self.row = row }
     public var name: String { row.string("name") ?? id }
+    /// Unlike `name`, this is safe to put on the lock screen. Older Cores omit it.
+    var notificationTitle: String {
+        guard case .string(let value) = row["notification_title"] else { return "助手" }
+        let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "助手" : title
+    }
+    /// Explicit null excludes internal receipts; missing preview means an older Core.
+    func mobileReply(after prior: Bot) -> (body: String, kind: BotNotificationKind)? {
+        if let seq = row.int("notification_seq"), seq <= (prior.row.int("notification_seq") ?? 0) { return nil }
+        let preview = row["notification_preview"] ?? .string("")
+        guard case .string(let text) = preview else { return nil }
+        let urgent = row["notification_urgent"] == .bool(true)
+        return (text.isEmpty ? "发来新消息" : text, urgent ? .urgentReply : .reply)
+    }
     public var instructions: String { row.string("instructions") ?? "" }
     /// Highest message seq the owner has read in the main conversation.
     public var readSeq: Int { row.int("read_seq") ?? 0 }
@@ -26,7 +47,10 @@ public struct Bot: RowBacked {
     public var startsNewTopic: Bool { row.string("chat_mode") == "topics" }
     /// Unread non-user messages inside this agent's non-deleted topics.
     public var topicUnreadCount: Int { row.int("topic_unread_count") ?? 0 }
-    public var lastMessage: String? { row.string("last_message") }
+    public var lastMessage: String? {
+        guard let text = row.string("last_message") else { return nil }
+        return FailureText.preview(text, kind: row.string("last_message_kind"))
+    }
     public var lastMessageAt: Date? { dateFromMilliseconds(row.double("last_message_at")) }
     /// Optimistic-concurrency version of the name and instructions (`bots/update`, `bots/archive`).
     public var version: Int { row.int("version") ?? 1 }
@@ -43,6 +67,26 @@ public struct Bot: RowBacked {
     private func jsonField(_ key: String) -> JSONValue? { parseJSONText(row.string(key)) }
     /// First visible character, for avatar initials.
     public var initials: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
+    /// When the Bot was created (`created_at`), nil on older Cores.
+    public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
+    /// Earliest-created Bot's id, breaking ties by id and falling back to the first Bot on older Cores.
+    public static func firstCreatedID(in bots: [Bot]) -> String? {
+        var bestID: String?
+        var bestAt = Double.infinity
+        for bot in bots {
+            guard let at = bot.row.double("created_at"), at.isFinite else { continue }
+            if let currentBest = bestID {
+                if at < bestAt || (at == bestAt && bot.id < currentBest) {
+                    bestAt = at
+                    bestID = bot.id
+                }
+            } else {
+                bestAt = at
+                bestID = bot.id
+            }
+        }
+        return bestID ?? bots.first?.id
+    }
 }
 
 /// A pending approval (`approvals[]`). Decide with the committed ``argumentHash``.
@@ -65,9 +109,22 @@ public struct Approval: RowBacked {
     public var title: String { ToolLabels.approvalTitle(toolName) }
     /// Core supplies the scope only when it supports remembered approvals.
     public var rememberLabel: String? { row.string("remember_label").flatMap { $0.isEmpty ? nil : $0 } }
-    /// True when Core disables "始终允许" (e.g. cross-origin secret usage).
+    /// True when Core disables "始终允许" (e.g. plan proposals or cross-origin secret usage).
     public var rememberDisabled: Bool { row.bool("remember_disabled") ?? false }
-    public var canRemember: Bool { !rememberDisabled && rememberLabel != nil }
+    public var canRemember: Bool { !rememberDisabled && !isPlanProposal && rememberLabel != nil }
+    /// True when this pending approval is a task plan proposal (`plan.propose`).
+    public var isPlanProposal: Bool { toolName == "plan.propose" }
+    /// Root conversation ID (resolves child jobs/delegations back to their root topic when present).
+    public var rootConversationID: String? {
+        row.string("root_conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+            ?? row.string("conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// Bot that owns the root topic (equals ``botID`` unless a topic/group delegated to another bot).
+    public var rootBotID: String {
+        row.string("root_bot_id").flatMap { $0.isEmpty ? nil : $0 } ?? botID
+    }
+    /// True when this pending approval originated inside a silent external group chat (Feishu / WeCom group).
+    public var isExternalGroup: Bool { row.int("external_group") == 1 || row.bool("external_group") == true }
 }
 
 public struct ApprovalRule: RowBacked {
@@ -87,10 +144,29 @@ public struct AgentTask: RowBacked {
     public var objective: String { row.string("objective") ?? "" }
     public var origin: String { row.string("origin") ?? "" }
     public var activeTool: String? { row.string("active_tool") }
+    /// Target device of this task's most recent `device.computer` call, or nil when absent/null.
+    public var computerDeviceId: String? {
+        row.string("computer_device_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// Name of that device (`devices[]` is absent from chat-scoped state), or nil.
+    public var computerDeviceName: String? {
+        row.string("computer_device_name").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+    /// Normalized platform of that device (`"windows"`, `"macos"`, or `"linux"`), or nil.
+    public var computerDevicePlatform: String? {
+        WorkspaceState.normalizeComputerDevicePlatform(row.string("computer_device_platform"))
+    }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     /// Nil while the task is unfinished.
     public var endedAt: Date? { dateFromMilliseconds(row.double("ended_at")) }
     public var isUnfinished: Bool { row["ended_at"].map { $0 == .null } ?? true }
+    /// Root conversation ID (resolves child jobs/delegations back to their root topic when present).
+    public var rootConversationID: String? {
+        row.string("root_conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+            ?? row.string("conversation_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// True when this task runs inside a silent external group chat (Feishu / WeCom group).
+    public var isExternalGroup: Bool { row.int("external_group") == 1 || row.bool("external_group") == true }
     /// Short Chinese status phrase, e.g. 执行中 / 等你批准.
     public var phrase: String { ToolLabels.taskPhrase(self) }
 }
@@ -99,15 +175,75 @@ public struct AgentTask: RowBacked {
 public struct CliAgentsSummary: Codable, Sendable, Hashable {
     public var waiting: Int
     public var running: Int
-    public init(waiting: Int = 0, running: Int = 0) {
+    /// Sessions that need the user (error, needs_you, decide). Nil from Cores without attention tracking.
+    public var needsYou: Int?
+    /// Workspace-wide automation pause toggle. Nil from older Cores.
+    public var paused: Bool?
+    public init(waiting: Int = 0, running: Int = 0, needsYou: Int? = nil, paused: Bool? = nil) {
         self.waiting = waiting
         self.running = running
+        self.needsYou = needsYou
+        self.paused = paused
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         waiting = c.lenient(.init("waiting"))?.intValue ?? 0
         running = c.lenient(.init("running"))?.intValue ?? 0
+        needsYou = c.lenient(.init("needsYou"))?.intValue
+        paused = c.lenient(.init("paused"))?.boolValue
     }
+}
+
+/// Core-sanitized Bot entry eligible for the unified iOS Live Activity (`activityItems[]` of `/api/state`).
+public struct LiveActivityItem: Codable, Sendable, Hashable {
+    public var key: String
+    public var phase: String
+    public var rank: Int
+    public var title: String
+    public var preview: String
+    public var since: Int
+    public var source: String
+    public var botId: String?
+
+    public init(
+        key: String,
+        phase: String,
+        rank: Int,
+        title: String,
+        preview: String,
+        since: Int,
+        source: String = "bot",
+        botId: String? = nil
+    ) {
+        self.key = key
+        self.phase = phase
+        self.rank = rank
+        self.title = title
+        self.preview = preview
+        self.since = since
+        self.source = source
+        self.botId = botId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, phase, rank, title, preview, since, source, botId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        phase = try c.decode(String.self, forKey: .phase)
+        rank = (try? c.decode(Int.self, forKey: .rank)) ?? 30
+        title = (try? c.decode(String.self, forKey: .title)) ?? "助手"
+        preview = (try? c.decode(String.self, forKey: .preview)) ?? ""
+        since = (try? c.decode(Int.self, forKey: .since)) ?? 0
+        source = (try? c.decode(String.self, forKey: .source)) ?? "bot"
+        botId = try? c.decodeIfPresent(String.self, forKey: .botId)
+    }
+}
+
+public enum OnboardingStep: CaseIterable, Hashable, Sendable {
+    case model, firstMessage, computer, feishu
 }
 
 /// `GET /api/state`. Unknown fields are ignored; collections are typed wrappers over open rows (`row` keeps every column).
@@ -123,6 +259,9 @@ public struct WorkspaceState: Codable, Sendable {
     public var occurrences: [RoutineOccurrence]
     /// Background jobs, open first then recent (`jobs`). Empty on Cores that predate them.
     public var jobs: [Job] = []
+    public var jobHistoryBotIDs: [String] = []
+    /// Task plans of the open assistant's recent tasks (`plans`). Empty on older Cores.
+    public var plans: [NexBotPlan] = []
     public var devices: [Device]
     public var delegations: [Delegation]
     public var onlineDevices: [String]
@@ -136,8 +275,13 @@ public struct WorkspaceState: Codable, Sendable {
     public var todoSummary: TodoSummary?
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
+    /// Core-sanitized Bot items eligible for the unified iOS Live Activity; nil on older Cores.
+    public var activityItems: [LiveActivityItem]?
+    /// Present only when this Core can send iOS alerts.
+    public var apnsTopic: String?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
+    public var userAvatar: UserAvatarPreference?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
     public var wecom: WecomState?
     public var feishu: FeishuState?
@@ -146,9 +290,11 @@ public struct WorkspaceState: Codable, Sendable {
     public var usage: [Usage]
     /// Nil until a model is configured.
     public var config: ModelConfig?
+    /// Per-bot model readiness from `/api/state` (`modelStatus`). Nil on older Cores.
+    public var modelStatus: [String: ModelStatus]?
+    /// Default model readiness when there is no bot (`modelStatusDefault`). Nil on older Cores.
+    public var modelStatusDefault: ModelStatus?
     public var node: NodeState?
-    public var memoryEngine: MemoryEngineStatus?
-    public var memoryPlugin: MemoryPluginState?
     public var directory: [Row]
     public var hostDeviceID: String?
     /// The origin Core sees for this request (`address`).
@@ -164,14 +310,17 @@ public struct WorkspaceState: Codable, Sendable {
     /// `imageModelSelection`: the models offered for image generation (always a list; OpenAI-compatible connections only).
     public var imageModelSelection: ModelVisibility = ModelVisibility(models: [])
 
-    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = []) {
+    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = [], plans: [NexBotPlan] = [], modelStatus: [String: ModelStatus]? = nil, modelStatusDefault: ModelStatus? = nil) {
         self.sync = sync; self.bots = bots; self.approvals = approvals; self.tasks = tasks; self.conversations = conversations
         self.routines = routines; self.occurrences = occurrences; self.devices = devices; self.delegations = delegations; self.onlineDevices = onlineDevices
         self.connectors = connectors; self.memories = memories; self.journal = journal; self.usage = usage; self.config = config; self.node = node
-        self.memoryEngine = memoryEngine; self.memoryPlugin = memoryPlugin; self.directory = directory; self.hostDeviceID = hostDeviceID
+        self.directory = directory; self.hostDeviceID = hostDeviceID
         self.address = address; self.dataDir = dataDir; self.runtime = runtime; self.lanEnabled = lanEnabled; self.modelVisibility = modelVisibility; self.feishu = feishu
         self.wecom = wecom
         self.jobs = jobs
+        self.plans = plans
+        self.modelStatus = modelStatus
+        self.modelStatusDefault = modelStatusDefault
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -184,6 +333,8 @@ public struct WorkspaceState: Codable, Sendable {
         conversations = rows("conversations"); routines = rows("routines").map(Routine.init); occurrences = rows("occurrences").map(RoutineOccurrence.init)
         delegations = rows("delegations").map(Delegation.init)
         jobs = rows("jobs").map(Job.init)
+        jobHistoryBotIDs = c.lenient(.init("jobHistoryBotIds"))?.arrayValue?.compactMap(\.stringValue) ?? []
+        plans = rows("plans").map(NexBotPlan.init)
         onlineDevices = c.lenient(.init("onlineDevices"))?.arrayValue?.compactMap(\.stringValue) ?? []
         let online = Set(onlineDevices)
         devices = rows("devices").map { Device(row: $0, online: online.contains($0.string("id") ?? "")) }
@@ -192,12 +343,17 @@ public struct WorkspaceState: Codable, Sendable {
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
         todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
+        activityItems = try? c.decodeIfPresent([LiveActivityItem].self, forKey: .init("activityItems"))
+        apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
+        userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
         wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)
         config = object("config").map(ModelConfig.init); node = object("node").map(NodeState.init)
-        memoryEngine = object("memoryEngine").map(MemoryEngineStatus.init); memoryPlugin = object("memoryPlugin").map(MemoryPluginState.init)
+        modelStatus = try? c.decodeIfPresent([String: ModelStatus].self, forKey: .init("modelStatus"))
+        modelStatusDefault = try? c.decodeIfPresent(ModelStatus.self, forKey: .init("modelStatusDefault"))
+
         directory = rows("directory")
         hostDeviceID = c.lenient(.init("hostDeviceId"))?.stringValue
         address = c.lenient(.init("address"))?.stringValue ?? ""; dataDir = c.lenient(.init("dataDir"))?.stringValue ?? ""
@@ -210,16 +366,75 @@ public struct WorkspaceState: Codable, Sendable {
     /// Newest unfinished main-chat task of a bot (tasks arrive unfinished-first, newest first). Background jobs, routines and
     /// delegated children have their own state and are never the chat's work.
     public func unfinishedTask(botID: String) -> AgentTask? { tasks.first { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
+    /// Unfinished owner task excluding silent external group chats (for contact previews and main-chat status).
+    public func mainUnfinishedTask(botID: String) -> AgentTask? { tasks.first { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished && !$0.isExternalGroup } }
     /// All unfinished main-chat tasks of a bot, newest first.
     public func unfinishedTasks(botID: String) -> [AgentTask] { tasks.filter { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
+    /// Task statuses eligible for the live computer-preview entry bar.
+    public static let activeComputerTaskStatuses: Set<String> = ["queued", "running", "awaiting_approval"]
+    /// Most recently started active task of `botID` (or rooted in `conversationID`) that has a non-empty `computerDeviceId`.
+    /// Main-chat calls (`conversationID == nil`) exclude silent external-group tasks so group objectives never leak into private chat.
+    public func activeComputerTask(botID: String, conversationID: String? = nil) -> AgentTask? {
+        var best: AgentTask?
+        for task in tasks {
+            if let conversationID {
+                guard task.rootConversationID == conversationID else { continue }
+            } else {
+                guard task.botID == botID, !task.isExternalGroup else { continue }
+            }
+            guard task.isUnfinished,
+                  Self.activeComputerTaskStatuses.contains(task.status),
+                  task.computerDeviceId != nil else { continue }
+            if let current = best {
+                if let candidateDate = task.createdAt {
+                    if let currentDate = current.createdAt {
+                        if candidateDate > currentDate { best = task }
+                    } else {
+                        best = task
+                    }
+                }
+            } else {
+                best = task
+            }
+        }
+        return best
+    }
+    /// Normalizes a target computer platform (`"windows"`, `"macos"`, or `"linux"`), returning nil otherwise.
+    public static func normalizeComputerDevicePlatform(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "windows", "macos", "linux": return normalized
+        default: return nil
+        }
+    }
+    /// Looks up a device's display name by id from `devices[]`.
+    public func deviceName(for deviceID: String) -> String? {
+        guard let raw = devices.first(where: { $0.id == deviceID })?.name else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+    /// Looks up a device's normalized platform by id from `devices[]`.
+    public func devicePlatform(for deviceID: String) -> String? {
+        Self.normalizeComputerDevicePlatform(devices.first(where: { $0.id == deviceID })?.platform)
+    }
     public func jobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID } }
+    /// Task plans belonging to `botID`.
+    public func plans(botID: String) -> [NexBotPlan] { plans.filter { $0.botID == botID } }
+    /// Matching plan for a pending `plan.propose` approval, falling back to parsing its arguments.
+    public func plan(for approval: Approval) -> NexBotPlan? {
+        guard approval.isPlanProposal else { return nil }
+        return plans.first(where: { $0.approvalID == approval.id }) ?? NexBotPlan.fromApproval(approval)
+    }
     /// Jobs that still need the assistant or the user.
     public func openJobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID && $0.isOpen } }
+    /// Open jobs eligible to light up the inspector toggle indicator (excludes silent external-group jobs).
+    public func badgeOpenJobs(botID: String) -> [Job] { openJobs(botID: botID).filter { !$0.isExternalGroup } }
     public func job(_ id: String) -> Job? { jobs.first { $0.id == id } }
-    /// What a contact row says while the assistant works: its main-chat task, else a running background job.
+    /// What a contact row says while the assistant works: its main-chat task, else a non-group running background job.
     public func workingPhrase(botID: String) -> String? {
-        if let task = unfinishedTask(botID: botID) { return task.phrase }
-        return jobs.first { $0.botID == botID && $0.isBusy }.map { "后台任务：\($0.title)" }
+        if let task = mainUnfinishedTask(botID: botID) { return task.phrase }
+        return jobs.first { $0.botID == botID && !$0.isExternalGroup && $0.isBusy }.map { "后台任务：\($0.title)" }
     }
     public func routines(botID: String) -> [Routine] { routines.filter { $0.botID == botID } }
     /// Up to `limit` newest occurrences of a bot's routines (web 工作 tab: 10).
@@ -238,6 +453,19 @@ public struct WorkspaceState: Codable, Sendable {
         connectors.filter(\.enabled)
     }
     public func isHost(_ device: Device) -> Bool { device.id == hostDeviceID }
+
+    /// Only model readiness is scoped to the open assistant. The other steps span the workspace.
+    public func pendingOnboardingSteps(forBotID botID: String) -> [OnboardingStep] {
+        OnboardingStep.allCases.filter { step in
+            switch step {
+            case .model: !isModelReady(forBotID: botID)
+            case .firstMessage:
+                !bots.contains { ($0.lastMessageAt?.timeIntervalSince1970 ?? 0) > 0 || $0.lastMessage?.isEmpty == false }
+            case .computer: !devices.contains { $0.row.string("kind") == "computer" }
+            case .feishu: feishu?.apps.isEmpty ?? true
+            }
+        }
+    }
 }
 
 /// One step of `tool_steps` on an assistant message.
@@ -249,6 +477,8 @@ public struct ToolStep: RowBacked {
     public var summary: String { row.string("summary") ?? "" }
     public var preview: String { row.string("preview") ?? "" }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
+    /// `device.computer` / `device.phone`: Core sets `screen: true` when the step returned a screen image.
+    public var screen: Bool { row.bool("screen") ?? false }
     /// Collapsed row label, e.g. 检索记忆.
     public var label: String { ToolLabels.label(for: toolName) }
 }
@@ -264,9 +494,23 @@ public struct AgentMessage: RowBacked {
     public var role: String { row.string("role") ?? "" }
     /// `message`, `request`, `result`, `activity` or `error`.
     public var kind: String { row.string("kind") ?? "" }
-    public var content: String { row.string("content") ?? "" }
+    public var content: String {
+        let text = row.string("content") ?? ""
+        guard !isFromUser, jobState != "blocked",
+              kind == "error" || jobState == "failed" || (role == "system" && kind.isEmpty) else { return text }
+        return FailureText.report(text)
+    }
     public var taskID: String? { row.string("task_id") }
     public var streamProgress: String { row.string("stream_progress") ?? "" }
+    public func removingExpiredCallDetails(from previous: SyncIdentity, to next: SyncIdentity) -> AgentMessage {
+        guard let batch = next.callRetention, next.isCallRetention(after: previous),
+              next.privacyEpoch - previous.privacyEpoch > 1 || batch.tasks.contains(taskID ?? "") else { return self }
+        var clean = row
+        for field in ["tool_steps", "asks", "references", "todo", "todos", "stream_progress"] where clean[field] != nil {
+            clean.removeValue(forKey: field)
+        }
+        return AgentMessage(row: clean)
+    }
     public var senderBotID: String? { row.string("sender_bot_id") }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     public var a2aDirection: String? { row.string("a2a_direction") }
@@ -282,6 +526,14 @@ public struct AgentMessage: RowBacked {
     /// 已交给后台：the main chat handed work to a job.
     public var isJobStart: Bool { jobID != nil && sourceKey.hasPrefix("job-start:") }
     public var isJobReport: Bool { jobID != nil && jobState != nil }
+    /// The NexAgent dispatch linked to this system notice (`cli-dispatch*`).
+    public var cliDispatchID: String? { row.string("cli_dispatch_id") }
+    public var cliSessionKey: String? { row.string("cli_session_key") }
+    public var cliDispatchTitle: String { row.string("cli_dispatch_title") ?? "" }
+    public var cliDispatchEvent: String? { row.string("cli_dispatch_event") }
+    public var cliDispatchStatus: String? { row.string("cli_dispatch_status") }
+    public var cliDispatchReason: String? { row.string("cli_dispatch_reason") }
+    public var isCliDispatch: Bool { cliSessionKey != nil && sourceKey.hasPrefix("cli-dispatch") }
     public var todo: MessageTodo? { MessageTodo(row: row["todo"]?.objectValue) }
     public var todos: [MessageTodo] {
         if let entries = row["todos"]?.arrayValue {
@@ -291,6 +543,10 @@ public struct AgentMessage: RowBacked {
     }
     /// Structured secret fill/reveal card projected by Core on `secret:*` messages.
     public var secretCard: SecretCardView? { row["secret"].flatMap(SecretCardView.decode(from:)) }
+    /// Material the assistant's lookups returned for this reply (`references`).
+    public var references: TaskReferences? { TaskReferences(row: row["references"]?.objectValue) }
+    /// Recommendation / connection cards under this reply (`asks`).
+    public var asks: [TaskAsk] { row["asks"]?.arrayValue?.compactMap(\.objectValue).compactMap(TaskAsk.init(row:)) ?? [] }
     /// The report text without its first line, which repeats the title.
     public var jobReportBody: String {
         guard content.hasPrefix("后台任务「"), let end = content.firstIndex(of: "\n") else { return content.hasPrefix("后台任务「") ? "" : content }
@@ -592,15 +848,18 @@ public struct ClientSessionList: Codable, Sendable {
     public var sessions: [ClientSession]
     public var currentSessionId: String
     public var devices: [ManagedDevice]?
-    public init(sessions: [ClientSession] = [], currentSessionId: String = "", devices: [ManagedDevice]? = nil) {
+    public var maxSessions: Int?
+    public init(sessions: [ClientSession] = [], currentSessionId: String = "", devices: [ManagedDevice]? = nil, maxSessions: Int? = nil) {
         self.sessions = sessions
         self.currentSessionId = currentSessionId
         self.devices = devices
+        self.maxSessions = maxSessions
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         sessions = c.lenient(.init("sessions"))?.arrayValue?.compactMap(\.objectValue).map(ClientSession.init) ?? []
         currentSessionId = c.lenient(.init("currentSessionId"))?.stringValue ?? ""
         devices = try? c.decodeIfPresent([ManagedDevice].self, forKey: .init("devices"))
+        maxSessions = c.lenient(.init("maxSessions"))?.intValue
     }
 }

@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Globe, Laptop, Monitor, Smartphone, Terminal, Trash2 } from "lucide-react";
+import { Bell, Globe, KeyRound, Laptop, Monitor, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
+import type { CliAccountView } from "../../shared/cli-agents";
 import { inferClientPlatform, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
 import { userErrorText } from "../lib/http-errors";
 import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
+import { disableNotifications, enableNotifications, isAndroidCliNotifyEnabled } from "./cli-agents/notifications";
+import { fetchAccounts } from "./cli-agents/api";
+import { DeviceManageDialog, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
 
 interface DeviceSession {
   session_id: string;
@@ -19,12 +23,6 @@ interface ClientsResponse {
   currentSessionId?: string;
   devices?: ManagedDeviceView[];
 }
-
-const ENGINE_LABELS: Record<string, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  zcode: "ZCode",
-};
 
 function platformIcon(platform: ManagedDevicePlatform) {
   switch (platform) {
@@ -104,10 +102,12 @@ function loadTone(pct: number): "ok" | "warn" | "danger" {
 
 function hardwareSubtitle(device: ManagedDeviceView): string {
   const parts: string[] = [];
+  if (device.hostname && device.name !== device.hostname) parts.push(device.hostname);
   const os = device.osLabel || platformTag(device.platform);
   if (os) parts.push(os);
   if (device.telemetry?.cpuModel) parts.push(device.telemetry.cpuModel);
   if (device.telemetry?.cpuCores) parts.push(`${device.telemetry.cpuCores} 核`);
+  if (device.telemetry) parts.push(formatUptime(device.telemetry.uptimeSec));
   return parts.join(" · ");
 }
 
@@ -264,18 +264,30 @@ export function Devices({
 }) {
   const { status } = useAccount();
   const [local, setLocal] = useState<LocalDeviceState>();
+  const [mainAlerts, setMainAlerts] = useState(isAndroidCliNotifyEnabled);
+  const [permission, setPermission] = useState<boolean>();
+  const [phone, setPhone] = useState<{ status: string; count: number; review: boolean }>();
   const [devices, setDevices] = useState<ManagedDeviceView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [pendingId, setPendingId] = useState<string>();
   const [reconciling, setReconciling] = useState(false);
+  const [accountsByDevice, setAccountsByDevice] = useState<Record<string, CliAccountView[]>>({});
+  const [managing, setManaging] = useState<{ deviceId: string; tab: DeviceManageTab } | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameSaving, setRenameSaving] = useState(false);
 
   const fetchDevices = useCallback(async () => {
     const results = await Promise.allSettled([
       api<ClientsResponse>("clients"),
       desktop?.deviceState?.() ?? Promise.resolve(undefined),
+      desktop?.phoneState?.() ?? Promise.resolve(undefined),
+      desktop?.notificationState?.() ?? Promise.resolve(undefined),
     ]);
-    const [clients, device] = results;
+    const [clients, device, phoneState, notifications] = results;
+    if (notifications.status === "fulfilled") setPermission(notifications.value?.permission);
+    if (phoneState.status === "fulfilled") setPhone(phoneState.value);
     const nowMs = Date.now();
     const localState = device.status === "fulfilled" ? device.value : undefined;
     setLoaded(true);
@@ -323,6 +335,62 @@ export function Devices({
   const clients = effectiveDevices.filter((d) => d.kind === "client");
   const onlineCount = effectiveDevices.length;
   const activeAgentCount = computers.reduce((sum, d) => sum + d.activeSessions, 0);
+  const computerDeviceIds = computers.map((d) => d.deviceId).filter((id): id is string => Boolean(id)).join(",");
+
+  useEffect(() => {
+    if (!active || !computerDeviceIds) return;
+    let alive = true;
+    const ids = computerDeviceIds.split(",");
+    void Promise.allSettled(ids.map(async (did) => [did, await fetchAccounts(did)] as const)).then((results) => {
+      if (!alive) return;
+      setAccountsByDevice((prev) => {
+        const next = { ...prev };
+        for (const res of results) {
+          if (res.status === "fulfilled") next[res.value[0]] = res.value[1];
+        }
+        return next;
+      });
+    });
+    return () => { alive = false; };
+  }, [active, computerDeviceIds]);
+
+  const startRename = (device: ManagedDeviceView) => {
+    setError("");
+    setRenamingId(device.id);
+    setRenameDraft(device.name);
+  };
+
+  const cancelRename = () => {
+    if (renameSaving) return;
+    setRenamingId(null);
+    setRenameDraft("");
+  };
+
+  const submitRename = async (device: ManagedDeviceView) => {
+    if (renameSaving) return;
+    const trimmed = renameDraft.trim();
+    if (!device.deviceId && !trimmed) {
+      cancelRename();
+      return;
+    }
+    setRenameSaving(true);
+    setError("");
+    try {
+      const res = await api<{ ok: true; name: string }>("devices/rename", {
+        ...(device.deviceId ? { deviceId: device.deviceId } : {}),
+        ...(device.sessionId ? { sessionId: device.sessionId } : {}),
+        name: trimmed,
+      });
+      setDevices((prev) => prev.map((d) => (d.id === device.id ? { ...d, name: res.name } : d)));
+      setRenamingId(null);
+      setRenameDraft("");
+      await fetchDevices();
+    } catch (e) {
+      setError(userErrorText(e, "重命名失败"));
+    } finally {
+      setRenameSaving(false);
+    }
+  };
 
   const deleteDevice = async (device: ManagedDeviceView) => {
     setPendingId(device.id);
@@ -386,6 +454,33 @@ export function Devices({
         </div>
       </div>
 
+      {desktop?.platform === "android" && desktop.setCliNotifyPreference && (
+        <div className="nb-dev-phone-access">
+          <Bell size={18} aria-hidden="true" />
+          <div>
+            <strong>主会话通知</strong>
+            <small role="status">{!mainAlerts ? "已关闭" : permission === false ? "系统通知已关闭" : "已开启"}</small>
+          </div>
+          <button type="button" role="switch" aria-label="主会话通知" aria-checked={mainAlerts} onClick={async () => {
+            if (mainAlerts) disableNotifications();
+            else await enableNotifications();
+            setMainAlerts(isAndroidCliNotifyEnabled());
+          }}>{mainAlerts ? "关闭" : "开启"}</button>
+        </div>
+      )}
+      {desktop?.platform === "android" && desktop.phoneSettings && (
+        <div className="nb-dev-phone-access">
+          <Smartphone size={18} aria-hidden="true" />
+          <div>
+            <strong>手机控制</strong>
+            <small role="status">{phone?.status ?? "读取中…"}</small>
+          </div>
+          <button type="button" onClick={() => void run(() => desktop!.phoneSettings!())}>
+            {phone?.review ? "核对结果" : phone?.count ? "管理授权" : "选择应用"}
+          </button>
+        </div>
+      )}
+
       {loaded && !error && onlineCount > 0 && (
         <div className="nb-devices-summary">
           <span className="nb-devices-summary-online">
@@ -427,7 +522,10 @@ export function Devices({
             const memTone = loadTone(memPct);
             const diskTone = loadTone(diskPct);
             const highLoad = Boolean(t && (cpuPct >= 85 || memPct >= 88));
-            const engineNames = device.engines.map((e) => ENGINE_LABELS[e] ?? e);
+            const deviceAccounts = device.deviceId ? (accountsByDevice[device.deviceId] ?? []) : [];
+            const unauthCount = deviceAccounts.filter((a) => a.status === "unauth" || a.status === "conflict" || a.status === "missing").length;
+            const isRenaming = renamingId === device.id;
+            const canRename = Boolean(device.deviceId || device.sessionId);
 
             return (
               <article
@@ -440,11 +538,54 @@ export function Devices({
                       <Icon size={18} />
                     </span>
                     <div className="nb-dev-title-col">
-                      <div className="nb-dev-name-row">
-                        <strong>{device.name}</strong>
-                        {device.isCurrent && <span className="nb-dev-tag is-brand">本机</span>}
-                        {highLoad && <span className="nb-dev-tag is-danger">高负载</span>}
-                      </div>
+                      {isRenaming ? (
+                        <form
+                          className="nb-dev-rename-form"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void submitRename(device);
+                          }}
+                        >
+                          <input
+                            autoFocus
+                            maxLength={80}
+                            className="nb-dev-rename-input"
+                            value={renameDraft}
+                            disabled={renameSaving}
+                            placeholder={device.hostname || "设备名称"}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                e.preventDefault();
+                                cancelRename();
+                              }
+                            }}
+                          />
+                          <button type="submit" className="nb-dev-rename-act is-primary" disabled={renameSaving}>
+                            {renameSaving ? "保存中…" : "保存"}
+                          </button>
+                          <button type="button" className="nb-dev-rename-act" disabled={renameSaving} onClick={cancelRename}>
+                            取消
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="nb-dev-name-row">
+                          <strong>{device.name}</strong>
+                          {canRename && (
+                            <button
+                              type="button"
+                              className="nb-dev-rename-btn"
+                              aria-label={`重命名 ${device.name}`}
+                              title="重命名设备"
+                              onClick={() => startRename(device)}
+                            >
+                              <Pencil size={12} aria-hidden="true" />
+                            </button>
+                          )}
+                          {device.isCurrent && <span className="nb-dev-tag is-brand">本机</span>}
+                          {highLoad && <span className="nb-dev-tag is-danger">高负载</span>}
+                        </div>
+                      )}
                       {subtitle && <span className="nb-dev-sub">{subtitle}</span>}
                     </div>
                   </div>
@@ -525,15 +666,34 @@ export function Devices({
                 <div className="nb-dev-card-foot">
                   <div className="nb-dev-agent-meta">
                     {device.activeSessions > 0 ? (
-                      <span className="nb-dev-tag is-brand">{device.activeSessions} 个 Agent 运行中</span>
+                      <span className="nb-dev-tag is-brand">{device.activeSessions} 个运行中</span>
                     ) : (
-                      <span>Agent 空闲</span>
-                    )}
-                    {engineNames.length > 0 && (
-                      <span className="nb-dev-engines">· {engineNames.slice(0, 3).join(" / ")}</span>
+                      <span>空闲</span>
                     )}
                   </div>
-                  {t && <span className="nb-dev-uptime">{formatUptime(t.uptimeSec)}</span>}
+                  <div className="nb-dev-foot-right">
+                    {device.deviceId && (
+                      <>
+                        <button
+                          type="button"
+                          className="nb-dev-manage-btn"
+                          onClick={() => setManaging({ deviceId: device.deviceId!, tab: "harnesses" })}
+                        >
+                          <SlidersHorizontal size={13} aria-hidden="true" />
+                          <span>Harness 管理</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="nb-dev-manage-btn"
+                          onClick={() => setManaging({ deviceId: device.deviceId!, tab: "accounts" })}
+                        >
+                          <KeyRound size={13} aria-hidden="true" />
+                          <span>账号管理</span>
+                          {unauthCount > 0 && <span className="nb-dev-acc-badge">{unauthCount}</span>}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               </article>
             );
@@ -546,16 +706,61 @@ export function Devices({
           {clients.map((client) => {
             const Icon = platformIcon(client.platform);
             const busy = pendingId === client.id;
+            const isRenaming = renamingId === client.id;
+            const canRename = Boolean(client.deviceId || client.sessionId);
             return (
               <div className="nb-client-row" key={client.id}>
                 <span className="nb-dev-icon is-compact" aria-hidden="true">
                   <Icon size={16} />
                 </span>
                 <div className="nb-client-meta">
-                  <div className="nb-dev-name-row">
-                    <strong>{client.name}</strong>
-                    {client.isCurrent && <span className="nb-dev-tag is-brand">当前设备</span>}
-                  </div>
+                  {isRenaming ? (
+                    <form
+                      className="nb-dev-rename-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void submitRename(client);
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        maxLength={80}
+                        className="nb-dev-rename-input"
+                        value={renameDraft}
+                        disabled={renameSaving}
+                        placeholder="设备名称"
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            cancelRename();
+                          }
+                        }}
+                      />
+                      <button type="submit" className="nb-dev-rename-act is-primary" disabled={renameSaving || !renameDraft.trim()}>
+                        {renameSaving ? "保存中…" : "保存"}
+                      </button>
+                      <button type="button" className="nb-dev-rename-act" disabled={renameSaving} onClick={cancelRename}>
+                        取消
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="nb-dev-name-row">
+                      <strong>{client.name}</strong>
+                      {canRename && (
+                        <button
+                          type="button"
+                          className="nb-dev-rename-btn"
+                          aria-label={`重命名 ${client.name}`}
+                          title="重命名设备"
+                          onClick={() => startRename(client)}
+                        >
+                          <Pencil size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                      {client.isCurrent && <span className="nb-dev-tag is-brand">当前设备</span>}
+                    </div>
+                  )}
                   <div className="nb-client-presence">
                     <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
                     <span>在线</span>
@@ -616,6 +821,27 @@ export function Devices({
           </button>
         </section>
       ))}
+      {(() => {
+        if (!managing) return null;
+        const target = computers.find((d) => d.deviceId === managing.deviceId);
+        if (!target?.deviceId) return null;
+        return (
+          <DeviceManageDialog
+            key={`${target.deviceId}:${managing.tab}`}
+            deviceId={target.deviceId}
+            deviceName={target.name}
+            platform={target.platform}
+            isCurrentDevice={target.isCurrent}
+            initialTab={managing.tab}
+            initialAccounts={accountsByDevice[target.deviceId]}
+            onAccountsChange={(next) => {
+              const did = target.deviceId!;
+              setAccountsByDevice((prev) => ({ ...prev, [did]: next }));
+            }}
+            onClose={() => setManaging(null)}
+          />
+        );
+      })()}
     </div>
   );
 }

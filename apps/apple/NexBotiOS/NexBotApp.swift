@@ -3,22 +3,37 @@ import NexClientKit
 
 @main
 struct NexBotApp: App {
+    @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var appDelegate
     @State private var model = AppModel()
-    @AppStorage(AppearanceMode.key) private var appearance = AppearanceMode.system.rawValue
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        Self.migrateLegacyAppearanceIfNeeded()
+        AppFonts.register()
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView(model: model)
                 .tint(Theme.brand)
-                .preferredColorScheme(AppearanceMode(rawValue: appearance)?.scheme)
+                .preferredColorScheme(AppAppearance(rawValue: appearance)?.colorScheme)
                 .task { await model.start() }
+                .onOpenURL { AgentNotifier.shared.openActivity($0) }
                 .onChange(of: scenePhase) { _, phase in
                     // Brief `.inactive` transitions (Control Center, Face ID, system sheets) keep SSE alive.
                     if phase == .active { model.setForeground(true) }
                     else if phase == .background { model.setForeground(false) }
                 }
         }
+    }
+
+    private static func migrateLegacyAppearanceIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: AppAppearance.storageKey) == nil,
+              let legacy = defaults.string(forKey: "nexbot.dark"),
+              AppAppearance(rawValue: legacy) != nil else { return }
+        defaults.set(legacy, forKey: AppAppearance.storageKey)
     }
 }
 
@@ -27,23 +42,14 @@ struct RootView: View {
     let model: AppModel
 
     var body: some View {
-        ZStack {
-            Theme.background.ignoresSafeArea()
-            content
-        }
-    }
-
-    @ViewBuilder private var content: some View {
-        switch model.phase {
-        case .launching:
-            ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .resuming, .loggedOut:
-            LoginView(model: model)
-        case .connected:
-            if let workspace = model.workspace {
+        LaunchSurface(model: model) {
+            if case .loggedOut = model.phase {
+                LoginView(model: model)
+            } else if let workspace = model.workspace {
                 ConnectedView(model: model, workspace: workspace)
             }
         }
+        .background(Theme.canvas.ignoresSafeArea())
     }
 }
 

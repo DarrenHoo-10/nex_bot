@@ -20,7 +20,9 @@ import { fileURLToPath } from "node:url";
 import {
   CLI_LIMITS,
   cliRef,
+  isCliOpenCommand,
   parseCliRef,
+  type CliOpenCommand,
   type CliOpArgs,
   type CliRequestQuestion,
   type CliRequestResolvedBy,
@@ -204,10 +206,14 @@ export interface HookServerOptions {
   allowNexInAsk?: () => boolean;
   /** Forwarded `nex` collaboration command from a managed session to Core. */
   teamCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
+  /** A separate, login-scoped capability, never a session token. */
+  nativeOpen?: (command: CliOpenCommand, args: Record<string, unknown>) => Promise<HookTeamResult>;
   /** Forwarded `nex secret` command from a managed session to Core (never logged). */
   secretCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
   /** Forwarded read-only `nex todo` command from a managed session to Core. */
   todoCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
+  memoryCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
+  kbCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
   /** Bind a loopback HTTP fallback on 127.0.0.1:0 (used when Windows restricted sandbox blocks named pipes). */
   enableHttpFallback?: boolean;
   platform?: NodeJS.Platform;
@@ -318,6 +324,30 @@ export class HookServer {
   private starting: Promise<void> | null = null;
   private closed = false;
   private refused = 0;
+  private openToken: string | null = null;
+
+  issueOpenToken(): string {
+    this.openToken = randomBytes(32).toString("hex");
+    return this.openToken;
+  }
+
+  private acceptsOpenToken(token: unknown): boolean {
+    if (!this.openToken || typeof token !== "string" || token.length !== this.openToken.length || !this.linked() || !this.options.active() || this.closed) return false;
+    const given = Buffer.from(token);
+    return given.length === this.openToken.length && timingSafeEqual(given, Buffer.from(this.openToken));
+  }
+
+  private async invokeNativeOpen(token: unknown, command: unknown, args: unknown): Promise<HookTeamResult> {
+    if (!this.acceptsOpenToken(token) || !isCliOpenCommand(command) || !isRec(args) || !this.options.nativeOpen) {
+      this.refused++;
+      return { ok: false, error: "原生会话仅支持在线使用 nex devices 和 nex open，请检查本机 NexBot 登录状态" };
+    }
+    try {
+      return await this.options.nativeOpen(command, args);
+    } catch {
+      return { ok: false, error: "无法开启 NexAgent 会话" };
+    }
+  }
 
   constructor(private readonly options: HookServerOptions) {
     this.platform = options.platform ?? process.platform;
@@ -492,7 +522,7 @@ export class HookServer {
       res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(JSON.stringify(body));
     };
-    if (req.method !== "POST" || (req.url !== "/team" && req.url !== "/secret" && req.url !== "/todo")) {
+    if (req.method !== "POST" || (req.url !== "/team" && req.url !== "/secret" && req.url !== "/todo" && req.url !== "/memory" && req.url !== "/kb")) {
       send(404, { ok: false, error: "Not found" });
       return;
     }
@@ -500,9 +530,10 @@ export class HookServer {
     const auth = req.headers.authorization;
     const token = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     const ref = this.refForSession(token);
-    if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+    const native = route === "/team" && this.acceptsOpenToken(token);
+    if (!native && (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref))) {
       this.refused += 1;
-      send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+      send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用此命令，原生会话请使用 nex devices 或 nex open" });
       return;
     }
     const chunks: Buffer[] = [];
@@ -527,11 +558,19 @@ export class HookServer {
       send(400, { ok: false, error: "缺少 command 或 args" });
       return;
     }
+    if (!ref) {
+      send(200, { v: 1, ...await this.invokeNativeOpen(token, parsed.command, parsed.args) });
+      return;
+    }
     const result = route === "/secret"
       ? await this.invokeSecret(ref, parsed.command, parsed.args)
       : route === "/todo"
         ? await this.invokeTodo(ref, parsed.command, parsed.args)
-        : await this.invokeTeam(ref, parsed.command, parsed.args);
+        : route === "/memory"
+          ? await this.invokeMemory(ref, parsed.command, parsed.args)
+          : route === "/kb"
+            ? await this.invokeKb(ref, parsed.command, parsed.args)
+            : await this.invokeTeam(ref, parsed.command, parsed.args);
     send(200, { v: 1, ...result });
   }
 
@@ -575,7 +614,7 @@ export class HookServer {
   /** The link to Core dropped. Core closes its copies itself; ours stay open (the terminal shows the
    * prompt meanwhile) until `relink()` announces them again. */
   linkLost(): void {
-    // nothing to do: an answer can only come back over a new link
+    this.openToken = null;
   }
 
   /** Core is reachable again: announce every open request. */
@@ -646,6 +685,14 @@ export class HookServer {
       this.onTodoPipe(socket, message);
       return;
     }
+    if (message.kind === "memory") {
+      this.onMemoryPipe(socket, message);
+      return;
+    }
+    if (message.kind === "kb") {
+      this.onKbPipe(socket, message);
+      return;
+    }
     if (!isRec(message.input) || typeof message.event !== "string") {
       socket.destroy();
       return;
@@ -707,6 +754,10 @@ export class HookServer {
       if (socket.destroyed || !socket.writable) return;
       socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
     };
+    if (this.acceptsOpenToken(message.token)) {
+      void this.invokeNativeOpen(message.token, message.command, message.args).then(replyTeam);
+      return;
+    }
     const ref = this.refForSession(message.token);
     if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
       this.refused += 1;
@@ -783,6 +834,62 @@ export class HookServer {
       return await this.options.todoCall(ref, command, args);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "待办命令执行失败" };
+    }
+  }
+
+  private onMemoryPipe(socket: net.Socket, message: Record<string, unknown>): void {
+    const replyMem = (result: HookTeamResult) => {
+      if (socket.destroyed || !socket.writable) return;
+      socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
+    };
+    const ref = this.refForSession(message.token);
+    if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+      this.refused += 1;
+      replyMem({ ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+      return;
+    }
+    if (typeof message.command !== "string" || !isRec(message.args)) {
+      replyMem({ ok: false, error: "记忆命令参数无效" });
+      return;
+    }
+    void this.invokeMemory(ref, message.command, message.args).then(replyMem);
+  }
+
+  private async invokeMemory(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    if (this.closed || !this.options.active()) return { ok: false, error: "本机控制已暂停" };
+    if (!this.options.memoryCall) return { ok: false, error: "记忆功能未就绪" };
+    try {
+      return await this.options.memoryCall(ref, command, args);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "记忆命令执行失败" };
+    }
+  }
+
+  private onKbPipe(socket: net.Socket, message: Record<string, unknown>): void {
+    const replyKb = (result: HookTeamResult) => {
+      if (socket.destroyed || !socket.writable) return;
+      socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
+    };
+    const ref = this.refForSession(message.token);
+    if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+      this.refused += 1;
+      replyKb({ ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+      return;
+    }
+    if (typeof message.command !== "string" || !isRec(message.args)) {
+      replyKb({ ok: false, error: "知识库命令参数无效" });
+      return;
+    }
+    void this.invokeKb(ref, message.command, message.args).then(replyKb);
+  }
+
+  private async invokeKb(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    if (this.closed || !this.options.active()) return { ok: false, error: "本机控制已暂停" };
+    if (!this.options.kbCall) return { ok: false, error: "知识库功能未就绪" };
+    try {
+      return await this.options.kbCall(ref, command, args);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "知识库命令执行失败" };
     }
   }
 

@@ -12,6 +12,11 @@ import { CORE_MEMORY_TOKENS } from './core-memory.ts';
 import { RETAIN_INSTRUCTION } from './assistant-memory.ts';
 import { CORE_PATCH_FACTS, CORE_PATCH_INTERVAL_MS, JOB_FACTS, MIGRATION_NAME, TOPIC_BODY_TOKENS, WAITING_RETRY_MS, containment } from './topic-memory.ts';
 import { assistantMemoriesTable } from './topic-schema.ts';
+import type { LibraryBook, LibrarySearchHit, LibrarySource, MemoryShelf } from '../../shared/memory-library.ts';
+import { MemoryBookshelf } from './memory-bookshelf.ts';
+import { libraryMaterials } from './memory-library.ts';
+import { arrangeLibrary } from './memory-library-content.ts';
+import { checkEdition } from './memory-library-compose.ts';
 
 // Topic entries, their merge, the core memory index, the stricter extraction and the one-time migration
 // (docs/plans/memory-recall.md sections 4.5, 4.9 and 5). Isolated fixtures only: a fake chat model and a fake
@@ -458,6 +463,154 @@ describe('migration', () => {
     await pump(app);
     expect(calls(chat, TRIAGE)).toHaveLength(0); expect(topics(app, bot)).toHaveLength(1);
   }, 60000);
+});
+
+describe('owner memory library', () => {
+  function client(app: App) {
+    return (path: string, data?: unknown) => fetch(`${app.origin}/api/memory/library/${path}`, {
+      headers: { Authorization: 'Bearer synthetic-token', 'Content-Type': 'application/json' },
+      ...(data === undefined ? {} : { method: 'POST', body: JSON.stringify(data) }),
+    });
+  }
+
+  it('loads just the shelf, reads continuous documents and rejects stale citations and reading receipts', async () => {
+    const { app, bot, chat } = await fixture();
+    const request = client(app), memory = app.runtime.memory;
+    const doc = { title: '产品手册', scope: 'workspace', content: '# 产品手册\n## 开始\n**第一段**\n### 清单\n- [ ] 留出时间\n## 说明\n| 条目 | 值 |\n| --- | --- |\n| 主题 | 示例 |\n\n```txt\n## 原样保留\n```' };
+    const written = memory.write(bot, doc);
+    legacy(app, bot, 'experience', '待整理', '散落的材料');
+    expect((await fetch(app.origin + '/api/memory/library/shelf')).status).toBe(401);
+    const shelf = await (await request('shelf')).json() as MemoryShelf;
+    expect(shelf).toMatchObject({ composeEnabled: false, needsBaseline: true, pendingCount: 1 });
+    expect(JSON.stringify(shelf)).not.toContain('第一段');
+    expect((await request('reading-state', { initialize: shelf.revision })).status).toBe(200);
+    const path = `book?bookId=${shelf.books[0].id}`;
+    const read = async () => await (await request(path)).json() as LibraryBook;
+    const book = await read();
+    expect(book.chapters.map(c => c.title)).toEqual(['开始', '说明']);
+    expect(book.chapters.flatMap(c => c.blocks.map(b => b.kind))).toEqual(['paragraph', 'heading', 'checklist', 'table', 'code']);
+    expect(book.documentCount).toBe(1);
+    const ch = book.chapters[1], blockId = ch.blocks[0].id;
+    const update = { bookId: book.id, chapterId: ch.id, revision: ch.revision, saved: true, position: { blockId, offset: 0.25 } };
+    expect((await request('reading-state', update)).status).toBe(200);
+    expect(await read()).toMatchObject({ position: { chapterId: ch.id, blockId, offset: 0.25 } });
+    expect((await (await request('search', { query: '原样' })).json() as { hits: LibrarySearchHit[] }).hits[0]).toMatchObject({ bookId: book.id, chapterId: ch.id });
+    expect((await (await request('search', { query: '散落' })).json() as { hits: LibrarySearchHit[] }).hits[0].itemId).toBeTruthy();
+    memory.write(bot, { ...doc, documentId: written.documentId, expectedVersion: 1, content: doc.content + '\n\n仅第二章新增' });
+    const changed = await read();
+    expect(changed.chapters[0].unread).toBe(false);
+    expect(changed.chapters[1]).toMatchObject({ id: ch.id, unread: true, saved: true, changedBlockIds: [changed.chapters[1].blocks.at(-1)!.id] });
+    expect((await request('reading-state', { ...update, seen: true })).status).toBe(409);
+    expect((await request('sources', { bookId: book.id, revision: book.revision })).status).toBe(409);
+    memory.remove(String(written.documentId), 2);
+    expect((await request(path)).status).toBe(404);
+    expect(JSON.stringify(await (await request('shelf')).json())).not.toContain('产品手册');
+    expect(chat.requests).toHaveLength(0);
+  });
+
+  it('separates private shelves by assistant, finds evidence without exposing message ids and withdraws deleted inputs', async () => {
+    const { app, bot, chat } = await fixture();
+    const second = app.store.createBot('另一位助手'), request = client(app);
+    const refs: string[] = [];
+    for (const owner of [bot, second]) for (const title of ['项目甲 · 说明', '项目甲 · 计划']) {
+      const fact = legacy(app, owner, 'fact', title, '这是一条仅在来源中出现的原话');
+      app.store.run("UPDATE assistant_memories SET asserted_by='user' WHERE id=?", fact);
+      const evidence = JSON.parse(String(app.store.get('SELECT refs_json FROM assistant_memories WHERE id=?', fact)!.refs_json));
+      refs.push(evidence[0].id);
+      const topic = personal(app).put(owner, 'topic', title, '简短正文', evidence);
+      app.store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner) VALUES(?,?,?,'bot')", topic, owner, '概述');
+      app.store.run('INSERT INTO assistant_topic_evidence VALUES(?,?,1)', topic, fact);
+    }
+    const shelf = await (await request('shelf')).json() as MemoryShelf;
+    expect(shelf.books).toHaveLength(2);
+    for (const book of shelf.books) {
+      expect(book.chapters).toHaveLength(2);
+      expect(new Set(book.chapters.flatMap(c => c.contributors)).size).toBe(1);
+      const response = await (await request('sources', { bookId: book.id, revision: book.revision })).json() as { sources: LibrarySource[] };
+      expect(response.sources[0].quote).toBe('这是一条仅在来源中出现的原话');
+      for (const id of refs) expect(JSON.stringify(response)).not.toContain(id);
+    }
+    const search = async () => (await (await request('search', { query: '仅在来源' })).json() as { hits: LibrarySearchHit[] }).hits;
+    expect((await search()).every(hit => hit.sourceId)).toBe(true);
+    app.store.run('UPDATE agent_messages SET deleted_at=1 WHERE id=?', refs[0]);
+    expect(await search()).toHaveLength(3);
+    expect(chat.requests).toHaveLength(0);
+  });
+
+  it('only composes when opted in, checks citations, persists no draft in recall and rejects late replies', async () => {
+    const { app, bot, chat } = await fixture();
+    enable(app, bot);
+    const memory = app.runtime.memory, library = new MemoryBookshelf(memory), signal = new AbortController().signal;
+    const doc = { scope: 'workspace', title: 'NexAgent 决定 · 示例项目', content: '项目决定\n- 2026-12-01 · 日常提交只做静态检查（约定）\n- 2026-12-02 · 发布时才打包（发布）' };
+    const written = memory.write(bot, doc, undefined, 'nexagent-decisions');
+    const input = arrangeLibrary(libraryMaterials(memory)).books[0].chapters[0];
+    const draft = (text: string, refs: number[]) => ({ sections: [{ heading: '发布条件', paragraphs: [{ text, refs }] }] });
+    expect(checkEdition(input, draft('每次都要发布', [999]))).toBeUndefined();
+    expect(checkEdition(input, draft('每月发布 37 次', [1, 2]))).toBeUndefined();
+    const run = (view: MemoryBookshelf) => view.composer.process(personal(app).settings(bot), signal);
+    await run(library); expect(chat.requests).toHaveLength(0);
+    library.composer.configure(true);
+    const statement = '提交时只做静态检查，准备发布时才打包。';
+    let removeDuringReview = false;
+    chat.setOverride(body => {
+      const reviewing = instructionOf(body).includes('核对整理稿');
+      if (reviewing && removeDuringReview) memory.remove(String(written.documentId), 2);
+      const result = reviewing ? { supported: true } : draft(statement, [1, 2]);
+      return { choices: [{ message: { content: JSON.stringify(result) }, finish_reason: 'stop' }], usage };
+    });
+    await run(library);
+    expect(chat.requests).toHaveLength(2);
+    expect(app.store.get('SELECT COUNT(*) n FROM library_drafts WHERE ciphertext IS NOT NULL')!.n).toBe(1);
+    expect(JSON.stringify(memory.list(bot))).not.toContain(statement);
+    const request = client(app), shelf = await (await request('shelf')).json() as MemoryShelf;
+    expect(await (await request(`book?bookId=${shelf.books[0].id}`)).text()).toContain(statement);
+    await run(new MemoryBookshelf(memory)); expect(chat.requests).toHaveLength(2);
+    memory.write(bot, { ...doc, documentId: written.documentId, expectedVersion: 1, content: doc.content.replace('日常提交', '提交') }, undefined, 'nexagent-decisions');
+    expect(app.store.get('SELECT COUNT(*) n FROM library_drafts')!.n).toBe(0);
+    removeDuringReview = true; await run(new MemoryBookshelf(memory));
+    expect(chat.requests).toHaveLength(4);
+    expect(app.store.get('SELECT COUNT(*) n FROM library_drafts')!.n).toBe(0);
+    expect(app.store.get('SELECT COUNT(*) n FROM library_inputs')!.n).toBe(0);
+  });
+
+  it('shows saved knowledge once, with verified evidence but without exposing the underlying messages', async () => {
+    const { app, chat, bot } = await fixture();
+    const memory = app.runtime.memory, db = app.store;
+    const peer = db.createBot('合成研究助手');
+    const fact = legacy(app, peer, 'fact', '偏好', '周五交付');
+    db.run("UPDATE assistant_memories SET asserted_by='user' WHERE id=?", fact);
+    const refs = JSON.parse(String(db.get('SELECT refs_json FROM assistant_memories WHERE id=?', fact)!.refs_json));
+    const topic = memory.personal.put(bot, 'topic', '交付约定', '每周五发周报', refs, undefined, false, true);
+    db.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,sensitivity) VALUES(?,?,?,'user','restricted')", topic, bot, '周报');
+    memory.personal.access.create(topic, bot);
+    db.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,1)', topic, fact);
+    memory.core.replace('workspace', '', { about: ['使用中文'], topics: [{ title: '交付约定', line: '索引副本', ref: `memory:${topic}` }] }, 0);
+    const decisions = '项目决定\n- 2026-12-01 · 保留旧版\n- 2026-12-02 · 新版默认开启';
+    memory.write(bot, { scope: 'workspace', title: '项目决定', content: decisions }, undefined, 'nexagent-decisions');
+    legacy(app, bot, 'experience', '工作方法', '先列提纲');
+    legacy(app, bot, 'fact', '遗忘项', '失效原文');
+    db.run("UPDATE agent_messages SET content='[已遗忘]' WHERE content='失效原文'");
+    const url = app.origin + '/api/memory/library';
+    expect((await fetch(url)).status).toBe(401);
+    const read = async () => {
+      const response = await fetch(url, { headers: { Authorization: 'Bearer synthetic-token' } });
+      expect(response.status).toBe(200);
+      return await response.json() as import('../../shared/memory-library.ts').MemoryLibrarySnapshot;
+    };
+    const { items } = await read();
+    expect(items).toHaveLength(4);
+    expect(items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手'],
+      evidence: [{ content: '周五交付', origin: 'user', assistant: '合成研究助手' }] });
+    expect(items.find(item => item.kind === 'experience')).toMatchObject({ scope: 'bot', content: '先列提纲' });
+    expect(items.find(item => item.kind === 'core')).toMatchObject({ scope: 'workspace', content: '使用中文' });
+    expect(items.find(item => item.kind === 'document')).toMatchObject({ origin: 'nexagent', content: decisions, preview: '2026-12-02 · 新版默认开启' });
+    expect(JSON.stringify(items)).not.toContain(refs[0].id);
+    db.run("UPDATE assistant_memories SET status='retired' WHERE id=?", topic);
+    expect((await read()).items.some(item => item.kind === 'fact' && item.content === '周五交付')).toBe(true);
+    db.run('UPDATE agent_messages SET deleted_at=1 WHERE id=?', refs[0].id);
+    expect((await read()).items.some(item => item.content === '周五交付')).toBe(false);
+    expect(chat.requests).toHaveLength(0);
+  });
 });
 
 describe('retrieval pool', () => {

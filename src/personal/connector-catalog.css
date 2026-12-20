@@ -36,7 +36,6 @@
   font-size: 13px;
 }
 .connector-search input::-webkit-search-cancel-button { appearance: none; }
-.connector-search:focus-within { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
 .rk-workspace .connector-search button { display: grid; place-items: center; padding: 0; width: 28px; height: 28px; color: var(--muted-foreground); background: transparent; border: 0; }
 .connector-directory-section { margin-top: 24px; }
 .rk-workspace .connector-directory-section h2 { margin: 0 0 10px; color: var(--secondary-foreground); font-size: 13px; font-weight: 600; }

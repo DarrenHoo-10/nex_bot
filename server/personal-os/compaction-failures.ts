@@ -1,6 +1,6 @@
 import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import type { CoreStore } from './store.ts';
-import { contextEntries } from './context-tools.ts';
+import { contextEntries, targetStart } from './context-tools.ts';
 
 // Compaction targets whose summary failed. A target is `entry:<id>` (one tool result) or `range:<first>..<last>`
 // (a history batch: the first source entry of the fold up to the last of the batch). The original always stays;
@@ -34,7 +34,7 @@ export class CompactionFailures {
     if (!rows.length) return;
     const live = new Set(contextEntries(entries).map((entry) => entry.id));
     for (const row of rows) {
-      const target = String(row.target), id = target.startsWith('entry:') ? target.slice(6) : target.startsWith('range:') ? target.slice(6).split('..')[0] : '';
+      const target = String(row.target), id = targetStart(target);
       if (!live.has(id)) this.clear(runtimeId, target);
     }
   }

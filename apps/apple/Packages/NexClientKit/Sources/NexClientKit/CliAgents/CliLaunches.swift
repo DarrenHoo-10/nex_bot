@@ -104,10 +104,19 @@ public struct CliImageUpload: Sendable, Hashable, Identifiable {
     }
 }
 
+/// A non-media file for a new session's first message; it is uploaded once the session runs, as on Web.
+public struct CliLaunchFile: Sendable, Hashable {
+    public let name: String
+    public let data: Data
+    public init(name: String, data: Data) { self.name = name; self.data = data }
+}
+
 public struct CliLaunchRequest: Sendable, Hashable {
     public var deviceId: String
     public var engine: CliEngine
     public var cwd: String
+    /// Main checkout for grouping the pending row, not the directory to launch in.
+    public var repoRoot: String?
     /// a new worktree on this branch; nil runs in `cwd` itself
     public var branch: String?
     /// base branch for a new worktree; nil uses the repository's current HEAD
@@ -128,13 +137,24 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var createDir: Bool
     /// nil leaves the computer's default (full access); only sent to computers that list `permissions`
     public var permissions: CliPermissionMode?
+    public var accountId: String?
     public var images: [CliImageUpload]
-    public init(deviceId: String, engine: CliEngine, cwd: String, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
-                permissions: CliPermissionMode? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false) {
-        self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
+    public var files: [CliLaunchFile]
+    public var pasteRanges: [CliPasteRange]?
+    /// Preserve leading/trailing whitespace verbatim even on single-line messages (e.g. pasted text cards); when false, multi-line messages keep the existing newline heuristic.
+    public var preserveWhitespace: Bool
+    public init(deviceId: String, engine: CliEngine, cwd: String, repoRoot: String? = nil, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
+                permissions: CliPermissionMode? = nil, accountId: String? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false,
+                files: [CliLaunchFile] = [], preserveWhitespace: Bool = false, pasteRanges: [CliPasteRange]? = nil) {
+        self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.repoRoot = repoRoot
+        self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
         self.permissions = permissions
+        self.accountId = accountId
         self.images = images
+        self.files = files
+        self.pasteRanges = pasteRanges
+        self.preserveWhitespace = preserveWhitespace
     }
 }
 
@@ -156,10 +176,17 @@ public struct CliLaunch: Sendable, Hashable, Identifiable {
 }
 
 public enum CliLaunches {
+    /// A small UTF-8 text file that can travel inside the message when the computer cannot receive attachments.
+    public static func inlineText(_ data: Data) -> String? {
+        guard data.count <= CoreClient.cliMaxSendBytes, let text = String(data: data, encoding: .utf8),
+              !text.unicodeScalars.contains(where: { $0.value <= 0x08 || ($0.value >= 0x0E && $0.value <= 0x1F) }) else { return nil }
+        return text
+    }
+
     public static let keyPrefix = "launch-"
 
-    public static func messagePreview(_ text: String, images: [CliImageUpload]) -> String {
-        ([text.trimmingCharacters(in: .whitespacesAndNewlines)] + images.filter(\.isVideo).map { "视频：" + $0.name })
+    public static func messagePreview(_ text: String, images: [CliImageUpload], preserveWhitespace: Bool = false) -> String {
+        ([preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)] + images.filter(\.isVideo).map { "视频：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
     public static let efforts: [CliEngine: [String]] = [
@@ -174,6 +201,12 @@ public enum CliLaunches {
         .codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"].map { CliModelOption(id: $0, label: $0) },
     ]
     public static let reasoningLevels = ["low", "medium", "high", "xhigh", "max"]
+
+    public static func sessionEffort(reported: String?, chosen: String?, applied: String?) -> String {
+        let pending = chosen != nil && chosen != applied
+        guard let level = pending ? chosen : (reported ?? chosen), !level.isEmpty else { return "" }
+        return reasoningChoice(level)
+    }
 
     public static func reasoningChoice(_ value: String?) -> String {
         if value == "minimal" { return "low" }
@@ -295,6 +328,8 @@ public enum CliLaunches {
         if case .failed = launch.phase { failed = true }
         return CliSession(key: launch.key, deviceId: launch.request.deviceId, engine: launch.request.engine, nativeId: String(launch.key.split(separator: ":").last ?? ""),
                           cwd: launch.request.cwd, title: first.isEmpty ? "新会话" : String(first.prefix(80)), gitBranch: launch.request.branch ?? launch.request.switchBranch,
-                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, repoRoot: launch.request.cwd, permissions: launch.request.permissions)
+                          state: failed ? .stopped : .running, model: launch.request.model.isEmpty ? nil : launch.request.model,
+                          lastActivityAt: launch.createdAt, createdAt: launch.createdAt, repoRoot: launch.request.repoRoot,
+                          permissions: launch.request.permissions, accountId: launch.request.accountId)
     }
 }

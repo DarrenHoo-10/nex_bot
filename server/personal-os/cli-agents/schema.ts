@@ -437,3 +437,107 @@ CREATE TABLE cli_agent_conversation (
 CREATE INDEX cli_agent_conversation_turn ON cli_agent_conversation(session_key, turn_id);
 CREATE INDEX cli_agent_conversation_order ON cli_agent_conversation(session_key, seq, ts);
 `;
+
+/** Migration 101: per-device CLI account metadata cache, logical session segments
+ * (for in-place cross-account switching / handoff), and synthetic switch events.
+ * Account credentials stay strictly on the device node; never stored here. */
+export const cliAccountsAndSegmentsSchema = `
+CREATE TABLE IF NOT EXISTS cli_agent_accounts (
+  device_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  name TEXT NOT NULL,
+  built_in INTEGER NOT NULL CHECK (built_in IN (0,1)),
+  is_default INTEGER NOT NULL CHECK (is_default IN (0,1)),
+  shared_home INTEGER NOT NULL CHECK (shared_home IN (0,1)),
+  continuation_key TEXT NOT NULL,
+  dir_label TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('ok','unauth','missing','conflict','unknown')),
+  status_detail TEXT,
+  quota_json TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, account_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_agent_accounts_device_engine
+  ON cli_agent_accounts(device_id, engine);
+
+CREATE TABLE IF NOT EXISTS cli_agent_workbench_segments (
+  workbench_id TEXT NOT NULL REFERENCES cli_agent_workbench(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  session_key TEXT NOT NULL,
+  account_id TEXT,
+  account_name TEXT NOT NULL DEFAULT '',
+  transition TEXT NOT NULL DEFAULT 'initial' CHECK (transition IN ('initial','native','handoff')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (workbench_id, seq),
+  UNIQUE (session_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_agent_workbench_segments_key
+  ON cli_agent_workbench_segments(session_key);
+
+CREATE TABLE IF NOT EXISTS cli_agent_workbench_events (
+  id TEXT PRIMARY KEY,
+  workbench_id TEXT NOT NULL REFERENCES cli_agent_workbench(id) ON DELETE CASCADE,
+  after_session_key TEXT NOT NULL,
+  after_turn_id TEXT,
+  account_id TEXT,
+  account_name TEXT NOT NULL DEFAULT '',
+  transition TEXT NOT NULL CHECK (transition IN ('native','handoff')),
+  pending INTEGER NOT NULL DEFAULT 0 CHECK (pending IN (0,1)),
+  created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_agent_workbench_events_wb
+  ON cli_agent_workbench_events(workbench_id, created_at, id);
+
+CREATE TABLE IF NOT EXISTS cli_agent_abandoned_starts (
+  op_id TEXT PRIMARY KEY,
+  workbench_id TEXT NOT NULL,
+  session_key TEXT,
+  device_id TEXT NOT NULL,
+  stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0,1)),
+  created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_agent_abandoned_starts_key
+  ON cli_agent_abandoned_starts(session_key) WHERE session_key IS NOT NULL;
+
+ALTER TABLE cli_agent_sessions ADD COLUMN account_id TEXT;
+ALTER TABLE cli_agent_workbench ADD COLUMN active_account_id TEXT;
+ALTER TABLE cli_agent_workbench ADD COLUMN pending_handoff_json TEXT;
+`;
+
+/** Global and per-Bot default harness/model/effort for Bot-initiated `cli.start` dispatches (migration 106). */
+export const cliDispatchDefaultsSchema = `
+CREATE TABLE IF NOT EXISTS cli_dispatch_defaults (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  settings_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+`;
+
+/** Workspace toggle for automatic next-step prompt suggestions in Agent sessions (migration 108). */
+export const cliNextStepSchema = `
+CREATE TABLE IF NOT EXISTS cli_next_step_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  updated_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS assistant_usage_next_step_day ON assistant_usage(created_at) WHERE purpose='cli-next-step';
+`;
+
+/** Workspace-level usage tracking for automatic next-step prompt suggestions (migration 109). */
+export const cliNextStepUsageSchema = `
+CREATE TABLE IF NOT EXISTS cli_next_step_usage (
+  id TEXT PRIMARY KEY,
+  purpose TEXT NOT NULL DEFAULT 'cli-next-step',
+  model TEXT NOT NULL,
+  status TEXT NOT NULL,
+  reserved_tokens INTEGER NOT NULL,
+  input_tokens INTEGER,
+  cache_read INTEGER,
+  cache_write INTEGER,
+  output_tokens INTEGER,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_next_step_usage_day ON cli_next_step_usage(created_at);
+`;

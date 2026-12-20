@@ -56,6 +56,7 @@ struct MemoryEditorSheet: View {
             }
         }
         .presentationDetents([.large])
+        .presentationCornerRadius(IOSToneRadius.xl)
         .interactiveDismissDisabled(pending)
     }
 

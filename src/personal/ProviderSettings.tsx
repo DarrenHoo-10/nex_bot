@@ -1,12 +1,19 @@
 import { userErrorText } from "../lib/http-errors";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Box, Check, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
+import { Box, Check, ChevronLeft, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
 import { api, listConnectionModels, modelName, type Connection, type State } from "./api";
 import { useModelSelection } from "./useModelSelection";
 import { ConfirmDialog } from "./ui/Dialog";
 import { Switch } from "./ui/Switch";
+import { SegmentedControl } from "./ui/motion";
+import { ModelMenu } from "./components/ModelMenu";
+import { Fold, FieldNote, type FieldNoteValue } from "./ui/fold";
+import { providerErrorField, providerKind, providerProblem, tidyEndpoint } from "./credential-shapes";
 
-const formats = [{ value: "openai", label: "OpenAI 兼容 (/chat/completions)" }, { value: "anthropic", label: "Anthropic Messages (/v1/messages)" }];
+const formats: readonly { value: string; label: string; title: string }[] = [
+  { value: "openai", label: "OpenAI 兼容", title: "/chat/completions" },
+  { value: "anthropic", label: "Anthropic", title: "/v1/messages" },
+];
 const errorText = (error: unknown) => userErrorText(error, "操作失败");
 
 /**
@@ -15,32 +22,50 @@ const errorText = (error: unknown) => userErrorText(error, "操作失败");
  */
 export function ProviderSettings({ state, refresh, active }: { state: State; refresh: () => Promise<void>; active: boolean }) {
   const connections = state.connections ?? [];
-  const [selected, setSelected] = useState<string>(connections[0]?.id ?? "new");
+  const [selected, setSelected] = useState<string>(() => connections.find(item => item.isDefault)?.id ?? connections[0]?.id ?? "new");
+  const [autoPickId, setAutoPickId] = useState<string | null>(null);
+  const [mobileDetail, setMobileDetail] = useState(() => connections.length === 0);
   const connection = connections.find((item) => item.id === selected);
-  useEffect(() => { if (selected !== "new" && !connection) setSelected(connections[0]?.id ?? "new"); }, [selected, connection, connections]);
+  useEffect(() => {
+    if (selected !== "new" && !connection) {
+      setSelected(connections[0]?.id ?? "new");
+      if (connections.length === 0) setMobileDetail(true);
+    }
+  }, [selected, connection, connections]);
   return <section className="preferences-section provider-settings" data-provider-settings>
-    <div className="provider-layout">
+    <div className="provider-layout" data-mobile-view={mobileDetail ? "detail" : "list"}>
       <nav className="provider-list" aria-label="供应商">
-        {connections.map((item) => <button type="button" key={item.id} aria-current={item.id === selected ? "true" : undefined} onClick={() => setSelected(item.id)}>
+        {connections.map((item) => <button type="button" key={item.id} aria-current={item.id === selected ? "true" : undefined} onClick={() => { setSelected(item.id); setMobileDetail(true); }}>
           <Box size={16} aria-hidden="true"/><span className="provider-list-name">{item.name}</span>{item.isDefault ? <small>默认</small> : null}
           <span className={`provider-dot ${item.enabled && item.configured ? "on" : "off"}`} aria-label={item.enabled ? item.configured ? "已启用" : "未配置 Key" : "已停用"}/>
         </button>)}
-        <button type="button" className="provider-add" aria-current={selected === "new" ? "true" : undefined} onClick={() => setSelected("new")}><Plus size={16}/>添加供应商</button>
+        <button type="button" className="provider-add" aria-current={selected === "new" ? "true" : undefined} onClick={() => { setSelected("new"); setMobileDetail(true); }}><Plus size={16}/>添加供应商</button>
       </nav>
       <div className="provider-detail">
-        {connection ? <ProviderDetail key={connection.id} connection={connection} refresh={refresh} active={active}/>
-          : <ProviderForm key="new" refresh={refresh} onCreated={(id) => setSelected(id)}/>}
+        {connections.length > 0 ? <button type="button" className="provider-mobile-back" onClick={() => setMobileDetail(false)}><ChevronLeft size={16} aria-hidden="true"/><span>供应商列表</span></button> : null}
+        {connection ? <ProviderDetail key={connection.id} connection={connection} refresh={refresh} active={active} autoPickDefault={autoPickId === connection.id} onAutoPicked={() => setAutoPickId(null)} onConfigured={(id) => { setSelected(id); setAutoPickId(id); setMobileDetail(true); }}/>
+          : <ProviderForm key="new" refresh={refresh} onCreated={(id) => { setSelected(id); setAutoPickId(id); setMobileDetail(true); }}/>}
       </div>
     </div>
   </section>;
 }
 
-/** Name, API format, base URL and key; for a saved provider also 启用 and its menu (设为默认, 删除). */
+type CredentialField = "name" | "endpoint" | "apiKey";
+const formatName = (provider: string) => formats.find((format) => format.value === provider)?.label ?? provider;
+
+/** The saved provider’s default is immediately editable, independently of the credentials draft. A provider
+ * with a saved key shows its connection folded to a summary until 修改; a value pasted into the wrong field
+ * moves to its own, and problems show beside the field (docs/plans/2026-12-16-tone-ui-redesign.md §11.7). */
 function ProviderForm({ connection, refresh, onCreated }: { connection?: Connection; refresh: () => Promise<void>; onCreated?: (id: string) => void }) {
   const [name, setName] = useState(connection?.name ?? ""), [provider, setProvider] = useState(connection?.provider ?? "openai");
   const [endpoint, setEndpoint] = useState(connection?.endpoint ?? ""), [apiKey, setApiKey] = useState(""), [showKey, setShowKey] = useState(false);
   const [pending, setPending] = useState(false), [error, setError] = useState(""), [saved, setSaved] = useState(false), [menu, setMenu] = useState(false), [confirmDelete, setConfirmDelete] = useState(false);
+  const [notes, setNotes] = useState<Partial<Record<CredentialField, FieldNoteValue>>>({});
+  const [editing, setEditing] = useState(!connection?.configured);
+  const folded = Boolean(connection?.configured) && !editing;
   const menuRoot = useRef<HTMLDivElement>(null);
+  const inputs = { name: useRef<HTMLInputElement>(null), endpoint: useRef<HTMLInputElement>(null), apiKey: useRef<HTMLInputElement>(null) };
+  const fieldId = (field: CredentialField) => `${field === "apiKey" ? "key" : field}-${connection?.id ?? "new"}`;
   useEffect(() => {
     if (!menu) return;
     const outside = (event: PointerEvent) => { if (!menuRoot.current?.contains(event.target as Node)) setMenu(false); };
@@ -51,16 +76,65 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
     setPending(true); setError(""); setSaved(false);
     try { await fn(); await refresh(); return true; } catch (failure) { setError(errorText(failure)); return false; } finally { setPending(false); }
   };
+  const edited = (field: CredentialField) => { setSaved(false); setNotes((current) => current[field] ? { ...current, [field]: undefined } : current); };
+  const takeEndpoint = (raw: string) => {
+    const tidy = tidyEndpoint(raw, provider);
+    if (tidy.endpoint !== endpoint) { setEndpoint(tidy.endpoint); setSaved(false); }
+    if (tidy.provider !== provider) setProvider(tidy.provider);
+    return tidy.note;
+  };
+  // A key pasted as the address, or an address pasted as the key, goes to its own field.
+  const paste = (field: "endpoint" | "apiKey") => (event: ClipboardEvent<HTMLInputElement>) => {
+    const text = event.clipboardData.getData("text"), kind = providerKind(text), input = event.currentTarget;
+    const whole = !input.value || (input.selectionStart === 0 && input.selectionEnd === input.value.length);
+    if (field === "endpoint" && kind === "apiKey") {
+      event.preventDefault();
+      setApiKey(text.trim()); setSaved(false);
+      setNotes((current) => ({ ...current, endpoint: undefined, apiKey: { text: "这是 API Key，已移到这里" } }));
+      inputs.apiKey.current?.focus({ preventScroll: true });
+    } else if (kind === "endpoint" && (field === "apiKey" || whole)) {
+      event.preventDefault();
+      const moved = field === "apiKey", tidied = takeEndpoint(text);
+      const said = [moved ? "这是地址，已移到这里" : "", tidied ?? ""].filter(Boolean).join("；");
+      setNotes((current) => ({ ...current, apiKey: moved ? undefined : current.apiKey, endpoint: said ? { text: said } : undefined }));
+      if (moved) inputs.endpoint.current?.focus({ preventScroll: true });
+    }
+  };
   const save = (event: FormEvent) => {
     event.preventDefault();
-    void act(async () => {
-      const result = await api<{ id: string }>("connections/save", { ...(connection ? { id: connection.id, version: connection.version, enabled: connection.enabled } : {}), name, provider, endpoint, ...(apiKey.trim() ? { apiKey } : {}) });
-      setApiKey(""); setShowKey(false); setSaved(true);
-      if (!connection) onCreated?.(result.id);
-    });
+    if (pending) return;
+    const tidy = tidyEndpoint(endpoint, provider);
+    const found: Partial<Record<CredentialField, FieldNoteValue>> = {};
+    for (const [field, value] of [["name", name], ["endpoint", tidy.endpoint], ["apiKey", apiKey]] as const) {
+      const problem = providerProblem(field, value, connection?.configured);
+      if (problem) found[field] = { text: problem, error: true };
+    }
+    const first = (["name", "endpoint", "apiKey"] as const).find((field) => found[field]);
+    setNotes(first ? found : tidy.note ? { endpoint: { text: tidy.note } } : {});
+    if (first) { inputs[first].current?.focus({ preventScroll: true }); return; }
+    if (tidy.endpoint !== endpoint) setEndpoint(tidy.endpoint);
+    if (tidy.provider !== provider) setProvider(tidy.provider);
+    setPending(true); setError(""); setSaved(false);
+    void (async () => {
+      try {
+        const result = await api<{ id: string }>("connections/save", { ...(connection ? { id: connection.id, version: connection.version, enabled: connection.enabled } : {}), name, provider: tidy.provider, endpoint: tidy.endpoint, ...(apiKey.trim() ? { apiKey } : {}) });
+        await refresh();
+        setApiKey(""); setShowKey(false); setSaved(true); setEditing(false);
+        if (!connection || !connection.configured) onCreated?.(result.id);
+      } catch (failure) {
+        const text = errorText(failure), field = providerErrorField(text);
+        if (field) { setNotes({ [field]: { text, error: true } }); inputs[field].current?.focus({ preventScroll: true }); } else setError(text);
+      } finally { setPending(false); }
+    })();
   };
+  const cancel = () => {
+    if (!connection) return;
+    setName(connection.name); setProvider(connection.provider); setEndpoint(connection.endpoint); setApiKey(""); setShowKey(false);
+    setNotes({}); setError(""); setEditing(false);
+  };
+  const invalid = (field: CredentialField) => ({ "aria-invalid": notes[field]?.error || undefined, "aria-describedby": `${fieldId(field)}-note` });
   const toggle = (enabled: boolean) => connection && void act(() => api("connections/save", { id: connection.id, version: connection.version, name: connection.name, provider: connection.provider, endpoint: connection.endpoint, enabled }));
-  return <form className="provider-form" onSubmit={save}>
+  return <form className="provider-form" onSubmit={save} noValidate>
     <div className="provider-heading">
       <Box size={20} aria-hidden="true"/>
       <h3>{connection ? connection.name : "添加供应商"}</h3>
@@ -69,23 +143,67 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
         <div className="provider-menu" ref={menuRoot}>
           <button type="button" aria-label="更多操作" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><MoreHorizontal size={18}/></button>
           {menu ? <div role="menu" className="provider-menu-list">
-            <button type="button" role="menuitem" disabled={pending || connection.isDefault} onClick={() => { setMenu(false); void act(() => api("connections/default", { id: connection.id })); }}>{connection.isDefault ? "已是默认供应商" : "设为默认供应商"}</button>
             <button type="button" role="menuitem" className="danger-link" disabled={pending || connection.isDefault} onClick={() => { setMenu(false); setConfirmDelete(true); }}>删除供应商</button>
           </div> : null}
         </div>
       </> : null}
     </div>
-    <fieldset disabled={pending}>
-      <label className="field">名称<input required maxLength={60} value={name} onChange={(event) => { setName(event.target.value); setSaved(false); }} placeholder="例如：公司 API"/></label>
-      <label className="field">Base URL<input required type="url" spellCheck={false} value={endpoint} onChange={(event) => { setEndpoint(event.target.value); setSaved(false); }} placeholder="https://api.example.com/v1"/></label>
-      <label className="field">API 格式<select value={provider} onChange={(event) => { setProvider(event.target.value); setSaved(false); }}>{formats.map((format) => <option key={format.value} value={format.value}>{format.label}</option>)}</select></label>
-      <div className="field"><label htmlFor={`key-${connection?.id ?? "new"}`}>API Key</label><div className="preferences-secret-input">
-        <input id={`key-${connection?.id ?? "new"}`} type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!connection?.configured} value={apiKey} onChange={(event) => { setApiKey(event.target.value); setSaved(false); }} placeholder={connection?.configured ? "留空保留已保存的 Key" : "输入 API Key"}/>
-        <button type="button" aria-label={showKey ? "隐藏 API Key" : "显示 API Key"} onClick={() => setShowKey(!showKey)}>{showKey ? <EyeOff size={16}/> : <Eye size={16}/>}</button>
+    {connection?.configured && <div className="provider-default">
+      <div className="provider-default-heading">
+        <span>默认模型</span>
+        {connection.isDefault ? <span className="provider-tag accent">默认供应商</span> :
+          <button type="button" disabled={pending || !connection.enabled || !connection.defaultModel}
+            onClick={() => void act(() => api("connections/default", { id: connection.id, version: connection.version }))}>设为默认供应商</button>}
+      </div>
+      <ModelMenu connections={[connection]} label="选择此供应商的默认模型" selectionOnly
+        choice={{ connectionId: connection.id, model: connection.defaultModel, reasoning: null }}
+        displayValue={modelName(connection, connection.defaultModel) || "请选择默认模型"}
+        disabled={pending || !connection.enabled}
+        onChange={({ model }) => void act(() => api("connections/save", {
+          id: connection.id, version: connection.version, name: connection.name, provider: connection.provider,
+          endpoint: connection.endpoint, enabled: connection.enabled, defaultModel: model,
+        }))}/>
+    </div>}
+    {connection?.configured ? <div className="cred-summary">
+      <div className="cred-summary-head">
+        <span>连接</span>
+        {saved ? <span className="preferences-saved" role="status"><Check size={15}/>已保存</span> : null}
+        {folded ? <button type="button" className="cred-edit" onClick={() => { setEditing(true); setSaved(false); requestAnimationFrame(() => inputs.name.current?.focus({ preventScroll: true })); }}>修改</button> : null}
+      </div>
+      <Fold open={folded}><dl className="cred-keys">
+        <div><dt>Base URL</dt><dd title={connection.endpoint}>{connection.endpoint}</dd></div>
+        <div><dt>API 格式</dt><dd>{formatName(connection.provider)}</dd></div>
+        <div><dt>API Key</dt><dd data-mono>••••••••</dd></div>
+      </dl></Fold>
+    </div> : null}
+    <Fold open={!folded}><fieldset disabled={pending}>
+      <div className="field"><label htmlFor={fieldId("name")}>名称</label><div className="field-control">
+        <input ref={inputs.name} id={fieldId("name")} required maxLength={60} value={name} {...invalid("name")} onChange={(event) => { setName(event.target.value); edited("name"); }} placeholder="例如：公司 API"/>
+        <FieldNote id={`${fieldId("name")}-note`} note={notes.name}/>
       </div></div>
-      <div className="preferences-actions"><button className="primary" type="submit" disabled={!changed}>{pending ? "保存中…" : connection ? "保存" : "添加"}</button>{saved ? <span className="preferences-saved" role="status"><Check size={15}/>已保存</span> : null}</div>
+      <div className="field"><label htmlFor={fieldId("endpoint")}>Base URL</label><div className="field-control">
+        <input ref={inputs.endpoint} id={fieldId("endpoint")} required type="url" spellCheck={false} value={endpoint} {...invalid("endpoint")}
+          onChange={(event) => { setEndpoint(event.target.value); edited("endpoint"); }} onPaste={paste("endpoint")}
+          onBlur={() => { const note = takeEndpoint(endpoint); if (note) setNotes((current) => ({ ...current, endpoint: { text: note } })); }}
+          placeholder="https://api.example.com/v1"/>
+        <FieldNote id={`${fieldId("endpoint")}-note`} note={notes.endpoint}/>
+      </div></div>
+      <div className="field"><span>API 格式</span><div className="field-control">
+        <SegmentedControl className="field-seg" label="API 格式" options={formats} value={provider}
+          onChange={(next) => { setProvider(next); setSaved(false); }}/>
+      </div></div>
+      <div className="field"><label htmlFor={fieldId("apiKey")}>API Key</label><div className="field-control"><div className="preferences-secret-input">
+        <input ref={inputs.apiKey} id={fieldId("apiKey")} type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!connection?.configured} value={apiKey} {...invalid("apiKey")}
+          onChange={(event) => { setApiKey(event.target.value); edited("apiKey"); }} onPaste={paste("apiKey")}
+          placeholder={connection?.configured ? "留空保留已保存的 Key" : "输入 API Key"}/>
+        <button type="button" aria-label={showKey ? "隐藏 API Key" : "显示 API Key"} onClick={() => setShowKey(!showKey)}>{showKey ? <EyeOff size={16}/> : <Eye size={16}/>}</button>
+      </div><FieldNote id={`${fieldId("apiKey")}-note`} note={notes.apiKey}/></div></div>
+      <div className="preferences-actions">
+        <button className="primary" type="submit" disabled={!changed} aria-disabled={pending || undefined}>{pending ? "保存中…" : connection ? "保存" : "添加"}</button>
+        {connection?.configured ? <button type="button" onClick={cancel}>取消</button> : saved ? <span className="preferences-saved" role="status"><Check size={15}/>已保存</span> : null}
+      </div>
       {error ? <p role="alert" className="model-error">{error}</p> : null}
-    </fieldset>
+    </fieldset></Fold>
     {connection ? (
       <ConfirmDialog
         open={confirmDelete}
@@ -103,15 +221,15 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
   </form>;
 }
 
-function ProviderDetail({ connection, refresh, active }: { connection: Connection; refresh: () => Promise<void>; active: boolean }) {
+function ProviderDetail({ connection, refresh, active, autoPickDefault, onAutoPicked, onConfigured }: { connection: Connection; refresh: () => Promise<void>; active: boolean; autoPickDefault?: boolean; onAutoPicked?: () => void; onConfigured?: (id: string) => void }) {
   return <>
-    <ProviderForm connection={connection} refresh={refresh}/>
-    {connection.configured ? <ProviderModels connection={connection} refresh={refresh} active={active}/> : null}
+    <ProviderForm connection={connection} refresh={refresh} onCreated={onConfigured}/>
+    {connection.configured ? <ProviderModels connection={connection} refresh={refresh} active={active} autoPickDefault={autoPickDefault} onAutoPicked={onAutoPicked}/> : null}
   </>;
 }
 
 /** The provider's models: 启用 toggles (全选 / 全不选), the default model, and per-model settings. */
-function ProviderModels({ connection, refresh, active }: { connection: Connection; refresh: () => Promise<void>; active: boolean }) {
+function ProviderModels({ connection, refresh, active, autoPickDefault, onAutoPicked }: { connection: Connection; refresh: () => Promise<void>; active: boolean; autoPickDefault?: boolean; onAutoPicked?: () => void }) {
   const [fetchedNames, setFetchedNames] = useState<Record<string, string>>({});
   const [fetched, setFetched] = useState<string[]>([]), [loading, setLoading] = useState(false), [notice, setNotice] = useState(""), [error, setError] = useState("");
   const [query, setQuery] = useState(""), [custom, setCustom] = useState(""), [adding, setAdding] = useState(false), [editing, setEditing] = useState(""), [defaultError, setDefaultError] = useState("");
@@ -120,7 +238,22 @@ function ProviderModels({ connection, refresh, active }: { connection: Connectio
   const autosave = useModelSelection("models/visibility", { connectionId: connection.id }, { models: connection.models, version: connection.modelsVersion }, refresh);
   const load = async () => {
     setLoading(true); setError("");
-    try { const result = await listConnectionModels(connection.id); if (alive.current) { setFetched(result.models); setFetchedNames(result.names ?? {}); setNotice(result.hasMore ? "服务仍有未返回的模型，可手动添加。" : ""); } }
+    try {
+      const result = await listConnectionModels(connection.id);
+      if (alive.current) {
+        setFetched(result.models);
+        setFetchedNames(result.names ?? {});
+        setNotice(result.hasMore ? "服务仍有未返回的模型，可手动添加。" : "");
+        if (autoPickDefault && !connection.defaultModel && connection.enabled && result.models.length) {
+          const allowed = connection.models ? new Set(connection.models) : null;
+          const first = result.models.find((model) => model && (!allowed || allowed.has(model))) ?? result.models.find(Boolean);
+          onAutoPicked?.();
+          if (first) void setDefault(first);
+        } else if (autoPickDefault) {
+          onAutoPicked?.();
+        }
+      }
+    }
     catch (failure) { if (alive.current) setError(errorText(failure)); }
     finally { if (alive.current) setLoading(false); }
   };
@@ -146,6 +279,7 @@ function ProviderModels({ connection, refresh, active }: { connection: Connectio
     event.preventDefault();
     const model = custom.trim(); if (!model || model.length > 200) return;
     if (!enabled.has(model)) autosave.replace([...new Set([...(selection ?? all), model])].sort());
+    if (!connection.defaultModel && connection.enabled) void setDefault(model);
     setCustom(""); setAdding(false);
   };
   return <div className="provider-models">
@@ -193,7 +327,7 @@ function ProviderModels({ connection, refresh, active }: { connection: Connectio
           {editing === model ? <ModelEditor connection={connection} model={model} refresh={refresh} close={() => setEditing("")}/> : null}
         </li>;
       })}
-      {!rows.length ? <li className="provider-model-empty">{loading ? "正在获取模型…" : "没有模型，可点「获取模型」或手动添加"}</li> : null}
+      {!rows.length ? <li className="provider-model-empty">{loading ? "正在获取模型…" : terms.length ? "没有匹配的模型" : "没有模型，可点「获取模型」或手动添加"}</li> : null}
     </ul>
   </div>;
 }

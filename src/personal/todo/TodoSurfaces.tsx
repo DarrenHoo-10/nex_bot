@@ -39,10 +39,12 @@ export function TodoCard({ link, bots, ...nav }: TodoNavigation & { link: TodoLi
   </section>;
 }
 export function InspectorTodos({ owner, today, revise, ...nav }: TodoNavigation & { owner: string; today: string; revise(item: TodoItem): void }) {
-  const { items, busy, error, loaded } = useTodoSnapshot(nav.cache);
+  const { items, busy, error } = useTodoSnapshot(nav.cache);
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
   const mine = items.filter(item => item.owner === owner && item.status !== "done");
+  // Nothing open for this assistant (or still loading): no card at all (user, 12-17).
+  if (!mine.length && !error) return null;
   return <section className="inspector-todos" aria-label="助手待办">
     <div className="todo-surface-heading"><h2>待办 <small>{mine.length}</small></h2>
       <button type="button" className="icon-button" aria-label="给助手添加待办" aria-expanded={adding} onClick={() => setAdding(!adding)}><Plus size={15}/></button>
@@ -55,7 +57,6 @@ export function InspectorTodos({ owner, today, revise, ...nav }: TodoNavigation 
       <button disabled={busy || !title.trim()}>添加</button>
     </form>}
     <TodoError cache={nav.cache} error={error}/>
-    {!mine.length && !error && <small>{loaded ? "没有待办" : "正在读取待办…"}</small>}
     {mine.map(item => <TodoLine key={item.id} item={item} {...nav}>
       {item.status === "review" ? <>
         <button className="text-button" disabled={busy} onClick={() => revise(item)}>修改</button>

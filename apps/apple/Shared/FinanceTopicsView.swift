@@ -29,36 +29,36 @@ struct InlineTopicBubble: View {
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(topic.title)
-                        .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .font(Theme.font(fontSize, weight: .semibold))
+                        .foregroundStyle(Theme.onUserBubble)
                         .multilineTextAlignment(.leading)
                     if !previewText.isEmpty {
                         Text(previewText)
-                            .font(.system(size: max(12, fontSize - 1)))
-                            .foregroundStyle(Color.white.opacity(0.88))
+                            .font(Theme.font(max(12, fontSize - 1)))
+                            .foregroundStyle(Theme.onUserBubble.opacity(0.84))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
                     HStack(spacing: 6) {
                         Text("\(topic.sourceLabel) · \(topic.replyCount) 条消息")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.white.opacity(0.88))
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.onUserBubble.opacity(0.84))
                             .lineLimit(1)
                         if topic.unread > 0 {
                             Text("\(topic.unread) 未读")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(Theme.font(11, weight: .semibold))
                                 .monospacedDigit()
-                                .foregroundStyle(Color.white)
+                                .foregroundStyle(Theme.onUserBubble)
                                 .padding(.horizontal, 7).padding(.vertical, 1.5)
-                                .background(Color.white.opacity(0.22), in: Capsule())
+                                .background(Theme.onUserBubble.opacity(0.18), in: Capsule())
                         }
                         if topic.activeTask != nil {
-                            ProgressView().controlSize(.mini).tint(.white)
+                            ProgressView().controlSize(.mini).tint(Theme.onUserBubble)
                         }
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.85))
+                            .foregroundStyle(Theme.onUserBubble.opacity(0.78))
                     }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
@@ -67,10 +67,10 @@ struct InlineTopicBubble: View {
                 #else
                 .frame(maxWidth: .infinity, alignment: .leading)
                 #endif
-                .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                .background(Theme.userBubble, in: Bubble.user)
                 .overlay {
                     if highlighted {
-                        Bubble.user.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.5)
+                        Bubble.user.strokeBorder(Theme.onUserBubble.opacity(0.55), lineWidth: 1.5)
                             .allowsHitTesting(false)
                     }
                 }
@@ -95,6 +95,7 @@ struct FinanceTopicsView: View {
     let onOpenDetail: (() -> Void)?
     let onClose: (() -> Void)?
     let onBackToChat: (() -> Void)?
+    let onSelectTopic: ((String) -> Void)?
 
     init(
         workspace: WorkspaceStore,
@@ -104,7 +105,8 @@ struct FinanceTopicsView: View {
         embeddedInChat: Bool = false,
         onOpenDetail: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil,
-        onBackToChat: (() -> Void)? = nil
+        onBackToChat: (() -> Void)? = nil,
+        onSelectTopic: ((String) -> Void)? = nil
     ) {
         self.workspace = workspace
         self.botID = botID
@@ -114,6 +116,7 @@ struct FinanceTopicsView: View {
         self.onOpenDetail = onOpenDetail
         self.onClose = onClose
         self.onBackToChat = onBackToChat
+        self.onSelectTopic = onSelectTopic
         _selected = State(initialValue: conversationID)
         _pendingTopicScroll = State(initialValue: conversationID != nil)
     }
@@ -126,18 +129,18 @@ struct FinanceTopicsView: View {
     @State private var messageSelection: Set<String>?
     @State private var hasOlder = false
     private var streaming: String { workspace.topicLiveReplies.map(\.text).joined(separator: "\n") }
-    @State private var drafts: [String: String] = [:]
-    @State private var pending: TopicInput?
     @StateObject private var dictation = DictationController()
     @FocusState private var composerFocused: Bool
     private var dictating: Bool { dictation.isActive }
     @State private var sending = false
+    private var pending: TopicInput? { workspace.pendingTopicInput(botID: botID, topicID: selected) }
+    private var switchBlocked: Bool { sending || workspace.isTopicSending(botID: botID) }
     @State private var errorText: String?
     @State private var generation = 0
     @State private var readSeq: [String: Int] = [:]
     @State private var taskRows: [AgentTask] = []
-    @State private var editingMessageID: String?
     @State private var modelOpen = false
+    private var editingMessageID: String? { workspace.editingTopicMessageID(botID: botID, topicID: selected) }
     @State private var taskRetryIDs: [String: String] = [:]
     @State private var unreadTopicAnchor: String?
     @State private var didAutoScrollTopics = false
@@ -145,11 +148,13 @@ struct FinanceTopicsView: View {
     @State private var unreadMessageAnchor: String?
     @State private var pendingTopicScroll = false
     @State private var videoPreview: ChatVideoPreview?
+    @State private var computerPreviewTarget: TopicComputerPreviewTarget?
     @State private var topicScrollRevision = 0
     @State private var scrolledFocusedID: String?
     @State private var atBottom = true
     #if os(iOS)
     @State private var previewFile: TopicPreviewFile?
+    @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
     #endif
 
     private var bot: Bot? { workspace.bot(botID) }
@@ -157,9 +162,27 @@ struct FinanceTopicsView: View {
         topics.first { $0.id == selected }
             ?? selected.flatMap { id in workspace.conversation(for: botID).topics.first { $0.id == id } }
     }
+    private var visibleTopics: [FinanceTopic] {
+        topics.filter { !$0.isExternalGroup }
+    }
+    private var activeExternalGroup: ExternalGroupChat? {
+        guard let current, current.isExternalGroup else { return nil }
+        let convTopics = workspace.conversation(for: botID).topics
+        let source = convTopics.contains(where: { $0.id == current.id }) ? convTopics : topics
+        return FinanceTopic.groupExternalTopics(source).first { group in
+            group.topics.contains { $0.id == current.id }
+        }
+    }
+    private var activeTopicComputerTask: AgentTask? {
+        guard let topicID = selected else { return nil }
+        return workspace.state?.activeComputerTask(botID: botID, conversationID: topicID)
+    }
     private var draft: Binding<String> {
-        let key = selected ?? "new"
-        return Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 })
+        let topicKey = selected
+        return Binding(
+            get: { workspace.topicDraft(botID: botID, topicID: topicKey) },
+            set: { workspace.setTopicDraft($0, botID: botID, topicID: topicKey) }
+        )
     }
     private var canSend: Bool {
         !dictating && !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -179,43 +202,72 @@ struct FinanceTopicsView: View {
                     ProgressView("正在重新同步…")
                     Spacer()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(iOS)
+                .contentShape(Rectangle())
+                .iosDismissKeyboardOnTapAndSwipeDown(
+                    bridge: keyboardDismissBridge,
+                    enabled: previewFile == nil && messageSelection == nil
+                ) {
+                    composerFocused = false
+                }
+                #endif
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if let current {
-                                // Isolate opened topic: only render this topic's thread (matching Web).
-                                openTopicThread(current)
-                            } else if conversationID != nil {
-                                HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
-                            } else {
-                                ForEach(topics) { topic in
-                                    topicSummaryCard(topic).id(topic.id)
-                                }
-                                if topics.isEmpty {
-                                    VStack(spacing: 8) {
-                                        if let bot {
-                                            AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 64)
-                                        }
-                                        Text("新建一段话题").font(.headline)
-                                        Text("输入消息开始一个新的私人话题。").font(.caption).foregroundStyle(Theme.muted)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 48)
-                                }
+                    let topicContent = LazyVStack(alignment: .leading, spacing: 12) {
+                        if let current {
+                            // Isolate opened topic: only render this topic's thread (matching Web).
+                            openTopicThread(current)
+                        } else if conversationID != nil {
+                            HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
+                        } else {
+                            ForEach(visibleTopics) { topic in
+                                topicSummaryCard(topic).id(topic.id)
                             }
-                            Color.clear.frame(height: 1).id("topic-bottom")
-                                .onAppear { atBottom = true }
-                                .onDisappear { atBottom = false }
+                            if visibleTopics.isEmpty {
+                                VStack(spacing: 8) {
+                                    if let bot {
+                                        AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 64)
+                                    }
+                                    Text("新建一段话题").font(.headline)
+                                    Text("输入消息开始一个新的私人话题。").font(.caption).foregroundStyle(Theme.muted)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
+                            }
                         }
-                        .frame(maxWidth: Theme.readingWidth)
-                        .padding(.horizontal, 14).padding(.vertical, 14)
-                        .frame(maxWidth: .infinity)
+                        Color.clear.frame(height: 1).id("topic-bottom")
+                            .onAppear { atBottom = true }
+                            .onDisappear { atBottom = false }
                     }
-                    .defaultScrollAnchor(.bottom)
-                    #if os(iOS)
-                    .scrollDismissesKeyboard(.interactively)
-                    #endif
+                    .frame(maxWidth: Theme.readingWidth)
+                    .padding(.horizontal, 14).padding(.vertical, 14)
+
+                    Group {
+                        #if os(iOS)
+                        GeometryReader { area in
+                            ScrollView {
+                                topicContent
+                                    .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: selected != nil ? .bottom : .top)
+                                    .contentShape(Rectangle())
+                            }
+                            .defaultScrollAnchor(.bottom)
+                            .scrollDismissesKeyboard(.interactively)
+                            .iosDismissKeyboardOnTapAndSwipeDown(
+                                bridge: keyboardDismissBridge,
+                                enabled: previewFile == nil && messageSelection == nil
+                            ) {
+                                composerFocused = false
+                            }
+                        }
+                        #else
+                        ScrollView {
+                            topicContent
+                                .frame(maxWidth: .infinity)
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        #endif
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if selected != nil && !atBottom && !messages.isEmpty {
                             Button {
@@ -225,7 +277,7 @@ struct FinanceTopicsView: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
                                         .foregroundStyle(Theme.brand)
-                                    Text("回到底部").font(.system(size: 12.5, weight: .medium))
+                                    Text("回到底部").font(Theme.font(12.5, weight: .medium))
                                         .foregroundStyle(Theme.foreground)
                                 }
                                 .padding(.horizontal, 12).frame(height: 34)
@@ -235,6 +287,13 @@ struct FinanceTopicsView: View {
                             .padding(.trailing, 14).padding(.bottom, 10)
                         }
                     }
+                    .modifier(ChatTextSelection(scope: selected ?? botID, selectingMessages: messageSelection != nil,
+                                                canQuote: !sending && pending == nil) { id, text in
+                        guard let message = messages.first(where: { $0.id == id }) else { return }
+                        let quote = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
+                        draft.wrappedValue = quote.prefix + draft.wrappedValue
+                        composerFocused = true
+                    })
                     .onChange(of: unreadTopicAnchor) { _, target in
                         guard selected == nil, let target else { return }
                         DispatchQueue.main.async { proxy.scrollTo(target, anchor: .top) }
@@ -284,6 +343,9 @@ struct FinanceTopicsView: View {
                     }
                 } else if onClose == nil || current != nil {
                     composerDock
+                        #if os(iOS)
+                        .iosKeyboardDismissScope(bridge: keyboardDismissBridge)
+                        #endif
                 }
             }
         }
@@ -303,7 +365,24 @@ struct FinanceTopicsView: View {
         })
         .task(id: workspace.sync) { await reload() }
         .task(id: selected) { workspace.watchTopic(botID: botID, conversationID: selected); await loadSelected() }
-        .onChange(of: selected) { messageSelection = nil }
+        .onChange(of: selected) {
+            messageSelection = nil
+            computerPreviewTarget = nil
+        }
+        .onChange(of: botID) {
+            computerPreviewTarget = nil
+        }
+        .onChange(of: workspace.pendingGeneration ?? workspace.sync) { previous, next in
+            guard let previous else { return }
+            guard let next, next.canKeepWorkspace(after: previous) else {
+                generation += 1
+                messages = []; taskRows = []; topics = []; computerPreviewTarget = nil
+                return
+            }
+            if previous.privacyEpoch != next.privacyEpoch {
+                messages = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
+            }
+        }
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
         .onChange(of: workspace.connection) { _, value in
@@ -319,6 +398,19 @@ struct FinanceTopicsView: View {
         .sheet(item: $videoPreview) { preview in
             ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
+        .sheet(item: $computerPreviewTarget) { target in
+            ComputerPreviewMacViewer(
+                workspace: workspace,
+                taskID: target.taskID,
+                deviceID: target.deviceID,
+                deviceName: target.deviceName,
+                devicePlatform: target.devicePlatform
+            ) {
+                computerPreviewTarget = nil
+            }
+            .id(target.id)
+            .frame(minWidth: 720, idealWidth: 980, minHeight: 480, idealHeight: 680)
+        }
         #else
         .sheet(isPresented: $modelOpen) {
             ChatModelSheet(workspace: workspace, botID: botID, onError: { errorText = $0 })
@@ -329,43 +421,69 @@ struct FinanceTopicsView: View {
         .fullScreenCover(item: $videoPreview) { preview in
             ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
+        .fullScreenCover(item: $computerPreviewTarget) { target in
+            ComputerPreviewViewer(
+                workspace: workspace,
+                taskID: target.taskID,
+                deviceID: target.deviceID,
+                deviceName: target.deviceName,
+                devicePlatform: target.devicePlatform
+            ) {
+                computerPreviewTarget = nil
+            }
+            .id(target.id)
+        }
         .modifier(StandaloneTopicToolbar(enabled: !embeddedInChat, workspace: workspace, botID: botID, onOpenDetail: onOpenDetail))
         #endif
     }
 
     /// Context strip matching Windows/Web `.topic-context` when a topic is opened in-place inside a chat.
     private var embeddedContextBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                onBackToChat?()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-                    Text("返回聊天").font(.system(size: 13, weight: .medium))
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button {
+                    onBackToChat?()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                        Text("返回聊天").font(Theme.font(13, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.brand)
+                    .padding(.horizontal, 10).frame(height: 28)
+                    .background(Theme.brandSoft, in: Capsule())
+                    .contentShape(Capsule())
                 }
-                .foregroundStyle(Theme.brand)
-                .padding(.horizontal, 10).frame(height: 28)
-                .background(Theme.brandSoft, in: Capsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(sending || pending != nil)
+                .buttonStyle(.plain)
+                .disabled(switchBlocked)
 
-            if let current {
-                Text(current.title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Theme.foreground)
-                    .lineLimit(1)
-                Text(current.contextSubtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
+                if let current {
+                    Text(current.displayTitle(in: activeExternalGroup))
+                        .font(Theme.font(13.5, weight: .semibold))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    Text(current.contextBarSubtitle(in: activeExternalGroup))
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: Theme.readingWidth, alignment: .leading)
+            .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
+            .frame(maxWidth: .infinity)
+
+            if let current, let group = activeExternalGroup, group.topics.count > 1 {
+                GroupTopicSwitcherBar(group: group, currentTopicID: current.id) { nextID in
+                    guard !switchBlocked else { return }
+                    if let onSelectTopic {
+                        onSelectTopic(nextID)
+                    } else {
+                        selectTopic(nextID)
+                    }
+                }
+                .disabled(switchBlocked)
+            }
         }
-        .frame(maxWidth: Theme.readingWidth, alignment: .leading)
-        .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
-        .frame(maxWidth: .infinity)
     }
 
     private var topHeader: some View {
@@ -377,35 +495,35 @@ struct FinanceTopicsView: View {
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-                            Text("返回").font(.system(size: 13, weight: .medium))
+                            Text("返回").font(Theme.font(13, weight: .medium))
                         }
                         .foregroundStyle(Theme.brand)
                         .padding(.horizontal, 8).frame(height: 30)
                         .background(Theme.brandSoft, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(sending || pending != nil)
+                    .disabled(switchBlocked)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(current.title).font(.system(size: 14.5, weight: .semibold)).lineLimit(1)
+                    Text(current.title).font(Theme.font(14.5, weight: .semibold)).lineLimit(1)
                     Text(current.contextSubtitle).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             } else {
+                Text(bot?.name ?? "话题").font(Theme.font(15, weight: .semibold)).lineLimit(1)
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                 }
-                Text(bot?.name ?? "话题").font(.system(size: 15, weight: .semibold))
             }
             Spacer(minLength: 8)
             Button("模型") { modelOpen = true }
-                .font(.system(size: 12.5, weight: .medium))
+                .font(Theme.font(12.5, weight: .medium))
                 .foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 10).frame(height: 28)
                 .background(Theme.secondary, in: Capsule())
                 .buttonStyle(.plain)
             if let onClose {
                 Button("关闭", action: onClose)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .buttonStyle(.plain)
             } else if selected != nil {
@@ -413,20 +531,24 @@ struct FinanceTopicsView: View {
                     resetToTopicList()
                 } label: {
                     Label("新话题", systemImage: "plus")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(Theme.font(12.5, weight: .medium))
                         .foregroundStyle(Theme.brand)
                 }
                 .buttonStyle(.plain)
-                .disabled(sending || pending != nil)
+                .disabled(switchBlocked)
             }
         }
+        #if os(macOS)
+        .workspaceHeaderRow()
+        #else
         .padding(.horizontal, 16).padding(.vertical, 11)
+        #endif
         .background(Theme.card)
     }
 
     private func topicSummaryCard(_ topic: FinanceTopic) -> some View {
         InlineTopicBubble(topic: topic, highlighted: topic.id == unreadTopicAnchor) {
-            guard !sending && pending == nil else { return }
+            guard !switchBlocked else { return }
             selectTopic(topic.id)
         }
     }
@@ -448,14 +570,26 @@ struct FinanceTopicsView: View {
                 .chatSelectable(message.id, selection: $messageSelection)
                 .id(message.id)
         }
-        ForEach(workspace.approvals.filter { approval in taskRows.contains { $0.id == approval.taskID } }) { approval in
+        let topicApprovals = workspace.approvals.filter { approval in
+            taskRows.contains { $0.id == approval.taskID } || approval.rootConversationID == topic.id
+        }
+        let primaryKeyboardApprovalID = topicApprovals.first(where: { !$0.isPlanProposal })?.id
+        ForEach(topicApprovals) { approval in
             let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
             #if os(macOS)
-            ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
+            ApprovalCard(
+                workspace: workspace,
+                approval: approval,
+                jobTitle: jobTitle,
+                isKeyboardPrimary: approval.id == primaryKeyboardApprovalID
+            )
             #else
-            ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle) { allow, remember in
-                do { try await workspace.decide(approval, allow: allow, remember: remember) }
-                catch { errorText = error.localizedDescription }
+            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "Agent") : "Agent")
+            ApprovalCard(approval: approval, botName: executingBotName, jobTitle: jobTitle) { decision in
+                do {
+                    try await workspace.decide(approval, decision: decision)
+                    if decision == .discuss { composerFocused = true }
+                } catch { errorText = error.localizedDescription }
             }
             #endif
         }
@@ -466,7 +600,7 @@ struct FinanceTopicsView: View {
         if !streaming.isEmpty {
             HStack(alignment: .bottom, spacing: 8) {
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), state: .working, size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), state: .working, size: 26)
                 }
                 MarkdownText(source: streaming, pending: true, hug: true)
                     .padding(.horizontal, 15).padding(.vertical, 10)
@@ -489,7 +623,7 @@ struct FinanceTopicsView: View {
                 HStack(spacing: 8) {
                     Rectangle().fill(Theme.brand.opacity(0.24)).frame(height: 1)
                     Text("以下为未读消息")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Theme.font(11, weight: .medium))
                         .foregroundStyle(Theme.brand)
                         .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Theme.brandSoft, in: Capsule())
@@ -527,15 +661,16 @@ struct FinanceTopicsView: View {
             if message.isFromUser {
                 if !body.isEmpty {
                     MarkdownText(source: body, hug: true)
-                        .environment(\.chatInk, .white)
+                        .environment(\.agentAnnotationMessageID, message.id)
+                        .environment(\.chatInk, Theme.onUserBubble)
                         .environment(\.chatOnAccent, true)
                         .padding(.horizontal, 15).padding(.vertical, 9)
-                        .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                        .background(Theme.userBubble, in: Bubble.user)
                 }
                 if message.row.string("input_status") == "pending" && pending == nil {
                     Button("编辑待运行消息") {
-                        editingMessageID = message.id
-                        drafts[topicID] = message.content
+                        workspace.setEditingTopicMessageID(message.id, botID: botID, topicID: topicID)
+                        workspace.setTopicDraft(message.content, botID: botID, topicID: topicID)
                     }
                     .font(.caption)
                     .foregroundStyle(Theme.brand)
@@ -544,18 +679,19 @@ struct FinanceTopicsView: View {
             } else {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot {
-                        AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                        AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                             .padding(.bottom, 16)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         if !body.isEmpty {
                             MarkdownText(source: body, hug: true)
+                                .environment(\.agentAnnotationMessageID, message.id)
                                 .padding(.horizontal, 15).padding(.vertical, 10)
-                                .cardSurface(Bubble.assistant(tail: true))
+                                .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                         }
                         if let at = message.createdAt {
                             Text(TimeFormat.formatShortTime(at))
-                                .font(.system(size: 10.5).monospacedDigit())
+                                .font(Theme.font(10.5).monospacedDigit())
                                 .foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 4)
                         }
@@ -570,7 +706,7 @@ struct FinanceTopicsView: View {
                 Button { Task { await downloadAttachment(link) } } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "doc.text").foregroundStyle(Theme.brand)
-                        Text(link.name).font(.system(size: 13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle)
+                        Text(link.name).font(Theme.font(13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "arrow.down.to.line").font(.caption).foregroundStyle(Theme.muted)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -595,33 +731,67 @@ struct FinanceTopicsView: View {
 
     private var composerDock: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let task = activeTopicComputerTask, let deviceID = task.computerDeviceId {
+                let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
+                let devicePlatform = task.computerDevicePlatform ?? workspace.state?.devicePlatform(for: deviceID)
+                let phrase = task.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                ComputerPreviewEntryBar(
+                    deviceName: deviceName,
+                    subtitle: phrase.isEmpty ? "点按查看实时画面" : phrase
+                ) {
+                    computerPreviewTarget = TopicComputerPreviewTarget(
+                        taskID: task.id,
+                        deviceID: deviceID,
+                        deviceName: deviceName,
+                        devicePlatform: devicePlatform
+                    )
+                }
+            }
             if editingMessageID != nil {
                 HStack(spacing: 8) {
                     Image(systemName: "pencil").font(.caption).foregroundStyle(Theme.brand)
                     Text("正在编辑待运行消息").font(.caption.weight(.semibold)).foregroundStyle(Theme.brand)
                     Spacer()
                     Button("取消编辑") {
-                        editingMessageID = nil
-                        drafts[selected ?? "new"] = ""
+                        workspace.cancelTopicEdit(botID: botID, topicID: selected)
+                        errorText = nil
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.muted)
                     .buttonStyle(.plain)
+                    .disabled(sending)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
+            if pending != nil && !sending {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(Theme.approval)
+                    Text("上次发送结果待确认，可重试或放弃").font(.caption.weight(.medium)).foregroundStyle(Theme.foreground)
+                    Spacer()
+                    Button("放弃重试") {
+                        workspace.setPendingTopicInput(nil, botID: botID, topicID: selected)
+                        errorText = nil
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.muted)
+                    .buttonStyle(.plain)
+                    .disabled(sending)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
             DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !sending && pending == nil && workspace.connection == .connected) {
                 HStack(alignment: .bottom, spacing: 8) {
                     TextField(
-                        current.map { "回复「\($0.title)」…" } ?? "开始新话题…",
+                        current.map { "回复「\($0.displayTitle(in: activeExternalGroup))」…" } ?? "开始新话题…",
                         text: draft,
                         axis: .vertical
                     )
                     .focused($composerFocused)
                     .lineLimit(1...5)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 14))
+                    .font(Theme.font(14))
                     .disabled(sending || pending != nil)
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .dictationHoldField(
@@ -669,8 +839,8 @@ struct FinanceTopicsView: View {
                 }
             }
             .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
-            .glass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: true)
-            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 24)
+            .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
+            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
             .onChange(of: [botID, selected ?? "", editingMessageID ?? ""]) { dictation.cancel() }
         }
         .frame(maxWidth: Theme.readingWidth)
@@ -682,7 +852,6 @@ struct FinanceTopicsView: View {
         selected = nil
         messages = []
         hasOlder = false
-        editingMessageID = nil
         taskRows = []
         pendingTopicReadSeq = nil
         unreadMessageAnchor = nil
@@ -697,7 +866,7 @@ struct FinanceTopicsView: View {
         pendingTopicReadSeq = (chosen?.unread ?? 0) > 0 ? (chosen?.readSeq ?? 0) : nil
         unreadMessageAnchor = nil
         pendingTopicScroll = true
-        selected = id; editingMessageID = nil; taskRows = []; hasOlder = false
+        selected = id; taskRows = []; hasOlder = false
         messages = workspace.cachedTopicMessages(botID: botID, topicID: id)
         generation += 1
     }
@@ -709,9 +878,16 @@ struct FinanceTopicsView: View {
             let result = try await workspace.client.financeTopics(botID: botID, conversationID: conversationID)
             guard epoch == generation, workspace.connection == .connected, !Task.isCancelled else { return }
             topics = result
+            if conversationID == nil {
+                workspace.conversation(for: botID).setTopics(result)
+            }
+            if let conversationID, !result.contains(where: { $0.id == conversationID }) {
+                onBackToChat?()
+                return
+            }
             if selected == nil && !didAutoScrollTopics {
                 didAutoScrollTopics = true
-                unreadTopicAnchor = result.last(where: { $0.unread > 0 })?.id
+                unreadTopicAnchor = result.last(where: { !$0.isExternalGroup && $0.unread > 0 })?.id
             }
             await loadSelected()
         } catch { if epoch == generation { errorText = error.localizedDescription } }
@@ -726,7 +902,7 @@ struct FinanceTopicsView: View {
             let history = feed.messages
             let tasks = try await workspace.client.topicTasks(botID: botID, conversationID: id)
             guard epoch == generation, id == selected, workspace.connection == .connected,
-                  workspace.sync?.sameGeneration(as: feed.sync) == true, !Task.isCancelled else { return }
+                  workspace.pendingGeneration == nil, workspace.sync?.sameGeneration(as: feed.sync) == true, !Task.isCancelled else { return }
             if pendingTopicReadSeq == nil, unreadMessageAnchor == nil, let topic = topics.first(where: { $0.id == id }), topic.unread > 0 {
                 pendingTopicReadSeq = topic.readSeq
             }
@@ -749,31 +925,54 @@ struct FinanceTopicsView: View {
                 do { try await workspace.client.readTopic(botID: botID, conversationID: id, seq: seq) }
                 catch { if readSeq[id] == seq { readSeq[id] = previous }; throw error }
             }
-        } catch { if epoch == generation, id == selected { errorText = error.localizedDescription } }
+        } catch is CancellationError { return }
+        catch { if epoch == generation, id == selected { errorText = error.localizedDescription } }
     }
 
     private func send() async {
-        guard !dictating, !sending, workspace.connection == .connected else { return }
-        let draftKey = selected ?? "new"
-        let submittedDraft = drafts[draftKey] ?? ""
-        let input = pending ?? TopicInput(botID: botID, text: submittedDraft, conversationID: selected, editingMessageID: editingMessageID)
-        pending = input; sending = true; errorText = nil
-        defer { sending = false }
+        guard !dictating, !sending, !workspace.isTopicSending(botID: botID), workspace.connection == .connected else { return }
+        let targetTopicID = selected
+        let submittedDraft = workspace.topicDraft(botID: botID, topicID: targetTopicID)
+        let targetEditID = workspace.editingTopicMessageID(botID: botID, topicID: targetTopicID)
+        let input = workspace.pendingTopicInput(botID: botID, topicID: targetTopicID)
+            ?? TopicInput(botID: botID, text: submittedDraft, conversationID: targetTopicID, editingMessageID: targetEditID)
+        workspace.setPendingTopicInput(input, botID: botID, topicID: targetTopicID)
+        sending = true
+        workspace.setTopicSending(true, botID: botID)
+        errorText = nil
+        defer {
+            sending = false
+            workspace.setTopicSending(false, botID: botID)
+        }
         do {
             let result = try await workspace.client.sendTopic(input)
-            pending = nil; editingMessageID = nil
-            let key = input.conversationId ?? "new"
-            if drafts[key] == submittedDraft { drafts[key] = "" }
+            workspace.setPendingTopicInput(nil, botID: botID, topicID: targetTopicID)
+            workspace.setEditingTopicMessageID(nil, botID: botID, topicID: targetTopicID)
+            if workspace.topicDraft(botID: botID, topicID: targetTopicID) == submittedDraft {
+                workspace.setTopicDraft("", botID: botID, topicID: targetTopicID)
+            }
             selected = result.conversationId; generation += 1
             await reload()
-        } catch { errorText = CoreError.wrap(error).message }
+        } catch {
+            let wrapped = CoreError.wrap(error)
+            errorText = wrapped.message
+            let definiteRejection = wrapped.kind == .http
+                && wrapped.status.map { (400..<500).contains($0) && $0 != 408 && $0 != 429 } == true
+            if definiteRejection {
+                workspace.setPendingTopicInput(nil, botID: botID, topicID: targetTopicID)
+                if input.messageId != nil {
+                    workspace.setEditingTopicMessageID(nil, botID: botID, topicID: targetTopicID)
+                }
+            }
+        }
     }
 
     private func loadOlder(_ id: String) async {
         guard let before = messages.first?.seq else { return }
         do {
             let feed = try await workspace.cachedTopicFeed(botID: botID, conversationID: id, before: before, at: messages.first?.row.int("created_at"))
-            guard selected == id, workspace.connection == .connected, workspace.sync?.sameGeneration(as: feed.sync) == true else { return }
+            guard selected == id, workspace.connection == .connected, workspace.pendingGeneration == nil,
+                  workspace.sync?.sameGeneration(as: feed.sync) == true else { return }
             hasOlder = feed.hasOlder ?? false
             let existing = Set(messages.map(\.id))
             messages = feed.messages.filter { !existing.contains($0.id) } + messages
@@ -901,14 +1100,20 @@ private struct TopicImageThumbnail: View {
                     Image(nsImage: ns).resizable().scaledToFill()
                         .frame(width: 220, height: 150)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contextMenu { Button("存储原图…", action: onSave) }
+                        .contextMenu {
+                            Button { copy() } label: { Label("复制图片", systemImage: "doc.on.doc") }
+                            Button { onSave() } label: { Label("下载图片…", systemImage: "arrow.down.to.line") }
+                        }
                 }
                 #else
                 if let ui = UIImage(data: bytes) {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(width: 220, height: 150)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contextMenu { Button("存储原图", action: onSave) }
+                        .contextMenu {
+                            Button { copy() } label: { Label("复制图片", systemImage: "doc.on.doc") }
+                            Button { onSave() } label: { Label("下载图片", systemImage: "square.and.arrow.down") }
+                        }
                 }
                 #endif
             } else if failed {
@@ -929,6 +1134,15 @@ private struct TopicImageThumbnail: View {
             catch { failed = true }
         }
     }
+
+    private func copy() {
+        Task { @MainActor in
+            if let file = try? await workspace.downloadAttachment(id: link.id), ImageClipboard.copy(data: file.data) {
+                return
+            }
+            if let bytes { _ = ImageClipboard.copy(data: bytes) }
+        }
+    }
 }
 
 #if os(iOS)
@@ -945,7 +1159,7 @@ private struct StandaloneTopicToolbar: ViewModifier {
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         if let onOpenDetail {
-                            let hasJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
+                            let hasJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
                             RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasJobs, size: 32, action: onOpenDetail)
                         }
                     }
@@ -979,3 +1193,11 @@ private struct TopicQuickLookSheet: UIViewControllerRepresentable {
     }
 }
 #endif
+
+private struct TopicComputerPreviewTarget: Identifiable, Equatable {
+    let taskID: String
+    let deviceID: String
+    let deviceName: String
+    let devicePlatform: String?
+    var id: String { taskID }
+}

@@ -161,7 +161,7 @@ final class AppUpdater {
     }
 }
 
-/// "新版本 x 已就绪 [立即更新]" above the conversation once a verified update is downloaded.
+/// "新版本 x 已就绪 [立即更新]" below the workspace once a verified update is downloaded.
 struct UpdateBanner: View {
     @State private var updater = AppUpdater.shared
     @State private var error: String?
@@ -169,8 +169,8 @@ struct UpdateBanner: View {
     var body: some View {
         if case .ready(let version) = updater.status {
             HStack(spacing: 10) {
-                Text("新版本 \(version) 已就绪").font(.system(size: 12)).foregroundStyle(Theme.foreground)
-                if let error { Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger) }
+                Text("新版本 \(version) 已就绪").font(Theme.font(12)).foregroundStyle(Theme.foreground)
+                if let error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger) }
                 Spacer()
                 Button(updater.installing ? "正在更新…" : "立即更新") {
                     error = nil

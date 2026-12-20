@@ -13,6 +13,7 @@ struct ChatModelMenu: View {
     @State private var catalogs: [String: [String]] = [:]
     @State private var loadingCatalog = false
     @State private var loadError = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var state: WorkspaceState? { workspace.state }
     private var choice: AgentModelChoice? { workspace.agentModelChoice(botID) }
@@ -29,35 +30,50 @@ struct ChatModelMenu: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if usable.isEmpty {
-                Text("还没有可用的供应商，请在设置 → 模型中添加。").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(12)
+                Text("还没有可用的供应商，请在设置 → 模型中添加。").font(Theme.font(12)).foregroundStyle(Theme.muted).padding(12)
             } else if picking {
-                providerButton(title: "供应商", back: true) { picking = false }
-                ForEach(usable) { connection in
-                    Button { viewedID = connection.id; picking = false } label: {
-                        HStack(spacing: 8) {
-                            Text(connection.name).font(.system(size: 12.5)).lineLimit(1)
-                            tag(connection.formatTag)
-                            Spacer()
-                            if connection.id == current?.id { Image(systemName: "checkmark").font(.system(size: 11)).foregroundStyle(Theme.brand) }
-                        }
-                        .padding(.horizontal, 12).frame(height: 34).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).accessibilityLabel(connection.name)
+                providerButton(title: "供应商", back: true) {
+                    withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) { picking = false }
                 }
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(usable) { connection in
+                        Button {
+                            viewedID = connection.id
+                            withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) { picking = false }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(connection.name).font(Theme.font(12.5)).lineLimit(1)
+                                tag(connection.formatTag)
+                                Spacer()
+                                if connection.id == current?.id { Image(systemName: "checkmark").font(.system(size: 11)).foregroundStyle(Theme.brand) }
+                            }
+                            .padding(.horizontal, 10).frame(height: 34).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }
+                        .buttonStyle(TonePressStyle(.row))
+                        .toneGlideItem(id: connection.id)
+                        .accessibilityLabel(connection.name)
+                    }
+                }
+                .padding(.horizontal, 6).padding(.top, 4)
+                .toneGlideContainer(fill: Theme.wash, cornerRadius: 8)
             } else {
-                providerButton(title: viewed?.name ?? "", tag: viewed?.formatTag, chevron: usable.count > 1) { if usable.count > 1 { picking = true } }
-                Text("模型").font(.system(size: 11)).foregroundStyle(Theme.muted).padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 2)
+                providerButton(title: viewed?.name ?? "", tag: viewed?.formatTag, chevron: usable.count > 1) {
+                    if usable.count > 1 {
+                        withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) { picking = true }
+                    }
+                }
+                Text("模型").font(Theme.font(11)).foregroundStyle(Theme.muted).padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 2)
                 if !offered.isEmpty && viewed?.id == current?.id { effort }
                 ModelListView(models: models, value: viewed?.id == current?.id ? chosenModel : "", emptyLabel: nil, allowCustom: false, debugPrefix: "cm",
                               names: viewed?.names ?? [:], options: viewed?.options ?? [:], onSelect: { pick($0) }, onEscape: close)
                 if loadingCatalog {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("正在获取模型…").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                        Text("正在获取模型…").font(Theme.font(11)).foregroundStyle(Theme.muted)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)
                 }
-                if !loadError.isEmpty { Text(loadError).font(.system(size: 11)).foregroundStyle(Theme.danger).padding(.horizontal, 12).padding(.vertical, 6) }
+                if !loadError.isEmpty { Text(loadError).font(Theme.font(11)).foregroundStyle(Theme.danger).padding(.horizontal, 12).padding(.vertical, 6) }
             }
         }
         .frame(width: 320).padding(.vertical, 4)
@@ -76,7 +92,7 @@ struct ChatModelMenu: View {
 
     private var effort: some View {
         ChatEffortChoices(levels: offered.map(\.rawValue), selection: resolved,
-                          label: ReasoningLevel.label, tint: composer ? .blue : Theme.brand, choose: commitLevel)
+                          label: ReasoningLevel.label, tint: Theme.brand, choose: commitLevel)
             .padding(.horizontal, 12).padding(.vertical, 6)
     }
 
@@ -84,7 +100,7 @@ struct ChatModelMenu: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if back { Image(systemName: "chevron.left").font(.system(size: 11)) }
-                Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                Text(title).font(Theme.font(12.5, weight: .semibold)).lineLimit(1)
                 if let text { tag(text) }
                 Spacer()
                 if chevron { Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Theme.muted) }
@@ -93,12 +109,12 @@ struct ChatModelMenu: View {
             .background(Theme.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).padding(.horizontal, 6).padding(.top, 2)
+        .buttonStyle(TonePressStyle(.row)).padding(.horizontal, 6).padding(.top, 2)
         .accessibilityLabel(back ? "返回" : "切换供应商，当前：\(title)")
     }
 
     private func tag(_ text: String) -> some View {
-        Text(text).font(.system(size: 9.5)).foregroundStyle(Theme.muted).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.wash, in: RoundedRectangle(cornerRadius: 4))
+        Text(text).font(Theme.font(9.5)).foregroundStyle(Theme.muted).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.wash, in: RoundedRectangle(cornerRadius: 4))
     }
 
     private func loadCatalog() async {

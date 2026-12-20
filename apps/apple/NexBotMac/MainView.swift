@@ -8,48 +8,167 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
-    @Environment(\.colorScheme) private var scheme
-    @AppStorage(AppearanceOverride.key) private var appearance = "system"
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
+    @Environment(\.openWindow) private var openWindow
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
+    @State private var railPeeking = false
+    @State private var railHoverInside = false
+    @State private var railSuppressHoverUntilLeave = false
+    @State private var railHoverTask: Task<Void, Never>?
     @State private var selectedTodo: String?
-    @State private var windowWidth: CGFloat = 0
+    @State private var pinnedSessions: AgentPinnedSessionsStore
+    @State private var externalPeek: AgentPeekTarget?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let inspectorWidth: CGFloat = 296
+    private let collapsedRailWidth: CGFloat = 64
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope }))
+        _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
     private var panelOpen: Bool {
-        !ui.todosVisible && !ui.agentsVisible && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
+        ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
     }
 
-    var body: some View {
-        let _ = nexAgentSkinRaw
-        let reader = AgentUI.shared.reader
-        let reading = reader != nil && reader?.botID == workspace.selectedBotID && !ui.agentsVisible && !ui.todosVisible && workspace.state != nil
-        HStack(spacing: 0) {
+    private var totalBotUnread: Int {
+        workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) }
+    }
+
+    private var agentWaitingCount: Int {
+        max(workspace.state?.cliAgents?.waiting ?? 0, agents.publishedWaitingCount)
+    }
+
+    private var visibleAgentSessionKeys: Set<CliSessionKey> {
+        Set(pinnedSessions.pinned.filter { key in
+            guard let session = agents.displaySession(for: key) else { return false }
+            return !agents.isArchived(session) && !agents.isSideSession(session)
+        })
+    }
+
+    private var authoritativeAgentSessionKeys: Set<CliSessionKey> {
+        guard pinnedSessions.hasPinsToReconcile else { return [] }
+        return agents.authoritativePinnableSessionKeys
+    }
+
+    private var pinnedScope: String? {
+        let raw = workspace.sync?.coreId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? nil : raw
+    }
+
+    private var mainAgentSessionKey: CliSessionKey? {
+        let canViewTimeline = false
+        return (ui.agentComposing == nil && !ui.agentBoard && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
+    }
+
+    private var visiblePinnedSessions: [CliSessionKey] {
+        guard ui.page == .agents, agents.loaded, agents.isScopeAuthorized, let scope = pinnedScope, pinnedSessions.scope == scope else { return [] }
+        return pinnedSessions.visible(excluding: mainAgentSessionKey, existing: visibleAgentSessionKeys)
+    }
+
+    private func reconcilePinnedSessionsIfReady() {
+        guard agents.loaded, agents.isScopeAuthorized, let scope = pinnedScope, pinnedSessions.scope == scope else { return }
+        pinnedSessions.reconcile(existing: authoritativeAgentSessionKeys)
+    }
+
+    private var agentMultiActions: AgentSessionMultiActions {
+        AgentSessionMultiActions(
+            peek: { key in externalPeek = AgentPeekTarget(key: key) },
+            pinRight: { key in pinnedSessions.pin(key) },
+            isPinned: { key in pinnedSessions.contains(key) },
+            unpin: { key in pinnedSessions.unpin(key) }
+        )
+    }
+
+    private func toggleRailFromSidebar() {
+        railHoverTask?.cancel()
+        railHoverTask = nil
+        if ui.railOpen {
+            // Suppress immediate hover re-open until pointer leaves the collapsed rail.
+            railSuppressHoverUntilLeave = true
+            railPeeking = false
+            ui.railOpen = false
+        } else {
+            railSuppressHoverUntilLeave = false
+            railPeeking = false
+            ui.railOpen = true
+        }
+    }
+
+    private func handleRailHover(_ inside: Bool) {
+        railHoverInside = inside
+        railHoverTask?.cancel()
+        railHoverTask = nil
+        if inside {
+            guard !ui.railOpen, !railPeeking, !railSuppressHoverUntilLeave else { return }
+            railHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled, railHoverInside, !ui.railOpen, !railSuppressHoverUntilLeave else { return }
+                railPeeking = true
+            }
+        } else {
+            railSuppressHoverUntilLeave = false
+            guard !ui.railOpen, railPeeking, !ui.accountMenuOpen else { return }
+            railHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, !railHoverInside, !ui.railOpen, !ui.accountMenuOpen else { return }
+                railPeeking = false
+            }
+        }
+    }
+
+    @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
+        if ui.page != .library {
+            let expandedWidth = min(ui.railWidth, widthLimit)
+            let peeking = !ui.railOpen && railPeeking
+            let visualWidth = (ui.railOpen || peeking) ? expandedWidth : collapsedRailWidth
+            let peekShape = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: peeking ? 16 : 0,
+                topTrailingRadius: peeking ? 16 : 0,
+                style: .continuous
+            )
             ZStack(alignment: .trailing) {
-                ContactsList(workspace: workspace, agents: agents)
-                    .frame(width: ui.railOpen ? (ui.agentsVisible ? ui.agentRailWidth : 252) : 74)
+                ContactsList(
+                    workspace: workspace,
+                    agents: agents,
+                    botUnread: totalBotUnread,
+                    agentWaiting: agentWaitingCount,
+                    isPeeking: peeking,
+                    onToggleRail: toggleRailFromSidebar
+                )
+                    .frame(width: visualWidth)
+                    .padding(.top, topInset)
                     .background {
-                        if ui.agentsVisible {
-                            Theme.nexAgentNav
-                        } else {
-                            ZStack {
-                                Rectangle().fill(.ultraThinMaterial)
-                                Theme.sidebar
-                            }
+                        peekShape
+                            .fill(Theme.sidebar)
+                            .ignoresSafeArea()
+                    }
+                    .overlay {
+                        if peeking {
+                            peekShape
+                                .strokeBorder(Theme.borderStrong, lineWidth: 0.75)
+                                .ignoresSafeArea()
                         }
                     }
                     .overlay(alignment: .trailing) {
-                        Rectangle()
-                            .fill(ui.agentsVisible ? Theme.nexAgentBorder : Theme.border)
-                            .frame(width: 1)
+                        if !peeking {
+                            Rectangle()
+                                .fill(Theme.border)
+                                .frame(width: 0.5)
+                        }
                     }
-                if ui.railOpen && ui.agentsVisible {
+                    .clipShape(peekShape)
+                    .shadow(
+                        color: peeking ? Theme.shadowInk.opacity(0.22) : .clear,
+                        radius: peeking ? 24 : 0,
+                        x: peeking ? 6 : 0,
+                        y: peeking ? 8 : 0
+                    )
+                if ui.railOpen {
                     Color.clear
                         .frame(width: 8)
                         .contentShape(Rectangle())
@@ -63,17 +182,19 @@ struct MainView: View {
                             }
                         }
                         .onDisappear {
+                            dragStartRailWidth = nil
                             if resizeCursorPushed {
                                 NSCursor.pop()
                                 resizeCursorPushed = false
                             }
                         }
                         .gesture(
-                            DragGesture(minimumDistance: 2)
+                            DragGesture(minimumDistance: 2, coordinateSpace: .global)
                                 .onChanged { value in
-                                    let base = dragStartRailWidth ?? ui.agentRailWidth
+                                    let base = dragStartRailWidth ?? expandedWidth
                                     if dragStartRailWidth == nil { dragStartRailWidth = base }
-                                    ui.agentRailWidth = min(520, max(220, base + value.translation.width))
+                                    let width = min(widthLimit, max(UIState.railWidths.lowerBound, base + value.translation.width))
+                                    if width != expandedWidth { ui.railWidth = width }
                                 }
                                 .onEnded { _ in
                                     dragStartRailWidth = nil
@@ -82,67 +203,265 @@ struct MainView: View {
                         .offset(x: 4)
                 }
             }
-            VStack(spacing: 0) {
-                UpdateBanner()
-                NoticeBanner(workspace: workspace)
-                Group {
-                    if ui.todosVisible {
-                        TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.todosVisible = false; workspace.select(id) }
-                    } else if ui.agentsVisible {
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.agentsVisible = false; workspace.select(id) }
-                    } else if let id = workspace.selectedBotID, workspace.bot(id) != nil {
-                        if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                        else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !reading || windowWidth >= 1380).id(id) }
-                    } else {
-                        if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
-                        else { EmptyChat(noAgents: false) }
-                    }
+            .onHover(perform: handleRailHover)
+            .onDisappear {
+                railHoverTask?.cancel()
+                railHoverTask = nil
+                railHoverInside = false
+                railPeeking = false
+                railSuppressHoverUntilLeave = false
+            }
+        }
+    }
+
+    private func columns(windowWidth: CGFloat, topInset: CGFloat) -> some View {
+        let reader = AgentUI.shared.reader
+        let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
+        let pastedPreview = AgentUI.shared.pastedTextPreview
+        let previewingCard: PastedTextCard? = {
+            guard !reading, let pastedPreview, pastedPreview.botID == workspace.selectedBotID,
+                  ui.page == .conversation, workspace.state != nil else { return nil }
+            return AgentUI.shared.pastedTextCards[pastedPreview.botID]?.first { $0.id == pastedPreview.cardID }
+        }()
+        let hasRightDrawer = reading || previewingCard != nil
+        let showPinnedPane = !visiblePinnedSessions.isEmpty
+        let contentWidth = max(320, windowWidth)
+        let readerWidth = min(560, max(248, contentWidth * 0.32))
+        let pinnedWidth = min(540, max(320, contentWidth * 0.38))
+        let allowsInspector = !hasRightDrawer || contentWidth >= 1380
+        // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
+        let reserved = ui.inspectorVisible ? inspectorWidth : 0
+        let required = showPinnedPane
+            ? max(340 + reserved, 260 + pinnedWidth)
+            : hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
+        let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
+        let trailingDrawerTransition: AnyTransition = reduceMotion
+            ? .opacity
+            : .move(edge: .trailing).combined(with: .opacity)
+        let expandedWidth = min(ui.railWidth, widthLimit)
+        let railSlotWidth: CGFloat = ui.page == .library ? 0 : (ui.railOpen ? expandedWidth : collapsedRailWidth)
+        let peeking = ui.page != .library && !ui.railOpen && railPeeking
+        let railExpandAction: MacRailExpandAction? = nil
+        return ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                if railSlotWidth > 0 {
+                    Color.clear
+                        .frame(width: railSlotWidth)
+                        .allowsHitTesting(false)
                 }
-            }
-            .frame(minWidth: reading ? 200 : 340, maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                if ui.agentsVisible {
-                    Theme.nexAgentCanvas.ignoresSafeArea()
-                }
-            }
-            if reading, let reader {
-                ChatFileReader(workspace: workspace, botID: reader.botID, path: reader.path) { AgentUI.shared.reader = nil }
-                    .id(reader.path)
-                    .frame(width: min(560, max(248, windowWidth * 0.32)))
-                    .padding(.top, 28)
-                    .overlay(alignment: .leading) { Divider() }
-            }
-            if panelOpen, !reading || windowWidth >= 1380, let id = workspace.selectedBotID {
-                InspectorView(workspace: workspace, botID: id)
-                    .frame(width: 296)
-                    .background {
-                        ZStack {
-                            Rectangle().fill(.ultraThinMaterial)
-                            Theme.sidebar
+                VStack(spacing: 0) {
+                ZStack {
+                    Group {
+                        switch ui.page {
+                        case .todos:
+                            TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) }
+                        case .library:
+                            MemoryLibraryView(workspace: workspace, initialItemID: ui.libraryItemID) {
+                                ui.libraryItemID = nil
+                                ui.page = .conversation
+                            }
+                            .background(Theme.card)
+                        case .agents:
+                            AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) }
+                        case .conversation:
+                            if let id = workspace.selectedBotID, workspace.bot(id) != nil {
+                                if id == workspace.financeBotID {
+                                    if let topicID = ui.openTopics[id] {
+                                        FinanceTopicsView(
+                                            workspace: workspace,
+                                            botID: id,
+                                            conversationID: topicID,
+                                            embeddedInChat: true,
+                                            onBackToChat: { ui.closeTopic(botID: id) },
+                                            onSelectTopic: { ui.openTopic(botID: id, topicID: $0) }
+                                        )
+                                        .id("\(id):\(topicID)")
+                                    } else {
+                                        FinanceTopicsView(workspace: workspace, botID: id).id(id)
+                                    }
+                                } else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
+                            } else if workspace.bots.isEmpty && workspace.state != nil {
+                                NoAgentsWelcome()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .overlay(alignment: .topLeading) {
+                                        if let railExpandAction {
+                                            MacRailExpandButton(action: railExpandAction)
+                                                .padding(.leading, 18).padding(.top, 12)
+                                        }
+                                    }
+                            } else {
+                                EmptyChat(noAgents: false)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .overlay(alignment: .topLeading) {
+                                        if let railExpandAction {
+                                            MacRailExpandButton(action: railExpandAction)
+                                                .padding(.leading, 18).padding(.top, 12)
+                                        }
+                                    }
+                            }
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .clipped()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                UpdateBanner()
+                NoticeBanner(workspace: workspace)
+            }
+            .padding(.top, topInset)
+            .environment(\.macRailExpand, railExpandAction)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background((ui.page == .conversation || ui.page == .agents ? Theme.canvas : Theme.card).ignoresSafeArea())
+            if reading, let reader {
+                ChatFileReader(workspace: workspace, botID: reader.botID, target: reader.target) { AgentUI.shared.reader = nil }
+                    .id(reader.target)
+                    .frame(width: readerWidth)
+                    .padding(.top, topInset)
+                    .overlay(alignment: .leading) { Divider() }
+            } else if let previewingCard, let botID = pastedPreview?.botID {
+                PastedTextPreviewPane(
+                    card: previewingCard,
+                    surface: .chat,
+                    onShowInInput: {
+                        let conv = workspace.conversation(for: botID)
+                        conv.draft = PastedTextCard.appendToDraft(conv.draft, cardText: previewingCard.text)
+                        AgentUI.shared.pastedTextCards[botID]?.removeAll { $0.id == previewingCard.id }
+                        AgentUI.shared.pastedTextPreview = nil
+                        ui.composerFocusTick += 1
+                    },
+                    onClose: { AgentUI.shared.pastedTextPreview = nil }
+                )
+                .id(previewingCard.id)
+                .frame(width: readerWidth)
+                .padding(.top, topInset)
+                .overlay(alignment: .leading) { Divider() }
+            }
+            if panelOpen, allowsInspector, let id = workspace.selectedBotID {
+                InspectorView(workspace: workspace, botID: id)
+                    .frame(width: inspectorWidth)
+                    .padding(.top, topInset)
+                    .background(Theme.card.ignoresSafeArea())
                     .overlay(alignment: .leading) {
                         Rectangle().fill(Theme.border).frame(width: 1)
                     }
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .transition(trailingDrawerTransition)
+            }
+            if showPinnedPane {
+                AgentPinnedSessionsPane(
+                    model: agents,
+                    workspace: workspace,
+                    store: pinnedSessions,
+                    mainSessionKey: mainAgentSessionKey,
+                    existingKeys: visibleAgentSessionKeys,
+                    openAssistant: { id in ui.closeTopic(botID: id); ui.page = .conversation; workspace.select(id) },
+                    openInMain: { key in
+                        ui.page = .agents
+                        ui.agentTimeline = false
+                        ui.agentBoard = false
+                        ui.agentComposing = nil
+                        agents.select(key)
+                    }
+                )
+                .frame(width: pinnedWidth)
+                .padding(.top, topInset)
+                .background { Theme.nexAgentCanvas.ignoresSafeArea() }
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
+                }
+                .transition(trailingDrawerTransition)
+            }
+            }
+            if peeking {
+                Color.black.opacity(0.04)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        railHoverTask?.cancel()
+                        railHoverTask = nil
+                        railPeeking = false
+                    }
+                    .zIndex(15)
+            }
+            contactRail(widthLimit: widthLimit, topInset: topInset)
+                .zIndex(20)
+        }
+        .agentMultiSessionActions(agentMultiActions)
+        .environment(\.agentOpenFloat) { key in
+            FloatingPanelController.shared.open(key: key, hideMain: true)
+        }
+    }
+
+    var body: some View {
+        let motion = ToneAnimation.sheet(reduceMotion: reduceMotion)
+        GeometryReader { proxy in
+            // A hidden title bar can still report a safe area. Only add the missing clearance.
+            columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
+        }
+        // A tab click should not animate the transcript, rail and inspector as they swap.
+        .transaction(value: ui.agentsVisible) { $0.animation = nil }
+        .background { WorkspaceSurface(kind: .stage) }
+        .animation(motion, value: ui.railOpen)
+        .animation(motion, value: railPeeking)
+        .animation(motion, value: ui.inspectorVisible)
+        .animation(motion, value: !visiblePinnedSessions.isEmpty)
+        .onChange(of: ui.railOpen) { _, open in
+            if open {
+                railHoverTask?.cancel()
+                railHoverTask = nil
+                railPeeking = false
+                railSuppressHoverUntilLeave = false
             }
         }
-        .background { WorkspaceSurface(kind: ui.agentsVisible ? .nexAgent : .stage) }
-        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: ui.railOpen)
-        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: panelOpen)
-        .ignoresSafeArea(.container, edges: .top)
+        .onChange(of: ui.accountMenuOpen) { _, open in
+            if !open && !ui.railOpen && railPeeking && !railHoverInside {
+                railPeeking = false
+            }
+        }
+        .onChange(of: pinnedScope, initial: true) { _, scope in
+            pinnedSessions.setScope(scope)
+            reconcilePinnedSessionsIfReady()
+        }
+        .onChange(of: agents.loaded, initial: true) { _, _ in
+            reconcilePinnedSessionsIfReady()
+        }
+        .onChange(of: authoritativeAgentSessionKeys) { _, _ in
+            reconcilePinnedSessionsIfReady()
+        }
+        .sheet(item: $externalPeek) { target in
+            AgentSessionPeekSheet(
+                model: agents,
+                bots: workspace.state?.bots ?? [],
+                key: target.key,
+                pinDisabled: target.key == mainAgentSessionKey,
+                onOpen: {
+                    ui.page = .agents
+                    ui.agentTimeline = false
+                    ui.agentBoard = false
+                    ui.agentComposing = nil
+                    agents.select(target.key)
+                },
+                onPinRight: {
+                    pinnedSessions.pin(target.key)
+                }
+            )
+        }
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
             selectedTodo = id
-            ui.todosVisible = true
+            ui.page = .todos
         })
-        .onChange(of: ui.todosVisible) { _, visible in
+        .modifier(CompanionsUndoToastModifier {
+            ui.openSettings(.general)
+        })
+        .onChange(of: ui.page == .todos) { _, visible in
             if !visible { selectedTodo = nil }
         }
-        .overlay { if ui.accountMenuOpen { accountMenuLayer } }
-        .animation(.easeOut(duration: 0.15), value: ui.accountMenuOpen)
+        .onChange(of: ui.page == .library) { _, visible in
+            if !visible { ui.libraryItemID = nil }
+        }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
+            FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
             await device.stop(revoke: true)
+            ui.openTopics.removeAll()
             await model.logout()
             return model.workspace == nil
         }
@@ -150,24 +469,43 @@ struct MainView: View {
         .task { await runDebugCommands(workspace: workspace, ui: ui) }
         #endif
         .onAppear {
+            ui.activeAgents = agents
             agents.installNotifier()
+            let store = pinnedSessions
+            agents.onSessionRekey = { [weak store] oldKey, newKey in
+                AgentDrafts.adopt(from: oldKey, to: newKey)
+                store?.rekey(from: oldKey, to: newKey)
+                FloatingPanelController.shared.rekey(from: oldKey, to: newKey)
+            }
+            agents.onWorkspaceCleared = {
+                AgentSendStore.shared.resetWorkspace()
+                AgentDrafts.clearTransientWorkspace()
+            }
+            agents.onSessionDeleted = { key in
+                AgentSendStore.shared.removeSession(key)
+                AgentDrafts.removeSession(key)
+            }
+            FloatingPanelController.shared.attach(workspace: workspace, agents: agents, ui: ui) {
+                openWindow(id: "main")
+                NSApp.activate()
+            }
             agents.onUnauthorized = {
                 Task {
                     await workspace.refresh()
                     if workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
-            AgentNotifier.shared.activeBotID = { !ui.agentsVisible && !ui.todosVisible ? workspace.selectedBotID : nil }
+            AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
             AgentNotifier.shared.onOpenBot = { botID in
-                ui.todosVisible = false
-                ui.agentsVisible = false
+                ui.closeTopic(botID: botID)
+                ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
-                ui.todosVisible = false
-                ui.agentsVisible = true
+                ui.page = .agents
                 ui.agentTimeline = false
+                ui.agentBoard = false
                 ui.agentComposing = nil
                 agents.start()
                 agents.select(key)
@@ -177,29 +515,40 @@ struct MainView: View {
             }
             AppUpdater.shared.start { workspace.client }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
         .onDisappear {
-            if model.workspace !== workspace { agents.stop() }
+            if model.workspace !== workspace {
+                if ui.activeAgents === agents { ui.activeAgents = nil }
+                FloatingPanelController.shared.detachIfMatching(workspace)
+                agents.stop()
+                if ui.page == .library { ui.page = .conversation }
+            }
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             AppUpdater.shared.stop()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
             workspace.recoverAfterWake()
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
-        .onChange(of: ui.todosVisible || ui.agentsVisible, initial: true) { _, hidden in
-            if hidden { AgentUI.shared.reader = nil }
-            workspace.setChatVisible(!hidden)
+        .onChange(of: ui.page == .conversation, initial: true) { _, visible in
+            if !visible {
+                AgentUI.shared.reader = nil
+                AgentUI.shared.pastedTextPreview = nil
+            }
+            workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             if let next { preferences.selectedAgentID = next }
         }
-        .onChange(of: workspace.contentCacheScope) { old, new in
+        .onChange(of: workspace.agentWorkspaceScope) { old, new in
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
+            if old != new { ui.openTopics.removeAll() }
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
-        .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
+        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.agentWorkspaceScope != nil { agents.start() } }
         .task(id: workspace.connection) {
             if workspace.connection == .connected, workspace.selectedBotID == nil {
                 let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
@@ -207,26 +556,16 @@ struct MainView: View {
             }
         }
         .onChange(of: model.credential?.token) { old, new in
-            if new == nil { agents.stop(); return }
+            if new == nil {
+                ui.openTopics.removeAll()
+                FloatingPanelController.shared.close()
+                agents.stop()
+                return
+            }
             if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
                 agents.reconnect(force: true)
             }
         }
-    }
-
-    /// Click-away layer plus the account menu card above the account button, as in the web sidebar.
-    private var accountMenuLayer: some View {
-        ZStack(alignment: .bottomLeading) {
-            Color.clear.contentShape(Rectangle()).onTapGesture { ui.accountMenuOpen = false }
-            AccountMenu(dark: scheme == .dark,
-                        openSettings: { ui.openSettings() },
-                        toggleDark: { appearance = scheme == .dark ? "light" : "dark"; ui.accountMenuOpen = false },
-                        logout: { ui.accountMenuOpen = false; ui.logoutConfirmOpen = true })
-                .frame(width: 236)
-                .padding(.leading, ui.railOpen ? 16 : 12).padding(.bottom, 68)
-                .transition(.opacity.combined(with: .offset(y: 6)))
-        }
-        .onExitCommand { ui.accountMenuOpen = false }
     }
 }
 
@@ -235,8 +574,8 @@ private struct EmptyChat: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28)).foregroundStyle(Theme.muted)
-            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(.system(size: 15, weight: .semibold))
-            Text(noAgents ? "请先在 Core 中创建 Agent。" : "从左侧选择会话。").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(Theme.font(15, weight: .semibold))
+            Text(noAgents ? "请先在 Core 中创建 Agent。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -249,7 +588,7 @@ struct NoticeBanner: View {
         if let notice = workspace.notice {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(notice).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                Text(notice).font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 16).padding(.vertical, 7)
             .glass(Capsule(), strong: true, lift: .card)
@@ -298,11 +637,18 @@ func message(of error: Error) -> String {
                       let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
                       let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { mbLog("snapshot ERR no image"); break }
                 do { try png.write(to: URL(fileURLWithPath: arg)); mbLog("snapshot \(arg) \(image.width)x\(image.height)") } catch { mbLog("snapshot ERR \(error)") }
-            case "accountmenu": ui.accountMenuOpen.toggle()
+            case "accountmenu": ui.accountMenuOpen = true
+            case "tab":
+                switch arg {
+                case "bot": ui.selectTab(.bot)
+                case "agent": ui.selectTab(.agent)
+                case "me": ui.accountMenuOpen = true
+                default: break
+                }
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["account": .account, "model": .model, "memory": .memory, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["general": .general, "account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }
@@ -348,7 +694,7 @@ func message(of error: Error) -> String {
                     if let n = f.count > 1 ? Int(f[1]) : 0, page.results.indices.contains(n) { workspace.openSearchResult(page.results[n]) }
                 } catch { mbLog("searchopen ERR \(message(of: error))") }
             case "latest": if let id = workspace.selectedBotID { workspace.showLatest(botID: id) }
-            case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppearanceOverride.key)
+            case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppAppearance.storageKey)
             default: break
             }
         }

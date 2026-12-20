@@ -58,6 +58,18 @@ describe("reconnectDelay", () => {
 });
 
 describe("connection", () => {
+  it("ignores unknown and malformed snapshots without interrupting the next attention update", () => {
+    stream.start();
+    stream.subscribeList();
+    last().open();
+    const asked = { key: "dev1:claude:s1", phase: "asked", rank: 15, counted: false, since: 100 };
+    const valid = { type: "attention", sessions: [asked], needsYou: 0, unread: 1 };
+    for (const message of [{ type: "future" }, { ...valid, sessions: [null] }, { ...valid, sessions: [{ ...asked, phase: "future" }] }, valid]) {
+      last().receive(JSON.stringify(message));
+    }
+    expect(events.filter(event => event.type === "message")).toEqual([{ type: "message", message: valid }]);
+  });
+
   it("connects with binary frames as ArrayBuffer and reports the status", () => {
     stream.start();
     expect(last().binaryType).toBe("arraybuffer");
@@ -89,6 +101,24 @@ describe("connection", () => {
     expect(sockets).toHaveLength(2);
     last().open();
     expect(last().json()).toEqual([{ type: "sub.list" }, { type: "sub.session", key: "dev1:claude:s1", sync: 2, view: "conversation" }]);
+  });
+
+  it("publishes a split list only after its last frame, and discards interrupted batches", () => {
+    stream.start();
+    stream.subscribeList();
+    last().open();
+    const first = { type: "list", devices: [], sessions: [session()], continues: true };
+    last().receive(JSON.stringify(first));
+    last().drop();
+    vi.advanceTimersByTime(1000);
+    last().open();
+    last().receive(JSON.stringify({ ...first, sessions: [session({ nativeId: "a" })] }));
+    last().receive(JSON.stringify({ type: "list.delta", upserts: [session({ nativeId: "b" })], removes: [], continues: true }));
+    expect(events.filter(event => event.type === "message")).toHaveLength(0);
+    last().receive(JSON.stringify({ type: "list.delta", upserts: [session({ nativeId: "c" })], removes: [] }));
+    const messages = events.filter(event => event.type === "message");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.message).toMatchObject({ type: "list", sessions: [{ nativeId: "a" }, { nativeId: "b" }, { nativeId: "c" }] });
   });
 
   it("publishes a split list only after its last frame, and discards interrupted batches", () => {

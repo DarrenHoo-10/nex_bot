@@ -105,10 +105,26 @@ public struct RoutineOccurrenceDetail: Decodable, Sendable {
         if let status = task?.status, !status.isEmpty { return status }
         return occurrence.displayStatus
     }
-    public var resultSummary: String { task?.row.string("result_summary") ?? "" }
+    public var resultSummary: String {
+        let text = task?.row.string("result_summary") ?? ""
+        return status == "failed" && !text.isEmpty ? FailureText.message(text) : text
+    }
 }
 
 // MARK: - Background jobs
+
+public struct JobHistoryPage: Decodable, Sendable {
+    public let jobs: [Job]
+    public let nextOffset: Int?
+}
+
+public struct JobArchiveReceipt: Decodable, Sendable {
+    public struct Change: Decodable, Sendable { public let id: String }
+    public struct Skipped: Decodable, Sendable { public let id: String; public let reason: String }
+    public let batchId: String
+    public let changed: [Change]
+    public let skipped: [Skipped]
+}
 
 /// `jobs[]`: long work the main chat handed to its own conversation. Core derives ``stage``; clients never compute it.
 public struct Job: RowBacked {
@@ -131,7 +147,13 @@ public struct Job: RowBacked {
     /// Running or about to run: the assistant counts as working.
     public var isBusy: Bool { ["running", "queued", "approval"].contains(stage) }
     /// Its report card may still offer 停止. Failed jobs offer 重试/查看 instead.
-    public var isStoppable: Bool { ["running", "queued", "approval", "question", "blocked"].contains(stage) }
+    public var isStoppable: Bool { row["canStop"]?.boolValue ?? ["running", "queued", "approval", "question", "blocked"].contains(stage) }
+    public var archiveVersion: Int? { row.int("version") }
+    public var archivedAt: Date? { dateFromMilliseconds(row.double("archivedAt")) }
+    public var canArchive: Bool { row["canArchive"]?.boolValue == true }
+    public var canRestore: Bool { row["canRestore"]?.boolValue == true }
+    /// True when this job originated inside a silent external group chat (Feishu / WeCom group).
+    public var isExternalGroup: Bool { row.bool("externalGroup") ?? (row.int("externalGroup") == 1) }
     public var stageText: String { Job.stageText(stage) }
     public static func stageText(_ stage: String) -> String {
         switch stage {
@@ -157,7 +179,10 @@ public struct JobReport: Sendable, Hashable {
     public var id: String { row.string("id") ?? "" }
     /// `ready`, `question`, `blocked`, `failed` or `dropped`.
     public var state: String { row.string("state") ?? "" }
-    public var summary: String { row.string("summary") ?? "" }
+    public var summary: String {
+        let text = row.string("summary") ?? ""
+        return state == "failed" ? FailureText.message(text) : text
+    }
     public var question: String? { row.string("question") }
     public var messageID: String? { row.string("messageId") }
 }
@@ -179,7 +204,10 @@ public struct JobRoundReport: RowBacked {
     public init(row: Row) { self.row = row }
     public var taskID: String? { row.string("task_id") }
     public var state: String { row.string("state") ?? "" }
-    public var summary: String { row.string("summary") ?? "" }
+    public var summary: String {
+        let text = row.string("summary") ?? ""
+        return state == "failed" ? FailureText.message(text) : text
+    }
     public var question: String? { row.string("question").flatMap { $0.isEmpty ? nil : $0 } }
     public var automatic: Bool { row.int("automatic") == 1 }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
@@ -253,6 +281,7 @@ public struct Device: RowBacked {
     public init(row: Row) { self.row = row; online = false }
     public init(row: Row, online: Bool) { self.row = row; self.online = online }
     public var name: String { row.string("name") ?? "" }
+    public var platform: String? { row.string("platform") }
     /// `bound` or `revoked`.
     public var status: String { row.string("status") ?? "bound" }
     public var isBound: Bool { status != "revoked" }
@@ -318,69 +347,6 @@ public struct ModelConfig: RowBacked {
     public var configured: Bool { row.bool("configured") ?? true }
 }
 
-/// `memoryEngine`: the semantic memory engine (Hindsight) health.
-public struct MemoryEngineStatus: RowBacked {
-    public let row: Row
-    public init(row: Row) { self.row = row }
-    public var provider: String { row.string("provider") ?? "" }
-    public var release: String { row.string("release") ?? "" }
-    /// `not_installed`, `unavailable` or `connected`.
-    public var status: String { row.string("status") ?? "" }
-    /// Changes whenever memory content changes; the workbench resets on it.
-    public var revision: String { row.string("revision") ?? "" }
-    public var forgetting: Int { row.int("forgetting") ?? 0 }
-    public var pending: Int { row.int("pending") ?? 0 }
-    public var failed: Int { row.int("failed") ?? 0 }
-    public var quarantined: Int { row.int("quarantined") ?? 0 }
-    public var error: String? { row.string("error") }
-    /// The plugin service status, e.g. `starting`.
-    public var service: String? { row.string("service") }
-    /// The footnote under the memory workbench.
-    public var footnote: String {
-        var text: String
-        if service == "starting" { text = "正在启动语义记忆服务。" }
-        else if status == "connected" { text = "Hindsight 语义记忆已连接。" }
-        else if status == "not_installed" { text = "未启用记忆插件，可在主设备设置中连接外部服务；目前使用原始记录检索。" }
-        else { text = "语义记忆暂不可用，目前使用原始记录检索。" }
-        if pending > 0 { text += " \(pending) 项待同步。" }
-        if quarantined > 0 { text += " 部分记忆正在清理或更新，旧的派生结果已暂停读取。" }
-        return text
-    }
-}
-
-/// A memory provider available to the plugin (`memoryPlugin.providers[]`).
-public struct MemoryProvider: Sendable, Hashable, Codable {
-    public var id: String
-    public var name: String
-    public var protocolName: String
-    public init(id: String, name: String, protocolName: String) { self.id = id; self.name = name; self.protocolName = protocolName }
-}
-
-/// `memoryPlugin` (also the response of `plugins/memory`). Changes apply after the Core restarts.
-public struct MemoryPluginState: RowBacked {
-    public let row: Row
-    public init(row: Row) { self.row = row }
-    public var id: String { provider }
-    public var providers: [MemoryProvider] {
-        row["providers"]?.arrayValue?.compactMap(\.objectValue).map {
-            MemoryProvider(id: $0.string("id") ?? "", name: $0.string("name") ?? "", protocolName: $0.string("protocol") ?? "")
-        } ?? []
-    }
-    public var provider: String { row.string("provider") ?? "hindsight" }
-    public var enabled: Bool { row.bool("enabled") ?? false }
-    public var endpoint: String { row.string("endpoint") ?? "" }
-    public var hasToken: Bool { row.bool("hasToken") ?? false }
-    public var restartRequired: Bool { row.bool("restartRequired") ?? false }
-    /// `disabled`, `connecting`, `ready` or `unavailable`.
-    public var status: String { row.string("status") ?? "" }
-    public var error: String? { row.string("error").flatMap { $0.isEmpty ? nil : $0 } }
-    /// 未启用 / 连接中 / 已连接 / 连接异常 / 状态未知.
-    public var statusLabel: String {
-        switch status { case "disabled": "未启用"; case "connecting": "连接中"; case "ready": "已连接"; case "unavailable": "连接异常"; default: "状态未知" }
-    }
-    /// "HTTP API v1 · 0.10.3" for the current provider.
-    public var protocolName: String { providers.first { $0.id == provider }?.protocolName ?? "" }
-}
 
 // MARK: - Memory, journal, usage, delegation
 
@@ -466,12 +432,12 @@ extension WorkspaceState {
     /// Port of the web "waiting on a peer" lookup: bots reachable from `botID`'s unfinished tasks through up to three
     /// delegation levels that have a pending approval. Returns the peer bot ids.
     public func peersAwaitingApproval(for botID: String) -> [String] {
-        var tasks = Set(unfinishedTasks(botID: botID).map(\.id)), peers: [String] = []
+        var tasks = Set(unfinishedTasks(botID: botID).filter { !$0.isExternalGroup }.map(\.id)), peers: [String] = []
         for _ in 0..<3 {
             var next = Set<String>()
             for d in delegations where tasks.contains(d.parentTaskID) {
                 if let child = d.childTaskID { next.insert(child) }
-                if let child = d.childTaskID, approvals.contains(where: { $0.taskID == child }), !peers.contains(d.receiverBotID) { peers.append(d.receiverBotID) }
+                if let child = d.childTaskID, approvals.contains(where: { $0.taskID == child && !$0.isExternalGroup }), !peers.contains(d.receiverBotID) { peers.append(d.receiverBotID) }
             }
             if next.isEmpty { break }
             tasks = next

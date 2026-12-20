@@ -5,6 +5,7 @@ import NexClientKit
 /// Core tests the settings with a real request before it stores them. The API key is write-only: it is never shown or logged.
 struct RetrievalSection: View {
     let workspace: WorkspaceStore
+    var active = true
 
     @State private var view: RetrievalView?
     @State private var error = ""
@@ -19,7 +20,8 @@ struct RetrievalSection: View {
                 }
             }
         }
-        .task {
+        .task(id: active) {
+            guard active else { return }
             do {
                 let result = try await workspace.retrievalSettings()
                 if !Task.isCancelled { view = result; error = "" }
@@ -105,7 +107,12 @@ private struct RetrievalModelForm: View {
                     Button("使用默认", action: useDefault).buttonStyle(PillButtonStyle()).disabled(pending).fixedSize()
                 }
             }
-            if saved { Label("已保存", systemImage: "checkmark").font(.subheadline.weight(.medium)).foregroundStyle(Theme.success) }
+            if saved {
+                HStack(spacing: 6) {
+                    IOSToneDoneCheckmark(size: 16)
+                    Text("已保存").font(.subheadline.weight(.medium)).foregroundStyle(Theme.done)
+                }
+            }
         }
         .disabled(pending)
         .padding(14).cardStyle()

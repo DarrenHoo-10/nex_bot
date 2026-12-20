@@ -129,7 +129,7 @@ describe("SessionDiscovery snapshot", () => {
     const { discovery } = make();
     await discovery.start();
     const rows = new Map(discovery.snapshot().map((row) => [row.engine, row]));
-    expect(rows.get("claude")?.context).toEqual({ used: 5100, window: 200000 });
+    expect(rows.get("claude")?.context).toEqual({ used: 5100, window: 200000, cacheHitRate: 5000 / 5010 });
     expect(rows.get("codex")?.context).toEqual({ used: 144716, window: 475000 });
     for (const row of rows.values()) expect(parseCliSessionWire(row)?.context).toEqual(row.context);
   });
@@ -418,5 +418,36 @@ describe("SessionDiscovery timers", () => {
     expect(errors.length).toBeGreaterThan(0);
     expect(discovery.snapshot()).toHaveLength(1);
     expect(discovery.snapshot()[0].state).toBe("stopped");
+  });
+
+  it("refreshWithStatus reports ok=false on scan failure and ok=true when healthy", async () => {
+    const { discovery } = make({ claudeLive: { isAlive: () => { throw new Error("boom"); }, start: { platform: "linux", run } } });
+    claudeLive(72, CID(1), "busy");
+    const bad = await discovery.refreshWithStatus();
+    expect(bad).toEqual({ ok: false, truncated: false });
+
+    const { discovery: clean } = make({ claudeLive: { isAlive: () => false, start: { platform: "linux", run } } });
+    const ok = await clean.refreshWithStatus();
+    expect(ok).toEqual({ ok: true, truncated: false });
+
+    const { discovery: capped } = make({
+      claudeLive: { isAlive: () => false, start: { platform: "linux", run } },
+      extraSources: [{
+        id: "agy",
+        scan: async () => {},
+        rows: () => Array.from({ length: 1001 }, (_, i) => ({
+          engine: "agy",
+          nativeId: `s-${i}`,
+          configDir: "/tmp/agy",
+          cwd: "/tmp",
+          title: `t-${i}`,
+          state: "stopped",
+          lastActivityAt: 1000 + i,
+          transcript: `/tmp/agy/s-${i}.jsonl`,
+        })),
+      }],
+    });
+    const capRes = await capped.refreshWithStatus();
+    expect(capRes).toEqual({ ok: true, truncated: true });
   });
 });

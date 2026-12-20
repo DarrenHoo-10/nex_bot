@@ -1,7 +1,9 @@
 import { canonical, hash, optionalText, text, type CoreStore, type Row } from "./store.ts";
+import { MEMORY_DOC_MAX_CHARS } from "./wiki-kb.ts";
 import { projectQuery } from "./hindsight-bridge.ts";
 import { checkSkillVersion } from "./skills.ts";
 import { computerOperations } from "./computer.ts";
+import { validatePhone } from "./phone.ts";
 import { dangerousEffect } from "./risk.ts";
 import { connectorAccess, type ConnectorTool } from "./connectors.ts";
 import { groupActions } from "../../shared/personal-groups.ts";
@@ -23,11 +25,15 @@ import {
   type SecretRef,
 } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
+import { validatePlanProposal, validatePlanUpdate } from "./task-plans.ts";
+import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
+import { matchApprovalRule } from "./approval-rules.ts";
+import { avatarRequest } from "./user-avatar.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
 export const isSkillMutation = (action: string) => skillMutationActions.some(name => name === action);
-export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"] as const;
+export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "user.avatar", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -35,7 +41,7 @@ export function policyTools(_policy: Row): string[] {
 /**
  * Background job actions move work between main chat and background jobs; every active assistant has them.
  */
-export const ownerJobActions = ["job.start", "job.list", "job.message", "job.stop"] as const;
+export const ownerJobActions = ["job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"] as const;
 export const workerJobActions = ["job.report", "job.progress"] as const;
 export const jobActions: readonly string[] = [...ownerJobActions, ...workerJobActions];
 /** Unrestricted mode: no tool is blocked in the main chat. */
@@ -47,7 +53,7 @@ export function ownerMayCall(_action: string, _args: Record<string, unknown>) {
 export function evaluateTool(store: CoreStore, botId: string, args: Record<string, unknown>) {
   const action = text(args.action, 40);
   const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
-  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command")) throw new Error("该 Agent 无权调用此能力");
+  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command" || action === "device.phone")) throw new Error("该 Agent 无权调用此能力");
   let local: Row | undefined;
   let connectorTool: ConnectorTool | undefined;
   let resourceVersion = 0;
@@ -58,7 +64,11 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     resourceVersion = Number(local.policy_version);
     const scope = JSON.parse(String(local.scope_json));
     if (action === "device.info" && !scope.info) throw new Error("此设备 Node 版本尚不支持系统信息，请更新客户端");
-    if (action === "device.computer") {
+    if (scope.phone && action !== "device.phone" && action !== "device.info") throw new Error("手机不支持电脑操作");
+    if (action === "device.phone") {
+      if (scope.phone !== true) throw new Error("请在 Android 客户端的设置 → 设备中授权手机控制");
+      validatePhone(args);
+    } else if (action === "device.computer") {
       if (!scope.computer) throw new Error("目标设备未提供可用的 computer use 执行器，请检查客户端运行状态");
       const operation = text(args.operation, 80);
       if (!computerOperations.includes(operation)) throw new Error("不支持的 computer use 操作");
@@ -83,6 +93,8 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     text(args.name, 80);
     if (args.instructions !== undefined) optionalText(args.instructions, 8000);
     if (args.expertise !== undefined && (!Array.isArray(args.expertise) || args.expertise.length > 20 || args.expertise.some((item) => typeof item !== "string" || !item.trim() || item.length > 80))) throw new Error("专长标签无效");
+  } else if (action === "user.avatar") {
+    avatarRequest(args);
   } else if (action === "agent.update") {
     const targetId = text(args.botId, 100);
     if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", targetId, store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
@@ -95,7 +107,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     }
     if (action === "routine.save" && args.routineId !== undefined && !store.get("SELECT id FROM agent_routines WHERE id=? AND deleted_at IS NULL", text(args.routineId, 100))) throw new Error("例行任务不存在");
   } else if (action === "memory.write") {
-    text(args.title, 200); text(args.content, 20_000);
+    text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
     if (args.scope !== undefined && args.scope !== "bot" && args.scope !== "workspace" && args.scope !== "context") throw new Error("记忆范围无效");
     if(args.scope==='context')text(args.content,6000);
   } else if (action === "memory.topic") {
@@ -119,6 +131,10 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     if (args.modelId !== undefined) text(args.modelId, 200);
   }
   else if (action === 'html.render') htmlRenderContent(args.content);
+  else if (action === "plan.propose") validatePlanProposal(args);
+  else if (action === "plan.update") validatePlanUpdate(args);
+  else if (action === "ask.choice") validateAskChoice(args);
+  else if (action === "ask.connect") validateAskConnect(args);
   else if (action.startsWith("skill.")) {
     if (args.botId !== undefined && args.botId !== botId) throw new Error("只能管理自己的技能");
     if (action === "skill.read") text(args.skillId, 80);
@@ -158,7 +174,8 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   dangerousEffect(args, connectorTool);
 
   const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
-  let approvalRequired = (action === "secret.delete" || action === "skill.delete") && approvalMode === "standard";
+  // A proposed plan is the user's go-ahead, so it waits for them whatever the mode.
+  let approvalRequired = action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete" || action === "user.avatar") && approvalMode === "standard");
   let secretOriginMismatch = false;
   const secretMismatchScenes: string[] = [];
   const secretRefs = validateSecretReferences(store, action, args);
@@ -177,7 +194,13 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
       }
     }
   }
-  return { policy, local, resourceVersion, approvalRequired, secretOriginMismatch, secretMismatchScenes, secretRefs };
+  const appliedApprovalRule = approvalRequired
+    ? matchApprovalRule(store, botId, args, Number(policy.version), resourceVersion, { secretOriginMismatch })
+    : undefined;
+  if (appliedApprovalRule) {
+    approvalRequired = false;
+  }
+  return { policy, local, resourceVersion, approvalRequired, appliedApprovalRule, secretOriginMismatch, secretMismatchScenes, secretRefs };
 }
 
 function validateSecretReferences(store: CoreStore, action: string, args: Record<string, unknown>): SecretRef[] {

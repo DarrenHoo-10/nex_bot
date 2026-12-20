@@ -3,15 +3,10 @@ import PhotosUI
 import UniformTypeIdentifiers
 import NexClientKit
 
-/// A message the next send quotes.
-struct QuoteDraft: Equatable {
-    var author: String
-    var text: String
-    /// `> {author}：{text, whitespace collapsed, first 140 characters}` followed by a blank line.
-    var prefix: String {
-        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return "> \(author)：\(flat.prefix(140))\n\n"
-    }
+/// Persists pasted text cards per assistant while switching conversations on iOS.
+@MainActor
+private enum IOSPastedTextDrafts {
+    static var cards: [String: [PastedTextCard]] = [:]
 }
 
 /// Which composer popover is open: the ＋ menu (添加 / 指令) or the permission menu.
@@ -24,7 +19,10 @@ struct ComposerView: View {
     let botName: String
     @Binding var quote: QuoteDraft?
     @Binding var menu: ComposerMenu?
+    @FocusState.Binding var composerFocused: Bool
+    var hideCompanions: Bool = false
     @Environment(Navigation.self) private var nav
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
     private var canDictationSend: Bool { hasModel && !workspace.isSavingAgentModel(botID) && !conversation.isSending && !conversation.isUploadingAttachments }
@@ -37,24 +35,49 @@ struct ComposerView: View {
     @State private var exporting = false
     @State private var actionError: String?
     @State private var showSkills = false
+    @State private var showRoutine = false
     @State private var showModels = false
     @State private var showPolicy = false
     @State private var draftImage: ImagePreview?
     @State private var draftVideo: ChatVideoPreview?
+    @State private var textCards: [PastedTextCard] = []
+    @State private var previewingPastedCard: PastedTextCard?
+    @State private var suppressPasteDetect = false
+    /// One send at a time: between a successful post and the draft clearing, the same text must not go out again.
+    @State private var submitting = false
+    @State private var lastDraftBotID = ""
     @State private var revokingRule = false
-    @FocusState private var composerFocused: Bool
+    @State private var composerInput = ComposerInput()
 
-    private var hasModel: Bool { workspace.state?.config != nil }
-    private var canSend: Bool { !dictating && conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) }
+    private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
+    private var canSend: Bool {
+        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !textCards.isEmpty)
+        return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID)
+    }
     private var bot: Bot? { workspace.bot(botID) }
     /// The assistant's own model; empty while it follows the default.
     private var chatModel: String { bot?.selectedModel ?? "" }
     private var mode: ApprovalMode { bot?.approvalMode ?? .full }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
     private var showStop: Bool {
-        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty
+        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && textCards.isEmpty
     }
     private var allCancelling: Bool { !tasks.isEmpty && tasks.allSatisfy { $0.status == "cancelling" } }
+    private enum SendState: Equatable { case idle, ready, sending, stop }
+
+    private var sendState: SendState {
+        if showStop { return .stop }
+        if conversation.isSending { return .sending }
+        return canSend ? .ready : .idle
+    }
+
+    private var menuTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .opacity
+            .combined(with: .scale(scale: 0.97, anchor: .bottomLeading))
+            .combined(with: .offset(y: 6))
+    }
+
     private var errorText: String? { conversation.sendError ?? actionError }
 
     /// The `@fragment` at the end of the draft (`(?:^|\s)@([^\s@]*)$`).
@@ -74,36 +97,65 @@ struct ComposerView: View {
                     if case .acceptedSyncFailed = conversation.sendStatus {
                         Button("重新同步") { Task { await workspace.refresh() } }
                             .font(.footnote.weight(.medium))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Theme.primary)
+                            .chatPress()
+                            .foregroundStyle(Theme.brandInk)
                     } else if conversation.sendStatus != nil && canSend {
                         Button("重试") { Task { await send() } }
                             .font(.footnote.weight(.medium))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Theme.primary)
+                            .chatPress()
+                            .foregroundStyle(Theme.brandInk)
                     }
                 }
             }
             if !mentionCandidates.isEmpty { mentionList }
             if let job = conversation.replyJob { replyBar(job) }
             if let quote { quoteBar(quote) }
-            if menu == .add { addMenu.transition(.opacity) }
-            if menu == .permissions { permissionMenu.frame(maxWidth: .infinity, alignment: .leading).transition(.opacity) }
+            if menu == .add { addMenu.transition(menuTransition) }
+            if menu == .permissions { permissionMenu.frame(maxWidth: .infinity, alignment: .leading).transition(menuTransition) }
             VStack(spacing: 4) {
+                if !textCards.isEmpty {
+                    PastedTextCardStrip(
+                        cards: textCards,
+                        surface: .chat,
+                        selectedID: previewingPastedCard?.id,
+                        disabled: conversation.isSending,
+                        onPreview: { previewingPastedCard = $0 },
+                        onShowInInput: { card in
+                            suppressPasteDetect = true
+                            conversation.draft = PastedTextCard.appendToDraft(conversation.draft, cardText: card.text)
+                            textCards.removeAll { $0.id == card.id }
+                            if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                            composerFocused = true
+                        },
+                        onRemove: { card in
+                            textCards.removeAll { $0.id == card.id }
+                            if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                        }
+                    )
+                    .padding(.horizontal, 4).padding(.top, 2)
+                }
                 if !conversation.attachments.isEmpty {
                     attachmentChips.padding(.horizontal, 4).padding(.top, 2)
                 }
                 DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                     VStack(spacing: 0) {
-                        TextField(conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…", text: $conversation.draft, axis: .vertical)
-                            .focused($composerFocused)
-                            .lineLimit(2...6)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 14))
-                            .frame(minHeight: 34, alignment: .topLeading)
-                            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
+                        ChatComposerField(
+                            prompt: conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…",
+                            text: $conversation.draft, focus: $composerFocused, input: composerInput
+                        )
                             .accessibilityLabel("发送给 Agent 的消息")
-                            .onChange(of: conversation.draft) { showMentionsDismissed = false; menu = nil }
+                            .onChange(of: conversation.draft) { oldText, newText in
+                                showMentionsDismissed = false
+                                menu = nil
+                                if suppressPasteDetect {
+                                    suppressPasteDetect = false
+                                } else if lastDraftBotID == botID, !dictating, !(composerFocused && composerInput.composing),
+                                          let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
+                                    suppressPasteDetect = true
+                                    conversation.draft = oldText
+                                    textCards.append(PastedTextCard(text: pasted))
+                                }
+                            }
                             .dictationHoldField(
                                 controller: dictation,
                                 client: workspace.client,
@@ -112,60 +164,54 @@ struct ComposerView: View {
                                 disabled: workspace.connection != .connected || conversation.isSending,
                                 onTapToType: { composerFocused = true },
                                 onSend: { Task { await send() } },
+                                onInsert: { suppressPasteDetect = true },
                                 onError: { actionError = $0 }
                             )
-                        HStack(spacing: 8) {
+                        HStack(spacing: 2) {
                             Button { toggle(.add) } label: {
-                                ComposerAddIcon()
+                                Image(systemName: "plus")
+                                    .font(.system(size: 17, weight: .medium))
                                     .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                                    .background(menu == .add ? Theme.wash : .clear, in: Circle())
+                                    .frame(width: 34, height: 34)
+                                    .background(
+                                        menu == .add ? Theme.wash : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .chatPress(.icon)
                             .disabled(conversation.isSending || conversation.isUploadingAttachments)
                             .accessibilityLabel("添加文件或指令")
-                            Spacer(minLength: 8)
+
                             Button { menu = nil; showModels = true } label: {
-                                ComposerModelLabel(workspace: workspace, bot: bot)
+                                modelTriggerLabel
                             }
-                            .buttonStyle(.plain).disabled(bot == nil || conversation.isSending)
+                            .chatPress()
+                            .disabled(bot == nil || conversation.isSending)
+
+                            Spacer(minLength: 4)
+
                             ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                                .fixedSize()
                             DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                             disabled: workspace.connection != .connected || conversation.isSending,
-                                            onSend: { Task { await send() } }) { actionError = $0 }
+                                            onSend: { Task { await send() } },
+                                            onInsert: { suppressPasteDetect = true }) { actionError = $0 }
                                 .id([botID, conversation.replyJob?.id ?? ""])
-                            // While the agent works and nothing is typed, the send key stops it (web composer).
-                            if showStop {
-                                Button { Task { await stopAll() } } label: {
-                                    Image(systemName: "stop.circle.fill").font(.system(size: 26))
-                                        .frame(width: 36, height: 36)
-                                        .foregroundStyle(Theme.nexAgentInk)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(stopping || allCancelling || workspace.connection == .resyncing)
-                                .accessibilityLabel("停止任务")
-                            } else {
-                                Button { Task { await send() } } label: {
-                                    Group {
-                                        if conversation.isSending { ProgressView() }
-                                        else { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
-                                    }
-                                    .frame(width: 36, height: 36)
-                                    .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
-                                }
-                                .buttonStyle(.plain).disabled(!canSend)
-                                .accessibilityLabel("发送消息")
-                            }
+                                .fixedSize()
+
+                            sendActionButton
                         }
-                        .padding(.horizontal, 10).padding(.bottom, 8)
+                        .padding(.horizontal, 5).padding(.bottom, 3)
                     }
                 }
             }
-            .messageComposerSurface(focused: composerFocused, dictation: dictation)
+            .iosToneComposerSurface(focused: composerFocused, dictation: dictation)
             .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
-            .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID)))
+            .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID), hidden: hideCompanions))
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
-        .animation(.easeOut(duration: 0.12), value: menu)
+        .animation(IOSToneMotion.animation(IOSToneMotion.overlay, reduceMotion: reduceMotion), value: menu)
         .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { Task { await addFiles(urls) } }
             else if case .failure(let error) = result { actionError = coreMessage(error) }
@@ -177,14 +223,76 @@ struct ComposerView: View {
             Task { await addPhotos(items) }
         }
         .sheet(isPresented: $showSkills) {
-            ChatSkillPicker(load: { try await workspace.skills() }) { conversation.draft = $0.adding(to: conversation.draft) }
+            ChatSkillPicker(load: { try await workspace.skills() }) {
+                suppressPasteDetect = true
+                conversation.draft = $0.adding(to: conversation.draft)
+            }
+        }
+        .sheet(isPresented: $showRoutine) {
+            NavigationStack {
+                VStack(alignment: .leading, spacing: 0) {
+                    RoutineSentenceView(workspace: workspace, botID: botID) { showRoutine = false }
+                    Spacer(minLength: 0)
+                }
+                .background(Theme.canvas)
+                .navigationTitle("定时任务")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showRoutine = false }
+                    }
+                }
+            }
+            .presentationDetents([.height(280), .medium])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(IOSToneRadius.xl)
+        }
+        .sheet(item: $previewingPastedCard) { card in
+            PastedTextPreviewPane(
+                card: card,
+                surface: .chat,
+                onShowInInput: {
+                    suppressPasteDetect = true
+                    conversation.draft = PastedTextCard.appendToDraft(conversation.draft, cardText: card.text)
+                    textCards.removeAll { $0.id == card.id }
+                    previewingPastedCard = nil
+                    composerFocused = true
+                },
+                onClose: { previewingPastedCard = nil }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(IOSToneRadius.xl)
+        }
+        .onChange(of: nav.composerFocusBotID == botID, initial: true) { _, requested in
+            if requested {
+                nav.composerFocusBotID = nil
+                composerFocused = true
+            }
+        }
+        .onAppear {
+            lastDraftBotID = botID
+            textCards = IOSPastedTextDrafts.cards[botID] ?? []
+        }
+        .onChange(of: botID) { _, next in
+            lastDraftBotID = next
+            textCards = IOSPastedTextDrafts.cards[next] ?? []
+            previewingPastedCard = nil
+        }
+        .onChange(of: textCards) { _, value in
+            IOSPastedTextDrafts.cards[botID] = value.isEmpty ? nil : value
         }
         .sheet(isPresented: $showModels) {
             ChatModelSheet(workspace: workspace, botID: botID, onError: { actionError = $0 }, composer: true)
                 .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+                .presentationCornerRadius(IOSToneRadius.xl)
         }
         .sheet(isPresented: $showPolicy) { PolicyEditorSheet(workspace: workspace, botID: botID) }
-        .sheet(item: $exportFile) { file in ShareSheet(url: file.url).presentationDetents([.medium, .large]) }
+        .sheet(item: $exportFile) { file in
+            ShareSheet(url: file.url)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(IOSToneRadius.xl)
+        }
         .fullScreenCover(item: $draftImage) { preview in NativeImageViewer(preview: preview) }
         .fullScreenCover(item: $draftVideo) { preview in ChatVideoViewer(preview: preview) { draftVideo = nil } }
         .debugCommand { command, arg in
@@ -207,6 +315,73 @@ struct ComposerView: View {
 
     // MARK: Parts
 
+    private var modelTriggerLabel: some View {
+        let choice = bot.flatMap { workspace.agentModelChoice($0.id) }
+        let connection = workspace.state?.connections.first { $0.id == choice?.connectionID }
+        let model = (choice?.model.isEmpty == false ? choice?.model : connection?.defaultModel) ?? workspace.state?.config?.defaultModel ?? ""
+        let name = model.isEmpty ? "未连接模型" : (connection?.displayName(model) ?? model)
+        let effort = ReasoningLevel.chatLevel(choice?.reasoning).label
+        return HStack(spacing: 4) {
+            Text(name)
+                .font(Theme.font(13, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Theme.muted)
+        }
+        .foregroundStyle(Theme.foreground.opacity(model.isEmpty ? 0.55 : 0.84))
+        .padding(.horizontal, 8)
+        .frame(height: 34)
+        .frame(maxWidth: 168, alignment: .leading)
+        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+        .accessibilityLabel("选择模型")
+        .accessibilityValue(model.isEmpty ? name : "\(name) · \(effort)")
+    }
+
+    /// Three-state Tone send button: idle (muted gray), ready (ink), running (stop square).
+    @ViewBuilder private var sendActionButton: some View {
+        let shape = Circle()
+        let isStop = sendState == .stop
+        let isActive = sendState != .idle
+        let stopDisabled = stopping || allCancelling || workspace.connection == .resyncing
+        Button {
+            if isStop {
+                Task { await stopAll() }
+            } else {
+                Task { await send() }
+            }
+        } label: {
+            ZStack {
+                switch sendState {
+                case .stop:
+                    if stopping || allCancelling {
+                        ProgressView().controlSize(.small).tint(Theme.onInk)
+                    } else {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(Theme.onInk)
+                            .frame(width: 11, height: 11)
+                    }
+                case .sending:
+                    ProgressView().controlSize(.small).tint(Theme.onInk)
+                case .ready, .idle:
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isActive ? Theme.onInk : Theme.muted)
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(isActive ? Theme.ink : Theme.secondary, in: shape)
+            .contentShape(shape)
+        }
+        .chatPress(.icon)
+        .disabled(isStop ? stopDisabled : !canSend)
+        .opacity(isStop && stopDisabled ? 0.55 : 1)
+        .animation(IOSToneMotion.animation(IOSToneMotion.standard, reduceMotion: reduceMotion), value: sendState)
+        .accessibilityLabel(isStop ? "停止任务" : "发送消息")
+        .fixedSize()
+    }
+
 
     /// 回复后台任务: the next send goes to that job, not to the main chat.
     private func replyBar(_ job: JobReplyTarget) -> some View {
@@ -215,10 +390,10 @@ struct ComposerView: View {
             Text("回复后台任务：\(job.title)").font(.caption.weight(.semibold)).foregroundStyle(Theme.identityAccent).lineLimit(1)
             Spacer(minLength: 4)
             Button { conversation.replyJob = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
-                .buttonStyle(.plain).accessibilityLabel("取消回复")
+                .chatPress(.icon).accessibilityLabel("取消回复")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .iosToneInset(radius: IOSToneRadius.md)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -231,10 +406,10 @@ struct ComposerView: View {
             }
             Spacer(minLength: 4)
             Button { self.quote = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
-                .buttonStyle(.plain).accessibilityLabel("取消引用")
+                .chatPress(.icon).accessibilityLabel("取消引用")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .iosToneInset(radius: IOSToneRadius.md)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -252,10 +427,11 @@ struct ComposerView: View {
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .chatPress(.row)
             }
         }
-        .cardStyle(radius: 12)
+        .iosToneFloatingSurface(radius: IOSToneRadius.lg)
+        .transition(menuTransition)
         .accessibilityElement(children: .contain).accessibilityLabel("提及同伴 Agent")
     }
 
@@ -277,7 +453,7 @@ struct ComposerView: View {
             .padding(.horizontal, 12).padding(.vertical, 11)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .chatPress(.row)
         .disabled(disabled)
         .opacity(disabled ? 0.4 : 1)
     }
@@ -291,13 +467,14 @@ struct ComposerView: View {
             pasteRow
             heading("指令")
             menuRow("book", "技能", disabled: bot == nil) { menu = nil; showSkills = true }
+            menuRow("alarm", "定时任务", "routine", disabled: bot == nil) { menu = nil; showRoutine = true }
             menuRow("cpu", "模型", "model", disabled: bot == nil || conversation.isSending) { menu = nil; showModels = true }
             menuRow(mode == .full ? "exclamationmark.shield" : "checkmark.shield", "权限", "permission", value: mode.title, disabled: bot == nil) { menu = .permissions }
             menuRow("plus.bubble", "新话题", "topic", disabled: conversation.messages.isEmpty || bot == nil) { menu = nil; Task { await startNewTopic() } }
             menuRow("square.and.arrow.down", "导出对话", "export", value: exporting ? "导出中…" : "Markdown", disabled: conversation.messages.isEmpty || exporting) { menu = nil; Task { await export() } }
         }
         .padding(.bottom, 4)
-        .cardStyle(radius: 16)
+        .iosToneFloatingSurface(radius: IOSToneRadius.lg)
         .accessibilityElement(children: .contain).accessibilityLabel("添加与指令")
     }
 
@@ -353,16 +530,16 @@ struct ComposerView: View {
                     }
                     .foregroundStyle(Theme.foreground)
                     .padding(.horizontal, 12).padding(.vertical, 11)
-                    .background(option == mode ? Theme.secondary : .clear)
+                    .background(option == mode ? Theme.wash : Color.clear)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .chatPress(.row)
                 .accessibilityLabel(option.title).accessibilityAddTraits(option == mode ? .isSelected : [])
             }
             let rules = workspace.approvalRules(botID: conversation.botID)
             menuRow("shield", "工具权限", "", disabled: bot == nil) { menu = nil; showPolicy = true }
             if !rules.isEmpty {
-                Divider()
+                Divider().overlay(Theme.hairline)
                 heading("始终允许")
                 ScrollView {
                     VStack(spacing: 12) {
@@ -379,8 +556,8 @@ struct ComposerView: View {
             }
         }
         .frame(maxWidth: 300)
-        .cardStyle(radius: 16)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
+        .iosToneFloatingSurface(radius: IOSToneRadius.lg)
         .accessibilityElement(children: .contain).accessibilityLabel("选择操作权限")
     }
 
@@ -414,13 +591,29 @@ struct ComposerView: View {
                     if file.canRetry {
                         Task { await conversation.retryAttachment(file) }
                     } else {
-                        draftImage = ImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) }
+                        let imageDrafts = conversation.attachments.filter { !$0.isVideo && $0.preview != nil }
+                        let items: [ImagePreviewItem] = imageDrafts.compactMap { draft in
+                            guard let bytes = draft.preview, let uiImage = UIImage(data: bytes) else { return nil }
+                            return ImagePreviewItem(
+                                id: draft.id,
+                                initialImage: uiImage,
+                                initialAnimationData: bytes,
+                                copyData: { bytes },
+                                onDelete: { conversation.removeAttachment(draft) }
+                            )
+                        }
+                        let idx = items.firstIndex { $0.id == file.id } ?? 0
+                        if !items.isEmpty {
+                            draftImage = ImagePreview(items: items, initialIndex: idx)
+                        } else {
+                            draftImage = ImagePreview(image: image, animationData: preview, onDelete: { conversation.removeAttachment(file) })
+                        }
                     }
                 } label: {
                     ChatAnimatedImage(still: Image(uiImage: image), data: preview, contentMode: .fit, maxPixels: 192)
-                        .frame(width: 96, height: 96).background(Theme.secondary)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.border))
+                        .frame(width: 96, height: 96).background(Theme.inset)
+                        .clipShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous).strokeBorder(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.hairline, lineWidth: 0.5))
                         .overlay {
                             if file.isUploading { ProgressView().controlSize(.small) }
                             else if file.errorMessage != nil {
@@ -430,20 +623,21 @@ struct ComposerView: View {
                                     if file.canRetry { Text("重试").font(.caption2.weight(.semibold)).foregroundStyle(.white) }
                                 }
                                 .padding(8)
-                                .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous))
                             }
                         }
                 }
-                .buttonStyle(.plain)
+                .chatPress()
                 .accessibilityLabel(file.canRetry ? "重试上传 \(file.name)" : "查看图片 \(file.name)")
             } else { ComposerImagePlaceholder(uploading: file.isUploading) }
             Button { conversation.removeAttachment(file) } label: {
-                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white).frame(width: 26, height: 26)
-                    .background(Color(white: 0.13), in: Circle())
+                    .background(Color.black.opacity(0.75), in: Circle())
                     .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2))
+                    .frame(width: 44, height: 44, alignment: .topTrailing)
             }
-            .buttonStyle(.plain).disabled(conversation.isSending).offset(x: 5, y: -5)
+            .chatPress(.icon).disabled(conversation.isSending).offset(x: 5, y: -5)
             .accessibilityLabel("移除 \(file.name)")
         }.padding(5)
     }
@@ -474,12 +668,11 @@ struct ComposerView: View {
             Button { conversation.removeAttachment(file) } label: {
                 Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain).disabled(conversation.isSending)
+            .chatPress(.icon).disabled(conversation.isSending)
             .accessibilityLabel("移除 \(file.name)")
         }
         .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 4)
-        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(file.errorMessage != nil ? Theme.danger.opacity(0.6) : .clear))
+        .iosToneInset(radius: IOSToneRadius.md, stroke: file.errorMessage != nil ? Theme.danger.opacity(0.6) : nil)
     }
 
     // MARK: Actions
@@ -568,14 +761,29 @@ struct ComposerView: View {
 
     private func send() async {
         guard canSend else { return }
+        submitting = true
+        defer { submitting = false }
         let keepKeyboard = composerFocused
         menu = nil; actionError = nil
         let submittedDraft = conversation.draft
-        let hasText = !submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let submittedCards = textCards
+        let combined = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
+        let hasText = !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let replying = conversation.replyJob != nil
-        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + submittedDraft : ""
-        if await conversation.send(text: text) {
-            if conversation.draft == submittedDraft { conversation.draft = "" }
+        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + combined : ""
+        let preserveWS = !submittedCards.isEmpty
+        if await conversation.send(text: text, preserveWhitespace: preserveWS) {
+            if conversation.draft == submittedDraft {
+                suppressPasteDetect = true
+                conversation.draft = ""
+            }
+            if !submittedCards.isEmpty {
+                let sentIds = Set(submittedCards.map(\.id))
+                textCards.removeAll { sentIds.contains($0.id) }
+                if let previewId = previewingPastedCard?.id, sentIds.contains(previewId) {
+                    previewingPastedCard = nil
+                }
+            }
             if !replying { quote = nil }
         }
         if keepKeyboard { composerFocused = true }
@@ -619,8 +827,8 @@ private struct IOSComposerVideoTile: View {
                     }
                 }
                 .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.border))
+                .clipShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous).strokeBorder(file.errorMessage != nil ? Theme.danger.opacity(0.6) : Theme.hairline, lineWidth: 0.5))
                 .overlay {
                     if file.isUploading {
                         ProgressView().controlSize(.small)
@@ -631,20 +839,21 @@ private struct IOSComposerVideoTile: View {
                             if file.canRetry { Text("重试").font(.caption2.weight(.semibold)).foregroundStyle(.white) }
                         }
                         .padding(8)
-                        .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous))
                     }
                 }
             }
-            .buttonStyle(.plain)
+            .chatPress()
             .accessibilityLabel(file.canRetry ? "重试上传 \(file.name)" : "预览视频 \(file.name)")
 
             Button { conversation.removeAttachment(file) } label: {
-                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white).frame(width: 26, height: 26)
-                    .background(Color(white: 0.13), in: Circle())
+                    .background(Color.black.opacity(0.75), in: Circle())
                     .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2))
+                    .frame(width: 44, height: 44, alignment: .topTrailing)
             }
-            .buttonStyle(.plain).disabled(conversation.isSending).offset(x: 5, y: -5)
+            .chatPress(.icon).disabled(conversation.isSending).offset(x: 5, y: -5)
             .accessibilityLabel("移除 \(file.name)")
         }
         .padding(5)
@@ -658,18 +867,19 @@ private struct IOSComposerVideoTile: View {
 
 private struct ComposerImagePlaceholder: View {
     let uploading: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(Theme.secondary)
+        RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+            .fill(Theme.inset)
             .frame(width: 96, height: 96)
             .overlay {
                 if uploading { ProgressView().controlSize(.small) }
                 else { Image(systemName: "photo").font(.system(size: 16)).foregroundStyle(Theme.muted) }
             }
-            .opacity(uploading && pulse ? 0.45 : 1)
-            .animation(uploading ? .easeInOut(duration: 1.05).repeatForever(autoreverses: true) : nil, value: pulse)
-            .onAppear { if uploading { pulse = true } }
+            .opacity(uploading && pulse && !reduceMotion ? 0.45 : 1)
+            .animation(uploading && !reduceMotion ? .easeInOut(duration: 1.05).repeatForever(autoreverses: true) : nil, value: pulse)
+            .onAppear { if uploading && !reduceMotion { pulse = true } }
     }
 }

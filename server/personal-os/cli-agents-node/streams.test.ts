@@ -29,6 +29,19 @@ const open = (streams: TermStreams, sid = 1, extra: Partial<{ observe: boolean; 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("TermStreams", () => {
+  it("counts a pending writable attachment but allows observers during regeneration", async () => {
+    const { streams } = make();
+    await open(streams, 1, { observe: true });
+    expect(streams.hasWriter("t-1")).toBe(false);
+    const attaching = open(streams, 2);
+    expect(streams.hasWriter("t-1")).toBe(true);
+    await attaching;
+    expect(streams.hasWriter("t-1")).toBe(true);
+    expect(streams.hasWriter("t-2")).toBe(false);
+    streams.close(2);
+    expect(streams.hasWriter("t-1")).toBe(false);
+  });
+
   it("opens a stream, coalesces output into frames and relays input and credit", async () => {
     const { streams, sent, frames, attached } = make();
     await open(streams);

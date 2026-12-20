@@ -252,7 +252,7 @@ private struct KeyCapLabel: View {
                     .padding(.horizontal, 7)
             }
         }
-        .foregroundStyle(state == .locked ? SwiftUI.Color.white : state == .off ? SwiftUI.Color.primary : Theme.nexAgentAccent)
+        .foregroundStyle(state == .locked ? Theme.onInk : state == .off ? SwiftUI.Color.primary : Theme.nexAgentAccent)
         .frame(minWidth: 32, minHeight: 32)
         .background(
             state == .locked ? Theme.nexAgentSolid : state == .off ? SwiftUI.Color.clear : Theme.nexAgentAccent.opacity(0.16),
@@ -263,7 +263,7 @@ private struct KeyCapLabel: View {
         )
         .overlay(alignment: .bottom) {
             if state == .locked {
-                Capsule().fill(SwiftUI.Color.white).frame(width: 10, height: 2).padding(.bottom, 3)
+                Capsule().fill(Theme.onInk).frame(width: 10, height: 2).padding(.bottom, 3)
             }
         }
         .scaleEffect(state == .held ? 0.94 : 1)
@@ -387,7 +387,7 @@ private struct CliTermDirectionPad: View {
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(prominent ? SwiftUI.Color.white : SwiftUI.Color.primary)
+                .foregroundStyle(prominent ? Theme.onInk : SwiftUI.Color.primary)
                 .frame(width: size, height: size)
                 .background(prominent ? Theme.nexAgentSolid : Theme.wash, in: Circle())
         }

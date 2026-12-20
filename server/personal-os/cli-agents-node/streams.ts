@@ -100,7 +100,11 @@ export function hcErrorCode(error: unknown): CliErrorCode {
 
 export class TermStreams {
   private readonly entries = new Map<number, Entry>();
-  private readonly opening = new Set<number>();
+  private readonly opening = new Map<number, string | null>();
+
+  hasWriter(address: string): boolean {
+    return [...this.opening.values()].includes(address) || [...this.entries.values()].some(entry => entry.address === address && !entry.observe);
+  }
   private blocked: "paused" | "disabled" | null = null;
 
   constructor(private readonly options: TermStreamsOptions) {}
@@ -130,7 +134,7 @@ export class TermStreams {
     if (this.entries.has(sid) || this.opening.has(sid)) return fail("invalid");
     if (!request.address) return fail("not_in_terminal");
     if (this.entries.size + this.opening.size >= (this.options.maxStreams ?? MAX_STREAMS)) return fail("busy");
-    this.opening.add(sid);
+    this.opening.set(sid, request.observe ? null : request.address);
     let stream: TermStream;
     try {
       const size = clampTermSize(request.cols, request.rows);

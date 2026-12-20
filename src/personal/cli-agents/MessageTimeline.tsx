@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type TouchEvent } from "react";
-import { isInterruptRecord, summarizeUserMessage, unwrapPastedContent, type CliSessionKey } from "../../../shared/cli-agents";
+import { isInterruptRecord, summarizeUserMessage, unwrapPastedContent, type CliItem, type CliSessionKey } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { parseTeamCard } from "./team";
 import type { Block } from "./transcript";
@@ -29,17 +29,27 @@ export function stripTimelineMarkdown(raw: string, maxChars: number): string {
   return cleaned.slice(0, maxChars - 1).trimEnd() + "…";
 }
 
+const timelineQuestionCache = new WeakMap<Extract<CliItem, { kind: "user" }>, string | null>();
+
 /** Extracts user-only message anchors (skipping interrupts and internal team cards). */
 export function extractTimelineTurns(blocks: readonly Block[]): TimelineTurn[] {
   const turns: TimelineTurn[] = [];
   for (const block of blocks) {
     if (block.kind !== "user") continue;
-    if (isInterruptRecord(block.item.text) || parseTeamCard(block.item.text)) continue;
-    const unwrapped = unwrapPastedContent(block.item.text);
-    const media = parseMessageMedia(unwrapped, true);
-    const rawQuestion = summarizeUserMessage(media.images.length ? media.text : unwrapped);
-    const question = stripTimelineMarkdown(rawQuestion, 140)
-      || (media.images.length || (block.item.images?.length ?? 0) > 0 ? "图片消息" : "消息");
+    let question = timelineQuestionCache.get(block.item);
+    if (question === undefined) {
+      if (isInterruptRecord(block.item.text) || parseTeamCard(block.item.text)) {
+        question = null;
+      } else {
+        const unwrapped = unwrapPastedContent(block.item.text);
+        const media = parseMessageMedia(unwrapped, true);
+        const rawQuestion = summarizeUserMessage(media.images.length ? media.text : unwrapped);
+        question = stripTimelineMarkdown(rawQuestion, 140)
+          || (media.images.length || (block.item.images?.length ?? 0) > 0 ? "图片消息" : "消息");
+      }
+      timelineQuestionCache.set(block.item, question);
+    }
+    if (question === null) continue;
     turns.push({
       id: block.id,
       index: turns.length + 1,
@@ -66,6 +76,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   const [scrubbing, setScrubbing] = useState(false);
   const railRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const dotNodesRef = useRef(new Map<string, HTMLButtonElement>());
   const closeTimer = useRef<number | null>(null);
   const scrubTargetRef = useRef<string | null>(null);
 
@@ -82,16 +93,13 @@ export const MessageTimeline = memo(function MessageTimeline({
   useEffect(() => {
     const list = listRef.current;
     if (!activeTurnId || !list || list.scrollHeight <= list.clientHeight + 1) return;
-    for (const el of list.querySelectorAll<HTMLElement>("[data-timeline-dot]")) {
-      if (el.dataset.timelineDot === activeTurnId) {
-        const top = el.offsetTop;
-        const bottom = top + el.offsetHeight;
-        if (top < list.scrollTop) list.scrollTop = top;
-        else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
-        break;
-      }
-    }
-  }, [activeTurnId]);
+    const el = dotNodesRef.current.get(activeTurnId);
+    if (!el || !el.isConnected) return;
+    const top = el.offsetTop;
+    const bottom = top + el.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+  }, [activeTurnId, turns]);
 
   const effectiveActiveId = activeTurnId ?? turns.at(-1)?.id ?? null;
   const previewTurn = useMemo(
@@ -139,18 +147,28 @@ export const MessageTimeline = memo(function MessageTimeline({
   };
 
   const dotAtClientY = (clientY: number): { id: string; el: HTMLElement } | null => {
-    const list = listRef.current;
-    if (!list) return null;
-    let best: { id: string; el: HTMLElement; dist: number } | null = null;
-    for (const el of list.querySelectorAll<HTMLElement>("[data-timeline-dot]")) {
-      const id = el.dataset.timelineDot;
-      if (!id) continue;
-      const rect = el.getBoundingClientRect();
-      const center = rect.top + rect.height / 2;
-      const dist = Math.abs(clientY - center);
-      if (!best || dist < best.dist) best = { id, el, dist };
+    const nodes = dotNodesRef.current;
+    const entries: Array<{ id: string; el: HTMLElement }> = [];
+    for (const turn of turns) {
+      const el = nodes.get(turn.id);
+      if (el?.isConnected) entries.push({ id: turn.id, el });
     }
-    return best ? { id: best.id, el: best.el } : null;
+    if (!entries.length) return null;
+    const centerAt = (index: number) => {
+      const rect = entries[index]!.el.getBoundingClientRect();
+      return rect.top + rect.height / 2;
+    };
+    let lo = 0;
+    let hi = entries.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (centerAt(mid) < clientY) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && Math.abs(clientY - centerAt(lo - 1)) <= Math.abs(clientY - centerAt(lo))) {
+      return entries[lo - 1]!;
+    }
+    return entries[lo]!;
   };
 
   const handleTouchStart = (event: TouchEvent<HTMLDivElement>) => {
@@ -208,6 +226,10 @@ export const MessageTimeline = memo(function MessageTimeline({
           return (
             <button
               key={turn.id}
+              ref={(el) => {
+                if (el) dotNodesRef.current.set(turn.id, el);
+                else dotNodesRef.current.delete(turn.id);
+              }}
               type="button"
               className="na-timeline-dot-btn"
               data-timeline-dot={turn.id}

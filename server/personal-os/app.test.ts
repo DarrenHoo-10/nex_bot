@@ -10,9 +10,10 @@ import { startFakeModel, type FakeModel } from "../runtime/pi/p0/fake-model.ts";
 import { hash, id } from "./store.ts";
 import { nextDaily } from "./routines.ts";
 import { evaluateTool } from "./policy.ts";
-import { listSkills, readBotSkill, skillRead } from "./skills.ts";
+import { changeSkill, listSkills, readBotSkill, skillRead } from "./skills.ts";
 import { createClientNode } from "./client-node.ts";
 import { pruneCoreCalls, pruneNodeCalls, retentionKey } from "./call-retention.ts";
+import { ClientSync } from "./sync.ts";
 function pdfFixture(content: string) {
   const stream = `BT /F1 12 Tf 60 750 Td (${content}) Tj ET`;
   const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`];
@@ -103,9 +104,13 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(store.get("SELECT result_json FROM device_call_receipts WHERE id=?",call.id)?.result_json).toBe(call.result_json);
     const base = Math.max(Number(local.result_acknowledged_at),Number(store.get("SELECT ended_at FROM tasks WHERE id=?",taskId)!.ended_at));
     const day = 86_400_000;
-    pruneCoreCalls(store,base+6*day);
+    const sync = new ClientSync(store);
+    const before = sync.snapshot();
+    expect(sync.pruneCalls(base+6*day)).toBe(false);
+    expect(sync.snapshot().callRetention).toBeUndefined();
     expect(store.get("SELECT retention_stage FROM tool_calls WHERE id=?",call.id)?.retention_stage).toBe(0);
-    pruneCoreCalls(store,base+7*day);
+    expect(sync.pruneCalls(base+7*day)).toBe(true);
+    expect(sync.event(before.cursor).callRetention).toEqual({ since: before.privacyEpoch, tasks: [taskId] });
     expect(store.get("SELECT * FROM tool_calls WHERE id=?",call.id)).toMatchObject({ retention_stage: 1, arguments_json: "{}",canonical_envelope: "{}",status: "succeeded",tool_name: "device.info" });
     expect(store.get("SELECT result_json FROM device_call_receipts WHERE id=?",call.id)?.result_json).not.toBe(call.result_json);
     // An unacknowledged executor must keep the original bytes regardless of age.
@@ -117,7 +122,10 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(journal.prepare("SELECT 1 FROM node_calls WHERE call_id=?").get(call.id)).toBeUndefined();
     expect(journal.prepare("SELECT capability FROM node_call_summaries WHERE call_id=?").get(call.id)?.capability).toBe("device.info");
     pruneNodeCalls(journal,base+30*day);
-    pruneCoreCalls(store,base+30*day);
+    expect(sync.pruneCalls(base+30*day)).toBe(true);
+    expect(sync.snapshot().callRetention?.since).toBe(before.privacyEpoch);
+    store.run("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1");
+    expect(sync.snapshot().callRetention).toBeUndefined();
     expect(journal.prepare("SELECT 1 FROM node_call_summaries WHERE call_id=?").get(call.id)).toBeUndefined();
     expect(store.get("SELECT 1 FROM tool_calls WHERE id=? AND retention_stage<2",call.id)).toBeUndefined();
     expect(store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",retentionKey("proposal",call.runtime_session_id,call.assistant_entry_id,call.provider_tool_call_id))).toBeTruthy();
@@ -266,6 +274,68 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(reopened.store.get("SELECT status FROM tool_calls WHERE id=?", old.tool_call_id)?.status).toBe("awaiting_approval");
     expect(reopened.node.journal.prepare("SELECT COUNT(*) n FROM node_calls WHERE capability='device.computer'").get()?.n).toBe(0);
   }, 60_000);
+  it("discusses a tool without executing it, preserves the rejection for replay and audits only the accepted decision", async () => {
+    const { app, fake, bots, token } = await fixture(), botId = String(bots[1].id);
+    const skillId = id();
+    changeSkill(app.store, botId, skillId, { action: "skill.create", title: "合成技能", content: "保留" });
+    app.agents.updateApprovalMode({ id: botId, mode: "standard", version: 1 });
+    fake.scripts.push({ kind: "openai-tool", calls: [{ id: "discuss", name: "broker", args: JSON.stringify({ action: "skill.delete", skillId, expectedVersion: 1 }) }] },
+      { kind: "openai-text", text: "等你回复" });
+    const { taskId } = app.agents.send(botId, "清理技能", id());
+    await wait(() => !!approval(app));
+    const pending = approval(app);
+    const decide = (action: string, allow = false, authenticated = true) => fetch(app.origin + "/api/approvals", {
+      method: "POST", headers: { "Content-Type": "application/json", ...(authenticated ? { Authorization: "Bearer " + token } : {}) },
+      body: JSON.stringify({ id: pending.id, hash: pending.argument_hash, allow, action }),
+    });
+    expect((await decide("discuss", false, false)).status).toBe(401);
+    expect((await decide("discuss", true)).status).toBe(400);
+    expect((await decide("skip")).status).toBe(400);
+    expect(approval(app).id).toBe(pending.id);
+    expect((await decide("discuss")).status).toBe(200);
+    await wait(() => app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded");
+    expect((await decide("discuss")).status).toBe(400);
+    expect(app.store.get("SELECT status FROM approvals WHERE id=?", pending.id)?.status).toBe("rejected");
+    const call = app.store.get("SELECT * FROM tool_calls WHERE id=?", pending.tool_call_id)!;
+    const error = "用户想先讨论，暂不执行，请等待用户的下一条消息。";
+    expect(call.status).toBe("rejected");
+    expect(app.runtime.replayToolResult(call)).toEqual({ error });
+    expect(call.result_hash).toBe(hash(String(call.result_json)));
+    expect(fake.requests.at(-1)?.body).toContain(error);
+    expect(readBotSkill(app.store, botId, skillId).content).toBe("保留");
+    const audits = app.store.all("SELECT details_json FROM audit_records WHERE action='approval.decide' AND entity_id=?", pending.id);
+    expect(audits).toHaveLength(1);
+    expect(JSON.parse(String(audits[0].details_json))).toMatchObject({ action: "discuss", allow: false, remember: false });
+  }, 40_000);
+
+  it.each(["discuss", "skip"] as const)("settles a choice once with %s as the owner's next input", async (askAction) => {
+    const { app, fake, bots, token } = await fixture(), botId = String(bots[1].id);
+    fake.scripts.push({ kind: "openai-tool", calls: [{ id: "choice", name: "broker", args: JSON.stringify({
+      action: "ask.choice", title: "选哪个", fields: [{ label: "甲" }, { label: "乙" }],
+    }) }] }, { kind: "openai-text", text: "等你选择" }, { kind: "openai-text", text: "收到" });
+    const { taskId } = app.agents.send(botId, "给两个选项", id());
+    await wait(() => app.store.get("SELECT status FROM tasks WHERE id=?", taskId)?.status === "succeeded" && !app.runtime.workers.size);
+    const askId = app.store.get("SELECT id FROM tool_calls WHERE task_id=? AND tool_name='ask.choice' AND status='succeeded'", taskId)!.id;
+    const clientId = id();
+    const answer = (extra = {}) => fetch(app.origin + "/api/agents/input", {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify({ botId, askId, askAction, clientId, text: "不会发送此文本", ...extra }),
+    });
+    expect((await answer({ botId: bots[2].id })).status).toBe(400);
+    const response = await answer();
+    expect(response.status).toBe(202);
+    const sent = await response.json() as { taskId: string; messageId: string };
+    expect((await answer()).status).toBe(202);
+    expect((await answer({ clientId: id() })).status).toBe(400);
+    await wait(() => app.store.get("SELECT status FROM tasks WHERE id=?", sent.taskId)?.status === "succeeded");
+    const text = askAction === "discuss" ? "用户想先讨论，暂不执行，请等待用户的下一条消息。" : "用户跳过了本次提问，请按你的最佳判断继续。";
+    expect(app.store.get("SELECT role,content FROM agent_messages WHERE id=?", sent.messageId)).toMatchObject({ role: "user", content: text });
+    expect(fake.requests.at(-1)?.body).toContain(text);
+    const audits = app.store.all("SELECT details_json FROM audit_records WHERE action='ask.decide' AND entity_id=?", askId);
+    expect(audits).toHaveLength(1);
+    expect(JSON.parse(String(audits[0].details_json))).toMatchObject({ action: askAction, messageId: sent.messageId });
+  }, 60_000);
+
   it("manages private skills through the broker across a Core restart", async () => {
     const f = await fixture(), bot = String(f.bots[1].id), peer = String(f.bots[2].id);
     let app = f.app;
@@ -609,7 +679,9 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", task)?.status === "succeeded"); await wait(() => !f.app.runtime.workers.size);
     const link = f.app.store.get("SELECT * FROM a2a_messages")!;
     const old = path.join(f.root, "before-forget.db"); f.app.store.db.exec(`VACUUM INTO '${old.replace(/'/g, "''")}'`);
-    const selector = { documentId: note.documentId }, plan = memory.privacy.preview(sender, selector);
+    // A keyword forget takes the matching answer's task along, and with it the delegated copy (causal closure).
+    const selector = { query: "雪鹭" }, plan = memory.privacy.preview(sender, selector);
+    expect(plan.documents).toContain(note.documentId);
     expect(plan.tasks).toContain(link.child_task_id); expect(plan.bots).toContain(peer);
     memory.forget(sender, selector, plan.revision);
     expect(f.app.agents.search(peer, "雪鹭")).toEqual([]);
@@ -629,6 +701,23 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     expect(restored.store.all("SELECT * FROM memory_forgotten_tasks").length).toBeGreaterThan(1);
     expect(restored.store.all("PRAGMA foreign_key_check")).toEqual([]);
     expect(f.fake.requests).toHaveLength(3);
+  }, 60_000);
+  it("forgets a document from memory only: the conversations that read it stay", async () => {
+    const f = await fixture(), bot = String(f.bots[0].id);
+    const memory = f.app.runtime.memory;
+    const doc = memory.write(bot, { title: "合成清单", content: "青鸾清单放在第三个抽屉" });
+    f.fake.scripts.push({ kind: "openai-text", text: "好的" });
+    const task = sendJob(f.app, bot, "看看清单在哪", "forget-document-only").taskId;
+    await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", task)?.status === "succeeded"); await wait(() => !f.app.runtime.workers.size);
+    memory.consume(task, [String(doc.documentId)]);
+    expect(memory.privacy.preview(bot, { query: "青鸾" }).tasks).toContain(task);
+    const selector = { documentId: doc.documentId }, plan = memory.privacy.preview(bot, selector);
+    expect(plan).toMatchObject({ documents: [doc.documentId], messages: [], tasks: [], bots: [] });
+    expect(memory.forget(bot, selector, plan.revision)).toMatchObject({ status: "completed", documents: 1, messages: 0 });
+    expect(memory.list(bot).some((row) => row.id === doc.documentId)).toBe(false);
+    expect(f.app.store.get("SELECT content FROM memory_content WHERE document_id=?", doc.documentId)?.content).toBe("");
+    expect(f.app.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", task)).toBeUndefined();
+    expect(f.app.store.get("SELECT status FROM memory_forget_rules")?.status).toBe("completed");
   }, 60_000);
   it("starts empty, creates arbitrary Agent instances explicitly and never reseeds after archiving the last one", async () => {
     const f = await fixture();

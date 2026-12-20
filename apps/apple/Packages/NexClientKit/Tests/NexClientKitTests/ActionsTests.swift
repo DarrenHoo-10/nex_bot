@@ -4,7 +4,7 @@ import XCTest
 nonisolated(unsafe) private let fullState: [String: Any] = [
     "sync": syncJSON(),
     "bots": [
-        ["id": "b1", "name": "工作助手", "instructions": "整理信息", "version": 3, "read_seq": 2, "appearance_json": "{\"kind\":\"portrait\",\"id\":\"fox\"}", "appearance_version": 4,
+        ["id": "b1", "name": "工作助手", "instructions": "整理信息", "version": 3, "read_seq": 2, "appearance_json": "{\"kind\":\"plush\",\"id\":\"green\"}", "appearance_version": 4,
          "policy_version": 5, "policy_json": "{\"tools\":[\"memory.search\",\"device.exec\"]}", "expertise_json": "[\"写作\",\"检索\"]", "unread_count": 1],
         ["id": "b2", "name": "研究伙伴", "version": 1, "policy_version": 1, "policy_json": "{\"tools\":[]}", "expertise_json": "[]"],
     ],
@@ -27,8 +27,6 @@ nonisolated(unsafe) private let fullState: [String: Any] = [
     "config": ["id": "default", "provider_id": "openai", "endpoint": "https://api.example.com/v1", "default_model": "m", "configured": true],
     "node": ["status": "ready", "origin": "http://x", "root": "/tmp/r", "exec": true, "computer": false, "computerSupported": false, "deviceId": "d1", "connected": true,
              "unknownCalls": [["call_id": "k1", "capability": "device.exec", "arguments_json": "{\"command\":\"ls\"}", "version": 9]], "hosted": false],
-    "memoryEngine": ["provider": "hindsight", "release": "0.10", "status": "connected", "revision": "rev1", "forgetting": 0, "pending": 2, "failed": 0, "quarantined": 1, "error": NSNull(), "service": "ready"],
-    "memoryPlugin": ["providers": [["id": "hindsight", "name": "Hindsight", "protocol": "HTTP API v1 · 0.10.3"]], "provider": "hindsight", "enabled": true, "endpoint": "https://m.example", "hasToken": true, "restartRequired": true, "status": "ready", "error": NSNull()],
     "directory": [["id": "x"]], "hostDeviceId": "d1", "address": "http://127.0.0.1:1", "dataDir": "/data", "runtime": "Pi 1.0.4", "lanEnabled": true,
     "delegations": [["id": "g1", "call_id": "c", "parent_task_id": "t1", "sender_bot_id": "b1", "receiver_bot_id": "b2", "child_task_id": "t2", "depth": 1, "status": "running"]],
 ]
@@ -125,7 +123,7 @@ final class ActionsTests: XCTestCase {
         let b = s.bots[0]
         XCTAssertEqual([b.version, b.policyVersion, b.appearanceVersion], [3, 5, 4])
         XCTAssertEqual(b.policyTools, ["memory.search", "device.exec"]); XCTAssertEqual(b.expertise, ["写作", "检索"])
-        XCTAssertEqual(b.appearanceJSON, "{\"kind\":\"portrait\",\"id\":\"fox\"}"); XCTAssertEqual(s.bots[1].policyTools, [])
+        XCTAssertEqual(b.appearanceJSON, "{\"kind\":\"plush\",\"id\":\"green\"}"); XCTAssertEqual(s.bots[1].policyTools, [])
         XCTAssertEqual(s.routines.map(\.label), ["每天 09:00 · Asia/Shanghai", "每 30 分钟", "一次性任务"])
         XCTAssertEqual(s.routines[0].version, 7); XCTAssertTrue(s.routines[0].enabled); XCTAssertFalse(s.routines[1].enabled); XCTAssertNil(s.routines[1].nextDueAt)
         XCTAssertEqual(s.occurrences[0].statusText, "已完成"); XCTAssertEqual(s.occurrences(botID: "b1").count, 1)
@@ -141,8 +139,6 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(s.config?.defaultModel, "m"); XCTAssertEqual(s.config?.providerID, "openai")
         XCTAssertEqual(s.node?.unknownCalls.first?.version, 9); XCTAssertEqual(s.node?.root, "/tmp/r"); XCTAssertFalse(s.node?.hosted ?? true)
         XCTAssertEqual(s.node?.summary, "连接状态：ready · 终端可用 · 窗口控制暂不支持")
-        XCTAssertEqual(s.memoryEngine?.footnote, "Hindsight 语义记忆已连接。 2 项待同步。 部分记忆正在清理或更新，旧的派生结果已暂停读取。")
-        XCTAssertEqual(s.memoryPlugin?.statusLabel, "已连接"); XCTAssertEqual(s.memoryPlugin?.providers.first?.protocolName, "HTTP API v1 · 0.10.3"); XCTAssertTrue(s.memoryPlugin?.restartRequired ?? false)
         XCTAssertEqual(s.hostDeviceID, "d1"); XCTAssertEqual(s.address, "http://127.0.0.1:1"); XCTAssertEqual(s.dataDir, "/data"); XCTAssertEqual(s.runtime, "Pi 1.0.4"); XCTAssertTrue(s.lanEnabled)
         XCTAssertEqual(s.directory.count, 1); XCTAssertEqual(s.delegations[0].receiverBotID, "b2")
     }
@@ -151,7 +147,7 @@ final class ActionsTests: XCTestCase {
         let core = StubCore(); core.handle { _ in .json(stateJSON()) }
         let store = makeStore(core); await store.refresh()
         let s = try XCTUnwrap(store.state)
-        XCTAssertNil(s.config); XCTAssertNil(s.node); XCTAssertNil(s.memoryPlugin); XCTAssertTrue(s.connectors.isEmpty); XCTAssertEqual(s.bots[0].version, 1)
+        XCTAssertNil(s.config); XCTAssertNil(s.node); XCTAssertTrue(s.connectors.isEmpty); XCTAssertEqual(s.bots[0].version, 1)
     }
 
     func testPeersAwaitingApproval() {
@@ -180,8 +176,6 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(ToolLabels.label(for: "skill.create"), "创建自定义技能")
         XCTAssertEqual(ToolLabels.phrase(for: "skill.delete"), "正在删除自定义技能")
         XCTAssertEqual(PolicyCatalog.label(for: "device.exec"), "执行设备终端命令")
-        XCTAssertEqual(AvatarCatalog.portraits.count, 20); XCTAssertEqual(Set(AvatarCatalog.portraits.map(\.id)), Set(AgentCatalogIDs.portraits))
-        XCTAssertEqual(AvatarCatalog.companionName(shape: "bean", color: "clay"), "陶红豆荚")
         XCTAssertEqual(MemoryLabels.sourceClass("peer_reported"), "同伴转述"); XCTAssertEqual(MemoryLabels.sourceClass("other"), "other")
     }
 
@@ -205,19 +199,24 @@ final class ActionsTests: XCTestCase {
         let id = try await store.createAgent(name: "新", instructions: "说明")
         XCTAssertEqual(id, "new1"); XCTAssertEqual(core.recorded("/api/bots")[0].json["name"] as? String, "新"); XCTAssertEqual(core.recorded("/api/bots")[0].method, "POST")
         XCTAssertNil(core.recorded("/api/bots")[0].json["appearance"])
-        try await store.createAgent(name: "头像", appearance: .q("white-dragon"))
-        XCTAssertEqual(core.recorded("/api/bots")[1].json["appearance"] as? [String: String], ["kind": "q", "id": "white-dragon"])
+        let created = store.conversation(for: id)
+        XCTAssertTrue(created.isLoaded)
+        XCTAssertTrue(created.messages.isEmpty)
+        XCTAssertNil(created.loadedSync)
+        XCTAssertEqual(core.recorded("/api/bots").count, 1)
+        try await store.createAgent(name: "头像", appearance: .plush(.iris))
+        XCTAssertEqual(core.recorded("/api/bots")[1].json["appearance"] as? [String: String], ["kind": "plush", "id": "iris"])
         try await store.updateIdentity(botID: "b1", name: "改名", instructions: "新说明")
         var j = core.recorded("/api/bots/update")[0].json
         XCTAssertEqual(j["id"] as? String, "b1"); XCTAssertEqual(j["version"] as? Int, 3); XCTAssertEqual(j["name"] as? String, "改名"); XCTAssertNil(j["expertise"])
         try await store.updateIdentity(botID: "b1", name: "n", instructions: "", expertise: ["a"])
         j = core.recorded("/api/bots/update")[1].json; XCTAssertEqual(j["expertise"] as? [String], ["a"])
-        try await store.updateAppearance(botID: "b1", .companion(shape: "bean", color: "clay"))
+        try await store.updateAppearance(botID: "b1", .plush(.petal))
         j = core.recorded("/api/bots/appearance")[0].json
-        XCTAssertEqual(j["version"] as? Int, 4); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "companion", "shape": "bean", "color": "clay"])
-        try await store.updateAppearance(botID: "b2", .portrait("fox"))
+        XCTAssertEqual(j["version"] as? Int, 4); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "plush", "id": "petal"])
+        try await store.updateAppearance(botID: "b2", .plush(.blue))
         j = core.recorded("/api/bots/appearance")[1].json
-        XCTAssertEqual(j["version"] as? Int, 0); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "portrait", "id": "fox"])
+        XCTAssertEqual(j["version"] as? Int, 0); XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "plush", "id": "blue"])
         try await store.updateAppearance(botID: "b2", .custom("avatar_12345678"))
         j = core.recorded("/api/bots/appearance")[2].json
         XCTAssertEqual((j["appearance"] as? [String: String]), ["kind": "custom", "id": "avatar_12345678"])
@@ -362,6 +361,29 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(state.unfinishedTasks(botID: "b1").map(\.id), ["main"])
     }
 
+    func testBackgroundJobArchiveAndUndo() async throws {
+        let (core, store) = await loaded { r in
+            switch r.path {
+            case "/api/jobs/history": .json(["jobs": [["id": "j1", "botId": "b1", "stage": "failed", "taskId": "t1",
+                "version": 3, "canRestore": true, "archivedAt": 19, "endedAt": 19]], "nextOffset": NSNull()])
+            case "/api/jobs/archive", "/api/jobs/restore": .json(["batchId": "batch", "changed": [["id": "j1"]], "skipped": []])
+            default: .json(["ok": true])
+            }
+        }
+        let job = Job(row: ["id": "j1", "botId": "b1", "taskId": "t1", "stage": "failed", "version": 2, "canArchive": true])
+        XCTAssertTrue(job.canArchive)
+        let receipt = try await store.changeJobArchive(botID: "b1", jobs: [job], restore: false)
+        let targets = try XCTUnwrap(core.recorded("/api/jobs/archive").first?.json["targets"] as? [[String: Any]])
+        XCTAssertEqual(targets.first?["version"] as? Int, 2)
+        let page = try await store.jobHistory(botID: "b1", offset: 0)
+        let archived = try XCTUnwrap(page.jobs.first)
+        XCTAssertFalse(archived.isOpen)
+        XCTAssertTrue(archived.canRestore)
+        _ = try await store.changeJobArchive(botID: "b1", jobs: [], restore: true, undoBatch: receipt.batchId)
+        XCTAssertEqual(core.recorded("/api/jobs/restore").first?.json["batchId"] as? String, "batch")
+        XCTAssertTrue(core.recorded("/api/jobs/input").isEmpty)
+    }
+
     func testBackgroundJobCalls() async throws {
         var state = fullState
         state["tasks"] = [["id": "job-task", "bot_id": "b1", "origin": "job", "status": "running", "ended_at": NSNull()]]
@@ -440,8 +462,6 @@ final class ActionsTests: XCTestCase {
             switch r.path {
             case "/api/devices": .json(["deviceId": "d9", "token": "tkn"])
             case "/api/node": .json(["status": "ready", "root": "/x"])
-            case "/api/plugins/memory": .json(["provider": "hindsight", "enabled": true, "restartRequired": true, "providers": [], "status": "connecting"])
-            case "/api/plugins/memory/test": .json(["ok": true, "provider": "hindsight"])
             default: .json(["ok": true])
             }
         }
@@ -456,14 +476,6 @@ final class ActionsTests: XCTestCase {
         var c = core.recorded("/api/config")[0].json; XCTAssertEqual(c["provider"] as? String, "anthropic"); XCTAssertNil(c["apiKey"])
         try await store.saveModel(provider: "openai", model: "m", endpoint: "e", apiKey: "k")
         c = core.recorded("/api/config")[1].json; XCTAssertEqual(c["apiKey"] as? String, "k")
-        let plugin = try await store.saveMemoryPlugin(enabled: true, endpoint: "https://m.example", token: "t")
-        XCTAssertTrue(plugin.restartRequired); XCTAssertEqual(plugin.statusLabel, "连接中")
-        var p = core.recorded("/api/plugins/memory")[0].json
-        XCTAssertEqual(p["provider"] as? String, "hindsight"); XCTAssertEqual(p["enabled"] as? Bool, true); XCTAssertEqual(p["endpoint"] as? String, "https://m.example"); XCTAssertEqual(p["token"] as? String, "t")
-        _ = try await store.saveMemoryPlugin(enabled: false)
-        p = core.recorded("/api/plugins/memory")[1].json; XCTAssertNil(p["endpoint"]); XCTAssertNil(p["token"])
-        let provider = try await store.testMemoryPlugin(endpoint: "https://m.example"); XCTAssertEqual(provider, "hindsight")
-        XCTAssertEqual(core.recorded("/api/plugins/memory/test")[0].json["enabled"] as? Bool, true)
     }
 
     func testModelCatalog() async throws {
@@ -516,6 +528,24 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/memory/expand")[0].json["ref"] as? String, "r1")
         let preview = try await store.previewForget(botID: "b1", query: "q")
         XCTAssertEqual(preview.confirmationDetail(botNames: ["b1": "工作助手"]), "将清理 2 条记忆、1 条消息，并停止及清理 0 项相关工作。受影响的 Agent：工作助手、已归档 Agent。混合多个来源的回复会整条清理。")
+        let wmOnlyPreview = ForgetPreview(row: [
+            "documents": .array([]),
+            "messages": .array([]),
+            "tasks": .array([]),
+            "bots": .array([]),
+            "workspaceMemories": .array([.string("wm1"), .string("wm2")]),
+            "revision": .string("rev-wm"),
+        ])
+        XCTAssertEqual(wmOnlyPreview.confirmationDetail(botNames: [:]), "将清理 2 条项目/工作区记忆、0 条消息，并停止及清理 0 项相关工作。受影响的 Agent：无。混合多个来源的回复会整条清理。")
+        let kbOnlyPreview = ForgetPreview(row: [
+            "documents": .array([]),
+            "messages": .array([]),
+            "tasks": .array([]),
+            "bots": .array([]),
+            "kbBooks": .array([.string("kb1")]),
+            "revision": .string("rev-kb"),
+        ])
+        XCTAssertEqual(kbOnlyPreview.confirmationDetail(botNames: [:]), "将清理 1 本知识库、0 条消息，并停止及清理 0 项相关工作。受影响的 Agent：无。混合多个来源的回复会整条清理。")
         XCTAssertEqual(core.recorded("/api/state").count, stateCalls, "read-only calls do not refresh")
         let result = try await store.forget(botID: "b1", query: "q", preview: preview)
         XCTAssertEqual(result.statusText, "原文已清理，正在清理引擎派生记忆。完成前旧 bank 不可读取。")
@@ -586,8 +616,4 @@ final class ActionsTests: XCTestCase {
         let g = again.groups(of: bots); XCTAssertEqual(g.pinned.map(\.id), ["b1"]); XCTAssertEqual(g.rest.map(\.id), ["b2"])
         XCTAssertEqual(again.groups(of: bots, query: "研究").rest.map(\.id), ["b2"]); XCTAssertTrue(again.groups(of: bots, query: "研究").pinned.isEmpty)
     }
-}
-
-private enum AgentCatalogIDs {
-    static let portraits = ["fox", "owl", "cat", "bear", "rabbit", "dog", "panda", "koala", "tiger", "deer", "penguin", "seal", "otter", "octopus", "frog", "robot", "astronaut", "star", "cloud", "sprout"]
 }

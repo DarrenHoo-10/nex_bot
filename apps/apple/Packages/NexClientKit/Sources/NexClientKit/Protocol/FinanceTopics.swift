@@ -14,6 +14,44 @@ public struct FinanceTopic: RowBacked, Identifiable {
     public var messages: [AgentMessage] { row["messages"]?.arrayValue?.compactMap(\.objectValue).map(AgentMessage.init) ?? [] }
     public var activeTask: Row? { row["activeTask"]?.objectValue }
     public var source: Row { row["sourceContext"]?.objectValue ?? [:] }
+    /// External group chats (Feishu / WeCom groups) live silently in the right-hand inspector.
+    public var isExternalGroup: Bool {
+        audience == "public" || source.string("chatType") == "group"
+    }
+    public var isInlineGroup: Bool { source.bool("inline") == true }
+    public var channel: String { source.string("channel") ?? "" }
+    public var chatID: String? {
+        let value = source.string("chatId")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+    public var chatName: String? {
+        let value = source.string("chatName")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+    /// Title shown in the in-place context bar (uses group name for single-stream inline groups or single-topic named WeCom groups).
+    public func displayTitle(in group: ExternalGroupChat? = nil) -> String {
+        if isInlineGroup, let name = group?.name ?? chatName, !name.isEmpty {
+            return name
+        }
+        if channel == "wecom", source.string("chatType") == "group",
+           (group == nil || (group?.topics.count ?? 0) <= 1),
+           let name = chatName, !name.isEmpty {
+            return name
+        }
+        return title
+    }
+    /// Subtitle shown in the in-place context bar without duplicating the group name on inline groups.
+    public func contextBarSubtitle(in group: ExternalGroupChat? = nil) -> String {
+        let shown = displayTitle(in: group)
+        if channel == "feishu", isInlineGroup, let name = chatName, shown == name {
+            return "回复到飞书群"
+        }
+        if channel == "wecom", source.string("chatType") == "group",
+           let name = group?.name, shown != name, name != "企业微信群" {
+            return name.hasPrefix("企业微信群") ? name : "企业微信群聊 · \(name)"
+        }
+        return contextSubtitle
+    }
     /// Compact source label aligned with Web `topicSource()` (`飞书 · <群名>` / `飞书私聊` / `飞书话题` / `私人话题`).
     public var sourceLabel: String {
         if source.string("channel") == "wecom" { return source.string("chatType") == "group" ? "企业微信群聊" : "企业微信私聊" }
@@ -24,12 +62,13 @@ public struct FinanceTopic: RowBacked, Identifiable {
         }
         return audience == "public" ? "飞书话题" : "私人话题"
     }
-    /// Subtitle shown in the in-place topic context bar (`回复到飞书话题 · <群名>` / `私人话题`).
+    /// Reply destination shown in the in-place topic context bar.
     public var contextSubtitle: String {
         if source.string("channel") == "wecom" { return sourceLabel }
         if audience == "public" {
-            if let name = source.string("chatName"), !name.isEmpty { return "回复到飞书话题 · \(name)" }
-            return "回复到飞书话题"
+            let label = source.bool("inline") == true ? "回复到飞书群" : "回复到飞书话题"
+            if let name = source.string("chatName"), !name.isEmpty { return "\(label) · \(name)" }
+            return label
         }
         return "私人话题"
     }
@@ -48,6 +87,121 @@ public struct FinanceTopic: RowBacked, Identifiable {
         if source.string("chatType") == "group" { return "飞书 · \(source.string("chatName") ?? source.string("chatId") ?? "群聊")" }
         if source.string("channel") == "feishu" { return "飞书私聊" }
         return audience == "public" ? "公开话题" : "本人私人话题"
+    }
+
+    private static func shortChatID(_ chatID: String) -> String {
+        let trimmed = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= 10 { return trimmed }
+        return String(trimmed.suffix(6))
+    }
+
+    public static func groupExternalTopics(_ topics: [FinanceTopic]) -> [ExternalGroupChat] {
+        struct Bucket {
+            let channel: ExternalGroupChannel
+            var name: String
+            var hasExplicitName: Bool
+            var topics: [FinanceTopic]
+        }
+        var order: [String] = []
+        var buckets: [String: Bucket] = [:]
+        for topic in topics where topic.isExternalGroup {
+            let channel: ExternalGroupChannel = switch topic.channel {
+            case "feishu": .feishu
+            case "wecom": .wecom
+            default: .other
+            }
+            let key: String
+            if let chatID = topic.chatID {
+                key = "\(channel.rawValue):\(chatID)"
+            } else if let chatName = topic.chatName {
+                key = "\(channel.rawValue):name:\(chatName)"
+            } else {
+                key = "\(channel.rawValue):topic:\(topic.id)"
+            }
+            let fallbackName: String = switch channel {
+            case .wecom:
+                topic.chatID.map { "企业微信群 · \(shortChatID($0))" } ?? "企业微信群"
+            case .feishu:
+                topic.chatID.map { "飞书群 · \(shortChatID($0))" } ?? "飞书群"
+            case .other:
+                topic.title.isEmpty ? "外部群聊" : topic.title
+            }
+            if var existing = buckets[key] {
+                existing.topics.append(topic)
+                if let chatName = topic.chatName, !existing.hasExplicitName {
+                    existing.name = chatName
+                    existing.hasExplicitName = true
+                }
+                buckets[key] = existing
+            } else {
+                order.append(key)
+                buckets[key] = Bucket(
+                    channel: channel,
+                    name: topic.chatName ?? fallbackName,
+                    hasExplicitName: topic.chatName != nil,
+                    topics: [topic]
+                )
+            }
+        }
+        return order.compactMap { key -> ExternalGroupChat? in
+            guard var bucket = buckets[key] else { return nil }
+            bucket.topics.sort { lhs, rhs in
+                if lhs.isInlineGroup != rhs.isInlineGroup { return lhs.isInlineGroup }
+                return lhs.lastActivityAtMs > rhs.lastActivityAtMs
+            }
+            let latest = bucket.topics.reduce(0.0) { max($0, $1.lastActivityAtMs) }
+            return ExternalGroupChat(
+                id: key,
+                channel: bucket.channel,
+                name: bucket.name,
+                lastActivityAtMs: latest,
+                topics: bucket.topics
+            )
+        }
+        .sorted { $0.lastActivityAtMs > $1.lastActivityAtMs }
+    }
+}
+
+public enum ExternalGroupChannel: String, Equatable, Sendable {
+    case feishu, wecom, other
+
+    public var label: String {
+        switch self {
+        case .feishu: "飞书"
+        case .wecom: "企微"
+        case .other: "群聊"
+        }
+    }
+}
+
+public struct ExternalGroupChat: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let channel: ExternalGroupChannel
+    public let name: String
+    public let lastActivityAtMs: Double
+    public let topics: [FinanceTopic]
+
+    public init(id: String, channel: ExternalGroupChannel, name: String, lastActivityAtMs: Double, topics: [FinanceTopic]) {
+        self.id = id
+        self.channel = channel
+        self.name = name
+        self.lastActivityAtMs = lastActivityAtMs
+        self.topics = topics
+    }
+
+    public var lastActivityAt: Date? { dateFromMilliseconds(lastActivityAtMs) }
+
+    public var summaryText: String {
+        let count = topics.count
+        if count <= 1 {
+            return "\(channel.label) · \(topics.first?.replyCount ?? 0) 条消息"
+        }
+        let inlineCount = topics.filter(\.isInlineGroup).count
+        let threadCount = count - inlineCount
+        if inlineCount > 0 && threadCount > 0 {
+            return "\(channel.label) · 主群 + \(threadCount) 个话题"
+        }
+        return "\(channel.label) · \(count) 个话题"
     }
 }
 public struct FinanceTopicList: Decodable, Sendable { public let topics: [FinanceTopic] }

@@ -1,7 +1,7 @@
 // Pending permission and question requests of Agent sessions (design section
 // 8), kept as plain data: what Core sent, what this page did with it, and how a
 // card reads at a given moment. No React, no network.
-import type { CliRequestQuestion, CliRequestResolvedBy, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
+import type { CliAnswerDecision, CliRequestQuestion, CliRequestResolvedBy, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
 
 /** Core closes a request at its own expiry; a card only reads "expired" a little after, so clock skew does not lock a live one. */
 export const EXPIRY_GRACE_MS = 5000;
@@ -11,18 +11,22 @@ export const CLOSED_KEEP = 10;
 export const CLOSED_SHOW_MS = 4000;
 /** Keep a revealed secret card mounted for its 30s self-destruct countdown even after Core resolves the one-time ticket. */
 const REVEAL_CLOSED_SHOW_MS = 35_000;
-const closedShowMs = (record: RequestRecord) => (record.view.kind === "secret-reveal" ? REVEAL_CLOSED_SHOW_MS : CLOSED_SHOW_MS);
+// A request that timed out stays as a lapsed card until it is retried or dismissed (§11): it never just vanishes.
+const closedShowMs = (record: RequestRecord) => record.by === "timeout" ? Infinity
+  : record.view.kind === "secret-reveal" ? REVEAL_CLOSED_SHOW_MS : CLOSED_SHOW_MS;
 
 export interface RequestRecord {
   view: CliRequestView;
   closed: boolean;
   /** what this page answered, when it was this page */
-  decision?: "allow" | "deny";
+  decision?: CliAnswerDecision;
   /** allowed for the rest of the session */
   always?: boolean;
   by?: CliRequestResolvedBy;
   /** when this page saw it close */
   closedAt?: number;
+  /** hidden after the user retried, dismissed it, or sent a follow-up message */
+  dismissed?: boolean;
 }
 
 export type RequestStore = ReadonlyMap<CliSessionKey, readonly RequestRecord[]>;
@@ -109,8 +113,29 @@ export function resolveRequest(store: RequestStore, key: CliSessionKey, id: stri
   return close(store, key, id, { by });
 }
 
-export function markAnswered(store: RequestStore, key: CliSessionKey, id: string, decision: "allow" | "deny", always?: boolean): RequestStore {
+export function markAnswered(store: RequestStore, key: CliSessionKey, id: string, decision: CliAnswerDecision, always?: boolean): RequestStore {
   return close(store, key, id, { by: "nexbot", decision, ...(always && decision === "allow" ? { always: true } : {}) });
+}
+
+/** Hides lapsed cards once the user retries, dismisses them, or sends another message.
+ * An open (locally expired) card is also closed as timeout so late lists do not restore it. */
+export function dismissRequests(store: RequestStore, key: CliSessionKey, ids: readonly string[]): RequestStore {
+  const current = store.get(key);
+  if (!current?.length || !ids.length) return store;
+  const drop = new Set(ids);
+  let changed = false;
+  const kept: RequestRecord[] = [];
+  const newlyClosed: RequestRecord[] = [];
+  for (const record of current) {
+    if (!drop.has(record.view.id) || record.dismissed) {
+      kept.push(record);
+      continue;
+    }
+    changed = true;
+    if (record.closed) kept.push({ ...record, dismissed: true });
+    else newlyClosed.push({ ...record, closed: true, by: "timeout", closedAt: Date.now(), dismissed: true });
+  }
+  return changed ? put(store, key, [...kept, ...newlyClosed]) : store;
 }
 
 export type CardState = "pending" | "allowed" | "always" | "denied" | "answered" | "terminal" | "gone" | "expired";
@@ -141,8 +166,10 @@ export const CARD_STATE_TEXT: Record<CardState, string> = {
 
 /** The cards shown above the box: open ones, and closed ones for CLOSED_SHOW_MS after they closed. Open cards first. */
 export function shownCards(records: readonly RequestRecord[], now: number): RequestRecord[] {
-  return records.filter((record) => !record.closed || now < (record.closedAt ?? 0) + closedShowMs(record))
-    .sort((a, b) => Number(a.closed) - Number(b.closed));
+  // Only one modal is visible. An async question must not cover the approval blocking its answer.
+  const rank = (record: RequestRecord) => record.closed ? 2 : record.view.tool === "request_user_input_async" ? 1 : 0;
+  return records.filter((record) => !record.dismissed && (!record.closed || now < (record.closedAt ?? 0) + closedShowMs(record)))
+    .sort((a, b) => rank(a) - rank(b));
 }
 
 export function pendingOf(store: RequestStore, key: CliSessionKey, now: number): RequestRecord[] {
@@ -170,8 +197,9 @@ export function nextExpiry(store: RequestStore, now: number): number | null {
   let next: number | null = null;
   for (const records of store.values()) {
     for (const record of records) {
+      if (record.dismissed) continue;
       const at = record.closed ? (record.closedAt ?? 0) + closedShowMs(record) + 1 : record.view.expiresAt + EXPIRY_GRACE_MS + 1;
-      if (at <= now) continue;
+      if (at <= now || !Number.isFinite(at)) continue;
       if (next === null || at < next) next = at;
     }
   }

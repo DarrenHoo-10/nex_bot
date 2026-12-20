@@ -17,6 +17,11 @@ process.env.USERPROFILE = home;
 delete process.env.OMB_DATA_DIR;
 // Do not let a developer's Hermes global config path leak into per-test homes.
 delete process.env.HERMES_HOME;
+// A test launched from an agent must not contact its parent session or inherit
+// its context limit. CLI fixtures supply their own transport and token.
+for (const key of ["NEX_PIPE", "NEX_HTTP", "NEX_SESSION", "NEX_MCP_TOKEN", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"]) {
+  delete process.env[key];
+}
 // The companion keeps its paired devices in its own directory, and resolves
 // it from homedir() the same way — so the redirect above already covers it.
 // Named explicitly all the same: the device tests delete this directory

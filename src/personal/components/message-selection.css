@@ -3,7 +3,7 @@
 .selectable-message-content { min-width: 0; flex: 1; }
 .message-selection-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px; }
 .message-selection-bar button, .message-selection-bar select { padding: 6px 10px; font: inherit; }
-.message-selection-bar select { max-width: 100%; }
+.message-selection-bar select, .message-selection-bar .nb-select-trigger { max-width: 100%; }
 .history-print { display: none; }
 @media print {
   body:has(> .history-print) { display: block !important; overflow: visible !important; height: auto !important; }

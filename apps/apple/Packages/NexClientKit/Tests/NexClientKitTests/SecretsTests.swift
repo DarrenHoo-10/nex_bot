@@ -73,6 +73,27 @@ final class SecretsTests: XCTestCase {
         ])
         XCTAssertFalse(normal.rememberDisabled)
         XCTAssertTrue(normal.canRemember)
+
+        let plan = Approval(row: [
+            "id": "a-plan",
+            "bot_id": "b1",
+            "tool_name": "plan.propose",
+            "argument_hash": "h3",
+            "remember_label": "plan.propose",
+            "remember_disabled": true,
+        ])
+        XCTAssertTrue(plan.isPlanProposal)
+        XCTAssertTrue(plan.rememberDisabled)
+        XCTAssertFalse(plan.canRemember)
+
+        let legacyPlan = Approval(row: [
+            "id": "a-plan-legacy",
+            "bot_id": "b1",
+            "tool_name": "plan.propose",
+            "argument_hash": "h4",
+            "remember_label": "plan.propose",
+        ])
+        XCTAssertFalse(legacyPlan.canRemember)
     }
 
     func testCliRequestSecretDecodingAndRevealRetentionWindow() throws {

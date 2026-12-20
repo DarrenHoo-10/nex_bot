@@ -22,11 +22,11 @@ struct ConnectorsView: View {
                 ConnectorCatalogSearch(text: $query)
                 Button { editor = ConnectorEditorRequest() } label: {
                     Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Theme.primaryForeground)
+                        .foregroundStyle(Theme.onInk)
                         .frame(width: 44, height: 44)
-                        .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .iosTonePress(.icon)
                 .accessibilityLabel("添加连接器")
             }
             ConnectorCatalog(workspace: workspace, search: $query) { target in
@@ -100,26 +100,29 @@ struct ConnectorDetailView: View {
                     if let message = actionError ?? connector.error { InlineBanner(text: message) }
                     catalog(connector)
                     remove
+                        .iosToneConfirmSheet(
+                            isPresented: $confirmRemove,
+                            title: "移除连接器？",
+                            confirmTitle: "确认移除",
+                            destructive: true,
+                            onConfirm: { Task { await removeConnector() } }
+                        )
                 }
                 .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 32)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .navigationTitle(connector?.name ?? "连接器")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
         .refreshable { await workspace.refresh() }
         .onChange(of: connector == nil) { _, gone in if gone { dismiss() } }
         .sheet(item: $editor) { request in
             ConnectorEditor(workspace: workspace, request: request) { _ in
                 notice = "已保存。点击“测试连接”获取工具目录。"; actionError = nil
             }
-        }
-        .confirmationDialog("移除连接器？", isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("确认移除", role: .destructive) { Task { await removeConnector() } }
-            Button("取消", role: .cancel) {}
         }
         .onDebugUI { cmd, arg in
             switch cmd {
@@ -136,9 +139,9 @@ struct ConnectorDetailView: View {
     private func top(_ c: ConnectorView) -> some View {
         HStack(spacing: 12) {
             Image(systemName: "powerplug").font(.title3).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
-                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             VStack(alignment: .leading, spacing: 4) {
-                Text(c.name).font(.title3.weight(.bold)).lineLimit(2)
+                Text(c.name).font(.title3.weight(.semibold)).lineLimit(2)
                 StatusChip(text: c.statusChip, tone: !c.enabled ? .neutral : c.error != nil ? .bad : c.checkedAt != nil ? .good : .neutral)
             }
             Spacer()
@@ -287,7 +290,7 @@ private struct ConnectorEditor: View {
                 }
                 .padding(16)
             }
-            .background(Theme.background)
+            .background(Theme.canvas)
             .navigationTitle(editing == nil ? "添加连接器" : "编辑连接器")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) } }

@@ -1,12 +1,18 @@
 package com.nexorai.nexbot.core
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Before
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -60,6 +66,70 @@ class CoreClientTest {
         val respond = server.takeRequest()
         assertEquals("/api/auth/respond", respond.path)
         assertTrue(respond.body.readUtf8().contains("\"password\":\" synthetic password \""))
+    }
+
+    @Test
+    fun `a phone login names its method and answers with the code`() = runBlocking {
+        server.enqueue(json("""{"transactionId":"t","bindingToken":"b","stepId":"s","challenge":"sms_otp","expiresAt":1,"resendAfterSeconds":45}"""))
+        server.enqueue(json("""{"token":"tok","sessionId":"sid","coreId":"c","expiresAt":2}"""))
+        val transaction = client.startSmsLogin("13800000000", "Pixel")
+        assertEquals("sms_otp", transaction.challenge)
+        assertEquals(45, transaction.resendAfterSeconds)
+        assertEquals("tok", (client.respondSmsLogin(transaction, "123456") as SessionInfo).token)
+        val start = server.takeRequest()
+        assertEquals("/api/auth/start", start.path)
+        assertNull(start.getHeader("Authorization"))
+        val startBody = start.body.readUtf8()
+        assertTrue(startBody.contains("\"method\":\"sms\""), startBody)
+        assertTrue(startBody.contains("\"account\":\"13800000000\""), startBody)
+        val respond = server.takeRequest()
+        assertEquals("/api/auth/respond", respond.path)
+        val respondBody = respond.body.readUtf8()
+        assertTrue(respondBody.contains("\"stepId\":\"s\""), respondBody)
+        assertTrue(respondBody.contains("\"code\":\"123456\""), respondBody)
+        assertFalse(respondBody.contains("password"), respondBody)
+    }
+
+    @Test
+    fun `a browser login asks for the app return and polls until the session`() = runBlocking {
+        server.enqueue(json("""{"transactionId":"t","bindingToken":"b","authorizeUrl":"https://user.example.test/nexbot/authorize?state=x","expiresAt":9,"pollIntervalSeconds":3}"""))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(202)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"status":"pending"}"""),
+        )
+        server.enqueue(json("""{"token":"tok","sessionId":"sid","coreId":"c","expiresAt":2}"""))
+        val login = client.startBrowserLogin("google", "Pixel")
+        assertEquals("https://user.example.test/nexbot/authorize?state=x", login.authorizeUrl)
+        assertEquals(3, login.pollIntervalSeconds)
+        assertNull(client.pollLogin(login))
+        assertEquals("tok", (client.pollLogin(login) as SessionInfo).token)
+        val start = server.takeRequest()
+        assertNull(start.getHeader("Authorization"))
+        val startBody = start.body.readUtf8()
+        assertTrue(startBody.contains("\"method\":\"browser\""), startBody)
+        assertTrue(startBody.contains("\"provider\":\"google\""), startBody)
+        assertTrue(startBody.contains("\"appReturn\":true"), startBody)
+        val poll = server.takeRequest()
+        assertEquals("/api/auth/poll", poll.path)
+        assertNull(poll.getHeader("Authorization"))
+        assertEquals("""{"transactionId":"t","bindingToken":"b"}""", poll.body.readUtf8())
+    }
+
+    @Test
+    fun `a refused poll keeps Core's message`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(410)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"登录已取消"}"""),
+        )
+        val failure = assertFailsWith<CoreException> {
+            client.pollLogin(BrowserLoginTransaction(transactionId = "t", bindingToken = "b"))
+        }
+        assertEquals(410, failure.status)
+        assertEquals("登录已取消", failure.message)
     }
 
     @Test
@@ -241,5 +311,35 @@ class CoreClientTest {
         server.enqueue(MockResponse().setBody(""))
         val frames = withTimeout(10_000) { client.events().toList() }
         assertTrue(frames.isEmpty())
+    }
+
+    @Test
+    fun `cancelling a blocked request invokes call cancel immediately`() = runBlocking {
+        val started = CountDownLatch(1)
+        val canceled = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockingHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                started.countDown()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!chain.call().isCanceled() && System.nanoTime() < deadline && release.count > 0) {
+                    Thread.sleep(10)
+                }
+                if (chain.call().isCanceled()) canceled.countDown()
+                throw IOException("canceled")
+            }
+            .build()
+        val blockingClient = CoreClient(server.url("/").toString().trimEnd('/'), blockingHttp)
+        val job = launch(Dispatchers.Default) {
+            runCatching { blockingClient.identity() }
+        }
+        try {
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            job.cancel()
+            assertTrue(canceled.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            job.join()
+        }
     }
 }

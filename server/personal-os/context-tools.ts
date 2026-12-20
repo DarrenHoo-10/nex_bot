@@ -1,6 +1,6 @@
 import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import type { TSchema } from 'typebox';
-import { isImagePart, tokens } from './token-estimate.ts';
+import { isImagePart, tokens, withoutThinkingSignature } from './token-estimate.ts';
 import { TARGET_SHARE, hardInputLimit, workingContextBudget } from './model-limits.ts';
 import { brokerDeclaration, brokerDescription, brokerParameters } from './broker-tool.ts';
 
@@ -8,7 +8,7 @@ import { brokerDeclaration, brokerDescription, brokerParameters } from './broker
 export function entryText(entry: FileEntry): string {
   return JSON.stringify(entry, (_key, value) => isImagePart(value)
     ? { type: 'text', text: '[图片原文保留；查看图片请重新读取原附件或设备文件]' }
-    : value);
+    : withoutThinkingSignature(value));
 }
 
 export function entryPage(id: string, content: string, offset = 0, limit = 12000) {
@@ -74,6 +74,7 @@ export const OUTPUT_TRUNCATED = '压缩输出被截断';
 /** Failure-record keys: one tool result, or the range of a history batch (first source entry of the fold to the last of the batch). */
 export const entryTarget = (id: string) => `entry:${id}`;
 export const rangeTarget = (first: string, last: string) => `range:${first}..${last}`;
+export const targetStart = (target: string) => target.startsWith('entry:') ? target.slice(6) : target.startsWith('range:') ? target.slice(6).split('..')[0] : '';
 
 /** The active branch: the chain of parents from the last entry. */
 export function branchOf(entries: FileEntry[]): Entry[] {
@@ -180,10 +181,27 @@ export const imageCandidates = <T extends ProjectedItem>(items: T[], older: Set<
 });
 
 export interface ReductionLimits { hard: number; soft: number; target: number; ceiling: number; calibration: number }
+export type ContextPressure = 'none' | 'tidy' | 'fold' | 'urgent' | 'overflow';
+/** Foreground uses the model window. The configurable idle threshold remains independent. */
+export function contextPressure(raw: number, window: number, limits: ReductionLimits): ContextPressure {
+  const estimate = raw * limits.calibration;
+  if (raw >= limits.ceiling || estimate >= limits.hard || estimate >= limits.ceiling) return 'overflow';
+  if (estimate >= window * .85) return 'urgent';
+  if (estimate >= window * .75) return 'fold';
+  if (estimate >= window * .60) return 'tidy';
+  return 'none';
+}
+
+/** A receipt is evidence of a potentially reusable prefix, never a guarantee of a hit. */
+export interface CacheReceipt { at: number; tokens: number }
+export function canReusePrefix(receipt: CacheReceipt | undefined, estimated: number, now: number) {
+  return !!receipt && now >= receipt.at && now - receipt.at < 5 * 60_000 &&
+    receipt.tokens >= Math.max(2048, estimated * .5);
+}
 /**
  * The lines the reduction pipeline works against. hard is the hard limit H (hardInputLimit): a request above it does not
  * fit and is reduced in the turn. soft is the threshold S: above it (and idle for MAINTAIN_IDLE_MS) the
- * background reduces; at or below it nothing is ever reduced. A reduction runs down to target T = 0.4 × S.
+ * background reduces to target T = 0.4 × S. Foreground thresholds are defined by contextPressure.
  * The calibrated count is what S, T and H are compared with; the raw count reaching 90% of the window is a
  * safety net that counts as over H whatever the calibration reads.
  */
@@ -197,12 +215,21 @@ export const tailBudgetFor = (limits: ReductionLimits, promptTokens: number, ext
 export const systemMessage = (prompt: string, extraTools: Array<{ name: string; description: string; parameters: TSchema }> = []) => ({ role: 'system' as const, content: prompt, toolsAdded: extraTools.length ? [...brokerDeclaration, ...extraTools] : brokerDeclaration, timestamp: Date.now() });
 
 /** Index in the context entries from which full turns are kept; everything before it is folded into the turn summary. Cuts fall on turn starts only. */
-export function tailCut(entries: FileEntry[], tailBudget: number): number {
+export function tailCut(entries: FileEntry[], tailBudget: number, projection?: Map<string, ContextMessage[]>, protectedInputs?: ReadonlySet<string>): number {
   const starts = entries.flatMap((entry, index) => isTurnStart(entry) ? [index] : []);
-  let index = starts.at(-1) ?? 0;
-  for (const candidate of starts.slice(0, -1).reverse()) {
-    if (tokens(entries.slice(candidate)) > tailBudget) break;
+  // All inputs accepted in this task, including steering during a tool call, belong to the live turn.
+  const current = starts.find(index => {
+    const entry = entries[index];
+    return entry.type === 'custom_message' && protectedInputs?.has((entry.details as {inputId?: string} | undefined)?.inputId ?? '');
+  }) ?? starts.at(-1) ?? 0;
+  if (tailBudget <= 0) return current;
+  let index = current, remaining = tailBudget, end = entries.length;
+  for (const candidate of starts.filter(start => start <= current).reverse()) {
+    const turn = entries.slice(candidate, end);
+    remaining -= tokens(projection ? turn.flatMap(entry => projection.get(entry.id) ?? []) : turn);
+    if (remaining < 0) break;
     index = candidate;
+    end = candidate;
   }
   return index;
 }
@@ -216,7 +243,8 @@ export interface SourceItem { ref: string; role: string; content: unknown }
  * Core (which needs the same first entry to tell whether a fold is in backoff).
  */
 export function historySource(earlier: FileEntry[], projection: Map<string, ContextMessage[]>): SourceItem[] {
-  const textOnly = (content: unknown) => Array.isArray(content) ? content.map((part) => isImagePart(part) ? { type: 'text', text: '[图片]' } : part) : content;
+  // Once serialized for the summarizer, a signature would become ordinary prompt text.
+  const textOnly = (content: unknown) => Array.isArray(content) ? content.map((part) => isImagePart(part) ? { type: 'text', text: '[图片]' } : withoutThinkingSignature(part)) : content;
   return earlier.flatMap<SourceItem>((entry, index) => {
     const ref = `entry:${entry.id}`;
     if (entry.type === 'custom_message') return [{ ref, role: 'user', content: textOnly(entry.content) }];
@@ -249,7 +277,7 @@ export function maintenanceWork(entries: FileEntry[] | undefined, params: Mainte
   if (!(count * limits.calibration > trigger || count >= limits.ceiling)) return verdict(false);
   const blocked = (target: string) => params.blocked?.has(target) ?? false, older = hygieneScope(items, true);
   if (older && digestCandidates(items, older, editedTargets(branchOf(entries)), blocked).length) return verdict(true);
-  const context = contextEntries(entries), projection = new Map(items.map((item) => [item.sourceEntry.id, item.messages])), earlier = context.slice(0, tailCut(context, tailBudgetFor(limits, promptTokens)));
+  const context = contextEntries(entries), projection = new Map(items.map((item) => [item.sourceEntry.id, item.messages])), earlier = context.slice(0, tailCut(context, tailBudgetFor(limits, promptTokens), projection));
   if (!foldable(earlier, projection)) return verdict(false);
   const source = historySource(earlier, projection);
   return verdict(source.length > 0 && !foldBlocked(source, params.blocked ?? []));

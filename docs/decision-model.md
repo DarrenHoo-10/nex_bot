@@ -5,8 +5,28 @@ answers in a few hundred milliseconds for a fraction of a cent. It never does
 the work: the chosen bot still runs its own turn on its own engine. The first
 supported model is TypeSafe's [Jev](https://typesafe.ai).
 
-Everything is in **Settings → Decision model**: one master switch, the Jev key
-with **Save** and **Test**, and one switch per job it can do.
+For the room server, **Settings → Decision model** controls the master switch, the Jev key
+with **Save** and **Test**, and the job switch. Personal Core uses separately scoped credentials.
+
+## Shared decision service
+
+`server/decider/service.ts` owns deadlines, concurrency limits, cancellation, in-flight sharing,
+circuit breakers and metadata-only logging. `server/decider/jev.ts` is the single HTTP and
+response-validation layer. State is isolated by workspace, scene and credential. The room relay
+still accepts only room routing and its key check. The personal scenes use `jev-1.14.0` through
+`server/personal-os/decisions.ts`; none can use a Cloud Pro relay token.
+
+| Personal scene | Budget | On unavailability |
+| --- | --- | --- |
+| `groupRouting` | 6 s | Require an explicit mention; do not guess a recipient. |
+| `feishuInteraction` | 6 s | Honor explicit mentions, replies and name prefixes; no unsolicited reactions. |
+| `agentTranslation` | 5 s total | Use a temporary [rule decision](verification/nexagent-translation.md). |
+
+Groups and Feishu use `TYPESAFE_API_KEY` or `OMB_JEV_API_KEY`. Translation requires its own
+workspace allowlist check and `TYPESAFE_API_KEY`. Only Feishu can attach image assets. Each
+policy builds its own questions and applies its own thresholds; business modules do not make
+HTTP requests to Jev. Each Core keeps the shared decision log under its own data directory.
+The remainder of this page describes the room server.
 
 ## What it decides today
 

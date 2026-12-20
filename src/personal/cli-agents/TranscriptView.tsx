@@ -1,3 +1,5 @@
+import { ThinkingAvatar } from "../components/AgentAvatar";
+import { FailureNotice } from "../components/FailureNotice";
 import { createPortal } from "react-dom";
 import { formatWorkDuration } from "../components/MoreContent";
 import { ExecutionDock, ExecutionDetails, toolCategory } from "./ExecutionDetails";
@@ -6,40 +8,201 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { canOfferManualCliTranslation, completedCliReplies, hasTranslatableEnglishCandidate, isInterruptRecord, isPlainUserMessageParts, normalizeCliTaskItem, parseSentAnnotations, parseUserMessageParts, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliSentAnnotation, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
-import { MessageImages } from "../components/MessageImages";
-import { parseMessageMedia, type MessageImage } from "../message-media";
-import { localImageURL } from "./composer-additions";
+import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, splitCliPastes, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
+import { ImageGalleryContext, MessageImages, toLightboxImageItem, type ImageGalleryController } from "../components/MessageImages";
+import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightbox";
+import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
+import { SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD } from "../transcript-session";
 import {HarnessMark} from "./tokendance/HarnessMark";
-import { Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, MessageSquareText, Quote, X } from "lucide-react";
+import { ArrowDown, Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
-import { cliErrorText, fetchItems, fetchTranslationEnabled, translateReply } from "./api";
+import { cliErrorText, fetchItems, fetchTranslationPolicy } from "./api";
+import { useCoreReply, type CoreReply } from "./use-core-reply";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
-import { localCacheScope } from "../local-content-cache";
-import { cachedTranscript, persistTranscript, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
+import { agentWorkspaceScope, localCacheScope } from "../local-content-cache";
+import { cachedTranscript, persistOlderPage, persistTranscript, readOlderPage, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
-import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
-import { parseTeamCard } from "./team";
+import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, hasNewAgentItem, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
+import { parseTeamCard, teamDispatchCard, visibleTeamWorkers, type CliTeamRunView, type CliTeamWorkerView } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
-import { extractTimelineTurns, MessageTimeline } from "./MessageTimeline";
+import { extractTimelineTurns, MessageTimeline, type TimelineTurn } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext, SessionFileContext, useSessionFileOpener } from "./file-open";
+import { UserMessageContent } from "./UserMessageContent";
 import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
+import { RegenerationEditor, SentMessageActions, type MessageSelection, type Regenerate } from "./SentMessageActions";
 import { PageCards } from "./PageCard";
+import { hasTurnPlan, LiveTurnPlan, SettledTurnPlan, TurnPlanToggle, turnPlanTitle } from "./TurnPlan";
 
-type MessageEcho = { text: string; images?: readonly File[] };
+type MessageEcho = { text: string; pasteRanges?: CliPasteRange[]; images?: readonly File[] };
 const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
-const NO_LOCAL_IMAGES: readonly MessageImage[] = [];
-const NO_HIDDEN: ReadonlySet<string> = new Set();
 const NO_NOTES: Note[] = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_STRINGS: readonly string[] = [];
+const EMPTY_TIMELINE_TURNS: readonly TimelineTurn[] = [];
+const EMPTY_BLOCKS: readonly Block[] = [];
+const EMPTY_PAGE_MAP = new Map<string, string[]>();
 const EMPTY_TRANSCRIPT: TranscriptSyncState = { items: [], epoch: 0, more: false };
+
+/** Rightmost index in a vertically sorted turn list with `topAt(i) <= threshold` (or `0` when all are below).
+ * Checks around `hint` first so steady scrolling measures only 1–3 turns instead of the full transcript. */
+export function findActiveTurnIndex(
+  count: number,
+  topAt: (index: number) => number,
+  threshold: number,
+  hint = -1,
+): number {
+  if (count <= 0) return -1;
+  if (count === 1) return 0;
+  let lo = 0;
+  let hi = count - 1;
+  if (hint >= 0 && hint < count) {
+    if (topAt(hint) <= threshold) {
+      if (hint === count - 1 || topAt(hint + 1) > threshold) return hint;
+      if (hint + 1 === count - 1 || topAt(hint + 2) > threshold) return hint + 1;
+      lo = hint + 2;
+    } else {
+      if (hint === 0) return 0;
+      if (topAt(hint - 1) <= threshold) return hint - 1;
+      hi = hint - 2;
+    }
+  }
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (topAt(mid) <= threshold) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function sameBlock(a: Block, b: Block): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.id !== b.id) return false;
+  if (a.kind === "user" && b.kind === "user") return a.item === b.item;
+  if (a.kind === "assistant" && b.kind === "assistant") return a.item === b.item;
+  if (a.kind === "notice" && b.kind === "notice") return a.level === b.level && a.text === b.text && a.failure === b.failure;
+  if (a.kind === "activity" && b.kind === "activity") {
+    return a.items.length === b.items.length && a.items.every((item, i) => item === b.items[i]);
+  }
+  return false;
+}
+
+interface TurnsCache {
+  sessionKey: CliSessionKey;
+  timeline: readonly CliItem[];
+  active: boolean;
+  turns: ConversationTurn[];
+  tailStart: number;
+  prefixBlocks: Map<string, Block>;
+  tailBlocks: Map<string, Block>;
+}
+
+function computeTailStart(timeline: readonly CliItem[], turns: readonly ConversationTurn[]): number {
+  if (turns.length < 2 || timeline.length < 2) return -1;
+  const lastTurnId = timeline[timeline.length - 1]!.turnId;
+  if (!lastTurnId || lastTurnId !== turns[turns.length - 1]!.id) return -1;
+  let start = timeline.length - 1;
+  while (start > 0 && timeline[start - 1]!.turnId === lastTurnId) start--;
+  if (start <= 0) return -1;
+  const prevItem = timeline[start - 1]!;
+  if (!prevItem.turnId || prevItem.turnId === lastTurnId) return -1;
+  if (normalizeCliTaskItem(prevItem) !== prevItem) return -1;
+  for (let i = start; i < timeline.length; i++) {
+    if (normalizeCliTaskItem(timeline[i]!) !== timeline[i]) return -1;
+  }
+  // Guard against cross-turn compact-notice merging mutating the previous turn's trailing block.
+  for (let i = turns.length - 2; i >= 0; i--) {
+    const blocks = turns[i]!.blocks;
+    if (blocks.length > 0) return blocks[blocks.length - 1]!.kind === "notice" ? -1 : start;
+  }
+  return start;
+}
+
+function indexTurnBlocks(turns: readonly ConversationTurn[]): Map<string, Block> {
+  const map = new Map<string, Block>();
+  for (const turn of turns) {
+    for (const block of turn.blocks) map.set(block.id, block);
+  }
+  return map;
+}
+
+function reuseBlocks(turns: readonly ConversationTurn[], prev: TurnsCache | null): void {
+  if (!prev) return;
+  for (const turn of turns) {
+    for (let i = 0; i < turn.blocks.length; i++) {
+      const next = turn.blocks[i]!;
+      const existing = prev.tailBlocks.get(next.id) ?? prev.prefixBlocks.get(next.id);
+      if (existing && sameBlock(existing, next)) turn.blocks[i] = existing;
+    }
+  }
+}
+
+function reconcileTurns(
+  sessionKey: CliSessionKey,
+  timeline: readonly CliItem[],
+  active: boolean,
+  prev: TurnsCache | null,
+): TurnsCache {
+  const sameSession = prev?.sessionKey === sessionKey ? prev : null;
+  if (sameSession && sameSession.timeline === timeline && sameSession.active === active) {
+    return sameSession;
+  }
+  if (sameSession && sameSession.tailStart > 0 && sameSession.turns.length >= 2 && timeline.length > sameSession.tailStart) {
+    const cut = sameSession.tailStart;
+    const prevBoundaryId = sameSession.timeline[cut - 1]!.turnId!;
+    let prefixSame = true;
+    for (let i = 0; i < cut; i++) {
+      if (timeline[i] !== sameSession.timeline[i]) {
+        prefixSame = false;
+        break;
+      }
+    }
+    let suffixSafe = prefixSame && timeline[cut]!.turnId !== undefined;
+    if (suffixSafe) {
+      for (let i = cut; i < timeline.length; i++) {
+        const item = timeline[i]!;
+        if (item.turnId === prevBoundaryId || normalizeCliTaskItem(item) !== item) {
+          suffixSafe = false;
+          break;
+        }
+      }
+    }
+    if (suffixSafe) {
+      const tailTurns = conversationTurns(timeline.slice(cut), active);
+      reuseBlocks(tailTurns, sameSession);
+      const turns = [...sameSession.turns.slice(0, -1), ...tailTurns];
+      const tailStart = computeTailStart(timeline, turns);
+      const sameTail = tailStart === cut && tailTurns.length === 1;
+      return {
+        sessionKey,
+        timeline,
+        active,
+        turns,
+        tailStart,
+        prefixBlocks: sameTail ? sameSession.prefixBlocks : indexTurnBlocks(turns.slice(0, -1)),
+        tailBlocks: indexTurnBlocks(turns.slice(-1)),
+      };
+    }
+  }
+  const turns = conversationTurns(timeline, active);
+  reuseBlocks(turns, sameSession);
+  return {
+    sessionKey,
+    timeline,
+    active,
+    turns,
+    tailStart: computeTailStart(timeline, turns),
+    prefixBlocks: indexTurnBlocks(turns.slice(0, -1)),
+    tailBlocks: indexTurnBlocks(turns.slice(-1)),
+  };
+}
 
 function readingPosition(scroller: HTMLElement): ReadingPosition | undefined {
   const top = scroller.getBoundingClientRect().top;
@@ -49,26 +212,24 @@ function readingPosition(scroller: HTMLElement): ReadingPosition | undefined {
   }
 }
 
-/** Leaves out messages being edited or already resent, and the "interrupted" line their resend caused. */
-export function withoutHidden(blocks: readonly Block[], hidden: ReadonlySet<string>): Block[] {
-  if (!hidden.size) return blocks as Block[];
-  const out: Block[] = [];
-  let afterHidden = false;
-  for (const block of blocks) {
-    if (hidden.has(block.id)) { afterHidden = true; continue; }
-    const interrupted = (block.kind === "user" && isInterruptRecord(block.item.text)) || (block.kind === "notice" && block.text === "已中断");
-    if (afterHidden && interrupted) continue;
-    afterHidden = false;
-    out.push(block);
-  }
-  return out;
-}
-
 /** Scrolling this close to the top loads the next older page. */
 const OLDER_SCROLL_PX = 160;
 
 // AgentDesktop imports this page, so its message renderer is loaded lazily.
 const RichText = lazy(() => import("../AgentDesktop").then((module) => ({ default: module.RichText })));
+
+const htmlPathsByTool = new WeakMap<Extract<CliItem, { kind: "tool" }>, readonly string[]>();
+function editToolHtmlPaths(item: Extract<CliItem, { kind: "tool" }>): readonly string[] {
+  const cached = htmlPathsByTool.get(item);
+  if (cached) return cached;
+  const paths: string[] = [];
+  for (const line of item.input.split("\n")) {
+    const ref = parseFileRef(line.trim(), { loose: true });
+    if (ref && /\.html?$/i.test(ref.path)) paths.push(ref.path);
+  }
+  htmlPathsByTool.set(item, paths);
+  return paths;
+}
 
 /** The HTML pages each turn wrote or changed, keyed by the turn's final reply (its page cards). */
 export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<string>): Map<string, string[]> {
@@ -79,12 +240,10 @@ export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<st
     else if (block.kind === "activity") {
       for (const item of block.items) {
         if (item.kind !== "tool" || toolCategory(item) !== "edit" || item.status === "error") continue;
-        for (const line of item.input.split("\n")) {
-          const ref = parseFileRef(line.trim(), { loose: true });
-          if (!ref || !/\.html?$/i.test(ref.path)) continue;
-          const same = pages.findIndex((page) => page.toLowerCase() === ref.path.toLowerCase());
+        for (const path of editToolHtmlPaths(item)) {
+          const same = pages.findIndex((page) => page.toLowerCase() === path.toLowerCase());
           if (same >= 0) pages.splice(same, 1);
-          pages.push(ref.path);
+          pages.push(path);
         }
       }
     } else if (block.kind === "assistant" && tails.has(block.id) && pages.length) byReply.set(block.id, [...pages].reverse());
@@ -92,118 +251,55 @@ export function htmlPagesByReply(blocks: readonly Block[], tails: ReadonlySet<st
   return byReply;
 }
 
-/** Streaming text must stay unchanged this long before Core auto-translation runs on an in-flight block. */
-export const CORE_STREAM_STABLE_MS = 1500;
+export { CORE_STREAM_STABLE_MS } from "./use-core-reply";
 
-interface CoreReply { key: CliSessionKey; id: string; auto?: boolean; debounce?: boolean; verdict?: CliTranslationVerdictRecord }
-
-export function ReplyText({ source, supplied, local = true, core, actions, onBranch, branching = false, after, execution }: {
-  source: string; supplied?: string; local?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
+export function ReplyText({ source, supplied, messageKey, local = true, localAuto = false, core, actions, onBranch, branching = false, after, execution, wrapContent }: {
+  source: string; supplied?: string; messageKey?: string; local?: boolean; localAuto?: boolean; core?: CoreReply; actions?: boolean; onBranch?(): void; branching?: boolean;
   execution?: ReactNode;
+  wrapContent?(body: ReactNode): ReactNode;
   /** shown under the text, above copy and branch (the turn's page cards) */
   after?: ReactNode;
 }) {
   const [originalSource, setOriginalSource] = useState("");
   const original = originalSource === source;
-  const localReply = useChineseReply(local && !core ? source : "", supplied);
-  const [remote, setRemote] = useState<{ source: string; text?: string; status: "idle" | "working" | "failed"; manualEmpty?: boolean; offerManual?: boolean }>({ source: "", status: "idle" });
-  const [manualReq, setManualReq] = useState<{ source: string; attempt: number }>({ source: "", attempt: 0 });
-  const translatedRef = useRef<{ key?: string; itemId?: string; source?: string }>({});
-  const key = core?.key, itemId = core?.id, auto = core ? core.auto !== false : false;
-  const persistedVerdict = core?.verdict;
-  const manualAttempt = manualReq.source === source ? manualReq.attempt : 0;
-  const mode: "none" | "auto" | "debounce" | "manual" = !key || !itemId || supplied
-    ? "none"
-    : manualAttempt > 0 ? "manual"
-    : auto ? "auto"
-    : core?.debounce ? "debounce" : "none";
-  useEffect(() => {
-    if (!key || !itemId || supplied || mode === "none") return;
-    const manual = mode === "manual";
-    const debounced = mode === "debounce";
-    if (!manual && persistedVerdict?.verdict === "chinese") return;
-    if (!manual && translatedRef.current.key === key && translatedRef.current.itemId === itemId && translatedRef.current.source === source) return;
-    if (!manual && !hasTranslatableEnglishCandidate(source)) return;
-    if (manual && !/[a-z]{3,}/i.test(source)) {
-      setRemote({ source, status: "idle", manualEmpty: true });
-      return;
-    }
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const run = () => {
-      if (controller.signal.aborted) return;
-      setRemote({ source, status: "working" });
-      void translateReply(
-        key,
-        itemId,
-        source,
-        controller.signal,
-        manual ? { manual: true } : debounced ? { settled: true } : undefined,
-      ).then(result => {
-        if (controller.signal.aborted) return;
-        if (result.translation) {
-          translatedRef.current = { key, itemId, source };
-          setRemote({ source, text: result.translation, status: "idle" });
-        } else {
-          if (result.verdict) translatedRef.current = { key, itemId, source };
-          setRemote({
-            source,
-            status: "idle",
-            ...(manual ? { manualEmpty: true } : {}),
-            ...(result.verdict !== undefined ? { offerManual: result.offerManual === true } : {}),
-          });
-        }
-      }, () => {
-        if (!controller.signal.aborted) setRemote({ source, status: "failed" });
-      });
-    };
-    if (debounced) timer = setTimeout(run, CORE_STREAM_STABLE_MS);
-    else run();
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-      controller.abort();
-    };
-  }, [key, itemId, source, supplied, mode, manualAttempt, persistedVerdict]);
-  const remoteReply = remote.source === source ? remote.text : undefined;
-  const remoteStatus = remote.source === source ? remote.status : "idle";
-  const manualEmpty = remote.source === source && remote.manualEmpty === true;
-  const translation = localReply.translation ?? (core ? remoteReply : undefined);
-  const status = core ? remoteStatus : localReply.status;
-  const triggerManual = () => setManualReq(prev => ({ source, attempt: prev.source === source ? prev.attempt + 1 : 1 }));
-  const request = core ? triggerManual : localReply.request;
-  const resolvedOfferManual = remote.source === source && remote.offerManual !== undefined
-    ? remote.offerManual
-    : persistedVerdict !== undefined
-      ? persistedVerdict.offerManual
-      : canOfferManualCliTranslation(source);
-  const offerManual = !!core && !supplied && !translation && status === "idle" && !manualEmpty && resolvedOfferManual;
+  const localReply = useChineseReply(local && !core ? source : "", supplied && hasTranslatableEnglishCandidate(source) ? supplied : undefined, localAuto);
+  const remote = useCoreReply(source, supplied ? undefined : core);
+  const { translation, status, request } = core && !supplied ? remote : localReply;
+  const { manualEmpty, offerManual } = remote;
   const shown = original ? source : translation || source;
   const copied = useCopyFeedback(shown);
   const media = useMemo(() => parseMessageMedia(shown, true), [shown]);
   const text = media.images.length ? media.text : shown;
   const CopyIcon = copied.state === "copied" ? Check : copied.state === "failed" ? X : Copy;
   const openFile = useSessionFileOpener();
-  return <>
-    <MessageImages images={media.images} fitImage/>
+  const body = <>
     {text ? <Suspense fallback={<p className="cli-plain">{text}</p>}><RichText value={text} onOpenFile={openFile}/></Suspense> : null}
-    {translation ? <button type="button" className="text-button na-original" onClick={() => setOriginalSource(original ? "" : source)}>
-      <Languages size={12}/>{original ? "查看中文" : "查看原文"}
-    </button> : status !== "idle" ? <button type="button" className="text-button na-original" disabled={status === "working"} onClick={request}>
-      <Languages size={12}/>{status === "working" ? "正在翻译…" : status === "failed" ? "重试翻译" : "翻译成中文"}
-    </button> : offerManual ? <button type="button" className="text-button na-original" onClick={triggerManual}>
-      <Languages size={12}/>翻译成中文
-    </button> : manualEmpty ? <span className="na-original">无需翻译</span> : null}
+    <MessageImages images={media.images} fitImage messageKey={messageKey}/>
+  </>;
+  const translationAction = translation || status !== "idle" || offerManual ? (
+    <button type="button" className="na-original" disabled={status === "working"}
+      onClick={translation ? () => setOriginalSource(original ? "" : source) : request}>
+      <Languages size={13} strokeWidth={1.75} aria-hidden="true"/>
+      {translation ? (original ? "查看中文" : "查看原文") : status === "working" ? "正在翻译…" : status === "failed" ? "重试翻译" : "翻译成中文"}
+    </button>
+  ) : manualEmpty ? <span className="na-original">无需翻译</span> : null;
+  const copyLabel = copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制";
+  return <>
+    {wrapContent ? wrapContent(body) : body}
     {after}
-    {actions && <div className="na-reply-actions">
-      <button type="button" aria-label="复制" title={copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"} onClick={copied.copy}>
-        <CopyIcon size={13} strokeWidth={1.75} aria-hidden="true" />
-        <span>{copied.state === "copied" ? "已复制" : copied.state === "failed" ? "复制失败" : "复制"}</span>
-      </button>
-      {onBranch && <button type="button" aria-label="分支到新会话" title="分支到新会话" disabled={branching} onClick={onBranch}>
-        {branching ? <LoaderCircle size={13} strokeWidth={1.75} className="na-busy-icon" aria-hidden="true" /> : <GitBranch size={13} strokeWidth={1.75} aria-hidden="true" />}
-        <span>{branching ? "分支中…" : "分支"}</span>
-      </button>}
-      {execution}
+    {(actions || translationAction) && <div className="na-reply-actions">
+      {translationAction}
+      {actions && <>
+        <button type="button" aria-label="复制" title={copyLabel} onClick={copied.copy}>
+          <CopyIcon size={13} strokeWidth={1.75} aria-hidden="true" />
+          <span>{copyLabel}</span>
+        </button>
+        {onBranch && <button type="button" aria-label="分支到新会话" title="分支到新会话" disabled={branching} onClick={onBranch}>
+          {branching ? <LoaderCircle size={13} strokeWidth={1.75} className="na-busy-icon" aria-hidden="true" /> : <GitBranch size={13} strokeWidth={1.75} aria-hidden="true" />}
+          <span>{branching ? "分支中…" : "分支"}</span>
+        </button>}
+        {execution}
+      </>}
     </div>}
   </>;
 }
@@ -218,23 +314,64 @@ function Byline({ engine, ts }: { engine?: CliEngine; ts?: number }) {
   );
 }
 
+const TurnExecution = memo(function TurnExecution({
+  turnId,
+  hasDetails,
+  duration,
+  onOpen,
+  plan,
+  planOpen,
+  onTogglePlan,
+}: {
+  turnId: string;
+  hasDetails: boolean;
+  duration?: string;
+  onOpen?: (turnId: string) => void;
+  plan?: CliTurnPlan;
+  planOpen: boolean;
+  onTogglePlan?: (turnId: string) => void;
+}) {
+  const planNode = plan && onTogglePlan
+    ? <TurnPlanToggle plan={plan} open={planOpen} onToggle={() => onTogglePlan(turnId)}/>
+    : null;
+  if (!onOpen) return planNode;
+  if (!hasDetails) return duration || planNode ? <>{duration ? <span className="na-duration">{duration}</span> : null}{planNode}</> : null;
+  return <>
+    <button type="button" aria-label="执行详情" title="执行详情" onClick={() => onOpen(turnId)}>
+      {duration ?? "执行详情"}<ChevronRight size={13} strokeWidth={1.75} aria-hidden="true"/>
+    </button>
+    {planNode}
+  </>;
+});
+
 interface BlockViewProps {
   block: Block;
   engine?: CliEngine;
   translations?: Record<string, string>;
-  onEdit?: (messageId: string, text: string) => void;
+  editableEpoch?: number;
+  selected?: boolean;
+  selectMessage?(selection: MessageSelection | null): void;
   onSelectSession?: (key: CliSessionKey) => void;
   guideStatus?: string;
   byline?: boolean;
   actions?: boolean;
   local: boolean;
+  localAuto?: boolean;
   coreKey?: CliSessionKey;
+  coreGeneration?: number;
   coreAuto?: boolean;
   coreDebounce?: boolean;
   coreVerdict?: CliTranslationVerdictRecord;
-  onBranch?: (messageId: string) => void;
+  onBranch?: (messageId: string, turnId?: string) => void;
   branching?: boolean;
-  execution?: ReactNode;
+  executionTurnId?: string;
+  executionHasDetails?: boolean;
+  executionDuration?: string;
+  onOpenExecution?: (turnId: string) => void;
+  executionPlan?: CliTurnPlan;
+  executionPlanOpen?: boolean;
+  onTogglePlan?: (turnId: string) => void;
+  onTurnNode?: (id: string, node: HTMLElement | null) => void;
   canAnnotate?: boolean;
   notes?: Note[];
   onNotes?: (notes: Note[]) => void;
@@ -250,19 +387,30 @@ const BlockView = memo(function BlockView({
   block,
   engine,
   translations,
-  onEdit,
+  editableEpoch,
+  selected,
+  selectMessage,
   onSelectSession,
   guideStatus,
   byline = true,
   actions = true,
   local,
+  localAuto = false,
   coreKey,
+  coreGeneration,
   coreAuto,
   coreDebounce,
   coreVerdict,
   onBranch,
   branching = false,
-  execution,
+  executionTurnId,
+  executionHasDetails = false,
+  executionDuration,
+  onOpenExecution,
+  executionPlan,
+  executionPlanOpen = false,
+  onTogglePlan,
+  onTurnNode,
   canAnnotate = false,
   notes = NO_NOTES,
   onNotes,
@@ -274,14 +422,18 @@ const BlockView = memo(function BlockView({
   pagePaths,
 }: BlockViewProps) {
   const core = useMemo<CoreReply | undefined>(
-    () => (coreKey ? { key: coreKey, id: block.id, auto: coreAuto, debounce: coreDebounce, verdict: coreVerdict } : undefined),
-    [coreKey, block.id, coreAuto, coreDebounce, coreVerdict],
+    () => (coreKey ? { key: coreKey, id: block.id, generation: coreGeneration, auto: coreAuto, debounce: coreDebounce, verdict: coreVerdict } : undefined),
+    [coreKey, block.id, coreGeneration, coreAuto, coreDebounce, coreVerdict],
   );
   const handleBranch = useMemo(
-    () => (onBranch ? () => onBranch(block.id) : undefined),
-    [onBranch, block.id],
+    // the reply and its turn: a branch made here ends at this reply
+    () => (onBranch ? () => onBranch(block.id, block.kind === "assistant" ? block.item.turnId : undefined) : undefined),
+    [onBranch, block],
   );
-  // onEdit is passed only for a message that may still be revised
+  const setTurnRef = useCallback(
+    (node: HTMLDivElement | null) => { onTurnNode?.(block.id, node); },
+    [onTurnNode, block.id],
+  );
   const findAttrs = {
     "data-find-id": block.id,
     "data-find-hit": findHit ? "1" : undefined,
@@ -295,27 +447,43 @@ const BlockView = memo(function BlockView({
   switch (block.kind) {
     case "user": {
       if (isInterruptRecord(block.item.text)) return wrapAnnotated(<div className="cli-notice">你已中断本次请求</div>);
-      const teamCard = parseTeamCard(block.item.text);
+      const teamCard = block.item.pasteRanges ? null : parseTeamCard(block.item.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
+      const edit = editableEpoch === undefined ? undefined : () =>
+        selectMessage?.({ id: block.id, edit: { text: fullUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } });
+      const toggle = selectMessage && !block.item.queued ? () => {
+        if (!window.getSelection()?.toString()) selectMessage(selected ? null : { id: block.id });
+      } : undefined;
       return wrapAnnotated(
-        <div className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs} data-timeline-flash={flash ? "1" : undefined}>
-          <UserMessageContent text={fullUserText}/>
-          {onEdit ? <div className="na-user-actions"><button type="button" className="text-button na-edit-resend" aria-label="编辑并重发这条消息" title="编辑并重发" onClick={() => onEdit(block.item.id, fullUserText)}>编辑并重发</button></div> : null}
+        <div ref={setTurnRef} className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs}
+          data-message-selected={selected ? "1" : undefined} data-timeline-flash={flash ? "1" : undefined}
+          onClick={event => {
+            // Image-only prompts have no text bubble. Keep preview as the primary action.
+            if (event.target instanceof Element && event.target.closest(".message-media") && !event.currentTarget.querySelector(".cli-bubble")) toggle?.();
+          }}>
+          <UserMessageContent text={fullUserText} pasteRanges={block.item.pasteRanges} messageKey={block.id} toggle={toggle} expanded={!!selected} onEdit={edit}/>
+          {selected && <SentMessageActions text={fullUserText} onEdit={edit}/>}
           {guideStatus && <small>{guideStatus}</small>}
           {block.item.queued ? <small>排队中</small> : null}
         </div>,
       );
     }
     case "assistant": {
+      const executionNode = executionTurnId && (onOpenExecution ? (executionHasDetails || executionDuration || executionPlan) : executionPlan)
+        ? <TurnExecution turnId={executionTurnId} hasDetails={executionHasDetails} duration={executionDuration} onOpen={onOpenExecution} plan={executionPlan} planOpen={executionPlanOpen} onTogglePlan={onTogglePlan} />
+        : undefined;
       const reply = (
         <ReplyText
+          wrapContent={wrapAnnotated}
+          messageKey={block.id}
           actions={actions}
-          execution={execution}
+          execution={executionNode}
           onBranch={handleBranch}
           branching={branching}
           source={block.item.text}
           local={local}
+          localAuto={localAuto}
           core={core}
           supplied={translations && Object.hasOwn(translations, block.item.text) ? translations[block.item.text] : undefined}
           after={pagesKey && pagePaths?.length ? <PageCards sessionKey={pagesKey} paths={pagePaths}/> : undefined}
@@ -324,7 +492,7 @@ const BlockView = memo(function BlockView({
       return (
         <div className="cli-msg is-assistant markdown" data-testid="cli-assistant" {...findAttrs}>
           {byline ? <Byline engine={engine} ts={block.item.ts}/> : null}
-          {wrapAnnotated(reply)}
+          {reply}
         </div>
       );
     }
@@ -332,7 +500,7 @@ const BlockView = memo(function BlockView({
     case "notice": {
       const teamCard = parseTeamCard(block.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
-      return wrapAnnotated(<div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>);
+      return wrapAnnotated(<div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.level === "error" ? <FailureNotice text={block.text}/> : block.text}</div>);
     }
   }
 });
@@ -365,28 +533,6 @@ function GeminiSparkleSvg() {
       <path d={GEMINI_SPARKLE_PATH} fill={`url(#${uid}-r)`} />
       <path d={GEMINI_SPARKLE_PATH} fill={`url(#${uid}-y)`} />
       <path d={GEMINI_SPARKLE_PATH} fill={`url(#${uid}-g)`} />
-    </svg>
-  );
-}
-
-const NEXAGENT_COMPANION_PATH =
-  "M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z";
-
-function NexAgentCompanionSvg() {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "na";
-  return (
-    <svg viewBox="0 0 512 512" focusable="false">
-      <defs>
-        <linearGradient id={`${uid}-g`} x1="150" y1="85" x2="346" y2="435" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#38BA72" />
-          <stop offset="1" stopColor="#097246" />
-        </linearGradient>
-      </defs>
-      <path fill={`url(#${uid}-g)`} d={NEXAGENT_COMPANION_PATH} />
-      <g className="na-companion-eyes" fill="#F4FFF6">
-        <rect x="174" y="212" width="43" height="82" rx="21.5" />
-        <rect x="285" y="212" width="43" height="82" rx="21.5" />
-      </g>
     </svg>
   );
 }
@@ -431,15 +577,33 @@ function LiveWorkingCommand({ text }: { text: string }) {
 export function WorkingRow({ engine, label, command, byline, preview, onOpen }: {
   engine?: CliEngine; label: string; command?: string; byline: boolean; preview?: string; onOpen?(): void;
 }) {
-  const activeEngine = engine ?? "claude";
   const displayCommand = command?.trim() || label;
+  const openFile = useSessionFileOpener();
   return (
-    <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
-      {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
-      {preview && <div className="na-working-preview">{preview}</div>}
+    <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={engine}>
+      {byline ? <Byline engine={engine}/> : null}
+      {preview && (
+        <div className="na-working-preview markdown">
+          <Suspense fallback={<p className="cli-plain">{preview}</p>}>
+            <RichText value={preview} pending onOpenFile={openFile} />
+          </Suspense>
+        </div>
+      )}
       <button type="button" className="na-working-indicator" aria-label={onOpen ? "执行详情" : displayCommand}
         title={onOpen ? "执行详情" : undefined} disabled={!onOpen} onClick={onOpen}>
-        {activeEngine === "claude" ? (
+        <HarnessWorking engine={engine} label={label}/>
+        {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
+        {onOpen && <ChevronRight size={13} aria-hidden="true"/>}
+      </button>
+    </div>
+  );
+}
+
+/** Each harness keeps its own working animation, also used in the head of a running plan card. */
+export function HarnessWorking({ engine, label }: { engine?: CliEngine; label: string }) {
+  return (
+    <>
+        {engine === "claude" ? (
           <span className="na-working-dots" data-kind="claude-ember" role="status" aria-label={label}>
             <span className="na-claude-halo" aria-hidden="true" />
             <span className="na-claude-halo-inner" aria-hidden="true" />
@@ -449,7 +613,7 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
               </svg>
             </span>
           </span>
-        ) : activeEngine === "codex" ? (
+        ) : engine === "codex" ? (
           <span className="na-working-dots" data-kind="codex-step" role="status" aria-label={label}>
             <span className="na-codex-halo" aria-hidden="true" />
             <span className="na-codex-halo-inner" aria-hidden="true" />
@@ -459,7 +623,7 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
               </svg>
             </span>
           </span>
-        ) : activeEngine === "agy" ? (
+        ) : engine === "agy" ? (
           <span className="na-working-dots" data-kind="agy-gemini" role="status" aria-label={label}>
             <span className="na-agy-halo" aria-hidden="true" />
             <span className="na-agy-halo-inner" aria-hidden="true" />
@@ -469,202 +633,52 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
           </span>
         ) : (
           <span className="na-working-dots" data-kind="nexagent-companion" role="status" aria-label={label}>
-            <span className="na-companion-halo" aria-hidden="true" />
-            <span className="na-companion-halo-inner" aria-hidden="true" />
-            <span className="na-companion-mark" aria-hidden="true">
-              <NexAgentCompanionSvg />
-            </span>
+            <ThinkingAvatar appearance={{ kind: "plush", id: "green" }} size={17}/>
           </span>
         )}
-        {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
-        {onOpen && <ChevronRight size={13} aria-hidden="true"/>}
-      </button>
-    </div>
+    </>
   );
-}
-
-/** How long after sending a message may still be edited and resent once the turn is no longer active. */
-export const EDIT_WINDOW_MS = 20_000;
-
-/** The latest user message may be edited while the session is active (even after the model begins answering)
- * or within EDIT_WINDOW_MS of sending. `next` is when the time window expires while idle. */
-export function editableMessages(blocks: readonly Block[], now: number, active = false): { ids: Set<string>; next: number | null } {
-  const ids = new Set<string>();
-  let next: number | null = null;
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const block = blocks[i];
-    if (block.kind !== "user" || block.item.queued || isInterruptRecord(block.item.text) || parseTeamCard(block.item.text)) continue;
-    const until = block.item.ts + EDIT_WINDOW_MS;
-    if (active || (block.item.ts > 0 && until > now)) {
-      ids.add(block.id);
-      if (!active && block.item.ts > 0 && until > now) next = until;
-    }
-    break;
-  }
-  return { ids, next };
-}
-
-function UserQuoteCard({ text }: { text: string }) {
-  const long = text.length > 120 || text.split("\n").length > 3;
-  const [expanded, setExpanded] = useState(false);
-  const toggle = () => {
-    if (!long) return;
-    if (window.getSelection?.()?.toString()) return;
-    setExpanded((value) => !value);
-  };
-  return (
-    <blockquote
-      className="na-user-quote"
-      data-collapsible={long ? "1" : undefined}
-      data-expanded={expanded ? "1" : undefined}
-      title={long ? (expanded ? "点击收起引用" : "点击展开完整引用") : undefined}
-      onClick={toggle}
-    >
-      <span className="na-user-quote-body">{text}</span>
-    </blockquote>
-  );
-}
-
-function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnnotation[] }) {
-  const [open, setOpen] = useState(false);
-  const [placement, setPlacement] = useState<"top" | "bottom">("top");
-  const wrapRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: Event) => {
-      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("keydown", escape);
-    };
-  }, [open]);
-
-  const toggle = () => {
-    if (open) {
-      setOpen(false);
-      return;
-    }
-    const el = wrapRef.current;
-    if (el) {
-      const rect = el.getBoundingClientRect();
-      const scrollHost = el.closest(".cli-transcript");
-      const topLimit = scrollHost ? scrollHost.getBoundingClientRect().top : 0;
-      setPlacement(rect.top - topLimit < 220 ? "bottom" : "top");
-    }
-    setOpen(true);
-  };
-
-  return (
-    <div ref={wrapRef} className="na-sent-annotations" data-open={open ? "1" : undefined}>
-      {open ? (
-        <div
-          className="na-sent-notes-popover"
-          data-placement={placement}
-          role="dialog"
-          aria-label="已发送注释"
-        >
-          <div className="na-notes-list is-readonly" role="list">
-            {annotations.map((ann, index) => (
-              <div key={`${index}-${ann.quote.slice(0, 24)}`} className="na-note-row" role="listitem">
-                <span className="na-note-index">{index + 1}.</span>
-                <div className="na-note-content">
-                  <div className="na-note-label">所选文本:</div>
-                  <div className="na-note-quote">{ann.quote}</div>
-                  <div className="na-note-label is-comment">用户评论:</div>
-                  <div className="na-note-comment">{ann.body}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
-      <button
-        type="button"
-        className="na-sent-notes-pill"
-        aria-expanded={open}
-        onClick={toggle}
-      >
-        <MessageSquareText size={14} aria-hidden="true"/>
-        <span>{annotations.length} 条注释</span>
-      </button>
-    </div>
-  );
-}
-
-function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES }: { text: string; localImages?: readonly MessageImage[] }) {
-  const text = unwrapPastedContent(raw);
-  const media = useMemo(() => parseMessageMedia(text, true), [text]);
-  const caption = media.images.length ? media.text : text;
-  const parsedAnn = useMemo(() => (caption ? parseSentAnnotations(caption) : { text: "", annotations: [] }), [caption]);
-  const bodyText = parsedAnn.annotations.length ? parsedAnn.text : caption;
-  const parts = useMemo(() => (bodyText ? parseUserMessageParts(bodyText) : []), [bodyText]);
-  const images = localImages.length ? [...localImages, ...media.images] : media.images;
-  const hasMedia = images.length > 0;
-  // the pictures sit in the message's top-left corner, outside the bubble so they never inflate it;
-  // without words they stand on their own
-  const plain = parts.length === 0 || isPlainUserMessageParts(parts);
-  return <>
-    {hasMedia ? <MessageImages images={images} fitImage/> : null}
-    {bodyText ? (
-      <div className="cli-bubble" data-media={hasMedia ? true : undefined}>
-        {plain ? bodyText : (
-          <div className="na-user-parts">
-            {parts.map((part, index) => (
-              part.kind === "quote"
-                ? <UserQuoteCard key={`q-${index}`} text={part.text}/>
-                : <div key={`t-${index}`} className="na-user-text">
-                    {part.segments.map((seg, segIndex) => (
-                      seg.kind === "quoteChip"
-                        ? <span key={`c-${segIndex}`} className="na-user-quote-chip">
-                            <Quote size={10} aria-hidden="true"/>
-                            <span>引用</span>
-                          </span>
-                        : <span key={`s-${segIndex}`}>{seg.text}</span>
-                    ))}
-                  </div>
-            ))}
-          </div>
-        )}
-      </div>
-    ) : null}
-    {parsedAnn.annotations.length ? <SentAnnotationsPill annotations={parsedAnn.annotations}/> : null}
-  </>;
 }
 
 /** A message the user sent that the session's records do not hold yet. */
-export function EchoMessage({ text, images }: MessageEcho) {
-  const [local, setLocal] = useState<{ files: readonly File[]; images: MessageImage[] }>();
-  useEffect(() => {
-    if (!images?.length) return;
-    let live = true;
-    void Promise.all(images.map(async (file, index) => ({
-      id: `local-${index}`, previewUrl: await localImageURL(file), url: "", name: "图片", alt: "图片",
-    }))).then(previews => {
-      if (live) setLocal({ files: images, images: previews.filter(item => item.previewUrl) });
-    });
-    return () => { live = false; };
-  }, [images]);
+export function EchoMessage({ text, images, messageKey, pasteRanges }: MessageEcho & { messageKey?: string }) {
+  const local = images?.map((file, index) => ({
+    id: `local-${index}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
+  }));
   return (
     <div className="cli-msg is-user" data-testid="cli-user-echo">
-      <UserMessageContent text={text} localImages={local?.files === images ? local?.images : undefined}/>
+      <UserMessageContent text={text} pasteRanges={pasteRanges} localImages={local} messageKey={messageKey}/>
     </div>
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, onEdit, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, hidden = NO_HIDDEN, working, deliveryLabel, scrollPinNonce = 0, active = false, running = active, compact = false }: { deliveryLabel?: string; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: ReadonlySet<string>; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; awaiting?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; onEdit?(messageId: string, text: string): void; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop, onScrollPillChange }: { onStop?(): Promise<unknown>; onScrollPillChange?(visible: boolean): void; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
-  // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
-  const touchedFiles = useRef(new Map<string, string>());
+  // Agents often name a file by its bare name ("items.ts"): index touched paths lazily on bare-name click.
+  const latestItemsRef = useRef<readonly CliItem[]>(EMPTY_TRANSCRIPT.items);
+  const touchedFilesCacheRef = useRef<{ sessionKey: CliSessionKey; items: readonly CliItem[]; map: Map<string, string> } | null>(null);
   const openFile = useMemo(() => openFileIn ? (ref: FileRef, external: boolean) => {
-    const known = /[\\/]/.test(ref.path) || ref.path.startsWith("~") ? undefined : touchedFiles.current.get(ref.path.toLowerCase());
+    let known: string | undefined;
+    if (!/[\\/]/.test(ref.path) && !ref.path.startsWith("~")) {
+      const currentItems = latestItemsRef.current;
+      let cache = touchedFilesCacheRef.current;
+      if (!cache || cache.sessionKey !== sessionKey || cache.items !== currentItems) {
+        const byName = new Map<string, string>();
+        for (const item of currentItems) {
+          for (const path of item.turnInfo?.pages ?? []) byName.set(fileName(path).toLowerCase(), path);
+          for (const path of item.turnInfo?.files ?? []) byName.set(fileName(path).toLowerCase(), path);
+          if (item.kind !== "tool") continue;
+          for (const line of item.input.split("\n")) {
+            const parsed = parseFileRef(line.trim(), { loose: true });
+            if (parsed && /[\\/]/.test(parsed.path)) byName.set(fileName(parsed.path).toLowerCase(), parsed.path);
+          }
+        }
+        cache = { sessionKey, items: currentItems, map: byName };
+        touchedFilesCacheRef.current = cache;
+      }
+      known = cache.map.get(ref.path.toLowerCase());
+    }
     openFileIn(sessionKey, known ? { ...ref, path: known } : ref, external);
   } : undefined, [openFileIn, sessionKey]);
   const memory = useMemo(() => cachedTranscript(stream, sessionKey), [stream, sessionKey]);
@@ -672,34 +686,64 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   // Disk pages omit tool calls and thinking. Never use that sparse preview as a pagination cursor
   // or merge it with a live page: the first authoritative response replaces it, even if empty.
   const [preview, setPreview] = useState<CliItem[] | null>(null);
-  const items = transcript.items.length ? transcript.items : preview ?? transcript.items;
-  const more = transcript.more;
-  useEffect(() => {
-    const byName = new Map<string, string>();
-    for (const item of items) {
-      for (const path of item.turnInfo?.pages ?? []) byName.set(fileName(path).toLowerCase(), path);
-      for (const path of item.turnInfo?.files ?? []) byName.set(fileName(path).toLowerCase(), path);
-      if (item.kind !== "tool") continue;
-      for (const line of item.input.split("\n")) {
-        const ref = parseFileRef(line.trim(), { loose: true });
-        if (ref && /[\\/]/.test(ref.path)) byName.set(fileName(ref.path).toLowerCase(), ref.path);
-      }
+  const paneVisibleRef = useRef(paneVisible);
+  paneVisibleRef.current = paneVisible;
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const liveTranscriptRef = useRef<TranscriptSyncState>(transcript);
+  const livePreviewRef = useRef<CliItem[] | null>(preview);
+  const renderedTranscriptItemsRef = useRef(transcript.items);
+  renderedTranscriptItemsRef.current = transcript.items;
+  const hasDeferredTranscriptRef = useRef(false);
+  const pendingPrependAnchorRef = useRef<{ sessionKey: CliSessionKey; epoch: number } | null>(null);
+  const deferredFlushTargetRef = useRef<CliItem[] | null>(null);
+  const displayStatusRef = useRef({ sessionKey, active, running, working });
+  if (paneVisible || displayStatusRef.current.sessionKey !== sessionKey) {
+    const prev = displayStatusRef.current;
+    if (prev.sessionKey !== sessionKey || prev.active !== active || prev.running !== running || prev.working !== working) {
+      displayStatusRef.current = { sessionKey, active, running, working };
     }
-    touchedFiles.current = byName;
-  }, [items]);
+  }
+  const displayActive = displayStatusRef.current.active;
+  const displayRunning = displayStatusRef.current.running;
+  const displayWorking = displayStatusRef.current.working;
+  const items = transcript.items.length ? transcript.items : preview ?? transcript.items;
+  latestItemsRef.current = items;
+  const more = transcript.more;
   const [translationEnabled, setTranslationEnabled] = useState(memory?.translationEnabled);
+  const [translationAuto, setTranslationAuto] = useState(memory?.translationAuto === true);
+  const [translationGeneration, setTranslationGeneration] = useState(0);
+  const settingsRevision = useRef(0);
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>(() => memory?.translationVerdicts ?? {});
   useEffect(() => { onItems?.(transcript.items); }, [transcript.items, onItems]);
   const [loading, setLoading] = useState(true);
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState("");
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const scroll = useTranscriptScroll({ scrollRef, contentRef: listRef, observeKey: sessionKey });
+  const [showScrollPill, setShowScrollPill] = useState(false);
+  const onScrollPillChangeRef = useRef(onScrollPillChange);
+  onScrollPillChangeRef.current = onScrollPillChange;
+  useEffect(() => {
+    onScrollPillChangeRef.current?.(showScrollPill);
+  }, [showScrollPill]);
+  useEffect(() => () => { onScrollPillChangeRef.current?.(false); }, []);
+  const scheduleActiveTurnOnResizeRef = useRef<(viewportChanged: boolean, following: boolean) => void>(() => {});
+  const scroll = useTranscriptScroll({
+    scrollRef,
+    contentRef: listRef,
+    observeKey: paneVisible && !hidden ? sessionKey : null,
+    pillShowDistance: compact ? 280 : SCROLL_TO_BOTTOM_THRESHOLD,
+    pillHideDistance: compact ? 120 : SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
+    onPillChange: setShowScrollPill,
+    onResize: ({ viewportChanged, following }) => scheduleActiveTurnOnResizeRef.current(viewportChanged, following),
+  });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
-  const latestTranscript = useRef({ sessionKey, ...transcript, translationEnabled, translationVerdicts });
-  latestTranscript.current = { sessionKey, ...transcript, translationEnabled, translationVerdicts };
+  const latestTranscript = useRef({ sessionKey, ...liveTranscriptRef.current, translationEnabled, translationAuto, translationVerdicts });
+  latestTranscript.current = { sessionKey, ...liveTranscriptRef.current, translationEnabled, translationAuto, translationVerdicts };
   const position = useRef<ReadingPosition | undefined>(undefined);
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
@@ -720,27 +764,91 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const refreshDeltas = useRef<TranscriptDelta[] | null>(null);
   const generation = useRef(0);
   const localTail = useRef<StoredTail | undefined>(undefined);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPersistTimer = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+  }, []);
+  const schedulePersist = useCallback(() => {
+    clearPersistTimer();
+    const scope = localCacheScope();
+    const key = sessionKeyRef.current;
+    if (!scope || loadingRef.current || !fetchedAt.current) return;
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      const last = latestTranscript.current;
+      if (last.sessionKey === key) persistTranscript(scope, key, last, localTail.current);
+    }, 500);
+  }, [clearPersistTimer]);
+  useEffect(() => clearPersistTimer, [clearPersistTimer]);
+  const commitTranscript = useCallback((
+    updater: TranscriptSyncState | ((current: TranscriptSyncState) => TranscriptSyncState),
+    immediate = false,
+  ) => {
+    const current = liveTranscriptRef.current;
+    const next = typeof updater === "function" ? updater(current) : updater;
+    if (!immediate && next === current) return;
+    liveTranscriptRef.current = next;
+    if (latestTranscript.current.sessionKey === sessionKeyRef.current) {
+      latestTranscript.current = { ...latestTranscript.current, ...next };
+    }
+    if (immediate || paneVisibleRef.current) {
+      hasDeferredTranscriptRef.current = false;
+      if (immediate) {
+        pendingPrependAnchorRef.current = null;
+        deferredFlushTargetRef.current = null;
+      } else if (deferredFlushTargetRef.current !== null) {
+        deferredFlushTargetRef.current = next.items;
+      }
+      setTranscript(next);
+    } else {
+      hasDeferredTranscriptRef.current = true;
+      schedulePersist();
+    }
+  }, [schedulePersist]);
+  const commitPreview = useCallback((next: CliItem[] | null, immediate = false) => {
+    livePreviewRef.current = next;
+    if (immediate || paneVisibleRef.current) {
+      setPreview(next);
+    } else {
+      hasDeferredTranscriptRef.current = true;
+    }
+  }, []);
 
   const loadFirst = useCallback(async () => {
     const mine = ++generation.current;
+    const settingsAtStart = settingsRevision.current;
     const resetAtStart = streamResets.current;
     const pushed: TranscriptDelta[] = [];
     refreshDeltas.current = pushed;
+    loadingRef.current = true;
     setLoading(true);
     setError("");
     try {
       const page = await fetchItems(sessionKey);
       if (generation.current !== mine) return;
+      nextBeforeRef.current = page.nextBefore;
       // Pushes that arrived while the page was loading stay.
       if (streamResets.current === resetAtStart) {
-        setPreview(null);
-        setTranscript((current) => {
+        commitPreview(null);
+        commitTranscript((current) => {
           let next = applyTranscriptSnapshot(current, page);
           for (const delta of pushed) next = applyTranscriptDelta(next, delta);
+          const keptOldest = next.epoch === current.epoch
+            && next.view === current.view
+            && current.items.length > 0
+            && next.items.length > 0
+            && next.items[0]!.id === current.items[0]!.id;
+          if (!keptOldest) pendingPrependAnchorRef.current = null;
           return next;
         });
       }
-      setTranslationEnabled(page.translationEnabled ?? null);
+      if (settingsAtStart === settingsRevision.current) {
+        setTranslationEnabled(page.translationEnabled ?? null);
+        setTranslationAuto(page.translationAuto === true);
+      }
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...prev, ...page.translationVerdicts }));
       }
@@ -748,43 +856,58 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     } catch (cause) {
       if (generation.current === mine && streamResets.current === resetAtStart) setError(cliErrorText(cause, "记录读取失败"));
     } finally {
-      if (generation.current === mine) { refreshDeltas.current = null; setLoading(false); }
+      if (generation.current === mine) {
+        refreshDeltas.current = null;
+        loadingRef.current = false;
+        setLoading(false);
+        if (!paneVisibleRef.current) schedulePersist();
+      }
     }
-  }, [sessionKey]);
+  }, [sessionKey, commitPreview, commitTranscript, schedulePersist]);
 
   useEffect(() => {
     const prevKey = prevSessionKeyRef.current;
     prevSessionKeyRef.current = sessionKey;
     const promotedFromLaunch = prevKey !== null && isLaunchKey(prevKey) && !isLaunchKey(sessionKey);
     fetchedAt.current = memory?.refreshedAt ?? 0;
-    setPreview(null);
+    commitPreview(null, true);
     if (!promotedFromLaunch || memory?.items.length) {
-      setTranscript(memory ?? EMPTY_TRANSCRIPT);
+      commitTranscript(memory ?? EMPTY_TRANSCRIPT, true);
     } else {
-      setTranscript((current) => (current.more ? { ...current, more: false } : current));
+      commitTranscript((current) => (current.more ? { ...current, more: false } : current), true);
     }
     setTranslationEnabled(memory?.translationEnabled);
+    setTranslationAuto(memory?.translationAuto === true);
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
     setError("");
     if (!promotedFromLaunch && !memory?.position) scroll.reset(true);
-    const scope = localCacheScope();
+    const scope = localCacheScope(), workspace = agentWorkspaceScope();
     localTail.current = undefined;
     let stopped = false, removed = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
     const settingsController = new AbortController();
     const onSettingsChanged = (event: Event) => {
-      const enabled = (event as CustomEvent<boolean | null>).detail;
+      const detail = (event as CustomEvent<boolean | null | { enabled?: boolean | null; auto?: boolean }>).detail;
+      const enabled = typeof detail === "object" && detail !== null ? detail.enabled : detail;
       if (enabled !== true && enabled !== false && enabled !== null) return;
+      const auto = typeof detail === "object" && detail !== null ? detail.auto === true : false;
       settingsController.abort();
       setTranslationEnabled(enabled);
+      setTranslationAuto(auto);
+      setTranslationGeneration(++settingsRevision.current);
     };
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
-      if (stopped || removed || release || scope !== localCacheScope()) return;
-      if (isLaunchKey(sessionKey)) { setLoading(false); return; }
+      if (stopped || removed || release || workspace !== agentWorkspaceScope()) return;
+      // Call retention can rotate the disk cache while this same session is still mounted.
+      if (scope !== localCacheScope()) cached = undefined;
+      if (isLaunchKey(sessionKey)) { loadingRef.current = false; setLoading(false); return; }
       localTail.current = cached;
       if (cached && !memory) {
-        setPreview(cached.items);
-        setTranslationEnabled(cached.translationEnabled ?? null);
+        commitPreview(cached.items);
+        if (!settingsController.signal.aborted) {
+          setTranslationEnabled(cached.translationEnabled ?? null);
+          setTranslationAuto(cached.translationAuto === true);
+        }
         setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks.filter(Boolean) ?? [] : undefined);
@@ -793,23 +916,39 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         return;
       }
       if (!memory || memory.translationEnabled === undefined || Date.now() - memory.refreshedAt >= 30_000) {
-        void fetchTranslationEnabled(settingsController.signal).then(enabled => {
-          if (!stopped && !settingsController.signal.aborted) setTranslationEnabled(enabled);
+        void fetchTranslationPolicy(settingsController.signal).then(policy => {
+          if (!stopped && !settingsController.signal.aborted) {
+            setTranslationEnabled(policy.enabled);
+            setTranslationAuto(policy.auto);
+          }
         }, () => { /* A transient failure keeps the cached preference. */ });
       }
       fallback = setTimeout(() => void loadFirst(), 1200);
     };
     if (memory || !scope) open(memory);
     else void readTail(scope, sessionKey).then(open);
-    let batch: { items: CliItem[]; more?: boolean; epoch?: number; view?: "conversation" } | undefined;
-    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation") => {
+    let batch: { items: CliItem[]; more?: boolean; nextBefore?: string; epoch?: number; view?: "conversation" } | undefined;
+    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string) => {
       clearTimeout(fallback);
       streamResets.current++;
       fetchedAt.current = Date.now();
-      setPreview(null);
+      commitPreview(null);
       setError("");
+      loadingRef.current = false;
       setLoading(false);
-      setTranscript(current => applyTranscriptSnapshot(current, { items, more, epoch, view }));
+      commitTranscript(current => {
+        const next = applyTranscriptSnapshot(current, { items, more, epoch, view });
+        const keptOldest = next.epoch === current.epoch
+          && next.view === current.view
+          && current.items.length > 0
+          && next.items.length > 0
+          && next.items[0].id === current.items[0].id;
+        if (!keptOldest) pendingPrependAnchorRef.current = null;
+        if (!keptOldest || !nextBeforeRef.current) {
+          nextBeforeRef.current = nextBefore;
+        }
+        return next.more || !nextBeforeRef.current ? next : { ...next, more: true };
+      });
     };
     const off = stream.on((event) => {
       if (event.type === "status") batch = undefined;
@@ -842,14 +981,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           view: message.view,
           ...(message.epoch !== undefined ? { epoch: message.epoch } : {}),
           translationEnabled: previous?.translationEnabled,
+          translationAuto: previous?.translationAuto,
         };
         localTail.current = tail;
         stream.updateSessionKnown(sessionKey, tail.marks);
-        acceptPage(rebuilt, message.more === true, message.epoch, message.view);
+        acceptPage(rebuilt, message.more === true, message.epoch, message.view, message.nextBefore);
         return;
       }
       if (message.reset) {
-        batch = { items: [], more: message.more, epoch: message.epoch, view: message.view };
+        batch = { items: [], more: message.more, nextBefore: message.nextBefore, epoch: message.epoch, view: message.view };
       }
       if (!batch) {
         const delta: TranscriptDelta = {
@@ -860,20 +1000,20 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           ...(message.more !== undefined ? { more: message.more } : {}),
         };
         refreshDeltas.current?.push(delta);
-        setTranscript((current) => applyTranscriptDelta(current, delta));
+        commitTranscript((current) => applyTranscriptDelta(current, delta));
         return;
       }
       batch.items.push(...message.items);
       if (message.continues) return;
       const page = batch;
       batch = undefined;
-      acceptPage(page.items, page.more === true, page.epoch ?? message.epoch, page.view ?? message.view);
+      acceptPage(page.items, page.more === true, page.epoch ?? message.epoch, page.view ?? message.view, page.nextBefore ?? message.nextBefore);
     });
     return () => {
       const last = latestTranscript.current;
-      if (!removed && last.sessionKey === sessionKey && fetchedAt.current && scope === localCacheScope()) {
+      if (!removed && last.sessionKey === sessionKey && fetchedAt.current && workspace === agentWorkspaceScope()) {
         rememberTranscript(stream, sessionKey, last, localTail.current, fetchedAt.current, position.current);
-        persistTranscript(scope, sessionKey, last, localTail.current);
+        persistTranscript(localCacheScope(), sessionKey, last, localTail.current);
       }
       generation.current++;
       stopped = true;
@@ -883,17 +1023,35 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       off();
       release?.();
     };
-  }, [stream, sessionKey, memory, loadFirst, scroll.reset]);
+  }, [stream, sessionKey, memory, loadFirst, scroll.reset, commitPreview, commitTranscript]);
 
   useEffect(() => {
-    const scope = localCacheScope();
-    if (!scope || loading || !fetchedAt.current) return;
-    const timer = setTimeout(() => {
-      const last = latestTranscript.current;
-      if (last.sessionKey === sessionKey) persistTranscript(scope, sessionKey, last, localTail.current);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [sessionKey, loading, transcript, translationEnabled, translationVerdicts]);
+    schedulePersist();
+    return clearPersistTimer;
+  }, [sessionKey, loading, transcript, translationEnabled, translationAuto, translationVerdicts, schedulePersist, clearPersistTimer]);
+
+  useLayoutEffect(() => {
+    if (!paneVisible || !hasDeferredTranscriptRef.current) return;
+    hasDeferredTranscriptRef.current = false;
+    const nextTranscript = liveTranscriptRef.current;
+    const nextPreview = livePreviewRef.current;
+    const renderedItems = renderedTranscriptItemsRef.current;
+    const pendingPrepend = pendingPrependAnchorRef.current;
+    pendingPrependAnchorRef.current = null;
+    if (pendingPrepend
+      && pendingPrepend.sessionKey === sessionKeyRef.current
+      && pendingPrepend.epoch === nextTranscript.epoch
+      && renderedItems.length > 0
+      && nextTranscript.items !== renderedItems) {
+      const oldestRenderedId = renderedItems[0]!.id;
+      if (nextTranscript.items.findIndex((item) => item.id === oldestRenderedId) > 0) {
+        scroll.capturePrependAnchor();
+      }
+    }
+    deferredFlushTargetRef.current = nextTranscript.items !== renderedItems ? nextTranscript.items : null;
+    setTranscript(nextTranscript);
+    setPreview(nextPreview);
+  }, [paneVisible, scroll.capturePrependAnchor]);
 
   const settledPending = useMemo(() => settlePending(pending, transcript.items), [pending, transcript.items]);
   const echoShown = !!echo && !transcript.items.some((item) => item.kind === "user");
@@ -903,44 +1061,99 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
   }, [echo, echoShown, onEchoSettled, sessionKey]);
 
+  const dispatchWorkers = useMemo(() => {
+    if (!teamRuns?.length) return [] as CliTeamWorkerView[];
+    const out: CliTeamWorkerView[] = [];
+    const seen = new Set<string>();
+    for (const run of teamRuns) {
+      for (const worker of visibleTeamWorkers(run.workers)) {
+        if (seen.has(worker.id) || worker.createdAt <= 0) continue;
+        seen.add(worker.id);
+        out.push(worker);
+      }
+    }
+    out.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    return out;
+  }, [teamRuns]);
+
   // after a render: keep the tail in view while following, or hold the reader's
   // place after older items were put in front
   useLayoutEffect(() => {
+    if (!paneVisible) {
+      deferredFlushTargetRef.current = null;
+      return;
+    }
+    if (deferredFlushTargetRef.current !== null && transcript.items !== deferredFlushTargetRef.current) return;
+    deferredFlushTargetRef.current = null;
     scroll.applyLayout();
-  }, [items, !!working, settledPending.length, guides?.length, echoShown, deliveryLabel, scroll.applyLayout]);
+  }, [paneVisible, transcript.items, items, !!displayWorking, settledPending.length, guides?.length, echoShown, dispatchWorkers.length, scroll.applyLayout]);
 
   useLayoutEffect(() => {
     if (scrollPinNonce > 0) scroll.pinToBottom("auto");
   }, [scrollPinNonce, scroll.pinToBottom]);
 
   const olderBusy = useRef(false);
+  const nextBeforeRef = useRef<string | undefined>(undefined);
+  useEffect(() => { nextBeforeRef.current = undefined; }, [sessionKey]);
   const loadOlder = useCallback(async () => {
     const { items, epoch, view } = latestTranscript.current;
-    const before = oldestId(items);
+    const fallbackOldest = oldestId(items.filter((item) => !item.id.startsWith("evt:")));
+    const before = nextBeforeRef.current ?? fallbackOldest;
     if (!before || !scrollRef.current || olderBusy.current) return;
+    const crossSegment = before.startsWith("seg:");
+    const isSegmentBoundary = crossSegment && before.endsWith(":");
+    const anchorOldest = oldestId(items);
     const mine = generation.current;
     const stillCurrent = () => generation.current === mine && latestTranscript.current.sessionKey === sessionKey
-      && latestTranscript.current.epoch === epoch && oldestId(latestTranscript.current.items) === before;
+      && latestTranscript.current.epoch === epoch && oldestId(latestTranscript.current.items) === anchorOldest;
     olderBusy.current = true;
     setLoadingOlder(true);
     setOlderError("");
     try {
-      const page = await fetchItems(sessionKey, before);
+      const scope = localCacheScope();
+      const cached = scope ? await readOlderPage(scope, sessionKey, before) : undefined;
       if (!stillCurrent()) return;
-      if (page.view !== view || (page.epoch !== undefined && epoch > 0 && page.epoch !== epoch)) {
+      const cacheValid = cached && cached.view === view && (cached.epoch === undefined || epoch === 0 || cached.epoch === epoch);
+      const page = cacheValid ? cached : await fetchItems(sessionKey, before);
+      if (!stillCurrent()) return;
+      if (page.view !== view || (!crossSegment && page.epoch !== undefined && epoch > 0 && page.epoch !== epoch)) {
         setOlderError("会话记录已变化，请重试");
         return;
       }
+      if (!cacheValid && scope) {
+        persistOlderPage(scope, sessionKey, before, {
+          items: page.items,
+          more: page.more,
+          ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
+          ...(page.view ? { view: page.view } : {}),
+          ...(page.translationVerdicts ? { translationVerdicts: page.translationVerdicts } : {}),
+          ...(page.nextBefore ? { nextBefore: page.nextBefore } : {}),
+        });
+      }
       const shownIds = new Set(latestTranscript.current.items.map(item => item.turnId ?? item.id));
-      if (page.more && page.items.every(item => shownIds.has(item.turnId ?? item.id))) {
+      if (!isSegmentBoundary && page.more && page.items.every(item => shownIds.has(item.turnId ?? item.id))) {
         setOlderError("历史游标未前进，请重试");
         return;
       }
+      nextBeforeRef.current = page.nextBefore;
       const older = view === "conversation" ? page.items.filter(item => !shownIds.has(item.turnId ?? item.id)) : page.items;
-      scroll.capturePrependAnchor();
-      setTranscript(current => current.view === view && current.epoch === epoch && oldestId(current.items) === before
-        ? { ...current, items: prependItems(current.items, older), more: page.more }
-        : current);
+      let didPrepend = false;
+      if (paneVisibleRef.current && older.length > 0) {
+        scroll.capturePrependAnchor();
+      }
+      commitTranscript(current => {
+        if (current.view !== view || current.epoch !== epoch || oldestId(current.items) !== anchorOldest) {
+          return current;
+        }
+        const nextItems = prependItems(current.items, older);
+        if (nextItems.length > current.items.length && current.items.length > 0) {
+          didPrepend = true;
+        }
+        return { ...current, items: nextItems, more: page.more };
+      });
+      if (didPrepend && !paneVisibleRef.current) {
+        pendingPrependAnchorRef.current = { sessionKey, epoch };
+      }
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...page.translationVerdicts, ...prev }));
       }
@@ -952,30 +1165,99 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       olderBusy.current = false;
       setLoadingOlder(false);
     }
-  }, [sessionKey, scroll.capturePrependAnchor]);
+  }, [sessionKey, scroll.capturePrependAnchor, commitTranscript]);
 
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [flashTurnId, setFlashTurnId] = useState<string | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const turnNodesRef = useRef(new Map<string, HTMLElement>());
+  const orderedTurnNodesRef = useRef<Array<{ id: string; node: HTMLElement }>>([]);
+  const prevOrderedTurnIdsRef = useRef<{ sessionKey: CliSessionKey; ids: readonly string[] }>({ sessionKey, ids: EMPTY_STRINGS });
+  const lastActiveIndexRef = useRef(-1);
+  const activeTurnIdRef = useRef<string | null>(null);
+  activeTurnIdRef.current = activeTurnId;
+  const hasTimelineRef = useRef(false);
+  const turnNodesDirtyRef = useRef(false);
+  const scheduleSyncActiveTurnRef = useRef<() => void>(() => {});
+  const registerTurnNode = useCallback((id: string, node: HTMLElement | null) => {
+    const nodes = turnNodesRef.current;
+    if (node) {
+      if (nodes.get(id) === node) return;
+      nodes.set(id, node);
+    } else {
+      if (!nodes.has(id)) return;
+      nodes.delete(id);
+    }
+    if (orderedTurnNodesRef.current.length) {
+      orderedTurnNodesRef.current = [];
+      turnNodesDirtyRef.current = true;
+    }
+    lastActiveIndexRef.current = -1;
+    if (node && turnNodesDirtyRef.current) {
+      scheduleSyncActiveTurnRef.current();
+    }
+  }, []);
 
   const syncActiveTurn = useCallback(() => {
     const scroller = scrollRef.current;
-    if (!scroller) return;
-    const nodes = scroller.querySelectorAll<HTMLElement>("[data-turn-id]");
-    if (!nodes.length) return;
+    if (!hasTimelineRef.current || !scroller || !scroller.isConnected) return;
+    let entries = orderedTurnNodesRef.current;
+    if (!entries.length) {
+      const nodes = turnNodesRef.current;
+      if (!nodes.size || prevOrderedTurnIdsRef.current.sessionKey !== sessionKeyRef.current) return;
+      const rebuilt: Array<{ id: string; node: HTMLElement }> = [];
+      for (const id of prevOrderedTurnIdsRef.current.ids) {
+        const node = nodes.get(id);
+        if (node?.isConnected) rebuilt.push({ id, node });
+      }
+      orderedTurnNodesRef.current = rebuilt;
+      turnNodesDirtyRef.current = false;
+      entries = rebuilt;
+    }
+    if (!entries.length) return;
+    if (entries.length === 1) {
+      lastActiveIndexRef.current = 0;
+      const only = entries[0]!.id;
+      setActiveTurnId((prev) => (prev === only ? prev : only));
+      return;
+    }
     const scrollerTop = scroller.getBoundingClientRect().top;
     const threshold = scrollerTop + Math.min(140, Math.max(72, scroller.clientHeight * 0.25));
-    let current = nodes[0]!.dataset.turnId ?? null;
-    for (const node of nodes) {
-      if (node.getBoundingClientRect().top <= threshold) {
-        current = node.dataset.turnId ?? current;
-      } else {
-        break;
-      }
-    }
+    const hint = lastActiveIndexRef.current >= 0
+      ? lastActiveIndexRef.current
+      : (scroll.followingRef.current ? entries.length - 1 : -1);
+    const index = findActiveTurnIndex(
+      entries.length,
+      (i) => entries[i]!.node.getBoundingClientRect().top,
+      threshold,
+      hint,
+    );
+    if (index < 0) return;
+    lastActiveIndexRef.current = index;
+    const current = entries[index]!.id;
     setActiveTurnId((prev) => (prev === current ? prev : current));
-  }, []);
+  }, [scroll.followingRef]);
+
+  const scheduleSyncActiveTurn = useCallback(() => {
+    if (!hasTimelineRef.current || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      syncActiveTurn();
+    });
+  }, [syncActiveTurn]);
+  scheduleSyncActiveTurnRef.current = scheduleSyncActiveTurn;
+  scheduleActiveTurnOnResizeRef.current = (viewportChanged, following) => {
+    if (!hasTimelineRef.current) return;
+    if (viewportChanged || !following || lastActiveIndexRef.current < 0 || lastActiveIndexRef.current !== orderedTurnNodesRef.current.length - 1) {
+      scheduleSyncActiveTurn();
+    }
+  };
+
+  useEffect(() => {
+    setActiveTurnId(null);
+    lastActiveIndexRef.current = -1;
+  }, [sessionKey]);
 
   useEffect(() => () => {
     if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
@@ -983,36 +1265,30 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, []);
 
   const onScroll = () => {
+    if (!paneVisible) return;
     const scroller = scrollRef.current;
     if (!scroller) return;
     scroll.onScroll();
     // reading upwards loads earlier records without a click
     if (!loading && more && !error && !olderError && scroller.scrollTop < OLDER_SCROLL_PX) void loadOlder();
-    if (!compact && scrollRafRef.current === null) {
-      scrollRafRef.current = requestAnimationFrame(() => {
-        scrollRafRef.current = null;
-        syncActiveTurn();
-      });
-    }
+    scheduleSyncActiveTurn();
   };
 
   const jumpToTurn = useCallback((turnId: string) => {
     const scroller = scrollRef.current;
     if (!scroller) return;
-    for (const node of scroller.querySelectorAll<HTMLElement>("[data-turn-id]")) {
-      if (node.dataset.turnId === turnId) {
-        scroll.detach();
-        setActiveTurnId(turnId);
-        node.scrollIntoView({ behavior: "smooth", block: "start" });
-        setFlashTurnId(turnId);
-        if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-        flashTimerRef.current = window.setTimeout(() => {
-          setFlashTurnId((prev) => (prev === turnId ? null : prev));
-          flashTimerRef.current = null;
-        }, 1200);
-        break;
-      }
-    }
+    const node = turnNodesRef.current.get(turnId);
+    if (!node || !node.isConnected) return;
+    scroll.detach();
+    setActiveTurnId(turnId);
+    lastActiveIndexRef.current = orderedTurnNodesRef.current.findIndex((entry) => entry.id === turnId);
+    node.scrollIntoView({ behavior: "smooth", block: "start" });
+    setFlashTurnId(turnId);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      setFlashTurnId((prev) => (prev === turnId ? null : prev));
+      flashTimerRef.current = null;
+    }, 1200);
   }, [scroll.detach]);
 
   const autoLoads = useRef(0);
@@ -1021,11 +1297,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     setOlderError("");
   }, [stream, sessionKey, transcript.epoch]);
   useEffect(() => {
-    if (loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
-    if (transcript.view === "conversation" || !shouldLoadEarlierTurns(transcript.items, autoLoads.current, hidden)) return;
+    if (!paneVisible || loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
+    if (transcript.view === "conversation" || !shouldLoadEarlierTurns(transcript.items, autoLoads.current)) return;
     autoLoads.current++;
     void loadOlder();
-  }, [transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder, hidden]);
+  }, [paneVisible, transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder]);
 
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
   const { itemsWithPending, tailPending } = useMemo(() => {
@@ -1042,65 +1318,270 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const merged: CliItem[] = [...items];
     for (const entry of inline) {
       const insertAt = findPendingInsertIndex(merged, entry.known, entry.at);
-      const synthetic: CliItem = { kind: "user", id: "pending:" + entry.id, ts: entry.at ?? 0, text: entry.text };
+      const synthetic: CliItem = { kind: "user", id: "pending:" + entry.id, ts: entry.at ?? 0, text: entry.text, pasteRanges: entry.pasteRanges };
       if (insertAt < 0) merged.push(synthetic);
       else merged.splice(insertAt, 0, synthetic);
     }
     return { itemsWithPending: merged, tailPending: tail };
   }, [items, settledPending]);
-  const timeline = useMemo(() => guideTimeline(details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending, guides ?? []), [itemsWithPending, details?.history, guides]);
-  const guidedIds = useMemo(() => new Set(guides?.map(guide => guide.id)), [guides]);
+  const timeline = useMemo<readonly CliItem[]>(() => {
+    const source = details?.history?.length ? mergeItems(details.history, itemsWithPending) : itemsWithPending;
+    return guides?.length ? guideTimeline(source, guides) : source;
+  }, [itemsWithPending, details?.history, guides]);
+  const guidedIds = useMemo<ReadonlySet<string>>(
+    () => (guides?.length ? new Set(guides.map(guide => guide.id)) : EMPTY_STRING_SET),
+    [guides],
+  );
   const outbox = useQueueTranscript(sessionKey, queueEntries, timeline, guidedIds);
-  const blocks = useMemo(() => withoutHidden(groupItems(timeline), hidden), [timeline, hidden]);
-  const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
+  const timelineTurnsCacheRef = useRef<{
+    sessionKey: CliSessionKey;
+    userItems: readonly Extract<CliItem, { kind: "user" }>[];
+    turns: readonly TimelineTurn[];
+  } | null>(null);
+  const timelineTurns = useMemo<readonly TimelineTurn[]>(() => {
+    if (compact) return EMPTY_TIMELINE_TURNS;
+    const userItems: Extract<CliItem, { kind: "user" }>[] = [];
+    for (const raw of timeline) {
+      if (raw.kind !== "user") continue;
+      const item = normalizeCliTaskItem(raw);
+      if (item.kind === "user" && !isCliCommandRecord(item.text)) userItems.push(item);
+    }
+    const cached = timelineTurnsCacheRef.current;
+    if (cached && cached.sessionKey === sessionKey && cached.userItems.length === userItems.length
+      && cached.userItems.every((entry, i) => entry === userItems[i])) {
+      return cached.turns;
+    }
+    const nextTurns = extractTimelineTurns(userItems.map((item) => ({ kind: "user" as const, id: item.id, item })));
+    timelineTurnsCacheRef.current = { sessionKey, userItems, turns: nextTurns };
+    return nextTurns;
+  }, [compact, timeline, sessionKey]);
+  hasTimelineRef.current = !compact && !hidden && paneVisible && timelineTurns.length >= 2;
+  const directEcho = echoShown || tailPending.some(entry => entry.known);
+  const pendingKnown = useMemo(() => {
+    if (!tailPending.length) return displayWorking?.waitingSince;
+    const merged = new Set<string>(displayWorking?.waitingSince);
+    for (const entry of tailPending) {
+      if (entry.known) for (const id of entry.known) merged.add(id);
+    }
+    return merged.size ? merged : undefined;
+  }, [tailPending, displayWorking?.waitingSince]);
+  // Remember already-settled replies/durations so a transient `active: true` flash
+  // between sending a follow-up and the CLI writing the new user turn cannot hide
+  // the previous reply's footer (`复制 · 用时 …`) and shift the transcript height.
+  const settledConclusions = useRef<Set<string>>(new Set());
+  const settledEndedAt = useRef<Map<string, number>>(new Map());
+  const settledCheckedTurns = useRef<WeakSet<ConversationTurn>>(new WeakSet());
   useEffect(() => {
-    if (compact) return;
-    const id = requestAnimationFrame(syncActiveTurn);
-    return () => cancelAnimationFrame(id);
-  }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
+    settledConclusions.current = new Set();
+    settledEndedAt.current = new Map();
+    settledCheckedTurns.current = new WeakSet();
+  }, [sessionKey, transcript.epoch]);
   const dock = useContext(ExecutionDock);
-  const turns = useMemo(() => conversationTurns(outbox.timeline, active), [outbox.timeline, active]);
-  const visibleRows = useMemo(() => withoutHidden(turns.flatMap(turn => turn.blocks), hidden), [turns, hidden]);
+  const dockRef = useRef(dock);
+  dockRef.current = dock;
+  // While a newly sent direct message is still waiting in `directEcho`, the trailing
+  // turn in `outbox.timeline` is the previous finished turn; keep it closed.
+  const timelineActive = displayActive && !directEcho;
+  const turnsCacheRef = useRef<TurnsCache | null>(null);
+  const rawTurns = useMemo(() => {
+    const next = reconcileTurns(sessionKey, outbox.timeline, timelineActive, turnsCacheRef.current);
+    turnsCacheRef.current = next;
+    return next.turns;
+  }, [sessionKey, outbox.timeline, timelineActive]);
+  const turns = useMemo(() => {
+    const all = rawTurns;
+    if (!compact || !timelineActive || !all.length) return all;
+    const last = all[all.length - 1]!;
+    if (last.info.state !== "running") return all;
+    let lastUserIdx = -1;
+    for (let i = last.blocks.length - 1; i >= 0; i--) {
+      if (last.blocks[i]!.kind === "user") { lastUserIdx = i; break; }
+    }
+    const tailStart = lastUserIdx + 1;
+    const streamingTail = last.blocks.slice(tailStart);
+    if (streamingTail.length <= 1) return all;
+    const latest = streamingTail[streamingTail.length - 1]!;
+    return [...all.slice(0, -1), { ...last, blocks: [...last.blocks.slice(0, tailStart), latest] }];
+  }, [rawTurns, timelineActive, compact]);
   const selectedDetail = dock?.target?.key === sessionKey ? dock.target : undefined;
   const selectedTurn = selectedDetail && selectedDetail.epoch === transcript.epoch && preview === null
     ? turns.find(turn => turn.id === selectedDetail.turnId) : undefined;
-  const tails = useMemo(() => replyTails(blocks), [blocks]);
-  const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
-  const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
-  const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
-  // edit-and-resend: latest user message while active or within EDIT_WINDOW_MS
-  const [now, setNow] = useState(() => Date.now());
-  const latestUserId = useMemo(() => {
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      if (blocks[i]!.kind === "user") return blocks[i]!.id;
+  const turnPagesCacheRef = useRef<{ sessionKey: CliSessionKey; map: Map<string, string[]> }>({
+    sessionKey,
+    map: EMPTY_PAGE_MAP,
+  });
+  const turnPages = useMemo(() => {
+    if (preview !== null) return EMPTY_PAGE_MAP;
+    const hasEditTool = timeline.some((item) => item.kind === "tool" && toolCategory(item) === "edit" && item.status !== "error");
+    if (!hasEditTool) return EMPTY_PAGE_MAP;
+    const blocks = groupItems(timeline);
+    const next = htmlPagesByReply(blocks, replyTails(blocks));
+    if (!next.size) return EMPTY_PAGE_MAP;
+    const prev = turnPagesCacheRef.current.sessionKey === sessionKey ? turnPagesCacheRef.current.map : EMPTY_PAGE_MAP;
+    let sameAll = prev.size === next.size;
+    for (const [id, paths] of next) {
+      const prevPaths = prev.get(id);
+      if (prevPaths && prevPaths.length === paths.length && prevPaths.every((p, i) => p === paths[i])) {
+        next.set(id, prevPaths);
+      } else {
+        sameAll = false;
+      }
     }
-    return null;
-  }, [blocks]);
+    if (sameAll) return prev;
+    turnPagesCacheRef.current = { sessionKey, map: next };
+    return next;
+  }, [preview, timeline, sessionKey]);
+  const hasLegacyDetails = useMemo(() => turns.some((turn) => turn.legacyDetails !== undefined), [turns]);
+  const completed = useMemo(
+    () => (hasLegacyDetails ? completedCliReplies(itemsWithPending, displayActive) : EMPTY_STRING_SET),
+    [hasLegacyDetails, itemsWithPending, displayActive],
+  );
+  const needsTranslatable = translationEnabled === true || translationEnabled === null;
+  const translatable = useMemo(
+    () => (needsTranslatable ? translatableCliReplies(itemsWithPending, displayRunning) : EMPTY_STRING_SET),
+    [needsTranslatable, itemsWithPending, displayRunning],
+  );
   useEffect(() => {
-    if (!active) setNow(Date.now());
-  }, [active, latestUserId]);
-  const editable = useMemo(() => onEdit ? editableMessages(blocks, now, active) : { ids: new Set<string>(), next: null }, [blocks, now, active, onEdit]);
+    const checked = settledCheckedTurns.current;
+    for (let i = 0; i < turns.length; i++) {
+      const turn = turns[i]!;
+      if (checked.has(turn)) continue;
+      if (turn.info.state !== "running" && turn.info.endedAt) {
+        settledEndedAt.current.set(turn.id, turn.info.endedAt);
+      }
+      if (turn.conclusion) {
+        const block = turn.blocks.find(b => b.id === turn.conclusion && b.kind === "assistant");
+        if (block && block.kind === "assistant" && block.id !== turn.info.provisionalId) {
+          const isDone = block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running");
+          if (isDone) settledConclusions.current.add(block.id);
+        }
+      }
+      if (i < turns.length - 1 && turn.info.state !== "running") checked.add(turn);
+    }
+  }, [turns, completed]);
+  const [selected, setSelected] = useState<MessageSelection | null>(null);
+  const edit = selected?.edit;
+  const orderedTurnIds = useMemo(() => {
+    if (compact) return EMPTY_STRINGS;
+    const next: string[] = [];
+    for (const turn of turns) {
+      for (const row of turn.blocks) {
+        if (row.kind !== "user") continue;
+        if (outbox.bubbles.has(row.id)) continue;
+        if (edit && edit.epoch === transcript.epoch && row.item.id === selected?.id &&
+            row.item.ts === edit.ts && row.item.turnId === edit.turnId) continue;
+        next.push(row.id);
+      }
+    }
+    const prev = prevOrderedTurnIdsRef.current;
+    if (prev.sessionKey === sessionKey && prev.ids.length === next.length && prev.ids.every((id, i) => id === next[i])) {
+      return prev.ids;
+    }
+    prevOrderedTurnIdsRef.current = { sessionKey, ids: next };
+    return next;
+  }, [compact, turns, outbox.bubbles, edit, transcript.epoch, selected?.id, sessionKey]);
+  useLayoutEffect(() => {
+    turnNodesDirtyRef.current = false;
+    if (compact || hidden || !paneVisible) {
+      orderedTurnNodesRef.current = [];
+      lastActiveIndexRef.current = -1;
+      return;
+    }
+    const entries: Array<{ id: string; node: HTMLElement }> = [];
+    const nodes = turnNodesRef.current;
+    for (const id of orderedTurnIds) {
+      const node = nodes.get(id);
+      if (node?.isConnected) entries.push({ id, node });
+    }
+    orderedTurnNodesRef.current = entries;
+    const currentId = activeTurnIdRef.current;
+    lastActiveIndexRef.current = currentId ? entries.findIndex((entry) => entry.id === currentId) : -1;
+  }, [compact, hidden, paneVisible, orderedTurnIds, sessionKey]);
   useEffect(() => {
-    if (editable.next === null) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, editable.next - Date.now()) + 50);
-    return () => clearTimeout(timer);
-  }, [editable.next]);
+    if (compact || hidden || !paneVisible || timelineTurns.length < 2) {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      return;
+    }
+    scheduleSyncActiveTurn();
+  }, [compact, hidden, paneVisible, timelineTurns.length, orderedTurnIds, sessionKey, scheduleSyncActiveTurn]);
+  const selectMessage = useCallback((next: MessageSelection | null) => {
+    if (next?.edit) scroll.detach();
+    setSelected(current => current?.edit && next ? current : next);
+  }, [scroll.detach]);
+  const [lastSubmitted, setLastSubmitted] = useState<MessageSelection | null>(null);
+  const currentPrompt = useMemo(() => cliRegenerationTarget(items, displayActive), [items, displayActive]);
+  const alreadySent = lastSubmitted?.edit && lastSubmitted.edit.epoch === transcript.epoch && lastSubmitted.id === currentPrompt?.id &&
+    lastSubmitted.edit.ts === currentPrompt.ts && lastSubmitted.edit.turnId === currentPrompt.turnId;
+  const target = regenerate && !alreadySent && !echoShown && !settledPending.length && preview === null ? currentPrompt : undefined;
+  useEffect(() => { setSelected(null); setLastSubmitted(null); }, [sessionKey]);
+  useEffect(() => { setSelected(current => current?.edit ? current : null); }, [transcript.epoch]);
+  useEffect(() => {
+    if (!selected) return;
+    const dismiss = () => {
+      const row = listRef.current?.querySelector<HTMLElement>("[data-message-selected]");
+      if (row?.querySelector('.na-regenerate[aria-busy="true"]')) return true;
+      const bubble = row?.querySelector<HTMLElement>(".cli-bubble");
+      setSelected(null);
+      bubble?.focus({ preventScroll: true });
+      return true;
+    };
+    const outside = (event: MouseEvent) => {
+      if (selected.edit || !(event.target instanceof Element) || event.target.closest(".image-lightbox")) return;
+      const inside = event.target.closest(".cli-bubble, .na-sent-actions, .message-media");
+      if (!inside || !listRef.current?.querySelector("[data-message-selected]")?.contains(inside)) setSelected(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented && !document.querySelector('[aria-modal="true"]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      }
+    };
+    if (dismissMessage) dismissMessage.current = dismiss;
+    document.addEventListener("click", outside, true);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      if (dismissMessage) dismissMessage.current = null;
+      document.removeEventListener("click", outside, true);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, [selected, dismissMessage]);
   const latestTurn = turns.at(-1);
-  const liveTurn = latestTurn?.info.state === "running" && preview === null ? latestTurn : undefined;
+  const liveTurn = !directEcho && latestTurn?.info.state === "running" && preview === null ? latestTurn : undefined;
   const hasFinal = liveTurn?.blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
-  const awaitingNext = working?.awaiting && (echoShown || settledPending.length > 0 || latestTurn?.legacyDetails !== undefined);
-  const showWorking = working && !hasFinal && (liveTurn || !latestTurn || awaitingNext || preview !== null);
+  // SessionPane receives this render's transcript in an effect. Check the current
+  // frame too, so a final reply and the local indicator never overlap.
+  const known = displayWorking?.waitingSince;
+  const awaitingCodex = engine === "codex" && known && !hasNewAgentItem(transcript.items, known, engine);
+  const tail = transcript.items.at(-1);
+  const pendingTurn = awaitingCodex && tail && !known.has(tail.id) ? latestTurn : undefined;
+  const showWorking = displayWorking && (awaitingCodex || directEcho || (!hasFinal && (
+    (engine !== "codex" && known) || liveTurn || !latestTurn || preview !== null
+  )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
-  const openExecution = (turn: ConversationTurn) => dock?.open({ key: sessionKey, epoch: transcript.epoch, turnId: turn.id });
-  function executionLink(turn: ConversationTurn) {
-    if (!dock || preview !== null) return null;
-    const { startedAt, endedAt, hasDetails } = turn.info;
+  const openExecution = useCallback(
+    (turnId: string) => dockRef.current?.open({ key: sessionKey, epoch: transcript.epoch, turnId }),
+    [sessionKey, transcript.epoch],
+  );
+  // A finished turn's plan folds into its reply footer; these are the ones reopened.
+  const [openPlans, setOpenPlans] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => { setOpenPlans(new Set()); }, [sessionKey]);
+  const togglePlan = useCallback((id: string) => setOpenPlans(current => {
+    const next = new Set(current);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  }), []);
+  const executionMeta = (turn: ConversationTurn, keptClosed = false) => {
+    const plan = preview === null && turn.info.state !== "running" && hasTurnPlan(turn.info.plan) ? turn.info.plan : undefined;
+    if (!dock || preview !== null) return { hasDetails: false, duration: undefined, plan, onOpen: undefined };
+    const { startedAt, hasDetails } = turn.info;
+    const endedAt = turn.info.endedAt ?? (keptClosed ? settledEndedAt.current.get(turn.id) : undefined);
     const duration = endedAt && startedAt > 0 ? formatWorkDuration(endedAt - startedAt) : undefined;
-    if (!hasDetails) return duration ? <span className="na-duration">{duration}</span> : null;
-    return <button type="button" aria-label="执行详情" title="执行详情" onClick={() => openExecution(turn)}>
-      {duration ?? "执行详情"}<ChevronRight size={12} aria-hidden="true"/>
-    </button>;
-  }
+    return { hasDetails, duration, plan, onOpen: openExecution };
+  };
 
   // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
   const [findOpen, setFindOpen] = useState(false);
@@ -1119,11 +1600,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
 
   useEffect(() => {
     closeFind();
-  }, [sessionKey, closeFind]);
+  }, [sessionKey, hidden, closeFind]);
 
   useEffect(() => () => clearTranscriptHighlights(), []);
 
-  useSessionFindShortcut(!compact, (selected) => {
+  useSessionFindShortcut(!compact && !hidden && paneVisible, (selected) => {
     if (selected) setFindQuery(selected);
     setFindOpen(true);
     setFindFocusNonce((n) => n + 1);
@@ -1140,6 +1621,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => window.removeEventListener("keydown", onEscape);
   }, [findOpen, closeFind]);
 
+  const visibleRows = useMemo<readonly Block[]>(() => (findOpen ? turns.flatMap(turn => turn.blocks) : EMPTY_BLOCKS), [findOpen, turns]);
   const searchableEntries = useMemo<SearchableEntry[]>(() => {
     if (!findOpen || !findQuery.trim()) return [];
     const domTextById = new Map<string, string>();
@@ -1202,6 +1684,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [findMatches, findIndex]);
 
   useEffect(() => {
+    if (!paneVisible) return;
     if (!findOpen || !findQuery.trim() || !findMatches.length) {
       clearTranscriptHighlights();
       lastScrolledFindRef.current = { id: null, nav: -1, query: "" };
@@ -1226,24 +1709,29 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
+  }, [paneVisible, findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
 
   function renderBlock(block: Block, turn: ConversationTurn, showByline: boolean) {
-    const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") || block.id.startsWith("pending:");
-    const sameSource = preview === null && block.kind === "assistant" && (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
-    const complete = sameSource && (block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running"));
-    const settled = sameSource && (translatable.has(block.id) || (!turn.legacyDetails && turn.info.state === "ended"));
+    const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") ||
+      block.id.startsWith("guide-preview:") || block.id.startsWith("pending:");
+    const sameSource = !localOnly && block.kind === "assistant" && !isGuideSnapshot(block.item) &&
+      (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
+    const keptClosed = Boolean(directEcho && settledConclusions.current.has(block.id) && (echoShown || pendingKnown?.has(block.id)));
+    const complete = sameSource && (keptClosed || block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running"));
+    const settled = sameSource && (keptClosed || translatable.has(block.id) || (!turn.legacyDetails && turn.info.state === "ended"));
 
     const hasCore = sameSource && translationEnabled === true && !localOnly;
+    const autoCore = hasCore && translationAuto;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
     const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
-    const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" || guide.uncertain ? "待确认"
+    const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" ? "待确认"
       : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : "正在引导";
     // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
-    const conclusion = complete && block.id === turn.conclusion && block.id !== turn.info.provisionalId;
+    const conclusion = complete && block.id === turn.conclusion && (keptClosed || block.id !== turn.info.provisionalId);
     const isFindHit = findOpen && findMatchedIds.has(block.id);
     const isFindActive = findOpen && activeFindMatch?.id === block.id;
     const pagePaths = preview === null && block.id === turn.conclusion ? turn.info.pages ?? turnPages.get(block.id) : undefined;
+    const exec = conclusion ? executionMeta(turn, keptClosed) : undefined;
     return (
       <BlockView
         key={block.id}
@@ -1252,17 +1740,28 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         translations={translations}
         guideStatus={guideStatus}
         coreKey={hasCore ? sessionKey : undefined}
-        coreAuto={hasCore ? settled : undefined}
-        coreDebounce={hasCore ? (!settled && running) : undefined}
-        coreVerdict={hasCore ? translationVerdicts[block.id] : undefined}
+        coreGeneration={hasCore ? translationGeneration : undefined}
+        coreAuto={autoCore ? settled : false}
+        coreDebounce={autoCore ? (!settled && displayRunning) : false}
+        coreVerdict={autoCore ? translationVerdicts[block.id] : undefined}
         local={translationEnabled === null && settled}
-        onEdit={!localOnly && editable.ids.has(block.id) ? onEdit : undefined}
+        localAuto={translationEnabled === null && translationAuto}
+        selected={block.kind === "user" && !selected?.edit && selected?.id === block.id}
+        selectMessage={block.kind === "user" && !selected?.edit ? selectMessage : undefined}
+        editableEpoch={!localOnly && target?.id === block.id && turn.info.state === "running" ? transcript.epoch : undefined}
         onSelectSession={onSelectSession}
         actions={conclusion}
         onBranch={conclusion ? onBranch : undefined}
         branching={branching}
         byline={showByline}
-        execution={conclusion ? executionLink(turn) : undefined}
+        executionTurnId={exec ? turn.id : undefined}
+        executionHasDetails={exec?.hasDetails}
+        executionDuration={exec?.duration}
+        onOpenExecution={exec?.onOpen}
+        executionPlan={exec?.plan}
+        executionPlanOpen={exec?.plan ? openPlans.has(turn.id) : false}
+        onTogglePlan={exec?.plan ? togglePlan : undefined}
+        onTurnNode={!compact && block.kind === "user" ? registerTurnNode : undefined}
         canAnnotate={!!onNotes && !localOnly}
         notes={notes}
         onNotes={onNotes}
@@ -1275,35 +1774,171 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       />
     );
   }
+  // Keep the keyed editor mounted even if a stream reset removes the original
+  // message. A recycled id must neither receive the draft nor become editable.
+  const matchesEdit = (item: CliItem) => edit && edit.epoch === transcript.epoch && item.id === selected?.id &&
+    item.ts === edit.ts && item.turnId === edit.turnId;
+  const editRow = selected && edit && <div key={`revision:${selected.id}`} className="cli-msg is-user" data-message-selected="1">
+    <RegenerationEditor id={selected.id} text={edit.text} current={!!currentPrompt && !!matchesEdit(currentPrompt)} close={() => setSelected(null)}
+      regenerate={regenerate && target && matchesEdit(target) ? async (...args) => {
+        await regenerate(...args);
+        setLastSubmitted(selected);
+      } : undefined}/>
+  </div>;
   const renderedRows: ReactNode[] = [];
+  let placedEditor = false;
   let seenAssistant = false;
-  const visible = new Set(visibleRows);
-  for (const turn of turns) {
-    seenAssistant = false;
+  let pendingStart: number | undefined;
+  const turnStartTs = (turn: ConversationTurn): number => {
     for (const row of turn.blocks) {
-      if (!visible.has(row)) continue;
+      if ((row.kind === "user" || row.kind === "assistant") && row.item.ts > 0) return row.item.ts;
+    }
+    return turn.info.startedAt ?? 0;
+  };
+  let firstBlockTs = 0;
+  for (const turn of turns) {
+    const ts = turnStartTs(turn);
+    if (ts > 0) { firstBlockTs = ts; break; }
+  }
+  const eligibleDispatches = more && firstBlockTs > 0
+    ? dispatchWorkers.filter((worker) => worker.createdAt >= firstBlockTs)
+    : dispatchWorkers;
+  let dispatchIdx = 0;
+  const flushDispatches = (untilTs?: number) => {
+    while (dispatchIdx < eligibleDispatches.length) {
+      const worker = eligibleDispatches[dispatchIdx]!;
+      if (untilTs !== undefined && worker.createdAt >= untilTs) break;
+      renderedRows.push(
+        <div key={`team-dispatch:${worker.id}`} className="na-dispatch-row" data-testid="cli-team-dispatch">
+          <TeamMessageCard card={teamDispatchCard(worker, engine)} liveStatus={worker.status} onSelectSession={onSelectSession} />
+        </div>,
+      );
+      dispatchIdx++;
+    }
+  };
+  for (const turn of turns) {
+    const startTs = turnStartTs(turn);
+    if (startTs > 0) flushDispatches(startTs);
+    seenAssistant = false;
+    pendingStart = undefined;
+    for (const row of turn.blocks) {
       const queued = outbox.bubbles.get(row.id);
+      if (queued?.status === "pending") pendingStart ??= renderedRows.length;
+      else pendingStart = undefined;
       if (queued) {
-        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
-          onEditingChange={open => outbox.setEditor(queued.id, open)} />);
+        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions} />);
         continue;
       }
       if (row.kind === "user") seenAssistant = false;
+      if (editRow && row.kind === "user" && matchesEdit(row.item)) {
+        renderedRows.push(editRow);
+        placedEditor = true;
+        continue;
+      }
       renderedRows.push(renderBlock(row, turn, row.kind === "assistant" && !seenAssistant));
       if (row.kind === "assistant") seenAssistant = true;
     }
     // Tool-only or interrupted turns have no reply footer to host their files or detail link.
-    if (!turn.conclusion && preview === null && (!turn.blocks.length || turn.blocks.some(row => visible.has(row)))) {
+    if (!turn.conclusion && preview === null) {
       const pages = turn.info.pages;
-      const link = turn.info.hasDetails && turn.info.state !== "running" ? executionLink(turn) : null;
-      if (link || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
+      const keptTurnClosed = Boolean(directEcho && settledEndedAt.current.has(turn.id) && (echoShown || turn.blocks.some(b => pendingKnown?.has(b.id))));
+      const meta = turn !== pendingTurn && turn.info.hasDetails && (turn.info.state !== "running" || keptTurnClosed) ? executionMeta(turn, keptTurnClosed) : null;
+      const hasLink = Boolean(meta && (meta.onOpen ? (meta.hasDetails || meta.duration || meta.plan) : meta.plan));
+      if (hasLink || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
         {pages?.length ? <PageCards sessionKey={sessionKey} paths={pages}/> : null}
-        {link && <div className="na-reply-actions">{link}</div>}
+        {hasLink && meta && <div className="na-reply-actions"><TurnExecution turnId={turn.id} hasDetails={meta.hasDetails} duration={meta.duration} onOpen={meta.onOpen} plan={meta.plan} planOpen={openPlans.has(turn.id)} onTogglePlan={togglePlan}/></div>}
       </div>);
     }
+    if (openPlans.has(turn.id) && turn.info.state !== "running" && hasTurnPlan(turn.info.plan)) {
+      renderedRows.push(<SettledTurnPlan key={`plan:${turn.id}`} plan={turn.info.plan} title={turnPlanTitle(turn, "本轮任务")} info={turn.info}
+        mark={<HarnessMark agentId={engine ?? "claude"} size="sm"/>}/>);
+    }
   }
+  flushDispatches();
+  if (editRow && !placedEditor) renderedRows.push(editRow);
+  // Only the trailing queue belongs below the current stream. An explicit guide
+  // or a later reply ends that suffix. Keep one keyed indicator across handoffs.
+  const streamEnd = liveTurn && !directEcho ? pendingStart ?? renderedRows.length : undefined;
+  if (echoShown && echo) renderedRows.push(<EchoMessage key="local:echo" text={echo.text} pasteRanges={echo.pasteRanges} images={echo.images} messageKey="echo"/>);
+  for (const entry of tailPending) {
+    renderedRows.push(<EchoMessage key={`pending:${entry.id}`} text={entry.text} pasteRanges={entry.pasteRanges} images={entry.images} messageKey={`pending:${entry.id}`}/>);
+  }
+  // A running turn with a task list shows it as the plan card, which carries the harness's own
+  // working mark and the current activity, so the working row steps aside.
+  const livePlan = liveTurn && hasTurnPlan(liveTurn.info.plan) ? liveTurn.info.plan : undefined;
+  const livePreview = guidePreview(liveTurn, guides);
+  if (showWorking && !(livePlan?.steps.length && !livePreview)) {
+    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <WorkingRow key="local:working" engine={engine} label={displayWorking.label} command={workingCommand}
+      preview={livePreview}
+      onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn.id) : undefined}
+      byline={directEcho || !seenAssistant}/>);
+  }
+  if (liveTurn && livePlan) {
+    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <LiveTurnPlan key="local:plan" plan={livePlan} title={turnPlanTitle(liveTurn, "本轮任务")}
+      startedAt={liveTurn.info.startedAt} activity={workingCommand} onStop={onStop}
+      mark={<HarnessWorking engine={engine} label={displayWorking?.label ?? "运行中"}/>}/>);
+  }
+  const [imageGallery, setImageGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
+  useEffect(() => { setImageGallery(null); }, [sessionKey]);
+  const galleryRef = useRef({ turns, bubbles: outbox.bubbles, translations, echo: echoShown ? echo : undefined, tailPending });
+  galleryRef.current = { turns, bubbles: outbox.bubbles, translations, echo: echoShown ? echo : undefined, tailPending };
+  const galleryController = useMemo<ImageGalleryController>(() => ({
+    openImage({ messageKey, image, source }) {
+      const { turns: currentTurns, bubbles, translations: trans, echo: activeEcho, tailPending: pendingList } = galleryRef.current;
+      const galleryItems: LightboxImageItem[] = [];
+      let matchIndex = -1;
+      const pushImages = (key: string, list: readonly import("../message-media").MessageImage[]) => {
+        for (const item of list) {
+          if (item.kind === "video") continue;
+          const isClicked = (messageKey ? key === messageKey : true) && item.id === image.id;
+          if (isClicked && matchIndex < 0) matchIndex = galleryItems.length;
+          galleryItems.push(toLightboxImageItem(item, {
+            key: `${key}:${item.id}`,
+            src: isClicked ? source : undefined,
+          }));
+        }
+      };
+      for (const turn of currentTurns) {
+        for (const row of turn.blocks) {
+          const queued = bubbles.get(row.id);
+          if (queued) {
+            pushImages(`queue:${queued.id}`, parseMessageMedia(unwrapPastedContent(splitCliPastes(queued.text, queued.pasteRanges).text), true).images);
+            continue;
+          }
+          if (row.kind === "user") {
+            if (isInterruptRecord(row.item.text) || parseTeamCard(row.item.text)) continue;
+            const fullUserText = [row.item.text, ...(row.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !row.item.text.includes(path))].filter(Boolean).join("\n");
+            pushImages(row.id, parseMessageMedia(unwrapPastedContent(splitCliPastes(fullUserText, row.item.pasteRanges).text), true).images);
+          } else if (row.kind === "assistant") {
+            if (parseTeamCard(row.item.text)) continue;
+            const shown = (trans && Object.hasOwn(trans, row.item.text) ? trans[row.item.text] : undefined) || row.item.text;
+            pushImages(row.id, parseMessageMedia(shown, true).images);
+          }
+        }
+      }
+      const pushEcho = (key: string, entry: MessageEcho) => {
+        const local = (entry.images ?? []).map((file, idx) => ({
+          id: `local-${idx}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
+        }));
+        const parsed = parseMessageMedia(unwrapPastedContent(splitCliPastes(entry.text, entry.pasteRanges).text), true).images;
+        pushImages(key, local.length ? [...local, ...parsed] : parsed);
+      };
+      if (activeEcho) pushEcho("echo", activeEcho);
+      for (const entry of pendingList) pushEcho(`pending:${entry.id}`, entry);
+
+      if (!galleryItems.length) {
+        galleryItems.push(toLightboxImageItem(image, { key: `${messageKey ?? ""}:${image.id}`, src: source }));
+        matchIndex = 0;
+      } else if (matchIndex < 0) {
+        matchIndex = Math.max(0, galleryItems.findIndex((item) => item.key?.endsWith(`:${image.id}`)));
+      }
+      setImageGallery({ items: galleryItems, index: matchIndex });
+    },
+  }), []);
+
   return (
     <SessionFileContext.Provider value={openFile}>
+      <ImageGalleryContext.Provider value={galleryController}>
       {dock?.host && selectedDetail && createPortal(selectedTurn ? (
         <ExecutionDetails key={JSON.stringify([sessionKey, transcript.epoch, selectedTurn.id, transcript.view])}
           stream={stream} target={selectedDetail} turn={selectedTurn} back={dock.back}/>
@@ -1327,22 +1962,28 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {more ? <button type="button" className="cli-older" disabled={loading || loadingOlder} onClick={() => void loadOlder()}>
             {loadingOlder ? "正在读取…" : olderError ? "重试加载更早的记录" : "加载更早的记录"}
           </button> : null}
-          {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
+          {more && olderError ? <div className="cli-notice" data-level="error" role="alert"><FailureNotice text={olderError}/></div> : null}
           {renderedRows}
-          {echoShown && echo ? <EchoMessage text={echo.text} images={echo.images}/> : null}
-          {tailPending.map((entry) => <EchoMessage key={entry.id} text={entry.text} images={entry.images}/>)}
           {queueNotice}
-          {deliveryLabel ? <small className="cli-notice" role="status">{deliveryLabel}</small> : null}
-          {showWorking ? <WorkingRow engine={engine} label={working.label} command={workingCommand}
-            preview={liveTurn?.info.provisionalId ? undefined : liveTurn?.info.preview}
-            onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
-            byline={echoShown || tailPending.length > 0 || !seenAssistant}/> : null}
           {loading && !showWorking && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
-          {!loading && !showWorking && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size ? <div className="cli-empty">暂无记录</div> : null}
-          {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
+          {!loading && !showWorking && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size && !eligibleDispatches.length ? <div className="cli-empty">暂无记录</div> : null}
+          {error ? <div className="cli-notice" data-level="error" role="alert"><FailureNotice text={error}/><button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>
+      {showScrollPill ? (
+        <button
+          type="button"
+          className={`na-scroll-pill${compact ? " is-compact" : ""}`}
+          aria-label="回到底部"
+          onClick={() => scroll.pinToBottom("smooth")}
+        >
+          <ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/>
+          <span>回到底部</span>
+        </button>
+      ) : null}
       {!compact ? <MessageTimeline sessionKey={sessionKey} turns={timelineTurns} activeTurnId={activeTurnId} onJump={jumpToTurn} /> : null}
+      {imageGallery ? <ImageLightbox items={imageGallery.items} initialIndex={imageGallery.index} onClose={() => setImageGallery(null)}/> : null}
+      </ImageGalleryContext.Provider>
     </SessionFileContext.Provider>
   );
 });

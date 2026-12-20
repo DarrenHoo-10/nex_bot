@@ -75,7 +75,7 @@ struct ModelLimitsFields: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("模型参数").font(.system(size: 13, weight: .semibold))
+                Text("模型参数").font(Theme.font(13, weight: .semibold))
                 Spacer()
                 MBButton(title: model.loading ? "识别中…" : "联网识别", enabled: !model.loading && hasModel, action: { model.retry += 1 })
                     .accessibilityIdentifier("limits-lookup")
@@ -88,10 +88,10 @@ struct ModelLimitsFields: View {
                 field("压缩阈值（Token）", id: "contextBudget", text: Binding(get: { model.budget }, set: { model.budget = $0; model.userEditedBudget(); onEdit() }),
                       automatic: model.limits?.automatic.contextBudget, source: model.limits?.automatic.source.contextBudget)
             }
-            Text(model.limits?.status.text ?? ModelLimitStatus.matched.text).font(.system(size: 10)).foregroundStyle(Theme.muted)
+            Text(model.limits?.status.text ?? ModelLimitStatus.matched.text).font(Theme.font(10)).foregroundStyle(Theme.muted)
                 .accessibilityIdentifier("limits-status")
             if !model.error.isEmpty {
-                Text(model.error).font(.system(size: 10)).foregroundStyle(Theme.danger).textSelection(.enabled).accessibilityIdentifier("limits-error")
+                Text(model.error).font(Theme.font(10)).foregroundStyle(Theme.danger).textSelection(.enabled).accessibilityIdentifier("limits-error")
             }
         }
         .task(id: "\(model.scope)#\(model.retry)") {
@@ -104,16 +104,16 @@ struct ModelLimitsFields: View {
 
     private func field(_ label: String, id: String, text: Binding<String>, automatic: Int?, source: ModelLimitSource?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(.system(size: 12, weight: .medium))
+            Text(label).font(Theme.font(12, weight: .medium))
             TextField("", text: text, prompt: Text(Self.format(automatic).map { "自动 · \($0)" } ?? "读取中…").foregroundStyle(Theme.muted.opacity(0.7)))
-                .textFieldStyle(.plain).font(.system(size: 12)).autocorrectionDisabled()
+                .textFieldStyle(.plain).font(Theme.font(12)).autocorrectionDisabled()
                 .padding(.horizontal, 12).frame(height: 38)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
                 .disabled(model.limits == nil)
                 .accessibilityLabel(label).accessibilityIdentifier(id)
             Text(text.wrappedValue.isEmpty ? "\(source == .modelsDev ? "models.dev" : "默认") · \(Self.format(automatic) ?? "—")" : "手动配置")
-                .font(.system(size: 10)).foregroundStyle(Theme.muted)
+                .font(Theme.font(10)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

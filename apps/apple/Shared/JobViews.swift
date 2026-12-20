@@ -1,23 +1,6 @@
 import SwiftUI
 import NexClientKit
 
-/// Splits a failed job report into its readable first sentence and collapsible technical details (`JobReportCard.tsx`).
-func splitJobFailure(_ text: String) -> (lead: String, rest: String) {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let firstSentence = trimmed.split(whereSeparator: { "。！？!?".contains($0) }).first.map(String.init) ?? ""
-    let technicalPattern = #"^\s*\d{3}\b|^\s*[\{\[]|https?://"#
-    if firstSentence.range(of: technicalPattern, options: .regularExpression) != nil {
-        return ("执行时出错了。", trimmed)
-    }
-    if let range = trimmed.range(of: #"[。！？!?]"#, options: .regularExpression),
-       range.upperBound < trimmed.endIndex {
-        let lead = String(trimmed[..<range.upperBound])
-        let rest = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (lead, rest)
-    }
-    return (trimmed, "")
-}
-
 /// Strips internal main-chat relay framing (`用户在主对话中说（...）：` and `主对话备注：...`) so relayed messages
 /// read cleanly as user speech and wake/note-only messages render as subtle notices (`JobChat.tsx`).
 func parseJobUserMessage(_ raw: String) -> (isNotice: Bool, content: String) {
@@ -61,14 +44,93 @@ struct JobMarkerView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("已交给后台").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            Text("已交给后台").font(Theme.font(12)).foregroundStyle(Theme.muted)
             Button(action: open) {
-                Text(job?.title ?? message.jobTitle).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                Text(job?.title ?? message.jobTitle).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
                     .padding(.horizontal, 9).padding(.vertical, 3)
                     .background(Theme.card, in: Capsule()).overlay(Capsule().strokeBorder(Theme.border))
             }
             .buttonStyle(.plain).accessibilityLabel("查看后台任务：\(job?.title ?? message.jobTitle)")
-            if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(.system(size: 10.5)).foregroundStyle(Theme.muted) }
+            if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(Theme.font(10.5)).foregroundStyle(Theme.muted) }
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 6)
+    }
+}
+
+/// Compact clickable marker for NexAgent dispatch notices (`cli-dispatch*`).
+struct CliDispatchMarkerView: View {
+    let message: AgentMessage
+    let open: () -> Void
+
+    private var title: String { message.cliDispatchTitle.isEmpty ? "NexAgent 会话" : message.cliDispatchTitle }
+
+    private var label: String {
+        switch message.cliDispatchEvent {
+        case "start": return "已派发到 NexAgent"
+        case "accepted": return "NexAgent 已验收"
+        case "cancelled": return "NexAgent 已取消"
+        case "approval": return "NexAgent 权限待审核"
+        case "escalated": return "NexAgent 高危操作待审批"
+        case "question", "recovery": return "NexAgent 需要决定"
+        default:
+            if message.cliDispatchReason == "error" { return "NexAgent 出错 · 待验收" }
+            if message.cliDispatchReason == "interrupted" { return "NexAgent 已中断 · 待验收" }
+            return "NexAgent 已结束 · 待验收"
+        }
+    }
+
+    private var dotColor: Color {
+        switch message.cliDispatchEvent {
+        case "start": return Theme.nexAgentAccent
+        case "accepted": return Color.green
+        case "cancelled": return Theme.muted
+        case "approval": return Theme.brand
+        case "escalated", "question", "recovery": return Color.orange
+        default:
+            if message.cliDispatchReason == "error" { return Theme.danger }
+            if message.cliDispatchReason == "interrupted" { return Theme.muted }
+            return Theme.brand
+        }
+    }
+
+    private var detail: String? {
+        guard message.cliDispatchEvent == "escalated" || message.cliDispatchEvent == "question" || message.cliDispatchEvent == "recovery" else { return nil }
+        let raw = message.content
+        if let range = raw.range(of: "）：") {
+            let trimmed = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 7) {
+                Circle().fill(dotColor).frame(width: 6, height: 6)
+                Text(label).font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted).fixedSize()
+                Button(action: open) {
+                    HStack(spacing: 3) {
+                        Text(title).font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                        Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.muted)
+                    }
+                    .padding(.leading, 9).padding(.trailing, 7).padding(.vertical, 3)
+                    .background(Theme.canvas, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开 NexAgent 会话：\(title)")
+                if let at = message.createdAt {
+                    Text(TimeFormat.formatTime(at)).font(Theme.font(10.5)).foregroundStyle(Theme.muted).fixedSize()
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .background(Theme.card.opacity(0.82), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 0.75))
+            if let detail {
+                Text(detail).font(Theme.font(12)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+                    .frame(maxWidth: 520)
+            }
         }
         .frame(maxWidth: .infinity).padding(.vertical, 6)
     }
@@ -105,7 +167,7 @@ struct JobReportCard<Media: View>: View {
             HStack(spacing: 10) {
                 Button(action: open) {
                     Text(job?.title ?? message.jobTitle)
-                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                        .font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(threadColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
@@ -114,35 +176,16 @@ struct JobReportCard<Media: View>: View {
                     Spacer(minLength: 0)
                     HStack(spacing: 5) {
                         Circle().frame(width: 5, height: 5).accessibilityHidden(true)
-                        Text(job.stageText).font(.system(size: 11.5, weight: .semibold))
+                        Text(job.stageText).font(Theme.font(11.5, weight: .semibold))
                     }
                     .foregroundStyle(jobStageInk(job.stage)).fixedSize()
                 }
             }
-            media()
-            if isFailed && !bodyText.isEmpty {
-                let failure = splitJobFailure(bodyText)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(failure.lead)
-                        .font(.system(size: 14))
-                        .foregroundStyle(Theme.foreground)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !failure.rest.isEmpty {
-                        DisclosureGroup("详细信息") {
-                            Text(failure.rest)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(Theme.muted)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 4)
-                        }
-                        .font(.caption)
-                        .tint(Theme.muted)
-                    }
-                }
-            } else if !bodyText.isEmpty {
-                MarkdownText(source: bodyText)
+            if isFailed {
+                FailureNotice(text: bodyText)
+            } else {
+                media()
+                if !bodyText.isEmpty { MarkdownText(source: bodyText) }
             }
             if isCurrentReport, let job, (job.stage == "failed" || (job.stage == "review" && job.todoID != nil)) {
                 cardActions(job)
@@ -218,9 +261,12 @@ struct JobDetailView: View {
     @State private var detail: JobDetail?
     @State private var error: String?
     @State private var loading = false
-    @State private var stopping = false
+    @State private var manager = JobManagement()
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
+    #if os(iOS)
+    @State private var keyboardDismissBridge = IOSKeyboardDismissBridge()
+    #endif
     @State private var pendingSend: (text: String, clientID: String)?
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
@@ -240,6 +286,7 @@ struct JobDetailView: View {
         case user(pending: Bool)
         case assistant(progress: String, question: String?)
         case notice
+        case failure(progress: String)
         case steps([ToolStep])
     }
 
@@ -282,7 +329,7 @@ struct JobDetailView: View {
         var suppressedReports = Set<String>()
         var reportProgress: [String: String] = [:]
         for (taskID, report) in reportByTask {
-            guard let finalAnswer = finalAnswerByTask[taskID] else { continue }
+            guard report.state != "failed", let finalAnswer = finalAnswerByTask[taskID] else { continue }
             if report.automatic {
                 suppressedReports.insert(report.id)
             } else if !report.summary.isEmpty || report.question != nil {
@@ -293,6 +340,11 @@ struct JobDetailView: View {
             }
         }
 
+        for message in timeline where message.role == "system" {
+            guard let taskID = message.taskID, let report = reportByTask[taskID], report.state == "failed" else { continue }
+            suppressedMessages.insert(message.id)
+            if !message.streamProgress.isEmpty { reportProgress[report.id] = message.streamProgress }
+        }
         let keptTimeline = timeline.filter { !suppressedMessages.contains($0.id) }
         let replies = Set(keptTimeline.filter { $0.role != "user" }.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) })
 
@@ -313,7 +365,7 @@ struct JobDetailView: View {
                     id: "m:\(m.id)",
                     at: at,
                     content: m.content,
-                    kind: .assistant(progress: m.streamProgress, question: nil)
+                    kind: m.role == "system" ? .failure(progress: m.streamProgress) : .assistant(progress: m.streamProgress, question: nil)
                 ))
             }
         }
@@ -325,12 +377,12 @@ struct JobDetailView: View {
             } else {
                 include = report.question != nil || (!report.summary.isEmpty && !replies.contains(report.summary.trimmingCharacters(in: .whitespacesAndNewlines)))
             }
-            guard include else { continue }
+            guard include || report.state == "failed" else { continue }
             built.append(TimelineEntry(
                 id: "r:\(report.id)",
                 at: report.createdAt?.timeIntervalSince1970 ?? 0,
                 content: report.summary,
-                kind: .assistant(progress: reportProgress[report.id] ?? "", question: report.question)
+                kind: report.state == "failed" ? .failure(progress: reportProgress[report.id] ?? "") : .assistant(progress: reportProgress[report.id] ?? "", question: report.question)
             ))
         }
 
@@ -369,6 +421,7 @@ struct JobDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if let job { JobManagementNotice(workspace: workspace, botID: job.botID, manager: manager) }
             Divider().overlay(Theme.border)
             if let error {
                 HStack(spacing: 8) {
@@ -380,46 +433,63 @@ struct JobDetailView: View {
                 .background(Theme.danger.opacity(0.08))
             }
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if let brief {
-                            DisclosureGroup("任务书") {
-                                Text(brief.content)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(Theme.muted)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.top, 6)
-                            }
-                            .font(.caption.weight(.semibold))
-                            .tint(Theme.muted)
-                            .padding(.horizontal, 14).padding(.vertical, 10)
-                            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                let jobContent = LazyVStack(alignment: .leading, spacing: 14) {
+                    if let brief {
+                        DisclosureGroup("任务书") {
+                            Text(brief.content)
+                                .font(Theme.font(13))
+                                .foregroundStyle(Theme.muted)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 6)
                         }
-
-                        ForEach(entries) { entry in
-                            entryRow(entry)
-                        }
-
-                        if working {
-                            workingRow
-                        }
-
-                        if detail == nil && loading {
-                            HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
-                        }
-
-                        Color.clear.frame(height: 1).id("job-chat-bottom")
+                        .font(.caption.weight(.semibold))
+                        .tint(Theme.muted)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .frame(maxWidth: Theme.readingWidth)
-                    .padding(.horizontal, 16).padding(.vertical, 16)
-                    .frame(maxWidth: .infinity)
+
+                    ForEach(entries) { entry in
+                        entryRow(entry)
+                    }
+
+                    if working {
+                        workingRow
+                    }
+
+                    if detail == nil && loading {
+                        HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 32)
+                    }
+
+                    Color.clear.frame(height: 1).id("job-chat-bottom")
                 }
-                #if os(iOS)
-                .scrollDismissesKeyboard(.interactively)
-                #endif
-                .defaultScrollAnchor(.bottom)
-                .refreshable { await refresh() }
+                .frame(maxWidth: Theme.readingWidth)
+                .padding(.horizontal, 16).padding(.vertical, 16)
+
+                Group {
+                    #if os(iOS)
+                    GeometryReader { area in
+                        ScrollView {
+                            jobContent
+                                .frame(maxWidth: .infinity, minHeight: area.size.height, alignment: .top)
+                                .contentShape(Rectangle())
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                        .defaultScrollAnchor(.bottom)
+                        .refreshable { await refresh() }
+                        .iosDismissKeyboardOnTapAndSwipeDown(bridge: keyboardDismissBridge) {
+                            composerFocused = false
+                        }
+                    }
+                    #else
+                    ScrollView {
+                        jobContent
+                            .frame(maxWidth: .infinity)
+                    }
+                    .defaultScrollAnchor(.bottom)
+                    .refreshable { await refresh() }
+                    #endif
+                }
                 .onChange(of: entries.count) { _, _ in
                     proxy.scrollTo("job-chat-bottom", anchor: .bottom)
                 }
@@ -428,9 +498,12 @@ struct JobDetailView: View {
                 }
             }
             composerBar
+                #if os(iOS)
+                .iosKeyboardDismissScope(bridge: keyboardDismissBridge)
+                #endif
         }
         .background(Theme.background)
-        .task(id: "\(jobID):\(refreshNonce)") {
+        .task(id: "\(jobID):\(refreshNonce):\(manager.revision):\(workspace.state?.job(jobID)?.archiveVersion ?? -1)") {
             await refresh()
             while !Task.isCancelled, (detail?.job.isOpen ?? true) {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -445,11 +518,11 @@ struct JobDetailView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(job?.title ?? "后台任务")
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(Theme.font(14.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                     .lineLimit(1)
                 if let bot {
@@ -458,24 +531,18 @@ struct JobDetailView: View {
             }
             if let job {
                 Text(job.stageText)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(Theme.font(11, weight: .semibold))
                     .foregroundStyle(jobStageInk(job.stage))
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(jobStageInk(job.stage).opacity(0.12), in: Capsule())
                     .fixedSize()
             }
             Spacer(minLength: 8)
-            if job?.isOpen == true {
-                Button(stopping ? "停止中…" : "停止") { Task { await stop() } }
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Theme.danger)
-                    .padding(.horizontal, 10).frame(height: 30)
-                    .background(Theme.danger.opacity(0.10), in: Capsule())
-                    .buttonStyle(.plain)
-                    .disabled(stopping)
+            if let job {
+                JobManagementMenu(workspace: workspace, job: job, manager: manager) { composerFocused = true }.id(job)
             }
             Button("关闭") { dismiss() }
-                .font(.system(size: 12.5, weight: .medium))
+                .font(Theme.font(12.5, weight: .medium))
                 .foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 12).frame(height: 30)
                 .background(Theme.secondary, in: Capsule())
@@ -497,7 +564,7 @@ struct JobDetailView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text("\(steps.count) 项操作")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                             .foregroundStyle(Theme.muted)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
@@ -514,6 +581,11 @@ struct JobDetailView: View {
             }
             .padding(.leading, 34)
 
+        case .failure(let progress):
+            VStack(alignment: .leading, spacing: 6) {
+                if !progress.isEmpty { MoreContent { MarkdownText(source: progress) } }
+                FailureNotice(text: entry.content)
+            }
         case .notice:
             Text(entry.content)
                 .font(.caption)
@@ -526,13 +598,13 @@ struct JobDetailView: View {
         case .user(let pending):
             VStack(alignment: .trailing, spacing: 4) {
                 MarkdownText(source: entry.content, hug: true)
-                    .environment(\.chatInk, .white)
+                    .environment(\.chatInk, Theme.onUserBubble)
                     .environment(\.chatOnAccent, true)
                     .padding(.horizontal, 15).padding(.vertical, 9)
-                    .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                    .background(Theme.userBubble, in: Bubble.user)
                     .opacity(pending ? 0.78 : 1)
                 if pending {
-                    Text("发送中…").font(.system(size: 10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+                    Text("发送中…").font(Theme.font(10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
                 }
             }
             .padding(.leading, 56)
@@ -541,7 +613,7 @@ struct JobDetailView: View {
         case .assistant(let progress, let question):
             HStack(alignment: .bottom, spacing: 8) {
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                         .padding(.bottom, 18)
                 } else {
                     Color.clear.frame(width: 26, height: 1)
@@ -556,16 +628,16 @@ struct JobDetailView: View {
                         }
                         if let question, !question.isEmpty {
                             Text(question)
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(Theme.font(14, weight: .semibold))
                                 .foregroundStyle(Theme.foreground)
                                 .textSelection(.enabled)
                         }
                     }
                     .padding(.horizontal, 15).padding(.vertical, 10)
-                    .cardSurface(Bubble.assistant(tail: true))
+                    .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                     if entry.at > 0 {
                         Text(TimeFormat.formatShortTime(Date(timeIntervalSince1970: entry.at)))
-                            .font(.system(size: 10.5).monospacedDigit())
+                            .font(Theme.font(10.5).monospacedDigit())
                             .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 4)
                     }
@@ -580,7 +652,7 @@ struct JobDetailView: View {
         let streaming = detail?.streaming ?? ""
         return HStack(alignment: .bottom, spacing: 8) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), state: .working, size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), state: .working, size: 26)
                     .padding(.bottom, 16)
             } else {
                 Color.clear.frame(width: 26, height: 1)
@@ -594,14 +666,14 @@ struct JobDetailView: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text(job?.progress ?? "子代理正在工作…")
-                            .font(.system(size: 12.5))
+                            .font(Theme.font(12.5))
                             .foregroundStyle(Theme.muted)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .cardSurface(Bubble.assistant(tail: true))
                 }
                 if !streaming.isEmpty {
-                    Text("正在回复…").font(.system(size: 11)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+                    Text("正在回复…").font(Theme.font(11)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
                 }
             }
         }
@@ -621,7 +693,7 @@ struct JobDetailView: View {
                 .focused($composerFocused)
                 .lineLimit(1...5)
                 .textFieldStyle(.plain)
-                .font(.system(size: 14))
+                .font(Theme.font(14))
                 .disabled(job == nil || stopped)
                 .dictationHoldField(
                     controller: dictation,
@@ -664,8 +736,8 @@ struct JobDetailView: View {
             }
         }
         .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
-        .glass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: true)
-        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 24)
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
+        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
         .onChange(of: jobID) { dictation.cancel() }
         .frame(maxWidth: Theme.readingWidth)
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -696,14 +768,6 @@ struct JobDetailView: View {
         }
     }
 
-    private func stop() async {
-        stopping = true
-        defer { stopping = false }
-        do { try await workspace.stopJob(jobID) }
-        catch { self.error = (error as? CoreError)?.message ?? error.localizedDescription; return }
-        await refresh()
-    }
-
     private func refresh() async {
         guard !loading else { return }
         loading = true
@@ -728,6 +792,7 @@ struct JobDetailView: View {
 /// An open background job row in the assistant's 工作 panel (Mac inspector / iOS detail).
 struct JobListEntry: View {
     let job: Job
+    var history = false
     let open: () -> Void
 
     var body: some View {
@@ -738,7 +803,10 @@ struct JobListEntry: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
-                    if let progress = job.progress {
+                    if history, let date = job.archivedAt ?? job.endedAt {
+                        Text((job.archivedAt != nil ? "已归档 · " : "") + date.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                    } else if let progress = job.progress {
                         Text(progress)
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
@@ -747,7 +815,7 @@ struct JobListEntry: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(job.stageText)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Theme.font(11, weight: .medium))
                     .foregroundStyle(jobStageInk(job.stage))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)

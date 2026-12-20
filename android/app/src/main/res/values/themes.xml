@@ -1,9 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.NexBot" parent="android:Theme.Material.Light.NoActionBar">
+    <style name="Theme.NexBot.Dialog.Light" parent="android:Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#3569E8</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:textColorPrimary">#1A1A17</item>
+        <item name="android:textColorSecondary">#6B6A63</item>
+    </style>
+
+    <style name="Theme.NexBot.Dialog.Dark" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#5586FF</item>
+        <item name="android:colorBackground">#1E1E1C</item>
+        <item name="android:colorBackgroundFloating">#1E1E1C</item>
+        <item name="android:textColorPrimary">#F0F0EC</item>
+        <item name="android:textColorSecondary">#A19F97</item>
+    </style>
+
+    <style name="Theme.NexBot.Light" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#3569E8</item>
+        <item name="android:dialogTheme">@style/Theme.NexBot.Dialog.Light</item>
+        <item name="android:alertDialogTheme">@style/Theme.NexBot.Dialog.Light</item>
         <item name="android:statusBarColor">@color/nex_background</item>
         <item name="android:navigationBarColor">@color/nex_background</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowBackground">@color/nex_background</item>
     </style>
+
+    <style name="Theme.NexBot.Dark" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#5586FF</item>
+        <item name="android:dialogTheme">@style/Theme.NexBot.Dialog.Dark</item>
+        <item name="android:alertDialogTheme">@style/Theme.NexBot.Dialog.Dark</item>
+        <item name="android:statusBarColor">@color/nex_dark_background</item>
+        <item name="android:navigationBarColor">@color/nex_dark_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/nex_dark_background</item>
+    </style>
+
+    <style name="Theme.NexBot" parent="Theme.NexBot.Light" />
 </resources>

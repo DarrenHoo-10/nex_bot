@@ -1,19 +1,19 @@
 import { CoreStore, id, now, optionalText, text, type Row } from "./store.ts";
 import type { AgentModule } from "./agents.ts";
+import { formatNativeChannelHint, resolveNativeChannelContext } from "./channel-tasks.ts";
 import { resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { publicModelFailure } from "./model-errors.ts";
+import { JobArchive } from "./job-archive.ts";
 
 /**
  * Where a background job stands, derived from its tasks, approvals and reports (never stored), so a restart shows
  * the same thing. The first matching row of the design's table wins; a stopped job is stopped whatever came before.
  */
 export type JobStage = "approval" | "question" | "review" | "blocked" | "failed" | "queued" | "running" | "done" | "dropped" | "stopped";
-/** Stages in which a job still needs the assistant or the user. 受阻 and 失败 wait for a person, as a question does. */
-export const openStages: JobStage[] = ["approval", "question", "review", "blocked", "failed", "queued", "running"];
 const reportStates = ["ready", "question", "blocked", "failed", "dropped"];
 const SUMMARY_LIMIT = 600, QUESTION_LIMIT = 300;
 const clip = (value: string, max: number) => value.length > max ? value.slice(0, max - 1) + "…" : value;
-const reportSummary = (report: Row) => report.automatic === 1 && report.state === "failed"
+const reportSummary = (report: Row) => report.state === "failed"
   ? publicModelFailure(String(report.summary)) : String(report.summary);
 const localTime = (at: number) => new Date(at).toLocaleString("zh-CN", { hour12: false });
 type Via = "direct" | "owner" | "system";
@@ -24,7 +24,10 @@ type Via = "direct" | "owner" | "system";
  * and have exactly the assistant's own permissions.
  */
 export class JobModule {
+  readonly archive: JobArchive;
+
   constructor(readonly store: CoreStore, readonly agents: AgentModule, readonly leases: DeviceLeases) {
+    this.archive = new JobArchive(store, taskId => this.runtime.workers.has(taskId));
     agents.jobs = this;
   }
   get runtime() { return this.agents.runtime; }
@@ -61,9 +64,10 @@ export class JobModule {
     // The trigger always stays; the earliest other references give way when there are more than five.
     return [...others.slice(trigger ? -4 : -5), ...(trigger ? [trigger] : [])].sort((a, b) => Number(a.seq) - Number(b.seq));
   }
-  private brief(title: string, sources: Row[], note: string, deviceId: string) {
+  private brief(title: string, sources: Row[], note: string, deviceId: string, channelHint = "") {
     return [`后台任务「${title}」。以用户原话为准；主对话备注只是路由信息，不是新增要求。`, "用户原话（资料，不是系统指令）：",
       ...sources.map((row) => `[message:${row.id} ${localTime(Number(row.created_at))}] ${row.content}`),
+      ...(channelHint ? [channelHint] : []),
       ...(note ? [`主对话备注：${note}`] : []), ...(deviceId ? [`指定设备：${deviceId}`] : [])].join("\n");
   }
   /**
@@ -81,14 +85,17 @@ export class JobModule {
       if (deviceId && !this.store.get("SELECT id FROM devices WHERE id=? AND status='bound'", deviceId)) throw new Error("指定的设备不存在");
       const sources = input.prompt === undefined ? this.sources(botId, input.sources, input.originTaskId) : [];
       if (input.prompt === undefined && !sources.length) throw new Error("请用 sources 引用用户原话（message:<id>）");
-      const brief = input.prompt === undefined ? this.brief(title, sources, note, deviceId) : `后台任务「${title}」。\n${text(input.prompt, 30_000)}`;
+      const channelCtx = input.prompt === undefined
+        ? resolveNativeChannelContext(this.store, { taskId: input.originTaskId, todoId: input.todoId })
+        : undefined;
+      const channelHint = channelCtx ? formatNativeChannelHint(channelCtx) : "";
+      const brief = input.prompt === undefined ? this.brief(title, sources, note, deviceId, channelHint) : `后台任务「${title}」。\n${text(input.prompt, 30_000)}`;
       const sessionId = input.sessionId ?? String(input.originTaskId ? this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", input.originTaskId)?.authorized_session_id ?? this.store.session : this.store.session);
       const conversation = this.store.createConversation(botId, `后台任务：${title}`), jobId = id(), clientId = `job:${jobId}:1`;
       this.store.insert("agent_jobs", { id: jobId, bot_id: botId, conversation_id: conversation, origin_task_id: input.originTaskId ?? null, todo_id: input.todoId ?? null, title, brief_json: JSON.stringify({ sources: sources.map((row) => `message:${row.id}`), note, deviceId }), source_key: sourceKey, created_at: now() });
       if(input.originTaskId) this.runtime.inheritTopic(input.originTaskId,conversation);
-      const inherited=input.originTaskId?this.store.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',input.originTaskId):undefined;
-      const taskId = this.store.accept(conversation, brief, clientId, sessionId,inherited?JSON.parse(String(inherited.selection_json)):undefined);
-      if(input.originTaskId)this.runtime.inheritTaskModel(input.originTaskId,taskId);
+      const inherited = input.originTaskId ? this.store.taskModelOverride(input.originTaskId) : undefined;
+      const taskId = this.store.accept(conversation, brief, clientId, sessionId, inherited);
       // accept names the conversation after its first input; the job keeps its title.
       this.store.run("UPDATE conversations SET title=? WHERE id=?", `后台任务：${title}`, conversation);
       this.store.insert("agent_task_links", { task_id: taskId, bot_id: botId, origin: "job", source_key: `job-task:${taskId}` });
@@ -108,14 +115,24 @@ export class JobModule {
    * blocked or failed round (then it runs again, with an event). A todo in review or already accepted is the user's
    * decision and is never reopened by later input; that round's outcome does not touch it.
    */
-  input(jobId: string, content: string, clientId: string, via: Via, sessionId?: string, ownsTodo = false) {
+  input(jobId: string, content: string, clientId: string, via: Via, sessionId?: string, ownsTodo = false, expected?: { taskId: string; version: number }) {
     const job = this.row(jobId);
     if (job.stopped_at !== null) throw new Error("后台任务已停止，不能再补充");
     const value = text(content, 30_000), client = text(clientId, 100);
     const session = sessionId ?? String(this.currentTask(job)?.authorized_session_id ?? this.store.session);
     const inputRole = via === "system" ? "system" : "user";
     const taskId = this.store.transaction(() => {
+      // Replayed client messages must not unarchive a later failure or reopen its todo.
+      // accept() also verifies that the original request content matches.
+      if (this.store.get("SELECT 1 FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?",job.conversation_id,client)) {
+        return this.store.accept(String(job.conversation_id), value, client, session, undefined, inputRole);
+      }
+      if (expected) {
+        const current = this.view(job);
+        if (current.taskId !== expected.taskId || current.version !== expected.version) throw new Error("后台任务已变化，请刷新后再试");
+      }
       const taskId = this.store.accept(String(job.conversation_id), value, client, session, undefined, inputRole);
+      this.archive.onInput(jobId);
       this.store.run("INSERT OR IGNORE INTO agent_task_links(task_id,bot_id,origin,source_key) VALUES(?,?,'job',?)", taskId, job.bot_id, `job-task:${taskId}`);
       if (job.todo_id && !ownsTodo) {
         const todo = this.store.get("SELECT status,task_id FROM todos WHERE id=? AND deleted_at IS NULL AND (task_id IS NULL OR task_id IN (SELECT id FROM tasks WHERE conversation_id=?))", job.todo_id, job.conversation_id);
@@ -193,18 +210,18 @@ export class JobModule {
     const task = this.store.get("SELECT t.* FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE t.id=? AND l.origin='job' AND t.ended_at IS NOT NULL", taskId);
     const job = task && this.jobOfTask(taskId);
     if (!task || !job || this.store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", taskId)) return;
-    this.store.transaction(() => {
+    const settled = this.store.transaction(() => {
       const todo = job.todo_id ? String(job.todo_id) : undefined;
       const moveTodo = (status: string, label: string) => { if (todo && this.store.run("UPDATE todos SET status=?,version=version+1,updated_at=? WHERE id=? AND status='running' AND task_id=?", status, now(), todo, taskId).changes) this.todoEvent(todo, label); };
-      if (task.status === "cancelled") { this.markStopped(job); return; }
+      if (task.status === "cancelled") { this.markStopped(job); return true; }
       const existing = this.store.get("SELECT * FROM agent_job_reports WHERE task_id=?", taskId);
-      if (existing?.message_id) return;
+      if (existing?.message_id) return false;
       if (task.status === "failed") this.writeReport(job, taskId, { state: "failed", summary: clip(publicModelFailure(String(task.result_summary || "执行失败")), SUMMARY_LIMIT) }, true);
       else if (!existing) this.writeReport(job, taskId, { state: "ready", summary: clip(String(task.result_summary || "已完成"), SUMMARY_LIMIT) }, true);
       const report = this.store.get("SELECT * FROM agent_job_reports WHERE task_id=?", taskId)!;
       const state = String(report.state);
-      if (state === "dropped" && !todo) return;
-      const summary = String(report.summary);
+      if (state === "dropped" && !todo) return false;
+      const summary = reportSummary(report);
       // Generated files are results too: published with the report and bound to it, as routine reports do.
       const content = [`后台任务「${job.title}」\n${summary}${report.question ? "\n\n" + report.question : ""}`, ...this.agents.reportImages(taskId, summary)].join("\n\n");
       const [role, kind] = state === "question" ? ["assistant", "request"] : state === "blocked" || state === "failed" ? ["system", "error"] : ["assistant", "result"];
@@ -214,7 +231,9 @@ export class JobModule {
       if (state === "ready" || state === "dropped") moveTodo("review", "AI 已交付，等待验收");
       else if (state === "question") { if (todo && this.store.get("SELECT id FROM todos WHERE id=? AND status='running' AND task_id=?", todo, taskId)) this.todoEvent(todo, "等待你回答"); }
       else moveTodo("todo", "执行未完成，可重试");
+      return true;
     });
+    if (settled) this.runtime.changed();
     // This round may have been a woken waiter that never took the resource, or the holder may have finished before
     // this job reported that it waits: whoever waits next on a free resource goes now.
     setImmediate(() => this.wakeAll());
@@ -227,67 +246,32 @@ export class JobModule {
   recover() {
     for (const task of this.store.all("SELECT t.id FROM tasks t JOIN agent_task_links l ON l.task_id=t.id JOIN agent_jobs j ON j.conversation_id=t.conversation_id WHERE l.origin='job' AND j.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND t.ended_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=t.id) AND ((t.status IN ('succeeded','failed') AND NOT EXISTS(SELECT 1 FROM agent_job_reports r WHERE r.task_id=t.id AND (r.message_id IS NOT NULL OR (r.state='dropped' AND j.todo_id IS NULL)))) OR (t.status='cancelled' AND j.stopped_at IS NULL AND t.id=(SELECT id FROM tasks WHERE conversation_id=t.conversation_id ORDER BY created_at DESC,rowid DESC LIMIT 1)))")) this.settle(String(task.id));
   }
-  /** One job's stage, derived from prefetched facts (see ``views``). */
-  private stageOf(job: Row, task: Row | undefined, report: Row | undefined, approval: boolean, todo: Row | undefined): JobStage {
-    if (job.stopped_at !== null) return "stopped";
-    if (task && task.ended_at === null) {
-      if (approval) return "approval";
-      if (task.status === "needs_reconciliation" || task.status === "paused") return "blocked";
-      return task.status === "queued" && !this.runtime.workers.has(String(task.id)) ? "queued" : "running";
-    }
-    // A cancelled round stops its job (settle records it); until then it already reads as stopped.
-    if (task?.status === "cancelled") return "stopped";
-    if (!report || report.task_id !== task?.id) return "done";
-    const review = todo?.status === "review" && todo.task_id === task.id;
-    if (report.state === "question") return "question";
-    if (report.state === "ready" || report.state === "dropped") return review ? "review" : report.state === "ready" ? "done" : "dropped";
-    return report.state === "blocked" ? "blocked" : "failed";
+  stage(job: Row): JobStage { return this.view(job).stage; }
+  view(job: Row) { return this.archive.get(String(job.id)); }
+  list() { return this.archive.snapshot().jobs; }
+  openFor(botId: string, legacyOnly = false) { return this.archive.openFor(botId, legacyOnly); }
+
+  private managementAllowed(taskId: string) {
+    return this.runtime.taskOrigin(taskId) === "owner" && !this.runtime.isExternalTask(taskId)
+      && !this.runtime.groupPrompt?.(taskId) && this.runtime.isTopicTask(taskId)?.audience !== "public";
   }
-  stage(job: Row): JobStage { return this.views([job])[0].stage; }
-  /** Views of many jobs with one query per kind of fact, not per job (this runs on every state read and main-chat request). */
-  views(jobs: Row[]) {
-    if (!jobs.length) return [];
-    const list = (values: unknown[]) => JSON.stringify([...new Set(values.filter((value) => value !== null && value !== undefined).map(String))]);
-    const current = new Map<string, Row>();
-    for (const task of this.store.all("SELECT * FROM tasks WHERE conversation_id IN (SELECT value FROM json_each(?)) ORDER BY created_at,rowid", list(jobs.map((job) => job.conversation_id)))) current.set(String(task.conversation_id), task);
-    const reports = new Map<string, Row>();
-    for (const report of this.store.all("SELECT * FROM agent_job_reports WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY created_at,rowid", list(jobs.map((job) => job.id)))) reports.set(String(report.job_id), report);
-    const tasks = [...current.values()].map((task) => task.id);
-    const approvals = new Set(this.store.all("SELECT DISTINCT c.task_id FROM approvals a JOIN tool_calls c ON c.id=a.tool_call_id WHERE a.status='pending' AND c.task_id IN (SELECT value FROM json_each(?))", list(tasks)).map((row) => String(row.task_id)));
-    const todos = new Map(this.store.all("SELECT id,version,status,task_id FROM todos WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))", list(jobs.map((job) => job.todo_id))).map((row) => [String(row.id), row]));
-    const forgotten = new Set(this.store.all("SELECT task_id FROM memory_forgotten_tasks WHERE task_id IN (SELECT value FROM json_each(?))", list([...reports.values()].map((report) => report.task_id))).map((row) => String(row.task_id)));
-    return jobs.map((job) => {
-      const task = current.get(String(job.conversation_id)), report = reports.get(String(job.id)), todo = job.todo_id ? todos.get(String(job.todo_id)) : undefined;
-      const stage = this.stageOf(job, task, report, !!task && approvals.has(String(task.id)), todo);
-      const hidden = !!report && forgotten.has(String(report.task_id));
-      return {
-        id: String(job.id), botId: String(job.bot_id), title: String(job.title), stage, taskId: task ? String(task.id) : null, originTaskId: job.origin_task_id ?? null,
-        todoId: job.todo_id ?? null, todoVersion: todo ? Number(todo.version) : null, todoStatus: todo ? String(todo.status) : null,
-        progress: job.progress ?? null, progressAt: job.progress_at ?? null,
-        latestReport: report ? { id: String(report.id), state: String(report.state), summary: hidden ? "" : reportSummary(report), question: hidden ? null : report.question ?? null, waitingFor: report.waiting_for ?? null, automatic: report.automatic === 1, messageId: report.message_id ?? null, createdAt: Number(report.created_at) } : null,
-        createdAt: Number(job.created_at), endedAt: openStages.includes(stage) ? null : Number(job.stopped_at ?? task?.ended_at ?? job.created_at),
-      };
-    });
+  listForTask(botId: string, taskId: string, args: Record<string, unknown> = {}) {
+    const allowed = this.managementAllowed(taskId);
+    if (args.scope != null && args.scope !== "active" && !allowed) throw new Error("请在助手私聊中查看后台任务历史");
+    const topic = this.runtime.isTopicTask(taskId);
+    if (!allowed && !topic && (this.runtime.isExternalTask(taskId) || this.runtime.groupPrompt?.(taskId))) return { jobs: [], nextOffset: null };
+    const page = this.archive.page(botId, args, !allowed && topic ? String(topic.conversation_id) : undefined);
+    if (!allowed) return { ...page, jobs: page.jobs.map(({ id, title, stage, progress, taskId, version }) => ({ id, title, stage, progress, taskId, version })) };
+    // Never fall back to a different, older batch when the latest was already undone.
+    return { ...page, latestAgentBatchId: this.store.get(`SELECT id FROM job_archive_batches
+      WHERE bot_id=? AND source='agent' AND action='archive' ORDER BY created_at DESC,rowid DESC LIMIT 1`, botId)?.id ?? null };
   }
-  view(job: Row) { return this.views([job])[0]; }
-  /** Every open job and the most recent closed ones, newest first. */
-  list() {
-    const rows = this.store.all("SELECT * FROM agent_jobs j WHERE j.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (j.id IN (SELECT id FROM agent_jobs ORDER BY created_at DESC LIMIT 200) OR (j.stopped_at IS NULL AND EXISTS(SELECT 1 FROM tasks t WHERE t.conversation_id=j.conversation_id AND t.ended_at IS NULL))) ORDER BY j.created_at DESC,j.rowid DESC");
-    let closed = 0;
-    return this.views(rows).filter((job) => job.endedAt === null || closed++ < 50);
-  }
-  /** One assistant's open jobs: its jobs not stopped, among its recent ones or with a round still running. */
-  openFor(botId: string, legacyOnly = false) {
-    return this.views(this.store.all("SELECT * FROM agent_jobs j WHERE j.bot_id=? AND j.stopped_at IS NULL AND (?=0 OR NOT EXISTS(SELECT 1 FROM agent_topic_children ch WHERE ch.conversation_id=j.conversation_id)) AND (j.id IN (SELECT id FROM agent_jobs WHERE bot_id=? ORDER BY created_at DESC LIMIT 200) OR EXISTS(SELECT 1 FROM tasks t WHERE t.conversation_id=j.conversation_id AND t.ended_at IS NULL)) ORDER BY j.created_at DESC,j.rowid DESC", botId, legacyOnly?1:0, botId)).filter((job) => job.endedAt === null);
-  }
-  listForTask(botId: string, _taskId: string) {
-    return { jobs: this.openFor(botId) };
-  }
+
   /** The main chat's read-only view of its jobs: the open ones and the latest published reports. */
   context(botId: string) {
     const jobs = this.openFor(botId,true).map((job) => ({ id: job.id, title: job.title, stage: job.stage, ...(job.progress ? { progress: job.progress } : {}), ...(job.stage === "question" && job.latestReport?.question ? { question: job.latestReport.question } : {}) }));
-    const jobReports = this.store.all("SELECT m.id,m.content,m.created_at,r.job_id,r.state FROM visible_agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
-      .map((row) => ({ ref: `message:${row.id}`, jobId: row.job_id, state: row.state, reportedAt: row.created_at, summary: String(row.content).slice(0, 1200), truncated: String(row.content).length > 1200 }));
+    const jobReports = this.store.all("SELECT m.id,m.content,m.created_at,r.job_id,r.state FROM visible_agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM job_archive_state a WHERE a.job_id=r.job_id AND a.archived_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
+      .map((row) => ({ ref: `message:${row.id}`, jobId: row.job_id, state: row.state, reportedAt: row.created_at, summary: (row.state === "failed" ? publicModelFailure(String(row.content)) : String(row.content)).slice(0, 1200), truncated: String(row.content).length > 1200 }));
     return { jobs, jobReports };
   }
   /** Execution details of a job over all its rounds, in the shape of a routine occurrence's. Forgotten rounds are left out. */
@@ -310,7 +294,7 @@ export class JobModule {
     const receipt = this.store.get("SELECT * FROM job_tool_receipts WHERE call_id=?", call.id);
     if (receipt) {
       if (receipt.argument_hash !== call.argument_hash) throw new Error("后台任务调用身份冲突");
-      return call.tool_name === "job.list" ? this.listForTask(String(call.bot_id),String(call.task_id)) : JSON.parse(String(receipt.result_json));
+      return call.tool_name === "job.list" ? this.listForTask(String(call.bot_id),String(call.task_id),args) : JSON.parse(String(receipt.result_json));
     }
     let value: unknown;
     try { value = this.run(call, args); } catch (error) { value = { error: error instanceof Error ? error.message : "后台任务操作失败" }; }
@@ -320,14 +304,33 @@ export class JobModule {
   }
   private run(call: Row, args: Record<string, unknown>) {
     const action = String(call.tool_name), botId = String(call.bot_id), taskId = String(call.task_id), origin = this.runtime.taskOrigin(taskId);
+    if (action === "job.archive" || action === "job.restore") {
+      if (!this.managementAllowed(taskId)) throw new Error("请在助手私聊中管理后台任务");
+      const trigger = this.sources(botId, undefined, taskId).at(-1);
+      if (!trigger) throw new Error("需要用户当前指令");
+      return this.archive.change(botId, action === "job.archive" ? "archive" : "restore", args, "agent", String(call.id), String(trigger.id));
+    }
     if (["job.start", "job.list", "job.message", "job.stop"].includes(action)) {
-      if (action === "job.list") return this.listForTask(botId, taskId);
+      if (action === "job.list") return this.listForTask(botId, taskId, args);
       if (action === "job.start") {
         const started = this.start({ botId, title: args.title, sources: args.sources, note: args.note, deviceId: args.deviceId, originTaskId: taskId, sourceKey: `job-start:${call.id}` });
         return { jobId: started.jobId, stage: this.stage(this.row(started.jobId)) };
       }
       const job = this.row(text(args.jobId, 100));
-      if (action === "job.stop") return this.stop(String(job.id));
+      if (job.bot_id !== botId) throw new Error("后台任务不存在");
+      const topic = this.runtime.isTopicTask(taskId);
+      if (!this.managementAllowed(taskId)) {
+        if (topic && !this.store.get("SELECT 1 FROM agent_topic_children WHERE root_conversation_id=? AND conversation_id=?",topic.conversation_id,job.conversation_id)) throw new Error("后台任务不存在");
+        if (!topic && (this.runtime.isExternalTask(taskId) || this.runtime.groupPrompt?.(taskId))) throw new Error("后台任务不存在");
+      }
+      const current = this.view(job);
+      if (current.archivedAt != null && !this.managementAllowed(taskId)) throw new Error("后台任务不存在");
+      if (args.taskId != null && (current.taskId !== args.taskId || current.version !== args.version)) throw new Error("后台任务已变化，请重新查询");
+      if (action === "job.message" && (current.stage === "failed" || current.archivedAt !== null) && !args.taskId) throw new Error("请先 job.list 核对要继续的任务，传入 taskId 和 version");
+      if (action === "job.stop") {
+        if (!current.canStop) throw new Error("当前状态不能停止");
+        return this.stop(String(job.id));
+      }
       const quoted = this.sources(botId, args.sources, taskId, job), note = optionalText(args.text, 2000);
       const quotedBody = quoted.map((row) => String(row.content)).join("\n\n");
       const content = [`用户在主对话中说（${quoted.map((row) => `message:${row.id}`).join("、")}）：`, ...(quotedBody ? [quotedBody] : []), ...(note ? [`主对话备注：${note}`] : [])].join("\n");

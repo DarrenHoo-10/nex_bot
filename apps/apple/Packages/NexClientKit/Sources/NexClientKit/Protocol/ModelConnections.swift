@@ -2,6 +2,44 @@ import Foundation
 
 // MARK: - Model providers ("供应商") and reasoning effort ("思考强度")
 
+/// Why a model is not yet ready for chat (`reason` in `modelStatus` / `modelStatusDefault`).
+public enum ModelStatusReason: String, Codable, Sendable, Hashable {
+    case noProvider = "no_provider"
+    case noKey = "no_key"
+    case noModel = "no_model"
+}
+
+/// Model readiness reported by `/api/state` for one assistant or as the workspace default.
+public struct ModelStatus: Codable, Sendable, Hashable {
+    public var ready: Bool
+    public var reason: ModelStatusReason?
+    public var provider: String?
+
+    public init(ready: Bool, reason: ModelStatusReason? = nil, provider: String? = nil) {
+        self.ready = ready
+        self.reason = reason
+        self.provider = provider
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        ready = c.lenient(.init("ready"))?.boolValue ?? false
+        reason = c.lenient(.init("reason"))?.stringValue.flatMap(ModelStatusReason.init(rawValue:))
+        provider = c.lenient(.init("provider"))?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
+/// Banner text and button label for an unready model status.
+public struct ModelBanner: Equatable, Sendable {
+    public let message: String
+    public let actionLabel: String
+
+    public init(message: String, actionLabel: String) {
+        self.message = message
+        self.actionLabel = actionLabel
+    }
+}
+
 /// A reasoning level a model offers. "off" (关闭) is always available and is not a level.
 public enum ReasoningLevel: String, CaseIterable, Sendable, Hashable, Codable {
     case low, medium, high, xhigh, max
@@ -122,12 +160,22 @@ extension WorkspaceState {
         let name = choice.connection?.displayName(choice.model) ?? choice.model
         return choice.reasoning == "off" ? name : "\(name) · \(ReasoningLevel.label(choice.reasoning))"
     }
+    /// Model readiness for `botID`, falling back to `modelStatusDefault` (and `config != nil` on older Cores).
+    public func resolvedModelStatus(forBotID botID: String?) -> ModelStatus {
+        if let botID, !botID.isEmpty, let status = modelStatus?[botID] { return status }
+        if let fallback = modelStatusDefault { return fallback }
+        return config != nil ? ModelStatus(ready: true) : ModelStatus(ready: false, reason: .noProvider)
+    }
+    /// Whether the assistant (or workspace default when `botID` is nil) has a ready model.
+    public func isModelReady(forBotID botID: String?) -> Bool {
+        resolvedModelStatus(forBotID: botID).ready
+    }
 }
 
 struct ConnectionBody: Encodable {
     let id: String?, version: Int?, name: String, provider: String, endpoint: String, apiKey: String?, enabled: Bool?, defaultModel: String?
 }
-struct ConnectionRef: Encodable { let id: String; let version: Int? }
+struct ConnectionRef: Encodable { let id: String; let version: Int?; var model: String? = nil }
 struct ConnectionSaved: Decodable, Sendable { let id: String }
 struct ModelOptionsBody: Encodable {
     let connectionId: String, model: String, version: Int, imageInput: Bool, reasoning: [String]
@@ -161,7 +209,9 @@ extension CoreClient {
         return saved.id
     }
     /// `POST /api/connections/default` (owner only).
-    public func setDefaultConnection(id: String) async throws { try await post("/api/connections/default", body: ConnectionRef(id: id, version: nil)) }
+    public func setDefaultConnection(id: String, model: String? = nil, version: Int? = nil) async throws {
+        try await post("/api/connections/default", body: ConnectionRef(id: id, version: version, model: model))
+    }
     /// `POST /api/connections/remove` (owner only): erases its key; its assistants go back to the default provider.
     public func removeConnection(id: String, version: Int) async throws { try await post("/api/connections/remove", body: ConnectionRef(id: id, version: version)) }
     /// `POST /api/connections/model` (owner only): image input, reasoning levels and limits (nil = automatic) of one model.

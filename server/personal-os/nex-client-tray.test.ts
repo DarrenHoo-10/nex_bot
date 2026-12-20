@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createClientTray } from "../../electron/nex-client-tray.mjs";
 import { activateExistingWindow } from "../../electron/single-instance.mjs";
 
-function makeHarness(platform = "win32") {
+function makeHarness(platform = "win32", floatMenu?: Parameters<typeof createClientTray>[0]["floatMenu"]) {
   const listeners = new Map<string, Array<() => void>>();
   let tooltip = "";
   let menuTemplate: Array<{ label?: string; type?: string; click?: () => void }> = [];
@@ -69,6 +69,7 @@ function makeHarness(platform = "win32") {
     nativeImage: { createFromPath: (p: string) => ({ resize: (opts: { width: number; height: number }) => ({ path: p, ...opts }) }) },
     iconPath: "/icon.png",
     getWindow: () => win,
+    floatMenu,
     onQuit,
     platform,
   });
@@ -113,6 +114,23 @@ describe("NexBot client system tray", () => {
     expect(activateExistingWindow([h.win])).toBe(true);
     expect(h.win.skipTaskbar).toBe(false);
     expect(h.win.visible).toBe(true);
+  });
+
+  it("only offers a floating window on a signed-in Windows client", () => {
+    let loggedIn = false, open = false;
+    const floatMenu = () => loggedIn ? { open, toggle: () => { open = !open; } } : undefined;
+    const h = makeHarness("win32", floatMenu);
+    expect(h.menu()[1]?.type).toBe("separator");
+    loggedIn = true;
+    h.refresh();
+    expect(h.menu()[1]?.label).toBe("显示悬浮球");
+    h.menu()[1]?.click?.();
+    h.refresh();
+    expect(h.menu()[1]?.label).toBe("关闭悬浮窗");
+    expect(makeHarness("darwin", floatMenu).menu()[1]?.type).toBe("separator");
+    loggedIn = false;
+    h.refresh();
+    expect(h.menu()[1]?.type).toBe("separator");
   });
 
   it("offers only open and quit: control of this computer follows the login", () => {

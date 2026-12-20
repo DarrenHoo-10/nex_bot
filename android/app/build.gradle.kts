@@ -7,8 +7,8 @@ plugins {
     kotlin("plugin.serialization")
 }
 
-val appVersionName = "0.2.88"
-val appVersionCode = 288
+val appVersionName = "0.2.102"
+val appVersionCode = 302
 
 val buildWorkspaceUi by tasks.registering(Exec::class) {
     workingDir(rootProject.projectDir.parentFile)
@@ -16,6 +16,7 @@ val buildWorkspaceUi by tasks.registering(Exec::class) {
     inputs.dir(rootProject.file("../src/personal"))
     inputs.dir(rootProject.file("../shared"))
     inputs.dir(rootProject.file("../public/companions"))
+    inputs.dir(rootProject.file("../public/brand"))
     inputs.file(rootProject.file("../electron/client/style.css"))
     inputs.file(rootProject.file("../scripts/build-android-ui.mjs"))
     inputs.file(rootProject.file("../scripts/build-html-preview.mjs"))

@@ -15,6 +15,25 @@ export interface TodoStep {
   text: string;
   done: boolean;
 }
+export interface TodoAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  url: string;
+  previewUrl: string;
+}
+export interface TodoSaveInput {
+  id: string;
+  version: number;
+  title: string;
+  description?: string;
+  owner: string;
+  date?: string | null;
+  priority: string;
+  steps: TodoStep[];
+  attachmentIds?: string[];
+}
 export interface TodoItem {
   id: string;
   title: string;
@@ -25,6 +44,7 @@ export interface TodoItem {
   status: TodoStatus;
   version: number;
   steps: TodoStep[];
+  attachments?: TodoAttachment[];
   taskId: string | null;
   taskStatus: string | null;
   result: string;

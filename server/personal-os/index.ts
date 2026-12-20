@@ -1,23 +1,30 @@
+import { publicDelegation, publicMessage, publicTask, publicToolFailure } from "./model-errors.ts";
+import { httpErrorText, isSwitchSignal, publicFailureText } from "../../shared/public-errors.ts";
 import { WecomModule, type WecomOptions } from "./wecom/module.ts";
-import { pruneCoreCalls } from "./call-retention.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
 import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-shell.mjs';
+import { THEME_BOOT_SCRIPT } from "../../shared/theme-boot.ts";
+const THEME_BOOT_CSP_HASH = `'sha256-${createHash("sha256").update(THEME_BOOT_SCRIPT, "utf8").digest("base64")}'`;
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
-import { readFileSync, existsSync, statSync } from "node:fs";
+import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
-import { changeFileAnnotation, filePreview } from "./file-preview.ts";
+import { CoreStore, connectionEndpoint, text, optionalText, id, type Row } from "./store.ts";
+import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
+import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
-import { TaskRuntime } from "./runtime.ts";
+import { TASK_CANCEL_AUTH_LOST_SUMMARY, TASK_CANCEL_USER_SUMMARY, TaskRuntime } from "./runtime.ts";
 import { DeviceGateway, normalizeMachineId } from "./devices.ts";
 import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts";
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
 import { CliSecretService } from "./cli-agents/secrets.ts";
 import { CliTodoService } from "./cli-agents/todos.ts";
+import { CliMemoryKbService } from "./cli-agents/memory-kb.ts";
+import { normalizeProjectKey } from "./unified-memory.ts";
 import { cliErrorResult, CliAgentRoutes, readCliAttachment } from "./cli-agents/routes.ts";
 import { SITE_PREFIX, fileSessionKey, type FileBytes } from "./cli-agents/files.ts";
 import {
@@ -29,34 +36,41 @@ import {
 } from "./cli-agents/tokendance-client.ts";
 import { compressImagePreview } from "./image-preview.ts";
 import { skillList } from "./skills.ts";
+import { CLI_OSS_MEDIA_TYPE } from "../../shared/cli-oss.ts";
 import { CliImages } from "./cli-agents/images.ts";
 import { cliImageId, isVideoMime, videoExtensionForMime } from "../../shared/cli-images.ts";
 import { customAvatarId } from "../../shared/personal-appearance.ts";
 import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
+import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
+import { BotLinks } from "./cli-agents/bot-links.ts";
+import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
+import { CliNextStepService } from "./cli-agents/next-step.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
-import { DictationStream } from "./dictation/stream.ts";
+import { ComputerPreviewHub } from "./computer-preview.ts";
+import { DictationStream, type DictationConcurrencyLimit } from "./dictation/stream.ts";
+import { assertPublicUrl, canonicalIp, createPublicFetch, parseAllowedPrivateHosts, rateLimitIpKey } from "./net-guard.ts";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
 import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
 import { DeviceNode } from "./node.ts";
 import { MessageActions } from "./message-actions.ts";
-import { AgentModule } from "./agents.ts";
+import { AgentModule, isScreenImage } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
+import { MemoryBookshelf } from "./memory-bookshelf.ts";
 import { NexAgentMemory, projectOf } from "./nexagent-memory.ts";
 import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
 import { RoutineModule } from "./routines.ts";
-import { ClientIdentity } from "./clients.ts";
+import { ClientIdentity, MAX_ACTIVE_CLIENT_SESSIONS } from "./clients.ts";
 import { CoreIdentity } from "./identity.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { ClientSync } from "./sync.ts";
 import { directory } from "./policy.ts";
-import { HindsightClient } from "./hindsight.ts";
-import { ExternalMemoryPlugin } from "./memory-plugin.ts";
+import { taskPlans } from "./task-plans.ts";
 import { ConnectorModule } from "./connectors.ts";
 import { FeishuModule, feishuScanPrefix, feishuScanToken, type FeishuModuleOptions } from "./feishu/module.ts";
 import { sdkRegisterApp, wsTransportFactory } from "./feishu/transport.ts";
@@ -67,11 +81,12 @@ import type { AttachmentObjects } from './attachment-objects.ts';
 export { OssAttachmentObjects } from './attachment-objects.ts';
 import { ChatFiles, chatImageMime, videoAttachmentLimit } from "./chat-files.ts";
 import { ArchiveUploads } from "./archive-uploads.ts";
-import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
+import { CLI_ATTACH_MAX_BYTES, parseCliKey } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
-import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, revokeApprovalRule } from "./approval-rules.ts";
+import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, isApprovalRememberDisabled, revokeApprovalRule } from "./approval-rules.ts";
+import { notificationText } from "./notification-preview.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
@@ -80,21 +95,46 @@ import { GroupChats } from "./groups.ts";
 import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
+import type { ApnsProvider } from "./apns.ts";
+import { botActivityItems } from "./live-activity.ts";
+import { WorkspacePush } from "./push.ts";
 
 export interface AppOptions {
+  apns?: ApnsProvider;
   /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
   dictationProvider?: DictationProvider | null;
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  /** Shared cross-workspace dictation concurrency cap in multi-workspace hosting mode. */
+  dictationGlobalLimit?: DictationConcurrencyLimit;
+  /** Disposable test fixtures only: shorter live computer preview timers. */
+  computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
   if (options.publicOrigin) { const publicUrl = new URL(options.publicOrigin); if (publicUrl.protocol !== "https:" || publicUrl.username || publicUrl.password || publicUrl.pathname !== "/" || publicUrl.search || publicUrl.hash) throw new Error("公共 Core 地址须为 HTTPS 根地址"); }
+  const hostedMultiTenant = options.accountWorkspaces === true || options.isAdmin === false;
+  const isFixture = options.identity === false || Boolean(options.identity && typeof options.identity === "object" && options.identity.fixtureOrigin);
+  const baseAllowPrivateWebFetch = !hostedMultiTenant || isFixture;
+  const baseRestrictPrivateNetwork = options.isAdmin === false && !isFixture;
+  const allowedPrivateModelHosts = parseAllowedPrivateHosts(options.allowedPrivateModelHosts ?? process.env.NEX_ALLOWED_PRIVATE_MODEL_HOSTS);
+  const modelNetOptions = allowedPrivateModelHosts.length ? { allowHttp: false, allowPrivateHosts: allowedPrivateModelHosts } : { allowHttp: false };
   const store = new CoreStore(options.dir, options.key, options.token, options.modelCatalog);
+  store.db.exec("CREATE TABLE IF NOT EXISTS account_flags(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT;");
+  const savedIsInternalRow = store.get("SELECT value FROM account_flags WHERE key='is_internal'");
+  let persistedIsInternal: boolean | undefined = savedIsInternalRow ? savedIsInternalRow.value === "1" : undefined;
+  const initialIsInternal = persistedIsInternal === true;
   store.attachmentObjects = options.attachmentObjects;
+  store.isAdmin = options.isAdmin !== false;
+  store.isInternal = initialIsInternal;
+  store.restrictPrivateNetwork = !initialIsInternal && baseRestrictPrivateNetwork;
+  store.allowedPrivateModelHosts = allowedPrivateModelHosts;
   const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
-  const finance = new StockFinance(store, clients, options.stock ?? stockConnectionFromEnv());
+  const rawStock = options.stock ?? stockConnectionFromEnv();
+  const stockConfig = rawStock && options.isAdmin === false ? { ...rawStock, managedAppId: undefined } : rawStock;
+  const sharedFeishuAppId = options.sharedFeishuAppId ?? rawStock?.managedAppId ?? (process.env.NEX_CORE_STOCK_FEISHU_APP_ID?.trim() || undefined);
+  const finance = new StockFinance(store, clients, stockConfig);
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
-  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin);
+  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin, { userServiceSecret: options.userServiceSecret });
   const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
     : identity ? identity.locallyAllowed(token) : clients.authenticate(token);
   const authenticate = async (token: string) => {
@@ -142,9 +182,27 @@ export async function createPersonalApp(options: AppOptions) {
     feishu?.scanApprovals();
     wecom?.scan();
   };
-  const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); };
+  let push: WorkspacePush | undefined;
+  const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); push?.activityChanged(); };
   const vault = new Vault(store, changed);
+  push = options.apns ? new WorkspacePush(store, options.apns, vault, async sessionId =>
+    identity ? identity.authorizeClient(sessionId) : !!clients.authenticateTokenSession(sessionId)) : undefined;
   const runtime = new TaskRuntime(store, changed);
+  const applyAccountFlags = (isInternal: boolean, persist = false) => {
+    if (persist && persistedIsInternal !== isInternal) {
+      store.run(
+        "INSERT INTO account_flags(key,value,updated_at) VALUES('is_internal',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+        isInternal ? "1" : "0",
+        Date.now(),
+      );
+      persistedIsInternal = isInternal;
+    }
+    store.isInternal = isInternal;
+    store.restrictPrivateNetwork = !isInternal && baseRestrictPrivateNetwork;
+    runtime.allowPrivateWebFetch = baseAllowPrivateWebFetch || isInternal;
+  };
+  applyAccountFlags(initialIsInternal, false);
+  if (push) runtime.onApproval = callId => push.approval(callId);
   runtime.vault = vault;
   runtime.piExtensionPaths = options.piExtensions;
   runtime.onStreamDelta = ({ botId, conversationId, ...delta }) => {
@@ -172,23 +230,23 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.connectorDirectory = (botId) => connectors.directory(botId);
   runtime.isStockAssistant = (botId) => finance.connectedAssistantId() === botId;
   if (identity) {
+    identity.onAccountFlags = ({ isInternal }) => applyAccountFlags(isInternal, true);
     runtime.authorizeTask = (task) => finance.hasSession(String(task.authorized_session_id)) ? finance.authorizeTask(String(task.authorized_session_id)) : identity.authorizeTask(task, finance.hasBinding());
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
-      if (!temporary) { dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
-      for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
+      computerPreview.closeSession(sessionId, temporary);
+      if (!temporary) { gateway.closePhoneSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); push?.refreshDevices(); }
+      for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
-        for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
+        for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       }
       changed();
     };
   }
   if (identity) {
-    runtime.memory.ledger.authorizeWork = () => identity.authorizeTask({ authorized_session_id: store.session }, finance.hasBinding());
     runtime.memory.personal.authorize = () => identity.authorizeTask({ authorized_session_id: store.session }, finance.hasBinding());
   }
-  const memoryPlugin = new ExternalMemoryPlugin(store, runtime.memory.ledger, changed);
 
   const agents = new AgentModule(store, runtime);
   const messageActions = new MessageActions(store,agents);
@@ -228,11 +286,36 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.memory.personal.health = health;
   // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
-  runtime.memory.personal.external = () => nexagentMemory.process();
-  // What the coding agents remember about a repository, read-only, for memory.search with `project` (docs/plans/memory-v2.md section 8).
-  const bridge = bridgeFromEnvironment();
+  runtime.memory.personal.external = async () => await nexagentMemory.tick();
+  const bookshelf = new MemoryBookshelf(runtime.memory);
+  runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
+  // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
+  // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
+  const bridge = options.isAdmin === false ? undefined : bridgeFromEnvironment();
+  runtime.projectMemory = async (project, query) => {
+    const localProjectKey = normalizeProjectKey(project, { fromPath: true });
+    if (localProjectKey) {
+      const native = await runtime.memory.unified.recall(query, {
+        projectKey: localProjectKey,
+        projectOnly: true,
+        includeKb: false,
+        limit: 8,
+      });
+      if (native.hits.length) {
+        return native.hits.map((h) => {
+          const raw = h.title ? `${h.title}：${h.content}` : h.content;
+          return {
+            text: raw.length > 500 ? `${raw.slice(0, 499)}…` : raw,
+            type: h.kind,
+            when: h.updatedAt ? new Date(h.updatedAt).toISOString().slice(0, 10) : undefined,
+          };
+        });
+      }
+    }
+    if (bridge) return await projectKnowledge(bridge, project, query);
+    return [];
+  };
   if (bridge) {
-    runtime.projectMemory = (project, query) => projectKnowledge(bridge, project, query);
     // The banks of the projects the user worked on in NexAgent this week are watched too: a bank that stopped taking
     // memories becomes a todo, as Core's own conditions do (memory-health.ts).
     health.external = async () => {
@@ -254,10 +337,12 @@ export async function createPersonalApp(options: AppOptions) {
   wecom = new WecomModule(store, changed, agents, runtime, files, vault, options.wecom);
   feishu = new FeishuModule(store, changed, agents, runtime, {
     ...(options.feishu ?? { registerApp: sdkRegisterApp, transport: wsTransportFactory }),
+    isAdmin: options.isAdmin,
+    sharedAppId: sharedFeishuAppId,
     otherChannelGroup: taskId => wecom.isGroupTask(taskId),
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
-  });
+  }, files);
   feishu.vault = vault;
   runtime.externalChannel = taskId => wecom.isExternalTask(taskId) ? "wecom" : feishu.isExternalTask(taskId) ? "feishu" : undefined;
   agents.onProfileChanged = botId => feishu.queueProfile(botId);
@@ -269,6 +354,7 @@ export async function createPersonalApp(options: AppOptions) {
   } else runtime.localTaskAllowed = task => wecom.authorization(task) !== false;
   agents.onPublished = (botId, publication) => {
     if (closing) return;
+    push?.published(publication.messageId);
     feishu.onPublished(botId,publication);
     wecom.scan();
     const unread = agents.contacts().reduce((count, bot) => count + Number(bot.unread_count), 0);
@@ -281,21 +367,50 @@ export async function createPersonalApp(options: AppOptions) {
     json(response, error instanceof IdentityError || error instanceof TodoConflict ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}) });
   }); });
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
+  const revokeClient = async (sessionId: string) => {
+    if (identity) return identity.revoke(sessionId); // onSessionLost also unbinds the phone.
+    clients.revoke(sessionId);
+    gateway.closePhoneSession(sessionId);
+  };
   gateway.leases = leases;
   gateway.vault = vault;
   gateway.externalChannel = runtime.externalChannel;
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
-  const { pingMs, pongTimeoutMs, reauthMs, ...hubTuning } = options.cliAgents ?? {};
+  const { pingMs, pongTimeoutMs, reauthMs, listBatchMs, attentionDebounceMs, inputGuard, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
+  cliHub.notificationText = (value, question) => notificationText(vault, value, question);
   gateway.cli = cliHub;
+  const cliInputGuard = new CliInputGuard(inputGuard);
+  cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
-  runtime.cliExecutor = cliToolExecutor(cliHub, store);
+  // The work Agents hand to Agent sessions (bot-links.ts).
+  let notifyAttention: (() => void) | undefined;
+  const botLinks = new BotLinks(store, cliHub, {
+    inputGuard: cliInputGuard,
+    systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
+    mainConversation: (botId) => agents.mainConversation(botId),
+    publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
+    changed: (scope) => { notifyAttention?.(); if (scope !== "dispatch") changed(); },
+  });
+  const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
+  notifyAttention = () => cliAttention.notify();
+  cliSupervisor.onActionChange = notifyAttention;
+  gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
+  agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
+  const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
+  push?.observe(cliHub, cliAttention);
+  push?.observeBots(() => botActivityItems(store, vault));
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
+  const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
+  const cliNextStep = new CliNextStepService(cliHub, store);
+  cliHub.setAutoContextProvider((cwd, prompt, signal) =>
+    nexagentMemory.autoContext(cwd, prompt, prompt.trim() ? "recall" : "index", signal),
+  );
   const inFlightWakeups = new Set<string>();
   let wakeupScheduled = false;
   const wakeupPage = 50;
@@ -388,7 +503,10 @@ export async function createPersonalApp(options: AppOptions) {
     });
   };
   runtime.onIdle = () => {
-    if (closing || !vault.hasPendingWakeups()) return;
+    if (closing) return;
+    // A dispatch result postponed for a busy conversation goes out once it is idle.
+    botLinks.drain();
+    if (!vault.hasPendingWakeups()) return;
     // A task ended: conversations postponed as busy may be idle now.
     vault.expediteBotWakeups();
     void drainVaultWakeups();
@@ -399,7 +517,7 @@ export async function createPersonalApp(options: AppOptions) {
     onReveal: (requestId) => cliSecrets.onReveal(requestId),
   };
   const tokendance = new TokenDanceClient(options.tokendance ?? tokendanceConfigFromEnv());
-  const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().map((device) => {
+  const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().filter((device) => device.platform !== "android").map((device) => {
     const ident = device.identity && typeof device.identity === "object" ? device.identity as Record<string, unknown> : null;
     const rawOwner = ident?.collectorOwner;
     return {
@@ -417,7 +535,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!ownerIdentity) return null;
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices });
+  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId, attention: cliAttention, inputGuard: cliInputGuard, nextStep: cliNextStep });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;
@@ -427,37 +545,106 @@ export async function createPersonalApp(options: AppOptions) {
     return hosts.has(host);
   };
   const originFor = (host: string) => options.publicOrigin && host === new URL(options.publicOrigin).host ? new URL(options.publicOrigin).origin : `http://${host}`;
+  const deviceImageOrigin = (deviceId: string, fallback = options.publicOrigin ?? origin) => {
+    const host = gateway.deviceHost(deviceId);
+    if (host && hostAllowed(host)) return originFor(host);
+    if (deviceId === gateway.hostDeviceId) return origin;
+    return fallback;
+  };
+  runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults, {
+    images: cliImages,
+    files,
+    imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
+  });
+  // Model choices are per task. Only changing the transport of a live run can mix credentials or endpoints.
+  function protectRunningConnection(connection: Row | undefined, change?: Record<string, unknown>) {
+    if (!connection || !store.get("SELECT 1 FROM task_runs WHERE model_connection_id=? AND ended_at IS NULL LIMIT 1", connection.id)) return;
+    if (change && change.provider === connection.provider_id &&
+        connectionEndpoint(change.endpoint, { allowPrivate: !store.restrictPrivateNetwork }) === connection.endpoint &&
+        change.enabled !== false && (typeof change.apiKey !== "string" || !change.apiKey.trim() ||
+          change.apiKey.trim() === store.connectionSecret(String(connection.id))?.apiKey)) return;
+    throw new Error("该供应商正在使用，暂不能更换连接、停用或删除");
+  }
+
   function ownerSocketSession(session: Row | undefined) {
     if (!session) return { ok: false, status: 401 } as const;
     if (session.user_id !== store.owner || finance.hasSession(String(session.id))) return { ok: false, status: 403 } as const;
     return { ok: true, sessionId: String(session.id), expiresAt: Number(session.expires_at) } as const;
   }
   const cliStream = new CliAgentStream(cliHub, {
-    hostAllowed, originFor, pingMs, pongTimeoutMs, reauthMs,
+    hostAllowed, originFor, pingMs, pongTimeoutMs, reauthMs, listBatchMs, attention: cliAttention,
     authorize: async (token: string): Promise<StreamAuth> => {
       try { return ownerSocketSession(await authenticate(token)); } catch { return { ok: false, status: 503 }; }
     },
   });
+  const computerPreview = new ComputerPreviewHub(store, gateway, {
+    hostAllowed,
+    originFor,
+    ...options.computerPreview,
+    authorize: async (token: string): Promise<StreamAuth> => {
+      try { return ownerSocketSession(await authenticate(token)); } catch { return { ok: false, status: 503 }; }
+    },
+  });
+  gateway.computerPreview = computerPreview;
+  const previousOnSettled = runtime.onSettled;
+  runtime.onSettled = (taskId) => {
+    try { previousOnSettled?.(taskId); } finally {
+      try { computerPreview.onTaskSettled(taskId); } catch { /* never roll back task settlement */ }
+    }
+  };
   // An injected provider can be shared by multiple workspace fixtures or apps. Its caller owns the transport.
   const ownedDictationProvider = options.dictationProvider === undefined ? configuredDictationProvider() : undefined;
   const dictation = new DictationStream({
     hostAllowed, originFor, session: token => ownerSocketSession(localSession(token)),
-  }, options.dictationProvider ?? ownedDictationProvider);
+  }, options.dictationProvider ?? ownedDictationProvider, {
+    maxPerWorkspace: options.accountWorkspaces ? 2 : 4,
+    globalLimit: options.dictationGlobalLimit,
+  });
   async function closeDictation() {
     dictation.close();
     await ownedDictationProvider?.close?.();
   }
-  const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, dictation: dictation.handleUpgrade });
+  const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, computerPreview: computerPreview.handleUpgrade, dictation: dictation.handleUpgrade });
+  clients.protectedSessionIds = () => gateway.onlineDeviceSessionIds();
+  clients.onSessionEvicted = (sessionId) => {
+    gateway.closePhoneSession(sessionId);
+    cliStream.closeSession(sessionId);
+    computerPreview.closeSession(sessionId);
+    dictation.closeSession(sessionId);
+    cliRoutes.files.closeSession(sessionId);
+  };
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
+  // A plan waits for its owner to approve it in the app: never from Feishu, a group, a background job or a public topic.
+  runtime.planAllowed = task => runtime.taskOrigin(task) === "owner" && !runtime.isExternalTask(task) && !groups.isExecution(task) && !runtime.isTopicTask(task);
+  const privateOwnerInput = (task: string, allowLocal: boolean) => {
+    if (runtime.taskOrigin(task) !== "owner" || runtime.isExternalTask(task) || groups.isExecution(task) || runtime.isTopicTask(task)?.audience === "public") return false;
+    // A system notification can enter an existing owner chat. Require an actual client input.
+    const input = store.get(`SELECT t.authorized_session_id,i.sender_session_id,json_extract(i.content_json,'$.role') role
+      FROM tasks t JOIN conversation_inputs i ON i.task_id=t.id WHERE t.id=? AND i.status='accepted' ORDER BY i.input_seq DESC LIMIT 1`, task);
+    if (!input || input.role === "system") return false;
+    const sessions = new Set([String(input.authorized_session_id), String(input.sender_session_id)]);
+    for (const id of sessions) {
+      const session = clients.authenticateTokenSession(id);
+      if (finance.hasSession(id) || !session || !(session.client_name || (allowLocal && id === store.session))) return false;
+    }
+    return true;
+  };
+  runtime.phoneAllowed = task => privateOwnerInput(task, false);
+  runtime.userAvatarAllowed = task => privateOwnerInput(task, true);
+  gateway.phoneAllowed = runtime.phoneAllowed;
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
-  runtime.onCancel = (taskId) => { gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); runtime.memory.ledger.client?.cancelTask(taskId); };
+  runtime.onCancel = (taskId) => { computerPreview.onTaskCancelled(taskId); gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); };
   runtime.deviceDirectory = () => gateway.inventory();
   /** Install commands an assistant or a NexAgent session runs over SSH; the server reaches Core at its public address. */
   const linuxCommand = () => { const pairing = gateway.createPairingCode(); return { command: linuxInstallCommand(options.publicOrigin ?? origin, pairing.code), expiresAt: pairing.expiresAt }; };
   runtime.linuxCommand = linuxCommand;
   const node = new DeviceNode(store, changed, options.hostDevice !== false);
   function json(response: ServerResponse, status: number, value: unknown) {
+    if (status >= 400 && value && typeof value === "object" && "error" in value) {
+      const control = "code" in value && value.code === "busy" && typeof value.error === "string" && isSwitchSignal(value.error);
+      if (!control) value = { ...value, error: publicFailureText(value.error, httpErrorText(status)) };
+    }
     response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); response.end(JSON.stringify(value));
   }
   /** The client snapshot. `summary` drops the fields a phone never renders
@@ -471,6 +658,7 @@ export async function createPersonalApp(options: AppOptions) {
     const taskStatus = chat || page === "tasks";
     const settings = !scoped || page === "settings" || page === "chat-settings" || resources?.split(",").includes("settings");
     const work = !scoped || page === "work" || resources?.split(",").includes("work");
+    const jobSnapshot = chat ? jobs.archive.snapshot() : undefined;
     const base = store.state(view === "full");
     const stockBotId = finance.connectedAssistantId();
     const tasks = scoped ? (taskStatus ? [
@@ -479,11 +667,13 @@ export async function createPersonalApp(options: AppOptions) {
     ] : []) : base.tasks;
     return {
       ...base,
+      tasks: tasks.map(publicTask),
+      delegations: chat ? base.delegations.map(publicDelegation) : [],
       ...(view === "full" ? {} : { view }),
       ...(scoped ? {
-        tasks, conversations: [],
+        conversations: [],
         ...(chat && botId ? { historySeq: agents.historySeq(botId, conversationId) } : {}), approvals: chat ? base.approvals : [],
-        delegations: chat ? base.delegations : [], memories: chat ? base.memories : [],
+        memories: chat ? base.memories : [],
         devices: settings ? base.devices : [],
       } : {}),
       ...(settings ? { connectors: connectors.list(), connectorCatalog: connectors.catalog(), connectorMonitors: monitors.list() } : {}),
@@ -491,53 +681,92 @@ export async function createPersonalApp(options: AppOptions) {
       wecom: wecom.state(),
       sync: sync.snapshot(),
       hostDeviceId: gateway.hostDeviceId,
-      memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
-      memoryPlugin: memoryPlugin.status(),
-      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+      // Mac and iOS builds up to 0.9.81 show the memory workbench (find, synthesize, forget) only while this is present,
+      // and their footnote reads its status. Memory is Core's own since the external engine was removed; this keeps those
+      // builds as they were. Newer clients ignore it.
+      memoryEngine: { provider: "native", status: "not_installed", revision: "native" },
+      bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1,
+        ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
-        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[] };
+        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[]; rememberDisabled?: boolean };
         const mismatch = snapshot.secretOriginMismatch === true;
         return {
           ...approval,
-          remember_disabled: mismatch,
+          remember_disabled: snapshot.rememberDisabled === true || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
           remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };
       }),
       ...(settings ? { directory: directory(store) } : {}),
+      // Plan progress rides on state: it changes with each tool call, after its message was published.
+      plans: chat ? taskPlans(store, tasks.filter(task => !scoped || !botId || task.bot_id === botId)) : [],
       routines: work ? routines.list().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       occurrences: work ? routines.occurrences().filter(row => !scoped || !botId || row.bot_id === botId) : [],
-      jobs: chat ? jobs.list().filter(job => !scoped || job.botId === botId || job.endedAt == null) : [],
+      jobHistoryBotIds: jobSnapshot?.historyBotIds ?? [],
+      jobs: jobSnapshot?.jobs.filter(job => !scoped || job.botId === botId || job.endedAt == null) ?? [],
       ...(view !== "full" ? {} : { journal: store.all("SELECT * FROM agent_journal WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100") }),
       onlineDevices: [...gateway.sockets.keys()],
-      cliAgents: cliHub.summary(),
+      cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
-      ...(session.user_id === store.owner ? { todoSummary: todos.summary() } : {}),
+      ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
+      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), activityItems: botActivityItems(store, vault) } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
-      dataDir: store.dir,
+      dataDir: options.isAdmin === false ? "" : store.dir,
       runtime: "Pi 1.0.4",
       address: requestOrigin,
       lanEnabled: options.host === "0.0.0.0",
     };
   }
+  const ALLOWED_TRUST_PROXY_HEADERS = new Set(["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]);
+  const ANY_PROXY_HEADERS = ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "forwarded"] as const;
   const loginAttempts = new Map<string, { count: number; at: number }>();
+  const pollIpAttempts = new Map<string, { count: number; at: number }>();
+  const pollTxnAttempts = new Map<string, { count: number; at: number }>();
+  const RATE_LIMIT_WINDOW_MS = 60_000;
+  function consumeBucketLimit(buckets: Map<string, { count: number; at: number }>, key: string, limit: number, maxBuckets: number, message: string) {
+    const at = Date.now();
+    for (const [bucketKey, attempt] of buckets) if (at - attempt.at > RATE_LIMIT_WINDOW_MS) buckets.delete(bucketKey);
+    const existing = buckets.get(key);
+    if (existing) {
+      if (existing.count >= limit) throw new IdentityError(429, message);
+      existing.count++;
+      buckets.delete(key);
+      buckets.set(key, existing);
+      return;
+    }
+    while (buckets.size >= maxBuckets) {
+      const oldest = buckets.keys().next().value;
+      if (oldest === undefined) break;
+      buckets.delete(oldest);
+    }
+    buckets.set(key, { count: 1, at });
+  }
+  function consumeRateLimit(buckets: Map<string, { count: number; at: number }>, remoteAddress: string, limit: number, message: string) {
+    consumeBucketLimit(buckets, rateLimitIpKey(remoteAddress), limit, 1000, message);
+  }
   /** One budget for every credential exchange: password login and session
    * refresh both spend from it, because both are attempts to turn a secret on
    * the wire into a session. */
   function throttleLogin(remoteAddress: string) {
-    const address = remoteAddress || "unknown", at = Date.now();
-    for (const [key, attempt] of loginAttempts) if (at - attempt.at > 60_000) loginAttempts.delete(key);
-    const attempt = loginAttempts.get(address) ?? { count: 0, at };
-    if (attempt.count >= 20 || (!loginAttempts.has(address) && loginAttempts.size >= 1000)) throw new IdentityError(429, "登录尝试过多，请稍后重试");
-    attempt.count++; loginAttempts.set(address, attempt);
+    consumeRateLimit(loginAttempts, remoteAddress, 20, "登录尝试过多，请稍后重试");
+  }
+  function throttlePollIp(remoteAddress: string) {
+    consumeRateLimit(pollIpAttempts, remoteAddress, 600, "轮询请求过多，请稍后重试");
+  }
+  function throttlePollTransaction(transactionId: string) {
+    consumeBucketLimit(pollTxnAttempts, transactionId, 60, 2000, "轮询请求过多，请稍后重试");
   }
   let checkingSessions = false;
   let heartbeatJob: Promise<void> | undefined;
   void lifecycle.sweep();
   const heartbeat = setInterval(() => {
     void lifecycle.sweep();
+    if (!closing) {
+      try { identity?.prune(); } catch (error) { console.warn("Identity prune failed", error instanceof Error ? error.message : String(error)); }
+      void files.drainPendingDeletions(() => closing);
+    }
     broadcast(); if (!identity || checkingSessions || closing) return;
     checkingSessions = true;
     heartbeatJob = (async () => {
@@ -552,7 +781,7 @@ export async function createPersonalApp(options: AppOptions) {
       for (const worker of runtime.workers.values()) {
         if (closing) return;
         const task = store.get("SELECT * FROM tasks WHERE id=?", worker.taskId);
-        if (task && !await runtime.authorizeTask!(task).catch(() => false)) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
+        if (task && !await runtime.authorizeTask!(task).catch(() => false)) runtime.cancel(worker.taskId, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       }
     })().catch(() => {}).finally(() => { checkingSessions = false; });
   }, 15_000); heartbeat.unref();
@@ -579,7 +808,8 @@ export async function createPersonalApp(options: AppOptions) {
       response.writeHead(410, { "Content-Type": "text/plain; charset=utf-8" });
       response.end("二维码已失效，请回到 NexBot 重新生成。"); return;
     }
-    response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    const uploadOrigin = options.attachmentObjects?.directUpload?.origin;
+    response.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self' ${THEME_BOOT_CSP_HASH}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'${uploadOrigin ? ' ' + uploadOrigin : ''}; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`);
     if (url.pathname === '/html-preview.html' && request.method === 'GET') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': HTML_PREVIEW_CSP + "; sandbox allow-scripts; frame-ancestors 'self'" });
       response.end(htmlPreviewShell()); return;
@@ -631,9 +861,40 @@ export async function createPersonalApp(options: AppOptions) {
       response.writeHead(200, { ...headers, "Content-Length": bytes.length });
       response.end(request.method === "HEAD" ? undefined : bytes);
     }
+    function streamLocalMediaFile(filePath: string, total: number, headers: Record<string, string | number>) {
+      const parsed = parseByteRange(typeof request.headers.range === "string" ? request.headers.range : undefined, total);
+      if (parsed.kind === "invalid") {
+        response.writeHead(416, { "Content-Range": `bytes */${total}`, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+        response.end();
+        return;
+      }
+      const start = parsed.kind === "range" ? parsed.start : 0;
+      const end = parsed.kind === "range" ? parsed.end : Math.max(0, total - 1);
+      const length = total === 0 ? 0 : end - start + 1;
+      const status = parsed.kind === "range" ? 206 : 200;
+      response.writeHead(status, {
+        ...headers,
+        "Accept-Ranges": "bytes",
+        "Content-Length": length,
+        ...(parsed.kind === "range" ? { "Content-Range": `bytes ${start}-${end}/${total}` } : {}),
+      });
+      if (request.method === "HEAD" || length === 0) { response.end(); return; }
+      const stream = createReadStream(filePath, { start, end });
+      stream.on("error", () => { if (!response.destroyed) response.destroy(); });
+      response.on("close", () => stream.destroy());
+      stream.pipe(response);
+    }
     async function serveCliImage(fileId: string, authorized: () => Promise<boolean>, ownerSession?: string) {
       response.setHeader("Cache-Control", "private, no-store");
       if (!await authorized()) { json(response, 401, { error: "Unauthorized" }); return; }
+      if (!ownerSession && request.method === "GET" && request.headers.accept === CLI_OSS_MEDIA_TYPE) {
+        const download = cliImages.deviceDownload(fileId);
+        if (download) {
+          response.writeHead(200, { "Content-Type": CLI_OSS_MEDIA_TYPE, "Vary": "Accept" });
+          response.end(JSON.stringify(download));
+          return;
+        }
+      }
       const previewParam = url.searchParams.get("preview") === "1";
       const downloadParam = url.searchParams.get("download") === "1";
       let image;
@@ -670,6 +931,7 @@ export async function createPersonalApp(options: AppOptions) {
     // A NexAgent page preview: the capability token in the path is the only credential (files.ts).
     if (isReadMethod && url.pathname.startsWith(SITE_PREFIX)) { sendFileBytes(await cliRoutes.files.serveSite(url.pathname)); return; }
     if (url.pathname === "/api/finance/exchange" && request.method === "POST") {
+      if (options.isAdmin === false) throw new IdentityError(403, "仅主工作区可以交换金融会话");
       if (request.headers.origin || request.headers["sec-fetch-site"]) throw new IdentityError(403, "金融会话交换仅供服务端使用");
       const exchange = await finance.exchange(request.headers.authorization, await body(request), () => agents.finance().botId);
       changed(); json(response, 200, exchange); return;
@@ -702,13 +964,42 @@ export async function createPersonalApp(options: AppOptions) {
     }
     if (url.pathname.startsWith("/api/connectors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
     if (url.pathname.startsWith("/api/connector-monitors/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid connector request" }); return; }
-    const socketAddress = (request.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
-    // Behind a local reverse proxy every socket is loopback. Only when the operator declares that proxy trusted
-    // do we read the last X-Forwarded-For hop it appended; otherwise the header is attacker-controlled.
-    const forwarded = options.trustProxy && ["127.0.0.1", "::1"].includes(socketAddress) ? String(request.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim().replace(/^::ffff:/, "") : undefined;
-    const remoteAddress = forwarded || socketAddress;
-    const loopback = ["127.0.0.1", "::1"].includes(remoteAddress);
-    const privateRemote = loopback || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(remoteAddress);
+    const socketAddress = canonicalIp(request.socket.remoteAddress ?? "") ?? "";
+    const isLoopbackIp = (ip: string | undefined) => Boolean(ip && (ip === "::1" || ip.startsWith("127.")));
+    const isLocalSocket = isLoopbackIp(socketAddress);
+    // Behind a trusted local reverse proxy read ONLY the single configured header (default: last hop of X-Forwarded-For),
+    // with no fallback to other headers and no backward scanning across malformed hops. Proxied traffic is never loopback.
+    const fromTrustedProxy = options.trustProxy === true && isLocalSocket;
+    const headerString = (name: string) => {
+      const raw = request.headers[name];
+      return Array.isArray(raw) ? raw.join(",") : typeof raw === "string" ? raw : "";
+    };
+    const rawConfiguredHeader = process.env.NEX_CORE_TRUST_PROXY_HEADER?.trim().toLowerCase() || "";
+    const trustedHeader = rawConfiguredHeader
+      ? (ALLOWED_TRUST_PROXY_HEADERS.has(rawConfiguredHeader) ? rawConfiguredHeader : undefined)
+      : "x-forwarded-for";
+    // Presence of any proxy header key (even with an empty value) indicates forwarded context.
+    const hasAnyProxyHeader = ANY_PROXY_HEADERS.some((name) => request.headers[name] !== undefined);
+    const publicOriginHost = options.publicOrigin ? new URL(options.publicOrigin).host.toLowerCase() : "";
+    const isLoopbackPublicOrigin = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(publicOriginHost);
+    const hasPublicOrigin = Boolean(publicOriginHost && !isLoopbackPublicOrigin);
+    const requestHost = String(request.headers.host ?? "").trim().toLowerCase();
+    const isLoopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(requestHost);
+    // Evaluate public/forwarded context BEFORE resolving clientIp so a public Host with trustProxy=false,
+    // missing/empty/invalid proxy headers, or a forwarded loopback address never attests "127.0.0.1" or gets loopback privileges.
+    const viaPublicHost = Boolean(hasPublicOrigin && !isLoopbackHost);
+    const forwardedContext = viaPublicHost || hasAnyProxyHeader || (options.trustProxy === true && hasPublicOrigin);
+    let forwarded: string | undefined;
+    if (fromTrustedProxy && trustedHeader) {
+      const raw = headerString(trustedHeader);
+      const parsedForwarded = trustedHeader === "x-forwarded-for" ? canonicalIp(raw.split(",").pop() ?? "") : canonicalIp(raw);
+      forwarded = isLoopbackIp(parsedForwarded) ? undefined : parsedForwarded;
+    }
+    const clientIp = forwardedContext ? (fromTrustedProxy ? forwarded : undefined) : (socketAddress || undefined);
+    const remoteAddress = clientIp ?? "";
+    const clientContext = { ...(clientIp ? { ip: clientIp } : {}), bucket: rateLimitIpKey(clientIp) };
+    const loopback = isLocalSocket && !forwardedContext;
+    const privateRemote = loopback || (!forwardedContext && !options.trustProxy && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(socketAddress));
     const bootstrap = loopback ? clients.authenticate(cookieValue("nex-bootstrap")) : undefined;
     if (url.pathname.startsWith("/api/auth/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid login request" }); return; }
     // The OSS mirror, when configured, replaces GitHub links: installers download reliably in China.
@@ -739,10 +1030,10 @@ export async function createPersonalApp(options: AppOptions) {
       Readable.fromWeb(found.response.body as import("node:stream/web").ReadableStream).on("error", () => response.destroy()).pipe(response);
       return;
     }
-    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: ["password"] } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
+    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: await identity.loginMethods() } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
     if (identity && url.pathname === "/api/auth/status" && request.method === "GET") { json(response, 200, await identity.status(token, bootstrap)); return; }
     if (identity && ["/api/auth/logout", "/api/client/logout"].includes(url.pathname) && request.method === "POST") {
-      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); }
+      const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); computerPreview.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); }
       await identity.logout(token); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return;
     }
     if (identity && url.pathname === "/api/auth/refresh" && request.method === "POST") {
@@ -755,20 +1046,62 @@ export async function createPersonalApp(options: AppOptions) {
       setCookie(response, login.token, requestOrigin, login.expiresAt); changed(); json(response, 200, login); return;
     }
     if (identity && ["/api/auth/start", "/api/auth/respond"].includes(url.pathname) && request.method === "POST") {
-      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
       throttleLogin(remoteAddress);
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
       const data = await body(request);
-      if (url.pathname.endsWith("/start")) { json(response, 200, identity.start(data, bootstrap)); return; }
-      const login = await identity.respond(data, bootstrap);
+      // The user center rate-limits logins per client; Core signs the address it saw.
+      if (url.pathname.endsWith("/start")) {
+        json(response, 200, data.method === "sms" ? await identity.startSms(data, clientContext) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin, clientContext) : data.method === "apple" ? await identity.startApple(data, clientContext) : identity.start(data, bootstrap, clientContext));
+        return;
+      }
+      const login = await identity.respondLogin(data, bootstrap, clientContext);
+      if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
+    }
+    if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
+      // Two-tier poll budget: wide exit-IP cap for NATs plus tight per-transaction cap.
+      throttlePollIp(remoteAddress);
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
+      const data = await body(request);
+      if (typeof data.transactionId === "string" && /^[A-Za-z0-9_-]{8,100}$/.test(data.transactionId.trim())) {
+        throttlePollTransaction(data.transactionId.trim());
+      }
+      const result = await identity.pollBrowser(data, clientContext);
+      if ("pending" in result) { json(response, 202, { status: "pending" }); return; }
+      if ("status" in result.login) { json(response, 200, result.login); return; }
+      setCookie(response, result.login.token, requestOrigin, result.login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, result.login); return;
+    }
+    if (identity && url.pathname === "/api/auth/callback" && request.method === "GET") {
+      // Settings use a wake-up page only. The authenticated client must poll the
+      // user center and explicitly confirm; a browser URL cannot bind anything.
+      const binding = url.searchParams.has("binding");
+      const { ok, appReturn } = binding ? { ok: false, appReturn: url.searchParams.get("app") === "1" } : await identity.browserCallback(url.searchParams, clientContext);
+      const title = binding ? "返回 NexBot" : ok ? "授权完成" : "登录未完成";
+      const note = binding ? "请回到账号设置查看授权结果。" : ok ? "请返回 NexBot 继续。" : "请回到 NexBot 重新登录。";
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" });
+      response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${appReturn ? '<meta http-equiv="refresh" content="0;url=nexbot://auth/complete">' : ""}<title>${title} · NexBot</title><body style="font:16px system-ui;margin:80px auto;padding:24px;max-width:420px"><h1>${title}</h1><p>${note}</p>${appReturn ? '<p><a href="nexbot://auth/complete">返回 NexBot</a></p>' : ""}</body></html>`);
+      return;
+    }
+    if (identity && url.pathname.startsWith("/api/account/") && request.method === "POST" && url.pathname !== "/api/account/delete") {
+      const action = url.pathname.slice("/api/account/".length);
+      if (action !== "methods" && action !== "link/start" && action !== "link/poll" && action !== "link/confirm") throw new IdentityError(404, "未知账号操作");
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号绑定须使用 HTTPS Core 地址");
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") throw new IdentityError(403, "无效的账号请求");
+      if (action === "link/start" || action === "link/confirm") throttleLogin(remoteAddress);
+      const result = await identity.accountAction(action, token, await body(request), requestOrigin, clientContext);
+      json(response, 200, result); return;
+    }
+    if (identity && url.pathname === "/api/account/delete" && request.method === "POST") {
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
+      throttleLogin(remoteAddress);
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号注销须使用 HTTPS Core 地址");
+      if ((await body(request)).confirm !== "DELETE") { json(response, 400, { error: "请确认注销" }); return; }
+      await identity.deleteAccount(token, clientContext);
+      response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 202, { status: "deleting" }); return;
     }
     if (url.pathname === "/api/client/login" && request.method === "POST") {
       if (identity) throw new IdentityError(410, "请使用 NexorAI 账号登录");
-      const address = remoteAddress || "unknown", at = Date.now();
-      for (const [key, attempt] of loginAttempts) if (at - attempt.at > 60_000) loginAttempts.delete(key);
-      const attempt = loginAttempts.get(address) ?? { count: 0, at };
-      if (attempt.count >= 10 || (!loginAttempts.has(address) && loginAttempts.size >= 1000)) { json(response, 429, { error: "连接尝试过多，请稍后重试" }); return; }
-      attempt.count++; loginAttempts.set(address, attempt);
+      consumeRateLimit(loginAttempts, remoteAddress, 10, "连接尝试过多，请稍后重试");
       const data = await body(request), session = clients.login(data.code, data.name);
       setCookie(response, session.token, requestOrigin, session.expiresAt); changed(); json(response, 200, session); return;
     }
@@ -834,6 +1167,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, {botId, version: profile?.version, selection: store.botModelSelection(botId), connections: store.connections()}); return;
       }
       if (url.pathname === "/api/finance/channel") {
+        if (options.isAdmin === false) throw new IdentityError(403, "仅主工作区可以管理受管飞书通道");
         const appId = finance.config?.managedAppId;
         if (!appId || !store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", appId) || session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "仅受管飞书应用的工作区主人可以移交通道");
         if (request.method === "GET") {
@@ -897,11 +1231,24 @@ export async function createPersonalApp(options: AppOptions) {
         response.write(`id: ${event.cursor}\nevent: change\ndata: ${JSON.stringify(event)}\n\n`);
         response.once("close", () => { streams.delete(response); incrementalStreams.delete(response); }); return;
       }
+      if (request.method === "POST" && (url.pathname === "/api/client/push/register" || url.pathname === "/api/client/push/unregister")) {
+        if (session.user_id !== store.owner || !session.client_name || !request.headers.authorization?.startsWith("Bearer ")
+          || request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json")) {
+          throw new IdentityError(403, "仅限本人登录的客户端");
+        }
+        if (!push) { json(response, 200, { enabled: false }); return; }
+        const data = await body(request);
+        if ((await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        if (url.pathname.endsWith("/unregister")) push.unregister(String(session.id));
+        else push.register(String(session.id), data);
+        json(response, 200, { enabled: true }); return;
+      }
       if (url.pathname === "/api/clients" && request.method === "GET") {
         const list = clients.list();
         json(response, 200, {
           sessions: list,
           currentSessionId: session.id,
+          maxSessions: MAX_ACTIVE_CLIENT_SESSIONS,
           devices: gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads()),
         });
         return;
@@ -910,15 +1257,144 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取记忆检索设置的权限" }); return; }
         json(response, 200, runtime.memory.retrieval.config.view()); return;
       }
+      if (url.pathname === "/api/memory/library" || url.pathname.startsWith("/api/memory/library/")) {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有查看知识库的权限");
+        if (mutating && (request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json"))) throw new IdentityError(403, "请求来源无效");
+        const data = request.method === "POST" ? await body(request) : {};
+        if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        const path = url.pathname.slice("/api/memory/library/".length);
+        const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
+        if (written !== undefined) { changed(); json(response, 200, written); return; }
+        json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
+      }
+      if (url.pathname === "/api/memory/items" || url.pathname.startsWith("/api/memory/items/") || url.pathname === "/api/memory/auto-context") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有管理记忆的权限");
+        if (mutating && (request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json"))) throw new IdentityError(403, "请求来源无效");
+        const data = request.method === "POST" ? await body(request) : {};
+        if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        if (url.pathname === "/api/memory/auto-context" && request.method === "POST") {
+          const mode = data.mode === "recall" || data.mode === "none" ? data.mode : "index";
+          const contextText = await nexagentMemory.autoContext(data.cwd, typeof data.prompt === "string" ? data.prompt : undefined, mode);
+          json(response, 200, { text: contextText }); return;
+        }
+        const sub = url.pathname === "/api/memory/items" ? "" : url.pathname.slice("/api/memory/items/".length);
+        if (request.method === "GET" && sub === "") {
+          const rawProject = url.searchParams.get("project");
+          json(response, 200, {
+            items: runtime.memory.unified.list({
+              projectKey: rawProject === "all" ? null : rawProject,
+              allScopes: url.searchParams.get("all") === "1" || rawProject === "all",
+              projectOnly: url.searchParams.get("projectOnly") === "1",
+              limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 50,
+            }),
+          }); return;
+        }
+        if (request.method === "GET" && sub === "status") {
+          json(response, 200, runtime.memory.unified.status()); return;
+        }
+        if (request.method === "POST" && sub === "recall") {
+          const rawProject = typeof data.project === "string" ? data.project.trim() : undefined;
+          json(response, 200, await runtime.memory.unified.recall(text(data.query, 1000), {
+            projectKey: rawProject === "all" ? null : rawProject,
+            allScopes: data.all === true || rawProject === "all",
+            projectOnly: data.projectOnly === true,
+            includeKb: data.includeKb === true,
+            limit: typeof data.limit === "number" ? data.limit : 10,
+          })); return;
+        }
+        if (request.method === "POST" && sub === "create") {
+          const sourceKind = typeof data.sourceKind === "string" && data.sourceKind.trim() ? data.sourceKind.trim().slice(0, 48) : "ui";
+          if (sourceKind === "session_auto" && !store.get("SELECT enabled FROM workspace_memory_settings WHERE id=1")?.enabled) {
+            json(response, 200, { created: false, skipped: "memory_disabled" }); return;
+          }
+          const rawExplicitProject = typeof data.project === "string" ? data.project.trim() : "";
+          if (rawExplicitProject.toLowerCase() === "all") {
+            json(response, 400, { error: "不能使用 project=all 创建记忆" }); return;
+          }
+          const normalizedProject = rawExplicitProject
+            ? normalizeProjectKey(rawExplicitProject)
+            : typeof data.cwd === "string" && data.cwd.trim()
+              ? (() => {
+                  const p = projectOf(data.cwd);
+                  return p === "未知项目" ? null : normalizeProjectKey(p, { fromPath: true });
+                })()
+              : null;
+          if (sourceKind === "session_auto" && data.scope !== "workspace" && !normalizedProject) {
+            json(response, 200, { created: false, skipped: "no_project" }); return;
+          }
+          const created = await runtime.memory.unified.create({
+            content: text(data.content, 10_000),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(normalizedProject ? { projectKey: normalizedProject } : rawExplicitProject ? { projectKey: rawExplicitProject } : {}),
+            ...(typeof data.scope === "string" ? { scope: data.scope as "workspace" | "project" | "bot" } : {}),
+            ...(typeof data.botId === "string" ? { botId: data.botId } : {}),
+            ...(typeof data.kind === "string" ? { kind: data.kind as "fact" | "decision" | "rule" | "lesson" | "observation" } : {}),
+            ...(Array.isArray(data.tags) ? { tags: data.tags.filter((v): v is string => typeof v === "string") } : {}),
+            sourceKind,
+            actor: "owner",
+          });
+          changed(); json(response, 200, created); return;
+        }
+        if (request.method === "POST" && sub === "update") {
+          const updated = await runtime.memory.unified.update({
+            id: text(data.id, 100),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(typeof data.content === "string" ? { content: data.content } : {}),
+            ...(typeof data.expectedVersion === "number" ? { expectedVersion: data.expectedVersion } : {}),
+            supersede: data.supersede === true,
+            actor: "owner",
+          });
+          changed(); json(response, 200, updated); return;
+        }
+        if (request.method === "POST" && sub === "delete") {
+          const deleted = runtime.memory.unified.delete(
+            text(data.id, 100),
+            typeof data.expectedVersion === "number" ? data.expectedVersion : undefined,
+            "owner",
+          );
+          changed(); json(response, 200, deleted); return;
+        }
+        if (request.method === "POST" && sub === "embed") {
+          json(response, 200, await runtime.memory.unified.embedPending(typeof data.limit === "number" ? data.limit : 64)); return;
+        }
+        throw new IdentityError(404, "记忆接口不存在");
+      }
       if (url.pathname === "/api/memory/core" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取核心记忆的权限" }); return; }
         json(response, 200, runtime.memory.core.view(text(url.searchParams.get("botId"), 100))); return;
+      }
+      if (url.pathname === "/api/memory/document" && request.method === "GET") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) {
+          json(response, 403, { error: "此账号没有读取记忆的权限" }); return;
+        }
+        const docId = text(url.searchParams.get("id"), 100);
+        if (!docId) { json(response, 400, { error: "缺少记忆 ID" }); return; }
+        const rawFrom = url.searchParams.get("fromVersion");
+        const parsedFrom = rawFrom !== null && rawFrom !== "" ? Number(rawFrom) : undefined;
+        const fromVersion = parsedFrom !== undefined && Number.isSafeInteger(parsedFrom) && parsedFrom >= 0 ? parsedFrom : undefined;
+        const item = runtime.memory.detail(docId, fromVersion);
+        if (!item) { json(response, 404, { error: "记忆不存在或已撤回" }); return; }
+        json(response, 200, item); return;
       }
       if (url.pathname === "/api/cli-agents/file/raw" && isReadMethod) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有使用 Agent 会话的权限" }); return; }
         const key = fileSessionKey(url.searchParams.get("key")), path = url.searchParams.get("path") ?? "";
         if (!key || !path || path.length > 4096) { json(response, 400, { error: "参数不合法", code: "invalid" }); return; }
-        sendFileBytes(await cliRoutes.files.raw(String(session.id), key, path, url.searchParams.get("download") === "1")); return;
+        const download = url.searchParams.get("download") === "1";
+        if (!download) {
+          const localMedia = await cliRoutes.files.localMedia(String(session.id), key, path).catch(() => null);
+          if (localMedia) {
+            streamLocalMediaFile(localMedia.origin, localMedia.size, {
+              "Content-Type": localMedia.mime,
+              "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(localMedia.name)}`,
+              "Content-Security-Policy": "sandbox; default-src 'none'; media-src 'self'; style-src 'unsafe-inline'",
+              "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+            });
+            return;
+          }
+        }
+        sendFileBytes(await cliRoutes.files.raw(String(session.id), key, path, download)); return;
       }
       if (url.pathname.startsWith("/api/cli-agents") && !mutating) {
         const result = await cliRoutes.handle({ method: request.method ?? "GET", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner });
@@ -1124,14 +1600,27 @@ export async function createPersonalApp(options: AppOptions) {
         // An initial page is bounded by wall time. Between pages the sequence is
         // authoritative so delayed imports with older timestamps are still delivered.
         const until = windowed && before === Number.MAX_SAFE_INTEGER ? at : undefined;
-        const rows = conversationId ? agents.topicMessages(botId,text(conversationId,100),before,after,limit === undefined ? undefined : limit + 1,until) : around ? agents.messagesAround(botId,text(around,100)) : after === undefined ? agents.messages(botId, before, limit === undefined ? undefined : limit + 1, until, windowed) : agents.messagesAfter(botId, after, limit === undefined ? undefined : limit + 1, windowed);
-        const extra = limit !== undefined && !around && rows.length > limit;
+        const aroundId = around ? text(around, 100) : undefined;
+        const rows = conversationId ? agents.topicMessages(botId,text(conversationId,100),before,after,limit === undefined ? undefined : limit + 1,until) : aroundId ? agents.messagesAround(botId,aroundId) : after === undefined ? agents.messages(botId, before, limit === undefined ? undefined : limit + 1, until, windowed) : agents.messagesAfter(botId, after, limit === undefined ? undefined : limit + 1, windowed);
+        const extra = limit !== undefined && !aroundId && rows.length > limit;
         const messages = extra ? (after === undefined ? rows.slice(1) : rows.slice(0, limit)) : rows;
+        const aroundTarget = aroundId ? store.get("SELECT conversation_id FROM visible_agent_messages WHERE bot_id=? AND id=?", botId, aroundId) : undefined;
+        const aroundConv = aroundTarget?.conversation_id == null ? null : String(aroundTarget.conversation_id);
+        const aroundIsTopic = Boolean(aroundConv && store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", aroundConv));
         const streaming = [...runtime.workers.values()].flatMap(worker => {
           const task = store.get("SELECT t.bot_id,t.conversation_id FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE t.id=? AND l.origin='owner'", worker.taskId);
           if (task?.bot_id !== botId) return [];
-          if (conversationId ? task.conversation_id !== conversationId
-            : windowed && !around && store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", task.conversation_id)) return [];
+          if (conversationId) {
+            if (task.conversation_id !== conversationId) return [];
+          } else if (aroundId) {
+            if (aroundIsTopic) {
+              if (task.conversation_id !== aroundConv) return [];
+            } else if (store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", task.conversation_id)) {
+              return [];
+            }
+          } else if (windowed && store.get("SELECT 1 FROM agent_topics WHERE conversation_id=?", task.conversation_id)) {
+            return [];
+          }
           return [{ taskId: worker.taskId, text: worker.streaming }];
         });
         json(response, 200, { sync: sync.snapshot(), messages, hasMore: after !== undefined && (windowed ? extra : messages.length === 200), ...(windowed && before !== undefined ? { hasOlder: extra } : {}), streaming }); return;
@@ -1139,13 +1628,55 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/routines/occurrence" && request.method === "GET") {
         json(response, 200, routines.occurrence(text(url.searchParams.get("id"), 256))); return;
       }
+      if (url.pathname === "/api/jobs/history" && request.method === "GET") {
+        json(response, 200, jobs.archive.page(text(url.searchParams.get("botId"),100), {
+          scope: "history", offset: url.searchParams.get("offset"), limit: url.searchParams.get("limit"),
+        })); return;
+      }
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
       }
       if (url.pathname === "/api/messages" && request.method === "GET") {
         const conv = text(url.searchParams.get("conversation"), 100);
         if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv) || store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1",conv)) throw new IdentityError(404,"会话不存在");
-        json(response, 200, { messages: store.all("SELECT * FROM transcript WHERE conversation_id=? ORDER BY created_at,rowid", conv), streaming: [...runtime.workers.values()].filter((w) => store.get("SELECT conversation_id FROM tasks WHERE id=?", w.taskId)?.conversation_id === conv).map((w) => ({ taskId: w.taskId, text: w.streaming })) }); return;
+        json(response, 200, { messages: store.all("SELECT * FROM transcript WHERE conversation_id=? ORDER BY created_at,rowid", conv).map(publicMessage), streaming: [...runtime.workers.values()].filter((w) => store.get("SELECT conversation_id FROM tasks WHERE id=?", w.taskId)?.conversation_id === conv).map((w) => ({ taskId: w.taskId, text: w.streaming })) }); return;
+      }
+      const loadPreviewAttachment = async (bot: unknown, attachmentId: unknown, hasPath: boolean, raw: boolean) => {
+        if (hasPath) throw new IdentityError(400, "请指定一个文件");
+        const botId = text(bot, 100), id = text(attachmentId, 100);
+        const source = await previewAttachment(files, botId, id, raw);
+        if (!await authenticate(token)) throw new IdentityError(401, "登录已失效");
+        files.authorize(id, botId);
+        return source;
+      };
+      if (isReadMethod && url.pathname === "/api/preview/raw") {
+        if (!targetBot || !store.get("SELECT 1 FROM bots WHERE id=? AND status!='deleted'", targetBot)) throw new IdentityError(404, "助手不存在");
+        const download = url.searchParams.get("download") === "1";
+        if (!url.searchParams.has("attachmentId")) {
+          const media = sharedFileMedia(node.config?.root, text(url.searchParams.get("path"), 1024));
+          if (media.kind === "video" || media.kind === "audio") {
+            const inline = !download;
+            streamLocalMediaFile(media.origin, media.size, {
+              "Content-Type": inline ? fileMime(media.name) : "application/octet-stream",
+              "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(media.name)}`,
+              "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+            });
+            return;
+          }
+        }
+        const { name, bytes } = url.searchParams.has("attachmentId")
+          ? await loadPreviewAttachment(targetBot, url.searchParams.get("attachmentId"), url.searchParams.has("path"), true)
+          : sharedFileBytes(node.config?.root, text(url.searchParams.get("path"), 1024));
+        const kind = fileKind(name);
+        const inline = !download && (kind === "image" || kind === "audio" || kind === "video");
+        writeMediaBytes(bytes, {
+          "Content-Type": inline ? fileMime(name) : "application/octet-stream",
+          "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+          "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, no-store",
+        }, inline && kind !== "image");
+        return;
       }
       if (url.pathname === "/api/preview" && request.method === "GET") {
         if (url.searchParams.has("callId")) {
@@ -1154,13 +1685,15 @@ export async function createPersonalApp(options: AppOptions) {
           if (!call || groups.isExecution(String(call.task_id)) || store.get("SELECT task_id FROM memory_forgotten_tasks WHERE task_id=?", call.task_id)) throw new Error("操作记录不存在或已遗忘");
           let resultPreview = "";
           let previewImages: Array<{ mimeType: string; data: string }> | undefined;
-          if (call.result_json) {
+          if (call.status === "failed") {
+            resultPreview = publicToolFailure(String(call.result_json ?? ""));
+          } else if (call.result_json) {
             try {
               const parsed = JSON.parse(String(call.result_json));
               const { images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
-              if (call.tool_name === "device.computer" && Array.isArray(images)) {
+              if ((call.tool_name === "device.computer" || call.tool_name === "device.phone") && Array.isArray(images)) {
                 const imgs = images
-                  .filter((img): img is { mimeType: string; data: string } => !!img && typeof img === "object" && typeof (img as { mimeType?: unknown }).mimeType === "string" && typeof (img as { data?: unknown }).data === "string" && (img as { data: string }).data.length <= 2_800_000)
+                  .filter(isScreenImage)
                   .slice(0, 1)
                   .map((img) => ({ mimeType: img.mimeType, data: img.data }));
                 if (imgs.length) previewImages = imgs;
@@ -1170,7 +1703,10 @@ export async function createPersonalApp(options: AppOptions) {
           }
           json(response, 200, { kind: "tool", id: call.id, title: call.tool_name, status: call.status, arguments: call.arguments_json, content: resultPreview.slice(0, 24_000), ...(previewImages ? { images: previewImages } : {}), createdAt: call.created_at }); return;
         }
-        json(response, 200, filePreview(store, node.config?.root, text(url.searchParams.get("path"), 1024), targetBot)); return;
+        const source = url.searchParams.has("attachmentId")
+          ? await loadPreviewAttachment(targetBot, url.searchParams.get("attachmentId"), url.searchParams.has("path"), false)
+          : text(url.searchParams.get("path"), 1024);
+        json(response, 200, filePreview(store, node.config?.root, source, targetBot)); return;
       }
       if ((url.pathname === "/api/cli-agents/attach" || url.pathname === "/api/cli-agents/images") && request.method === "POST") {
         // the file itself is the body, not JSON: read it here, bounded, before the JSON reader could
@@ -1179,7 +1715,16 @@ export async function createPersonalApp(options: AppOptions) {
         const bytes = await readCliAttachment(request, request.headers["content-length"], isMediaRoute ? videoAttachmentLimit : CLI_ATTACH_MAX_BYTES);
         if (!bytes) { json(response, 413, { error: isMediaRoute ? "视频不能超过 25 MB" : "附件不能超过 8 MB", code: "too_large" }); return; }
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
-        const result = await cliRoutes.handle({ method: "POST", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner, bytes, imageOrigin: options.publicOrigin ?? requestOrigin });
+        const uploadKey = isMediaRoute ? parseCliKey(url.searchParams.get("key")) : null;
+        const result = await cliRoutes.handle({
+          method: "POST",
+          pathname: url.pathname,
+          search: url.searchParams,
+          sessionId: String(session.id),
+          owner: session.user_id === store.owner,
+          bytes,
+          imageOrigin: uploadKey ? deviceImageOrigin(uploadKey.deviceId, options.publicOrigin ?? requestOrigin) : (options.publicOrigin ?? requestOrigin),
+        });
         if (result) { json(response, result.status, result.body); return; }
       }
       if (!mutating) { json(response, 404, { error: "Not found" }); return; }
@@ -1187,16 +1732,15 @@ export async function createPersonalApp(options: AppOptions) {
       if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
       if(typeof data.botId==="string" && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",data.botId)) throw new IdentityError(404,"助手不存在");
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
-      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); cliRoutes.files.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
-      if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
-        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"))); return;
+      if (url.pathname === "/api/clients/revoke") {
+        const sessionId = text(data.sessionId, 100);
+        await revokeClient(sessionId);
+        cliStream.closeSession(sessionId); computerPreview.closeSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId);
+        changed(); json(response, 200, { ok: true }); return;
       }
-      if (url.pathname === "/api/plugins/memory" || url.pathname === "/api/plugins/memory/test") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有配置记忆插件的权限" }); return; }
-        json(response, 200, url.pathname.endsWith("/test") ? await memoryPlugin.test(data) : await memoryPlugin.save(data, async () => {
-          const current = await authenticate(token);
-          if (!current || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效，请重新登录");
-        })); return;
+      if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
+        const source = data.attachmentId !== undefined ? await loadPreviewAttachment(data.botId, data.attachmentId, data.path !== undefined, false) : undefined;
+        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
 
       if (url.pathname.startsWith("/api/groups/") && request.method === "POST") {
@@ -1204,13 +1748,19 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
         return;
       }
-      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); computerPreview.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) await revokeClient(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
         json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;
       }
       if (url.pathname === "/api/connectors/oauth/cancel") { json(response, 200, connectors.oauth.cancel(text(data.id, 100), String(session.id))); return; }
-      if (url.pathname === "/api/connectors/save") { json(response, 200, connectors.save(data)); return; }
+      if (url.pathname === "/api/connectors/save") {
+        if (store.restrictPrivateNetwork) {
+          await connectors.verifySaveUrl(data);
+          if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
+        }
+        json(response, 200, connectors.save(data)); return;
+      }
       if (url.pathname === "/api/connectors/test") {
         const authorize = async () => { if (!await authenticate(token)) throw new IdentityError(401, "登录已失效"); };
         const result = finance.handles({connectorId: data.id})
@@ -1319,13 +1869,34 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/agents/input") {
         const botId = text(data.botId, 100), clientId = text(data.clientId, 200), attachments = data.attachments ?? [];
         if(data.newConversation!==undefined&&typeof data.newConversation!=='boolean'||data.conversationId!==undefined&&typeof data.conversationId!=='string'||data.sourceContext!==undefined&&(!data.sourceContext||typeof data.sourceContext!=='object'||Array.isArray(data.sourceContext))) throw new Error('话题参数无效');
+        if (data.askAction !== undefined || data.askId !== undefined) {
+          if ((data.askAction !== "discuss" && data.askAction !== "skip") || data.newConversation || data.conversationId !== undefined || !Array.isArray(attachments) || attachments.length) throw new Error("提问选项无效");
+          const result = agents.answerAsk(botId, text(data.askId, 100), data.askAction, clientId, String(session.id));
+          json(response, 202, result); return;
+        }
         const links = files.references(botId, attachments, String(session.id));
         const content = text(`${typeof data.text === "string" ? data.text.trim() : ""}${links ? "\n\n" + links : ""}`);
         const result = store.transaction(() => { const sent = agents.send(botId, content, clientId, String(session.id), { ...(data.newConversation===true ? {newConversation:true} : {}), ...(typeof data.conversationId==="string" ? {conversationId:data.conversationId} : {}), ...(data.sourceContext && typeof data.sourceContext==="object" && !Array.isArray(data.sourceContext) ? {sourceContext:data.sourceContext as Record<string,unknown>} : {}), ...(data.audience ? {audience:data.audience as "private"|"public"} : {}) }); files.bind(attachments as string[], botId, clientId); return sent; });
         json(response, 202, result); return;
       }
-      if (url.pathname === "/api/jobs/input") { json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id))); return; }
-      if (url.pathname === "/api/jobs/stop") { json(response, 200, jobs.stop(text(data.jobId, 100))); return; }
+      if (url.pathname === "/api/jobs/archive" || url.pathname === "/api/jobs/restore") {
+        const receipt = jobs.archive.change(text(data.botId,100), url.pathname.endsWith("/archive") ? "archive" : "restore",
+          data, "manual", text(data.clientId,100));
+        if (receipt.changed.length) changed();
+        json(response, 200, receipt); return;
+      }
+      if (url.pathname === "/api/jobs/input") {
+        const expected = data.taskId == null ? undefined : { taskId: text(data.taskId,100), version: Number(data.version) };
+        json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id), false, expected)); return;
+      }
+      if (url.pathname === "/api/jobs/stop") {
+        const jobId = text(data.jobId, 100);
+        if (data.taskId != null) {
+          const current = jobs.archive.get(jobId);
+          if (current.taskId !== data.taskId || current.version !== data.version || !current.canStop) throw new Error("后台任务已变化，请刷新后再试");
+        }
+        json(response, 200, jobs.stop(jobId)); return;
+      }
       if (url.pathname === '/api/agents/delete-topic') {
         const result = stockHistory.removeTopic(text(data.botId,100), text(data.conversationId,100));
         changed(); json(response,200,result); return;
@@ -1341,7 +1912,12 @@ export async function createPersonalApp(options: AppOptions) {
         changed(); json(response, 200, result); return;
       }
       if (url.pathname.startsWith("/api/cli-agents")) {
-        const result = await cliRoutes.handle({ method: request.method ?? "POST", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner, data });
+        const uploadKey = url.pathname === "/api/cli-agents/uploads/complete" ? parseCliKey(data.key) : null;
+        const result = await cliRoutes.handle({
+          method: request.method ?? "POST", pathname: url.pathname, search: url.searchParams,
+          sessionId: String(session.id), owner: session.user_id === store.owner, data,
+          ...(uploadKey ? { imageOrigin: deviceImageOrigin(uploadKey.deviceId, options.publicOrigin ?? requestOrigin) } : {}),
+        });
         if (result) { json(response, result.status, result.body); return; }
       }
       if (url.pathname === "/api/todos/save") { json(response,200,todos.save(data));return; }
@@ -1365,11 +1941,20 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname.startsWith("/api/connections/")) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有修改模型配置的权限" }); return; }
-        // Changing a provider under a running model request would mix keys or endpoints within one task.
-        if (url.pathname !== "/api/connections/model" && runtime.workers.size) throw new Error("请先等待模型请求结束再修改供应商");
-        if (url.pathname === "/api/connections/save") { const connectionId = store.saveConnection(data); cliHub.summaryConnectionChanged(connectionId); changed(); json(response, 200, { id: connectionId }); return; }
+        if (url.pathname === "/api/connections/save") {
+          if (store.restrictPrivateNetwork) {
+            const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
+            await assertPublicUrl(ep, modelNetOptions);
+            if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
+          }
+          if (data.id) protectRunningConnection(store.connection(text(data.id, 100)), data);
+          const connectionId = store.saveConnection(data); cliHub.summaryConnectionChanged(connectionId); changed(); json(response, 200, { id: connectionId }); return;
+        }
         if (url.pathname === "/api/connections/default") { store.setDefaultConnection(data); changed(); json(response, 200, { ok: true }); return; }
-        if (url.pathname === "/api/connections/remove") { store.removeConnection(data); cliHub.summaryConnectionChanged(data.id); changed(); json(response, 200, { ok: true }); return; }
+        if (url.pathname === "/api/connections/remove") {
+          protectRunningConnection(store.connection(text(data.id, 100)));
+          store.removeConnection(data); cliHub.summaryConnectionChanged(data.id); changed(); json(response, 200, { ok: true }); return;
+        }
         if (url.pathname === "/api/connections/model") { const options = store.saveModelOptions(data); changed(); json(response, 200, options); return; }
       }
       if (url.pathname === "/api/models/list") {
@@ -1378,16 +1963,40 @@ export async function createPersonalApp(options: AppOptions) {
         const saved = data.connectionId === undefined ? (store.config()?.configured ? store.modelConfig() : undefined) : store.connectionSecret(text(data.connectionId, 100));
         if (data.connectionId !== undefined && !saved && !(typeof data.apiKey === "string" && data.apiKey.trim())) throw new Error("请先填写这个供应商的 API Key");
         const connection = data.connectionId === undefined ? undefined : store.connection(text(data.connectionId, 100));
-        const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved);
-        const result = await fetchModelCatalog(settings);
+        const settings = catalogSettings(connection && data.endpoint === undefined ? { provider: connection.provider_id, endpoint: connection.endpoint, apiKey: data.apiKey } : data, saved, { allowPrivate: !store.restrictPrivateNetwork });
+        const catalogFetch = store.restrictPrivateNetwork ? createPublicFetch(modelNetOptions) : fetch;
+        const result = await fetchModelCatalog(settings, catalogFetch, { allowPrivate: !store.restrictPrivateNetwork });
         store.saveModelNames(settings.provider, settings.endpoint, result.models, result.names ?? {}, !result.hasMore);
         if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
         json(response, 200, result); return;
       }
-      if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/config") {
+        if (store.restrictPrivateNetwork) {
+          const ep = connectionEndpoint(data.endpoint, { allowPrivate: false });
+          await assertPublicUrl(ep, modelNetOptions);
+          if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
+        }
+        protectRunningConnection(store.defaultConnection(), data);
+        store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return;
+      }
+      // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
+      if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const result = url.pathname.endsWith("/accept")
+          ? botLinks.acceptDispatch(text(data.id, 128))
+          : botLinks.cancelDispatch({ id: data.id, key: data.key });
+        cliAttention.flush();
+        json(response, 200, { ok: true, ...result }); return;
+      }
       if (url.pathname === "/api/bots/update") {
         agents.updateProfile(data); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/user/avatar") {
+        if (request.method !== "POST" || session.user_id !== store.owner) throw new IdentityError(403, "仅本人可更换账号头像");
+        const avatar = store.updateUserAvatar(data);
+        changed();
+        json(response, 200, avatar); return;
       }
       if (url.pathname === "/api/bots/avatars") { json(response, 200, store.saveCustomAvatar(data)); return; }
       if (url.pathname === "/api/bots/appearance") { agents.updateAppearance(data); json(response, 200, { ok: true }); return; }
@@ -1397,11 +2006,12 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/bots/archive") { agents.archive(data); wecom.pauseReceiver(String(data.id)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/conversations") { const conversationId = store.createConversation(text(data.botId, 100)); changed(); json(response, 200, { id: conversationId }); return; }
       if (url.pathname === "/api/input") { const taskId = runtime.input(text(data.conversationId, 100), text(data.text), typeof data.clientId === "string" ? data.clientId : id(), String(session.id)); json(response, 202, { taskId }); return; }
-      if (url.pathname === "/api/cancel") { runtime.cancel(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/cancel") { runtime.cancel(text(data.taskId, 100), TASK_CANCEL_USER_SUMMARY, "user"); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/resume") { runtime.resume(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/approvals") {
         if (typeof data.allow !== "boolean" || (data.remember !== undefined && typeof data.remember !== "boolean")) throw new Error("审批选项无效");
-        runtime.decide(text(data.id, 100), text(data.hash, 100), data.allow, String(session.id), data.remember === true);
+        if (data.action !== undefined && data.action !== "discuss") throw new Error("审批选项无效");
+        runtime.decide(text(data.id, 100), text(data.hash, 100), data.allow, String(session.id), data.remember === true, data.action);
         json(response, 200, { ok: true }); return;
       }
       if (url.pathname === "/api/approvals/revoke") { revokeApprovalRule(store, text(data.id, 100), text(data.botId, 100)); changed(); json(response, 200, { ok: true }); return; }
@@ -1434,7 +2044,6 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/reflect") { const result = await runtime.memory.reflect(text(data.botId, 100), text(data.query, 1000)); json(response, 200, result); return; }
       if (url.pathname === "/api/memory/recall") { json(response, 200, await runtime.memory.recall(text(data.botId, 100), text(data.query, 200))); return; }
       if (url.pathname === "/api/memory/expand") { json(response, 200, runtime.memory.expand(text(data.botId, 100), text(data.ref, 100))); return; }
-      if (url.pathname === "/api/memory/publish") { json(response, 200, runtime.memory.publish(text(data.botId, 100), text(data.ref, 100), text(data.sourceHash, 100), text(data.intent, 200))); changed(); return; }
       if (url.pathname === "/api/memory/forget-preview") { json(response, 200, runtime.memory.privacy.preview(text(data.botId, 100), data)); return; }
       if (url.pathname === "/api/memory/forget") { json(response, 200, runtime.memory.forget(text(data.botId, 100), data, text(data.revision, 100))); changed(); return; }
       if (url.pathname === "/api/devices") {
@@ -1448,7 +2057,27 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, gateway.pair(text(data.name, 80), String(session.id), platform, machineKey));
         return;
       }
+      if (url.pathname === "/api/devices/phone") {
+        if (request.method !== "POST" || session.user_id !== store.owner || !request.headers.authorization?.startsWith("Bearer ") || finance.hasSession(String(session.id)) || !session.client_name) throw new IdentityError(403, "请在 Android 客户端登录后授权");
+        if (store.get("SELECT 1 FROM devices WHERE session_id=? AND platform='android' AND status='revoked'", session.id)) throw new IdentityError(403, "手机授权已撤销，请重新登录");
+        response.setHeader("Cache-Control", "no-store");
+        json(response, 200, gateway.phoneTicket(String(session.id))); return;
+      }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/devices/rename") {
+        const deviceId = optionalText(data.deviceId, 100);
+        const sessionId = optionalText(data.sessionId, 100);
+        if (!deviceId && !sessionId) { json(response, 400, { error: "请指定要重命名的设备" }); return; }
+        try {
+          const name = deviceId ? gateway.rename(deviceId, data.name) : clients.rename(sessionId!, data.name);
+          cliHub.deviceNamesChanged();
+          changed();
+          json(response, 200, { ok: true, name });
+        } catch (error) {
+          json(response, 400, { error: error instanceof Error ? error.message : "重命名失败" });
+        }
+        return;
+      }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);
         let sessionId = optionalText(data.sessionId, 100);
@@ -1465,10 +2094,10 @@ export async function createPersonalApp(options: AppOptions) {
         }
         if (sessionId && sessionId !== String(session.id)) {
           try {
-            if (identity) await identity.revoke(sessionId);
-            else clients.revoke(sessionId);
+            await revokeClient(sessionId);
           } catch { /* session may already be expired or revoked */ }
           cliStream.closeSession(sessionId);
+          computerPreview.closeSession(sessionId);
           dictation.closeSession(sessionId);
         }
         changed();
@@ -1486,10 +2115,10 @@ export async function createPersonalApp(options: AppOptions) {
           }
           if (item.sessionId && item.sessionId !== String(session.id)) {
             try {
-              if (identity) await identity.revoke(item.sessionId);
-              else clients.revoke(item.sessionId);
+              await revokeClient(item.sessionId);
             } catch { /* ignore */ }
             cliStream.closeSession(item.sessionId);
+            computerPreview.closeSession(item.sessionId);
             dictation.closeSession(item.sessionId);
           }
           removed++;
@@ -1509,17 +2138,18 @@ export async function createPersonalApp(options: AppOptions) {
     if (!options.uiDir) { response.writeHead(404); response.end(); return; }
     const root = path.resolve(options.uiDir), file = path.resolve(root, "." + decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname));
     if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile()) { response.writeHead(404); response.end(); return; }
-    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
+    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
     // Vite names everything under /assets/ by content hash, so those files can be cached indefinitely; the HTML entry must always revalidate.
     const cacheControl = url.pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable"
       : /^(?:\/companions\/|\/feishu-avatars\/|\/feishu-logo\.png$)/.test(url.pathname) ? "public, max-age=300" : "no-cache";
-    response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream", "Cache-Control": cacheControl }); response.end(readFileSync(file));
+    const isAppEntry = url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/personal.html";
+    response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream", "Cache-Control": cacheControl, ...(isAppEntry ? { "Referrer-Policy": "same-origin" } : {}) }); response.end(readFileSync(file));
   }
   const listen = (port: number) => new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port, options.host ?? "127.0.0.1", () => { server.off("error", reject); resolve(); }); });
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { push?.close(); clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliNextStep.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1537,31 +2167,39 @@ export async function createPersonalApp(options: AppOptions) {
     store.run("INSERT INTO secrets VALUES('host-node-pair',?) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext", store.encrypt(JSON.stringify(pair)));
     node.configure({ origin, token: pair.token, root: node.config?.root || os.homedir(), exec: true, computer: node.computer.available() });
   }
-  if (options.hindsight) runtime.memory.ledger.client = new HindsightClient(options.hindsight.endpoint, options.hindsight.token);
-  if (!options.hindsight) memoryPlugin.start();
-  runtime.memory.ledger.start();
   runtime.memory.personal.start();
   jobs.recover();
   groups.recover();
   cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();
+  const archiveJobs = () => {
+    try { if (!closing && jobs.archive.sweep()) changed(); }
+    catch { console.warn("Background job archive will retry"); }
+  };
+  const jobArchiveTimer = setInterval(archiveJobs, 3600_000);
+  jobArchiveTimer.unref();
+  archiveJobs();
   const vaultPurge = setInterval(() => { if (!closing) vault.purge(); }, 10 * 60_000); vaultPurge.unref();
   const cliImageSweep = setInterval(() => { if (!closing) void cliImages.sweepUnpublished().catch(() => undefined); }, 60 * 60_000); cliImageSweep.unref();
   const vaultWakeupTimer = setInterval(() => { if (!closing) void drainVaultWakeups(); }, 5_000); vaultWakeupTimer.unref();
   vault.purge();
   runtime.startRecovered();
   void drainVaultWakeups();
+  botLinks.recover();
   runtime.scheduleStartupMaintenance();
   routines.start();
   monitors.start();
   let archiveJob: Promise<unknown> | undefined;
   const archive = () => {
     if (closing) return;
-    try { if (pruneCoreCalls(store)) changed(); } catch { console.warn("Call retention will retry"); }
+    try { if (sync.pruneCalls()) changed(); } catch { console.warn("Call retention will retry"); }
     try { archiveUploads.sweep(); } catch { console.warn("Pending archive cleanup will retry"); }
     if (!options.attachmentObjects || archiveJob) return;
-    archiveJob = files.migrate(() => closing).catch(() => { console.warn("Attachment archive migration will retry"); }).finally(() => { archiveJob = undefined; });
+    archiveJob = (async () => {
+      await files.migrate(() => closing);
+      await files.drainPendingDeletions(() => closing);
+    })().catch(() => { console.warn("Attachment archive migration will retry"); }).finally(() => { archiveJob = undefined; });
   };
   const archiveTimer = setInterval(archive, 60000);
   archiveTimer.unref(); archive();
@@ -1569,18 +2207,17 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
+    closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
     await identity?.close();
     await closeDictation();
     await heartbeatJob;
     routines.close();
-    await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close();
+    await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close();
     await runtime.memory.personal.close();
-    await runtime.memory.ledger.close();
-    // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close();
+    // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode and computer preview streams end their own.
+    computerPreview.close(); cliStream.close(); cliNextStep.close(); cliMemoryKb.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { CliOp, CliOpArgs, CliSessionRef, DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./bridge.ts";
+import { sealCliFile } from "../cli-oss.ts";
 import { FakeHc } from "./fake-hc.ts";
 import { codexReceipt } from "./codex-first-input.ts";
 import type { CommandRunner } from "./liveness.ts";
@@ -100,6 +101,8 @@ function setup(extra: Partial<CliAgentBridgeOptions> = {}, options: { writer?: "
       codexRollout(XID(9), "", 0, cwd);
       return XID(9);
     },
+    // the `codex fork` fallback below; one test passes its own app-server fork
+    forkCodexThread: async () => { throw new Error("no app server in tests"); },
     homedir: path.join(root, "home"),
     env: { CODEX_HOME: codexHome },
     rowWaitMs: 500,
@@ -172,6 +175,48 @@ describe("network: follow the system proxy", () => {
     const run = hc.runs.at(-1)!;
     expect(run.env?.HTTP_PROXY).toBeUndefined();
     expect(run.argv).not.toContain("--settings");
+  });
+});
+
+describe("Claude auto mode classifier", () => {
+  it("overrides user settings without a proxy, leaves Codex alone and clears on the next launch", async () => {
+    const t = setup();
+    claudeWritesTranscript();
+    codexRollout(XID(1), "other engine");
+    await t.start();
+    const config = { dispatchMode: "prompt", allowNexInAsk: true, networkProxy: "off" } as const;
+    const id = "gateway/claude-sonnet-4-6";
+    t.bridge.handle({ type: "cli.team.config", config: { ...config, claudeAutoModeModel: id } });
+    expect((await t.call("start", { engine: "claude", cwd: workDir, permissions: "plan", model: "opus" })).ok).toBe(true);
+    const run = hc.runs.at(-1)!;
+    expect(run.env?.CLAUDE_CODE_AUTO_MODE_MODEL).toBe(id);
+    expect(run.env?.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined();
+    expect(run.argv).toEqual(expect.arrayContaining(["--model", "opus", "--permission-mode", "plan", "--settings"]));
+    expect(JSON.parse(readFileSync(run.argv[run.argv.indexOf("--settings") + 1], "utf8"))).toEqual({ env: { CLAUDE_CODE_AUTO_MODE_MODEL: id } });
+    expect((await t.call("continue", { ref: `codex:${XID(1)}` })).ok).toBe(true);
+    expect(hc.runs.at(-1)!.env?.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+    t.bridge.handle({ type: "cli.team.config", config });
+    expect((await t.call("start", { engine: "claude", cwd: workDir })).ok).toBe(true);
+    expect(hc.runs.at(-1)!.env?.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+    expect(hc.runs.at(-1)!.argv).not.toContain("--settings");
+  });
+
+  it("merges the classifier and proxy on resume without changing the original settings file", async () => {
+    claudeTranscript(CID(1), "resume");
+    const proxy = { HTTPS_PROXY: "http://localhost:12012" };
+    const t = setup({ systemProxy: async () => proxy });
+    const settings = path.join(claudeDir, "settings.json");
+    const original = JSON.stringify({ env: { CLAUDE_CODE_AUTO_MODE_MODEL: "user-default" } });
+    writeFileSync(settings, original);
+    await t.start();
+    const id = "claude-sonnet-4-6";
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "off", allowNexInAsk: false, claudeAutoModeModel: id } });
+    expect((await t.call("continue", { ref: `claude:${CID(1)}` })).ok).toBe(true);
+    const run = hc.runs.at(-1)!;
+    const env = { ...proxy, CLAUDE_CODE_AUTO_MODE_MODEL: id };
+    expect(run.env).toMatchObject(env);
+    expect(JSON.parse(readFileSync(run.argv[run.argv.indexOf("--settings") + 1], "utf8"))).toEqual({ env });
+    expect(readFileSync(settings, "utf8")).toBe(original);
   });
 });
 
@@ -345,7 +390,7 @@ describe("read and watch", () => {
     await until(() => pushes().some(m => m.reset && m.epoch === 8 && !m.items.length));
   });
 
-  it("routes compact and mixed watches independently, retracts a provisional answer and finalizes on idle alone", async () => {
+  it("routes compact and mixed watches independently, keeping live segments until idle finalizes the answer", async () => {
     const id = CID(1), ref = `claude:${id}` as const;
     const file = claudeTranscript(id, "first question");
     claudeLive(4242, id, "busy");
@@ -359,8 +404,8 @@ describe("read and watch", () => {
     assistant("draft", { type: "text", text: "tentative" });
     await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.provisionalId === "draft:0")));
     assistant("tool", { type: "tool_use", id: "tool-id", name: "Read", input: { file_path: "private.txt" } });
-    await until(() => pushes().some(frame => frame.removeIds?.includes("draft:0")));
-    expect(pushes().at(-1)).toMatchObject({ items: [{ id: "u-0001", turnInfo: { hasDetails: true } }], removeIds: ["draft:0"] });
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.hasDetails && !item.turnInfo.provisionalId)));
+    expect(pushes().some(frame => frame.removeIds?.includes("draft:0"))).toBe(false);
     expect(pushes().every(frame => frame.view === "conversation" && frame.epoch === 6 && frame.items.every(item => item.kind !== "tool"))).toBe(true);
     expect(await t.call("read", { ref, view: "detail", turnId: "u-0001", epochFloor: 6 })).toMatchObject({
       ok: true, result: { view: "detail", epoch: 6, more: false, items: [{ id: "draft:0" }, { id: "tool:0" }] },
@@ -370,6 +415,7 @@ describe("read and watch", () => {
     claudeLive(4242, id, "idle");
     await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.state === "ended")));
     expect(pushes().at(-1)?.items).toMatchObject([{ id: "u-0001" }, { id: "answer:0", replyPhase: "final" }]);
+    expect(pushes().at(-1)?.removeIds).toContain("draft:0");
     t.messages.length = 0;
     await t.call("watch", { ref, view: "both" });
     expect(pushes().map(frame => [frame.view, frame.reset, frame.epoch])).toEqual([[undefined, true, 6], ["conversation", true, 6]]);
@@ -466,6 +512,24 @@ describe("read and watch", () => {
     expect(pushes().at(-1)).toMatchObject({ view: "conversation", reset: true, epoch: 2, items: [] });
   });
 
+  it("checks files only in the referenced session and rejects commands and path traversal", async () => {
+    claudeTranscript(CID(1), "检查输出");
+    writeFileSync(path.join(workDir, "result.txt"), "private content");
+    const t = setup();
+    await t.start();
+    const ref = `claude:${CID(1)}` as const;
+    expect(await t.call("dispatch_checks", { ref, items: ["file:result.txt", "file:missing"] })).toMatchObject({
+      ok: true, result: { checks: [
+        { item: "file:result.txt", ok: true, detail: "" },
+        { item: "file:missing", ok: false, detail: "文件不存在" },
+      ] },
+    });
+    for (const item of ["file:../result.txt", "git:fetch", "echo bad"]) {
+      expect(await t.call("dispatch_checks", { ref, items: [item] })).toMatchObject({ ok: false, error: { code: "invalid" } });
+    }
+    expect(await t.call("dispatch_checks", { ref: `claude:${CID(9)}`, items: ["git:clean"] })).toMatchObject({ ok: false, error: { code: "not_found" } });
+  });
+
   it("answers not_found for an unknown session and invalid for a garbled message", async () => {
     const t = setup();
     await t.start();
@@ -483,23 +547,14 @@ describe("read and watch", () => {
 });
 
 describe("start with forkFrom", () => {
-  /** The forked CLI writes its transcript under the id we chose. */
-  function forkWritesTranscript(): void {
-    hc.onRun = (terminal) => {
-      const index = terminal.argv.indexOf("--session-id");
-      if (index >= 0) claudeTranscript(terminal.argv[index + 1], "forked history", 0, terminal.cwd);
-    };
-  }
-
   it("lists the engines that can fork in the capability", async () => {
     const t = setup();
     await t.bridge.prepare();
     expect(t.bridge.capability().forkEngines).toEqual(["claude", "codex"]);
   });
 
-  it("forks a Claude session with --resume --fork-session into a new id, in the parent's directory", async () => {
-    claudeTranscript(CID(1), "parent history");
-    forkWritesTranscript();
+  it("forks a Claude session by resuming a copy of its transcript under a new id, in the parent's directory", async () => {
+    const parentFile = claudeTranscript(CID(1), "parent history");
     const other = path.join(root, "elsewhere");
     mkdirSync(other);
     const t = setup();
@@ -509,9 +564,12 @@ describe("start with forkFrom", () => {
     const result = reply.result as { ref: string; terminal: string; cwd?: string };
     const newId = result.ref.slice("claude:".length);
     expect(newId).not.toBe(CID(1));
+    // the branch shows the parent's history at once: `--fork-session` would write nothing before the next message
+    const copy = readFileSync(path.join(path.dirname(parentFile), `${newId}.jsonl`), "utf8");
+    expect(copy).toBe(readFileSync(parentFile, "utf8"));
     const terminal = hc.terminals.get(result.terminal)!;
     // a fork is a new session: full access unless the user chose "ask"
-    expect(terminal.argv).toEqual(["/fake/bin/claude", "--resume", CID(1), "--fork-session", "--session-id", newId, "--effort", "high", "--dangerously-skip-permissions"]);
+    expect(terminal.argv).toEqual(["/fake/bin/claude", "--resume", newId, "--effort", "high", "--dangerously-skip-permissions"]);
     // the CLI finds a transcript by its project directory: the fork runs where the parent does
     expect(terminal.cwd).toBe(path.resolve(workDir));
     expect(result.cwd).toBe(path.resolve(workDir));
@@ -519,10 +577,32 @@ describe("start with forkFrom", () => {
     expect(t.sessions().find((row) => row.nativeId === newId)).toMatchObject({ liveIn: "nexbot", terminal: result.terminal });
   });
 
+  it("branches a Claude session from one reply: the copy ends with that reply's record", async () => {
+    const parentFile = claudeTranscript(CID(1), "first question");
+    const at = new Date().toISOString();
+    appendFileSync(parentFile, [
+      { type: "assistant", uuid: "a-1", timestamp: at, cwd: workDir, message: { role: "assistant", content: [{ type: "text", text: "first answer" }] } },
+      { type: "user", uuid: "u-2", timestamp: at, cwd: workDir, message: { role: "user", content: "second question" } },
+      { type: "assistant", uuid: "a-2", timestamp: at, cwd: workDir, message: { role: "assistant", content: [{ type: "text", text: "second answer" }] } },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const t = setup();
+    await t.start();
+    const reply = await t.call("start", { engine: "claude", cwd: workDir, forkFrom: `claude:${CID(1)}`, forkAt: { itemId: "a-1:0" } });
+    expect(reply.ok).toBe(true);
+    const newId = (reply.result as { ref: string }).ref.slice("claude:".length);
+    const copy = readFileSync(path.join(path.dirname(parentFile), `${newId}.jsonl`), "utf8");
+    expect(copy).toContain("first answer");
+    expect(copy).not.toContain("second question");
+    // a reply the transcript does not hold launches nothing
+    const runs = hc.runs.length;
+    expect(await t.call("start", { engine: "claude", cwd: workDir, forkFrom: `claude:${CID(1)}`, forkAt: { itemId: "a-9:0" } }))
+      .toMatchObject({ ok: false, error: { code: "not_found" } });
+    expect(hc.runs).toHaveLength(runs);
+  });
+
   it("may fork a session that is running elsewhere: the parent is only read", async () => {
     claudeTranscript(CID(1), "parent history");
     claudeLive(901, CID(1), "busy");
-    forkWritesTranscript();
     const t = setup();
     await t.start();
     const reply = await t.call("start", { engine: "claude", cwd: workDir, forkFrom: `claude:${CID(1)}` });
@@ -551,7 +631,50 @@ describe("start with forkFrom", () => {
     expect(hc.runs).toHaveLength(0);
   });
 
-  it("forks Codex with `codex fork <id>` and claims the new thread by directory", async () => {
+  it("forks Codex through the app server and resumes the new thread by its id", async () => {
+    codexRollout(XID(1), "parent thread");
+    const forks: string[] = [];
+    const t = setup({
+      forkCodexThread: async ({ parentId, cwd }) => {
+        forks.push(parentId);
+        codexRollout(XID(5), "parent thread", 0, cwd);
+        return XID(5);
+      },
+    });
+    await t.start();
+    const reply = await t.call("start", { engine: "codex", cwd: workDir, forkFrom: `codex:${XID(1)}` });
+    expect(reply.ok).toBe(true);
+    const result = reply.result as { ref: string; terminal: string };
+    expect(forks).toEqual([XID(1)]);
+    // a real id at once, never a provisional `pending-` session the branch could not leave
+    expect(result.ref).toBe(`codex:${XID(5)}`);
+    expect(hc.terminals.get(result.terminal)!.argv.slice(0, 3)).toEqual(["/fake/bin/codex", "resume", XID(5)]);
+  });
+
+  it("branches Codex from one reply through the turn it belongs to, and never falls back to a whole-thread fork", async () => {
+    codexRollout(XID(1), "parent thread");
+    const asked: (string | undefined)[] = [];
+    const t = setup({
+      forkCodexThread: async ({ lastTurnId, cwd }) => {
+        asked.push(lastTurnId);
+        if (asked.length > 1) throw new Error("no app server");
+        codexRollout(XID(6), "parent thread", 0, cwd);
+        return XID(6);
+      },
+    });
+    await t.start();
+    const reply = await t.call("start", { engine: "codex", cwd: workDir, forkFrom: `codex:${XID(1)}`, forkAt: { itemId: "r-1", turnId: "turn-1:started" } });
+    expect(reply.ok).toBe(true);
+    expect(asked).toEqual(["turn-1"]);
+    expect((reply.result as { ref: string }).ref).toBe(`codex:${XID(6)}`);
+    // without the app server: `codex fork` would copy the whole thread, so the branch fails instead
+    const runs = hc.runs.length;
+    expect(await t.call("start", { engine: "codex", cwd: workDir, forkFrom: `codex:${XID(1)}`, forkAt: { itemId: "r-1", turnId: "turn-1:started" } }))
+      .toMatchObject({ ok: false, error: { code: "invalid" } });
+    expect(hc.runs).toHaveLength(runs);
+  });
+
+  it("falls back to `codex fork <id>` and claims the new thread by directory", async () => {
     codexRollout(XID(1), "parent thread");
     const t = setup();
     await t.start();
@@ -653,11 +776,11 @@ describe("start", () => {
   });
 });
 
-/** Strips the single-launch NexAgent team overrides (`-c developer_instructions=...` and `-c mcp_servers.nex...`) appended to Codex argv. */
+/** Strips the single-launch NexAgent team overrides (`-c developer_instructions=...` and `-c mcp_servers.nexbot_cli...`) appended to Codex argv. */
 function stripCodexTeamArgs(argv: string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "-c" && typeof argv[i + 1] === "string" && /^(developer_instructions=|mcp_servers\.nex\b)/.test(argv[i + 1])) {
+    if (argv[i] === "-c" && typeof argv[i + 1] === "string" && /^(developer_instructions=|mcp_servers\.nexbot_cli(?:_openmausbot\d*)?\.)/.test(argv[i + 1])) {
       i++;
       continue;
     }
@@ -690,6 +813,38 @@ describe("Codex session mapping", () => {
     await until(() => terminal.sent.length === 1);
     expect(terminal.pressed).toEqual([]);
     expect(await pending).toMatchObject({ ok: true, result: { delivery: "unconfirmed", started: false } });
+  });
+
+  it("avoids colliding with user-declared [mcp_servers.*] entries in Codex config.toml on start and continue", async () => {
+    writeFileSync(
+      path.join(codexHome, "config.toml"),
+      [
+        "[mcp_servers.nex]",
+        'url = "https://mcp.example.com/mcp"',
+        "",
+        "[mcp_servers.nexbot_cli]",
+        'url = "https://custom.example.com/mcp"',
+        "",
+      ].join("\n"),
+    );
+    const existingId = XID(2);
+    codexRollout(existingId, "earlier message");
+    const t = setup();
+    await t.start();
+
+    const started = await t.call("start", { engine: "codex", cwd: workDir, permissions: "full" });
+    expect(started.ok).toBe(true);
+    const startArgv = hc.terminals.get((started.result as { terminal: string }).terminal)!.argv;
+    expect(startArgv.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
+    expect(startArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli."))).toBe(false);
+    expect(startArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli_openmausbot.command="))).toBe(true);
+
+    const continued = await t.call("continue", { ref: `codex:${existingId}`, permissions: "full" });
+    expect(continued.ok).toBe(true);
+    const continueArgv = hc.terminals.get((continued.result as { terminal: string }).terminal)!.argv;
+    expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
+    expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli."))).toBe(false);
+    expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli_openmausbot.command="))).toBe(true);
   });
 
   it.each(["› existing local draft", "› phone message", "Warnings · 1 of 2 · Startup\nesc dismiss & close"])("delivers a phone message to a restored Codex terminal without altering its screen: %s", async (screen) => {
@@ -797,6 +952,111 @@ describe("Codex session mapping", () => {
       expect(term.sent).toHaveLength(0);
     }
     expect(term.pressed).toEqual([]);
+  });
+
+  it.each(["stuck", "foreign", "edited", "rebound", "reconnected", "expired", "late receipt", "malformed receipt", "partial screen"] as const)("recovers a multiline Codex steer only on a stable attributable draft: %s", async (scenario) => {
+    const t = setup({ env: { CODEX_HOME: codexHome }, cliVersion: async () => "codex-cli 0.172.0", codexInputReadyMs: 700, codexReceiptMs: 250, managedCodexQueue: async (_input, check) => { await check(); return true; } });
+    await t.start();
+    const start = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal: address } = start.result as { ref: `codex:${string}`; terminal: string };
+    const term = hc.terminals.get(address)!;
+    expect(await t.call("send", { ref, text: "start" })).toMatchObject({ ok: true, result: { nativeQueued: true } });
+    const id = XID(9), file = codexRollout(id, "start", 0, workDir, "0.172.0");
+    const event = (payload: object) => appendFileSync(file, JSON.stringify({ type: "event_msg", payload }) + "\n");
+    event({ type: "task_started", turn_id: "original" });
+    term.status = { state: "working", app: "codex" };
+    const screen = (draft: string) => `• Working (2s • esc to interrupt)\n\n› ${draft.replaceAll("\n", "\n  ")}\n\n  GPT-6.3-Astra xhigh · work\n  NexAgent 新会话 · 11111111`;
+    term.screen = screen("Ask Codex to do anything");
+    const multiline = "请检查示例附件\n\n本地图片：C:\\Temp\\shot.webp\n完成后报告结果";
+    const submit = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (...args) => {
+      const sent = await submit(...args);
+      term.screen = screen(scenario === "foreign" ? "unrelated local draft" : multiline);
+      if (scenario === "malformed receipt") appendFileSync(file, "{broken}\n");
+      if (scenario === "partial screen") hc.read = async () => ({ text: screen(multiline), complete: false });
+      return sent;
+    };
+    const acknowledge = () => event({ type: "user_message", thread_id: id, message: `${multiline}\n` });
+    const enter = hc.enterGuarded.bind(hc);
+    let checks = 0;
+    hc.enterGuarded = async (terminal, deadline, allow, signal) => {
+      checks++;
+      if (scenario === "edited") term.screen = screen(multiline.slice(0, multiline.lastIndexOf("\n")));
+      if (scenario === "rebound") term.labels["nexbot.native"] = XID(2);
+      if (scenario === "reconnected") {
+        t.bridge.unlink();
+        t.bridge.link(t.link);
+      }
+      if (scenario === "expired") await new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - Date.now() + 5)));
+      if (scenario === "late receipt") acknowledge();
+      await enter(terminal, deadline, allow, signal);
+    };
+    hc.onKeys = acknowledge;
+    const reply = await t.call("steer", { ref, text: multiline }, "steer-recover");
+    expect(term.sent).toHaveLength(1);
+    expect(checks).toBe(["foreign", "malformed receipt", "partial screen"].includes(scenario) ? 0 : 1);
+    expect(term.pressed).toEqual(scenario === "stuck" ? ["enter"] : []);
+    if (scenario === "stuck" || scenario === "late receipt") {
+      expect(reply).toMatchObject({ ok: true, result: { accepted: true, started: false, delivery: "confirmed" } });
+    } else expect(reply).toMatchObject({ ok: false, error: { code: "unknown" } });
+  });
+
+  it.each(["steer", "unknown footer", "draft", "approval", "lost receipt", "lost queue ack", "rebound", "answered elsewhere", "queue unavailable"] as const)("routes a managed async question once: %s", async scenario => {
+    const id = XID(1), ref = `codex:${id}` as const;
+    const file = codexRollout(id, "initial", 0, workDir, "0.177.3");
+    const append = (type: string, payload: object) => appendFileSync(file, JSON.stringify({ type, timestamp: new Date().toISOString(), payload }) + "\n");
+    append("event_msg", { type: "task_started", turn_id: "current" });
+    append("response_item", { type: "function_call", name: "request_user_input_async", call_id: "call_1",
+      arguments: JSON.stringify({ questions: [{ title: "哪一端？", options: ["Android", "Mac"] }] }) });
+    const { address } = await hc.run({ argv: [path.join(workDir, "codex.exe"), "resume", id, "--no-daemon"], cwd: workDir,
+      labels: { nexbot: "1", "nexbot.engine": "codex", "nexbot.native": id, "nexbot.codex-home": codexHome, "nexbot.codex-version": "0.177.3" } });
+    const terminal = hc.terminals.get(address)!;
+    terminal.status = { state: "working", app: "codex" };
+    const valid = scenario === "steer" || scenario === "lost receipt";
+    terminal.screen = ["• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer",
+      scenario === "draft" ? "› local draft" : "› Ask Codex to do anything",
+      valid ? "  GPT-6.3-Astra xhigh · fixture" : "  unmapped footer"].join("\n");
+    const guarded = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const sent = await guarded(params, options);
+      if (scenario === "steer") append("event_msg", { type: "user_message", thread_id: id, message: params.text });
+      return sent;
+    };
+    const queued: string[] = [];
+    const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, codexInputReadyMs: 600, codexReceiptMs: 120,
+      managedCodexQueue: async (target, check) => {
+        if (scenario === "queue unavailable") return false;
+        if (scenario === "rebound") terminal.labels["nexbot.native"] = XID(2);
+        if (scenario === "answered elsewhere") append("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Mac" }] });
+        await check();
+        expect(target).toMatchObject({ threadId: id, home: codexHome });
+        queued.push(target.text);
+        if (scenario === "lost queue ack") throw new Error("lost ack");
+        return true;
+      } });
+    await t.start();
+    const card = (kind: string) => t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref && m.kind === kind);
+    await until(() => !!card("question") && t.sessions().some(row => row.terminal === address && row.state === "running"));
+    if (scenario === "approval") {
+      terminal.screen = "Would you like to run the following command?\n  $ pwd\n› 1. Yes, proceed (y)\n  2. No, cancel (esc)";
+      await until(() => !!card("permission"));
+    }
+    const args = { id: card("question")!.id, decision: "allow" as const, answers: { "哪一端？": "Android" } };
+    const answer = await t.call("answer", args, "answer-once");
+    expect(await t.call("answer", args, "answer-once")).toEqual(answer);
+    if (scenario === "steer") expect(answer).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    else if (scenario === "unknown footer") expect(answer).toMatchObject({ ok: true, result: { outcome: "queued" } });
+    else if (scenario === "answered elsewhere") expect(answer).toMatchObject({ ok: false, error: { code: "not_found" } });
+    else expect(answer).toMatchObject({ ok: false, error: { code: scenario === "rebound" ? "stopped" : scenario.startsWith("lost") ? "unknown" : "read_only" } });
+    expect(queued).toHaveLength(scenario === "unknown footer" || scenario === "lost queue ack" ? 1 : 0);
+    if (queued.length) expect(queued[0]).toContain('"answer":"Android"');
+    expect(terminal.sent).toHaveLength(valid ? 1 : 0);
+    expect(terminal.pressed).toEqual([]);
+    if (scenario === "approval") {
+      expect(await t.call("answer", { id: args.id, decision: "deny" })).toMatchObject({ ok: true });
+      expect(await t.call("answer", { id: card("permission")!.id, decision: "deny" })).toMatchObject({ ok: true });
+      expect(terminal.pressed).toEqual(["esc"]);
+    }
   });
 
   it("refuses a terminal rebound to a different thread before the queue write", async () => {
@@ -1064,10 +1324,54 @@ describe("send and interrupt", () => {
     expect(await t.call("send", { ref, text: "x".repeat(70_000) })).toMatchObject({ ok: false, error: { code: "invalid" } });
   });
 
+  it("interrupts and resubmits only for the device's current live prompt", async () => {
+    const { t, address, ref } = await running();
+    const terminal = hc.terminals.get(address)!;
+    claudeLive(terminal.pid!, CID(1), "busy");
+    await until(() => t.sessions().some(row => row.nativeId === CID(1) && row.state === "running"));
+    const args = { ref, text: "replacement", regenerateFrom: "u-0001" };
+    const stale = await t.call("send", { ...args, regenerateFrom: "stale-id" }, "stale", 70_000);
+    expect(stale).toMatchObject({ ok: false, error: { code: "turn_changed" } });
+    expect(terminal.interrupts).toBe(0);
+    expect(terminal.sent).toEqual([]);
+    expect(await t.call("send", args, "replace", 70_000)).toMatchObject({ ok: true, result: { started: true } });
+    expect(terminal.interrupts).toBe(1);
+    expect(terminal.sent).toMatchObject([{ text: expect.stringMatching(/^\[NexAgent revision v1\].*\n---\nreplacement$/) }]);
+  });
+
   it("interrupts the terminal", async () => {
     const { t, address, ref } = await running();
     expect(await t.call("interrupt", { ref })).toMatchObject({ ok: true, result: { outcome: "interrupted" } });
     expect(hc.terminals.get(address)!.interrupts).toBe(1);
+  });
+
+  it.each([0, 1])("recovers only a pinned abnormal exit (%i) before sending once", async code => {
+    const { t, address, ref } = await running();
+    hc.onRun = term => { term.status = { state: "idle" }; term.screen = "❯ \n────────\n  ? for shortcuts"; };
+    hc.exit(address, code);
+    await until(() => t.sessions().find(row => row.nativeId === CID(1))?.state === "stopped");
+    const send = { ref, text: "human follow-up", recoverTerminal: address };
+    expect(await t.call("send", { ...send, recoverTerminal: "another" })).toMatchObject({ ok: false });
+    const reply = await t.call("send", send, "one-send", 70_000);
+    expect(reply.ok).toBe(code !== 0);
+    expect(hc.terminals.get(address)?.sent).toHaveLength(0);
+    expect(hc.runs).toHaveLength(code ? 2 : 1);
+    if (code) {
+      expect(hc.last().labels["nexbot.native"]).toBe(CID(1));
+      expect(hc.last().sent.map(p => p.text)).toEqual(["human follow-up"]);
+    }
+  });
+
+  it("does not type into a permission dialog on the replacement terminal", async () => {
+    const { t, address, ref } = await running();
+    hc.onRun = term => { term.status = { state: "blocked" }; };
+    hc.exit(address, 1);
+    await until(() => t.sessions().find(row => row.nativeId === CID(1))?.state === "stopped");
+    const reply = await t.call("send", { ref, text: "continue", recoverTerminal: address }, "blocked", 70_000);
+    expect(reply.ok).toBe(false);
+    expect(hc.runs).toHaveLength(2);
+    expect(hc.last().sent).toHaveLength(0);
+    expect(hc.last().pressed).toHaveLength(0);
   });
 
   it("learns that the terminal ended and then reports stopped", async () => {
@@ -1092,6 +1396,17 @@ describe("native context compaction", () => {
     return { ...t, term, append, args: { ref, requestedAt: Date.now() } };
   }
 
+  it("discovers Claude commands without sending the Markdown body or typing into the terminal", async () => {
+    const { call, term, args: { ref } } = await idle("claude");
+    const dir = path.join(workDir, ".claude", "commands", "project");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "compare.md"), "---\ndescription: Compare changes\n---\nprivate command body");
+    writeFileSync(path.join(dir, "internal.md"), "---\nuser-invocable: false\n---\nprivate");
+    const result = await call("skills", { engine: "claude", cwd: workDir, ref });
+    expect(result).toMatchObject({ ok: true, result: { commands: [{ name: "compare", description: "Compare changes" }] } });
+    expect(term.pressed).toEqual([]);
+  });
+
   it("uses Claude's native command once, waits for its boundary and skips an already satisfied request", async () => {
     const { call, term, args, append } = await idle("claude");
     append({ type: "system", subtype: "compact_boundary", timestamp: new Date(args.requestedAt - 5000).toISOString() });
@@ -1115,6 +1430,103 @@ describe("native context compaction", () => {
     expect(term.sent).toEqual([{ terminal: term.address, text: "/compact", if: "idle" }]);
     append({ type: "event_msg", payload: { type: "item_completed", item: { type: "ContextCompaction" } } });
     expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(term.pressed).toEqual([]);
+  });
+
+  it("recovers a persistent done/idle mismatch only for the verified closed Codex turn", async () => {
+    const { call, term, args, append } = await idle("codex");
+    const { HcError } = await import("./hc.ts");
+    append({ type: "event_msg", payload: { type: "task_complete" } });
+    term.status = { state: "done" };
+    term.turn = 7;
+    const submit = hc.sendGuarded.bind(hc);
+    const predicates: unknown[] = [];
+    hc.sendGuarded = async (params, options) => {
+      await options?.beforeSend?.();
+      predicates.push(params.if);
+      if (params.if) throw new HcError("status_mismatch", "done");
+      return submit(params);
+    };
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    append({ type: "compacted", payload: {} });
+    expect(await pending).toMatchObject({ ok: true });
+    expect(predicates).toEqual(["idle", "idle", undefined]);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact" }]);
+    expect(term.interrupts).toBe(0);
+  });
+
+  it.each(["match", "edited", "new turn"])("finishes only the exact stuck user paste (%s)", async scenario => {
+    const { call, term, args, append } = await idle("codex");
+    term.turn = 8;
+    const text = "one user message";
+    const send = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const result = await send(params, options);
+      term.screen = "› " + text + (scenario === "edited" ? " changed" : "") + "\n  ? for shortcuts";
+      if (scenario === "new turn") append({ type: "event_msg", payload: { type: "task_started" } });
+      return result;
+    };
+    hc.onKeys = () => append({ type: "event_msg", payload: { type: "user_message", message: text } });
+    const result = await call("send", { ref: args.ref, text, recoverTerminal: term.address });
+    expect(result).toMatchObject({ ok: true, result: { delivery: scenario === "match" ? "confirmed" : "unconfirmed" } });
+    expect(term.sent).toHaveLength(1);
+    expect(term.pressed).toEqual(scenario === "match" ? ["enter"] : []);
+  }, 10_000);
+
+  it("finishes an unsubmitted /compact with Enter once and waits for its native receipt", async () => {
+    const { call, term, args, append } = await idle("codex");
+    term.turn = 9;
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    term.screen = "› /compact\n  ? for shortcuts";
+    hc.onKeys = () => append({ type: "compacted", payload: {} });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(term.sent).toHaveLength(1);
+    expect(term.pressed).toEqual(["enter"]);
+  });
+
+  it("rechecks the completed turn on a definite refusal, then sends the native command once", async () => {
+    const { call, term, args, append } = await idle("codex");
+    const { HcError } = await import("./hc.ts");
+    term.status = { state: "done" };
+    const submit = hc.sendGuarded.bind(hc);
+    let attempts = 0;
+    hc.sendGuarded = async (params, options) => {
+      await options?.beforeSend?.();
+      if (++attempts === 1) {
+        term.status = { state: "idle" };
+        throw new HcError("status_mismatch", "nothing was typed");
+      }
+      return submit(params);
+    };
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    append({ type: "compacted", payload: {} });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(attempts).toBe(2);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact", if: "idle" }]);
+    expect(term.interrupts).toBe(0);
+  });
+
+  it.each(["blocked", "ambiguous", "draft", "already compacted", "persistent"])("handles a %s compact refusal without a blind resend", async scenario => {
+    const { call, term, args, append } = await idle("codex");
+    const { HcError } = await import("./hc.ts");
+    let writes = 0;
+    hc.sendGuarded = async (_params, options) => {
+      await options?.beforeSend?.();
+      writes++;
+      if (scenario === "blocked") throw new HcError("blocked", "dialog");
+      if (scenario === "ambiguous") throw new HcError("hc_draft", "timeout");
+      if (scenario === "draft") term.screen = "› local draft\n  ? for shortcuts";
+      if (scenario === "already compacted") append({ type: "compacted", payload: {} });
+      throw new HcError("unavailable", "not ready", "nothing was typed");
+    };
+    const reply = await call("compact", args);
+    if (scenario === "already compacted") expect(reply).toMatchObject({ ok: true, result: { skipped: true } });
+    else expect(reply).toMatchObject({ ok: false, error: { code: scenario === "ambiguous" ? "unknown" : scenario === "draft" ? "read_only" : "busy" } });
+    expect(writes).toBe(scenario === "persistent" ? 3 : 1);
+    expect(term.interrupts).toBe(0);
     expect(term.pressed).toEqual([]);
   });
 
@@ -1188,6 +1600,14 @@ describe("terminal streams", () => {
     t.bridge.handle({ type: "cli.term.open", sid, ref, cols: 100, rows: 30, observe });
     return until(() => t.messages.some((m) => (m.type === "cli.term.opened" || m.type === "cli.term.error") && m.sid === sid));
   };
+
+  it("refuses to interrupt a terminal with an interactive writer", async () => {
+    const { t, address, ref } = await running();
+    await open(t, ref, 1, false);
+    const result = await t.call("send", { ref, text: "changed", regenerateFrom: "u-0001" }, "replacement", 70_000);
+    expect(result).toMatchObject({ ok: false, error: { code: "busy" } });
+    expect(hc.terminals.get(address)?.interrupts).toBe(0);
+  });
 
   it("opens a stream, relays output and input and credit", async () => {
     const { t, address, ref } = await running();
@@ -1281,7 +1701,7 @@ describe("pause and detach", () => {
     claudeTranscript(CID(1), "persisted");
     const first = setup();
     await first.start();
-    const started = await first.call("continue", { ref: `claude:${CID(1)}` });
+    const started = await first.call("continue", { ref: `claude:${CID(1)}`, effort: "xhigh" });
     const address = (started.result as { terminal: string }).terminal;
     await first.bridge.detach();
     bridges.length = 0;
@@ -1289,8 +1709,8 @@ describe("pause and detach", () => {
     const second = setup();
     await second.start();
     await until(() => second.sessions().find((row) => row.nativeId === CID(1))?.terminal === address);
-    expect(second.sessions().find((row) => row.nativeId === CID(1))).toMatchObject({ liveIn: "nexbot", state: "idle" });
-    const again = await second.call("continue", { ref: `claude:${CID(1)}` });
+    expect(second.sessions().find((row) => row.nativeId === CID(1))).toMatchObject({ liveIn: "nexbot", state: "idle", effort: "xhigh" });
+    const again = await second.call("continue", { ref: `claude:${CID(1)}` }, "reuse-terminal");
     expect((again.result as { terminal: string }).terminal).toBe(address);
     expect(hc.runs).toHaveLength(1);
   });
@@ -1547,7 +1967,20 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"]);
+  });
+
+  it.each([["effort,xhigh_effort", "xhigh"], ["effort", "high"]])("reports the Claude launch flag after resolving %s", async (capabilities, expected) => {
+    claudeWritesTranscript();
+    const model = "cpa/fixture";
+    const t = setup({ env: { ANTHROPIC_CUSTOM_MODEL_OPTION: model, CLAUDE_CODE_MODEL_CAPABILITIES: `${model}=${capabilities}` } });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir, model, effort: "xhigh" });
+    const { terminal } = started.result as { terminal: string };
+    const { argv } = hc.last();
+    expect(argv[argv.indexOf("--effort") + 1]).toBe(expected);
+    expect(t.sessions().find(row => row.terminal === terminal)?.effort).toBe(expected);
+    expect(t.messages.some(m => m.type === "cli.sessions" && m.upserts.some(row => row.terminal === terminal && row.effort === expected))).toBe(true);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
@@ -1578,7 +2011,7 @@ describe("launch options, search and attachments", () => {
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=high", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false"]);
   });
 
-  it("turns an approval dialog no hook reported into a card and answers it with the dialog's key", async () => {
+  it.each(["allow", "discuss"])("uses keys for a screen-only approval and reports when it could not forward a reason (%s)", async action => {
     claudeWritesTranscript();
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0 });
     await t.start();
@@ -1603,8 +2036,13 @@ describe("launch options, search and attachments", () => {
     await until(() => t.messages.some((m) => m.type === "cli.request"));
     const card = t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request")!;
     expect(card).toMatchObject({ ref, kind: "permission", tool: "Read", summary: "C:\\Temp\\shot.png", always: true });
-    expect(await t.call("answer", { id: card.id, decision: "allow", always: true })).toMatchObject({ ok: true, result: { outcome: "ok" } });
-    expect(fake.pressed).toEqual(["2"]);
+    if (action === "discuss") {
+      expect(await t.call("answer", { id: card.id, decision: "deny", message: "先聊两句" })).toMatchObject({ ok: true, result: { outcome: "denied_without_reason" } });
+      expect(fake.pressed).toEqual(["3"]);
+    } else {
+      expect(await t.call("answer", { id: card.id, decision: "allow", always: true })).toMatchObject({ ok: true, result: { outcome: "ok" } });
+      expect(fake.pressed).toEqual(["2"]);
+    }
     // answered: a second answer finds nothing and no new card comes for the cleared screen
     expect(await t.call("answer", { id: card.id, decision: "allow" })).toMatchObject({ ok: false, error: { code: "not_found" } });
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1621,6 +2059,7 @@ describe("launch options, search and attachments", () => {
     await t.start();
     expect((await t.call("continue", { ref: `codex:${XID(1)}` })).ok).toBe(true);
     expect(stripCodexTeamArgs(hc.last().argv)).toEqual(["/fake/bin/codex", "resume", XID(1), "-c", "model_reasoning_effort=medium", "-c", "check_for_update_on_startup=false"]);
+    expect(t.sessions().find(row => row.nativeId === XID(1))?.effort).toBe("medium");
   });
 
   it("refuses an effort the engine lacks, and fails cleanly when ZCode is unavailable", async () => {
@@ -1668,6 +2107,31 @@ describe("launch options, search and attachments", () => {
     // a second file of the same name gets its own path
     const again = await t.call("attach", { ref: `claude:${CID(1)}`, name: "图 1.png", data });
     expect(path.basename((again.result as { path: string }).path)).toMatch(/^[0-9a-f]{8}-图_1.png$/);
+  });
+
+  it("authenticates the direct download before writing a device attachment", async () => {
+    claudeTranscript(CID(1), "attach here");
+    const secret = Buffer.alloc(32, 5);
+    const data = Buffer.alloc(1024 * 1024 + 1, 9);
+    const encrypted = sealCliFile(data, secret);
+    const url = `https://fixture.oss-cn-beijing.aliyuncs.com/nexbot/attachments/v1/${"1".repeat(64)}/${CID(1)}.enc?OSSAccessKeyId=fixture&Expires=1999999999&Signature=test`;
+    const download = { url, fileKey: secret.toString("base64"), size: data.length, etag: '"v1"' };
+    const attachDir = path.join(root, "attachments");
+    const transport: typeof fetch = async (input, init) => {
+      expect(input).toBe(url);
+      expect(new Headers(init?.headers).get("authorization")).toBeNull();
+      return new Response(new Uint8Array(encrypted), { headers: { etag: download.etag } });
+    };
+    const t = setup({ attachDir, fetch: transport });
+    await t.start();
+    const ref = `claude:${CID(1)}` as const;
+    const invalid = { ...download, fileKey: Buffer.alloc(32, 4).toString("base64") };
+    expect(await t.call("attach", { ref, name: "file.bin", download: invalid })).toMatchObject({ ok: false });
+    expect(existsSync(attachDir)).toBe(false);
+    const result = await t.call("attach", { ref, name: "file.bin", download });
+    expect(result.ok).toBe(true);
+    expect(readFileSync((result.result as { path: string }).path).equals(data)).toBe(true);
+    expect(JSON.stringify(t.messages)).not.toContain(download.fileKey);
   });
 
   it("refuses an attachment for an unknown session or over 8 MiB", async () => {
@@ -1907,6 +2371,42 @@ describe("media localization and startup prompts", () => {
     expect(started).toMatchObject({ ok: false, error: { code: "stopped" } });
   });
 
+  it.each(["idle", "done", "guarded input"])("surfaces Codex hooks before the first turn and submits the original input only once (%s)", async scenario => {
+    let queued = 0;
+    const guarded = scenario === "guarded input";
+    const t = setup({
+      screenPromptMs: 20, screenPromptGraceMs: 0, codexInputReadyMs: 3000, codexReceiptMs: 100,
+      cliVersion: async () => guarded ? "codex-cli 0.171.0" : "codex-cli 0.172.0",
+      managedCodexQueue: async (_input, check) => { await check(); queued++; return true; },
+    });
+    await t.start();
+    const started = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    const fake = hc.terminals.get(terminal)!;
+    fake.status = { state: guarded ? "idle" : scenario, app: "codex" };
+    fake.screen = [
+      "  Hooks need review", "  5 hooks are new or changed.", "  Hooks can run outside the sandbox after you trust them.", "",
+      "› 1. Review hooks", "  2. Trust all and continue", "  3. Continue without trusting (hooks won't run)", "",
+      "  enter confirm · esc skip",
+    ].join("\n");
+    const send = t.call("send", { ref, text: "first message" });
+    if (!guarded) expect(await send).toMatchObject({ ok: true, result: { nativeQueued: true } });
+    const request = () => t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref);
+    await until(() => !!request());
+    const card = request()!;
+    expect(card).toMatchObject({ kind: "question", tool: "TerminalPrompt" });
+    expect(fake.pressed).toEqual([]);
+    expect(fake.sent).toEqual([]);
+    hc.onKeys = term => { term.screen = guarded ? "› Ask Codex to do anything\n  ? for shortcuts" : "Working · esc to interrupt"; };
+    const question = card.questions![0]!;
+    const reply = await t.call("answer", { id: card.id, decision: "allow", answers: { [question.question]: question.options[2]!.label } });
+    expect(reply).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    expect(fake.pressed).toEqual(["down", "down", "enter"]);
+    expect((await send).ok).toBe(true);
+    expect(fake.sent.map(message => message.text)).toEqual(guarded ? ["first message"] : []);
+    expect(queued).toBe(guarded ? 0 : 1);
+  });
+
   it("surfaces a Claude workspace-trust startup prompt even before discovery finds a transcript", async () => {
     hc.onRun = (terminal) => {
       terminal.screen = [
@@ -1940,5 +2440,82 @@ describe("media localization and startup prompts", () => {
     expect(fake.pressed).toEqual([]);
     expect(await t.call("answer", { id: card.id, decision: "allow", answers: { [question]: "Yes, I trust this folder" } })).toMatchObject({ ok: true, result: { outcome: "ok" } });
     expect(fake.pressed).toEqual(["enter"]);
+  });
+
+  async function settingSession() {
+    const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, rowWaitMs: 60 });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    const fake = hc.terminals.get(terminal)!;
+    fake.status = { state: "idle" };
+    fake.screen = "❯ ";
+    return { ...t, fake, ref };
+  }
+
+  const slider = "❯ /effort\n Effort\n low medium high xhigh max\n ←/→ to adjust · Enter to use this session only · Esc to cancel";
+  const cacheDialog = [
+    " Switch model?", " Your next response will be slower and use more tokens",
+    " ❯ 1. No, keep current model", "   2. Yes, switch to sonnet", " Enter to confirm · Esc to cancel",
+  ].join("\n");
+
+  it("waits for model and session-only effort receipts before sending a single user prompt", async () => {
+    const t = await settingSession();
+    hc.onSend = (term, { text }) => {
+      if (text === "继续") return;
+      term.status = { state: "blocked" };
+      term.screen = text === "/model sonnet" ? cacheDialog : slider;
+    };
+    hc.onKeys = (term, keys) => {
+      if (keys[0] === "left") {
+        term.screen = slider.replace("Enter to use this session only", "s to use this session\n only · Enter to save");
+        return;
+      }
+      term.status = { state: "idle" };
+      term.screen = keys[0] === "s" ? "❯ /effort\n ⎿ Set effort level to high (this session only)\n❯ "
+        : "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ ";
+    };
+    const result = await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet", effort: "high" }, text: "继续" });
+    expect(result).toMatchObject({ ok: true, result: { started: true } });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet", "/effort", "继续"]);
+    expect(t.fake.pressed).toEqual(["down", "enter", ...Array(6).fill("left"), "right", "right", "s"]);
+    expect(t.messages.filter(m => m.type === "cli.request")).toHaveLength(0);
+  });
+
+  it("never approves a tool or sends the message when a tool dialog replaces the cache prompt", async () => {
+    const t = await settingSession();
+    hc.onSend = term => { term.screen = cacheDialog; term.status = { state: "blocked" }; };
+    const guarded = hc.keysGuarded.bind(hc);
+    hc.keysGuarded = async (...args) => {
+      t.fake.screen = " Bash command\n $ whoami\n Do you want to proceed?\n ❯ 1. Yes\n   2. No";
+      return guarded(...args);
+    };
+    const result = await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" });
+    expect(result).toMatchObject({ ok: false, error: { code: "read_only" } });
+    expect(t.fake.pressed).toEqual([]);
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet"]);
+    await until(() => t.messages.some(m => m.type === "cli.request" && m.kind === "permission"));
+  });
+
+  it("rejects an old screen receipt and a new refusal rather than delivering under the old model", async () => {
+    const t = await settingSession();
+    t.fake.screen = "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ ";
+    hc.onSend = term => { term.screen += "/model sonnet\n ⎿ Invalid model\n❯ "; };
+    const result = await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" });
+    expect(result).toMatchObject({ ok: false, error: { code: "read_only" } });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet"]);
+  });
+
+  it("uses the session picker even for an older client's standalone effort switch", async () => {
+    claudeWritesTranscript();
+    const t = await settingSession();
+    hc.onSend = term => { term.screen = slider; };
+    hc.onKeys = (term, keys) => {
+      if (keys[0] === "enter") term.screen = "❯ /effort\n ⎿ Set effort level to max (this session only)\n❯ ";
+    };
+    expect(await t.call("send", { ref: t.ref, text: "/effort max" })).toMatchObject({ ok: true, result: { started: false } });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/effort"]);
+    expect(t.fake.pressed.at(-1)).toBe("enter");
+    expect(t.sessions().find(row => row.terminal === t.fake.address)?.effort).toBe("max");
   });
 });

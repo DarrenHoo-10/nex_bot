@@ -40,11 +40,11 @@ export function pruneCoreCalls(store: CoreStore, at = Date.now()) {
           WHERE r.task_id=k.id AND r.waiting_for IS NOT NULL AND r.state='blocked' AND j.stopped_at IS NULL
             AND r.id=(SELECT id FROM agent_job_reports WHERE job_id=j.id ORDER BY created_at DESC,rowid DESC LIMIT 1))
       ORDER BY c.created_at LIMIT 64`, at-detailsAge, at-detailsAge, at-summaryAge);
-    if (!calls.length) return 0;
+    if (!calls.length) return undefined;
     store.run("UPDATE memory_privacy_maintenance SET active=1 WHERE id=1");
     for (const c of calls) {
       if (c.retention_stage === 0) {
-        store.run(`UPDATE tool_calls SET arguments_json=CASE WHEN tool_name='device.computer'
+        store.run(`UPDATE tool_calls SET arguments_json=CASE WHEN tool_name IN ('device.computer','device.phone')
           THEN json_object('operation',json_extract(arguments_json,'$.operation')) ELSE '{}' END,
           canonical_envelope='{}',authorization_snapshot_json=NULL,result_json=?,result_artifact_id=NULL,
           target_id=CASE WHEN tool_name='web.fetch' THEN 'web.fetch' ELSE target_id END,
@@ -71,8 +71,8 @@ export function pruneCoreCalls(store: CoreStore, at = Date.now()) {
       }
     }
     store.run("UPDATE memory_privacy_maintenance SET active=0 WHERE id=1");
-    store.run("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1");
-    return calls.length;
+    const row = store.get("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1 RETURNING privacy_epoch");
+    return { epoch: Number(row!.privacy_epoch), tasks: [...new Set(calls.map(call => String(call.task_id)))] };
   });
 }
 

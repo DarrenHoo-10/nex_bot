@@ -81,6 +81,11 @@ public struct SessionCheck: Codable, Sendable, Equatable {
 
 /// The `sync` object of `/api/state` and every feed response.
 public struct SyncIdentity: Codable, Sendable, Equatable {
+    struct CallRetention: Codable, Sendable {
+        let since: Int
+        let tasks: [String]
+    }
+    var callRetention: CallRetention?
     public var cursor: Int
     public var privacyEpoch: Int
     public var coreId: String
@@ -104,10 +109,23 @@ public struct SyncIdentity: Codable, Sendable, Equatable {
         bootId = c.lenient(.init("bootId"))?.stringValue ?? ""
         revision = c.lenient(.init("revision"))?.intValue
         at = c.lenient(.init("at"))?.intValue
+        callRetention = try? c.decode(CallRetention.self, forKey: .init("callRetention"))
+    }
+    func isCallRetention(after previous: SyncIdentity) -> Bool {
+        guard let batch = callRetention, batch.since >= 0, batch.since <= previous.privacyEpoch,
+              !batch.tasks.isEmpty, batch.tasks.allSatisfy({ !$0.isEmpty }) else { return false }
+        return coreId == previous.coreId && privacyEpoch > previous.privacyEpoch
+    }
+    public func canKeepWorkspace(after previous: SyncIdentity) -> Bool {
+        cursor >= previous.cursor && (sameDurableStore(as: previous) || isCallRetention(after: previous))
     }
     /// True when cached content from `self` may be merged with content from `other` (cursor may differ).
     public func sameGeneration(as other: SyncIdentity) -> Bool {
         privacyEpoch == other.privacyEpoch && coreId == other.coreId && bootId == other.bootId
+    }
+    /// True when cached records on disk belong to the same workspace and privacy epoch (survives Core restarts).
+    public func sameDurableStore(as other: SyncIdentity) -> Bool {
+        privacyEpoch == other.privacyEpoch && coreId == other.coreId
     }
 }
 

@@ -1,8 +1,9 @@
-import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, type CliEngine, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
+import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, type CliEngine, type CliPasteRange, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
 import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
 import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
-import {localCacheScope, queueLocalCache} from "../local-content-cache";
+import { agentWorkspaceScope } from "../local-content-cache";
+import type { PastedTextCard } from "../paste-cards";
 
 export interface PickedFile {id:string; file:File}
 export interface RestoredAttachment {
@@ -12,47 +13,34 @@ export interface RestoredAttachment {
   reference: string;
   previewUrl?: string;
 }
-export interface ComposerExtras {files:PickedFile[];restored:RestoredAttachment[];goal:string|null;skill?:string}
+export interface ComposerExtras {files:PickedFile[];restored:RestoredAttachment[];pastes:PastedTextCard[];goal:string|null;skill?:string}
 const extras=new Map<string,ComposerExtras>();
-const deliveredFiles=new WeakMap<File,{key:string;reference:string}>();
-const localImageURLs = new WeakMap<File, Promise<string>>();
+const deliveredFiles=new WeakMap<File,{key:string;scope?:string;reference:string}>();
 export const isPickedVideo = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
 export const isPickedImage = (file: File) => !isPickedVideo(file) && (file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name));
 export const isPickedMedia = (file: File) => isPickedImage(file) || isPickedVideo(file);
 export interface AttachmentPreview {
+  pasteRanges?: CliPasteRange[];
   text: string;
   images: readonly File[];
 }
 
-export function attachmentPreview(text: string, files: readonly File[]): AttachmentPreview {
+export function attachmentPreview(text: string, files: readonly File[], pasteRanges?: CliPasteRange[]): AttachmentPreview {
   const labels = files.filter(file => !isPickedImage(file)).map(file => (isPickedVideo(file) ? "视频：" : "附件：") + file.name);
-  return { text: [text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
+  return { pasteRanges, text: [pasteRanges ? text : text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
 }
 
-/** The composer and its outgoing bubble can reuse the same local image. */
-export function localImageURL(file: File): Promise<string> {
-  const cached = localImageURLs.get(file);
-  if (cached) return cached;
-  const url = new Promise<string>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
-    reader.onerror = () => resolve("");
-    reader.readAsDataURL(file);
-  });
-  localImageURLs.set(file, url);
-  return url;
-}
 const goalKey=(key:string)=>"nexagent.goal."+key;
 export function getExtras(key:string):ComposerExtras {
   const saved=extras.get(key);
   if(saved)return saved;
   let goal=null;
   try{goal=sessionStorage.getItem(goalKey(key))}catch{/* optional storage */}
-  return {files:[],restored:[],goal};
+  return {files:[],restored:[],pastes:[],goal};
 }
-export function saveExtras(key:string,value:{files:PickedFile[];restored?:RestoredAttachment[];goal:string|null;skill?:string}){
-  const normalized: ComposerExtras = { ...value, restored: value.restored ?? [] };
-  if(!normalized.files.length && !normalized.restored.length && !normalized.skill && normalized.goal===null)extras.delete(key);else extras.set(key,normalized);
+export function saveExtras(key:string,value:{files:PickedFile[];restored?:RestoredAttachment[];pastes?:PastedTextCard[];goal:string|null;skill?:string}){
+  const normalized: ComposerExtras = { ...value, restored: value.restored ?? [], pastes: value.pastes ?? [] };
+  if(!normalized.files.length && !normalized.restored.length && !normalized.pastes.length && !normalized.skill && normalized.goal===null)extras.delete(key);else extras.set(key,normalized);
   try{if(normalized.goal===null)sessionStorage.removeItem(goalKey(key));else sessionStorage.setItem(goalKey(key),normalized.goal)}catch{/* memory still works */}
 }
 /** The model and effort chosen for a session, kept in this browser. */
@@ -123,15 +111,13 @@ export function transferGoal(from:string,to:string){
  * function that puts the file on the session's computer, or false where only small text files go inline. */
 export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:boolean|((file:File)=>Promise<{path:string}>)):Promise<string>{
   const {file}=entry;
+  const scope = agentWorkspaceScope();
   const cached=deliveredFiles.get(file);
-  if(cached?.key===key)return cached.reference;
+  if(cached?.key===key && cached.scope===scope)return cached.reference;
   if(typeof upload==="function" || (upload===false && isPickedMedia(file))){
-    const scope = localCacheScope();
     const {path}=await (typeof upload==="function" ? upload(file) : uploadAttachment(key,file));
-    const image = cliImageId(path);
-    if (image && isPickedImage(file) && file.size < 2 * 1024 * 1024) queueLocalCache(scope, "image:" + path, file);
-    const reference=image ? cliImageReference(file.name,path) : "附件："+file.name+"\n"+path;
-    deliveredFiles.set(file,{key,reference});return reference;
+    const reference=cliImageId(path) ? cliImageReference(file.name,path) : "附件："+file.name+"\n"+path;
+    deliveredFiles.set(file,{key,scope,reference});return reference;
   }
   if(!upload){
     if(file.size<=MAX_SEND_TEXT){
@@ -148,7 +134,7 @@ export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:bo
   const result=await response.json();
   if(!response.ok || typeof result.path!=="string")throw Error(result.error||"附件未能送达");
   const reference="附件："+file.name+"\n"+result.path;
-  deliveredFiles.set(file,{key,reference});return reference;
+  deliveredFiles.set(file,{key,scope,reference});return reference;
 }
 
 export async function attachmentReferences(files: readonly PickedFile[], key: CliSessionKey, upload: Parameters<typeof fileReference>[2]): Promise<string[]> {
@@ -162,7 +148,7 @@ export async function attachmentReferences(files: readonly PickedFile[], key: Cl
   return references;
 }
 
-const FILE_ATTACHMENT_BLOCK = /(?:^|\n)附件：([^\n]+)\n([^\n]+)(?=\n|$)/g;
+export const FILE_ATTACHMENT_BLOCK = /(?:^|\n)附件：([^\n]+)\n([^\n]+)(?=\n|$)/g;
 
 /** Extract media links and file attachment references from a recorded user message
  * so edit-and-resend restores clean text plus attachment chips even after a page reload
@@ -191,31 +177,4 @@ export function extractRestoredAttachments(rawText: string): { body: string; att
   });
   const body = remaining.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "").replace(/\n{3,}/g, "\n\n");
   return { body: body.trim() ? body : "", attachments };
-}
-
-/** Files of messages sent from this page, so edit-and-resend puts them back in the box. */
-const sentFiles: { key: string; body: string; files: PickedFile[]; restored: RestoredAttachment[] }[] = [];
-const plain = (text: string) => text.replace(/\s+/g, " ").trim();
-export function rememberSent(key: string, body: string, files: PickedFile[], restored: RestoredAttachment[] = []) {
-  if (!files.length && !restored.length) return;
-  sentFiles.push({ key, body, files, restored });
-  if (sentFiles.length > 40) sentFiles.shift();
-}
-/** The typed words and files of a message this page sent, found by its recorded text. */
-export function recallSent(key: string, text: string): { body: string; files: PickedFile[]; restored: RestoredAttachment[] } | null {
-  const recorded = plain(text);
-  for (let i = sentFiles.length - 1; i >= 0; i--) {
-    const entry = sentFiles[i];
-    if (entry.key !== key) continue;
-    const filesMatch = entry.files.every((picked) => {
-      const ref = deliveredFiles.get(picked.file)?.reference;
-      return recorded.includes(picked.file.name) || (ref ? recorded.includes(plain(ref)) : false);
-    });
-    const restoredMatch = entry.restored.every((att) => recorded.includes(att.name) || recorded.includes(plain(att.reference)));
-    if (!filesMatch || !restoredMatch) continue;
-    if (!entry.body || recorded.startsWith(plain(entry.body))) {
-      return { body: entry.body, files: entry.files, restored: entry.restored };
-    }
-  }
-  return null;
 }

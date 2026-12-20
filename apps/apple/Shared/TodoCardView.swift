@@ -41,7 +41,7 @@ struct TodoCountBadge: View {
         if count > 0 {
             Text(count > 99 ? "99+" : "\(count)")
                 .font(.caption2.bold()).monospacedDigit()
-                .foregroundStyle(attention ? Color.white : Theme.muted)
+                .foregroundStyle(attention ? Theme.onInk : Theme.muted)
                 .padding(.horizontal, 5).padding(.vertical, 2)
                 .background(attention ? Theme.brand : Theme.secondary, in: Capsule())
         }
@@ -90,7 +90,14 @@ struct TodoActionRow: View {
                 Button {
                     act(item.status == "done" ? "reopen" : "complete")
                 } label: {
-                    Image(systemName: item.status == "done" ? "checkmark.circle.fill" : "circle")
+                    if item.status == "done" {
+                        Image(systemName: "checkmark.circle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(Theme.onDone, Theme.done)
+                    } else {
+                        Image(systemName: "circle")
+                            .foregroundStyle(Theme.muted)
+                    }
                 }
                 .buttonStyle(.plain).disabled(item.runningAI)
                 .accessibilityLabel(item.status == "done" ? "重新打开" : item.status == "review" ? "验收" : "完成")
@@ -101,7 +108,8 @@ struct TodoActionRow: View {
                         Text(item.title).font(.subheadline.weight(.medium)).strikethrough(item.status == "done")
                         Text([item.owner == "me" ? "我" : workspace.bot(item.owner)?.name ?? "已归档助手",
                               item.date.isEmpty ? "无日期" : item.date == workspace.todoToday ? "今天" : item.date,
-                              item.statusTitle].joined(separator: " · "))
+                              item.statusTitle,
+                              item.attachments.isEmpty ? nil : "\(item.attachments.count) 个附件"].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption).foregroundStyle(Theme.muted)
                     }.multilineTextAlignment(.leading)
                 }.buttonStyle(.plain)

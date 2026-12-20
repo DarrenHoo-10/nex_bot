@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import NexClientKit
 
 struct ContactsView: View {
@@ -9,26 +10,48 @@ struct ContactsView: View {
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var query = ""
+    @State private var searchOpen = false
+    @FocusState private var searchFocused: Bool
     @State private var showCreate = false
+    @State private var showCreateHub = false
+    @State private var pendingCreatedBotID: String?
+    @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
+    @State private var agentComposing: AgentNewTarget?
+    @State private var agentTimeline = false
+    @State private var agentBoard = false
+    @State private var agentAutoFocusKey: CliSessionKey?
 
     private var groups: (pinned: [Bot], rest: [Bot]) { preferences.groups(of: workspace.bots) }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searching: Bool { !trimmedQuery.isEmpty }
-    private var isSplit: Bool { sizeClass == .regular && !nav.agentMode }
+    /// Keep the phone header in landscape. Only regular-width tablets use the sidebar.
+    private var isWide: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone }
+    // The library supplies its own shelf navigation / outline, including on iPad.
+    private var isSplit: Bool { isWide && !nav.path.contains(.library) }
+    private var totalBotUnread: Int { workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) } }
 
     var body: some View {
         Group {
-            if isSplit {
-                NavigationSplitView {
-                    sidebarColumn
-                        .background { WorkspaceSurface(kind: .stage) }
-                        .toolbar(.hidden, for: .navigationBar)
-                        .safeAreaInset(edge: .top, spacing: 0) {
-                            if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+            if isWide {
+                if isSplit {
+                    NavigationSplitView {
+                        wideSidebar
+                            .background(Theme.sidebar.ignoresSafeArea())
+                            .toolbar(.hidden, for: .navigationBar)
+                            .safeAreaInset(edge: .top, spacing: 0) {
+                                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+                            }
+                    } detail: {
+                        NavigationStack(path: $nav.path) {
+                            splitDetailRoot
+                                .navigationDestination(for: Navigation.Route.self) { route in
+                                    nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+                                }
                         }
-                } detail: {
+                    }
+                } else {
                     NavigationStack(path: $nav.path) {
                         splitDetailRoot
                             .navigationDestination(for: Navigation.Route.self) { route in
@@ -37,28 +60,83 @@ struct ContactsView: View {
                     }
                 }
             } else {
-                NavigationStack(path: $nav.path) {
-                    sidebarColumn
-                        .background { WorkspaceSurface(kind: nav.agentMode ? .nexAgent : .stage) }
-                        .toolbar(.hidden, for: .navigationBar)
-                        .navigationDestination(for: Navigation.Route.self) { route in
-                            nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+                // Use separate stacks so switching tabs does not lay out a long
+                // chat again. Drop hidden Agent views to release PTYs and observers.
+                TabView(selection: Binding(get: { nav.rootTab }, set: { tab in
+                    if tab != nav.rootTab { searchOpen = false; query = ""; nav.selectTab(tab) }
+                })) {
+                    phoneStack(.bot).tag(Navigation.RootTab.bot)
+                    ForEach([Navigation.RootTab.agent, .me], id: \.self) { tab in
+                        Group {
+                            if nav.rootTab == tab {
+                                phoneStack(tab).id(nav.stackID)
+                            } else {
+                                Color.clear.toolbar(.hidden, for: .tabBar)
+                            }
                         }
-                        .safeAreaInset(edge: .top, spacing: 0) {
-                            if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
-                        }
+                        .tag(tab)
+                    }
+                }
+                .tabViewStyle(.automatic)
+            }
+        }
+        .onChange(of: nav.missingConversation) { _, missing in
+            if missing { nav.selectTab(nav.rootTab) }
+        }
+        .onChange(of: isWide, initial: true) { wasWide, wide in
+            nav.regularWidth = wide
+            if wide && nav.rootTab == .me { nav.rootTab = .bot }
+            // The same chat is a pushed page on compact widths and the root
+            // of the detail column on iPad. Keep one copy when resizing.
+            if nav.rootTab == .bot, !nav.path.contains(.library) {
+                if wide, case .chat(let id)? = nav.path.first {
+                    preferences.selectedAgentID = id
+                    workspace.select(id)
+                    nav.path.removeFirst()
+                } else if wasWide && !wide, let id = workspace.selectedBotID,
+                          workspace.bot(id) != nil, !nav.path.contains(.chat(id)) {
+                    nav.path.insert(.chat(id), at: 0)
                 }
             }
         }
-        .onChange(of: isSplit, initial: true) { _, split in
-            nav.isSplit = split
+        .onChange(of: agents.pendingNavigationKey) { _, pending in
+            guard isWide, let pending else { return }
+            agents.pendingNavigationKey = nil
+            agentComposing = nil
+            agentTimeline = false
+            agentBoard = false
+            nav.path = []
+            agents.select(pending)
+        }
+        .onChange(of: agents.selectedKey) { previous, next in
+            guard isWide, CliLaunches.isLaunchKey(previous), agentAutoFocusKey == previous else { return }
+            agentAutoFocusKey = next
+        }
+        .sheet(isPresented: $nav.showMenu) {
+            if isWide {
+                AccountMenu(model: model, nav: nav)
+            } else {
+                MeView(model: model, workspace: workspace, agents: agents, asSheet: true)
+            }
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
-        .sheet(isPresented: $showCreate) {
+        .sheet(isPresented: $showCreateHub, onDismiss: {
+            if let id = pendingCreatedGroupID {
+                pendingCreatedGroupID = nil
+                groupTarget = NativeGroupTarget(id: id)
+            } else {
+                openCreatedBot()
+            }
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+                pendingCreatedBotID = id
+            } onGroupCreated: { id in
+                pendingCreatedGroupID = id
+            }
+        }
+        .sheet(isPresented: $showCreate, onDismiss: openCreatedBot) {
             AgentEditorSheet(workspace: workspace) { id in
-                workspace.select(id)
-                preferences.selectedAgentID = id
-                if isSplit { nav.path = [] } else { nav.openChat(id) }
+                pendingCreatedBotID = id
             }
         }
         .errorAlert($errorText)
@@ -76,50 +154,313 @@ struct ContactsView: View {
         }
     }
 
-    private var sidebarColumn: some View {
+    private var wideSidebar: some View {
+        let isAgent = nav.rootTab == .agent
+        let canViewTimeline = false
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                RootSidebarModeSwitch(
+                    active: nav.rootTab,
+                    botUnread: totalBotUnread,
+                    agentWaiting: agentWaitingCount
+                ) { mode in
+                    if mode == .agent && nav.rootTab == .agent {
+                        agentComposing = nil; agentTimeline = false; agentBoard = false
+                    }
+                    nav.selectTab(mode)
+                }
+                if !isAgent {
+                    createButton
+                }
+            }
+            .frame(minHeight: 44)
+            .padding(.horizontal, WorkspaceDirectory.inset)
+            .padding(.vertical, WorkspaceDirectory.gap)
+
+            if isAgent {
+                AgentSessionList(
+                    model: agents,
+                    selected: agentComposing == nil && !(canViewTimeline && agentTimeline) && !agentBoard ? agents.selectedKey : nil,
+                    onSelect: { key in
+                        agentTimeline = false; agentBoard = false; agentComposing = nil
+                        agentAutoFocusKey = nil; nav.path = []; agents.select(key)
+                    },
+                    onCreate: {
+                        agentTimeline = false; agentBoard = false; nav.path = []
+                        agentComposing = AgentNewTarget(session: agents.selected)
+                    },
+                    onNew: { deviceId, cwd in
+                        agentTimeline = false; agentBoard = false; nav.path = []
+                        agentComposing = AgentNewTarget(deviceId: deviceId, cwd: cwd)
+                    },
+                    onTimeline: canViewTimeline ? {
+                        agentComposing = nil; agentBoard = false; nav.path = []
+                        agentTimeline = true
+                    } : nil,
+                    timelineSelected: canViewTimeline && agentTimeline && agentComposing == nil,
+                    onBoard: {
+                        agentComposing = nil; agentTimeline = false; nav.path = []
+                        agentBoard = true
+                    },
+                    boardSelected: agentBoard && agentComposing == nil,
+                    shortcutsEnabled: agentComposing == nil && nav.path.isEmpty
+                )
+            } else {
+                botDirectoryBody
+            }
+
+            Divider().overlay(Theme.hairline)
+            wideAccountRow
+        }
+    }
+
+    private var wideAccountRow: some View {
+        HStack(spacing: 8) {
+            Button { nav.showMenu = true } label: {
+                HStack(spacing: 10) {
+                    UserAvatar(workspace: workspace, size: 28, connected: workspace.connection == .connected)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(accountName(workspace))
+                            .font(Theme.font(14, weight: .medium))
+                            .foregroundStyle(Theme.foreground)
+                            .lineLimit(1)
+                        if workspace.connection != .connected {
+                            Text("正在重新连接…")
+                                .font(Theme.font(12))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .iosTonePress(.row)
+            .accessibilityLabel("\(accountName(workspace))，账号菜单")
+
+            Button { nav.openSettings() } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .iosTonePress(.icon)
+            .accessibilityLabel("设置")
+        }
+        .padding(.horizontal, 8).padding(.vertical, 8)
+    }
+
+    @ViewBuilder private var botDirectoryBody: some View {
+        searchField
+            .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+            .disabled(workspace.state == nil)
         VStack(spacing: 0) {
-            header
-            if nav.agentMode {
+            Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                HStack {
+                    Label("待办", systemImage: "checklist")
+                    Spacer(minLength: 8)
+                    if let summary = workspace.state?.todoSummary {
+                        TodoCountBadge(count: summary.total, attention: summary.attention)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            Divider().overlay(Theme.hairline).padding(.horizontal, 12)
+            Button { nav.push(.library) } label: {
+                Label("知识库", systemImage: "books.vertical")
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+        }
+        .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
+        .cardStyle(radius: IOSToneRadius.lg)
+        .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+        .disabled(workspace.state == nil)
+        content
+    }
+
+    // Push only once the sheet has finished dismissing. Otherwise the stack
+    // and the sheet animate at the same time and can expose the old chat.
+    private func openCreatedBot() {
+        guard let id = pendingCreatedBotID else { return }
+        pendingCreatedBotID = nil
+        guard workspace.bot(id) != nil else {
+            errorText = "助手已创建，列表尚未同步，请稍后刷新。"
+            return
+        }
+        workspace.select(id)
+        preferences.selectedAgentID = id
+        if isSplit { nav.path = [] } else { nav.openChat(id) }
+    }
+
+    private func phoneStack(_ tab: Navigation.RootTab) -> some View {
+        NavigationStack(path: nav.phonePath(tab)) {
+            VStack(spacing: 0) {
+                phoneHeader(tab)
+                sidebarColumn(for: tab)
+            }
+            .background(Theme.canvas.ignoresSafeArea())
+            // Both sides of an interactive pop must agree about the system bar.
+            // Workspace switching already lives in phoneHeader.
+            .toolbar(.hidden, for: .navigationBar, .tabBar)
+            .navigationDestination(for: Navigation.Route.self) { route in
+                nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+                    .toolbar(.hidden, for: .tabBar)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if tab != .me && !nav.showMenu && !searchOpen {
+                    PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+                        if $0 != tab { nav.selectTab($0) }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        LinearGradient(
+                            colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
+                    )
+                }
+            }
+        }
+        .toolbar(.hidden, for: .tabBar)
+        .toolbarBackground(.hidden, for: .tabBar)
+    }
+
+    @ViewBuilder private func sidebarColumn(for tab: Navigation.RootTab) -> some View {
+        switch tab {
+        case .me:
+            MeView(model: model, workspace: workspace, agents: agents)
+        case .agent:
+            VStack(spacing: 0) {
                 AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
-                    nav.agentMode = false
                     workspace.select(id)
                     preferences.selectedAgentID = id
-                    if !isSplit { nav.openChat(id) }
+                    nav.openChat(id)
                 }
-                AgentDirectoryAccountButton(workspace: workspace)
-            } else {
-                Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
-                    HStack {
-                        Label("待办", systemImage: "checklist")
-                        Spacer()
-                        if let summary = workspace.state?.todoSummary {
-                            TodoCountBadge(count: summary.total, attention: summary.attention)
-                        }
-                        Image(systemName: "chevron.right").font(.caption)
-                    }
-                        .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
-                        .padding(14).glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
-                }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)
+            }
+        case .bot:
+            VStack(spacing: 0) {
+                phoneBotToolbar
+                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.vertical, 2)
+                    .disabled(workspace.state == nil)
                 content
             }
         }
     }
 
     @ViewBuilder private var splitDetailRoot: some View {
-        let targetID = preferences.selectedAgentID.flatMap { id in workspace.bots.contains(where: { $0.id == id }) ? id : nil }
-            ?? workspace.selectedBotID
-            ?? workspace.bots.first?.id
-        if let id = targetID {
-            if id == workspace.financeBotID {
-                FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { nav.openAgentDetail(id) })
-                    .id(id)
-            } else {
-                ChatView(workspace: workspace, botID: id)
-                    .id(id)
-            }
+        if nav.rootTab == .agent {
+            splitAgentDetail
         } else {
-            welcome
+            let targetID = preferences.selectedAgentID.flatMap { id in workspace.bots.contains(where: { $0.id == id }) ? id : nil }
+                ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
+                ?? workspace.bots.first?.id
+            if let id = targetID {
+                if id == workspace.financeBotID {
+                    if let topicID = nav.openTopics[id] {
+                        FinanceTopicsView(
+                            workspace: workspace,
+                            botID: id,
+                            conversationID: topicID,
+                            embeddedInChat: true,
+                            onOpenDetail: { nav.openAgentDetail(id) },
+                            onBackToChat: { nav.closeTopic(botID: id) },
+                            onSelectTopic: { nav.openTopic(botID: id, topicID: $0) }
+                        )
+                        .id("\(id):\(topicID)")
+                    } else {
+                        FinanceTopicsView(workspace: workspace, botID: id, onOpenDetail: { nav.openAgentDetail(id) })
+                            .id(id)
+                    }
+                } else {
+                    ChatView(workspace: workspace, botID: id)
+                        .id(id)
+                }
+            } else {
+                welcome
+            }
         }
+    }
+
+    @ViewBuilder private var splitAgentDetail: some View {
+        let canViewTimeline = false
+        Group {
+            if let target = agentComposing {
+                AgentNewSessionPage(model: agents, client: workspace.client, target: target) { key in
+                    agentComposing = nil
+                    agentAutoFocusKey = key
+                    agents.select(key)
+                }
+                .id(target.id)
+            } else if canViewTimeline && agentTimeline {
+                AgentTimelineView(model: agents, client: workspace.client, openModelSettings: {
+                    nav.openSettings(.model)
+                }) { key in
+                    agentTimeline = false
+                    agents.select(key)
+                }
+                .navigationTitle("时间线")
+                .navigationBarTitleDisplayMode(.inline)
+            } else if agentBoard {
+                AgentTaskBoardView(model: agents, storageScope: workspace.sync?.coreId) { key in
+                    agentBoard = false
+                    agents.select(key)
+                }
+                .navigationTitle("任务")
+                .navigationBarTitleDisplayMode(.inline)
+            } else if let key = agents.selectedKey, agents.selected != nil {
+                AgentSessionDetail(
+                    model: agents,
+                    workspace: workspace,
+                    key: key,
+                    autoFocusComposer: agentAutoFocusKey == key,
+                    openAssistant: { id in
+                        nav.rootTab = .bot
+                        workspace.select(id)
+                        preferences.selectedAgentID = id
+                        nav.path = []
+                    }
+                ) { next in
+                    agents.select(next)
+                }
+                .id(agents.launchedFrom[key] ?? key)
+            } else {
+                VStack(spacing: 12) {
+                    BrandMark(size: 40, agent: true)
+                    Text("NexAgent").font(Theme.font(18, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    Text("选择一个会话或新建会话").font(Theme.font(13.5)).foregroundStyle(Theme.nexAgentMuted)
+                    Button {
+                        guard let device = agents.devices.first(where: \.online) else { return }
+                        agentComposing = AgentNewTarget(deviceId: device.id, cwd: nil)
+                    } label: {
+                        Label("新建会话", systemImage: "plus")
+                            .font(Theme.font(13, weight: .semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                            .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(Theme.onInk)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!agents.devices.contains(where: \.online))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(Theme.nexAgentCanvas.ignoresSafeArea())
+        .toolbar(.visible, for: .navigationBar)
     }
 
     @ViewBuilder private var content: some View {
@@ -136,24 +477,24 @@ struct ContactsView: View {
 
     private var list: some View {
         let groups = groups
+        let labelInset = WorkspaceDirectory.inset + WorkspaceDirectory.labelInset
         return List {
-            searchField.listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 12, trailing: 16)).plainRow()
-            if workspace.pendingApprovalCount > 0 {
-                approvalBanner.listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 12, trailing: 16)).plainRow()
-            }
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text("对话").font(.footnote).foregroundStyle(Theme.muted)
+                    Text("Bot").font(.footnote).foregroundStyle(Theme.muted)
                     Spacer()
-                    Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
+                    Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
                 }
+                .frame(minHeight: WorkspaceDirectory.labelHeight)
+                if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
                 NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.padding(.top, 2)
             }
-            .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 4, trailing: 22)).plainRow()
+            .listRowInsets(EdgeInsets(top: 0, leading: labelInset, bottom: 4, trailing: labelInset)).plainRow()
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
+                    nav.closeTopic(botID: match.botID)
                     workspace.openSearchResult(match)
                     nav.openChat(match.botID)
                 }
@@ -179,13 +520,14 @@ struct ContactsView: View {
         ForEach(bots) { bot in
             Button {
                 preferences.selectedAgentID = bot.id
+                nav.closeTopic(botID: bot.id)
                 workspace.showLatest(botID: bot.id)
                 workspace.select(bot.id)
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
             } label: {
                 ContactRow(bot: bot, workspace: workspace)
             }
-            .buttonStyle(.plain)
+            .iosTonePress(.row)
             .overlay(alignment: .topTrailing) {
                 if bot.row.int("memory_epoch") != nil { AssistantActionsMenu(workspace: workspace, bot: bot).padding(.trailing, 6) }
             }
@@ -195,6 +537,12 @@ struct ContactsView: View {
             }
             .contextMenu {
                 pinButton(bot)
+                if workspace.state != nil {
+                    let on = RemoteNotifications.shared.replyBotIDs.contains(bot.id)
+                    Button { RemoteNotifications.shared.toggleReply(bot.id) } label: {
+                        Label(on ? "关闭回复提醒" : "开启回复提醒", systemImage: on ? "bell.slash" : "bell")
+                    }
+                }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
             }
         }
@@ -212,9 +560,7 @@ struct ContactsView: View {
         VStack(spacing: 14) {
             Spacer()
             BrandMark(size: 56)
-            Text("创建你的第一个 Agent").font(.title3.weight(.bold))
-            Text("给它一个名字，身份与职责可以之后补充。消息、记忆和工作会持续保留。")
-                .font(.subheadline).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+            Text("创建你的第一个 Agent").font(.title3.weight(.semibold))
             Button("创建 Agent") { showCreate = true }
                 .buttonStyle(PillButtonStyle(primary: true)).padding(.top, 6)
             Spacer()
@@ -224,62 +570,140 @@ struct ContactsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            modeSwitcher
-            Spacer(minLength: 4)
-            if !nav.agentMode {
-                Menu {
-                    Button("创建助手") { showCreate = true }
-                    Button("新建群组") { groupTarget = .create }
-                } label: {
-                    Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
-                        .frame(width: 36, height: 36).glass(Circle(), strong: true, lift: .card)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("添加联系人")
-                Button { nav.showMenu = true } label: { AccountAvatar(size: 32, initial: accountInitial(workspace)) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("账号菜单")
+    private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
+        HStack(spacing: 4) {
+            Button { nav.showMenu = true } label: {
+                UserAvatar(workspace: workspace, size: 36, connected: workspace.connection == .connected)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
+            .iosTonePress(.icon)
+            .accessibilityLabel("我的")
+            if tab == .me {
+                Text("我的")
+                    .font(.system(size: 19, weight: .bold))
+                    .padding(.leading, 2)
+            }
+            Spacer(minLength: 0)
+            Group {
+                if tab == .bot {
+                    Button { showCreateHub = true } label: {
+                        Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+                    }.accessibilityLabel("新建")
+                } else if tab == .agent && agents.devices.contains(where: \.online) {
+                    Button { nav.newSessionRequest += 1 } label: {
+                        Image(systemName: "plus").frame(width: 44, height: 44)
+                    }.accessibilityLabel("新建会话")
+                } else if tab == .agent {
+                    Button { nav.openDevices() } label: {
+                        Image(systemName: "desktopcomputer").frame(width: 44, height: 44)
+                    }.accessibilityLabel("设备")
+                } else {
+                    Color.clear.frame(width: 44, height: 44)
+                }
+            }
+            .font(.system(size: 19, weight: .medium)).iosTonePress(.icon)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .foregroundStyle(Theme.foreground)
+        .padding(.horizontal, 10).padding(.vertical, 5)
+    }
+
+    private var createButton: some View {
+        Button { showCreateHub = true } label: {
+            let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+            Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
+                .frame(width: 34, height: 34)
+                .iosToneRaised(shape)
+                .contentShape(shape)
+        }
+        .iosTonePress(.icon)
+        .accessibilityLabel("新建")
     }
 
     private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
+        let summary = workspace.state?.cliAgents
+        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
-    /// Single-brand one-click mode switcher aligned with Windows/Android (`ModeSwitcher.tsx`).
-    private var modeSwitcher: some View {
-        let isAgent = nav.agentMode
-        let waiting = isAgent ? 0 : agentWaitingCount
-        let nextLabel = isAgent ? "NexBot" : "NexAgent"
-        return Button {
-            nav.path = []
-            nav.agentMode.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                BrandMark(size: 28, agent: isAgent)
-                Text(isAgent ? "NexAgent" : "NexBot")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
-                    .lineLimit(1)
-                if waiting > 0 {
-                    Text(waiting > 99 ? "99+" : "\(waiting)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 19, minHeight: 19)
-                        .padding(.horizontal, waiting > 9 ? 5 : 4)
-                        .background(Theme.brand, in: Capsule())
+    private var phoneBotToolbar: some View {
+        Group {
+            if searchOpen || searching {
+                HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Theme.muted)
+                        TextField("搜索会话记录", text: $query)
+                            .font(.body).submitLabel(.search)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .focused($searchFocused)
+                            .accessibilityLabel("搜索会话记录")
+                            .onChange(of: query) { if query.count > ConversationSearch.maxLength { query = String(query.prefix(ConversationSearch.maxLength)) } }
+                        if !query.isEmpty {
+                            Button { query = ""; searchFocused = true } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                            }
+                            .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                        }
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 38)
+                    .background(Theme.secondary, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
+
+                    Button("取消") {
+                        searchOpen = false
+                        query = ""
+                        searchFocused = false
+                    }
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Theme.muted)
+                    .frame(minHeight: 38).contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checklist").accessibilityHidden(true)
+                            Text("待办").fixedSize(horizontal: true, vertical: false)
+                            if let summary = workspace.state?.todoSummary, summary.total > 0 {
+                                TodoCountBadge(count: summary.total, attention: summary.attention)
+                            }
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                                .foregroundStyle(Theme.muted).accessibilityHidden(true)
+                        }
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Theme.secondary, in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .iosTonePress(.row)
+
+                    Button { nav.push(.library) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "books.vertical").accessibilityHidden(true)
+                            Text("知识库").fixedSize(horizontal: true, vertical: false)
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                                .foregroundStyle(Theme.muted).accessibilityHidden(true)
+                        }
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Theme.secondary, in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .iosTonePress(.row)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        searchOpen = true
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "magnifyingglass").frame(width: 40, height: 40).contentShape(Circle())
+                    }
+                    .foregroundStyle(Theme.foreground)
+                    .iosTonePress(.icon)
+                    .accessibilityLabel("搜索会话记录")
                 }
             }
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("切换到 \(nextLabel)")
-        .disabled(workspace.state == nil)
     }
 
     private var searchField: some View {
@@ -295,23 +719,25 @@ struct ContactsView: View {
             }
         }
         .font(.subheadline)
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
+        .iosToneInset(radius: IOSToneRadius.md)
     }
 
     private var approvalBanner: some View {
-        Button { nav.push(.approvals) } label: {
+        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous)
+        return Button { nav.push(.approvals) } label: {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.shield").foregroundStyle(Theme.approval)
-                Text("\(workspace.pendingApprovalCount) 项待你批准").font(.subheadline.weight(.semibold))
+                Text("\(workspace.pendingApprovalCount) 项待你批准").font(.subheadline.weight(.semibold).monospacedDigit())
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
-            .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.approval.opacity(0.5)))
+            .background(Theme.approvalSoft, in: shape)
+            .overlay(shape.strokeBorder(Theme.approval.opacity(0.45), lineWidth: 0.5))
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.row)
     }
 }
 
@@ -337,33 +763,32 @@ struct ContactRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            workspace.avatar(of: bot, size: 40)
+            workspace.avatar(of: bot, size: 46)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(bot.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Spacer()
+                HStack(alignment: .center, spacing: 6) {
+                    Text(bot.name).font(Theme.font(16, weight: .semibold)).lineLimit(1)
+                    Spacer(minLength: 4)
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }
                 HStack(alignment: .center) {
                     Text(preview).font(.footnote).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
                     Spacer(minLength: 4)
                     if let date = bot.lastMessageAt {
-                        Text(TimeFormat.formatShortTime(date)).font(.caption2).foregroundStyle(Theme.muted).fixedSize()
+                        Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
                     }
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                            .font(.caption2.weight(.bold)).foregroundStyle(Theme.primaryForeground)
+                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.onInk)
                             .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
-                            .background(Theme.primary, in: Capsule())
+                            .background(Theme.brand, in: Capsule())
                             .accessibilityLabel("\(bot.unreadCount) 条未读")
                     }
                 }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(Theme.glassStrong, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.glassEdge))
-        .contentShape(Rectangle())
+        .padding(.horizontal, 8).padding(.vertical, 10)
+        .overlay(alignment: .bottom) { Divider().padding(.leading, 66) }
+        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
     /// Task phrase, else the last message, else the instructions, else 开始一段对话.

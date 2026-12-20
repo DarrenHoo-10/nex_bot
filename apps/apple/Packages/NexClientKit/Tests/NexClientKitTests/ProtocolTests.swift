@@ -90,6 +90,71 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(s.unfinishedTask(botID: "b1")?.id, "t1")
         XCTAssertEqual(s.routines[0].enabled, true)
         XCTAssertEqual(s.onlineDevices, ["d1"])
+        XCTAssertNil(s.activityItems)
+    }
+
+    func testMobileBotReportsKeepOptInAndUseOnlyNotificationFields() throws {
+        let prior = Bot(row: ["id": "b", "unread_count": 0])
+        let old = try decode(Bot.self, #"{"id":"b","name":"raw name","unread_count":1,"last_message":"raw reply"}"#)
+        XCTAssertEqual(old.notificationTitle, "助手")
+        XCTAssertEqual(old.mobileReply(after: prior)?.body, "发来新消息")
+        XCTAssertEqual(old.mobileReply(after: prior)?.kind, .reply)
+        let bot = try decode(Bot.self, """
+        {"id":"b","name":"raw name","unread_count":2,"notification_title":"安全名称","notification_seq":5,
+         "notification_preview":"任务暂时受阻","notification_urgent":true}
+        """)
+        let report = try XCTUnwrap(bot.mobileReply(after: old))
+        XCTAssertEqual(bot.notificationTitle, "安全名称")
+        XCTAssertEqual(report.body, "任务暂时受阻")
+        XCTAssertTrue(report.kind.requiresReplyOptIn)
+        XCTAssertFalse(report.kind.passive)
+        XCTAssertTrue(BotNotificationKind.reply.requiresReplyOptIn)
+        XCTAssertTrue(BotNotificationKind.reply.passive)
+        XCTAssertFalse(BotNotificationKind.approval.requiresReplyOptIn)
+        XCTAssertNil(bot.mobileReply(after: bot), "an unchanged eligible seq is not a new reply")
+        let receipt = Bot(row: ["notification_preview": .null, "notification_urgent": true])
+        XCTAssertNil(receipt.mobileReply(after: bot))
+    }
+
+    func testActivityItemsDecoding() throws {
+        let json = """
+        {"sync":{"cursor":1,"coreId":"c1","bootId":"b1"},
+         "activityItems":[
+           {"key":"bot:b1:approval:a1","phase":"needs_you","rank":10,"title":"小助手 · 机票改签","preview":"需要调用连接器，允许吗？","since":1760000000000,"source":"bot","botId":"b1"},
+           {"key":"bot:b1:job:j1","phase":"working","rank":30,"title":"小助手 · 整理报销单","preview":"","since":1760000001000,"source":"bot","botId":"b1"}
+         ]}
+        """
+        let state = try decode(WorkspaceState.self, json)
+        let items = try XCTUnwrap(state.activityItems)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].botId, "b1")
+        XCTAssertEqual(items[0].phase, "needs_you")
+        XCTAssertEqual(items[0].title, "小助手 · 机票改签")
+        XCTAssertEqual(items[1].phase, "working")
+        XCTAssertEqual(items[1].source, "bot")
+    }
+
+    func testOnboardingUsesCurrentModelAndAnyBotsMessage() throws {
+        var state = try decode(WorkspaceState.self, """
+        {"sync":{},"modelStatus":{"a":{"ready":false}},"modelStatusDefault":{"ready":true},
+         "bots":[{"id":"a","last_message_at":0,"last_message":""},{"id":"b"}],
+         "devices":[{"kind":"phone"}],"feishu":{"apps":[]}}
+        """)
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "a"), [.model, .firstMessage, .computer, .feishu])
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "b"), [.firstMessage, .computer, .feishu])
+
+        state.bots[1] = Bot(row: ["id": .string("b"), "last_message": .string("你好")])
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "a"), [.model, .computer, .feishu])
+    }
+
+    func testOnboardingCountsTimestampOfflineComputerAndFeishuApp() throws {
+        var state = try decode(WorkspaceState.self, """
+        {"sync":{},"modelStatus":{"a":{"ready":true}},"bots":[{"id":"a"},{"id":"b","last_message_at":123}],
+         "devices":[{"id":"desktop","kind":"computer"}],"onlineDevices":[]}
+        """)
+        XCTAssertEqual(state.pendingOnboardingSteps(forBotID: "a"), [.feishu])
+        state.feishu = FeishuState(row: ["apps": .array([.object(["id": .string("app")])])])
+        XCTAssertTrue(state.pendingOnboardingSteps(forBotID: "a").isEmpty)
     }
 
     func testFeedAndMessages() throws {

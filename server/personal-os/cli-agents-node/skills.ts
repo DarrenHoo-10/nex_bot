@@ -9,8 +9,7 @@ async function settings(file: string) {
 }
 
 /** Only names and frontmatter descriptions cross the device link. */
-async function skillRow(directory: string, namespace: string): Promise<SkillOption | undefined> {
-  const file = path.join(directory, "SKILL.md");
+async function skillRow(file: string, namespace: string, command?: string): Promise<SkillOption | undefined> {
   try {
     if (!(await stat(file)).isFile()) return;
     const handle = await open(file, "r");
@@ -23,13 +22,30 @@ async function skillRow(directory: string, namespace: string): Promise<SkillOpti
     const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(header);
     const fields = match ? parse(match[1]) : {};
     if (fields?.["user-invocable"] === false) return;
-    const name = namespace + (typeof fields?.name === "string" && fields.name ? fields.name : path.basename(directory));
-    if (!skillCommandName.test(name)) return;
+    const name = namespace + (command ?? (typeof fields?.name === "string" && fields.name ? fields.name : path.basename(path.dirname(file))));
+    if (name.length > 128 || !skillCommandName.test(name)) return;
     return { name, description: typeof fields?.description === "string" ? fields.description.trim().slice(0, 300) : "" };
   } catch { return; }
 }
 
-export async function claudeSkills(configDir: string, cwd: string) {
+// Command names come from Markdown filenames. Never send the command body or
+// follow directory links when walking nested command folders.
+async function readCommands(root: string, namespace: string, commands: Map<string, SkillOption>) {
+  const dirs = [root];
+  for (let i = 0; i < dirs.length && commands.size < SKILL_LIMIT; i++) {
+    const dir = dirs[i];
+    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory() && dirs.length < SKILL_LIMIT) dirs.push(file);
+      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+      const row = await skillRow(file, namespace, entry.name.slice(0, -3));
+      if (row && !commands.has(row.name)) commands.set(row.name, row);
+      if (commands.size >= SKILL_LIMIT) return;
+    }
+  }
+}
+
+export async function claudeSkills(configDir: string, cwd: string, includeCommands = false) {
   const roots = new Map<string, string>();
   const parents: string[] = [];
   for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
@@ -55,16 +71,22 @@ export async function claudeSkills(configDir: string, cwd: string) {
       if (typeof entry?.installPath === "string") roots.set(path.join(entry.installPath, "skills"), id.split("@")[0] + ":");
     }
   }
+  const commands = new Map<string, SkillOption>();
   const skills = new Map<string, SkillOption>();
   for (const [root, namespace] of roots) {
+    if (includeCommands) await readCommands(path.join(path.dirname(root), "commands"), namespace, commands);
+    if (skills.size >= SKILL_LIMIT) continue;
     const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      const row = await skillRow(path.join(root, entry.name), namespace);
+      const row = await skillRow(path.join(root, entry.name, "SKILL.md"), namespace);
       if (row && !skills.has(row.name)) skills.set(row.name, row);
       if (skills.size === SKILL_LIMIT) break;
     }
-    if (skills.size === SKILL_LIMIT) break;
   }
-  return { skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+  for (const name of skills.keys()) commands.delete(name);
+  return {
+    skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    ...(commands.size && { commands: [...commands.values()] }),
+  };
 }

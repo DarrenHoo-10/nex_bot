@@ -31,7 +31,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     names.push(...page.items.map((item) => item.action));
     offset = page.nextOffset;
   }
-  expect(new Set(names)).toEqual(new Set([...actions, "memory.core.update", "memory.topic", "device.linux_command", "job.start", "job.list", "job.message", "job.stop"]));
+  expect(new Set(names)).toEqual(new Set([...actions, "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"]));
   expect(names.length).toBe(new Set(names).size);
   const result = searchTools(store, bot, { query: "routine.save" });
   expect(result.items[0]).toMatchObject({ action: "routine.save", common: false, parameters: {
@@ -51,6 +51,13 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     expect(Object.values(found.parameters!.properties).every((schema) => schema !== undefined)).toBe(true);
   }
   expect(searchTools(store, bot, { query: "job.report" }, "owner").items).toEqual([]);
+  for (const action of ["job.archive", "job.restore"]) {
+    expect(searchTools(store, bot, { query: action }, "owner").items[0].parameters?.properties).toHaveProperty("targets");
+    expect(searchTools(store, bot, { query: action }, "job").items).toEqual([]);
+  }
+  for (const origin of ["job", "delegated", "routine"] as const) expect(searchTools(store, bot, { query: "device.phone" }, origin).items).toEqual([]);
+  expect(searchTools(store, bot, { query: "device.phone" }, "owner", false).items).toEqual([]);
+  expect(searchTools(store, bot, { query: "安卓手机" }, "owner").items[0].action).toBe("device.phone");
   expect(searchTools(store, bot, { query: "job.start" }, "job").items).toHaveLength(1);
   for (const query of ["子代理", "子agent", "subagent"])
     expect(searchTools(store, bot, { query }, "owner").items.some((item) => item.action === "job.start")).toBe(true);
@@ -89,6 +96,24 @@ it("exposes all tools for active assistants and rejects archived or unknown assi
   expect(() => searchTools(store, "unknown", {})).toThrow("无权");
 });
 
+it("discovers account avatars only in owner chats and validates changes in standard mode", () => {
+  const { store, bot } = directoryFixture();
+  const args = { action: "user.avatar", name: "节拍" };
+  expect(() => evaluateTool(store, bot, { ...args, name: "日环" })).toThrow();
+  expect(() => evaluateTool(store, bot, { ...args, on: false })).toThrow();
+  expect(() => evaluateTool(store, bot, { action: args.action, on: true })).toThrow();
+  expect(searchTools(store, bot, { query: "头像" }, "owner").items[0]).toMatchObject({ action: args.action, common: false });
+  for (const origin of ["job", "routine", "delegated"] as const)
+    expect(searchTools(store, bot, { query: args.action }, origin).items).toEqual([]);
+  expect(searchTools(store, bot, { query: args.action }, "owner", false, false).items).toEqual([]);
+  expect(() => evaluateTool(store, bot, { ...args, attachmentId: "other" })).toThrow();
+  expect(() => evaluateTool(store, bot, { ...args, name: "https://example.test/photo" })).toThrow();
+  expect(() => evaluateTool(store, bot, { action: args.action })).toThrow();
+  expect(evaluateTool(store, bot, args).approvalRequired).toBe(false);
+  store.run("UPDATE agent_approval_settings SET mode='standard' WHERE bot_id=?", bot);
+  expect(evaluateTool(store, bot, args).approvalRequired).toBe(true);
+});
+
 it("keeps todo resident while bounding common help and the wire declaration", () => {
   const prompt = commonToolPrompt([...actions]);
   expect(prompt).toContain("todo.save(title");
@@ -98,9 +123,32 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   expect(tokens(prompt)).toBeLessThan(800);
   // Field types are a wire contract, not an optional instruction manual. Full
   // action help is still on demand; don't optimize the schema back to action-only.
-  expect(tokens(brokerDeclaration)).toBeLessThan(1400);
+  // 1400 → 1430: cli.send doneWhen and cli.review verdict (allowed verdicts are checked in tool-args.ts, not the schema).
+  // 1430 → 1470: cli.start worktree/branch/baseBranch and cli.send/cli.review dispatchId so tool.search matches runtime args.
+  // Versioned job targets, undo batches and activity filters are part of the provider contract.
+  expect(tokens(brokerDeclaration)).toBeLessThan(1640);
   for (const entry of toolCatalog) for (const key of entry.fields.split(" ").filter(Boolean))
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
+  const { store: schemaStore, bot: schemaBot } = directoryFixture();
+  const cliStartSchema = searchTools(schemaStore, schemaBot, { query: "cli.start" }).items[0].parameters!;
+  expect(cliStartSchema.properties).toMatchObject({
+    worktree: { type: "boolean" },
+    branch: { type: "string" },
+    baseBranch: { type: "string" },
+  });
+  const cliSend = searchTools(schemaStore, schemaBot, { query: "cli.send" }).items[0];
+  for (const item of ["git:clean", "git:pushed", "file:<相对会话目录的路径>"]) {
+    expect(cliSend.description).toContain(item);
+    expect(prompt).not.toContain(item);
+  }
+  expect(cliSend.parameters!.properties).toMatchObject({
+    dispatchId: { type: "string" },
+  });
+  expect(cliSend.parameters!.properties).not.toHaveProperty("shareDir");
+  expect(searchTools(schemaStore, schemaBot, { query: "cli.review" }).items[0].parameters!.properties)
+    .toMatchObject({ dispatchId: { type: "string" } });
+  expect(searchTools(schemaStore, schemaBot, { query: "cli.approve" }).items[0].parameters!.properties)
+    .toMatchObject({ key: { type: "string" }, requestId: { type: "string" }, verdict: { type: "string" }, text: { type: "string" }, always: { type: "boolean" }, dispatchId: { type: "string" } });
   expect(brokerParameters.properties).toMatchObject({
     title: { type: "string" }, sources: { type: "array", items: { type: "string" } }, note: { type: "string" },
     date: { anyOf: [{ type: "string" }, { type: "null" }] },

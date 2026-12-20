@@ -1,29 +1,24 @@
 // @vitest-environment happy-dom
-// The transcript's queued-message controls, and the separate composer flow for
-// editing and resending a message that was already delivered.
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Composer, type ComposerProps } from "./Composer";
-import { EDIT_WINDOW_MS, editableMessages } from "./TranscriptView";
+import { RegenerationEditor } from "./SentMessageActions";
 import { extractRestoredAttachments } from "./composer-additions";
-import { session } from "./fixtures";
 import { CliApiError, type CliQueueEntry } from "./api";
-import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
+import { QueueTray, type QueueTrayProps } from "./QueuedMessage";
+import { isVisibleQueueEntry } from "./use-queue";
 
 let root: Root;
 let container: HTMLDivElement;
 
-const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-const area = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="发送给 Agent 的消息"]')!;
 const queueBox = () => container.querySelector<HTMLTextAreaElement>("textarea[aria-label=编辑排队消息]")!;
-const sendButton = () => container.querySelector<HTMLButtonElement>("button[aria-label=发送]")!;
-const buttons = (label: string) => [...container.querySelectorAll("button")].filter((b) => b.getAttribute("aria-label") === label || b.textContent?.trim() === label);
+const buttons = (label: string) => [...document.querySelectorAll("button")].filter((b) => b.getAttribute("aria-label") === label || b.textContent?.trim() === label);
 const entry = (over: Partial<CliQueueEntry> = {}): CliQueueEntry => ({
   id: "e1", seq: 1, text: "排队的消息", status: "pending", version: 3, createdAt: 1, updatedAt: 1, ...over,
 });
-const showQueued = (props: Partial<QueuedMessageProps>) => act(async () => {
-  root.render(createElement(QueuedMessage, { entry: entry(), engine: "claude", ...props }));
+const showQueued = (props: Partial<QueueTrayProps> & { entry?: CliQueueEntry }) => act(async () => {
+  const { entry: single, entries, ...rest } = props;
+  root.render(createElement(QueueTray, { entries: entries ?? [single ?? entry()], engine: "claude", ...rest }));
 });
 const clickAction = (label: string) => act(async () => { buttons(label)[0].click(); });
 const changeQueueDraft = (value: string) => act(async () => {
@@ -44,47 +39,49 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const running = session({ nativeId: "live1", state: "running" });
+describe("a queued message in the docked tray", () => {
+  const actions = () => ({ onEdit: vi.fn(async () => {}), onWithdraw: vi.fn(async () => {}), onSteer: vi.fn(async () => {}), onOpenInSide: vi.fn(async () => {}), steerLabel: "取消提问并引导" });
 
-async function show(props: Partial<ComposerProps>) {
-  await act(async () => {
-    root.render(createElement(Composer, {
-      session: running,
-      onSend: async () => ({}),
-      onInterrupt: async () => ({}),
-      ...props,
-    }));
-  });
-  await flush();
-}
-
-describe("a queued message in the transcript", () => {
-  const actions = () => ({ onEdit: vi.fn(async () => {}), onWithdraw: vi.fn(async () => {}), onSteer: vi.fn(async () => {}), steerLabel: "取消提问并引导" });
-
-  it("offers the supplied steer action and pencil; withdraw is inside the editor", async () => {
+  it("offers inline steer, direct trash withdraw, and a more menu for edit / side chat / close queue", async () => {
     const props = actions();
     await showQueued(props);
     expect(container.textContent).toContain(entry().text);
-    expect(container.textContent).toContain("排队中");
-    expect(buttons("撤销排队")).toHaveLength(0);
+    expect(buttons("撤销排队")).toHaveLength(1);
     await clickAction(props.steerLabel);
     expect(props.onSteer).toHaveBeenCalledWith("e1", 3);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    expect(buttons("编辑消息")).toHaveLength(1);
+    expect(buttons("在侧边聊天中打开")).toHaveLength(1);
+    expect(buttons("关闭排队")).toHaveLength(1);
+    await clickAction("编辑消息");
     expect(queueBox().value).toBe(entry().text);
     await clickAction("撤销排队");
     expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
     expect(props.onEdit).not.toHaveBeenCalled();
   });
 
+  it("opens in side chat and closes queue via the more menu", async () => {
+    const props = actions();
+    await showQueued(props);
+    await clickAction("更多操作");
+    await clickAction("在侧边聊天中打开");
+    expect(props.onOpenInSide).toHaveBeenCalledWith(entry());
+    await clickAction("更多操作");
+    await clickAction("关闭排队");
+    expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
+  });
+
   it("discards a canceled edit and prevents saving an empty replacement", async () => {
     const props = actions();
     await showQueued(props);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     await changeQueueDraft("   ");
     expect(buttons("保存修改")[0].disabled).toBe(true);
     await clickAction("取消修改");
     expect(queueBox()).toBeNull();
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     expect(queueBox().value).toBe(entry().text);
     expect(props.onEdit).not.toHaveBeenCalled();
     expect(props.onWithdraw).not.toHaveBeenCalled();
@@ -96,7 +93,8 @@ describe("a queued message in the transcript", () => {
     await showQueued({ ...props, entry: entry({ status: "failed" }) });
     expect(container.textContent).toContain("发送失败");
     expect(buttons(props.steerLabel)).toHaveLength(0);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     await changeQueueDraft("改好的排队内容");
     await clickAction("保存修改");
     expect(container.querySelector("[role=alert]")?.textContent).toBe("保存失败");
@@ -106,26 +104,41 @@ describe("a queued message in the transcript", () => {
     expect(queueBox()).toBeNull();
   });
 
-  it.each([["claimed", "投递中"], ["uncertain", "待确认"]] as const)("marks %s entries without offering mutations", async (status, label) => {
-    await showQueued({ ...actions(), entry: entry({ status }) });
-    expect(container.textContent).toContain(label);
+  it("marks claimed entries without offering mutations", async () => {
+    await showQueued({ ...actions(), entry: entry({ status: "claimed" }) });
+    expect(container.textContent).toContain("投递中");
     expect(container.querySelector("button")).toBeNull();
   });
 
-  it("distinguishes a blocked Codex composer from an uncertain receipt", async () => {
+  it("marks uncertain entries concisely while still offering fallback withdraw", async () => {
+    const props = actions();
+    await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
+    expect(container.querySelector("output")?.textContent).toBe("待确认");
+    expect(buttons("更多操作")).toHaveLength(0);
+    expect(buttons(props.steerLabel)).toHaveLength(0);
+    expect(buttons("撤销排队")).toHaveLength(1);
+    await clickAction("撤销排队");
+    expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
+  });
+
+  it("distinguishes a blocked Codex composer from an uncertain receipt and keeps withdraw available", async () => {
     const props = { ...actions(), engine: "codex" };
     await showQueued({ ...props, entry: entry({ status: "failed", errorCode: "read_only", errorMessage: "Codex 输入框可能有草稿" }) });
     expect(container.querySelector("output")?.textContent).toBe("Codex 输入框可能有草稿");
-    expect(buttons("编辑排队消息")).toHaveLength(1);
+    expect(buttons("更多操作")).toHaveLength(1);
     await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
-    expect(container.querySelector("output")?.textContent).toBe("Codex 投递待确认，请勿重复发送");
-    expect(container.querySelector("button")).toBeNull();
+    expect(container.querySelector("output")?.textContent).toBe("待确认");
+    expect(buttons("更多操作")).toHaveLength(0);
+    expect(buttons("撤销排队")).toHaveLength(1);
+    await clickAction("撤销排队");
+    expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
   });
 
   it("keeps the draft copyable but not writable if delivery wins the edit race", async () => {
     const props = actions();
     await showQueued(props);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     await changeQueueDraft("尚未保存的修改");
     await showQueued({ ...props, entry: entry({ status: "sent", version: 4 }) });
     expect(queueBox().value).toBe("尚未保存的修改");
@@ -137,33 +150,68 @@ describe("a queued message in the transcript", () => {
     expect(queueBox()).toBeNull();
     expect(props.onEdit).not.toHaveBeenCalled();
   });
+
+  it("does not flash the stale warning while its own save updates the entry version", async () => {
+    let finishSave!: () => void;
+    const props = {
+      ...actions(),
+      onEdit: vi.fn(() => new Promise<void>((resolve) => { finishSave = resolve; })),
+    };
+    await showQueued(props);
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    await changeQueueDraft("保存中的修改");
+    await clickAction("保存修改");
+    await showQueued({ ...props, entry: entry({ text: "保存中的修改", version: 4 }) });
+    expect(container.querySelector("[role=status]")).toBeNull();
+    expect(buttons("撤销排队")).toHaveLength(1);
+    await act(async () => { finishSave(); });
+    expect(queueBox()).toBeNull();
+    expect(document.activeElement).not.toBe(buttons("更多操作")[0]);
+  });
+
+  it("restores focus to the more button only when cancelling with Escape", async () => {
+    const props = actions();
+    await showQueued(props);
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    await clickAction("取消修改");
+    expect(document.activeElement).not.toBe(buttons("更多操作")[0]);
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    await act(async () => {
+      queueBox().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(queueBox()).toBeNull();
+    expect(document.activeElement).toBe(buttons("更多操作")[0]);
+  });
+
+  it("separates markdown image references while editing and preserves them on save", async () => {
+    const props = actions();
+    const imageRef = "![image.png](/api/cli-agents/images/11111111-1111-4111-8111-111111111111)";
+    await showQueued({ ...props, entry: entry({ text: `原说明\n\n${imageRef}` }) });
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    expect(queueBox().value).toBe("原说明");
+    expect(container.textContent).toContain("image.png");
+    expect(queueBox().value).not.toContain("/api/cli-agents/images/");
+    await changeQueueDraft("新说明");
+    await clickAction("保存修改");
+    expect(props.onEdit).toHaveBeenCalledWith("e1", 3, `新说明\n\n${imageRef}`);
+  });
+
+  it("hides internal /model and /effort setup commands from visible queued bubbles", () => {
+    expect(isVisibleQueueEntry(entry({ text: "/effort xhigh" }))).toBe(false);
+    expect(isVisibleQueueEntry(entry({ text: "/model sonnet" }))).toBe(false);
+    expect(isVisibleQueueEntry(entry({ text: "  /effort high  " }))).toBe(false);
+    expect(isVisibleQueueEntry(entry({ text: "/effort xhigh\n额外说明" }))).toBe(true);
+    expect(isVisibleQueueEntry(entry({ text: "这里如果没有就不要渲染" }))).toBe(true);
+  });
 });
 
-describe("edit-and-resend", () => {
-  it("puts the words back like a plain draft and sends them at once, not into the queue", async () => {
-    const onSend = vi.fn(async (_text: string) => ({}));
-    await show({ onSend, revision: { messageId: "u9", text: "原来的问题" } });
-    expect(area().value).toBe("原来的问题");
-    // no banner, no cancel button, no queue/steer choice for a resend
-    expect(container.querySelector(".na-revising")).toBeNull();
-    expect(buttons("取消编辑重发")).toHaveLength(0);
-    expect(container.querySelector("[role=radiogroup]")).toBeNull();
-    await act(async () => { sendButton().click(); });
-    expect(onSend).toHaveBeenCalledWith("原来的问题");
-  });
-
-  it("emptying the box drops the edit", async () => {
-    const onCancelRevision = vi.fn();
-    await show({ onCancelRevision, revision: { messageId: "u9", text: "原来的问题" } });
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area(), "");
-      area().dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    expect(onCancelRevision).toHaveBeenCalled();
-  });
-
-  it("restores clean text plus image/file attachments when editing a recorded message and resends them", async () => {
-    const onSend = vi.fn(async (_text: string) => ({}));
+describe("regenerating a sent message", () => {
+  it("preserves the original attachment references independently of the composer", async () => {
+    const regenerate = vi.fn(async () => {});
     const raw = [
       "请看这个报错截图",
       "![screenshot.png](/api/cli-agents/images/11111111-1111-4111-8111-111111111111)",
@@ -173,33 +221,35 @@ describe("edit-and-resend", () => {
     expect(extracted.body).toBe("请看这个报错截图");
     expect(extracted.attachments).toHaveLength(2);
 
-    await show({ onSend, revision: { messageId: "u10", text: raw } });
-    expect(area().value).toBe("请看这个报错截图");
-    expect(buttons("查看图片 screenshot.png")).toHaveLength(1);
+    await act(async () => root.render(createElement(RegenerationEditor, { id: "u10", text: raw, current: true, regenerate, close: vi.fn() })));
+    expect(container.querySelector("textarea")?.value).toBe(extracted.body);
     expect(container.textContent).toContain("notes.txt");
-
-    await act(async () => { sendButton().click(); });
-    expect(onSend).toHaveBeenCalledTimes(1);
-    const sentText = String(onSend.mock.calls[0]?.[0] ?? "");
-    expect(sentText).toContain("请看这个报错截图");
-    expect(sentText).toContain("/api/cli-agents/images/11111111-1111-4111-8111-111111111111");
-    expect(sentText).toContain("附件：notes.txt\n/tmp/notes.txt");
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    expect(container.textContent).not.toMatch(/中断当前回复|保留原对话记录/);
+    await clickAction("重新生成");
+    expect(regenerate).toHaveBeenCalledExactlyOnceWith("u10", raw, expect.any(String));
   });
 
-  it("allows editing the latest user message while active or within 20s even after assistant output begins", () => {
-    expect(EDIT_WINDOW_MS).toBe(20_000);
-    const blocks = [
-      { kind: "user" as const, id: "u1", item: { kind: "user" as const, id: "u1", ts: 1000, text: "older" } },
-      { kind: "user" as const, id: "u2", item: { kind: "user" as const, id: "u2", ts: 50_000, text: "latest" } },
-      { kind: "assistant" as const, id: "a1", item: { kind: "assistant" as const, id: "a1", ts: 52_000, text: "working..." } },
-    ];
-    // Active turn stays editable even past 20s and after assistant output started.
-    expect([...editableMessages(blocks, 90_000, true).ids]).toEqual(["u2"]);
-    // Idle within 20s is still editable with expiry timer.
-    const within = editableMessages(blocks, 65_000, false);
-    expect([...within.ids]).toEqual(["u2"]);
-    expect(within.next).toBe(70_000);
-    // Idle past 20s is no longer editable.
-    expect([...editableMessages(blocks, 70_001, false).ids]).toEqual([]);
+  it("keeps a draft copyable but never revives it when another turn starts", async () => {
+    const regenerate = vi.fn(async () => {});
+    const render = (active: boolean, online = true) => act(async () => root.render(createElement(RegenerationEditor, {
+      id: "u10", text: "原文", current: active, regenerate: active && online ? regenerate : undefined, close: vi.fn(),
+    })));
+    await render(true);
+    const box = container.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, "改好的草稿");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await render(true, false);
+    expect(buttons("重新生成")[0].disabled).toBe(true);
+    await render(true);
+    expect(buttons("重新生成")[0].disabled).toBe(false);
+    await render(false);
+    await render(true);
+    expect(box.value).toBe("改好的草稿");
+    expect(buttons("复制草稿")).toHaveLength(1);
+    expect(buttons("重新生成")[0].disabled).toBe(true);
+    expect(regenerate).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,5 @@
 import { userErrorText } from "../lib/http-errors";
+import { Select } from "./ui";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, MessagesSquare, UsersRound } from "lucide-react";
 import { FeishuAvatar, FeishuProfileStatus, FeishuStatus } from "./FeishuCard";
@@ -271,7 +272,7 @@ export function FeishuAppDetail({ app, bots, cache, refresh }: { app: FeishuAppV
   const [receiver, setReceiver] = useState<string | null>(null);
   const receiverEditor = useId();
   const receiverButton = useRef<HTMLButtonElement>(null);
-  const receiverSelect = useRef<HTMLSelectElement>(null);
+  const receiverSelect = useRef<HTMLButtonElement>(null);
   const restoreReceiverFocus = useRef(false);
   const editingReceiver = receiver !== null;
   useEffect(() => {
@@ -354,10 +355,11 @@ export function FeishuAppDetail({ app, bots, cache, refresh }: { app: FeishuAppV
           void act("receiver", () => api("feishu/receiver", { id: app.id, version: app.version, botId: receiver }))
             .then(saved => { if (saved) closeReceiverEditor(); });
         }}>
-          <select ref={receiverSelect} aria-label="选择接收助手" value={receiver} disabled={!!busy} onChange={event => setReceiver(event.target.value)}>
-            {!bots.some(bot => bot.id === receiver) && <option value={receiver} disabled>请选择助手</option>}
-            {bots.map(bot => <option key={String(bot.id)} value={String(bot.id)}>{String(bot.name)}</option>)}
-          </select>
+          <Select ref={receiverSelect} aria-label="选择接收助手" value={receiver} disabled={!!busy} onChange={setReceiver}
+            options={[
+              ...(!bots.some(bot => bot.id === receiver) ? [{ value: receiver, label: "请选择助手", disabled: true }] : []),
+              ...bots.map(bot => ({ value: String(bot.id), label: String(bot.name) })),
+            ]}/>
           <div className="actions">
             <button type="button" disabled={!!busy} onClick={() => { setActionError(""); closeReceiverEditor(); }}>取消</button>
             <button type="submit" className="primary" disabled={!!busy || !receiver || receiver === app.botId}>{busy === "receiver" ? "保存中…" : "保存"}</button>

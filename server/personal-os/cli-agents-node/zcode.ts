@@ -11,9 +11,10 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { resolveCli } from "./launch.ts";
+import { cacheHitRate } from "./context-usage.ts";
 import {
   CLI_LIMITS,
   ITEM_TEXT_MAX,
@@ -184,6 +185,7 @@ export class ZcodeDb {
   private db: DatabaseSync | null = null;
   private openedAt = 0;
   private hasTaskType: boolean | null = null;
+  private readonly lastRequests = new Map<string, { messageId: string; context: CliContextUsage }>();
   private readonly options: ZcodeScannerOptions;
 
   constructor(
@@ -233,6 +235,7 @@ export class ZcodeDb {
     }
     this.db = null;
     this.hasTaskType = null;
+    this.lastRequests.clear();
   }
 
   private sessionHasTaskType(db: DatabaseSync): boolean {
@@ -442,6 +445,10 @@ export class ZcodeDb {
         if (filtered.length >= MAX_SESSIONS) break;
       }
       this.attachMetadata(db, filtered);
+      if (this.lastRequests.size > filtered.length) {
+        const ids = new Set(filtered.map(row => row.id));
+        for (const id of this.lastRequests.keys()) if (!ids.has(id)) this.lastRequests.delete(id);
+      }
       return filtered;
     } catch {
       return [];
@@ -514,33 +521,74 @@ export class ZcodeDb {
     return found;
   }
 
-  /** Reads latest assistant model & token usage for the scanned sessions in one cheap pass. */
-  private attachMetadata(db: DatabaseSync, rows: ZcodeSessionRow[]): void {
+  latestContext(id: string): CliContextUsage | undefined {
+    const db = this.open();
+    const row: Pick<ZcodeSessionRow, "id" | "context"> = { id };
+    if (db) this.attachMetadata(db, [row]);
+    return row.context;
+  }
+
+  private attachMetadata(db: DatabaseSync, rows: Pick<ZcodeSessionRow, "id" | "model" | "context">[]): void {
     if (!rows.length) return;
+    let usage: StatementSync | undefined;
     try {
-      const stmt = db.prepare(
-        `SELECT data FROM message WHERE session_id=? ORDER BY sequence DESC LIMIT 12`,
-      );
+      // The message and its request counters can commit in either order. Only the
+      // matching request measures the window. All main prompts contribute to cache hits.
+      usage = db.prepare(`WITH requests AS (
+        SELECT assistant_message_id=? AS matched, query_source='main_turn' AND status='completed' AS main,
+               input_tokens, output_tokens, cache_read_input_tokens,
+               input_tokens>0 AND cache_read_input_tokens BETWEEN 0 AND input_tokens AS has_cache
+        FROM model_usage WHERE session_id=?
+      ) SELECT MAX(main) FILTER (WHERE matched) AS completed,
+               MAX(input_tokens + output_tokens) FILTER (WHERE matched AND main) AS used,
+               SUM(cache_read_input_tokens) FILTER (WHERE main AND has_cache) AS hits,
+               SUM(input_tokens) FILTER (WHERE main AND has_cache) AS inputs FROM requests`);
+    } catch { /* Older CLI versions only persist per-message counters. */ }
+    try {
+      const stmt = db.prepare("SELECT id, data FROM message WHERE session_id=? ORDER BY sequence DESC LIMIT 64");
       for (const row of rows) {
-        const messages = stmt.all(row.id) as Array<Rec>;
-        for (const msg of messages) {
+        for (const msg of stmt.iterate(row.id)) {
           const data = isRec(msg.data) ? msg.data : safeJson(msg.data);
-          if (!data || data.role !== "assistant") continue;
+          if (!data) continue;
+          const kind = isRec(data.semantics) ? data.semantics.kind : undefined;
+          // Until the first post-compaction request lands, the previous window is obsolete.
+          if (kind === "compact_summary" || (data.role === "user" && !kind && isRec(data.summary))) break;
+          if (data.role !== "assistant" || (kind && kind !== "assistant_response") || data.error) continue;
           const providerId = typeof data.providerId === "string" ? data.providerId.trim() : "";
           const modelId = typeof data.modelId === "string" ? data.modelId.trim() : "";
-          if (modelId && !row.model) {
-            row.model = clipUnits(providerId ? `${providerId}/${modelId}` : modelId, CLI_LIMITS.model);
+          if (modelId) {
+            const model = clipUnits(providerId ? `${providerId}/${modelId}` : modelId, CLI_LIMITS.model);
+            if (row.model && row.model !== model) break;
+            row.model = model;
           }
-          if (!row.context && isRec(data.tokens)) {
-            const total = Number(data.tokens.total);
-            if (Number.isFinite(total) && total > 0) row.context = { used: Math.trunc(total) };
-          }
-          if (row.model && row.context) break;
+          row.context = this.requestContext(usage, row.id, String(msg.id), data.tokens);
+          if (row.context) break;
         }
       }
     } catch {
       // metadata is best-effort
     }
+  }
+
+  private requestContext(usage: StatementSync | undefined, id: string, messageId: string, tokens: unknown): CliContextUsage | undefined {
+    const prior = this.lastRequests.get(id);
+    if (prior?.messageId === messageId) return prior.context;
+    let counts: Rec | undefined;
+    try {
+      counts = usage?.get(messageId, id);
+    } catch { /* The message counters remain usable if aggregation fails. */ }
+    if (counts?.completed === 0) return undefined;
+    const { total, input, output, cache } = isRec(tokens) ? tokens : {};
+    const used = typeof counts?.used === "number" && counts.used > 0 ? counts.used
+      : typeof total === "number" && total > 0 ? total
+      : typeof input === "number" && input > 0 && typeof output === "number" && output >= 0 ? input + output : 0;
+    if (!Number.isSafeInteger(used) || used <= 0) return undefined;
+    const context: CliContextUsage = { used };
+    const sessionRate = counts?.completed === 1 ? cacheHitRate(counts.hits, counts.inputs) : undefined;
+    const rate = sessionRate ?? cacheHitRate(isRec(cache) ? cache.read : undefined, input);
+    if (rate !== undefined) context.cacheHitRate = rate;
+    if (sessionRate !== undefined) this.lastRequests.set(id, { messageId, context });
+    return context;
   }
 
   /** Last persisted `message.sequence` for `sessionId`, or -1 when none exist. */
@@ -933,6 +981,7 @@ export class ZcodeScanner {
           title: row.title,
           state,
           liveIn: row.opened ? "desktop" : undefined,
+          ...(row.timeCreated > 0 ? { createdAt: row.timeCreated } : {}),
           lastActivityAt: row.timeUpdated,
           transcript: "",
         };
@@ -1026,6 +1075,44 @@ function personalProviderConfig(homedir: string, env: NodeJS.ProcessEnv): string
   return personalProviderConfigPath(homedir, env);
 }
 
+/** Picks the newest ZCode runtime-refreshed `zcode-builtin.json` under `~/.zcode/v2/runtime/provider` (e.g. `3.16.3`),
+ * falling back to the app bundle's copy when absent. */
+function resolveBuiltinProviderConfig(bundled: string, homedir: string, env: NodeJS.ProcessEnv): string | null {
+  const explicit = env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
+  if (explicit && existsSync(explicit)) return explicit;
+  const runtimeRoot = path.join(path.dirname(personalProviderConfig(homedir, env)), "runtime", "provider");
+  let bestPath: string | null = null;
+  let bestMtime = -1;
+  const walk = (dir: string, depth: number) => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (depth === 0 && name === "bundled") continue;
+      const full = path.join(dir, name);
+      if (name === "zcode-builtin.json") {
+        try {
+          const st = statSync(full);
+          if (st.isFile() && st.mtimeMs > bestMtime) {
+            bestMtime = st.mtimeMs;
+            bestPath = full;
+          }
+        } catch {
+          // ignore transient file
+        }
+        continue;
+      }
+      if (depth < 3) walk(full, depth + 1);
+    }
+  };
+  walk(runtimeRoot, 0);
+  if (bestPath) return bestPath;
+  return existsSync(bundled) ? bundled : null;
+}
+
 function desktopBundleSpec(
   resourcesDir: string,
   executableCandidate: string | null,
@@ -1035,14 +1122,19 @@ function desktopBundleSpec(
 ): ZcodeLaunchSpec | null {
   const entry = path.join(resourcesDir, "glm", "zcode.cjs");
   if (!existsSync(entry)) return null;
-  const builtin = path.join(resourcesDir, "config", "provider", "zcode-builtin.json");
+  const bundled = path.join(resourcesDir, "config", "provider", "zcode-builtin.json");
+  const builtin = resolveBuiltinProviderConfig(bundled, homedir, env);
   const asarModules = path.join(resourcesDir, "app.asar", "node_modules");
   const command = executableCandidate && existsSync(executableCandidate) ? executableCandidate : process.execPath;
   const launchEnv: Record<string, string> = {
     ELECTRON_RUN_AS_NODE: "1",
-    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env),
   };
-  if (existsSync(builtin)) launchEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtin;
+  // zcode.cjs requires builtin and personal provider config paths to be provided together (or both omitted).
+  if (builtin) {
+    launchEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtin;
+    launchEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = personalProviderConfig(homedir, env);
+    if (existsSync(bundled)) launchEnv.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE = bundled;
+  }
   if (existsSync(asarModules)) {
     launchEnv.NODE_PATH = env.NODE_PATH ? `${asarModules}${path.delimiter}${env.NODE_PATH}` : asarModules;
   }
@@ -1099,7 +1191,9 @@ export async function resolveZcodeLaunch(options: {
       argsPrefix: isScript ? [override] : [],
       env: {
         ...(isScript ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-        ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env),
+        ...(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim()
+          ? { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env) }
+          : {}),
       },
       version: null,
     };
@@ -1120,7 +1214,9 @@ export async function resolveZcodeLaunch(options: {
       argsPrefix: isScript ? [cli] : [],
       env: {
         ...(isScript ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-        ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env),
+        ...(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim()
+          ? { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env) }
+          : {}),
       },
       version: null,
     };
@@ -1152,9 +1248,13 @@ export async function resolveZcodeLaunch(options: {
     }
   } else if (!found && platform === "darwin") {
     for (const app of ["/Applications/ZCode.app", path.join(homedir, "Applications", "ZCode.app")]) {
+      // Prefer ZCode Helper (LSUIElement=1) over Contents/MacOS/ZCode so background app-server / skills
+      // spawns do not add repeated ZCode icons to the macOS Dock.
+      const helper = path.join(app, "Contents", "Frameworks", "ZCode Helper.app", "Contents", "MacOS", "ZCode Helper");
+      const executable = existsSync(helper) ? helper : path.join(app, "Contents", "MacOS", "ZCode");
       const spec = desktopBundleSpec(
         path.join(app, "Contents", "Resources"),
-        path.join(app, "Contents", "MacOS", "ZCode"),
+        executable,
         homedir,
         env,
         null,

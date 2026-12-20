@@ -84,7 +84,8 @@ const flush = () => act(async () => { await new Promise((resolve) => setTimeout(
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
 const button = (label: string) => [...container.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label || entry.getAttribute("aria-label") === label) ?? null;
 const push = (message: unknown) => act(async () => { socket.push(message); });
-const submit = (form: Element) => act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+/** A single choice shows its pick for a moment before the next question comes in. */
+const advance = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 480)); });
 
 interface Rows { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; requests?: CliRequestView[] }
 
@@ -102,6 +103,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   localStorage.clear();
+  localStorage.setItem("nexagent.timeSort", "0");
   for (const mock of Object.values(fixture)) mock.mockReset();
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.answerRequest.mockResolvedValue({ outcome: "answered" });
@@ -128,7 +130,7 @@ describe("request cards in the workspace", () => {
     expect(card.textContent).toContain("rm -rf build");
     expect(card.getAttribute("data-state")).toBe("pending");
     expect([...card.querySelectorAll(".conversation-action")].map((button) => [button.textContent, button.getAttribute("data-tone")]))
-      .toEqual([["拒绝", "dark"], ["允许", "light"]]);
+      .toEqual([["先聊两句", "dark"], ["拒绝", "dark"], ["允许", "light"]]);
     expect(container.querySelector(".na-workspace-status")).toBeNull();
     expect(container.querySelector('.cli-pane-head [data-tone="waiting"]')).toBeNull();
     expect(container.querySelector('.cli-list [aria-current="true"] .cli-waiting-tag')?.textContent).toBe("等你处理");
@@ -159,7 +161,7 @@ describe("request cards in the workspace", () => {
     expect(cards[0].textContent).toContain("Edit");
     expect(cards[0].textContent).toContain("a.ts");
     expect(cards[0].querySelector(".na-island-queue-badge")).toBeNull();
-    expect([...cards[0].querySelectorAll(".conversation-action")].map((b) => b.textContent)).toEqual(["拒绝", "允许"]);
+    expect([...cards[0].querySelectorAll(".conversation-action")].map((b) => b.textContent)).toEqual(["先聊两句", "拒绝", "允许"]);
   });
 
   it("replaces the pending list of a session without touching the others", async () => {
@@ -228,6 +230,44 @@ describe("request cards in the workspace", () => {
     expect(container.querySelector(".cli-request-detail")).toBeNull();
   });
 
+  it("discusses a permission without offering skip or a shortcut, then focuses the composer", async () => {
+    await open();
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "p", always: true })] });
+    expect(button("跳过")).toBeNull();
+    expect(button("先聊两句")?.hasAttribute("data-key")).toBe(false);
+    expect(button("本会话总是允许")?.hasAttribute("data-key")).toBe(false);
+    expect(button("允许")?.getAttribute("data-key")).toBe("↩");
+    await click(button("先聊两句"));
+    await flush();
+    expect(fixture.answerRequest).toHaveBeenCalledWith("p", "discuss", undefined, undefined);
+    expect(document.activeElement).toBe(container.querySelector(".cli-composer textarea"));
+  });
+
+  it.each(["discuss", "skip"])("discards partial choices on %s without confirming a question", async decision => {
+    await open();
+    await push({ type: "requests", key: KEY, requests: [questionRequest({ id: "q" })] });
+    await click(container.querySelector(".cli-request input"));
+    expect(button("先聊两句")).not.toBeNull();
+    expect(button("跳过")?.hasAttribute("data-key")).toBe(false);
+    await click(button(decision === "skip" ? "跳过" : "先聊两句"));
+    await flush();
+    expect(fixture.answerRequest).toHaveBeenCalledWith("q", decision, undefined, undefined);
+    expect(container.querySelector(".cli-request")?.getAttribute("data-state")).toBe("answered");
+    expect(button("跳过")).toBeNull();
+    if (decision === "discuss") expect(document.activeElement).toBe(container.querySelector(".cli-composer textarea"));
+  });
+
+  it("keeps Escape for minimizing and Enter for allowing once", async () => {
+    await open();
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "p", always: true })] });
+    const key = (name: string) => act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true })); });
+    await key("Escape");
+    expect(fixture.answerRequest).not.toHaveBeenCalled();
+    await click(container.querySelector(".na-request-minimized-pill"));
+    await key("Enter");
+    expect(fixture.answerRequest).toHaveBeenCalledWith("p", "allow", undefined, undefined);
+  });
+
   it("answers deny", async () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
@@ -250,19 +290,23 @@ describe("request cards in the workspace", () => {
   it("steps through multi-question cards one at a time, auto-advances on single choice, and lets the user go back", async () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [questionRequest({ id: "q1" })] });
-    // Step 1 of 2: only the first question is rendered; "下一题" is disabled until chosen
+    // Step 1 of 2: only the first question is live; moving on waits for an answer
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
     expect(container.querySelector(".na-island-q-text")?.textContent).toBe("用哪个框架？");
-    expect(button("上一题")).toBeNull();
+    expect(button("上一题")!.hasAttribute("disabled")).toBe(true);
     expect(button("提交")).toBeNull();
     expect(button("下一题")!.hasAttribute("disabled")).toBe(true);
+    expect(button("继续")!.hasAttribute("disabled")).toBe(true);
 
-    // Picking a single-choice preset auto-advances to Step 2 of 2
+    // Picking a single-choice preset shows the pick, then advances to Step 2 of 2
     const step1Inputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
     await click(step1Inputs[1]); // Vue
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
+    expect(step1Inputs[1].checked).toBe(true);
+    await advance();
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
     expect(container.querySelector(".na-island-q-text")?.textContent).toBe("要哪些功能？");
-    expect(button("上一题")).not.toBeNull();
+    expect(button("上一题")!.hasAttribute("disabled")).toBe(false);
     expect(button("提交")!.hasAttribute("disabled")).toBe(true);
 
     // Going back preserves the previous answer and changing it auto-advances again
@@ -271,6 +315,7 @@ describe("request cards in the workspace", () => {
     const backInputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
     expect(backInputs[1].checked).toBe(true);
     await click(backInputs[0]); // React -> auto-advances back to step 2
+    await advance();
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
 
     // Step 2 is multi-select: select both checkboxes and submit
@@ -300,14 +345,15 @@ describe("request cards in the workspace", () => {
         }),
       ],
     });
-    expect(container.querySelector(".na-island-other-trigger")).toBeNull();
+    expect(container.querySelector(".na-island-other-input")).toBeNull();
     await click(container.querySelectorAll<HTMLInputElement>(".cli-request input")[0]);
-    // Step 2: optional 0-option question shows direct text input and "跳过"
+    await advance();
+    // The primary action skips just this optional step. "跳过" dismisses the entire request.
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 3");
-    expect(container.querySelector(".na-island-other-trigger")).toBeNull();
     expect(container.querySelector<HTMLInputElement>(".na-island-other-input")).not.toBeNull();
-    expect(button("跳过")!.hasAttribute("disabled")).toBe(false);
-    await click(button("跳过"));
+    expect(button("跳过本题")!.hasAttribute("disabled")).toBe(false);
+    await click(button("跳过本题"));
+    expect(fixture.answerRequest).not.toHaveBeenCalled();
     // Step 3: required 0-option question
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("3 / 3");
     expect(button("提交")!.hasAttribute("disabled")).toBe(true);
@@ -322,7 +368,7 @@ describe("request cards in the workspace", () => {
     expect(fixture.answerRequest).toHaveBeenCalledWith("q-strict", "allow", { "严格单选？": "是", "必填文本？": "完成" }, undefined);
   });
 
-  it("supports custom '其他' input for single-choice and multi-choice questions", async () => {
+  it("takes a typed answer from the last row of a single-choice question", async () => {
     await open();
     await push({
       type: "requests",
@@ -343,20 +389,79 @@ describe("request cards in the workspace", () => {
         }),
       ],
     });
-    const otherButton = container.querySelector(".na-island-other-trigger")!;
-    await click(otherButton);
     expect(button("提交")!.hasAttribute("disabled")).toBe(true);
+    const radios = [...container.querySelectorAll<HTMLInputElement>('.cli-request input[type="radio"]')];
+    await click(radios[0]); // React, then typing replaces it
     const customInput = container.querySelector<HTMLInputElement>(".na-island-other-input")!;
     expect(customInput).not.toBeNull();
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(customInput, "SolidJS");
       customInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    expect(radios[0].checked).toBe(false);
     expect(button("提交")!.hasAttribute("disabled")).toBe(false);
     await click(button("提交"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("q-other", "allow", { "用哪个框架？": "SolidJS" }, undefined);
     expect(container.querySelector(".cli-request.is-resolved")?.getAttribute("data-state")).toBe("answered");
+  });
+
+  it("opens pending questions in a modal, puts '详情' outside long options, and preserves state across minimize/expand", async () => {
+    const longOption = "全端统一：手机端在页面最底部显示三 Tab；桌面端把三 Tab 放在左侧栏并支持收起与展开";
+    await open();
+    await push({
+      type: "requests",
+      key: KEY,
+      requests: [
+        questionRequest({
+          id: "q-modal",
+          questions: [
+            {
+              question: "桌面端布局希望怎么处理？",
+              options: [{ label: longOption }, { label: "保持不变" }],
+            },
+          ],
+        }),
+      ],
+    });
+    expect(container.querySelector(".na-request-modal-overlay")).not.toBeNull();
+    const detailBtn = container.querySelector<HTMLButtonElement>(".na-island-detail-btn");
+    expect(detailBtn).not.toBeNull();
+    // Detail button sits outside the selectable option label.
+    expect(detailBtn!.closest(".na-island-opt")).toBeNull();
+
+    await click(detailBtn);
+    const detailOverlay = container.querySelector(".na-request-detail-overlay")!;
+    expect(detailOverlay).not.toBeNull();
+    expect(detailOverlay.textContent).toContain(longOption);
+    // Single close button in detail header.
+    expect(detailOverlay.querySelectorAll('button[aria-label^="关闭"]')).toHaveLength(1);
+
+    await click(button("选择此项"));
+    expect(container.querySelector(".na-request-detail-overlay")).toBeNull();
+    expect(container.querySelector<HTMLInputElement>(".cli-request input")!.checked).toBe(true);
+
+    // Minimize modal to pill, then expand again: chosen option stays selected.
+    await click(button("收起"));
+    expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
+    const pill = container.querySelector<HTMLButtonElement>(".na-request-minimized-pill")!;
+    expect(pill).not.toBeNull();
+    await click(pill);
+    expect(container.querySelector(".na-request-modal-overlay")).not.toBeNull();
+    expect(container.querySelector<HTMLInputElement>(".cli-request input")!.checked).toBe(true);
+  });
+
+  it("offsets the request modal overlay below the pane header so the mobile back button stays clickable (U5)", async () => {
+    await open();
+    const head = container.querySelector<HTMLElement>("section.cli-pane > .cli-pane-head")!;
+    vi.spyOn(head, "getBoundingClientRect").mockReturnValue({
+      top: 0, left: 0, right: 390, bottom: 58, width: 390, height: 58, x: 0, y: 0, toJSON: () => ({}),
+    });
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "p-top-offset" })] });
+    const overlay = container.querySelector<HTMLElement>(".na-request-modal-overlay")!;
+    expect(overlay).not.toBeNull();
+    expect(overlay.style.getPropertyValue("--na-request-overlay-top")).toBe("58px");
+    expect(head.querySelector(".cli-back")).not.toBeNull();
   });
 
   it("expires a card whose time ran out", async () => {
@@ -420,32 +525,12 @@ describe("request notifications", () => {
   });
 });
 
-describe("hand over to an assistant", () => {
+describe("session reply actions", () => {
   const bots = [{ id: "bot1", name: "财务" }, { id: "bot2", name: "日常" }];
 
-  it("offers it only when assistants and a way to open the topic are known", async () => {
-    await open();
+  it("omits the 交给助手 button from the header even when assistants exist", async () => {
+    await open(undefined, { bots });
     expect(button("交给助手")).toBeNull();
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await open(undefined, { bots, onOpenTopic: () => {} });
-    expect(button("交给助手")).not.toBeNull();
-  });
-
-  it("forks to the chosen assistant and opens its new topic", async () => {
-    fixture.forkSession.mockResolvedValue({ botId: "bot2", conversationId: "conv9" });
-    const onOpenTopic = vi.fn();
-    localStorage.setItem("nexbot.selectedAgent", "bot1");
-    await open(undefined, { bots, onOpenTopic });
-    await click(button("交给助手"));
-    const dialog = container.querySelector("[role=dialog][aria-label=交给助手]")!;
-    expect(dialog.querySelector("[aria-pressed=true]")?.textContent).toBe("财务");
-    await click([...dialog.querySelectorAll("button")].find((entry) => entry.textContent === "日常") ?? null);
-    await submit(dialog);
-    await flush();
-    expect(fixture.forkSession).toHaveBeenCalledWith(KEY, "bot2");
-    expect(onOpenTopic).toHaveBeenCalledWith("bot2", "conv9");
-    expect(container.querySelector("[role=dialog]")).toBeNull();
   });
 
   it("copies and forks a CLI session from the selected conclusion, with no actions on interim replies", async () => {
@@ -458,10 +543,9 @@ describe("hand over to an assistant", () => {
     ] });
     fixture.branchSession.mockResolvedValue({ id: "wb-fork-1", version: 1 });
     fixture.startSession.mockResolvedValue({ key: "dev1:claude:s2" });
-    const onOpenTopic = vi.fn();
     const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     try {
-      await open(undefined, { bots, onOpenTopic });
+      await open(undefined, { bots });
       expect(container.textContent).not.toContain("Working on the task");
       const [first, last] = container.querySelectorAll('[data-testid="cli-assistant"]');
       await click(first.querySelector('button[aria-label="执行详情"]'));
@@ -480,7 +564,6 @@ describe("hand over to an assistant", () => {
       expect(fixture.branchSession).toHaveBeenCalledWith(KEY, "", expect.any(String));
       expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", "D:\\work\\alpha", { parentId: "wb-fork-1", forkFrom: KEY });
       expect(fixture.forkSession).not.toHaveBeenCalled();
-      expect(onOpenTopic).not.toHaveBeenCalled();
     } finally {
       write.mockRestore();
     }
@@ -522,17 +605,40 @@ describe("hand over to an assistant", () => {
     }
   });
 
-  it("keeps the dialog open with Core's text when the fork fails", async () => {
-    fixture.forkSession.mockRejectedValueOnce(new CliApiError("x", "device_offline", 502));
-    const onOpenTopic = vi.fn();
-    await open(undefined, { bots, onOpenTopic });
-    await click(button("交给助手"));
-    const dialog = container.querySelector("[role=dialog]")!;
-    await submit(dialog);
+  it("shows the selection menu when a selection spans a clickable filename without opening the file", async () => {
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [
+      { id: "a1", kind: "assistant", ts: 1, text: "已修改 `src/app.ts` 文件" },
+    ] });
+    await open();
     await flush();
-    expect(onOpenTopic).not.toHaveBeenCalled();
-    expect(dialog.querySelector("[role=alert]")?.textContent).toContain("电脑离线");
-    expect(dialog.querySelector("button[type=submit]")!.hasAttribute("disabled")).toBe(false);
+    const paragraph = container.querySelector('[data-testid="cli-assistant"] p')!;
+    const fileRef = paragraph.querySelector<HTMLElement>(".file-ref")!;
+    expect(fileRef).not.toBeNull();
+    expect(fileRef.tagName).toBe("SPAN");
+    expect(fileRef.getAttribute("role")).toBe("link");
+
+    const selection = window.getSelection()!;
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    const menu = () => document.querySelector(".na-note-editor");
+    try {
+      await act(async () => {
+        const range = document.createRange();
+        range.selectNodeContents(paragraph);
+        range.getBoundingClientRect = () => new DOMRect(10, 20, 140, 18);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        fileRef.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+        fileRef.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(menu()?.textContent).toContain("添加注释");
+      expect(container.querySelector(".na-file")).toBeNull();
+      await click([...menu()!.querySelectorAll("button")].find(button => button.textContent === "复制") ?? null);
+      expect(write).toHaveBeenCalledWith("已修改 src/app.ts 文件");
+      expect(menu()).toBeNull();
+    } finally {
+      selection.removeAllRanges();
+      write.mockRestore();
+    }
   });
 });
 

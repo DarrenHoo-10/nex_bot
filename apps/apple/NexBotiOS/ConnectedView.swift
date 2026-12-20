@@ -1,53 +1,90 @@
 import SwiftUI
 import NexClientKit
 
-/// The connected app: contacts list at the root, everything else pushed. No tab bar, as in the web UI.
+/// The connected app: three top-level tabs (Bot / Agent / 我的) at the root, detail views pushed on top.
 struct ConnectedView: View {
     let model: AppModel
     let workspace: WorkspaceStore
-    @State private var nav = Navigation()
+
+    var body: some View {
+        ConnectedWorkspace(model: model, workspace: workspace)
+            .id(ObjectIdentifier(workspace))
+    }
+}
+
+private struct ConnectedWorkspace: View {
+    let model: AppModel
+    let workspace: WorkspaceStore
+    @State private var nav: Navigation
     @State private var preferences = ContactPreferences()
     @State private var updater = IOSAppUpdater()
     @State private var update: ClientUpdateOffer?
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("nexbot.skippedUpdate") private var skipped = ""
+    @AppStorage("nexbot.liveActivity") private var liveActivity = true
     @State private var agents: CliAgentsModel
+    @State private var activityReady = false
     @Environment(\.openURL) private var openURL
 
     init(model: AppModel, workspace: WorkspaceStore) {
         self.model = model
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope })
+        _agents = State(initialValue: agents)
+        _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))
     }
 
     private var chatVisible: Bool {
         if case .file? = nav.path.last { return false }
-        return !nav.agentMode && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
+        return nav.rootTab == .bot && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
+    }
+
+    private func openGeneralSettings() {
+        if !nav.regularWidth && nav.rootTab == .agent {
+            nav.rootTab = .me
+        }
+        nav.openSettings(.general, direct: true)
     }
 
     var body: some View {
         lifecycleBoundContacts
+            .background {
+                if activityReady && model.workspace === workspace {
+                    AgentActivityObserver(workspace: workspace, agents: agents, session: model.credential?.sessionId)
+                }
+            }
             .environment(workspace)
             .environment(nav)
             .environment(preferences)
             .environment(updater)
             .modifier(DailyTodoPresentation(workspace: workspace) { id in
-                nav.agentMode = false
+                nav.rootTab = .bot
                 nav.selectedTodo = id
                 nav.push(.todos)
             })
-            .sheet(isPresented: $nav.showMenu) {
-                AccountMenu(model: model, nav: nav)
-                    .environment(workspace)
-                    .environment(nav)
-                    .environment(preferences)
+            .modifier(CompanionsUndoToastModifier {
+                openGeneralSettings()
+            })
+            .onReceive(NotificationCenter.default.publisher(for: .nexOpenGeneralSettings)) { _ in
+                openGeneralSettings()
             }
             // iOS cannot install itself: tell the person once per version and link the installer.
             .task(id: scenePhase) { await pollUpdates() }
-            .alert("新版本 \(update?.version ?? "") 可用", isPresented: Binding(get: { update != nil }, set: { if !$0 { update = nil } })) {
-                Button("下载") { if let url = update?.url { openURL(url) }; update = nil }
-                Button("稍后", role: .cancel) { skipped = update?.version ?? ""; update = nil }
-            }
+            .iosToneConfirmSheet(
+                // Swiping the sheet away counts as 稍后: this version is not offered again.
+                isPresented: Binding(get: { update != nil }, set: { if !$0 { if let version = update?.version { skipped = version }; update = nil } }),
+                title: "新版本 \(update?.version ?? "") 可用",
+                confirmTitle: "下载",
+                cancelTitle: "稍后",
+                onCancel: {
+                    skipped = update?.version ?? ""
+                    update = nil
+                },
+                onConfirm: {
+                    if let url = update?.url { openURL(url) }
+                    update = nil
+                }
+            )
         #if DEBUG
             .task { await DebugHooks.runCommands(model: model, workspace: workspace, nav: nav) }
         #endif
@@ -57,49 +94,64 @@ struct ConnectedView: View {
         sceneBoundContacts
             .onChange(of: model.credential?.token, initial: false, handleTokenChange)
             .onAppear(perform: configureLifecycle)
-            .onDisappear { if model.workspace !== workspace { agents.stop() } }
+            .onChange(of: workspace.state?.sync.bootId) { _, _ in syncPush() }
+            .onDisappear {
+                if model.workspace !== workspace {
+                    agents.stop()
+                    if AgentNotifier.shared.connectedWorkspace === workspace {
+                        RemoteNotifications.shared.stop()
+                        AgentActivity.shared.stop()
+                        AgentNotifier.shared.disconnect()
+                    }
+                }
+            }
     }
 
     private var sceneBoundContacts: some View {
         agentStreamBoundContacts
             .onChange(of: scenePhase, initial: false, handleScenePhaseChange)
             .onChange(of: agents.notificationsOn, initial: false, handleNotificationsChange)
+            .onChange(of: liveActivity, initial: false, handleLiveActivityChange)
     }
 
     private var agentStreamBoundContacts: some View {
         workspaceBoundContacts
-            .onChange(of: nav.agentMode, initial: false, handleNavAgentModeChange)
-            .onChange(of: nav.path, initial: false, handleNavPathChange)
+            .onChange(of: nav.path) { _, next in
+                if !next.contains(.library) { nav.libraryItemID = nil }
+            }
     }
 
     private var workspaceBoundContacts: some View {
         ContactsView(model: model, workspace: workspace, agents: agents, nav: nav)
             .task(id: workspace.connection) { syncAgentStream() }
             .onChange(of: chatVisible, initial: true, handleChatVisibleChange)
-            .onChange(of: workspace.contentCacheScope, initial: false, handleCacheScopeChange)
+            .onChange(of: workspace.agentWorkspaceScope, initial: false, handleCacheScopeChange)
     }
 
     private func handleScenePhaseChange(_ previous: ScenePhase, _ next: ScenePhase) {
+        if next == .active { RemoteNotifications.shared.refreshAuthorization() }
         syncAgentStream(reconnect: previous == .background && next == .active)
     }
 
-    private func handleNotificationsChange(_: Bool, _: Bool) {
+    private func handleNotificationsChange(_: Bool, _ on: Bool) {
+        RemoteNotifications.shared.setCliEnabled(on)
         syncAgentStream()
+    }
+
+    private func handleLiveActivityChange(_: Bool, _ on: Bool) {
+        RemoteNotifications.shared.setLiveActivityEnabled(on)
     }
 
     private func handleTokenChange(_ old: String?, _ new: String?) {
-        if new == nil { agents.stop(); return }
+        if new == nil {
+            agents.stop()
+            if AgentNotifier.shared.connectedWorkspace === workspace { AgentActivity.shared.stop() }
+            return
+        }
         if old != nil, old != new {
+            syncPush()
             syncAgentStream(reconnect: true, forceReplace: true)
         }
-    }
-
-    private func handleNavAgentModeChange(_: Bool, _: Bool) {
-        syncAgentStream()
-    }
-
-    private func handleNavPathChange(_: [Navigation.Route], _: [Navigation.Route]) {
-        syncAgentStream()
     }
 
     private func handleChatVisibleChange(_: Bool, _ visible: Bool) {
@@ -107,43 +159,86 @@ struct ConnectedView: View {
     }
 
     private func handleCacheScopeChange(_ old: String?, _ new: String?) {
+        if old != nil {
+            nav.resetConversations()
+            preferences.selectedAgentID = nil
+            workspace.select(nil)
+            // Do not carry subscriptions for the old workspace into the new stream.
+            agents.stop()
+            agents.select(nil)
+        }
         if old != nil || new != nil {
             agents.invalidateCachedTranscripts(waitForScope: new == nil)
             if new != nil { syncAgentStream() }
         }
     }
 
+    private func syncPush() {
+        guard model.workspace === workspace, workspace.state != nil,
+              AgentNotifier.shared.connectedWorkspace === workspace, let session = model.credential?.sessionId else { return }
+        AgentNotifier.shared.ready(session: session)
+        RemoteNotifications.shared.connect(workspace, cliEnabled: agents.notificationsOn, liveActivityEnabled: liveActivity)
+    }
+
     private func configureLifecycle() {
+        guard model.workspace === workspace else { return }
+        let notifier = AgentNotifier.shared
+        if let previous = notifier.connectedWorkspace, previous !== workspace {
+            RemoteNotifications.shared.stop()
+            AgentActivity.shared.stop()
+            notifier.disconnect()
+        }
+        notifier.connectedWorkspace = workspace
+        // Only mount the observer after retiring the previous workspace's activity.
+        activityReady = true
         agents.installNotifier()
-        agents.onUnauthorized = {
+        agents.onSessionRekey = { oldKey, newKey in
+            AgentDrafts.adopt(from: oldKey, to: newKey)
+        }
+        agents.onWorkspaceCleared = {
+            AgentSendStore.shared.resetWorkspace()
+            AgentDrafts.clearTransientWorkspace()
+        }
+        agents.onSessionDeleted = { key in
+            AgentSendStore.shared.removeSession(key)
+            AgentDrafts.removeSession(key)
+        }
+        agents.onUnauthorized = { [weak agents, weak workspace] in
             Task {
+                guard let workspace else { return }
                 await workspace.refresh()
-                if workspace.connection == .connected { agents.reconnect(force: true) }
+                if workspace.connection == .connected { agents?.reconnect(force: true) }
             }
         }
         nav.onSelectSplitBot = { botID in
             preferences.selectedAgentID = botID
             workspace.select(botID)
         }
-        AgentNotifier.shared.activeBotID = { nav.agentMode ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
+        AgentNotifier.shared.activeBotID = { nav.rootTab != .bot || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
         AgentNotifier.shared.onOpenBot = { botID in
-            nav.agentMode = false
-            preferences.selectedAgentID = botID
-            workspace.showLatest(botID: botID)
-            workspace.select(botID)
-            nav.openChat(botID)
+            guard model.workspace === workspace else { return }
+            nav.selectTab(.bot, target: botID)
+            if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
-            nav.agentMode = true
-            nav.path = []
+            guard model.workspace === workspace else { return }
             agents.start()
-            agents.select(key)
-            agents.pendingNavigationKey = key
+            nav.selectTab(.agent, target: key)
         }
-        workspace.onNotify = { title, body, botID, kind in
+        workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
+            guard let workspace, model?.workspace === workspace else { return }
+            let push = RemoteNotifications.shared
+            if kind.requiresReplyOptIn && !push.replyBotIDs.contains(botID) { return }
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
-        Task { _ = await AgentNotifier.requestAuthorization() }
+        Task {
+            #if DEBUG
+            guard ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_AUTOLOGIN_ACCOUNT"] == nil else { return }
+            #endif
+            _ = await AgentNotifier.requestAuthorization()
+            syncPush()
+        }
+        syncPush()
         syncAgentStream()
     }
 
@@ -158,11 +253,11 @@ struct ConnectedView: View {
     }
 
     /// Pushing a session hides the list, so only the persistent root owns the phone's stream.
+    /// Keep it running while the app is foregrounded so hot NexAgent sessions prefetch on launch.
     private func syncAgentStream(reconnect: Bool = false, forceReplace: Bool = false) {
-        let inAgentUI = nav.agentMode || nav.path.contains(.agentSessions)
-        if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
-            agents.suspend(background: scenePhase == .background)
-        } else if workspace.contentCacheScope != nil {
+        if !agents.notificationsOn && scenePhase == .background {
+            agents.suspend(background: true)
+        } else if workspace.agentWorkspaceScope != nil {
             agents.start()
             if reconnect { agents.reconnect(force: forceReplace) }
         }
@@ -178,7 +273,7 @@ struct NoticeBanner: View {
             Text(text).font(.footnote).foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 14).padding(.vertical, 7)
-        .glass(Capsule(), strong: true, lift: .card)
+        .iosToneFloatingSurface(Capsule())
         .frame(maxWidth: .infinity).padding(.vertical, 4)
     }
 }

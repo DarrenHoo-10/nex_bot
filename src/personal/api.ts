@@ -1,5 +1,5 @@
 import type { TodoSummary } from "../../shared/personal-todos";
-import { httpErrorText, isTechnicalMessage, readJson, responseErrorText, safeFetch } from "../lib/http-errors";
+import { httpErrorText, readJson, responseErrorText, safeFetch, userErrorText } from "../lib/http-errors";
 import type { FileSyntaxSpan } from "../../shared/chat-file-formats";
 import type { ConnectorCatalogEntry, ConnectorView, ConnectorMonitorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
 export type { ConnectorTool, ConnectorView, WecomState, WecomAppView } from "../../shared/personal-connectors";
@@ -48,12 +48,7 @@ export interface FeishuGroupView {
   version: number;
 }
 export type RecordRow = Record<string, string | number | null>;
-export interface MemoryPluginState {
-  providers: Array<{ id: string; name: string; protocol: string }>;
-  provider: string; enabled: boolean; endpoint: string; hasToken: boolean;
-  restartRequired: boolean; status: string; error: string | null;
-}
-export interface ToolStep { id: string; tool_name: string; status: string; summary: string; preview: string; created_at: number }
+export interface ToolStep { id: string; tool_name: string; status: string; summary: string; preview: string; created_at: number; /** device.computer / device.phone: the call returned a screen (fetched via preview). */ screen?: boolean }
 export interface RoutineOccurrenceDetail { occurrence: RecordRow; task: RecordRow | null; messages: RecordRow[]; steps: ToolStep[]; streaming: string }
 /** A background job as Core derives it; the stage is never computed on the client. */
 export interface Job {
@@ -61,6 +56,8 @@ export interface Job {
   todoId: string | null; todoVersion: number | null; todoStatus: string | null; progress: string | null;
   latestReport: { id: string; state: string; summary: string; question: string | null; messageId: string | null; createdAt: number } | null;
   createdAt: number; endedAt: number | null;
+  archivedAt?: number | null; version?: number; activityAt?: number;
+  canArchive?: boolean; canRestore?: boolean; canStop?: boolean; externalGroup?: boolean;
 }
 export type JobStage = "approval" | "question" | "review" | "blocked" | "failed" | "queued" | "running" | "done" | "dropped" | "stopped";
 export interface JobDetail { job: Job; task: RecordRow | null; tasks: RecordRow[]; messages: RecordRow[]; steps: ToolStep[]; reports: RecordRow[]; streaming: string }
@@ -71,7 +68,7 @@ export const openJob = (job: Job) => job.endedAt === null && job.stage !== "stop
 export const busyJob = (job: Job) => job.stage === "running" || job.stage === "queued" || job.stage === "approval";
 export interface PreviewImage { mimeType: string; data: string }
 export interface FileAnnotation { id: string; start: number; end: number; body: string }
-export interface PreviewItem { kind: "file" | "tool"; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[]; revision?: string; formatted?: string; format?: string; highlights?: FileSyntaxSpan[]; truncated?: boolean; annotations?: FileAnnotation[] }
+export interface PreviewItem { kind: "file" | "tool"; fileKind?: import("../../shared/cli-files").CliFileKind; canDownload?: boolean; id?: string; path?: string; title: string; status?: string; exists?: boolean; size?: number; updatedAt?: number; createdAt?: number; arguments?: string; content: string; images?: PreviewImage[]; revision?: string; formatted?: string; format?: string; highlights?: FileSyntaxSpan[]; truncated?: boolean; annotations?: FileAnnotation[] }
 /** A model provider ("供应商"). `models` is its 启用 list; null means every model the provider lists. */
 export interface ModelOptions { imageInput: boolean | null; reasoning: ReasoningLevel[]; version: number }
 export interface Connection {
@@ -100,10 +97,57 @@ export function resolveReasoning(choice: string | null | undefined, offered: rea
 }
 /** The models a provider lists, with its saved key unless one is typed. */
 export const listConnectionModels = (connectionId: string, apiKey = "") => api<{ models: string[]; hasMore: boolean; names?: Record<string, string> }>("models/list", { connectionId, ...(apiKey.trim() ? { apiKey } : {}) });
+/** A plan the assistant proposed for a task, as Core folds it from plan.propose and plan.update. */
+export interface NexBotPlanView {
+  taskId: string;
+  botId: string;
+  callId: string;
+  title: string;
+  note?: string;
+  status: "waiting" | "running" | "done" | "stopped" | "rejected" | "failed";
+  steps: { title: string; detail?: string; note?: string; state: "todo" | "running" | "done" | "failed" | "stopped" }[];
+  summary?: string;
+  approvalId?: string;
+  argumentHash?: string;
+  startedAt: number;
+  endedAt?: number;
+}
+export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
+export interface ModelStatus {
+  ready: boolean;
+  reason?: ModelStatusReason;
+  provider?: string;
+}
+export interface ModelStatusBanner {
+  message: string;
+  actionLabel: string;
+}
+/** Resolves model readiness for the active assistant, falling back to default status (and legacy config on older Cores). */
+export function resolveModelStatus(state: Pick<State, "config" | "modelStatus" | "modelStatusDefault">, botId?: string): ModelStatus {
+  const status = (botId ? state.modelStatus?.[botId] : undefined) ?? state.modelStatusDefault;
+  if (status) return status;
+  return state.config ? { ready: true } : { ready: false, reason: "no_provider" };
+}
+/** Banner text and action label for an unready model status; null when ready. */
+export function modelStatusBanner(status: ModelStatus): ModelStatusBanner | null {
+  if (status.ready) return null;
+  const provider = status.provider?.trim() || "当前供应商";
+  switch (status.reason) {
+    case "no_key":
+      return { message: `「${provider}」还没有保存 API Key。`, actionLabel: "去填写" };
+    case "no_model":
+      return { message: `还差一步：为「${provider}」选择默认模型。`, actionLabel: "选择模型" };
+    case "no_provider":
+    default:
+      return { message: "连接模型后，Agent 就能开始工作。", actionLabel: "选择模型" };
+  }
+}
 export interface State {
   todoSummary?: TodoSummary;
   historySeq?: number;
   connections?: Connection[];
+  modelStatus?: Record<string, ModelStatus>;
+  modelStatusDefault?: ModelStatus;
   imageModelSelection?: { models: string[]; version: number };
   modelVisibility?: { models: string[] | null; version: number };
   connectors?: ConnectorView[];
@@ -111,20 +155,23 @@ export interface State {
   connectorMonitors?: ConnectorMonitorView[];
   feishu?: FeishuState;
   wecom?: WecomState;
-  sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number };
+  sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number;
+    callRetention?: { since: number; tasks: string[] } };
   config?: RecordRow; bots: RecordRow[]; conversations: RecordRow[]; approvals: RecordRow[];
   approvalRules?: Array<{ id: string; bot_id: string; label: string; active?: boolean }>;
   memories: RecordRow[]; delegations: RecordRow[]; devices: RecordRow[]; tasks: RecordRow[]; onlineDevices: string[];
   routines: RecordRow[]; occurrences: RecordRow[]; journal: RecordRow[]; usage?: RecordRow[];
   /** Absent from a Core that predates background jobs. */
   jobs?: Job[];
-  memoryEngine?: { provider: string; release: string; status: string; service: string; pending: number; failed: number; quarantined: number; forgetting: number; revision: string; error: string | null };
-  memoryPlugin?: MemoryPluginState;
+  jobHistoryBotIds?: string[];
+  /** Task plans of the open assistant's recent tasks; absent before plans (2026-12-16). */
+  plans?: NexBotPlanView[];
   hostDeviceId?: string;
   /** Agent mode summary; absent from a Core that predates it. */
-  cliAgents?: { waiting: number; running: number };
+  cliAgents?: { waiting: number; running: number; needsYou?: number; paused?: boolean };
   /** True for the Core's primary/admin workspace; false for isolated non-admin account workspaces. */
   workspaceAdmin?: boolean;
+  userAvatar?: import("../../shared/personal-appearance").UserAvatarPreference;
   node: { hosted?: boolean; status: string; origin: string; root: string; exec: boolean; computer?: boolean; computerSupported?: boolean; deviceId?: string; connected: boolean; unknownCalls: RecordRow[] };
   dataDir: string; address: string; lanEnabled: boolean;
 }
@@ -133,13 +180,22 @@ export interface LocalDeviceState { available: boolean; name?: string; status?: 
   cliAgents?: { available: boolean; enabled: boolean; hc: "starting" | "ready" | "error"; engines: Array<{ engine: "claude" | "codex"; version: string | null }> } }
 export interface ClientUpdateState { status: "idle" | "checking" | "current" | "downloading" | "ready" | "error" | "unsupported"; current?: string; version?: string; progress?: number; error?: string }
 type Bridge = {
+  cancelCliRequest?(id: string): void;
   platform?: "android" | "win32";
+  openFloat?(key: string): Promise<void>;
+  floating?: import("./cli-agents/float-bridge").FloatBridge;
   saveFile?(name: string, content: string): Promise<unknown>;
   saveTranscriptPdf?(content: string): Promise<unknown>;
   downloadAttachment?(url: string, name: string): Promise<unknown>;
+  copyImage?(payload: { url?: string; base64?: string; mime?: string; name?: string }): Promise<unknown>;
   minimize?(): Promise<unknown>;
   workspaceReady?(): Promise<unknown>;
+  setActiveView?(view: { kind: "bot"; id: string } | { kind: "cli"; key: string } | { kind: "none" }): Promise<unknown>;
+  setCliNotifyPreference?(enabled: boolean): Promise<unknown>;
+  notificationState?(): Promise<{ enabled: boolean; permission: boolean }>;
   ensureMicrophone?(): Promise<string>;
+  phoneState?(): Promise<{ status: string; count: number; review: boolean }>;
+  phoneSettings?(): Promise<void>;
   deviceState?(): Promise<LocalDeviceState>;
   setCliAgentsEnabled?(enabled: boolean): Promise<LocalDeviceState>;
   setComputerEnabled?(enabled: boolean): Promise<LocalDeviceState>;
@@ -151,6 +207,8 @@ type Bridge = {
   rememberLogin?(session: { token: string; coreId: string; sessionId: string; expiresAt: number }): Promise<void>;
   forgetLogin?(): Promise<void>;
   openExternal(url: string): Promise<void>;
+  coreOrigin?(): Promise<string>;
+  focusWindow?(): Promise<void>;
   preferences(): Promise<{ openAtLogin: boolean; notifications: boolean }>;
   quit(): Promise<void>;
   closeWindow(): Promise<void>;
@@ -160,10 +218,13 @@ type Bridge = {
   installUpdate?(): Promise<void>;
   onUpdateState?(callback: (state: ClientUpdateState) => void): (() => void) | void;
   copySensitive?(text: string): Promise<void>;
+  showLinkContextMenu?(target: string): Promise<void>;
   setContentProtection?(on: boolean): Promise<void>;
+  setTheme?(theme: "light" | "dark"): Promise<void>;
   /** NexAgent, on the computer that runs the session: open a file with its default app, or show it in its folder. */
   openPath?(path: string): Promise<{ ok: boolean; error?: string }>;
   revealPath?(path: string): Promise<{ ok: boolean; error?: string }>;
+  localMediaUrl?(path: string): Promise<{ ok: boolean; url?: string; error?: string }>;
 };
 export const desktop = typeof window === "undefined" ? undefined : (window as unknown as { nex?: Bridge }).nex;
 /** NexAgent runs in plain browsers, the Windows client (its UI keeps the Core origin and session, so the stream connects directly) and the Android app (native socket relay). */
@@ -174,8 +235,8 @@ export async function listModels(settings: { provider: string; endpoint: string;
   if (response.status === 404) throw new Error(desktop?.listModels ? "当前版本暂不能用已保存的 Key 查询模型。请在上方重新填写 Key 后获取，无需先保存。" : "当前服务暂不支持获取模型列表，请手动填写模型 ID");
   const result = await readJson<{ models: string[]; hasMore: boolean; error?: string }>(response);
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
-    throw new Error(result?.error && !isTechnicalMessage(result.error) ? result.error : response.status === 400 ? "获取模型列表失败，请检查服务地址和 Key" : httpErrorText(response.status));
+    if (response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
+    throw new Error(response.status === 400 ? userErrorText(result?.error, "获取模型列表失败，请检查服务地址和 Key") : responseErrorText(response.status, result));
   }
   if (!result) throw new Error(httpErrorText(502));
   return result;
@@ -185,15 +246,15 @@ export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, 
   // a proxy answers a restart or an outage with an HTML page: never parse that as the reply
   const result = await readJson<T & { error?: string; code?: string }>(response);
   if (!response.ok) {
-    if (!url.startsWith("auth/") && response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
-    throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status });
+    if (!url.startsWith("auth/") && response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
+    throw Object.assign(new Error(responseErrorText(response.status, result)), { status: response.status, ...(typeof result?.code === "string" ? { code: result.code } : {}) });
   }
   if (result === null) throw new Error(httpErrorText(502));
   return result;
 }
 export const statuses: Record<string, string> = { queued: "排队中", running: "执行中", awaiting_approval: "等你批准", paused: "已暂停", needs_reconciliation: "需核对结果", cancelling: "取消中", succeeded: "已完成", failed: "失败", cancelled: "已取消", rejected: "已拒绝", bound: "已配对", revoked: "已撤销", pending: "待执行", skipped: "已错过" };
-export const toolLabels: Record<string, string> = { "html.render": "展示交互内容", "web.fetch": "读取网页", "image.models": "查看生图模型", "image.generate": "生成图片", "attachment.read": "读取附件", "connector.list": "查看连接器", "connector.tools": "读取工具目录", "connector.call": "调用连接器工具", "agent.delegate": "联系同伴", "agent.directory": "查看同伴目录", "agent.create": "招募新同伴", "agent.update": "更新同伴资料", "memory.search": "检索记忆", "memory.read": "读取记忆", "memory.reflect": "综合记忆", "memory.write": "写入长期记忆", "memory.core.update": "更新核心记忆", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.list": "查看密钥列表", "secret.request": "发起密钥填写卡", "secret.reveal": "发起密钥查看卡", "secret.rename": "修改密钥场景名", "secret.delete": "删除密钥", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "查看计划", "routine.save": "保存例行任务", "routine.toggle": "切换计划状态", "routine.run": "立即运行计划", "routine.delete": "删除定时任务", "device.list": "查看设备目录", "device.read": "读取设备文件", "device.exec": "执行终端命令", "device.inventory": "检查设备目录", "device.info": "读取设备信息", "device.computer": "操作电脑界面", "skill.list": "查看技能目录", "skill.read": "阅读技能说明", "skill.create": "创建自定义技能", "skill.update": "修改自定义技能", "skill.delete": "删除自定义技能", "job.start": "交给后台任务", "job.list": "查看后台任务", "job.message": "转交给后台任务", "job.stop": "停止后台任务", "job.report": "提交回报", "job.progress": "记录进度", "cli.list": "查看 Agent 会话", "cli.read": "读取 Agent 会话", "cli.start": "启动 Agent 会话", "cli.send": "发给 Agent 会话", "cli.interrupt": "中断 Agent 会话" };
-export const toolPhrases: Record<string, string> = { "html.render": "正在准备展示内容", "web.fetch": "正在读取网页", "image.models": "正在查看生图模型", "image.generate": "正在生成图片", "attachment.read": "正在读取附件", "connector.list": "正在查看连接器", "connector.tools": "正在读取工具目录", "connector.call": "正在调用连接器工具", "agent.delegate": "正在联系同伴", "agent.directory": "正在查看同伴目录", "agent.create": "正在创建新同伴", "agent.update": "正在更新同伴资料", "memory.search": "正在检索记忆", "memory.read": "正在读取记忆", "memory.reflect": "正在综合记忆", "memory.write": "正在记录长期记忆", "memory.core.update": "正在更新核心记忆", "memory.delete": "正在整理记忆", "memory.forget": "正在清理记忆", "secret.list": "正在查看密钥列表", "secret.request": "正在发起密钥填写卡", "secret.reveal": "正在发起密钥查看卡", "secret.rename": "正在修改密钥场景名", "secret.delete": "正在删除密钥", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "正在查看计划", "routine.save": "正在安排例行任务", "routine.toggle": "正在调整计划", "routine.run": "正在执行例行任务", "routine.delete": "正在删除定时任务", "device.list": "正在查看设备目录", "device.read": "正在读取设备文件", "device.exec": "正在执行终端命令", "device.inventory": "正在检查设备状态", "device.info": "正在读取设备信息", "device.computer": "正在操作电脑界面", "skill.list": "正在查看技能目录", "skill.read": "正在阅读技能说明", "skill.create": "正在创建自定义技能", "skill.update": "正在修改自定义技能", "skill.delete": "正在删除自定义技能", "job.start": "正在交给后台任务", "job.list": "正在查看后台任务", "job.message": "正在转交给后台任务", "job.stop": "正在停止后台任务", "job.report": "正在提交回报", "job.progress": "正在记录进度", "cli.list": "正在查看 Agent 会话", "cli.read": "正在读取 Agent 会话", "cli.start": "正在启动 Agent 会话", "cli.send": "正在发给 Agent 会话", "cli.interrupt": "正在中断 Agent 会话" };
+export const toolLabels: Record<string, string> = { "user.avatar": "修改用户头像", "html.render": "展示交互内容", "web.fetch": "读取网页", "image.models": "查看生图模型", "image.generate": "生成图片", "attachment.read": "读取附件", "connector.list": "查看连接器", "connector.tools": "读取工具目录", "connector.call": "调用连接器工具", "agent.delegate": "联系同伴", "agent.directory": "查看同伴目录", "agent.create": "招募新同伴", "agent.update": "更新同伴资料", "memory.search": "检索记忆", "memory.read": "读取记忆", "memory.reflect": "综合记忆", "memory.write": "写入长期记忆", "memory.core.update": "更新核心记忆", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.list": "查看密钥列表", "secret.request": "发起密钥填写卡", "secret.reveal": "发起密钥查看卡", "secret.rename": "修改密钥场景名", "secret.delete": "删除密钥", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "查看计划", "routine.save": "保存例行任务", "routine.toggle": "切换计划状态", "routine.run": "立即运行计划", "routine.delete": "删除定时任务", "device.list": "查看设备目录", "device.read": "读取设备文件", "device.exec": "执行终端命令", "device.inventory": "检查设备目录", "device.info": "读取设备信息", "device.computer": "操作电脑界面", "device.phone": "操作安卓手机", "skill.list": "查看技能目录", "skill.read": "阅读技能说明", "skill.create": "创建自定义技能", "skill.update": "修改自定义技能", "skill.delete": "删除自定义技能", "job.start": "交给后台任务", "job.list": "查看后台任务", "job.message": "转交给后台任务", "job.stop": "停止后台任务", "job.report": "提交回报", "job.progress": "记录进度", "cli.list": "查看 Agent 会话", "cli.read": "读取 Agent 会话", "cli.start": "启动 Agent 会话", "cli.send": "发给 Agent 会话", "cli.interrupt": "中断 Agent 会话", "cli.review": "验收派活", "cli.approve": "审批 Agent 权限" };
+export const toolPhrases: Record<string, string> = { "user.avatar": "正在修改用户头像", "html.render": "正在准备展示内容", "web.fetch": "正在读取网页", "image.models": "正在查看生图模型", "image.generate": "正在生成图片", "attachment.read": "正在读取附件", "connector.list": "正在查看连接器", "connector.tools": "正在读取工具目录", "connector.call": "正在调用连接器工具", "agent.delegate": "正在联系同伴", "agent.directory": "正在查看同伴目录", "agent.create": "正在创建新同伴", "agent.update": "正在更新同伴资料", "memory.search": "正在检索记忆", "memory.read": "正在读取记忆", "memory.reflect": "正在综合记忆", "memory.write": "正在记录长期记忆", "memory.core.update": "正在更新核心记忆", "memory.delete": "正在整理记忆", "memory.forget": "正在清理记忆", "secret.list": "正在查看密钥列表", "secret.request": "正在发起密钥填写卡", "secret.reveal": "正在发起密钥查看卡", "secret.rename": "正在修改密钥场景名", "secret.delete": "正在删除密钥", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "正在查看计划", "routine.save": "正在安排例行任务", "routine.toggle": "正在调整计划", "routine.run": "正在执行例行任务", "routine.delete": "正在删除定时任务", "device.list": "正在查看设备目录", "device.read": "正在读取设备文件", "device.exec": "正在执行终端命令", "device.inventory": "正在检查设备状态", "device.info": "正在读取设备信息", "device.computer": "正在操作电脑界面", "device.phone": "正在操作安卓手机", "skill.list": "正在查看技能目录", "skill.read": "正在阅读技能说明", "skill.create": "正在创建自定义技能", "skill.update": "正在修改自定义技能", "skill.delete": "正在删除自定义技能", "job.start": "正在交给后台任务", "job.list": "正在查看后台任务", "job.message": "正在转交给后台任务", "job.stop": "正在停止后台任务", "job.report": "正在提交回报", "job.progress": "正在记录进度", "cli.list": "正在查看 Agent 会话", "cli.read": "正在读取 Agent 会话", "cli.start": "正在启动 Agent 会话", "cli.send": "正在发给 Agent 会话", "cli.interrupt": "正在中断 Agent 会话", "cli.review": "正在验收派活", "cli.approve": "正在审批 Agent 权限" };
 export const str = (value: string | number | null | undefined) => String(value ?? "");
 export const toolLabel = (tool: string) => toolLabels[tool] ?? (tool.startsWith("pi.") ? `Pi 插件 · ${tool.slice(3)}` : tool);
 export const toolPhrase = (tool: string) => toolPhrases[tool] ?? (tool.startsWith("pi.") ? `正在运行插件 ${tool.slice(3)}` : undefined);

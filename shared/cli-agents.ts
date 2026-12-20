@@ -10,16 +10,37 @@
 import {
   parseTeamDeviceConfig,
   parseTeamRun,
-  parseTeamRuns,
   parseTeamStartMeta,
+  parseTeamRuns,
   type CliTeamDeviceConfig,
   type CliTeamRunView,
   type CliTeamStartMeta,
+  type CliTeamWorkerView,
+  type CliDispatchLink,
 } from "./cli-team.ts";
+import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem, type DispatchCheck } from "./cli-dispatch.ts";
+import { parseCliOssDownload, type CliOssDownload } from "./cli-oss.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
+import { parseToolEdits, type CliToolEdit } from "./cli-tool-edits.ts";
+import {
+  CLI_ACCOUNT_LIMITS,
+  isCliAccountId,
+  parseCliAccountUpsertInput,
+  parseCliAccountView,
+  parseCliAccountViews,
+  parseCliAuthFlowView,
+  parseCliAuthStartInput,
+  parseCliAuthSubmitInput,
+  type CliAccountUpsertInput,
+  type CliAccountView,
+  type CliAuthFlowView,
+  type CliAuthStartInput,
+  type CliAuthSubmitInput,
+} from "./cli-accounts.ts";
 
-export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
+export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamWorkerView, CliTeamStartMeta, CliDispatchLink, SecretCardView };
+export * from "./cli-accounts.ts";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -33,6 +54,8 @@ export const HERDR_CORE_VERSION = "0.1.21";
 export const MAX_SEND_TEXT = 32 * 1024;
 export const TOOL_OUTPUT_MAX = 64 * 1024;
 export const SUMMARY_MAX = 2 * 1024;
+/** live process commentary shown while a turn is running */
+export const TURN_PREVIEW_MAX = 32 * 1024;
 /** user and assistant text; larger replies are cut by the device */
 export const ITEM_TEXT_MAX = 256 * 1024;
 export const PAGE_SIZE = 40;
@@ -84,6 +107,7 @@ export const CLI_LIMITS = {
   devices: 200,
   /** rows in a browser `list` across all of the user's devices */
   listSessions: 5000,
+  /** Default wire limit. Long operations also accept their configured timeout. */
   deadlineMs: 120_000,
   /** pending permission / question requests (cli.request) */
   requestId: 128,
@@ -100,6 +124,8 @@ export const CLI_LIMITS = {
   turnError: 1000,
   answerMessage: 2000,
   requestsPerSession: 50,
+  /** single-line next-step suggestion shown in the composer */
+  suggestion: 240,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -199,9 +225,15 @@ export function isCliKey(value: unknown): value is CliSessionKey {
 // ---------------------------------------------------------------------------
 // Sessions
 
-/** What a device sends for one session. Never a local file path. */
-/** How full a session's context is: the tokens its last request carried, and the window when known. */
-export interface CliContextUsage { used: number; window?: number }
+/** The last request's token count and its model window. */
+export interface CliContextUsage {
+  used: number;
+  window?: number;
+  /** Cumulative session usage only when the harness reports it explicitly. */
+  totalTokens?: number;
+  /** Fraction of this session's input served from cache (0–1). */
+  cacheHitRate?: number;
+}
 
 /** Verified streaming throughput & first-token latency observed by the local executor. */
 export interface CliSessionTelemetry {
@@ -214,6 +246,7 @@ export interface CliSessionTelemetry {
   sampleCount?: number;
 }
 
+/** What a device sends for one session. Never a local file path. */
 export interface CliSessionWire {
   engine: CliEngine;
   nativeId: string;
@@ -238,25 +271,50 @@ export interface CliSessionWire {
    * (a /btw question in the desktop app): shown in that session's side tabs, not as a row */
   sideOf?: string;
   model?: string;
+  /** Effort passed to the running CLI or confirmed by a later session setting, not the launch request. */
+  effort?: string;
   cliVersion?: string;
   /** what the last request of the session carried; absent until the CLI wrote one down */
   context?: CliContextUsage;
   /** verified real-time streaming TPS & TTFT observed by the executor */
   telemetry?: CliSessionTelemetry;
+  /** epoch ms when the session was originally created, when reported by the device */
+  createdAt?: number;
   /** epoch ms */
   lastActivityAt: number;
   /** True when the native harness has archived this session. */
   archived?: boolean;
   /** The device could not verify who writes the native session. */
   writerUnknown?: boolean;
+  /** Resolved per-device account id on nodes with the `accounts` feature. */
+  accountId?: string;
+}
+
+export type CliOpenCommand = "devices" | "open";
+export function isCliOpenCommand(value: unknown): value is CliOpenCommand {
+  return value === "devices" || value === "open";
+}
+
+/** ZCode's shared app-server cannot inject a different environment for each managed session. */
+export function isNativeOpenSource(row: CliSessionWire): boolean {
+  return row.state !== "stopped" && !row.archived && !row.terminal && row.liveIn !== "nexbot" &&
+    (row.liveIn !== "background" || row.engine === "zcode") && isAbsoluteCwd(row.cwd);
 }
 
 /** What Core sends to browsers. */
 export interface CliSessionView extends CliSessionWire {
+  /** Set by Core only. Mobile clients require explicit eligibility for notifications. */
+  mobileNotify?: boolean;
   key: CliSessionKey;
   deviceId: string;
   hidden: boolean;
   online: boolean;
+  /** epoch ms when the session was created (falls back to Core first_seen_at when unreported) */
+  createdAt?: number;
+  /** user-defined sort score (higher = earlier); when absent, sessions sort by createdAt descending */
+  sortOrder?: number;
+  /** Commands supported by the current session transport, available before device discovery completes. */
+  commands?: SkillOption[];
   /** Last permission mode Core started or continued this session with, when known. */
   permissions?: CliPermissionMode;
 }
@@ -270,12 +328,20 @@ export type CliTurnPhase = "started" | "ended" | "aborted";
 export interface CliTaskEnd { id: string; state: "completed" | "failed" | "cancelled" }
 export interface CliActivityEntry { title: string; state: string }
 export interface CliSessionActivity { todos: CliActivityEntry[]; agents: CliActivityEntry[]; jobs: CliActivityEntry[] }
+export const CLI_PLAN_STATES = ["done", "running", "todo", "failed"] as const;
+export type CliPlanState = typeof CLI_PLAN_STATES[number];
+export interface CliPlanRow { title: string; state: CliPlanState }
+/** One turn's harness task list, sub-agents and background jobs, finished ones included, for its plan card. */
+export interface CliTurnPlan { steps: CliPlanRow[]; agents: CliPlanRow[]; jobs: CliPlanRow[] }
+export const CLI_PLAN_LIMITS = { steps: 32, tasks: 16, title: 120 } as const;
 
 /** Only the first visible item of a conversation turn carries its live status. */
 export interface CliTurnInfo {
   state: "running" | "ended" | "aborted" | "failed";
   startedAt: number;
   endedAt?: number;
+  /** Native turn boundary, independent of the session's possibly delayed activity snapshot. */
+  nativeComplete?: boolean;
   hasDetails: boolean;
   revision: string;
   preview?: string;
@@ -283,10 +349,11 @@ export interface CliTurnInfo {
   provisionalId?: string;
   pages?: string[];
   files?: string[];
+  plan?: CliTurnPlan;
 }
 
 export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
-  | { kind: "user"; id: string; ts: number; seq?: number; text: string; images?: string[]; queued?: boolean; queuedByUser?: boolean }
+  | { kind: "user"; id: string; ts: number; seq?: number; text: string; pasteRanges?: CliPasteRange[]; images?: string[]; queued?: boolean; queuedByUser?: boolean }
   | { kind: "assistant"; id: string; ts: number; seq?: number; text: string; replyPhase?: "commentary" | "final" | "artifact" }
   | { kind: "thinking"; id: string; ts: number; seq?: number; text: string }
   | {
@@ -298,10 +365,33 @@ export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
       input: string;
       status: CliToolStatus;
       output?: string;
+      /** the files a file-editing tool changed, so execution details can show the diff (§11) */
+      edits?: CliToolEdit[];
     }
   | { kind: "notice"; id: string; ts: number; seq?: number; level: CliNoticeLevel; text: string; taskEnd?: CliTaskEnd }
   | { kind: "turn"; id: string; ts: number; seq?: number; phase: CliTurnPhase }
 );
+
+/** Only the newest delivered prompt of the live turn may be regenerated. A
+ * projected turn can finish before discovery observes the idle transition. */
+export function cliRegenerationTarget(items: readonly CliItem[], active: boolean): Extract<CliItem, { kind: "user" }> | undefined {
+  if (!active) return;
+  const turn = items.at(-1)?.turnId;
+  let target: Extract<CliItem, { kind: "user" }> | undefined;
+  for (let i = items.length - 1; i >= 0; --i) {
+    const item = items[i];
+    if (item.turnId !== turn) break;
+    if (item.turnInfo && item.turnInfo.state !== "running") return;
+    if (item.kind === "turn") return item.phase === "started" ? target : undefined;
+    if (item.kind === "assistant" && item.replyPhase === "final") return;
+    if (item.kind === "notice" && item.level === "error") return;
+    if (item.kind !== "user" || item.queued || target) continue;
+    if (isInterruptRecord(item.text) || /^\s*<!--\s*nexagent-team:/.test(item.text)) return;
+    target = item;
+    if (!turn) break;
+  }
+  return target;
+}
 
 export function cliTaskEnd(id: unknown, status: unknown): CliTaskEnd | undefined {
   if (typeof id !== "string" || typeof status !== "string" || !/^[\w./:-]{1,128}$/.test(id)) return undefined;
@@ -498,12 +588,19 @@ const INLINE_NON_PROSE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|
 const HAN_CHAR = /\p{Script=Han}/gu;
 const LETTER_CHAR = /\p{L}/gu;
 
+export const CLI_TRANSLATION_POLICY_VERSION = 2;
 export type CliTranslationVerdict = "chinese" | "non_chinese";
 export type CliTranslationDecider = "jev" | "rule";
 export interface CliTranslationVerdictRecord {
   verdict: CliTranslationVerdict;
   offerManual: boolean;
   decidedBy: CliTranslationDecider;
+  decision?: "skip" | "translate";
+  sourceHash?: string;
+  policyVersion?: number;
+  confidence?: number;
+  /** Only provisional rule decisions expire (Unix milliseconds). */
+  retryAt?: number;
 }
 
 function stripCliProseLines(source: string): string[] {
@@ -517,35 +614,67 @@ function stripCliProseLines(source: string): string[] {
     }
     if (mark) { fence = mark; continue; }
     if (/^(?: {4}|\t)/.test(line) && !LIST_ITEM_PROSE_LINE.test(line)) continue;
-    if (LITERAL_PROSE_LINE.test(line)) continue;
+    if (isCliLiteralLine(line)) continue;
     const cleaned = line.replace(INLINE_NON_PROSE, " ").trim();
     if (cleaned) out.push(cleaned);
   }
   return out;
 }
 
-/** True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation. */
-export function hasTranslatableEnglishCandidate(source: string): boolean {
-  return stripCliProseLines(source).some((line) => /[a-z]{3,}/i.test(line));
+const COMMAND_START = /^(?:git|npm|pnpm|yarn|npx|bun|node|python|pip|cargo|docker|kubectl|curl|sudo)\s/;
+export function isCliLiteralLine(line: string): boolean {
+  return LITERAL_PROSE_LINE.test(line) || COMMAND_START.test(line.trimStart());
 }
 
-/**
- * Fallback rule for exposing the manual "翻译成中文" button:
- * strip code blocks, inline code, links, paths, and filenames; if translatable English words
- * remain and Chinese characters make up less than 50% of the remaining prose letters, allow
- * showing the translation button.
- */
+const ENGLISH_PHRASE = /(?<![A-Za-z'’-])[A-Za-z]+(?:['’-][A-Za-z]+)*(?:[ \t]+[A-Za-z]+(?:['’-][A-Za-z]+)*){2,}/g;
+const SENTENCE_WORD = /\b(?:a|an|the|this|that|i|we|you|it|is|are|was|were|will|can|please)\b/i;
+
+// In Chinese replies, Latin character counts alone give long product names more
+// weight than whole sentences. Require a clause, not isolated labels or commands.
+function hasEnglishProse(prose: string): boolean {
+  if (!/[a-z]{3,}/i.test(prose)) return false;
+  if (!/\p{Script=Han}/u.test(prose)) return true;
+  for (const [phrase] of prose.matchAll(ENGLISH_PHRASE)) {
+    if (COMMAND_START.test(phrase)) continue;
+    const words = phrase.split(/[ \t]+/);
+    if (words.length === 3 && !SENTENCE_WORD.test(phrase)) continue;
+    if (words.filter(word => /^[a-z]/.test(word)).length >= 2) return true;
+  }
+  return false;
+}
+
+/** Core owns the semantic decision. Clients only exclude text with no candidate prose. */
+export function hasCliTranslationText(source: string): boolean {
+  return stripCliProseLines(source).some(line => /[a-z]{3,}/i.test(line));
+}
+
+export function hasTranslatableEnglishCandidate(source: string): boolean {
+  return hasEnglishProse(stripCliProseLines(source).join("\n"));
+}
+
 export function canOfferManualCliTranslation(source: string): boolean {
   const prose = stripCliProseLines(source).join("\n");
-  if (!/[a-z]{3,}/i.test(prose)) return false;
+  if (!hasEnglishProse(prose)) return false;
   const letters = prose.match(LETTER_CHAR)?.length ?? 0;
-  if (letters === 0) return false;
   const han = prose.match(HAN_CHAR)?.length ?? 0;
   return han * 2 < letters;
 }
 
 export type CliTurnReason = "end" | "error" | "interrupted";
 export const CLI_TURN_REASONS: readonly CliTurnReason[] = ["end", "error", "interrupted"];
+
+export type CliSuggestionSource = "native" | "core";
+export const CLI_SUGGESTION_SOURCES: readonly CliSuggestionSource[] = ["native", "core"];
+
+/** Normalizes a next-step suggestion into a single trimmed line capped to `CLI_LIMITS.suggestion` UTF-16 units. */
+export function normalizeCliSuggestion(value: string): string {
+  const singleLine = value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").replace(/\s+/g, " ").trim();
+  if (singleLine.length <= CLI_LIMITS.suggestion) return singleLine;
+  let clipped = singleLine.slice(0, CLI_LIMITS.suggestion);
+  const lastCode = clipped.charCodeAt(clipped.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) clipped = clipped.slice(0, -1);
+  return clipped.trimEnd();
+}
 
 export type CliRequestKind = "permission" | "question" | "secret-fill" | "secret-reveal";
 export const CLI_REQUEST_KINDS: readonly CliRequestKind[] = ["permission", "question", "secret-fill", "secret-reveal"];
@@ -585,6 +714,8 @@ export interface CliRequestWire {
 
 /** What Core sends to browsers. */
 export interface CliRequestView {
+  mobileTitle?: string;
+  mobilePreview?: string;
   id: string;
   key: CliSessionKey;
   kind: CliRequestKind;
@@ -606,7 +737,55 @@ export function cliQuestionToSteer(requests: readonly CliRequestView[]): string 
   return requests.length === 1 && request?.kind === "question" && request.tool === "AskUserQuestion" ? request.id : undefined;
 }
 
-export type CliAnswerDecision = "allow" | "deny";
+/** Only allow/deny cross the device boundary. Core translates the human's card action. */
+type CliDeviceDecision = "allow" | "deny";
+export type CliAnswerDecision = CliDeviceDecision | "discuss" | "skip";
+
+// ---------------------------------------------------------------------------
+// Session attention (Agent area phase 2)
+
+/** What the Agent area shows about a session beyond its own state. */
+export type CliAttentionPhase = "error" | "needs_you" | "decide" | "asked" | "done" | "working" | "dispatched" | "reviewing" | "idle";
+export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
+  "error",
+  "needs_you",
+  "decide",
+  "asked",
+  "done",
+  "working",
+  "dispatched",
+  "reviewing",
+  "idle",
+];
+export type CliAttentionDispatchStatus = "running" | "reviewing" | "needs_user";
+export const CLI_ATTENTION_DISPATCH_STATUSES: readonly CliAttentionDispatchStatus[] = ["running", "reviewing", "needs_user"];
+export interface CliAttentionDispatch {
+  id: string;
+  botId: string;
+  title: string;
+  status: CliAttentionDispatchStatus;
+  reworkCount: number;
+  question?: string;
+  doneWhen: string[];
+}
+export interface CliAttentionView {
+  /** Pre-redacted by Core for lock screens. Never use raw error or tool details here. */
+  mobileTitle?: string;
+  mobilePreview?: string;
+  key: CliSessionKey;
+  phase: CliAttentionPhase;
+  /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
+  rank: number;
+  /** counted in the Agent badge: error, needs_you, decide */
+  counted: boolean;
+  /** Core epoch ms when the session entered this phase */
+  since: number;
+  /** Silent read receipt opportunity for a focused pane before a result surfaces. */
+  pendingResult?: boolean;
+  dispatch?: CliAttentionDispatch;
+  /** the last turn's error text, only with phase "error" */
+  error?: string;
+}
 
 // ---------------------------------------------------------------------------
 // Errors (plan 4.6)
@@ -692,17 +871,37 @@ export interface CliError {
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
+ * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"];
+
+/** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
+ * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
+export interface CliForkPoint { itemId: string; turnId?: string }
+
+export function parseCliForkPoint(value: unknown): CliForkPoint | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { itemId, turnId } = value as Record<string, unknown>;
+  const valid = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= CLI_LIMITS.itemId;
+  if (!valid(itemId) || (turnId !== undefined && !valid(turnId))) return null;
+  return turnId === undefined ? { itemId } : { itemId, turnId };
+}
 
 export function canCompactSession(session: CliSessionView, features?: readonly string[]): boolean {
   return features?.includes("compact") === true && session.online && session.state !== "stopped" && !session.archived && !session.hidden &&
     session.liveIn === "nexbot" && !!session.terminal && (session.engine === "claude" || session.engine === "codex");
 }
+
+/** Safe to show in the queue. Never forward raw terminal diagnostics. */
+export const CLI_COMPACT_BUSY_HINTS = {
+  blocked: "终端有待处理的提示，未执行压缩",
+  changed: "终端状态已变化，未执行压缩",
+  settling: "终端尚未就绪，未执行压缩",
+} as const;
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
@@ -971,6 +1170,7 @@ export interface CliDeviceView {
   name: string;
   online: boolean;
   cliAgents: CliAgentsCapability | null;
+  accounts?: CliAccountView[];
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +1188,7 @@ export const CLI_OPS = [
   "interrupt",
   "answer",
   "git",
+  "dispatch_checks",
   "search",
   "attach",
   "history_image",
@@ -999,11 +1200,38 @@ export const CLI_OPS = [
   "delete",
   "file",
   "probe",
+  "account_upsert",
+  "account_remove",
+  "account_set_default",
+  "account_probe",
+  "auth_start",
+  "auth_submit",
+  "auth_cancel",
+  "stop_session",
+  "harness_status",
+  "harness_upgrade",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
 
 export function isCliOp(value: unknown): value is CliOp {
   return typeof value === "string" && (CLI_OPS as readonly string[]).includes(value);
+}
+
+export interface ClaudeSessionSettings {
+  model?: string;
+  effort?: string;
+}
+
+export const CLAUDE_SETTING_HINT = "未确认 Claude 设置已生效，请检查终端后重试";
+
+export function parseClaudeSettings(value: unknown): ClaudeSessionSettings | null {
+  return guard(() => {
+    const o = rec(value);
+    if (!Object.keys(o).length || Object.keys(o).some(key => key !== "model" && key !== "effort")) fail();
+    const { model, effort } = launchOptions(o, "claude");
+    if (!model && !effort) fail();
+    return pick({ model, effort });
+  });
 }
 
 export interface CliOpArgs {
@@ -1032,6 +1260,8 @@ export interface CliOpArgs {
      * the CLI resumes it into a new session id instead of starting blank. A device
      * that does not list the engine in `capability.forkEngines` must not be sent it. */
     forkFrom?: CliSessionRef;
+    /** with `forkFrom`: the branch ends at this reply instead of carrying the whole session */
+    forkAt?: CliForkPoint;
     /** make `cwd` (and missing parents) first; only sent to executors that list `dirs` */
     createDir?: boolean;
     /** launch options; only sent to executors that list `launchOptions` */
@@ -1041,10 +1271,15 @@ export interface CliOpArgs {
     permissions?: CliPermissionMode;
     /** multi-agent collaboration metadata when Core starts a worker; only sent to executors that list `team` */
     team?: CliTeamStartMeta;
+    /** per-device account id to launch under; only sent to executors that list `accounts` */
+    accountId?: string;
+    /** compact prior conversation summary injected on account-switch handoff */
+    handoffContext?: string;
   };
   /** `permissions` absent: the CLI keeps its own settings */
-  continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode };
-  send: { ref: CliSessionRef; text: string };
+  continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode; accountId?: string };
+  /** Core pins recovery of a human message to the managed terminal it was composed for. */
+  send: { ref: CliSessionRef; text: string; clientMessageId?: string; regenerateFrom?: string; recoverTerminal?: string; claudeSettings?: ClaudeSessionSettings };
   compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
    * while the session has an active turn (workbench plan section 3) */
@@ -1052,16 +1287,18 @@ export interface CliOpArgs {
   interrupt: { ref: CliSessionRef };
   /** answers the pending request `id`; `answers` maps a question to its chosen label(s);
    * `always` (with allow, only for a request that offered it) also allows such calls for the rest of the session */
-  answer: { id: string; decision: CliAnswerDecision; answers?: Record<string, string>; message?: string; always?: boolean };
+  answer: { id: string; decision: CliDeviceDecision; answers?: Record<string, string>; message?: string; always?: boolean };
+  /** Fixed read-only predicates evaluated in the session's own working directory. */
+  dispatch_checks: { ref: CliSessionRef; items: string[] };
   /** a Git query or worktree creation for the session's repository on the device */
-  git: { ref: CliSessionRef; action: "info" } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
+  git: { ref: CliSessionRef; action: "info"; base?: string } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
   /** every listed session's user and assistant text, newest sessions first */
   search: { query: string; limit?: number };
   /** writes a file next to the session's other attachments; `data` is base64 */
   history_image: { ref: CliSessionRef; itemId: string; locator: string };
-  attach: { ref: CliSessionRef; name: string; data: string };
+  attach: { ref: CliSessionRef; name: string } & ({ data: string; download?: never } | { download: CliOssDownload; data?: never });
   /** the model picker rows of one CLI on the computer */
-  models: { engine: CliEngine };
+  models: { engine: CliEngine; accountId?: string };
   skills: { engine: CliEngine; cwd: string; ref?: CliSessionRef };
   /** the sub-folders of an absolute folder; "" lists the roots (drives and the home folder) */
   dirs: { path: string };
@@ -1076,6 +1313,34 @@ export interface CliOpArgs {
   file: { ref: CliSessionRef; path: string; root?: string; maxBytes: number };
   /** look for the CLIs again; only sent to executors that list `probe` */
   probe: Record<string, never>;
+  account_upsert: CliAccountUpsertInput;
+  account_remove: { id: string };
+  account_set_default: { id: string };
+  account_probe: { id?: string; includeQuota?: boolean };
+  auth_start: CliAuthStartInput;
+  auth_submit: CliAuthSubmitInput;
+  auth_cancel: { flowId: string };
+  stop_session: { ref: CliSessionRef; force?: boolean };
+  harness_status: { refresh?: boolean };
+  harness_upgrade: { engine: CliEngine };
+}
+
+export interface CliHarnessStatus {
+  engine: CliEngine;
+  installed: boolean;
+  version?: string;
+  canUpgrade: boolean;
+  running: number;
+}
+
+export interface CliHarnessUpgradeResult {
+  engine: CliEngine;
+  ok: boolean;
+  upgraded: boolean;
+  previousVersion?: string;
+  version?: string;
+  error?: string;
+  output?: string;
 }
 
 export interface CliSearchHit {
@@ -1085,7 +1350,17 @@ export interface CliSearchHit {
 
 /** What a device answers for `git` (workbench plan section 3: Git lives on the
  * device that owns the repository). `source` says how much the answer knows. */
+export interface CliGitCounts { files: number; added: number; removed: number }
+export function isGitObjectId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{7,64}$/i.test(value);
+}
+
 export interface CliGitInfo {
+  /** Totals before the file-name preview is capped. Line counts exclude untracked files. */
+  fileCount?: number;
+  untracked?: number;
+  committed?: CliGitCounts;
+  incomplete?: boolean;
   source: "worktree" | "folder" | "none" | "failed";
   /** the repository root the device resolved */
   project?: string;
@@ -1213,6 +1488,7 @@ export interface CliOpResult {
   steer: { accepted: boolean; started?: boolean; delivery?: CliDelivery };
   interrupt: { outcome: string };
   answer: { outcome: string };
+  dispatch_checks: { checks: DispatchCheck[] };
   git: CliGitInfo;
   search: { hits: CliSearchHit[] };
   history_image: { data: string };
@@ -1226,6 +1502,16 @@ export interface CliOpResult {
   file: CliFileRead;
   /** what the computer found when it looked for its CLIs again */
   probe: { capability: CliAgentsCapability };
+  account_upsert: { account: CliAccountView };
+  account_remove: { ok: true };
+  account_set_default: { ok: true };
+  account_probe: { accounts: CliAccountView[] };
+  auth_start: { flow: CliAuthFlowView };
+  auth_submit: { flow: CliAuthFlowView };
+  auth_cancel: { ok: true };
+  stop_session: { stopped: boolean };
+  harness_status: { harnesses: CliHarnessStatus[] };
+  harness_upgrade: CliHarnessUpgradeResult;
 }
 
 /** A file the device read for `file`: its resolved absolute path, its full size and
@@ -1249,12 +1535,14 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   steer: 70_000,
   interrupt: 10_000,
   answer: 10_000,
+  dispatch_checks: 20_000,
   git: 20_000,
   // the device stops scanning well before this (its own budget is ~8 s)
   search: 10_000,
   history_image: 60_000,
-  attach: 20_000,
-  models: 8000,
+  attach: 60_000,
+  // zcode app-server cold-start allows 12 s; agy models cold-start + proxy fallback can take 15+ s
+  models: 30_000,
   skills: 15_000,
   dirs: 8000,
   branches: 8000,
@@ -1263,6 +1551,16 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   file: 30_000,
   // each CLI answers `--version` within 3 s; Windows first reads the PATH from the registry
   probe: 20_000,
+  account_upsert: 20_000,
+  account_remove: 10_000,
+  account_set_default: 10_000,
+  account_probe: 30_000,
+  auth_start: 20_000,
+  auth_submit: 20_000,
+  auth_cancel: 10_000,
+  stop_session: 15_000,
+  harness_status: 20_000,
+  harness_upgrade: 300_000,
 };
 
 /** Operations that change state: never re-sent after a timeout or a drop.
@@ -1279,6 +1577,14 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "answer",
   "archive",
   "delete",
+  "account_upsert",
+  "account_remove",
+  "account_set_default",
+  "auth_start",
+  "auth_submit",
+  "auth_cancel",
+  "stop_session",
+  "harness_upgrade",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +1612,12 @@ export interface CliWorkbenchSessionView {
   version: number;
   createdAt: number;
   updatedAt: number;
+  /** Currently active account id on this logical session (may differ from current native segment while pending handoff). */
+  activeAccountId?: string;
+  /** Number of native session segments linked under this logical session. */
+  segmentCount?: number;
+  /** True when an account switch is queued to start a fresh native segment on the next user message. */
+  hasPendingHandoff?: boolean;
 }
 
 /** One outbox entry as the browsers see it. Text is included: the queue list
@@ -1323,6 +1635,7 @@ export interface CliQueueEntryView {
   delivery?: CliDeliveryAction;
   seq: number;
   text: string;
+  pasteRanges?: CliPasteRange[];
   status: CliQueueStatus;
   version: number;
   createdAt: number;
@@ -1352,6 +1665,7 @@ export type DeviceCliMessage =
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
   | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean }
   | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string }
+  | { type: "cli.suggestion"; ref: CliSessionRef; text: string; turnId?: string }
   | ({ type: "cli.request" } & CliRequestWire)
   | { type: "cli.request.resolved"; id: string; by: CliRequestResolvedBy }
   | { type: "cli.reply"; opId: string; ok: boolean; result?: Record<string, unknown>; error?: CliError }
@@ -1360,8 +1674,14 @@ export type DeviceCliMessage =
   | { type: "cli.term.closed"; sid: number; reason: string; exitCode?: number }
   | { type: "cli.term.error"; sid: number; code: CliErrorCode }
   | { type: "cli.team.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  /** A native harness can list targets and open sessions, never impersonate an existing session. */
+  | { type: "cli.team.call"; callId: string; ref: null; command: CliOpenCommand; args: Record<string, unknown> }
   | { type: "cli.secret.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> };
+  | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.memory.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.kb.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.accounts"; accounts: CliAccountView[] }
+  | { type: "cli.auth"; flow: CliAuthFlowView };
 
 /** Core -> device. `deadlineMs` is how long the device has, counted from receipt. */
 export type CoreCliMessage =
@@ -1371,10 +1691,12 @@ export type CoreCliMessage =
   | { type: "cli.term.credit"; sid: number; bytes: number }
   | { type: "cli.term.close"; sid: number }
   | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[] }
-  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
+  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; uncertain?: boolean }
   | { type: "cli.team.config"; config: CliTeamDeviceConfig }
   | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
-  | { type: "cli.todo.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string };
+  | { type: "cli.todo.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
+  | { type: "cli.memory.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
+  | { type: "cli.kb.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string };
 
 // ---------------------------------------------------------------------------
 // Browser <-> Core WebSocket (plan 5.5)
@@ -1392,12 +1714,12 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: "list"; devices: CliDeviceView[]; sessions: CliSessionView[]; continues?: boolean }
   | { type: "list.delta"; summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[]; continues?: boolean }
-  | { type: "items"; key: CliSessionKey; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean; snapshot?: string[] }
+  | { type: "items"; key: CliSessionKey; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; nextBefore?: string; continues?: boolean; snapshot?: string[] }
   | { type: "term.opened"; req: string; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "term.size"; sid: number; cols: number; rows: number }
   | { type: "term.closed"; sid: number; reason: string }
   | { type: "error"; code: CliErrorCode; req?: string; message?: string }
-  | { type: "summary"; waiting: number; running: number }
+  | { type: "summary"; waiting: number; running: number; paused?: boolean }
   /** the full pending list of one session, sent on subscribe and on every change */
   | { type: "requests"; key: CliSessionKey; requests: CliRequestView[] }
   | { type: "request.resolved"; key: CliSessionKey; id: string; by: CliRequestResolvedBy }
@@ -1409,6 +1731,11 @@ export type ServerMessage =
   | { type: "cli.team"; runs?: CliTeamRunView[]; run?: CliTeamRunView }
   /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
+  /** session-scoped next-step prompt suggestion (empty text clears it) */
+  | { type: "suggestion"; key: CliSessionKey; text: string; id?: string; turnId?: string; source?: CliSuggestionSource }
+  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
+  | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
+  | { type: "cli.auth"; flow: CliAuthFlowView }
   | { type: "pong" };
 
 // ---------------------------------------------------------------------------
@@ -1590,8 +1917,10 @@ function deviceIdOf(value: unknown): string {
 function sessionWire(value: unknown): CliSessionWire {
   const o = rec(value);
   const lastActivityAt = int(o.lastActivityAt, 0, COUNTER_MAX);
+  const engine = oneOf(o.engine, CLI_ENGINES);
   return pick({
-    engine: oneOf(o.engine, CLI_ENGINES),
+    engine,
+    effort: isCliEffort(engine, o.effort) ? o.effort : undefined,
     nativeId: nativeIdOf(o.nativeId),
     configDir: str(o.configDir, CLI_LIMITS.configDir),
     cwd: str(o.cwd, CLI_LIMITS.cwd),
@@ -1610,15 +1939,23 @@ function sessionWire(value: unknown): CliSessionWire {
     // a usage this side cannot read is left out rather than dropping the row
     context: present(o, "context") ? guard(() => contextUsage(rec(o.context))) ?? undefined : undefined,
     telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
+    createdAt: optInt(o, "createdAt", 0, COUNTER_MAX),
     lastActivityAt,
     archived: optBool(o, "archived") === true ? true : undefined,
     writerUnknown: optBool(o, "writerUnknown"),
+    accountId: present(o, "accountId") && isCliAccountId(o.accountId) ? o.accountId : undefined,
   });
 }
 
 const TOKENS_MAX = 100_000_000;
 function contextUsage(o: Rec): CliContextUsage {
-  return pick({ used: int(o.used, 1, TOKENS_MAX), window: optInt(o, "window", 1, TOKENS_MAX) });
+  const total = o.totalTokens;
+  return pick({
+    used: int(o.used, 1, TOKENS_MAX),
+    window: optInt(o, "window", 1, TOKENS_MAX),
+    totalTokens: typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : undefined,
+    cacheHitRate: guard(() => optFinite(o, "cacheHitRate", 0, 1)) ?? undefined,
+  });
 }
 
 function optFinite(o: Rec, key: string, min: number, max: number): number | undefined {
@@ -1647,7 +1984,10 @@ function sessionView(value: unknown): CliSessionView {
   const expected = `${deviceId}:${wire.engine}:${wire.nativeId}` as CliSessionKey;
   if (o.key !== expected) fail();
   const permissions = present(o, "permissions") ? guard(() => oneOf(o.permissions, CLI_PERMISSION_MODES)) ?? undefined : undefined;
-  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), permissions });
+  const commands = present(o, "commands") ? skillRows(o.commands) : undefined;
+  const createdAt = optInt(o, "createdAt", 0, COUNTER_MAX);
+  const sortOrder = optFinite(o, "sortOrder", -1e15, 1e15);
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), mobileNotify: optBool(o, "mobileNotify"), createdAt, sortOrder, permissions, commands });
 }
 
 function sessionActivity(value: unknown): CliSessionActivity {
@@ -1663,19 +2003,35 @@ export function parseCliSessionActivity(value: unknown): CliSessionActivity | nu
   return guard(() => sessionActivity(value));
 }
 
+function planRows(value: unknown, max: number): CliPlanRow[] {
+  if (value === undefined) return [];
+  return arr(value, max).map(entry => {
+    const row = rec(entry);
+    return { title: str(row.title, CLI_PLAN_LIMITS.title, 1), state: oneOf(row.state, CLI_PLAN_STATES) };
+  });
+}
+
+function turnPlan(value: unknown): CliTurnPlan {
+  const o = rec(value);
+  return { steps: planRows(o.steps, CLI_PLAN_LIMITS.steps), agents: planRows(o.agents, CLI_PLAN_LIMITS.tasks), jobs: planRows(o.jobs, CLI_PLAN_LIMITS.tasks) };
+}
+
 function turnInfo(value: unknown): CliTurnInfo {
   const o = rec(value);
   return pick({
     state: oneOf(o.state, ["running", "ended", "aborted", "failed"] as const),
     startedAt: int(o.startedAt, 0, COUNTER_MAX),
     endedAt: optInt(o, "endedAt", 0, COUNTER_MAX),
+    nativeComplete: optBool(o, "nativeComplete"),
     hasDetails: bool(o.hasDetails),
     revision: str(o.revision, 128, 1),
-    preview: optStr(o, "preview", SUMMARY_MAX),
+    preview: optStr(o, "preview", TURN_PREVIEW_MAX),
     activity: optStr(o, "activity", CLI_LIMITS.message),
     provisionalId: optStr(o, "provisionalId", CLI_LIMITS.itemId, 1),
     pages: present(o, "pages") ? arr(o.pages, 20).map(path => str(path, CLI_LIMITS.cwd, 1)) : undefined,
     files: present(o, "files") ? arr(o.files, 20).map(path => str(path, CLI_LIMITS.cwd, 1)) : undefined,
+    // A malformed plan drops only the plan, never the item that carries it.
+    plan: present(o, "plan") ? guard(() => turnPlan(o.plan)) ?? undefined : undefined,
   });
 }
 
@@ -1703,6 +2059,7 @@ function itemBody(o: Rec): CliItem {
         ts,
         seq,
         text: str(o.text, ITEM_TEXT_MAX),
+        pasteRanges: parseCliPasteRanges(o.text, o.pasteRanges),
         images,
         queued: optBool(o, "queued"),
         queuedByUser: optBool(o, "queuedByUser"),
@@ -1723,6 +2080,8 @@ function itemBody(o: Rec): CliItem {
         input: str(o.input, SUMMARY_MAX),
         status: oneOf(o.status, ["running", "ok", "error"] as const),
         output: optStr(o, "output", TOOL_OUTPUT_MAX),
+        // a malformed edit list drops only the diff, never the item
+        edits: present(o, "edits") ? guard(() => parseToolEdits(o.edits)) ?? undefined : undefined,
       });
     case "notice": {
       const info = present(o, "taskEnd") ? guard(() => rec(o.taskEnd)) : undefined;
@@ -1788,12 +2147,14 @@ function capability(value: unknown): CliAgentsCapability {
 
 function deviceView(value: unknown): CliDeviceView {
   const o = rec(value);
-  return {
+  const accounts = present(o, "accounts") ? (parseCliAccountViews(o.accounts) ?? undefined) : undefined;
+  return pick({
     id: deviceIdOf(o.id),
     name: str(o.name, CLI_LIMITS.deviceName),
     online: bool(o.online),
     cliAgents: o.cliAgents === null ? null : capability(o.cliAgents),
-  };
+    accounts,
+  });
 }
 
 function cliError(value: unknown): CliError {
@@ -1845,6 +2206,9 @@ function workbenchSession(value: unknown): CliWorkbenchSessionView {
     version: int(o.version, 0, COUNTER_MAX),
     createdAt: int(o.createdAt, 0, COUNTER_MAX),
     updatedAt: int(o.updatedAt, 0, COUNTER_MAX),
+    activeAccountId: present(o, "activeAccountId") && isCliAccountId(o.activeAccountId) ? o.activeAccountId : undefined,
+    segmentCount: optInt(o, "segmentCount", 1, 10_000),
+    hasPendingHandoff: optBool(o, "hasPendingHandoff") === true ? true : undefined,
   });
 }
 
@@ -1854,6 +2218,7 @@ function queueEntry(value: unknown): CliQueueEntryView {
     id: str(o.id, 128, 1),
     seq: int(o.seq, 0, COUNTER_MAX),
     text: str(o.text, MAX_SEND_TEXT),
+    pasteRanges: parseCliPasteRanges(o.text, o.pasteRanges),
     clientMessageId: optStr(o, "clientMessageId", 128, 1),
     delivery: present(o, "delivery") ? oneOf(o.delivery, CLI_DELIVERY_ACTIONS) : undefined,
     command: present(o, "command") ? oneOf(o.command, ["compact"] as const) : undefined,
@@ -1889,7 +2254,7 @@ export function parseCliQueueView(value: unknown): CliQueueView | null {
 // ---------------------------------------------------------------------------
 // Parsers: operations
 
-const CLI_ANSWER_DECISIONS: readonly CliAnswerDecision[] = ["allow", "deny"];
+const CLI_ANSWER_DECISIONS: readonly CliDeviceDecision[] = ["allow", "deny"];
 
 function answersMap(value: unknown): Record<string, string> {
   const o = rec(value);
@@ -1957,6 +2322,8 @@ function requestView(value: unknown): CliRequestView {
     kind: fields.kind,
     tool: fields.tool,
     summary: fields.summary,
+    mobileTitle: optStr(o, "mobileTitle", 120),
+    mobilePreview: optStr(o, "mobilePreview", 280),
     detail: fields.detail,
     options: fields.options,
     questions: fields.questions,
@@ -1969,6 +2336,38 @@ function requestView(value: unknown): CliRequestView {
 
 export function parseCliRequestView(value: unknown): CliRequestView | null {
   return guard(() => requestView(value));
+}
+
+function attentionDispatch(value: unknown): CliAttentionDispatch {
+  const o = rec(value);
+  return pick({
+    id: str(o.id, 128, 1),
+    botId: str(o.botId, 128, 1),
+    title: str(o.title, CLI_LIMITS.title),
+    status: oneOf(o.status, CLI_ATTENTION_DISPATCH_STATUSES),
+    reworkCount: int(o.reworkCount, 0, 100),
+    question: optStr(o, "question", CLI_LIMITS.requestQuestion),
+    doneWhen: arr(o.doneWhen, 20).map((entry) => str(entry, 500)),
+  });
+}
+
+function attentionView(value: unknown): CliAttentionView {
+  const o = rec(value);
+  const phase = oneOf(o.phase, CLI_ATTENTION_PHASES);
+  const error = optStr(o, "error", CLI_LIMITS.turnError);
+  if (error !== undefined && phase !== "error") fail();
+  return pick({
+    key: key(o.key),
+    phase,
+    rank: int(o.rank, 0, 1000),
+    counted: bool(o.counted),
+    since: int(o.since, 0, COUNTER_MAX),
+    pendingResult: optBool(o, "pendingResult"),
+    mobileTitle: optStr(o, "mobileTitle", 120),
+    mobilePreview: optStr(o, "mobilePreview", 280),
+    dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
+    error,
+  });
 }
 
 /** `model` and `effort` of a start or continue; an effort the engine does not
@@ -2035,6 +2434,12 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       // a fork resumes a session of the engine being started, never another one
       if (!forkFrom.startsWith(`${engine}:`)) fail();
     }
+    let forkAt: CliForkPoint | undefined;
+    if (present(o, "forkAt")) {
+      const point = parseCliForkPoint(o.forkAt);
+      if (!point || !forkFrom) fail();
+      forkAt = point;
+    }
     const branchDirty = present(o, "branchDirty") ? oneOf(o.branchDirty, ["discard", "keep"] as const) : undefined;
     const branchCreate = present(o, "branchCreate") ? bool(o.branchCreate) || undefined : undefined;
     const createDir = present(o, "createDir") ? bool(o.createDir) || undefined : undefined;
@@ -2056,8 +2461,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       branchDirty,
       branchCreate,
       forkFrom,
+      forkAt,
       createDir,
       team,
+      accountId: present(o, "accountId") ? (isCliAccountId(o.accountId) ? o.accountId : fail()) : undefined,
+      handoffContext: optStr(o, "handoffContext", CLI_ACCOUNT_LIMITS.handoffContext, 1),
       ...launchOptions(o, engine),
     });
   },
@@ -2067,6 +2475,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       ref: target,
       cols: present(o, "cols") ? cols(o.cols) : undefined,
       rows: present(o, "rows") ? rows(o.rows) : undefined,
+      accountId: present(o, "accountId") ? (isCliAccountId(o.accountId) ? o.accountId : fail()) : undefined,
       ...launchOptions(o, target.slice(0, target.indexOf(":")) as CliEngine),
     });
   },
@@ -2075,7 +2484,10 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (!query.trim()) fail();
     return pick({ query, limit: optInt(o, "limit", 1, CLI_SEARCH.maxLimit) });
   },
-  models: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
+  models: (o) => pick({
+    engine: oneOf(o.engine, CLI_ENGINES),
+    accountId: present(o, "accountId") ? (isCliAccountId(o.accountId) ? o.accountId : fail()) : undefined,
+  }),
   skills: (o) => {
     const engine = oneOf(o.engine, CLI_ENGINES);
     const cwd = str(o.cwd, CLI_LIMITS.cwd);
@@ -2102,6 +2514,19 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     return pick({ ref: ref(o.ref), path, root, maxBytes: int(o.maxBytes, 1, CLI_FILE_MAX_BYTES) });
   },
   probe: () => ({}),
+  account_upsert: (o) => parseCliAccountUpsertInput(o) ?? fail(),
+  account_remove: (o) => ({ id: isCliAccountId(o.id) ? o.id : fail() }),
+  account_set_default: (o) => ({ id: isCliAccountId(o.id) ? o.id : fail() }),
+  account_probe: (o) => pick({
+    id: present(o, "id") ? (isCliAccountId(o.id) ? o.id : fail()) : undefined,
+    includeQuota: optBool(o, "includeQuota"),
+  }),
+  auth_start: (o) => parseCliAuthStartInput(o) ?? fail(),
+  auth_submit: (o) => parseCliAuthSubmitInput(o) ?? fail(),
+  auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
+  stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
+  harness_status: (o) => pick({ refresh: optBool(o, "refresh") }),
+  harness_upgrade: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   history_image: (o) => {
     const locator = str(o.locator, 90);
     if (!HISTORY_IMAGE_LOCATOR.test(locator)) fail();
@@ -2109,6 +2534,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   },
   attach: (o) => {
     const name = str(o.name, CLI_ATTACH_NAME_MAX, 1);
+    if (present(o, "download")) {
+      const download = parseCliOssDownload(o.download, CLI_ATTACH_MAX_BYTES);
+      if (!download || present(o, "data")) fail();
+      return { ref: ref(o.ref), name, download };
+    }
     const data = str(o.data, ATTACH_BASE64_MAX);
     if (base64DecodedLength(data) < 0) fail();
     return { ref: ref(o.ref), name, data };
@@ -2116,7 +2546,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   send: (o) => {
     const text = str(o.text, MAX_SEND_TEXT, 1);
     if (utf8ByteLength(text) > MAX_SEND_TEXT) fail();
-    return { ref: ref(o.ref), text };
+    const target = ref(o.ref);
+    const claudeSettings = present(o, "claudeSettings") ? parseClaudeSettings(o.claudeSettings) : undefined;
+    if (claudeSettings === null || (claudeSettings && (!target.startsWith("claude:") || present(o, "regenerateFrom")))) fail();
+    return pick({ ref: target, text, clientMessageId: optStr(o, "clientMessageId", 128, 1), claudeSettings, regenerateFrom: optStr(o, "regenerateFrom", CLI_LIMITS.itemId, 1),
+      recoverTerminal: optStr(o, "recoverTerminal", CLI_LIMITS.terminal, 1) });
   },
   compact: (o) => {
     const session = ref(o.ref);
@@ -2131,9 +2565,21 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     return { ref: ref(o.ref), text };
   },
   interrupt: (o) => ({ ref: ref(o.ref) }),
+  dispatch_checks: (o) => {
+    const items = arr(o.items, DISPATCH_DONE_WHEN_MAX);
+    if (!items.length || Object.keys(o).some((key) => key !== "ref" && key !== "items")) fail();
+    return { ref: ref(o.ref), items: items.map((item) => {
+      if (typeof item !== "string" || !isDispatchCheckItem(item)) fail();
+      return item;
+    }) };
+  },
   git: (o) => {
     const action = oneOf(o.action, ["info", "worktree"] as const);
-    if (action === "info") return { ref: ref(o.ref), action };
+    if (action === "info") {
+      const base = optStr(o, "base", 64, 7);
+      if (base !== undefined && !isGitObjectId(base)) fail();
+      return pick({ ref: ref(o.ref), action, base });
+    }
     const branch = str(o.branch, 120, 1);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch)) fail();
     return { ref: ref(o.ref), action, branch, requestId: str(o.requestId, 128, 1) };
@@ -2187,9 +2633,19 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   interrupt: (o) => ({ outcome: str(o.outcome, CLI_LIMITS.reason) }),
   // a device that answers with an empty result still counts as delivered
   answer: (o) => ({ outcome: present(o, "outcome") ? str(o.outcome, CLI_LIMITS.reason) : "ok" }),
+  dispatch_checks: (o) => ({
+    checks: arr(o.checks, DISPATCH_DONE_WHEN_MAX).map((raw) => {
+      const { item, ok, detail } = rec(raw);
+      if (typeof item !== "string" || !isDispatchCheckItem(item) || (ok !== null && typeof ok !== "boolean")
+        || typeof detail !== "string" || detail.length > CLI_LIMITS.reason || (!ok && !detail.trim())
+        || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(detail)) fail();
+      return { item, ok, detail };
+    }),
+  }),
   git: (o) => {
     const source = oneOf(o.source, ["worktree", "folder", "none", "failed"] as const);
     const files = present(o, "files") ? arr(o.files, 500).map((entry) => str(entry, 1024, 1)) : undefined;
+    const committed = present(o, "committed") ? rec(o.committed) : undefined;
     return pick({
       source,
       project: optStr(o, "project", CLI_LIMITS.cwd, 1),
@@ -2198,6 +2654,14 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
       head: optStr(o, "head", 64, 1),
       files,
+      fileCount: optInt(o, "fileCount", 0, 4_194_304),
+      untracked: optInt(o, "untracked", 0, 4_194_304),
+      incomplete: optBool(o, "incomplete"),
+      committed: committed && {
+        files: int(committed.files, 0, 4_194_304),
+        added: int(committed.added, 0, 1_000_000),
+        removed: int(committed.removed, 0, 1_000_000),
+      },
       added: optInt(o, "added", 0, 1_000_000),
       removed: optInt(o, "removed", 0, 1_000_000),
       error: optStr(o, "error", CLI_LIMITS.message, 1),
@@ -2233,19 +2697,68 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
     return { path, size: int(o.size, 0, Number.MAX_SAFE_INTEGER), mtime: int(o.mtime, 0, Number.MAX_SAFE_INTEGER), data, truncated: bool(o.truncated) };
   },
   probe: (o) => ({ capability: capability(o.capability) }),
+  account_upsert: (o) => ({ account: parseCliAccountView(o.account) ?? fail() }),
+  account_remove: () => ({ ok: true as const }),
+  account_set_default: () => ({ ok: true as const }),
+  account_probe: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
+  auth_start: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
+  auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
+  auth_cancel: () => ({ ok: true as const }),
+  stop_session: (o) => ({ stopped: bool(o.stopped) }),
+  harness_status: (o) => ({ harnesses: harnessStatusList(o.harnesses) }),
+  harness_upgrade: (o) => harnessUpgradeResult(o),
 };
 
+function harnessStatusRow(value: unknown): CliHarnessStatus {
+  const row = rec(value);
+  return pick({
+    engine: oneOf(row.engine, CLI_ENGINES),
+    installed: bool(row.installed),
+    version: optStr(row, "version", 128),
+    canUpgrade: bool(row.canUpgrade),
+    running: int(row.running, 0, MAX_SESSIONS),
+  });
+}
+
+function harnessStatusList(value: unknown): CliHarnessStatus[] {
+  return arr(value, CLI_ENGINES.length).map(harnessStatusRow);
+}
+
+function harnessUpgradeResult(o: Rec): CliHarnessUpgradeResult {
+  return pick({
+    engine: oneOf(o.engine, CLI_ENGINES),
+    ok: bool(o.ok),
+    upgraded: bool(o.upgraded),
+    previousVersion: optStr(o, "previousVersion", 128),
+    version: optStr(o, "version", 128),
+    error: optStr(o, "error", 512),
+    output: optStr(o, "output", 8192),
+  });
+}
+
+export function parseCliHarnessStatuses(value: unknown): CliHarnessStatus[] | null {
+  return guard(() => harnessStatusList(value));
+}
+
+export function parseCliHarnessUpgradeResult(value: unknown): CliHarnessUpgradeResult | null {
+  return guard(() => harnessUpgradeResult(rec(value)));
+}
+
 export interface SkillOption { name: string; description: string }
-export interface SkillCatalog { skills: SkillOption[] }
+/** Keep commands separate on the wire. Older clients would otherwise send them as skills. */
+export interface SkillCatalog { skills: SkillOption[]; commands?: SkillOption[] }
 export const SKILL_LIMIT = 512;
 export const skillCommandName = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,127}$/u;
 
-function skillCatalog(o: Rec): SkillCatalog {
-  return { skills: arr(o.skills, SKILL_LIMIT).map(item => {
+function skillRows(value: unknown): SkillOption[] {
+  return arr(value, SKILL_LIMIT).map(item => {
     const row = rec(item), name = str(row.name, 128, 1);
     if (!skillCommandName.test(name)) fail();
     return { name, description: str(row.description, 300) };
-  }) };
+  });
+}
+function skillCatalog(o: Rec): SkillCatalog {
+  return { skills: skillRows(o.skills), ...(present(o, "commands") && { commands: skillRows(o.commands) }) };
 }
 export function parseSkillCatalog(value: unknown): SkillCatalog | null {
   return guard(() => skillCatalog(rec(value)));
@@ -2396,7 +2909,7 @@ export function parseCliOpResult<K extends CliOp>(op: K, value: unknown): CliOpR
 
 // A cli.reply result is typed per op by parseCliOpResult once Core knows which
 // op the opId belongs to; here it only has to be bounded plain JSON.
-const RESULT_MAX_DEPTH = 6;
+const RESULT_MAX_DEPTH = 10;
 
 function plainJson(value: unknown, depth: number): unknown {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
@@ -2482,6 +2995,13 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           reason: oneOf(o.reason, CLI_TURN_REASONS),
           error: optStr(o, "error", CLI_LIMITS.turnError),
         });
+      case "cli.suggestion":
+        return pick({
+          type: "cli.suggestion" as const,
+          ref: ref(o.ref),
+          text: normalizeCliSuggestion(str(o.text, 4096)),
+          turnId: optStr(o, "turnId", CLI_LIMITS.itemId, 1),
+        });
       case "cli.request": {
         const fields = requestFields(o);
         return pick({ type: "cli.request" as const, ref: ref(o.ref), ...fields });
@@ -2524,14 +3044,14 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         });
       case "cli.term.error":
         return { type: "cli.term.error", sid: sid(o.sid), code: oneOf(o.code, CLI_ERROR_CODES) };
-      case "cli.team.call":
-        return {
-          type: "cli.team.call",
-          callId: str(o.callId, CLI_LIMITS.opId, 1),
-          ref: ref(o.ref),
-          command: str(o.command, 64, 1),
-          args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+      case "cli.team.call": {
+        const callId = str(o.callId, CLI_LIMITS.opId, 1);
+        const args = plainJson(rec(o.args), 0) as Record<string, unknown>;
+        if (o.ref === null && isCliOpenCommand(o.command) && isAbsoluteCwd(args.sourceCwd)) {
+          return { type: "cli.team.call", callId, ref: null, command: o.command, args };
+        }
+        return { type: "cli.team.call", callId, ref: ref(o.ref), command: str(o.command, 64, 1), args };
+      }
       case "cli.secret.call":
         return {
           type: "cli.secret.call",
@@ -2548,6 +3068,26 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
         };
+      case "cli.memory.call":
+        return {
+          type: "cli.memory.call",
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ref: ref(o.ref),
+          command: str(o.command, 64, 1),
+          args: plainJson(rec(o.args), 0) as Record<string, unknown>,
+        };
+      case "cli.kb.call":
+        return {
+          type: "cli.kb.call",
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ref: ref(o.ref),
+          command: str(o.command, 64, 1),
+          args: plainJson(rec(o.args), 0) as Record<string, unknown>,
+        };
+      case "cli.accounts":
+        return { type: "cli.accounts", accounts: parseCliAccountViews(o.accounts) ?? fail() };
+      case "cli.auth":
+        return { type: "cli.auth", flow: parseCliAuthFlowView(o.flow) ?? fail() };
       default:
         return fail();
     }
@@ -2566,7 +3106,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           opId: str(o.opId, CLI_LIMITS.opId, 1),
           op,
           args,
-          deadlineMs: int(o.deadlineMs, 1, op === "compact" ? CLI_OP_TIMEOUT_MS.compact : CLI_LIMITS.deadlineMs),
+          deadlineMs: int(o.deadlineMs, 1, Math.max(CLI_LIMITS.deadlineMs, CLI_OP_TIMEOUT_MS[op])),
         } as CoreCliMessage;
       }
       case "cli.term.open":
@@ -2602,6 +3142,7 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           type: "cli.team.result" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
           ok,
+          uncertain: optBool(o, "uncertain"),
           text,
           data,
           error,
@@ -2635,6 +3176,36 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
         if (!ok && !error) fail();
         return pick({
           type: "cli.todo.result" as const,
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ok,
+          text,
+          data,
+          error,
+        });
+      }
+      case "cli.memory.result": {
+        const ok = bool(o.ok);
+        const text = optStr(o, "text", ITEM_TEXT_MAX);
+        const data = present(o, "data") ? (plainJson(rec(o.data), 0) as Record<string, unknown>) : undefined;
+        const error = optStr(o, "error", CLI_LIMITS.message);
+        if (!ok && !error) fail();
+        return pick({
+          type: "cli.memory.result" as const,
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ok,
+          text,
+          data,
+          error,
+        });
+      }
+      case "cli.kb.result": {
+        const ok = bool(o.ok);
+        const text = optStr(o, "text", ITEM_TEXT_MAX);
+        const data = present(o, "data") ? (plainJson(rec(o.data), 0) as Record<string, unknown>) : undefined;
+        const error = optStr(o, "error", CLI_LIMITS.message);
+        if (!ok && !error) fail();
+        return pick({
+          type: "cli.kb.result" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
           ok,
           text,
@@ -2717,6 +3288,7 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           removeIds: present(o, "removeIds") ? arr(o.removeIds, MAX_ITEMS_PER_MESSAGE).map((entry) => str(entry, CLI_LIMITS.itemId, 1)) : undefined,
           reset: optBool(o, "reset"),
           more: optBool(o, "more"),
+          nextBefore: optStr(o, "nextBefore", CLI_LIMITS.itemId + 32, 1),
           continues: optBool(o, "continues"),
           snapshot: present(o, "snapshot") ? arr(o.snapshot, 200).map(v => str(v, 512, 66)) : undefined,
         });
@@ -2725,6 +3297,15 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           type: "telemetry" as const,
           key: key(o.key),
           telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
+        });
+      case "suggestion":
+        return pick({
+          type: "suggestion" as const,
+          key: key(o.key),
+          text: normalizeCliSuggestion(str(o.text, 4096)),
+          id: optStr(o, "id", CLI_LIMITS.itemId, 1),
+          turnId: optStr(o, "turnId", CLI_LIMITS.itemId, 1),
+          source: present(o, "source") ? oneOf(o.source, CLI_SUGGESTION_SOURCES) : undefined,
         });
       case "term.opened":
         return {
@@ -2747,7 +3328,12 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           message: optStr(o, "message", CLI_LIMITS.message),
         });
       case "summary":
-        return { type: "summary", waiting: int(o.waiting, 0, 1_000_000), running: int(o.running, 0, 1_000_000) };
+        return pick({
+          type: "summary" as const,
+          waiting: int(o.waiting, 0, 1_000_000),
+          running: int(o.running, 0, 1_000_000),
+          paused: present(o, "paused") ? bool(o.paused) : undefined,
+        });
       case "requests": {
         const sessionKey = key(o.key);
         const requests = arr(o.requests, CLI_LIMITS.requestsPerSession).map(requestView);
@@ -2777,6 +3363,17 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
         }
         fail();
       }
+      case "attention":
+        return {
+          type: "attention",
+          sessions: arr(o.sessions, CLI_LIMITS.listSessions).map(attentionView),
+          needsYou: int(o.needsYou, 0, 1_000_000),
+          unread: int(o.unread, 0, 1_000_000),
+        };
+      case "cli.accounts":
+        return { type: "cli.accounts", deviceId: deviceIdOf(o.deviceId), accounts: parseCliAccountViews(o.accounts) ?? fail() };
+      case "cli.auth":
+        return { type: "cli.auth", flow: parseCliAuthFlowView(o.flow) ?? fail() };
       case "pong":
         return { type: "pong" };
       default:
@@ -2790,6 +3387,13 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
 const CLI_COMMAND_RECORD = /^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/\1>\s*)+$/;
 export function isCliCommandRecord(text: string): boolean {
   return CLI_COMMAND_RECORD.test(text) || /^\/compact(?:[ \t][^\r\n]*)?$/i.test(text.trim());
+}
+
+/** Internal slash commands sent alongside a message (`/model`, `/effort`) that
+ * update CLI settings without producing a visible user turn in the transcript. */
+const HIDDEN_QUEUE_COMMAND = /^\/(?:model|effort)[ \t]+\S[^\r\n]*$/i;
+export function isHiddenQueueCommand(text: string): boolean {
+  return HIDDEN_QUEUE_COMMAND.test(text.trim());
 }
 
 export const CLI_COMPACT_TEXT = "上下文已压缩";
@@ -2811,6 +3415,43 @@ export function unwrapPastedContent(text: string): string {
   if (!text.includes("pasted_content")) return text;
   const unwrapped = text.replace(PASTED_CONTENT_TAG, "");
   return unwrapped === text ? text : unwrapped.trim();
+}
+
+/** UTF-16 offsets into the unmodified message, before parsing media or annotations. */
+export interface CliPasteRange { start: number; length: number }
+
+export function parseCliPasteRanges(text: unknown, value: unknown): CliPasteRange[] | undefined {
+  if (typeof text !== "string" || !Array.isArray(value) || !value.length || value.length > 200) return;
+  const ranges: CliPasteRange[] = [];
+  let end = 0;
+  const splitsPair = (at: number) => at > 0 && at < text.length &&
+    text.charCodeAt(at - 1) >= 0xd800 && text.charCodeAt(at - 1) <= 0xdbff &&
+    text.charCodeAt(at) >= 0xdc00 && text.charCodeAt(at) <= 0xdfff;
+  for (const row of value) {
+    if (!row || !Number.isSafeInteger(row.start) || !Number.isSafeInteger(row.length)) return;
+    const { start, length } = row as CliPasteRange;
+    if (start < end || length < 1 || start + length > text.length || splitsPair(start) || splitsPair(start + length)) return;
+    ranges.push({ start, length });
+    end = start + length;
+  }
+  return ranges;
+}
+
+export function splitCliPastes(text: string, ranges?: CliPasteRange[]): { text: string; pastes: string[] } {
+  const valid = parseCliPasteRanges(text, ranges);
+  if (!valid) return { text, pastes: [] };
+  const pastes: string[] = [];
+  const parts: string[] = [];
+  let end = 0;
+  for (const { start, length } of valid) {
+    const part = text.slice(end, start).trim();
+    if (part) parts.push(part);
+    end = start + length;
+    pastes.push(text.slice(start, end));
+  }
+  const rest = text.slice(end).trim();
+  if (rest) parts.push(rest);
+  return { text: parts.join("\n\n"), pastes };
 }
 
 export type CliUserInlineSegment =
@@ -2928,6 +3569,20 @@ export function parseUserMessageParts(text: string): CliUserMessagePart[] {
 
 export function isPlainUserMessageParts(parts: readonly CliUserMessagePart[]): boolean {
   return parts.length === 1 && parts[0].kind === "text" && parts[0].segments.length === 1 && parts[0].segments[0].kind === "text";
+}
+
+export const CLI_NOTE_CONTEXT = 32;
+export interface CliNoteContext {
+  prefix: string;
+  suffix: string;
+}
+
+export function parseCliNoteContext(value: unknown): CliNoteContext | undefined {
+  if (value === undefined) return;
+  return guard(() => {
+    const o = rec(value);
+    return { prefix: str(o.prefix, CLI_NOTE_CONTEXT), suffix: str(o.suffix, CLI_NOTE_CONTEXT) };
+  }) ?? undefined;
 }
 
 export interface CliSentAnnotation {
@@ -3055,4 +3710,80 @@ export function modelFailureReason(text: string): string | null {
   if (status === 529 || status >= 500 || /overloaded|unavailable|internal server/i.test(raw)) return "模型服务暂时不可用";
   if (/timeout|timed out|ECONN|ENOTFOUND|network|fetch failed|socket/i.test(raw)) return "连接不上模型服务";
   return "模型服务返回了错误";
+}
+
+export interface CliSessionSortUpdate {
+  key: CliSessionKey;
+  sortOrder: number | null;
+}
+
+export interface SortableCliSession {
+  key: CliSessionKey;
+  createdAt?: number;
+  lastActivityAt: number;
+  sortOrder?: number;
+}
+
+/** Effective sort score (higher = earlier): user-defined sortOrder first, else real createdAt, else lastActivityAt. */
+export function sessionSortScore(session: Pick<SortableCliSession, "createdAt" | "lastActivityAt" | "sortOrder">): number {
+  return session.sortOrder ?? session.createdAt ?? session.lastActivityAt;
+}
+
+/** User-defined sortOrder descending (when set), falling back to createdAt descending, then lastActivityAt descending, then key. */
+export function compareSessionsByOrder(a: SortableCliSession, b: SortableCliSession): number {
+  const scoreDiff = sessionSortScore(b) - sessionSortScore(a);
+  if (scoreDiff !== 0) return scoreDiff;
+  const createdA = a.createdAt ?? a.lastActivityAt;
+  const createdB = b.createdAt ?? b.lastActivityAt;
+  return createdB - createdA || b.lastActivityAt - a.lastActivityAt || a.key.localeCompare(b.key);
+}
+
+/** Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`. */
+export function computeSessionSortUpdates(
+  siblings: readonly SortableCliSession[],
+  movingKey: CliSessionKey,
+  targetKey: CliSessionKey,
+  after: boolean,
+): CliSessionSortUpdate[] {
+  if (movingKey === targetKey) return [];
+  const ordered = [...siblings].sort(compareSessionsByOrder);
+  const from = ordered.findIndex((s) => s.key === movingKey);
+  if (from < 0) return [];
+  const [moving] = ordered.splice(from, 1);
+  const targetIdx = ordered.findIndex((s) => s.key === targetKey);
+  if (targetIdx < 0) return [];
+  const insertAt = targetIdx + (after ? 1 : 0);
+  if (insertAt === from) return [];
+  ordered.splice(insertAt, 0, moving);
+
+  const above = insertAt > 0 ? sessionSortScore(ordered[insertAt - 1]) : undefined;
+  const below = insertAt + 1 < ordered.length ? sessionSortScore(ordered[insertAt + 1]) : undefined;
+
+  if (above === undefined && below !== undefined) {
+    return [{ key: movingKey, sortOrder: below + 1 }];
+  }
+  if (below === undefined && above !== undefined) {
+    return [{ key: movingKey, sortOrder: above - 1 }];
+  }
+  if (above !== undefined && below !== undefined) {
+    const mid = (above + below) / 2;
+    if (mid < above && mid > below) {
+      return [{ key: movingKey, sortOrder: mid }];
+    }
+    let start = insertAt - 1;
+    const end = insertAt + 1;
+    const anchor = sessionSortScore(ordered[end]);
+    while (start > 0 && sessionSortScore(ordered[start - 1]) <= anchor + (end - start + 1)) {
+      start -= 1;
+    }
+    const updates: CliSessionSortUpdate[] = [];
+    for (let i = start; i <= end - 1; i += 1) {
+      const nextScore = anchor + (end - i);
+      if (ordered[i].sortOrder !== nextScore) {
+        updates.push({ key: ordered[i].key, sortOrder: nextScore });
+      }
+    }
+    return updates;
+  }
+  return [];
 }

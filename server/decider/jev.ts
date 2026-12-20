@@ -8,13 +8,16 @@
 // the offered keys and the most likely one, every probability a number in
 // [0, 1]. Anything else is `malformed`, and the caller keeps today's rule.
 // Error bodies are never read into a message: they can echo the request.
+import type { ProxyAgent } from "undici";
 import type {
-  BackendRequest, BackendResult, ChoiceAnswer, DeciderAnswer, DeciderBackend, DeciderQuestion, ScoreAnswer, YesNoAnswer,
+  BackendRequest, BackendResult, ChoiceAnswer, ChoiceQuestion, DeciderAnswer, DeciderBackend, DeciderQuestion, ScoreAnswer, YesNoAnswer,
 } from "./types.ts";
 import { isLoopback } from "../provider-key-check.ts";
 
 export const JEV_DEFAULT_BASE_URL = "https://api.typesafe.ai";
 export const JEV_MODEL = "jev-latest";
+const PERSONAL_JEV_MODEL = "jev-1.14.0";
+const proxies = new Map<string, ProxyAgent>();
 export const JEV_MAX_OPTIONS = 255;
 export const JEV_MIN_LEVELS = 2;
 export const JEV_MAX_LEVELS = 10;
@@ -50,7 +53,7 @@ export function questionsFit(questions: Record<string, DeciderQuestion>): boolea
 }
 
 type WireQuestion =
-  | { type: "choice"; instructions: string; criteria: Record<string, string> }
+  | { type: "choice"; instructions: string; criteria: ChoiceQuestion["options"] }
   | { type: "score"; instructions: string; criteria: string[] }
   | { type: "noul"; instructions: string; criteria?: { true?: string; false?: string } };
 
@@ -79,7 +82,7 @@ const isProbability = (value: unknown): value is number =>
 const SUM_TOLERANCE = 0.1;
 const EPSILON = 1e-9;
 
-function parseChoice(raw: Record<string, unknown>, question: Extract<DeciderQuestion, { type: "choice" }>): ChoiceAnswer | null {
+function parseChoice(raw: Record<string, unknown>, question: ChoiceQuestion, strict: boolean): ChoiceAnswer | null {
   const offered = new Set(Object.keys(question.options));
   const choice = raw.choice;
   if (typeof choice !== "string" || !offered.has(choice)) return null;
@@ -91,14 +94,16 @@ function parseChoice(raw: Record<string, unknown>, question: Extract<DeciderQues
     probabilities[key] = value;
     sum += value;
   }
-  if (!(Math.abs(sum - 1) <= SUM_TOLERANCE)) return null;
+  // The personal group policies require a complete distribution. The room relay may omit zeroes.
+  if (strict && Object.keys(probabilities).length !== offered.size) return null;
+  if (Math.abs(sum - 1) > (strict ? 0.01 : SUM_TOLERANCE)) return null;
   const pTop = probabilities[choice];
   if (pTop === undefined) return null;
   const others = Object.entries(probabilities).filter(([key]) => key !== choice).map(([, value]) => value);
   const runnerUp = others.length ? Math.max(...others) : 0;
   // Ties break to the first key on the vendor side; a choice that is not
   // the most likely option means the answer is not what it claims to be.
-  if (runnerUp > pTop + EPSILON) return null;
+  if (runnerUp > pTop + (strict ? 0 : EPSILON)) return null;
   return { type: "choice", choice, pTop, margin: pTop - runnerUp, probabilities };
 }
 
@@ -129,14 +134,15 @@ const WIRE_TYPE = { choice: "choice", score: "score", yesno: "noul" } as const;
 export function parseJevResponse(
   body: unknown,
   questions: Record<string, DeciderQuestion>,
+  strict = false,
 ): { ok: true; answers: Record<string, DeciderAnswer>; inputTokens?: number; model?: string } | { ok: false } {
   if (!isRecord(body) || !isRecord(body.answers)) return { ok: false };
   const answers: Record<string, DeciderAnswer> = {};
   for (const [id, question] of Object.entries(questions)) {
     const raw = body.answers[id];
     if (!isRecord(raw)) return { ok: false };
-    if (raw.type !== undefined && raw.type !== WIRE_TYPE[question.type]) return { ok: false };
-    const parsed = question.type === "choice" ? parseChoice(raw, question)
+    if ((strict || raw.type !== undefined) && raw.type !== WIRE_TYPE[question.type]) return { ok: false };
+    const parsed = question.type === "choice" ? parseChoice(raw, question, strict)
       : question.type === "score" ? parseScore(raw, question)
         : parseYesNo(raw);
     if (!parsed) return { ok: false };
@@ -160,14 +166,33 @@ async function decide(request: BackendRequest): Promise<BackendResult> {
   if (!endpoint || !questionsFit(request.questions)) return { ok: false, reason: "misconfigured" };
   let response: Response;
   try {
-    response = await request.fetch(endpoint, {
+    const body = jevRequestBody(request.state, request.questions);
+    const init = {
       method: "POST",
-      headers: { authorization: `Bearer ${request.key}`, "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(jevRequestBody(request.state, request.questions)),
+      headers: {
+        authorization: `Bearer ${request.key}`, "content-type": "application/json", accept: "application/json",
+        ...(request.assets ? { "TypeSafe-Danger-Zone-Images": "true" } : {}),
+      },
+      body: JSON.stringify({ ...body, model: request.personal ? PERSONAL_JEV_MODEL : JEV_MODEL, assets: request.assets }),
       signal: request.signal,
-      // Never replay the key to wherever a redirect points.
-      redirect: "error",
-    });
+      redirect: "error" as const,
+    };
+    if (request.proxy) {
+      const { fetch: proxyFetch, ProxyAgent } = await import("undici");
+      let dispatcher = proxies.get(request.proxy);
+      if (!dispatcher) {
+        dispatcher = new ProxyAgent(request.proxy);
+        if (proxies.size >= 4) {
+          const [oldUrl, old] = proxies.entries().next().value!;
+          proxies.delete(oldUrl);
+          void old.close().catch(() => {});
+        }
+        proxies.set(request.proxy, dispatcher);
+      }
+      response = await proxyFetch(endpoint, { ...init, dispatcher }) as unknown as Response;
+    } else {
+      response = await request.fetch(endpoint, init);
+    }
   } catch {
     // The caller tells a timeout or a Stop from a dead network by its own signals.
     return { ok: false, reason: "unreachable" };
@@ -182,7 +207,7 @@ async function decide(request: BackendRequest): Promise<BackendResult> {
   } catch {
     return { ok: false, reason: "malformed" };
   }
-  const parsed = parseJevResponse(body, request.questions);
+  const parsed = parseJevResponse(body, request.questions, request.personal);
   return parsed.ok ? parsed : { ok: false, reason: "malformed" };
 }
 

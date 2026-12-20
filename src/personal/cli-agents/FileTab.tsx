@@ -3,20 +3,17 @@
 // HTML render by default (HTML runs in a sandboxed page with its folder's assets);
 // images and video show directly. On the computer that runs the session the
 // "⋯" menu also opens the file with its default app or shows it in its folder.
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Expand, MoreHorizontal, RefreshCw, Shrink } from "lucide-react";
-import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
-import { fileFolder, relativeInside, resolveFileRef, type CliFileView, type FileRef } from "../../../shared/cli-files";
-import type { FileSyntaxSpan } from "../../../shared/chat-file-formats";
+import { CLI_FILE_MAX_BYTES, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { fileFolder, hasRenderedSource, relativeInside, resolveFileRef, type CliFileView, type FileRef } from "../../../shared/cli-files";
+import { FileContent, FileDownload, FileModeSwitch, type FileMode } from "../components/FileContent";
 import { copyText } from "../../lib/copy-text";
 import { desktop } from "../api";
 import type { OpenFileHandler } from "../AgentDesktop";
 import { cliErrorText, fetchFile, filePage, fileRawUrl } from "./api";
 import { pageMeta, rememberPageMeta } from "./page-meta";
-import "./file-tab.css";
-
-const RichText = lazy(() => import("../AgentDesktop").then((module) => ({ default: module.RichText })));
 
 export interface FileTabTarget {
   id: string;
@@ -48,42 +45,6 @@ function ago(ms: number, now = Date.now()): string {
   return new Date(ms).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" }) + " 修改";
 }
 
-function highlighted(text: string, spans?: FileSyntaxSpan[]): ReactNode {
-  if (!spans?.length) return text;
-  const parts: ReactNode[] = [];
-  let offset = 0;
-  for (const { start, end, kind } of spans) {
-    if (start < offset || end <= start || end > text.length) continue;
-    if (start > offset) parts.push(text.slice(offset, start));
-    parts.push(<span data-syntax={kind} key={start}>{text.slice(start, end)}</span>);
-    offset = end;
-  }
-  parts.push(text.slice(offset));
-  return parts;
-}
-
-/** Source with a line gutter; the referenced lines are marked and scrolled into view. */
-function FileSource({ content, highlights, line, endLine }: { content: string; highlights?: FileSyntaxSpan[]; line?: number; endLine?: number }) {
-  const box = useRef<HTMLDivElement>(null);
-  const count = useMemo(() => content.split("\n").length, [content]);
-  const gutter = useMemo(() => Array.from({ length: count }, (_, index) => index + 1).join("\n"), [count]);
-  const body = useMemo(() => highlighted(content, highlights), [content, highlights]);
-  const target = line && line <= count ? line : undefined;
-  useLayoutEffect(() => {
-    const element = box.current, mark = element?.querySelector<HTMLElement>(".na-file-hit");
-    if (element && mark) element.scrollTop = Math.max(0, mark.offsetTop - element.clientHeight / 3);
-  }, [target, content]);
-  return <div className="na-file-code" ref={box} tabIndex={0}>
-    <div className="na-file-lines">
-      <pre className="na-file-gutter" aria-hidden="true">{gutter}</pre>
-      <pre className="na-file-source"><code>{body}</code></pre>
-      {target ? <div className="na-file-hit" style={{ top: `calc(${target - 1} * var(--na-file-lh))`, height: `calc(${Math.max(1, Math.min(endLine ?? target, count) - target + 1)} * var(--na-file-lh))` }}/> : null}
-    </div>
-  </div>;
-}
-
-type Mode = "view" | "source";
-
 export function FileTab({ target, session, deviceName, local, onOpenFile, onTitle }: {
   target: FileTabTarget;
   session?: CliSessionView;
@@ -98,8 +59,9 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
   const [view, setView] = useState<CliFileView>();
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
-  const [mode, setMode] = useState<Mode>("view");
+  const [mode, setMode] = useState<FileMode>(target.ref.line ? "source" : "view");
   const [page, setPage] = useState<{ url: string; error?: string }>();
+  const [localMedia, setLocalMedia] = useState<{ path: string; url: string }>();
   // the open file takes over the conversation area in place: the iframe is not moved, so the page keeps its state
   const [full, setFull] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
@@ -125,7 +87,7 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
     return () => { live = false; };
   }, [view, mode, target.key]);
 
-  useEffect(() => { setMode("view"); }, [requested]);
+  useEffect(() => { setMode(target.ref.line ? "source" : "view"); }, [requested, target.ref.line, target.nonce]);
   useEffect(() => {
     if (!full) return;
     const exit = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setFull(false); } };
@@ -137,6 +99,19 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
     const timer = setTimeout(() => setNotice(""), 1800);
     return () => clearTimeout(timer);
   }, [notice]);
+
+  useEffect(() => {
+    if (!local || !desktop?.localMediaUrl || !view || (view.kind !== "video" && view.kind !== "audio")) {
+      setLocalMedia(undefined);
+      return;
+    }
+    let live = true;
+    const targetPath = view.path;
+    void desktop.localMediaUrl(targetPath)
+      .then((res) => { if (live) setLocalMedia(res.ok && res.url ? { path: targetPath, url: res.url } : undefined); })
+      .catch(() => { if (live) setLocalMedia(undefined); });
+    return () => { live = false; };
+  }, [local, view, reload]);
 
   const name = view?.name ?? (requested.split(/[\\/]/).filter(Boolean).pop() || requested);
   const meta = useMemo(() => view?.kind === "html" && view.content ? pageMeta(view.content) : undefined, [view]);
@@ -150,8 +125,11 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
   // inside the project: its path from the project folder (the project's own name at its root)
   const inProject = session?.cwd ? relativeInside(session.cwd, folder) : undefined;
   const shownFolder = inProject === undefined ? folder : inProject || (session?.cwd.split(/[\\/]/).filter(Boolean).pop() ?? folder);
-  const switchable = view?.kind === "html" || view?.kind === "markdown";
+  const switchable = view?.content !== undefined && hasRenderedSource(view.kind, view.name);
   const canOpenLocally = local && !!desktop?.openPath;
+  const canFetchBytes = !!view && view.size <= CLI_FILE_MAX_BYTES;
+  const directLocalMediaUrl = view && localMedia?.path === view.path ? localMedia.url : undefined;
+  const canStreamMedia = !!view && (view.kind === "video" || view.kind === "audio") && (!!directLocalMediaUrl || !!view.streamable);
 
   async function localAction(action: "open" | "reveal") {
     setMenu(undefined);
@@ -178,36 +156,26 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
     </div>;
   } else if (!view) {
     body = <div className="na-file-state" role="status">正在读取…</div>;
-  } else if (view.kind === "html" && mode === "view") {
-    body = page?.error ? <div className="na-file-state" role="alert"><b>{page.error}</b></div>
+  } else {
+    const open: OpenFileHandler = (ref, external) => onOpenFile(target.key, ref, external, folder);
+    const html = page?.error ? <div className="na-file-state" role="alert"><b>{page.error}</b></div>
       : page?.url ? <iframe key={page.url + reload} className="na-file-page" src={page.url} title={name} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer"/>
       : <div className="na-file-state" role="status">正在打开页面…</div>;
-  } else if (view.kind === "markdown" && mode === "view") {
-    const base = fileFolder(view.path);
-    const open: OpenFileHandler = (ref, external) => onOpenFile(target.key, ref, external, base);
-    body = <div className="na-file-markdown"><Suspense fallback={<pre className="cli-plain">{view.content}</pre>}><RichText value={view.content ?? ""} onOpenFile={open}/></Suspense></div>;
-  } else if (view.kind === "image") {
-    body = <div className="na-file-media"><img src={fileRawUrl(target.key, view.path)} alt={name}/></div>;
-  } else if (view.kind === "video" || view.kind === "audio") {
-    body = <div className="na-file-media">{view.kind === "video" ? <video src={fileRawUrl(target.key, view.path)} controls playsInline/> : <audio src={fileRawUrl(target.key, view.path)} controls/>}</div>;
-  } else if (view.kind === "pdf" || view.kind === "binary") {
-    body = <div className="na-file-state"><b>无法预览这种文件</b><span>{size(view.size)}</span>
+    const fallback = <div className="na-file-state"><b>{canFetchBytes || canStreamMedia ? "无法预览此文件" : "文件超过 8 MB，请在电脑上打开"}</b><span>{size(view.size)}</span>
       <span className="na-file-state-actions">
         {canOpenLocally ? <button type="button" onClick={() => void localAction("open")}>用默认应用打开</button>
-          : <a href={fileRawUrl(target.key, view.path, true)} download={name}>下载</a>}
+          : canFetchBytes && <FileDownload url={fileRawUrl(target.key, view.path, true)} name={name}/>}
       </span>
     </div>;
-  } else {
-    body = <FileSource content={view.content ?? ""} highlights={view.highlights} line={target.ref.line} endLine={target.ref.endLine}/>;
+    const mediaRawUrl = directLocalMediaUrl ?? (canFetchBytes || canStreamMedia ? fileRawUrl(target.key, view.path) : undefined);
+    body = <FileContent key={`${view.path}:${reload}`} file={view} mode={mode} rawUrl={mediaRawUrl}
+      line={target.ref.line} endLine={target.ref.endLine} page={html} onOpenFile={open} fallback={fallback}/>;
   }
 
   return <section className="na-file" data-full={full || undefined} aria-label={`文件：${name}`}>
     <header className="na-file-head">
       <div className="na-file-title"><strong title={absolute}>{meta?.title || name}</strong><small title={absolute}>{meta?.title ? `${shownFolder} · ${name}` : shownFolder}</small></div>
-      {switchable ? <span className="na-file-mode" role="group" aria-label="显示方式">
-        <button type="button" aria-pressed={mode === "view"} onClick={() => setMode("view")}>预览</button>
-        <button type="button" aria-pressed={mode === "source"} onClick={() => setMode("source")}>源码</button>
-      </span> : null}
+      {switchable && <FileModeSwitch mode={mode} change={setMode}/>}
       <button type="button" className="na-file-icon" title="重新读取" aria-label="重新读取" onClick={() => setReload((value) => value + 1)}><RefreshCw size={14}/></button>
       {view?.kind === "html" ? <button type="button" className="na-file-icon" title={full ? "还原" : "放大"} aria-label={full ? "还原" : "放大"} onClick={() => setFull((value) => !value)}>{full ? <Shrink size={14}/> : <Expand size={14}/>}</button> : null}
       <button type="button" ref={menuButton} className="na-file-icon" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded={!!menu}
@@ -223,7 +191,7 @@ export function FileTab({ target, session, deviceName, local, onOpenFile, onTitl
       {canOpenLocally ? <button type="button" role="menuitem" onClick={() => void localAction("open")}>{view?.kind === "html" ? "在浏览器中打开" : "用默认应用打开"}</button> : null}
       {canOpenLocally && desktop?.revealPath ? <button type="button" role="menuitem" onClick={() => void localAction("reveal")}>在文件夹中显示</button> : null}
       <button type="button" role="menuitem" onClick={() => void copyPath()}>复制路径</button>
-      {!canOpenLocally && view ? <a role="menuitem" href={fileRawUrl(target.key, view.path, true)} download={name} onClick={() => setMenu(undefined)}>下载</a> : null}
+      {!canOpenLocally && canFetchBytes && view ? <FileDownload closeMenu={() => setMenu(undefined)} url={fileRawUrl(target.key, view.path, true)} name={name}/> : null}
     </FileMenu>, document.body) : null}
   </section>;
 }

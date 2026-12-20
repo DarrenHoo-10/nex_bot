@@ -12,10 +12,11 @@
 // throws.
 import type { Decider } from "./index.ts";
 import type { DeciderFailure } from "./types.ts";
+import { DECISION_POLICIES } from "./service.ts";
 
 /** Turn starts take seconds anyway, and people far from the US West Coast
  * see 400–700 ms round trips; 1.5 s keeps a slow answer usable. */
-export const ROOM_ROUTING_TIMEOUT_MS = 1_500;
+export const ROOM_ROUTING_TIMEOUT_MS = DECISION_POLICIES.roomRouting.timeout;
 /** Bench calibration: answers at >= 0.6 were right 92–99% of the time. */
 export const ROOM_ROUTING_MIN_PROBABILITY = 0.6;
 export const EVERYONE_OPTION = "__everyone__";

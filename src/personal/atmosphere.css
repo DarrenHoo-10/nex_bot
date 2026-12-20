@@ -142,58 +142,6 @@
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 .6 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
 }
 
-/* Satin resin: broad soft light, a translucent rim, and inset pearl eyes.
-   Highlights scale with the avatar; all existing shapes and states remain. */
-.rk-workspace .companion-avatar {
-  --companion-unit: calc(var(--companion-size, 36px) / 100);
-  --companion-cast-shadow: #113b501f;
-}
-.rk-workspace .companion-body {
-  isolation: isolate;
-  overflow: hidden;
-  background:
-    radial-gradient(ellipse at 24% 8%, #ffffff47, transparent 54%),
-    radial-gradient(ellipse at 88% 84%, #052d3c52, transparent 62%),
-    linear-gradient(155deg, color-mix(in srgb, var(--companion-color) 82%, #b6e5de), var(--companion-color) 56%, color-mix(in srgb, var(--companion-color) 87%, #164453));
-  box-shadow:
-    inset 0 calc(var(--companion-unit) * 1.2) calc(var(--companion-unit) * 2) #ffffff70,
-    inset calc(var(--companion-unit) * 1.6) 0 calc(var(--companion-unit) * 3) #ffffff26,
-    inset calc(var(--companion-unit) * -1.5) calc(var(--companion-unit) * -2.5) calc(var(--companion-unit) * 5) #072e3c33,
-    0 calc(var(--companion-unit) * 4) calc(var(--companion-unit) * 7) var(--companion-cast-shadow);
-}
-.rk-workspace .companion-body::before,
-.rk-workspace .companion-body::after { content: ""; position: absolute; pointer-events: none; }
-.rk-workspace .companion-body::before {
-  inset: 2%;
-  border-radius: inherit;
-  border: max(.5px, var(--companion-unit)) solid #ffffff12;
-  border-top-color: #ffffff40;
-  border-left-color: #ffffff26;
-  background: radial-gradient(ellipse at 5% 100%, #b9fff023, transparent 55%);
-}
-.rk-workspace .companion-body::after {
-  inset: 65% 16% 3% 9%;
-  border-radius: 50%;
-  background: radial-gradient(ellipse, #b9fff028, transparent 70%);
-}
-.rk-workspace .companion-highlight {
-  inset: 5% 9% auto;
-  height: 43%;
-  border-radius: 48% 52% 64% 36%;
-  background: radial-gradient(ellipse at 32% 4%, #ffffff26, transparent 72%);
-}
-.rk-workspace .companion-eyes { z-index: 1; }
-.rk-workspace .companion-eyes > span {
-  background: linear-gradient(110deg, #ffffff, #e2f5ed);
-  box-shadow:
-    inset calc(var(--companion-unit) * -.6) 0 calc(var(--companion-unit) * 1.2) #ffffffb3,
-    0 calc(var(--companion-unit) * 1.2) calc(var(--companion-unit) * 1.8) #063c3e70,
-    0 0 calc(var(--companion-unit) * 2) #e5fff133;
-}
-.rk-workspace .companion-cheek { z-index: 1; width: 8%; height: 3%; background: #ddfff82b; }
-.rk-workspace .companion-avatar[data-state="done"] .companion-eyes > span { box-shadow: none; }
-.rk-workspace[data-dark="1"] .companion-avatar { --companion-cast-shadow: #020b1c55; }
-
 .rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .modal) {
   background: var(--popover);
   border-color: var(--border);

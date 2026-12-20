@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement } from "react";
+import { act, createElement, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "./api";
@@ -7,7 +7,7 @@ import type { TodoItem } from "../../shared/personal-todos";
 
 const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as { platform?: string; minimize?: ReturnType<typeof vi.fn> } | undefined }));
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api, get desktop() { return fixture.desktop; } }));
-vi.mock("./auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null }));
+vi.mock("./auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null, AccountDeletion: () => null }));
 vi.mock("../../shared/html-preview", async (original) => {
   const actual = await original<typeof import("../../shared/html-preview")>();
   return { ...actual, htmlPreviewParts: vi.fn(actual.htmlPreviewParts) };
@@ -86,6 +86,150 @@ async function enter(options: KeyboardEventInit = {}) {
   return event;
 }
 
+it("keeps the chat mounted across a Core restart and call expiry, but drops it on a privacy change", async () => {
+  vi.useFakeTimers();
+  try {
+    const field = composer();
+    await type("未发送草稿");
+    field.focus();
+    const transcript = container.querySelector(".transcript");
+    let rows = [{ id: "reply", seq: 1, role: "assistant", kind: "message", content: "已保存的回答", task_id: "old", stream_progress: "历史调用详情" }];
+    fixture.api.mockImplementation(async (url: string) => {
+      if (url.startsWith("state?")) return state;
+      if (url.startsWith("agents/messages")) return { sync: state.sync, streaming: [], messages: rows, hasMore: false };
+      return {};
+    });
+    const change = async (next: State["sync"]) => {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+    };
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await change({ ...sync, bootId: "second", revision: 1 });
+    expect(composer()).toBe(field);
+    await settle();
+    expect(container.textContent).toContain("已保存的回答");
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    rows = [{ ...rows[0], stream_progress: "" }];
+    await change({ ...state.sync, privacyEpoch: 2, revision: 2, callRetention: { since: 1, tasks: ["old"] } });
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(container.textContent).toContain("已保存的回答");
+    await settle();
+    expect(composer()).toBe(field);
+    expect(composer().value).toBe("未发送草稿");
+    expect(document.activeElement).toBe(field);
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    await change({ ...sync, bootId: "second", privacyEpoch: 3 });
+    expect(container.textContent).not.toContain("已保存的回答");
+    expect(composer()).not.toBe(field);
+  } finally { vi.useRealTimers(); }
+});
+
+it("opens the shelf, document and verified sources on demand and keeps reading and book revisions separate", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  const chapter = { id: "first", revision: "edition", title: "工程约定", saved: false, unread: false, contributors: ["伙伴"], updatedAt: 10 };
+  const book = { id: "A/B", revision: "book", title: "新项目", cover: "tech", scope: "workspace", chapters: [chapter], updatedAt: 10 };
+  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true };
+  const blocks = [
+    { id: "heading", kind: "heading", text: "任务范围", sourceIds: [] },
+    { id: "text", kind: "paragraph", text: "先看**预览**再`打包`。", sourceIds: ["one"] },
+    { id: "table", kind: "table", text: "", rows: [["阶段", "步骤"], ["日常", "静态检查"]], sourceIds: [] },
+  ];
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") return shelf;
+    if (route === "memory/library/book?bookId=A%2FB") return { ...book, chapters: [{ ...chapter, blocks, changedBlockIds: [] }],
+      sourceIds: ["one"], memoryCount: 1, documentCount: 0, related: [] };
+    if (route === "memory/library/sources") return { sources: [{ id: "one", chapterId: "first", title: "约定", origin: "user", updatedAt: 4, content: "发布前先预览" }] };
+    return fallback(route);
+  });
+  const requests = () => fixture.api.mock.calls.filter(([route]) => route.startsWith("memory/library")).map(([route, body]) => [route, body]);
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  expect(requests()).toEqual([]);
+  await press('button[aria-label="知识库"]');
+  expect(container.querySelector(".contact-sidebar")).toBeNull();
+  expect(requests()).toEqual([["memory/library/shelf", undefined], ["memory/library/reading-state", { initialize: "shelf" }]]);
+  await press(".lib-volume");
+  expect(container.querySelector(".lib-manuscript h3")?.textContent).toBe("任务范围");
+  expect(container.querySelector(".lib-manuscript table")?.textContent).toContain("静态检查");
+  expect(requests()).toHaveLength(3);
+  await press('.lib-toolbar [aria-label="在文档中查找"]');
+  const input = container.querySelector<HTMLInputElement>(".lib-find input")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "预览再打包");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(container.querySelectorAll('.lib-manuscript mark[data-hit="0"]')).toHaveLength(3);
+  await press('[aria-label="关闭查找"]');
+  await press(".lib-cite");
+  expect(requests().at(-1)).toEqual(["memory/library/sources", { bookId: "A/B", revision: "book" }]);
+  expect(container.querySelector(".lib-reference")?.textContent).toContain("发布前先预览");
+  expect(container.querySelector(".lib-reference")?.textContent).not.toContain("原话");
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+  await press(".lib-manuscript .lib-star");
+  expect(requests().at(-1)).toEqual(["memory/library/reading-state", { bookId: "A/B", chapterId: "first", revision: "edition", saved: true }]);
+  await press(".lib-path button");
+  await press('[aria-label="我的收藏"]');
+  expect(container.querySelector(".lib-result")?.textContent).toContain("工程约定");
+  expect(requests().filter(([route]) => route === "memory/library/options" || route === "memory/library")).toHaveLength(0);
+});
+
+it("opens the pending items only on request and keeps all memories accessible without a book", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") return { enabled: true, composeEnabled: false, revision: "empty", books: [], pendingCount: 1 };
+    if (route === "memory/library") return { enabled: true, items: [{ id: "loose", kind: "fact", title: "偏好", content: "早上", origin: "user",
+      scope: "workspace", assistants: [], evidence: [], pending: true, updatedAt: 4 }] };
+    return fallback(route);
+  });
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
+  expect(container.querySelector(".lib-volume")).toBeNull();
+  expect(fixture.api.mock.calls.some(([route]) => route === "memory/library")).toBe(false);
+  await act(async () => { container.querySelector<HTMLButtonElement>(".lib-memory-links button:last-child")!.click(); });
+  expect(container.querySelector('.library-filters button[aria-pressed="true"]')?.textContent).toBe("待整理");
+  expect(container.querySelector(".library-item")?.textContent).toContain("偏好");
+  await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="返回书架"]')!.click(); });
+  expect(container.querySelector(".library-layout")).toBeNull();
+  expect(container.querySelector(".lib-memory-links")?.textContent).toContain("全部记忆");
+});
+
+it("does not fall back to the item browser after a permission failure", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") throw Object.assign(new Error("无权查看"), { status: 403 });
+    return fallback(route);
+  });
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
+  expect(container.querySelector('.memory-library [role="alert"]')?.textContent).toContain("无权查看");
+  expect(fixture.api.mock.calls.some(([path]) => path === "memory/library")).toBe(false);
+});
+
+it("falls back on a shelf 404 and searches topic evidence locally", async () => {
+  const reads = () => fixture.api.mock.calls.filter(([path]) => path === "memory/library");
+  expect(reads()).toHaveLength(0);
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => route === "memory/library/shelf" ? Promise.reject(Object.assign(new Error(), { status: 404 })) : route === "memory/library" ? {
+    enabled: false, items: [
+      { id: "one", kind: "core", title: "关于我", content: "使用中文", origin: "core", scope: "workspace", assistants: [], evidence: [], updatedAt: 2 },
+      { id: "two", kind: "topic", title: "周报", content: "本周进展", origin: "summary", scope: "restricted", assistants: ["研究助手"], updatedAt: 1,
+        evidence: [{ content: "每周五交付", origin: "user", assistant: "研究助手", updatedAt: 1 }] },
+    ],
+  } : fallback(route));
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
+  const library = container.querySelector<HTMLElement>(".memory-library")!;
+  expect(library.textContent).toContain("长期记忆已关闭");
+  expect(library.querySelectorAll(".library-item")).toHaveLength(2);
+  const search = library.querySelector<HTMLInputElement>('input[aria-label="搜索记忆"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "周五");
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(library.querySelectorAll(".library-item")).toHaveLength(1);
+  await act(async () => { library.querySelector<HTMLButtonElement>(".library-item")!.click(); });
+  expect(library.querySelector("article h2")?.textContent).toBe("周报");
+  expect(library.querySelector("details[open]")?.textContent).toContain("每周五交付");
+  expect(reads()).toHaveLength(1);
+});
+
 it("opens the authenticated Feishu settings from a Stock management link", async () => {
   const previous = location.href;
   try {
@@ -108,10 +252,45 @@ it("opens the authenticated Feishu settings from a Stock management link", async
   }
 });
 
-it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
+it("previews user portraits without changing the account until saved", async () => {
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  state.userAvatar = { appearance: { kind: "preset", id: "cap" }, animated: false, version: 4 };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "user-avatar" })); });
+  const open = async () => {
+    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click());
+    const change = document.querySelector<HTMLButtonElement>('.acct-menu .acct-avatar-btn[aria-label="更换头像"]')!;
+    await act(async () => change.click());
+    const portraits = [...container.querySelectorAll(".user-avatar-picker [data-user-preset]")];
+    expect(portraits).toHaveLength(6);
+    expect(portraits.every(item => item.textContent === "" && item.getAttribute("aria-label"))).toBe(true);
+    expect(container.querySelector(".user-avatar-picker .portrait-preview")?.textContent).toBe("");
+    expect(container.querySelector(".user-series, .user-avatar-picker input[type=checkbox]")).toBeNull();
+    expect(container.querySelector(".user-avatar-picker .custom-avatar-section")?.textContent).toBe("上传图片");
+    expect(container.querySelector(".user-avatar-picker .portrait-motion")).not.toBeNull();
+    const selected = container.querySelector<HTMLButtonElement>('[data-user-preset="cap"]')!;
+    await act(async () => { selected.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+    expect(container.querySelector('[data-user-preset="breeze"]')?.getAttribute("aria-checked")).toBe("true");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-user-preset="breeze"]')!.click());
+    expect(container.querySelector(".user-avatar-picker .portrait-preview img")?.getAttribute("src")).toContain("user-breeze.webp");
+    const motion = container.querySelector<HTMLElement>(".user-avatar-picker .portrait-motion")!;
+    expect(motion.style.backgroundImage).toContain("motion-breeze.webp");
+    await act(async () => container.querySelector<HTMLButtonElement>(".portrait-replay")!.click());
+    expect(container.querySelector(".user-avatar-picker .portrait-motion")).not.toBe(motion);
+    expect(container.querySelector(".account-avatar img")?.getAttribute("src")).toContain("user-cap.webp");
+  };
+  await open();
+  await act(async () => container.querySelector<HTMLButtonElement>('.user-avatar-picker button[aria-label="关闭弹窗"]')!.click());
+  expect(fixture.api.mock.calls.some(([route]) => route === "user/avatar")).toBe(false);
+  await open();
+  await act(async () => container.querySelector<HTMLButtonElement>(".user-avatar-picker .portrait-footer button:last-child")!.click());
+  expect(fixture.api).toHaveBeenCalledWith("user/avatar", { appearance: { kind: "preset", id: "breeze" }, version: 4 });
+  expect(container.querySelector(".user-avatar-picker")).toBeNull();
+});
+
+function mockPhoneWidth() {
   const originalMatchMedia = window.matchMedia;
   window.matchMedia = ((query: string) => ({
-    matches: query === "(min-width: 721px)" ? false : originalMatchMedia(query).matches,
+    matches: query === "(min-width: 721px)" ? false : query === "(max-width: 720px)" || originalMatchMedia(query).matches,
     media: query,
     onchange: null,
     addListener: () => {},
@@ -120,6 +299,11 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     removeEventListener: () => {},
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
+  return originalMatchMedia;
+}
+
+it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
+  const originalMatchMedia = mockPhoneWidth();
   try {
     fixture.api.mockImplementation(async (route: string) => {
       if (route.startsWith("state?view=workspace")) return state;
@@ -128,9 +312,13 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
       return {};
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
+    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
+    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
     expect(container.querySelector('button[aria-label="返回设置"]')).toBeNull();
@@ -145,6 +333,10 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     await act(async () => { backBtn.click(); });
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
+
+    await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
+    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
   } finally {
     window.matchMedia = originalMatchMedia;
   }
@@ -184,6 +376,76 @@ it("opens assistant details from its own button and switches assistants only aft
   expect(container.querySelector(".assistant-switch-panel")).toBeNull();
   expect(title().textContent).toContain("Other");
   expect(fixture.api.mock.calls.some(([route]) => route.startsWith("agents/messages?bot=other"))).toBe(true);
+});
+
+it("guides an empty workspace to create its first Agent", async () => {
+  state = { ...state, bots: [] };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "no-agents" })); });
+  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的第一个 Agent");
+  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建第一个 Agent");
+  await act(async () => { container.querySelector<HTMLButtonElement>(".welcome button.primary")!.click(); });
+  const dialog = container.querySelector("dialog.create-hub-dialog")!;
+  expect(dialog.getAttribute("aria-label")).toBe("创建助手");
+  const name = dialog.querySelector<HTMLInputElement>('input[name="name"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "总管");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route !== "bots") return fallback(route);
+    state = { ...state, bots: [{ id: "new-agent", name: "总管", instructions: "" }] };
+    return { id: "new-agent" };
+  });
+  await act(async () => { dialog.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+  expect(fixture.api).toHaveBeenCalledWith("bots", expect.objectContaining({ name: "总管" }));
+  expect(fixture.api.mock.calls.find(([route]) => route === "bots")?.[1]).not.toHaveProperty("main");
+  expect(container.querySelector(".ds-welcome h1")?.textContent).toBe("总管");
+});
+
+it("keeps the new assistant visible through a stale directory read and a delayed first feed", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  try {
+    let releaseFeed!: () => void;
+    const waitForFeed = new Promise<void>(resolve => { releaseFeed = resolve; });
+    let reads = 0;
+    const fallback = fixture.api.getMockImplementation()!;
+    const created = { id: "new-agent", name: "新助手", instructions: "已同步" };
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route === "bots") return { id: created.id };
+      if (route.startsWith("state?view=workspace") && route.includes("bot=new-agent")) {
+        if (++reads === 1) return state;
+        return { ...state, bots: [...state.bots, created] };
+      }
+      if (route.startsWith("agents/messages?bot=new-agent")) await waitForFeed;
+      return fallback(route);
+    });
+    const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "create-mobile" })); });
+    await press('.contact-sidebar button[aria-label="新建"]');
+    const dialog = container.querySelector("dialog.create-hub-dialog")!;
+    await press(".create-hub-tile.is-bot");
+    expect(container.querySelector("dialog.create-hub-dialog")).toBe(dialog);
+    const input = dialog.querySelector<HTMLInputElement>('input[name="name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, created.name);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { dialog.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(reads).toBe(2);
+    expect(container.querySelector("dialog.create-hub-dialog")).toBeNull();
+    expect(container.querySelector(".assistant-switch-trigger strong")?.textContent).toBe(created.name);
+    const welcome = container.querySelector(".ds-welcome");
+    expect(welcome?.querySelector("h1")?.textContent).toBe(created.name);
+    expect(container.querySelector(".history-loading")).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
+    await act(async () => { releaseFeed(); });
+    expect(container.querySelector(".ds-welcome")).toBe(welcome);
+    expect(welcome?.querySelector("p")?.textContent).toBe(created.instructions);
+    expect(fixture.api.mock.calls.filter(([route]) => route === "bots")).toHaveLength(1);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
 });
 
 describe("Personal composer (Web, Electron and Android WebView)", () => {
@@ -234,6 +496,22 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(container.textContent).toContain("已有结果");
   });
 
+  it.each([
+    { kind: "plush", id: "iris", src: "/companions/plush/iris.webp" },
+    { kind: "custom", id: "bot-photo-42", src: "/api/bots/avatars/bot-photo-42" },
+  ])("uses the active bot's $kind avatar while processing", async ({ kind, id, src }) => {
+    state = {
+      ...state,
+      bots: [{ ...state.bots[0], appearance_json: JSON.stringify({ kind, id }) }],
+      tasks: [{ id: "t1", bot_id: "agent", origin: "owner", status: "running" }],
+    };
+    await act(async () => { sources[0].emit("change", sync); await new Promise(resolve => setTimeout(resolve, 200)); });
+    const row = container.querySelector(".processing-message");
+    expect(row?.querySelector(".agent-glyph")?.getAttribute("data-avatar")).toBe(id);
+    expect(row?.querySelector("img")?.getAttribute("src")).toBe(src);
+    expect(row?.querySelector(".companion-badge")).toBeNull();
+  });
+
   it("keeps the processing row until the finished task's reply is ready to commit", async () => {
     state = { ...state, tasks: [{ id: "t1", bot_id: "agent", origin: "owner", status: "running" }] };
     await act(async () => { sources[0].emit("change", sync); await new Promise(resolve => setTimeout(resolve, 200)); });
@@ -255,12 +533,49 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     state.approvals = [{ id: "approval", bot_id: "agent", argument_hash: "digest", tool_name: "device.exec", arguments_json: '{"action":"device.exec","deviceId":"fixture","command":"fixture"}', authorization_snapshot_json: "{}", remember_label: "执行终端命令 · Fixture device" }];
     await act(async () => { window.dispatchEvent(new Event("focus")); await new Promise((resolve) => setTimeout(resolve, 200)); });
     const buttons = [...container.querySelectorAll<HTMLButtonElement>(".approval .actions button")];
-    expect(buttons.map((button) => button.textContent)).toEqual(["允许一次", "始终允许", "拒绝"]);
+    expect(buttons.map((button) => button.textContent)).toEqual(["先聊两句", "拒绝", "始终允许", "允许一次"]);
     expect(buttons.every((button) => button.classList.contains("conversation-action"))).toBe(true);
-    expect(buttons[1].title).toContain("Fixture device");
-    await act(async () => { buttons[1].click(); });
+    expect(buttons[2].title).toContain("Fixture device");
+    await act(async () => { buttons[2].click(); });
     expect(fixture.api).toHaveBeenCalledWith("approvals", { id: "approval", hash: "digest", allow: true, remember: true });
   });
+  it("hides Always allow when remember_disabled is true", async () => {
+    state.approvals = [{ id: "approval-restricted", bot_id: "agent", argument_hash: "digest-restricted", tool_name: "web.fetch", arguments_json: '{"action":"web.fetch","url":"https://unregistered.example.test"}', authorization_snapshot_json: '{"secretOriginMismatch":true}', remember_label: "使用密钥「API」· 目标域名不一致", remember_disabled: true } as unknown as State["approvals"][number]];
+    await act(async () => { window.dispatchEvent(new Event("focus")); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".approval .actions button")];
+    expect(buttons.map((button) => button.textContent)).toEqual(["先聊两句", "拒绝", "允许一次"]);
+  });
+  it("discusses a tool without a grant or skip button and focuses the existing draft", async () => {
+    state.approvals = [{ id: "p", bot_id: "agent", argument_hash: "digest", tool_name: "device.exec", arguments_json: "{}", authorization_snapshot_json: "{}", remember_disabled: 1 }];
+    await act(async () => { window.dispatchEvent(new Event("focus")); await new Promise(resolve => setTimeout(resolve, 200)); });
+    await type("已有草稿");
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".approval .actions button")];
+    expect(buttons.map(b => b.textContent)).toEqual(["先聊两句", "拒绝", "允许一次"]);
+    await act(async () => { buttons[0].click(); });
+    expect(fixture.api).toHaveBeenCalledWith("approvals", { id: "p", hash: "digest", allow: false, action: "discuss" });
+    expect(document.activeElement).toBe(composer());
+    expect(composer().value).toBe("已有草稿");
+  });
+
+  it.each(["discuss", "skip"])("settles a recommendation with %s without choosing an option", async askAction => {
+    const asks = [{ id: "ask", kind: "choice", title: "选哪个", options: [{ label: "甲" }, { label: "乙" }] }];
+    const history = [{ id: "reply", role: "assistant", kind: "message", content: "请选一个", created_at: 1, seq: 1, asks }];
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: /[?&]after=[1-9]/.test(route) ? [] : history, streaming: [], hasMore: false };
+      return {};
+    });
+    await act(async () => { sources[0].emit("change", { ...sync, reset: true }); await new Promise(resolve => setTimeout(resolve, 200)); });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".ask-choice footer button")];
+    expect(buttons.map(b => b.textContent)).toEqual(["先聊两句", "跳过"]);
+    await act(async () => { buttons[askAction === "discuss" ? 0 : 1].click(); });
+    expect(fixture.api).toHaveBeenCalledWith("agents/input", expect.objectContaining({
+      botId: "agent", askId: "ask", askAction, attachments: [], text: askAction === "discuss" ? expect.stringContaining("暂不执行") : expect.stringContaining("最佳判断"),
+    }));
+    expect(container.querySelector(".ask-choice [data-chosen]")).toBeNull();
+    if (askAction === "discuss") expect(document.activeElement).toBe(composer());
+  });
+
   it("opens a read-only routine and allows only confirmed shutdown or deletion", async () => {
     state.routines = [{ id: "r", bot_id: "agent", name: "例行巡检", prompt: "检查状态", schedule_kind: "interval", task_kind: "monitor", interval_ms: 300000, enabled: 1, next_due_at: 1900000000000 }];
     state.occurrences = [{ id: "occ", bot_id: "agent", name: "例行巡检", status: "skipped", reason: "已过期", scheduled_at: 1800000000000 }];
@@ -316,6 +631,48 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(composer().value).toBe("保留的草稿");
   });
 
+  it("shows modelStatus banner copy per reason, disables send until ready, and clears automatically on state push", async () => {
+    await type("准备发送");
+    const sendButton = () => container.querySelector<HTMLButtonElement>('button[aria-label="发送消息"]')!;
+    const noticeDiv = () => container.querySelector<HTMLDivElement>(".model-chooser-notice > div");
+    const noticeButton = () => container.querySelector<HTMLButtonElement>(".model-chooser-notice > div > button");
+
+    // no_provider
+    state = { ...state, config: undefined, modelStatus: { agent: { ready: false, reason: "no_provider" } }, modelStatusDefault: { ready: false, reason: "no_provider" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("连接模型后，Agent 就能开始工作。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+    expect(sendButton().disabled).toBe(true);
+
+    // no_key (even when legacy state.config exists)
+    state = { ...state, config: { id: "default", default_model: "" }, modelStatus: { agent: { ready: false, reason: "no_key", provider: "OpenAI" } }, modelStatusDefault: { ready: false, reason: "no_key", provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("「OpenAI」还没有保存 API Key。");
+    expect(noticeButton()?.textContent).toBe("去填写");
+    expect(sendButton().disabled).toBe(true);
+
+    // no_model (even when legacy state.config exists) and button still opens ProviderSettings
+    state = { ...state, config: { id: "default", default_model: "" }, modelStatus: { agent: { ready: false, reason: "no_model", provider: "OpenAI" } }, modelStatusDefault: { ready: false, reason: "no_model", provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("还差一步：为「OpenAI」选择默认模型。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+    expect(sendButton().disabled).toBe(true);
+    await act(async () => { noticeButton()!.click(); });
+    expect(container.querySelector(".model-chooser-notice [data-provider-settings]")).not.toBeNull();
+
+    // ready via state push hides banner automatically and enables send
+    state = { ...state, config: { id: "default", default_model: "gpt-4o" }, modelStatus: { agent: { ready: true, provider: "OpenAI" } }, modelStatusDefault: { ready: true, provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(container.querySelector(".model-chooser-notice")).toBeNull();
+    expect(sendButton().disabled).toBe(false);
+
+    // Without any bots, falls back to modelStatusDefault
+    state = { ...state, bots: [], modelStatus: {}, modelStatusDefault: { ready: false, reason: "no_model", provider: "默认供应商" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("还差一步：为「默认供应商」选择默认模型。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+  });
+
   it("does not submit an IME confirmation or Shift+Enter, and sends after the 150ms guard", async () => {
     vi.spyOn(Date, "now").mockReturnValue(2_000);
     await type("中文消息");
@@ -369,6 +726,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     fixture.api.mockImplementation((route: string, body?: { clientId?: string }) => {
       if (route.startsWith("state?view=workspace")) return Promise.resolve(state);
       if (route === "attachments") return Promise.resolve({ id: "file-1", name: filename, size: 4 });
+      if (route === "preview?bot=agent&attachmentId=file-1") return Promise.resolve({ exists: true, title: filename, fileKind: "binary", canDownload: true });
       if (route === "agents/input") {
         clientId = String(body?.clientId ?? "");
         return new Promise((resolve) => { releaseInput = () => resolve({}); });
@@ -407,6 +765,10 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(links).toHaveLength(1);
     expect(links[0].getAttribute("href")).toBe("/api/attachments/file-1");
     expect(links[0].textContent).toBe(filename);
+    expect(links[0].getAttribute("aria-label")).toBe(`预览 ${filename}`);
+    await act(async () => { links[0].click(); });
+    expect(fixture.api.mock.calls.some(([route]) => route === "preview?bot=agent&attachmentId=file-1")).toBe(true);
+    expect(container.querySelector(".chat-file-reader a[download]")?.getAttribute("href")).toBe("/api/preview/raw?bot=agent&attachmentId=file-1&download=1");
   });
 
   it("keeps the in-progress row when a newer sync supersedes the send reload", async () => {
@@ -448,6 +810,8 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
       return {};
     });
     await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    // The live reply plays out at a reading pace (StreamingEdge); wait for the whole of it.
+    await act(async () => { for (let i = 0; i < 40 && !(container.querySelector(".transcript")?.textContent ?? "").includes("另一段"); i++) await new Promise((resolve) => setTimeout(resolve, 50)); });
     const transcript = container.querySelector(".transcript")!.textContent ?? "";
     expect(transcript.split("完整回复").length - 1).toBe(1);
     expect(transcript).toContain("另一段");
@@ -591,6 +955,19 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
   const cardButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".job-card .actions button, .job-card + .job-response-actions button")].map(button => button.textContent);
   const cardButton = (label: string) => [...container.querySelectorAll<HTMLButtonElement>(".job-card .actions button, .job-card + .job-response-actions button")].find(button => button.textContent === label)!;
 
+  it("renders old routine errors as plain notices without changing quoted JSON in normal replies", async () => {
+    const raw = '{"type":"error","error":{"type":"service_unavailable_error","message":"private payload"}}';
+    await show([], [
+      { id: "old-report", role: "system", kind: "error", content: "定时任务「示例检查」\n" + raw, source_key: "routine-report:r1", seq: 1, created_at: 1 },
+      { id: "quote", role: "assistant", kind: "message", content: raw, seq: 2, created_at: 2 },
+    ]);
+    const notice = container.querySelector('[data-message-id="old-report"]')!;
+    expect(notice.querySelector(".failure-notice strong")?.textContent).toBe("定时任务「示例检查」");
+    expect(notice.querySelector(".failure-notice p")?.textContent).toBe("模型服务暂时繁忙，请稍后再试。");
+    expect(notice.outerHTML).not.toMatch(/private payload|service_unavailable_error|<details/);
+    expect(container.querySelector('[data-message-id="quote"]')?.textContent).toContain("private payload");
+  });
+
   it("shows the hand-off as a marker and the report as a card whose actions follow the job's current stage", async () => {
     const latest = { id: "r1", state: "question", summary: "已整理 12 个文件", question: "要保留截图吗？", messageId: "report-msg", createdAt: 2 };
     await show([job({ stage: "question", latestReport: latest })], [
@@ -611,14 +988,14 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(cardButtons()).toEqual([]);
     await show([job({ stage: "done", endedAt: 3, latestReport: { ...latest, state: "ready", question: null } })], [report("ready")]);
     expect(cardButtons()).toEqual([]);
-    // A failed job is retried or opened, not stopped; its card leads with the first sentence and folds the rest.
+    // Keep actions, but never put private diagnostics into the DOM, even inside a disclosure.
     await show([job({ stage: "failed", latestReport: { ...latest, state: "failed", question: null } })], [report("failed", { content: "后台任务「整理下载文件夹」\n模型服务连接超时。请求地址：http://127.0.0.1:1/v1。错误代码 ETIMEDOUT" })]);
     expect(cardButtons()).toEqual(["重试", "查看"]);
-    expect(container.querySelector(".job-card-body > p")?.textContent).toBe("模型服务连接超时。");
-    expect(container.querySelector(".job-card-detail")?.textContent).toBe("详细信息请求地址：http://127.0.0.1:1/v1。错误代码 ETIMEDOUT");
+    expect(container.querySelector(".job-card .failure-notice p")?.textContent).toBe("服务响应超时，请稍后重试");
+    expect(container.querySelector(".job-card")?.outerHTML).not.toMatch(/ETIMEDOUT|127\.0\.0\.1|详细信息/);
     await show([job({ stage: "failed", latestReport: { ...latest, state: "failed", question: null } })], [report("failed", { content: '后台任务「整理下载文件夹」\n400: {"type":"rate_limit_error"}' })]);
-    expect(container.querySelector(".job-card-body > p")?.textContent).toBe("执行时出错了。");
-    expect(container.querySelector(".job-card-detail")?.textContent).toBe('详细信息400: {"type":"rate_limit_error"}');
+    expect(container.querySelector(".job-card .failure-notice p")?.textContent).toBe("请求太频繁，请稍后再试。");
+    expect(container.querySelector(".job-card")?.outerHTML).not.toMatch(/rate_limit_error|详细信息/);
     await act(async () => cardButton("重试").click());
     expect(fixture.api).toHaveBeenCalledWith("jobs/input", { jobId: "job-1", text: "再试一次", clientId: expect.any(String) });
     await act(async () => cardButton("查看").click());
@@ -682,6 +1059,26 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(fixture.api).toHaveBeenCalledWith("agents/input", expect.objectContaining({ text: "主对话的问题" }));
   });
 
+  it("defaults bulk archive to ended failures, preserves the selected revision and undoes the returned batch", async () => {
+    await show([job({stage:"failed",canArchive:true,version:3}),
+      job({id:"ask",title:"等待回答",stage:"question",canArchive:true,version:2}),
+      job({id:"busy",title:"运行中",canArchive:false,version:0})], []);
+    const action = (label: string) => [...container.querySelectorAll<HTMLButtonElement>(".job-panel button")].find(button => button.textContent === label)!;
+    await act(async () => action("批量归档").click());
+    const checks = [...container.querySelectorAll<HTMLInputElement>('.job-panel input[type="checkbox"]')];
+    expect(checks.map(input => input.checked)).toEqual([true,false,false]);
+    expect(checks[2].disabled).toBe(true);
+    fixture.api.mockResolvedValueOnce({batchId:"batch",changed:[{id:"job-1"}],skipped:[]});
+    await act(async () => action("归档所选（1）").click());
+    expect(fixture.api).toHaveBeenCalledWith("jobs/archive", expect.objectContaining({
+      botId:"agent", targets:[{ id:"job-1",taskId:"job-task",version:3 }],
+    }));
+    fixture.api.mockResolvedValueOnce({batchId:"undo",changed:[{id:"job-1"}],skipped:[]});
+    await act(async () => action("撤销").click());
+    expect(fixture.api).toHaveBeenCalledWith("jobs/restore", expect.objectContaining({botId:"agent",batchId:"batch"}));
+    expect(fixture.api.mock.calls.some(call => call[0] === "jobs/input" || call[0] === "jobs/stop")).toBe(false);
+  });
+
   it("lists open jobs in the right inspector panel without stop controls, opens one as its own conversation, and the stop key stops only the main chat", async () => {
     await show([job(), job({ id: "job-2", title: "导出报告", stage: "question", taskId: "job-task-2" }), job({ id: "job-3", title: "旧任务", stage: "done", endedAt: 5 })], [],
       [{ id: "owner-task", bot_id: "agent", origin: "owner", status: "running" }, { id: "job-task", bot_id: "agent", origin: "job", status: "running" }]);
@@ -736,6 +1133,40 @@ it("opens an inline finance topic in the shared chat and replies to its original
   expect(fixture.api.mock.calls.some(([route]) => route === "agents/finance")).toBe(false);
 });
 
+it("reveals quote and copy for just the tapped message and dismisses them without hiding timestamps", async () => {
+  const messages = [
+    { id: "question", role: "user", kind: "message", content: "用户问题", created_at: 1, seq: 1 },
+    { id: "first", role: "assistant", kind: "message", content: "连续回复一", created_at: 2, seq: 2 },
+    { id: "last", role: "assistant", kind: "message", content: "连续回复二", created_at: 3, seq: 3 },
+  ];
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages, streaming: [], hasMore: false };
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "tap-actions" })); });
+  const row = (id: string) => container.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+  const tap = (id: string) => act(async () => { row(id).querySelector<HTMLElement>(".bubble p")!.click(); });
+  const tools = () => container.querySelectorAll(".message-tools");
+  expect(tools()).toHaveLength(0);
+  expect(row("question").querySelector(".message-meta")).toBeNull();
+  expect(row("last").querySelector("time")).not.toBeNull();
+  await tap("question");
+  expect(row("question").querySelector(".message-tools")?.textContent).toBe("引用复制");
+  await tap("first");
+  expect(tools()).toHaveLength(1);
+  expect(row("first").querySelector('[title="复制内容"]')).not.toBeNull();
+  await tap("first");
+  expect(tools()).toHaveLength(0);
+  await tap("last");
+  await act(async () => { container.querySelector<HTMLElement>(".transcript")!.click(); });
+  expect(tools()).toHaveLength(0);
+  await tap("question");
+  await act(async () => { row("question").querySelector<HTMLButtonElement>('[title="引用回复"]')!.click(); });
+  expect(tools()).toHaveLength(0);
+  expect(container.querySelector(".composer-dock")?.textContent).toContain("用户问题");
+});
+
 describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
   it("expands a memory-write step in place instead of opening the side panel", async () => {
     const history = [{ id: "m1", role: "assistant", kind: "message", content: "已写入长期记忆。", stream_progress: "正在记录偏好", created_at: 1, seq: 1, tool_steps: [{ id: "call1", tool_name: "memory.write", status: "succeeded", summary: "写作偏好", preview: "", created_at: 1 }] }];
@@ -753,19 +1184,20 @@ describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
     await act(async () => { more.click(); });
     expect(more.parentElement?.textContent).toContain("正在记录偏好");
     expect(more.parentElement?.querySelector('[title="复制内容"]')).toBeNull();
-    const row = container.querySelector<HTMLButtonElement>(".step-row");
+    const row = container.querySelector<HTMLButtonElement>(".step-list .step-row");
     expect(row?.textContent).toContain("写入长期记忆");
     expect(container.querySelector('[data-right="closed"]')).not.toBeNull();
     await act(async () => { row!.click(); });
-    const detail = container.querySelector(".step-detail");
+    expect(container.querySelector(".message-tools")).toBeNull();
+    const detail = container.querySelector(".step-list .step-detail");
     expect(detail?.textContent).toContain("写入内容");
     expect(detail?.textContent).toContain("报告用中文写，先给结论再给依据。");
     expect(detail?.textContent).not.toContain("saved");
     expect(fixture.api.mock.calls.some(([route]) => String(route).startsWith("preview?callId=call1"))).toBe(true);
     expect(container.querySelector(".preview-card")).toBeNull();
     expect(container.querySelector('[data-right="closed"]')).not.toBeNull();
-    await act(async () => { container.querySelector<HTMLButtonElement>(".step-row")!.click(); });
-    expect(container.querySelector(".step-detail")).toBeNull();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".step-list .step-row")!.click(); });
+    expect(container.querySelector(".step-list .step-detail")).toBeNull();
   });
 });
 
@@ -892,8 +1324,8 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     const unreadTopic = {
       conversationId: "topic-unread",
       title: "更新卡住排查",
-      audience: "public",
-      sourceContext: { channel: "feishu", chatName: "反馈群" },
+      audience: "private",
+      sourceContext: { channel: "feishu", chatType: "p2p" },
       last_activity_at: 300,
       message_count: 3,
       messages: [{ id: "tm-2", role: "assistant", content: "查到了。**NexBot macOS** 已定位" }],
@@ -939,9 +1371,9 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     expect(unreadMsgRow?.querySelector(".unread-divider")?.textContent).toBe("以下为未读消息");
     expect(scrolled).toContain(unreadMsgRow);
 
-    // Scrolling far up (> 220px) shows the floating "回到底部" capsule even with only 3 messages; clicking it returns to bottom.
+    // Scrolling far up (> 480px) shows the floating "回到底部" capsule even with only 3 messages; clicking it returns to bottom.
     const scroller = container.querySelector<HTMLDivElement>(".transcript")!;
-    let scrollTop = 400;
+    let scrollTop = 200;
     Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 400 });
     Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 1200 });
     Object.defineProperty(scroller, "scrollTop", { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value; } });
@@ -959,6 +1391,648 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
   } finally {
     Element.prototype.scrollIntoView = origScrollIntoView;
   }
+});
+
+it("keeps external group chats out of the main transcript and opens them silently from the right inspector", async () => {
+  const topics = [
+    {
+      conversationId: "group-feedback",
+      title: "键盘收回去的bug还没修复",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_feedback", chatName: "nex_bot问题反馈群", inline: true },
+      last_activity_at: 400,
+      message_count: 22,
+      unread_count: 0,
+      activeTask: null,
+    },
+    {
+      conversationId: "group-product-t1",
+      title: "iOS 侧边栏动效",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_product", chatName: "产品需求讨论群" },
+      last_activity_at: 350,
+      message_count: 6,
+      unread_count: 0,
+      activeTask: null,
+    },
+    {
+      conversationId: "group-product-t2",
+      title: "审批策略梳理",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_product", chatName: "产品需求讨论群" },
+      last_activity_at: 300,
+      message_count: 4,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const groupBotState: State = {
+    ...state,
+    bots: [
+      { id: "agent", name: "开发专家", instructions: "", read_seq: 1, last_message: "私聊最新回复", topic_count: 3, topic_unread_count: 0, unread_count: 0 },
+      { id: "peer", name: "个人助理", instructions: "", read_seq: 0, topic_count: 0, topic_unread_count: 0, unread_count: 0 },
+    ],
+    tasks: [
+      { id: "t-group-run", bot_id: "agent", conversation_id: "group-feedback", root_conversation_id: "group-feedback", origin: "owner", status: "running", objective: "处理群反馈", computer_device_id: "dev-mac", computer_device_name: "Mac Studio", external_group: 1 },
+      { id: "t-group-peer", bot_id: "peer", conversation_id: "child-peer-conv", root_conversation_id: "group-feedback", origin: "delegated", status: "awaiting_approval", objective: "子任务排查", external_group: 1 },
+    ],
+    delegations: [
+      { id: "d-group-peer", parent_task_id: "t-group-run", child_task_id: "t-group-peer", sender_bot_id: "agent", receiver_bot_id: "peer" },
+    ],
+    devices: [
+      { id: "dev-mac", name: "Mac Studio", platform: "macos" },
+    ],
+    approvals: [
+      { id: "ap-group", bot_id: "agent", root_bot_id: "agent", conversation_id: "group-feedback", root_conversation_id: "group-feedback", task_id: "t-group-run", tool_name: "skill.delete", argument_hash: "h1", arguments_json: "{}", external_group: 1 },
+      { id: "ap-group-peer", bot_id: "peer", root_bot_id: "agent", conversation_id: "child-peer-conv", root_conversation_id: "group-feedback", task_id: "t-group-peer", tool_name: "skill.delete", argument_hash: "h-peer", arguments_json: "{}", external_group: 1 },
+    ],
+    jobs: [
+      {
+        id: "job-from-group", botId: "agent", title: "群聊后台排查", stage: "running", taskId: "t-jg",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: null, createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let resolvePeerState: (() => void) | undefined;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) {
+      if (route.includes("bot=peer")) {
+        await new Promise<void>((resolve) => { resolvePeerState = resolve; });
+      }
+      return groupBotState;
+    }
+    if (route.startsWith("agents/topics?")) {
+      const params = new URLSearchParams(route.split("?")[1] ?? "");
+      if (params.get("bot") !== "agent") return { topics: [] };
+      const singleId = params.get("conversationId");
+      return { topics: singleId ? topics.filter((item) => item.conversationId === singleId) : topics };
+    }
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-feedback")) {
+        return { messages: [{ id: "gf-1", seq: 1, role: "assistant", kind: "message", content: "群内回复", conversation_id: "group-feedback", created_at: 400 }], sync, streaming: [], hasMore: false };
+      }
+      if (route.includes("conversationId=group-product-t1")) {
+        return { messages: [{ id: "gp-1", seq: 1, role: "assistant", kind: "message", content: "话题 1 回复", conversation_id: "group-product-t1", created_at: 350 }], sync, streaming: [], hasMore: false };
+      }
+      if (route.includes("conversationId=group-product-t2")) {
+        return { messages: [{ id: "gp-2", seq: 1, role: "assistant", kind: "message", content: "话题 2 回复", conversation_id: "group-product-t2", created_at: 300 }], sync, streaming: [], hasMore: false };
+      }
+      return { messages: [{ id: "mm-1", seq: 1, role: "assistant", kind: "message", content: "主对话保持干净", created_at: 100 }], sync, streaming: [], hasMore: false };
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "external-group-inspector" })); });
+
+  // Main chat shows only the private message, zero external group bubbles/approvals/computer preview, and keeps contact preview silent.
+  expect(container.querySelectorAll(".transcript-inner .topic-bubble")).toHaveLength(0);
+  expect(container.querySelectorAll(".approval")).toHaveLength(0);
+  expect(container.querySelectorAll(".task-status")).toHaveLength(0);
+  expect(container.querySelector(".cpv-entry")).toBeNull();
+  const agentRow = container.querySelector<HTMLButtonElement>('button.contact-item[data-agent="agent"]');
+  expect(agentRow?.textContent).toContain("私聊最新回复");
+  expect(agentRow?.textContent).not.toContain("群聊后台排查");
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  expect(toggle?.getAttribute("data-jobs")).toBeNull();
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+
+  // Right inspector groups the 3 external topics into 2 group entries without unread badges.
+  const groupRows = container.querySelectorAll<HTMLButtonElement>(".group-chat-row");
+  expect(groupRows).toHaveLength(2);
+  expect(groupRows[0].textContent).toContain("nex_bot问题反馈群");
+  expect(groupRows[0].textContent).toContain("飞书 · 22 条消息");
+  expect(groupRows[1].textContent).toContain("产品需求讨论群");
+  expect(groupRows[1].textContent).toContain("飞书 · 2 个话题");
+  expect(container.querySelector(".group-chats-section")?.textContent).not.toContain("未读");
+
+  // Clicking single-conversation normal group opens it directly, shows BOTH root and cross-bot delegated approvals with actual executing Bot labels, zero dead-end waiting-peer links, and the group's computer preview.
+  await act(async () => { groupRows[0].click(); });
+  expect(container.querySelector(".topic-context strong")?.textContent).toBe("nex_bot问题反馈群");
+  expect(container.querySelector(".topic-context small")?.textContent).toBe("回复到飞书群");
+  expect(container.querySelector(".group-topic-switcher")).toBeNull();
+  expect(container.querySelector(".cpv-entry-subtitle")?.textContent).toBe("处理群反馈");
+  const groupApprovals = container.querySelectorAll<HTMLElement>(".approval");
+  expect(groupApprovals).toHaveLength(2);
+  expect(groupApprovals[0].querySelector("strong")?.textContent).toContain("开发专家 需要你的批准");
+  expect(groupApprovals[1].querySelector("strong")?.textContent).toContain("个人助理 需要你的批准");
+  expect(container.querySelectorAll(".task-status")).toHaveLength(0);
+  await act(async () => { groupApprovals[1].querySelector<HTMLButtonElement>('[data-decision="once"]')!.click(); });
+  expect(fixture.api).toHaveBeenCalledWith("approvals", { id: "ap-group-peer", hash: "h-peer", allow: true });
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(2);
+
+  // Clicking multi-topic group expands its subtopics; clicking a subtopic opens it with sibling pills and hides unrelated group approvals.
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-chat-row")[1].click(); });
+  const subtopics = container.querySelectorAll<HTMLButtonElement>(".group-chat-subtopic");
+  expect(subtopics).toHaveLength(2);
+  await act(async () => { subtopics[0].click(); });
+  expect(container.querySelector(".topic-context strong")?.textContent).toBe("iOS 侧边栏动效");
+  expect(container.querySelector(".topic-context small")?.textContent).toBe("回复到飞书话题 · 产品需求讨论群");
+  expect(container.querySelectorAll(".approval")).toHaveLength(0);
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(2);
+  const pills = container.querySelectorAll<HTMLButtonElement>(".group-topic-pill");
+  expect(pills).toHaveLength(2);
+  await act(async () => { pills[1].click(); });
+  expect(container.querySelector(".topic-context strong")?.textContent).toBe("审批策略梳理");
+  expect(container.querySelectorAll(".group-topic-pill")).toHaveLength(2);
+  expect(fixture.api.mock.calls.some(([route]) => typeof route === "string" && route.startsWith("agents/topics?") && route.includes("conversationId="))).toBe(false);
+
+  // Switching to another Bot immediately isolates the group directory BEFORE the new Bot's state response resolves.
+  const peerButton = container.querySelector<HTMLButtonElement>('button.contact-item[data-agent="peer"]');
+  expect(peerButton).toBeTruthy();
+  await act(async () => { peerButton!.click(); });
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(0);
+  await act(async () => { resolvePeerState?.(); });
+  expect(container.querySelectorAll(".group-chat-row")).toHaveLength(0);
+});
+
+it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts and sibling topic sends", async () => {
+  const topics = [
+    {
+      conversationId: "group-t1",
+      title: "话题 A",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_edit", chatName: "编辑测试群" },
+      last_activity_at: 400,
+      message_count: 2,
+      unread_count: 0,
+      activeTask: null,
+    },
+    {
+      conversationId: "group-t2",
+      title: "话题 B",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_edit", chatName: "编辑测试群" },
+      last_activity_at: 300,
+      message_count: 1,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const editState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 2, topic_unread_count: 0, unread_count: 0 }],
+  };
+  let editAttempt = 0;
+  const editBodies: Array<{ messageId?: string; clientId?: string; text?: string }> = [];
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
+    if (route.startsWith("state?view=workspace")) return editState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-t1")) {
+        return {
+          messages: [
+            { id: "q-1", seq: 1, role: "user", kind: "message", content: "原排队内容", input_status: "pending", conversation_id: "group-t1", created_at: 400 },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      if (route.includes("conversationId=group-t2")) {
+        return {
+          messages: [{ id: "m-2", seq: 1, role: "assistant", kind: "message", content: "话题 B 内容", conversation_id: "group-t2", created_at: 300 }],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [], sync, streaming: [], hasMore: false };
+    }
+    if (route === "agents/edit") {
+      editAttempt++;
+      editBodies.push(body as { messageId?: string; clientId?: string; text?: string });
+      if (editAttempt === 1) throw Object.assign(new Error("服务响应超时"), { status: 408 });
+      if (editAttempt === 3) throw Object.assign(new Error("原消息已开始执行"), { status: 409 });
+      return { conversationId: "group-t1" };
+    }
+    if (route === "agents/input") return { conversationId: "group-t2" };
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "topic-edit-retry" })); });
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-chat-subtopic")[0].click(); });
+
+  // Start editing queued message q-1 and hit HTTP 408 timeout: edit mode & clientId must stay intact.
+  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
+  await act(async () => { editBtn.click(); });
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  await type("修订后内容");
+  await enter();
+  expect(editBodies).toHaveLength(1);
+  expect(editBodies[0].messageId).toBe("q-1");
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  expect(composer().value).toBe("修订后内容");
+
+  // Send a message in sibling topic B: must not clobber topic A's saved edit or retry clientId.
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[1].click(); });
+  expect(container.querySelector(".quote-bar")).toBeNull();
+  await type("话题B消息");
+  await enter();
+
+  // Return to topic A and retry: must still call agents/edit with the SAME messageId and clientId.
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[0].click(); });
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  expect(composer().value).toBe("修订后内容");
+  await enter();
+  expect(editBodies).toHaveLength(2);
+  expect(editBodies[1].messageId).toBe("q-1");
+  expect(editBodies[1].clientId).toBe(editBodies[0].clientId);
+
+  // Definite HTTP 409 rejection must exit edit mode while keeping draft text editable.
+  const editBtnAgain = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
+  await act(async () => { editBtnAgain.click(); });
+  await type("第二次修订");
+  await enter();
+  expect(editBodies).toHaveLength(3);
+  expect(container.querySelector(".quote-bar")).toBeNull();
+  expect(composer().value).toBe("第二次修订");
+});
+
+it("keeps group job reply failures scoped to the group conversation without leaking into the main chat draft", async () => {
+  const topics = [
+    {
+      conversationId: "group-job",
+      title: "群聊任务讨论",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_job", chatName: "群聊任务测试群", inline: true },
+      last_activity_at: 400,
+      message_count: 1,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const jobState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 1, topic_unread_count: 0, unread_count: 0 }],
+    jobs: [
+      {
+        id: "job-q", botId: "agent", title: "群聊排查任务", stage: "question", taskId: "t-job-q",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: { id: "rep-1", state: "question", summary: "请确认群内参数", question: "请确认群内参数", messageId: "m-job-q", createdAt: 400 },
+        createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let rejectJobInput: ((reason?: unknown) => void) | undefined;
+  const postedRoutes: Array<[string, unknown]> = [];
+  fixture.api.mockImplementation(async (route: string, body?: unknown) => {
+    if (route.startsWith("state?view=workspace")) return jobState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-job")) {
+        return {
+          messages: [
+            {
+              id: "m-job-q", seq: 1, role: "assistant", kind: "message",
+              content: "后台任务「群聊排查任务」\n请确认群内参数",
+              task_id: "t-job-q", job_id: "job-q", job_title: "群聊排查任务", job_state: "question",
+              conversation_id: "group-job", created_at: 400,
+            },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [{ id: "m-priv", seq: 1, role: "assistant", kind: "message", content: "主聊内容", created_at: 100 }], sync, streaming: [], hasMore: false };
+    }
+    if (route === "jobs/input") {
+      postedRoutes.push([route, body]);
+      return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
+    }
+    if (route === "agents/input") {
+      postedRoutes.push([route, body]);
+      return { ok: true };
+    }
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "group-job-reply-isolation" })); });
+  // Save a private main-chat draft before entering the external group.
+  await type("私聊未发送草稿");
+  expect(composer().value).toBe("私聊未发送草稿");
+
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(composer().value).toBe("");
+
+  // Start replying to the group's job question card and submit while keeping jobs/input pending.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
+  await type("群任务回答");
+  await enter();
+  expect(postedRoutes).toHaveLength(1);
+  expect(postedRoutes[0][0]).toBe("jobs/input");
+  expect(composer().value).toBe("");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  // Return to main chat BEFORE jobs/input rejects: main draft must remain untouched and never inherit the failed group job reply.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  expect(composer().value).toBe("私聊未发送草稿");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  await act(async () => { rejectJobInput?.(new Error("网络中断")); });
+  expect(composer().value).toBe("私聊未发送草稿");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  // Submitting in main chat must send to agents/input, never jobs/input.
+  await enter();
+  expect(postedRoutes).toHaveLength(2);
+  expect(postedRoutes[1][0]).toBe("agents/input");
+  expect(postedRoutes[1][1]).toEqual(expect.objectContaining({ botId: "agent", text: "私聊未发送草稿" }));
+
+  // Re-opening the group conversation restores its failed reply text and replyJob target in-place.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(composer().value).toBe("群任务回答");
+  expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
+});
+
+it("does not reattach a failed job reply target to a newer draft or edit, and restores card-only job replies with the same clientId", async () => {
+  const topics = [
+    {
+      conversationId: "group-job-rev",
+      title: "群聊任务讨论",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_job_rev", chatName: "群聊草稿版本群", inline: true },
+      last_activity_at: 400,
+      message_count: 2,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const jobState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 1, topic_unread_count: 0, unread_count: 0 }],
+    jobs: [
+      {
+        id: "job-rev", botId: "agent", title: "群聊排查任务", stage: "question", taskId: "t-job-rev",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: { id: "rep-rev", state: "question", summary: "请确认群内参数", question: "请确认群内参数", messageId: "m-job-rev", createdAt: 400 },
+        createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let rejectJobInput: ((reason?: unknown) => void) | undefined;
+  let jobInputAttempt = 0;
+  const calls: Array<{ route: string; body: Record<string, unknown> }> = [];
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
+    if (route.startsWith("state?view=workspace")) return jobState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-job-rev")) {
+        return {
+          messages: [
+            {
+              id: "m-job-rev", seq: 1, role: "assistant", kind: "message",
+              content: "后台任务「群聊排查任务」\n请确认群内参数",
+              task_id: "t-job-rev", job_id: "job-rev", job_title: "群聊排查任务", job_state: "question",
+              conversation_id: "group-job-rev", created_at: 400,
+            },
+            {
+              id: "q-pending-1", seq: 2, role: "user", kind: "message",
+              content: "原排队消息", input_status: "pending",
+              conversation_id: "group-job-rev", created_at: 410,
+            },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [], sync, streaming: [], hasMore: false };
+    }
+    if (route === "jobs/input") {
+      jobInputAttempt++;
+      calls.push({ route, body: body ?? {} });
+      if (jobInputAttempt <= 3) {
+        return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
+      }
+      return { ok: true };
+    }
+    if (route === "agents/input" || route === "agents/edit") {
+      calls.push({ route, body: body ?? {} });
+      return { conversationId: "group-job-rev" };
+    }
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "group-job-draft-revision" })); });
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+
+  // Case 1: Submit job reply A, then before jobs/input rejects, type normal message B and return to main chat.
+  // Rejection must NOT attach job A onto message B; returning to the group and submitting B must go to agents/input.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务回答 A");
+  await enter();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].route).toBe("jobs/input");
+  await type("新普通消息 B");
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(composer().value).toBe("新普通消息 B");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  await enter();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].route).toBe("agents/input");
+  expect(calls[1].body).toEqual(expect.objectContaining({ text: "新普通消息 B", conversationId: "group-job-rev" }));
+
+  // Case 2: Submit job reply A2, then start editing a queued message before jobs/input rejects.
+  // Rejection must NOT overwrite edit mode; submitting must go to agents/edit.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务回答 A2");
+  await enter();
+  expect(calls).toHaveLength(3);
+  expect(calls[2].route).toBe("jobs/input");
+  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
+  await act(async () => { editBtn.click(); });
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
+  await enter();
+  expect(calls).toHaveLength(4);
+  expect(calls[3].route).toBe("agents/edit");
+  expect(calls[3].body).toEqual(expect.objectContaining({ messageId: "q-pending-1", text: "原排队消息" }));
+
+  // Case 3: Card-only (>200 chars) job reply fails after returning to main chat; re-opening group restores the paste card & replyJob,
+  // and retrying sends the exact full pasted text with the SAME clientId.
+  const longText = "群聊长文本排查日志".repeat(30);
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  const paste = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, "clipboardData", {
+    value: { items: [], files: [], getData: (kind: string) => (kind === "text/plain" ? longText : "") },
+  });
+  await act(async () => { composer().dispatchEvent(paste); });
+  expect(paste.defaultPrevented).toBe(true);
+  expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
+  expect(composer().value).toBe("");
+  await enter();
+  expect(calls).toHaveLength(5);
+  expect(calls[4].route).toBe("jobs/input");
+  expect(calls[4].body.text).toBe(longText);
+  expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(0);
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("连接中断")); });
+
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
+  expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
+  await enter();
+  expect(calls).toHaveLength(6);
+  expect(calls[5].route).toBe("jobs/input");
+  expect(calls[5].body.text).toBe(longText);
+  expect(calls[5].body.clientId).toBe(calls[4].body.clientId);
+});
+
+it("does not restore a failed job reply target after attaching a screenshot or quoting a message in the same group", async () => {
+  const topics = [
+    {
+      conversationId: "group-job-media",
+      title: "群聊附件与引用",
+      audience: "public",
+      sourceContext: { channel: "feishu", chatType: "group", chatId: "oc_job_media", chatName: "群聊附件引用群", inline: true },
+      last_activity_at: 400,
+      message_count: 2,
+      unread_count: 0,
+      activeTask: null,
+    },
+  ];
+  const mediaState: State = {
+    ...state,
+    config: { id: "default", default_model: "gpt-4o" },
+    modelStatus: { agent: { ready: true, provider: "OpenAI" } },
+    bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 1, topic_unread_count: 0, unread_count: 0 }],
+    jobs: [
+      {
+        id: "job-media", botId: "agent", title: "群聊排查任务", stage: "question", taskId: "t-job-media",
+        originTaskId: null, todoId: null, todoVersion: null, todoStatus: null, progress: null,
+        latestReport: { id: "rep-media", state: "question", summary: "请确认群内参数", question: "请确认群内参数", messageId: "m-job-media", createdAt: 400 },
+        createdAt: 400, endedAt: null, externalGroup: true,
+      },
+    ],
+  };
+  let rejectJobInput: ((reason?: unknown) => void) | undefined;
+  const calls: Array<{ route: string; body: Record<string, unknown> }> = [];
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
+    if (route.startsWith("state?view=workspace")) return mediaState;
+    if (route.startsWith("agents/topics?")) return { topics };
+    if (route.startsWith("agents/messages?")) {
+      if (route.includes("conversationId=group-job-media")) {
+        return {
+          messages: [
+            {
+              id: "m-job-media", seq: 1, role: "assistant", kind: "message",
+              content: "后台任务「群聊排查任务」\n请确认群内参数",
+              task_id: "t-job-media", job_id: "job-media", job_title: "群聊排查任务", job_state: "question",
+              conversation_id: "group-job-media", created_at: 400,
+            },
+            {
+              id: "m-normal-1", seq: 2, role: "assistant", kind: "message",
+              content: "群内参考消息",
+              conversation_id: "group-job-media", created_at: 410,
+            },
+          ],
+          sync, streaming: [], hasMore: false,
+        };
+      }
+      return { messages: [], sync, streaming: [], hasMore: false };
+    }
+    if (route === "attachments") return { id: "file-shot", name: "shot.png", mime: "image/png", size: 4 };
+    if (route === "jobs/input") {
+      calls.push({ route, body: body ?? {} });
+      return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
+    }
+    if (route === "agents/input") {
+      calls.push({ route, body: body ?? {} });
+      return { conversationId: "group-job-media" };
+    }
+    return {};
+  });
+
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "group-job-media-quote-rev" })); });
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle");
+  if (toggle?.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { toggle!.click(); });
+  }
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+
+  // Sub-case A: Pasting a screenshot while jobs/input is in-flight bumps draftRevision so rejection never restores old job reply.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务截图前回答");
+  await enter();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].route).toBe("jobs/input");
+
+  const png = new File([Uint8Array.from([1, 2, 3, 4])], "shot.png", { type: "image/png" });
+  const pasteShot = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(pasteShot, "clipboardData", {
+    value: { items: [{ kind: "file", type: "image/png", getAsFile: () => png }], files: [] },
+  });
+  await act(async () => { composer().dispatchEvent(pasteShot); });
+  await act(async () => {
+    for (let i = 0; i < 50 && !container.querySelector(".attachment-image-draft:not(.is-uploading)"); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  });
+  expect(container.querySelector(".attachment-image-draft:not(.is-uploading)")).not.toBeNull();
+
+  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
+  expect(container.querySelector(".attachment-image-draft:not(.is-uploading)")).not.toBeNull();
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(composer().value).toBe("");
+  await enter();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].route).toBe("agents/input");
+  expect(calls[1].body).toEqual(expect.objectContaining({
+    botId: "agent",
+    conversationId: "group-job-media",
+    attachments: ["file-shot"],
+  }));
+
+  // Sub-case B: Quoting a message while jobs/input is in-flight bumps draftRevision so rejection never restores old job reply.
+  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
+  await type("旧任务引用前回答");
+  await enter();
+  expect(calls).toHaveLength(3);
+  expect(calls[2].route).toBe("jobs/input");
+
+  await act(async () => { container.querySelector<HTMLElement>('[data-message-id="m-normal-1"] .bubble p')!.click(); });
+  await act(async () => { container.querySelector<HTMLButtonElement>('[data-message-id="m-normal-1"] [title="引用回复"]')!.click(); });
+  expect(container.querySelector(".quote-bar")?.textContent).toContain("群内参考消息");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+
+  await act(async () => { rejectJobInput?.(new Error("超时")); });
+  expect(container.querySelector(".quote-bar")?.textContent).toContain("群内参考消息");
+  expect(container.querySelector(".reply-job-bar")).toBeNull();
+  expect(composer().value).toBe("");
+
+  await type("引用后的新回复");
+  await enter();
+  expect(calls).toHaveLength(4);
+  expect(calls[3].route).toBe("agents/input");
+  expect(calls[3].body).toEqual(expect.objectContaining({
+    botId: "agent",
+    conversationId: "group-job-media",
+    text: "> 开发专家：群内参考消息\n\n引用后的新回复",
+  }));
 });
 
 it("scrolls to the latest message by default when there are no unread messages, including when returning from settings", async () => {
@@ -989,15 +2063,12 @@ it("scrolls to the latest message by default when there are no unread messages, 
     expect(container.querySelector('[data-unread-target="true"]')).toBeNull();
     expect(transcriptTop()).toBe(400);
 
-    // Open Settings and return to the same assistant: the newly mounted transcript must jump to bottom again.
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const settingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
-    await act(async () => { settingsBtn.click(); });
+    // Open Settings from the sidebar's account row and return through Bot: the newly mounted transcript must jump to bottom again.
+    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-settings")!.click(); });
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
-    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeTruthy();
-    expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBeNull();
+    expect(container.querySelector(".workspace-tabs-rail")).toBeNull();
 
-    await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('.side-switch [data-tab="bot"]')!.click(); });
     expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
     expect(transcriptTop()).toBe(400);
   } finally {
@@ -1005,7 +2076,20 @@ it("scrolls to the latest message by default when there are no unread messages, 
   }
 });
 
-it("keeps the NexAgent session list sidebar when opening settings from NexAgent and exits settings cleanly", async () => {
+it("fits a saved wide sidebar to a narrow window without losing its preferred width", async () => {
+  localStorage.setItem("nexagent.railWidth", "510");
+  vi.stubGlobal("innerWidth", 760);
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "narrow-workspace" })); });
+  const handle = container.querySelector<HTMLElement>('.na-resize[role="separator"]')!;
+  expect(handle.getAttribute("aria-valuenow")).toBe("300");
+  expect(handle.getAttribute("aria-valuemax")).toBe("300");
+  vi.stubGlobal("innerWidth", 1440);
+  await act(async () => { window.dispatchEvent(new Event("resize")); });
+  expect(handle.getAttribute("aria-valuenow")).toBe("510");
+  expect(localStorage.getItem("nexagent.railWidth")).toBe("510");
+});
+
+function mockAgentDirectory() {
   class FakeWebSocket {
     static OPEN = 1;
     readyState = 1;
@@ -1030,16 +2114,84 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     notes: [],
     available: false,
   };
-  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-    new Response(JSON.stringify(payload), {
+  const board = {
+    at: sampleSession.lastActivityAt, dispatches: [], runs: [{
+      id: "run", leadKey: sampleSession.key, title: "登录联调", status: "active",
+      createdAt: sampleSession.lastActivityAt, updatedAt: sampleSession.lastActivityAt, tasks: [],
+    }],
+  };
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async url =>
+    new Response(JSON.stringify(url === "/api/cli-agents/board" ? board : payload), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }),
   );
-  const openSettingsFromMenu = async () => {
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
-    await act(async () => { openSettingsBtn.click(); });
+  return fetchSpy;
+}
+
+it("keeps one mobile tab bar in sync with the directory on header and Android back", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fetchSpy = mockAgentDirectory();
+  fixture.desktop = { platform: "android", minimize: vi.fn() };
+  try {
+    await import("./cli-agents/CliAgentsWorkspace");
+    const commits: [string, boolean][] = [];
+    const tabs = () => container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    const onRender = () => {
+      const view = container.querySelector(".cli-app")?.getAttribute("data-mobile");
+      if (view) commits.push([view, tabs().hidden]);
+    };
+    await act(async () => { root.render(createElement(Profiler, { id: "mobile", onRender }, createElement(AgentDesktop))); });
+    const bar = tabs();
+    const icon = bar.querySelector("img");
+    expect(icon).toBeTruthy();
+    const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    await press('.workspace-tabs-top [data-tab="agent"]');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const directory = container.querySelector<HTMLElement>(".cli-side")!;
+    for (const back of ["header", "android"]) {
+      await press('.cli-side button[title="修复登录"]');
+      expect(tabs()).toBe(bar);
+      expect(bar.hidden).toBe(true);
+      expect(directory.hasAttribute("inert")).toBe(true);
+      if (back === "header") await press(".cli-pane .cli-back");
+      else await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+      expect(tabs()).toBe(bar);
+      expect(bar.hidden).toBe(false);
+      expect(bar.querySelector("img")).toBe(icon);
+      expect(container.querySelector(".cli-side")).toBe(directory);
+      expect(directory.hasAttribute("inert")).toBe(false);
+    }
+    await press(".cli-side .na-tasks-entry");
+    await press(".tb-run-card .tb-row-main");
+    await press(".tb-run-lead");
+    expect(container.querySelector('.cli-pane [aria-label="返回任务"]')).not.toBeNull();
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(container.querySelector(".task-board:not([hidden]) .tb-run-card")?.getAttribute("data-expanded")).toBe("1");
+    expect(directory.hasAttribute("inert")).toBe(true);
+    expect(bar.hidden).toBe(true);
+    await press(".tb-back");
+    expect(directory.hasAttribute("inert")).toBe(false);
+    expect(tabs()).toBe(bar);
+    expect(bar.hidden).toBe(false);
+    expect(commits).toContainEqual(["pane", true]);
+    expect(commits).toContainEqual(["list", false]);
+    expect(commits.every(([view, hidden]) => hidden === (view === "pane"))).toBe(true);
+    expect(fixture.desktop.minimize).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.filter(([url]) => url === "/api/cli-agents")).toHaveLength(1);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+    fetchSpy.mockRestore();
+  }
+});
+
+it("keeps the NexAgent session list sidebar when opening settings from NexAgent and exits settings cleanly", async () => {
+  const fetchSpy = mockAgentDirectory();
+  const clickTab = async (tab: "bot" | "agent") => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(`.side-switch [data-tab="${tab}"]`)!.click(); });
+  };
+  const openSettingsFromAccount = async () => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-settings")!.click(); });
   };
   try {
     await import("./cli-agents/CliAgentsWorkspace");
@@ -1051,50 +2203,60 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "nexagent-settings-return" })); });
 
-    // Switch into NexAgent mode and let the session snapshot populate the left sidebar.
-    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    const rail = () => container.querySelector<HTMLElement>('.na-resize[role="separator"]')!;
+    const width = () => container.querySelector<HTMLElement>(".rk-workspace")!.style.getPropertyValue("--lw");
+    const resize = async (key: string) => act(async () => {
+      rail().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    });
+    expect(width()).toBe("320px");
+    await resize("ArrowRight");
+    expect(width()).toBe("332px");
+    // Switch into NexAgent mode via the Agent tab and let the session snapshot populate the left sidebar.
+    expect(container.querySelector(".mode-switcher-button")).toBeNull();
+    await clickTab("agent");
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
 
     const directoryReads = () => fetchSpy.mock.calls.filter(([url]) => url === "/api/cli-agents").length;
     expect(directoryReads()).toBe(1);
-    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    expect(width()).toBe("332px");
+    await resize("ArrowLeft");
+    expect(rail().getAttribute("aria-valuenow")).toBe("320");
+    await clickTab("bot");
     expect(container.querySelector('[data-page="cli"]')).toBeNull();
-    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    expect(width()).toBe("320px");
+    await clickTab("agent");
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);
 
-    // Open Settings from NexAgent's account menu: left sidebar must remain NexAgent's session list.
-    await openSettingsFromMenu();
+    const directory = container.querySelector(".contact-sidebar .agent-session-groups");
+    for (const next of [
+      { ...sync, bootId: "restarted" },
+      { ...sync, bootId: "restarted", privacyEpoch: 2, callRetention: { since: 1, tasks: ["historic"] } },
+    ]) {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 240)); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      expect(directoryReads()).toBe(1);
+    }
+
+    // Settings from the account row keeps the NexAgent session list beside it and returns cleanly to NexAgent.
+    await openSettingsFromAccount();
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
     expect(container.querySelector(".preferences-page")).toBeTruthy();
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
-    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeNull();
-    expect(container.querySelector(".mode-switcher-button")?.getAttribute("aria-label")).toBe("切换到 NexBot");
-    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")).toBeNull();
-    const exitBtn = container.querySelector<HTMLButtonElement>(".settings-exit-button")!;
-    expect(exitBtn.getAttribute("aria-label")).toBe("返回 NexAgent");
-
-    // Picking a session from the left NexAgent list leaves Settings and opens that session.
-    const sessionBtn = [...container.querySelectorAll<HTMLButtonElement>(".agent-session-groups .cli-row-main")].find((el) => el.textContent?.includes("修复登录"))!;
-    await act(async () => { sessionBtn.click(); });
-    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
-    expect(container.querySelector(".preferences-page")).toBeNull();
-    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")?.textContent).toContain("修复登录");
-
-    // Clicking 新建会话 from the left NexAgent list while Settings is open leaves Settings and opens the composer.
-    await openSettingsFromMenu();
-    expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
-    await act(async () => { container.querySelector<HTMLButtonElement>(".agent-session-groups .na-new-session")!.click(); });
-    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
-    expect(container.querySelector(".na-new")).toBeTruthy();
-
-    // Returning from Settings via 返回 NexAgent restores NexAgent instead of falling back to NexBot.
-    await openSettingsFromMenu();
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".me-page")).toBeNull();
+
+    // Choosing Agent again keeps NexAgent as it is, without refetching the directory.
+    await clickTab("agent");
+    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector('[data-page="agent"]')).toBeNull();
+    expect(directoryReads()).toBe(1);
   } finally {
     fetchSpy.mockRestore();
   }
@@ -1176,6 +2338,8 @@ describe("Web todo surfaces", () => {
     expect(entry.querySelector(".contact-unread")?.textContent).toBe("3");
     await click(entry);
     const form = container.querySelector<HTMLFormElement>(".todo-quick")!;
+    const quickInput = form.querySelector<HTMLInputElement>('[aria-label="快速添加待办"]')!;
+    expect(quickInput.placeholder).toBe("添加待办");
     const submit = async (title: string) => {
       const input = form.querySelector<HTMLInputElement>('[aria-label="快速添加待办"]')!;
       await act(async () => {
@@ -1307,8 +2471,7 @@ describe("Web todo surfaces", () => {
       await click(container.querySelector<HTMLButtonElement>(`.period-switch [aria-label="${view}"]`)!);
       expect(container.querySelector(".unscheduled-tray")?.textContent).toContain("收件箱条目");
     }
-    await click(container.querySelector<HTMLButtonElement>(".workspace-account-name")!);
-    await click(button(container.querySelector(".account-menu")!, "设置"));
+    await click(container.querySelector<HTMLButtonElement>(".workspace-account-settings")!);
     const preference = container.querySelector<HTMLInputElement>(".preferences-page .todo-preference input")!;
     expect(preference.closest("label")?.textContent).toBe("每天首次打开时显示");
     expect(preference.checked).toBe(false);
@@ -1356,4 +2519,97 @@ describe("Web todo surfaces", () => {
       window.matchMedia = originalMatchMedia;
     }
   });
+});
+
+it("reopens the mention menu and resets its index on repeated identical drafts after editing", async () => {
+  state = { ...state, bots: [...state.bots, { id: "alpha", name: "Alpha", instructions: "" }, { id: "beta", name: "Beta", instructions: "" }] };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "mention-revision" })); });
+
+  const selected = () => container.querySelector(".at-menu button.selected strong")?.textContent;
+  await type("@");
+  expect(container.querySelectorAll(".at-menu button")).toHaveLength(2);
+  expect(selected()).toBe("@Alpha");
+
+  await enter({ key: "Escape" });
+  expect(container.querySelector(".at-menu")).toBeNull();
+
+  // Deleting and retyping the exact same "@" text must reopen the menu instead of reusing dismissed state.
+  await type("");
+  await type("@");
+  expect(container.querySelectorAll(".at-menu button")).toHaveLength(2);
+  expect(selected()).toBe("@Alpha");
+
+  // Moving selection and editing back to the same text must reset selection to index 0.
+  await enter({ key: "ArrowDown" });
+  expect(selected()).toBe("@Beta");
+  await type("");
+  await type("@");
+  expect(selected()).toBe("@Alpha");
+
+  await enter({ key: "ArrowDown" });
+  await enter({ key: "Tab" });
+  expect(composer().value).toBe("@Beta ");
+  expect(container.querySelector(".at-menu")).toBeNull();
+});
+
+it("hides composer companions via right-click menu with undo and syncs with General settings and 10-device cap badge", async () => {
+  const future = Date.now() + 86_400_000;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+    if (route === "clients") {
+      return {
+        currentSessionId: "s-1",
+        maxSessions: 10,
+        sessions: [
+          { session_id: "s-1", name: "MacBook Air", last_seen_at: Date.now(), expires_at: future },
+          { session_id: "s-2", name: "iPhone", last_seen_at: Date.now() - 1000, expires_at: future },
+        ],
+      };
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "companions-general-settings" })); });
+
+  const pets = container.querySelector<HTMLDivElement>(".na-pets")!;
+  expect(pets).toBeTruthy();
+
+  await act(async () => {
+    pets.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 600, clientY: 500 }));
+  });
+  const menu = container.querySelector<HTMLDivElement>(".na-pet-ctx-menu")!;
+  expect(menu).toBeTruthy();
+  expect(menu.textContent).toContain("隐藏桌宠");
+  expect(menu.textContent).toContain("通用设置…");
+
+  const hideBtn = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("隐藏桌宠"))!;
+  await act(async () => { hideBtn.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("0");
+  expect(container.querySelector(".na-pets")).toBeNull();
+  const toast = container.querySelector<HTMLDivElement>(".na-pet-undo-toast")!;
+  expect(toast).toBeTruthy();
+
+  await act(async () => { toast.querySelector<HTMLButtonElement>(".na-pet-toast-undo")!.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("1");
+  expect(container.querySelector(".na-pets")).toBeTruthy();
+  expect(container.querySelector(".na-pet-undo-toast")).toBeNull();
+
+  await act(async () => {
+    container.querySelector<HTMLDivElement>(".na-pets")!.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 600, clientY: 500 }),
+    );
+  });
+  const openGeneralBtn = [...container.querySelectorAll<HTMLButtonElement>(".na-pet-ctx-menu button")].find((b) => b.textContent?.includes("通用设置"))!;
+  await act(async () => { openGeneralBtn.click(); });
+  expect(container.querySelector(".preferences-panel-general h2")?.textContent).toBe("通用");
+
+  const companionSwitch = container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="输入框桌宠"]')!;
+  expect(companionSwitch.getAttribute("aria-checked")).toBe("true");
+  await act(async () => { companionSwitch.click(); });
+  expect(localStorage.getItem("nexbot.companions")).toBe("0");
+  expect(companionSwitch.getAttribute("aria-checked")).toBe("false");
+
+  const accountNav = [...container.querySelectorAll<HTMLButtonElement>(".preferences-nav button")].find((el) => el.textContent === "账号与登录设备")!;
+  await act(async () => { accountNav.click(); });
+  expect(container.querySelector(".preferences-section-heading .preferences-status")?.textContent).toBe("2 / 10");
 });

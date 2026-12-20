@@ -6,6 +6,7 @@
 import { ITEM_TEXT_MAX } from "../../../shared/cli-agents.ts";
 import type { TodoItem, TodoStatus } from "../../../shared/personal-todos.ts";
 import type { CoreStore } from "../store.ts";
+import { formatNativeChannelHint, resolveNativeChannelContext } from "../channel-tasks.ts";
 import { todayForTodos, type TodoModule } from "../todos.ts";
 import type { CliAgentHub, TodoCallHandler } from "./hub.ts";
 
@@ -271,8 +272,10 @@ export class CliTodoService {
         const stepTotal = item.steps.length;
         const stepDone = item.steps.filter((s) => s.done).length;
         const stepSuffix = stepTotal > 0 ? `  (步骤 ${stepDone}/${stepTotal})` : "";
+        const attachCount = item.attachments?.length ?? 0;
+        const attachSuffix = attachCount > 0 ? `  (附件 ${attachCount})` : "";
         lines.push(
-          `- [${STATUS_LABEL[item.status]}][${item.priority}][${formatDateTag(item, overdue)}][${ownerName}] ${item.id}  ${item.title}${stepSuffix}`,
+          `- [${STATUS_LABEL[item.status]}][${item.priority}][${formatDateTag(item, overdue)}][${ownerName}] ${item.id}  ${item.title}${stepSuffix}${attachSuffix}`,
         );
         const preview = singleLinePreview(item.description, LIST_DESC_PREVIEW_MAX);
         if (preview) lines.push(`  备注：${preview}`);
@@ -336,6 +339,7 @@ export class CliTodoService {
     const today = this.today();
     const botNames = this.botNameMap();
     const { ownerName, overdue } = this.enrich(item, botNames, today);
+    const sourceChannel = resolveNativeChannelContext(this.store, { todoId: item.id });
 
     const lines: string[] = [
       `待办：${item.title}`,
@@ -343,6 +347,9 @@ export class CliTodoService {
       `状态：${STATUS_LABEL[item.status]}（${item.status}）  优先级：${item.priority}`,
       `日期：${item.date ? `${item.date}${overdue ? "（已逾期）" : ""}` : "无日期"}  负责人：${ownerName}（${item.owner}）`,
     ];
+    if (sourceChannel) {
+      lines.push(formatNativeChannelHint(sourceChannel));
+    }
     if (item.taskId) {
       lines.push(`关联任务：${item.taskId}${item.taskStatus ? `（${item.taskStatus}）` : ""}`);
     }
@@ -354,6 +361,12 @@ export class CliTodoService {
       lines.push(`步骤（${doneCount}/${item.steps.length}）：`);
       for (const step of item.steps) {
         lines.push(`  [${step.done ? "x" : " "}] ${step.text}`);
+      }
+    }
+    if (item.attachments && item.attachments.length > 0) {
+      lines.push(`附件（${item.attachments.length}）：`);
+      for (const attachment of item.attachments) {
+        lines.push(`  - ${attachment.name}（${attachment.mime}，attachmentId: ${attachment.id}）`);
       }
     }
     if (item.result.trim()) {
@@ -375,6 +388,7 @@ export class CliTodoService {
           ...item,
           ownerName,
           overdue,
+          ...(sourceChannel ? { sourceChannel } : {}),
         },
       },
     };

@@ -12,7 +12,7 @@ struct InspectorView: View {
 
     private var bot: Bot? { workspace.bot(botID) }
     private var state: CompanionState { workspace.companionState(botID) }
-    private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
+    private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
 
     /// 在线, the current task phrase, or the avatar state's label.
     private var heroState: String {
@@ -66,8 +66,8 @@ struct InspectorView: View {
         VStack(spacing: 4) {
             Button { AgentUI.shared.pickAvatar(botID) } label: {
                 Group {
-                    if let bot, workspace.appearance(bot).isQ {
-                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 210, animated: preferences.motionEnabled)
+                    if let bot, case .plush = workspace.appearance(bot) {
+                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 144, animated: preferences.motionEnabled)
                     } else {
                         HeroHalo(accent: bot.map { workspace.appearance($0).accent } ?? Color(hex: Theme.defaultAccent)) {
                             if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 96, animated: preferences.motionEnabled) }
@@ -78,14 +78,14 @@ struct InspectorView: View {
             }
             .buttonStyle(.plain).help("更换头像").accessibilityLabel("更换 \(bot?.name ?? "") 的头像")
             Button { AgentUI.shared.editIdentity(botID) } label: {
-                Text(bot?.name ?? "").font(.system(size: 17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+                Text(bot?.name ?? "").font(Theme.font(17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("修改名称").accessibilityLabel("修改 \(bot?.name ?? "") 的名称")
             HStack(spacing: 6) {
                 Circle().fill(heroDot).frame(width: 7, height: 7)
                     .overlay(Circle().stroke(heroDot.opacity(0.2), lineWidth: 3))
-                Text(heroState).font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(1)
+                Text(heroState).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
             }
             .accessibilityElement(children: .combine)
         }
@@ -102,7 +102,7 @@ struct InspectorSectionTitle: View {
 
     var body: some View {
         HStack {
-            Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.muted)
+            Text(title).font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted)
             Spacer()
             if let addLabel, let add {
                 Button(action: add) {
@@ -120,54 +120,45 @@ struct InspectorSectionTitle: View {
 struct InspectorWorkTab: View {
     let workspace: WorkspaceStore
     let botID: String
+    @Environment(UIState.self) private var ui
     @State private var selectedOccurrence: RoutineOccurrence?
     @State private var selectedRoutine: Routine?
 
-    private var openJobs: [Job] { workspace.state?.openJobs(botID: botID) ?? [] }
+    private var routineList: [Routine] { workspace.state?.routines(botID: botID) ?? [] }
 
-    // Open background jobs and scheduled routines live in the work tab; the running chat task stops from the composer.
+    // Open background jobs, silent external group chats and scheduled routines live in the work tab.
     var body: some View {
-        if let item = AgentUI.shared.preview, AgentUI.shared.previewBotID == botID { PreviewCard(item: item) { AgentUI.shared.preview = nil } }
-        AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
-        if !openJobs.isEmpty { jobs }
-        routines
-            .onAppear { workspace.setResourceVisible("work", true) }
-            .onDisappear { workspace.setResourceVisible("work", false) }
-            .sheet(item: $selectedRoutine) { RoutinePlanDetailView(workspace: workspace, routine: $0) }
-            .sheet(item: $selectedOccurrence) { RoutineOccurrenceDetailView(workspace: workspace, occurrence: $0) }
-    }
-
-    private var jobs: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            InspectorSectionTitle(title: "后台任务")
-            VStack(spacing: 0) {
-                ForEach(Array(openJobs.enumerated()), id: \.element.id) { index, job in
-                    if index > 0 { Divider().overlay(Theme.border).padding(.leading, 14) }
-                    JobListEntry(job: job) { AgentUI.shared.job = JobSheetItem(id: job.id) }
-                }
+        Group {
+            if let item = AgentUI.shared.preview, AgentUI.shared.previewBotID == botID { PreviewCard(item: item) { AgentUI.shared.preview = nil } }
+            AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
+            JobWorkPanel(workspace: workspace, botID: botID) { AgentUI.shared.job = JobSheetItem(id: $0) }.id(botID)
+            InspectorGroupChatsView(
+                workspace: workspace,
+                botID: botID,
+                activeTopicID: ui.openTopics[botID]
+            ) { topicID in
+                ui.openTopic(botID: botID, topicID: topicID)
             }
-            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 14))
-            .accessibilityLabel("后台任务列表")
+            .id("groups:\(botID)")
+            if !routineList.isEmpty { routines }
         }
-        .padding(.bottom, 6)
+        .onAppear { workspace.setResourceVisible("work", true) }
+        .onDisappear { workspace.setResourceVisible("work", false) }
+        .sheet(item: $selectedRoutine) { RoutinePlanDetailView(workspace: workspace, routine: $0) }
+        .sheet(item: $selectedOccurrence) { RoutineOccurrenceDetailView(workspace: workspace, occurrence: $0) }
     }
 
     private var routines: some View {
-        let list = workspace.state?.routines(botID: botID) ?? []
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             InspectorSectionTitle(title: "定时任务")
-            if list.isEmpty {
-                Text("暂无定时任务").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(14)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(list) { routine in
-                        let latest = workspace.state?.occurrences.first { $0.routineID == routine.id }
-                        RoutineListEntry(routine: routine, latest: latest,
-                            showPlan: { selectedRoutine = routine }, showResult: { selectedOccurrence = latest })
-                    }
-                }.background(Theme.wash, in: RoundedRectangle(cornerRadius: 14))
-                    .accessibilityLabel("定时任务列表")
-            }
+            VStack(spacing: 0) {
+                ForEach(routineList) { routine in
+                    let latest = workspace.state?.occurrences.first { $0.routineID == routine.id }
+                    RoutineListEntry(routine: routine, latest: latest,
+                        showPlan: { selectedRoutine = routine }, showResult: { selectedOccurrence = latest })
+                }
+            }.background(Theme.wash, in: RoundedRectangle(cornerRadius: 14))
+                .accessibilityLabel("定时任务列表")
         }
     }
 }

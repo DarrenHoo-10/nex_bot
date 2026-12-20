@@ -31,6 +31,7 @@ import {
   type HcEvent,
   type HcSnapshot,
   type HcState,
+  type HcTerminal,
 } from "./hc.ts";
 
 // ---------------------------------------------------------------------------
@@ -500,6 +501,47 @@ describe("handshake and calls", () => {
     expect(fast.name).toBe("b");
     release();
     expect((await slow).text).toBe("slow");
+  });
+
+  it("checks a complete frame, connection and deadline at the Enter write boundary", async () => {
+    const core = client();
+    await core.ensureStarted();
+    const deadline = Date.now() + 5000;
+    const check = (terminal: HcTerminal, screen: string) => terminal.name === "a" && screen === "screen";
+    await core.enterGuarded("a", deadline, check);
+    await core.enterGuarded("a", deadline, () => false);
+    await core.enterGuarded("a", Date.now(), check);
+    fake.handlers.set("terminal.read", () => ({ text: "screen", complete: false, how: "screen" }));
+    await core.enterGuarded("a", deadline, check);
+    fake.handlers.set("terminal.read", () => ({ text: "screen", complete: true, how: "screen" }));
+    await core.enterGuarded("a", deadline, () => { core.close(); return true; });
+    expect(fake.calls.filter(call => call.method === "terminal.keys").map(call => call.params)).toEqual([{ terminal: "a", keys: ["enter"] }]);
+  });
+
+  it("drops a stalled Enter on its own socket and leaves the original connection usable", async () => {
+    const core = client();
+    await core.ensureStarted();
+    const [main] = fake.conns;
+    const writes: Conn[] = [];
+    fake.handlers.set("terminal.keys", (_params, conn) => { writes.push(conn); return HANG; });
+    await expect(core.enterGuarded("a", Date.now() + 500, () => true)).rejects.toMatchObject({ kind: "hc_timeout" });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).not.toBe(main);
+    await waitFor(() => fake.conns.size === 1 && fake.conns.has(main));
+    await expect(core.get("a")).resolves.toMatchObject({ name: "a" });
+  });
+
+  it.each(["client", "link"])("closes a pending Enter when the %s disconnects", async source => {
+    const core = client();
+    await core.ensureStarted();
+    fake.handlers.set("terminal.keys", () => HANG);
+    const controller = new AbortController();
+    const pending = core.enterGuarded("a", Date.now() + 5000, () => true, controller.signal);
+    await waitFor(() => fake.calls.some(call => call.method === "terminal.keys"));
+    if (source === "client") core.close();
+    else controller.abort();
+    await expect(pending).rejects.toMatchObject({ kind: "hc_closed" });
+    await waitFor(() => fake.conns.size === (source === "client" ? 0 : 1));
   });
 
   it("cancels a guarded send on its own socket without disconnecting the terminal client", async () => {

@@ -254,17 +254,19 @@ struct RoutineOccurrenceDetailView: View {
             Text(detail.status == "running" ? "最新进展" : "本次结果")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.muted)
-            if !summary.isEmpty {
+            if detail.status == "failed" {
+                FailureNotice(text: summary.isEmpty ? reason : summary)
+            } else if !summary.isEmpty {
                 MarkdownText(source: summary, fontSize: 15)
             } else if !streaming.isEmpty {
                 MarkdownText(source: streaming, fontSize: 15, pending: true)
             } else if !latestAssistant.isEmpty {
                 MarkdownText(source: latestAssistant, fontSize: 15)
             }
-            if !reason.isEmpty && reason != summary {
+            if detail.status != "failed" && !reason.isEmpty && reason != summary {
                 Text(reason).foregroundStyle(Theme.muted).textSelection(.enabled)
             }
-            if !hasResult && reason.isEmpty {
+            if detail.status != "failed" && !hasResult && reason.isEmpty {
                 let emptyText = (detail.status == "skipped" || detail.status == "cancelled") ? "本次未执行"
                     : RoutineCopy.activeStatuses.contains(detail.status) ? "有新进展会显示在这里" : "暂无结果"
                 Text(emptyText).foregroundStyle(Theme.muted)
@@ -299,16 +301,30 @@ func workDurationMs(steps: [ToolStep], endedAt: Date?) -> Int? {
 
 struct MoreContent<Content: View>: View {
     var durationMs: Int? = nil
+    var initialExpanded: Bool = false
     var forceOpen: Bool = false
-    @State private var expanded = false
+    @State private var expanded: Bool
     @ViewBuilder let content: () -> Content
+
+    init(
+        durationMs: Int? = nil,
+        initialExpanded: Bool = false,
+        forceOpen: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.durationMs = durationMs
+        self.initialExpanded = initialExpanded
+        self.forceOpen = forceOpen
+        self._expanded = State(initialValue: initialExpanded || forceOpen)
+        self.content = content
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() } } label: {
                 HStack(spacing: 5) {
                     Text(CliTranscript.formatWorkDuration(durationMs) ?? "更多内容")
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.muted)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .medium))
@@ -321,6 +337,9 @@ struct MoreContent<Content: View>: View {
             .buttonStyle(.plain)
             .accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded { content() }
+        }
+        .onChange(of: initialExpanded) { old, next in
+            if !old && next { expanded = true }
         }
         .onChange(of: forceOpen, initial: true) { _, open in
             if open { expanded = true }
@@ -346,7 +365,10 @@ struct RunTranscriptView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             if let date = message.createdAt { Text(TimeFormat.formatClock(date)).font(.caption).foregroundStyle(Theme.muted) }
                             if !message.streamProgress.isEmpty { MarkdownText(source: message.streamProgress) }
-                            if message.id != finalID || message.content != shownResult { MarkdownText(source: message.content) }
+                            if message.id != finalID || message.content != shownResult {
+                                if message.role == "system" { FailureNotice(text: message.content) }
+                                else { MarkdownText(source: message.content) }
+                            }
                         }
                     }
                     if !streaming.isEmpty { MarkdownText(source: streaming, pending: true) }

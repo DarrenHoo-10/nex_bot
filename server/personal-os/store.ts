@@ -8,35 +8,72 @@ import { isLegacyDefaultTools } from "./policy-defaults.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
 import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
-import { appearanceSchema } from "./appearance-schema.ts";
-import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, parseAppearance } from "../../shared/personal-appearance.ts";
+import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
+import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, defaultUserAppearance, parseAppearance, parseUserAppearance, storedUserAppearance, type UserAvatarPreference } from "../../shared/personal-appearance.ts";
+import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
-import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
+import { adapterActivitySql, dropAdapterSchema, memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
+import { memoryLibrarySchema } from "./memory-library-schema.ts";
+import { applyUnifiedMemorySchema, memoryVectorsV96Sql, unifiedMemorySchemaSql } from "./unified-memory-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
 import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
-import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
-import { jobSchema } from "./job-schema.ts";
+import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
+import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { jobArchiveSchema, jobSchema } from "./job-schema.ts";
+import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
+import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
-import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
+import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
+import { isPrivateHostname } from "./net-guard.ts";
 
 export type Row = Record<string, string | number | null>;
+export interface TaskModelSelection {
+  connectionId: string;
+  provider: string;
+  endpoint: string;
+  model: string;
+  reasoning: ReasoningChoice;
+  /** Only explicit per-input overrides propagate to another Bot or a new retry. */
+  botDefault?: true;
+}
+export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
+export interface ModelStatus {
+  ready: boolean;
+  reason?: ModelStatusReason;
+  provider?: string;
+}
 export const id = () => randomUUID();
+
+/** Strictly 2-valued (0/1, never NULL) SQL predicate identifying an external group topic row. */
+export function externalGroupTopicSql(alias = "p"): string {
+  return `(${alias}.audience='public' OR (CASE WHEN json_valid(${alias}.source_context) THEN COALESCE(json_extract(${alias}.source_context,'$.chatType'),'')='group' ELSE 0 END))`;
+}
+
+/** Strictly 2-valued SQL EXISTS predicate matching direct external group topics and any child conversations inherited from them. */
+export function isExternalGroupConversationSql(convExpr: string, alias = "p"): string {
+  return `EXISTS (SELECT 1 FROM agent_topics ${alias} WHERE (${alias}.conversation_id=${convExpr} OR ${alias}.conversation_id IN (SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=${convExpr})) AND ${externalGroupTopicSql(alias)})`;
+}
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 export const now = () => Date.now();
 /** A provider's base URL: HTTPS, or HTTP on this machine for local models; no credentials, query or fragment. */
-export function connectionEndpoint(value: unknown) {
+export function connectionEndpoint(value: unknown, options?: { allowPrivate?: boolean }) {
+  const allowPrivate = options?.allowPrivate !== false;
   const endpoint = new URL(text(value, 2048));
+  if (!allowPrivate) {
+    if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.protocol !== "https:") throw new Error("API 地址须为公网 HTTPS 地址");
+    if (isPrivateHostname(endpoint.hostname)) throw new Error("不允许访问本机或私有网络地址");
+    return endpoint.toString().replace(/\/+$/, "");
+  }
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || (endpoint.protocol !== "https:" && !(endpoint.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)))) throw new Error("API 地址须为 HTTPS；本地模型可使用 HTTP localhost");
   return endpoint.toString().replace(/\/+$/, "");
 }
@@ -80,6 +117,14 @@ CREATE TABLE a2a_messages(id TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE REFE
 
 export class CoreStore {
   attachmentObjects?: AttachmentObjects;
+  /** False only for non-admin hosted tenant workspaces (never inherits server-level paid decision keys). */
+  isAdmin = true;
+  /** True when the user center marks this account as an internal user (lifts private-network restrictions only). */
+  isInternal = false;
+  /** True only for non-admin production hosted tenant workspaces (blocks outbound private/loopback endpoints). */
+  restrictPrivateNetwork = false;
+  /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */
+  allowedPrivateModelHosts: string[] = [];
   readonly attachmentJobs = new Map<string, Promise<void>>();
   private transactionDepth = 0;
   readonly db: DatabaseSync;
@@ -146,8 +191,8 @@ export class CoreStore {
         this.insert("schema_migrations", { version: 4, checksum: hash(lifecycle), applied_at: now() });
       });
     }
-    // Preserve the policy sets and checksums used by historical migrations.
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && !action.startsWith("group.") && !isSkillMutation(action));
+    // Preserve the policy sets and checksums used by historical migrations (tools added later stay out of them).
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "user.avatar" && action !== "cli.review" && action !== "cli.approve" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -822,8 +867,11 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(todoInboxSchema);
       this.insert("schema_migrations", { version: 74, checksum: hash(todoInboxSchema), applied_at: now() });
     });
-    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema], [81, memoryClassSchema], [82, memoryCleanupSchema], [83, memoryAlertSchema], [84, nexagentMemorySchema], [86, memoryFallbackSchema]] as const) {
+    for (const [version, schema] of [[75, cliSpanSchema], [76, cliTurnSchema], [77, cliSummarySchema], [78, cliSummaryRetrySchema], [79, cliSummaryFailureKindsSchema], [80, cliWorktreeAliasesSchema], [81, memoryClassSchema], [82, memoryCleanupSchema], [83, memoryAlertSchema], [84, nexagentMemorySchema], [85, dropAdapterSchema], [86, memoryFallbackSchema]] as const) {
       if (!this.get("SELECT version FROM schema_migrations WHERE version=?", version)) this.transaction(() => {
+        if (version === 85 && this.get(adapterActivitySql)) {
+          throw new Error("迁移 85 已停止，检测到外部记忆引擎的活动记录。请先核对外部数据和待清理请求，再迁移。");
+        }
         this.db.exec(schema);
         this.insert("schema_migrations", { version, checksum: hash(schema), applied_at: now() });
       });
@@ -857,7 +905,239 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliConversationSchema);
       this.insert("schema_migrations", { version: 90, checksum: hash(cliConversationSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=91")) this.transaction(() => {
+      const schema = `ALTER TABLE cli_agent_translation_verdicts ADD COLUMN policy_version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN confidence REAL CHECK(confidence BETWEEN 0 AND 1);
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN retry_at INTEGER;
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN selected_parts TEXT NOT NULL DEFAULT '[]';`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 91, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=92")) this.transaction(() => {
+      migratePlushAvatars(this);
+      this.insert("schema_migrations", { version: 92, checksum: hash("plush-avatars-v1"), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=93")) this.transaction(() => {
+      this.db.exec(memoryLibrarySchema);
+      this.insert("schema_migrations", { version: 93, checksum: hash(memoryLibrarySchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=94")) {
+      // Expand the platform CHECK while preserving the v18 session, v87 machine identity
+      // and the composite key referenced by the grant tables.
+      const schema = `CREATE TABLE devices_v94 (
+        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL, name TEXT NOT NULL,
+        platform TEXT NOT NULL CHECK (platform IN ('windows','macos','linux','android')),
+        protocol_version TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('enrolling','bound','revoked')),
+        capabilities_json TEXT NOT NULL CHECK (json_valid(capabilities_json)), last_seen_at INTEGER,
+        created_at INTEGER NOT NULL, revoked_at INTEGER, version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+        session_id TEXT, machine_id TEXT, UNIQUE (id, workspace_id, owner_user_id),
+        FOREIGN KEY (workspace_id, owner_user_id) REFERENCES memberships(workspace_id, user_id),
+        CHECK ((status = 'revoked') = (revoked_at IS NOT NULL)),
+        CHECK (platform != 'android' OR (session_id IS NOT NULL AND machine_id IS NULL))
+      ) STRICT;
+      INSERT INTO devices_v94 SELECT id,workspace_id,owner_user_id,name,platform,protocol_version,status,
+        capabilities_json,last_seen_at,created_at,revoked_at,version,session_id,machine_id FROM devices;
+      DROP TABLE devices;
+      ALTER TABLE devices_v94 RENAME TO devices;
+      CREATE UNIQUE INDEX android_session ON devices(session_id) WHERE platform='android' AND status='bound';`;
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          const before = this.get("SELECT COUNT(*) n FROM devices")!.n;
+          // Dropping the old table also drops its v5 sync triggers and any named indexes.
+          const dependents = this.all("SELECT sql FROM sqlite_schema WHERE tbl_name='devices' AND type IN ('index','trigger') AND sql IS NOT NULL");
+          this.db.exec(schema);
+          for (const { sql } of dependents) this.db.exec(String(sql));
+          if (this.get("SELECT COUNT(*) n FROM devices")!.n !== before || this.get("PRAGMA foreign_key_check")) throw new Error("设备表迁移校验失败");
+          this.insert("schema_migrations", { version: 94, checksum: hash(schema), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
     this.db.exec("PRAGMA secure_delete=ON;");
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=95")) this.transaction(() => {
+      // Older explicit choices were made against the then-default connection. Empty means follow automatically.
+      const schema = `ALTER TABLE workspace_memory_settings ADD COLUMN model_connection_id TEXT;
+        ALTER TABLE workspace_memory_settings ADD COLUMN fallback_connection_id TEXT;`;
+      const backfill = `UPDATE workspace_memory_settings SET
+          model_connection_id=CASE WHEN model<>'' THEN ? END,
+          fallback_connection_id=CASE WHEN fallback_model<>'' THEN ? END WHERE id=1;`;
+      const connection = this.defaultConnection()?.id ?? null;
+      this.db.exec(schema);
+      this.run(backfill, connection, connection);
+      this.insert("schema_migrations", { version: 95, checksum: hash(schema + backfill), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=96")) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          applyUnifiedMemorySchema(this.db);
+          if (this.get("PRAGMA foreign_key_check")) throw new Error("统一记忆与知识库迁移外键校验失败");
+          this.insert("schema_migrations", { version: 96, checksum: hash(unifiedMemorySchemaSql + memoryVectorsV96Sql), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=97")) this.transaction(() => {
+      this.db.exec(todoAttachmentsSchema);
+      this.insert("schema_migrations", { version: 97, checksum: hash(todoAttachmentsSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=98")) this.transaction(() => {
+      this.db.exec(botLinkSchema);
+      this.insert("schema_migrations", { version: 98, checksum: hash(botLinkSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=99")) this.transaction(() => {
+      this.db.exec(cliAttentionSchema);
+      this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
+    });
+    // Published 100/101 are session ordering and multi-account handoffs. Some preview
+    // databases already recorded those numbers for the PR #33 repair and dispatch
+    // checks instead. Preserve their history and fill in missing DDL in 105.
+    // Main reserves 102 for APNs, 103 for the PR #33 repair, and 104 for dispatch evidence.
+    const sortSchema = `ALTER TABLE cli_agent_sessions ADD COLUMN created_at INTEGER;
+        ALTER TABLE cli_agent_sessions ADD COLUMN sort_order REAL;`;
+    // These schemas use one ADD COLUMN per line and IF NOT EXISTS on all other
+    // objects. SQLite has no ADD COLUMN IF NOT EXISTS. Never rebuild populated tables.
+    const applyCliAdditions = (schema: string) => {
+      const sql = schema.replace(/^[ \t]*ALTER TABLE (\w+) ADD COLUMN (\w+) [^;\n]+;/gm,
+        (statement, table: string, column: string) =>
+          this.get("SELECT 1 FROM pragma_table_info(?) WHERE name=?", table, column) ? "" : statement);
+      if (sql.trim()) this.db.exec(sql);
+    };
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
+      applyCliAdditions(sortSchema);
+      this.insert("schema_migrations", { version: 100, checksum: hash(sortSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=101")) this.transaction(() => {
+      applyCliAdditions(cliAccountsAndSegmentsSchema);
+      this.insert("schema_migrations", { version: 101, checksum: hash(cliAccountsAndSegmentsSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=102")) this.transaction(() => {
+      const schema = `CREATE TABLE apns_devices (
+        token_hash TEXT PRIMARY KEY, token_ciphertext TEXT NOT NULL,
+        workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES user_sessions(id) ON DELETE CASCADE,
+        device_id TEXT NOT NULL, platform TEXT NOT NULL CHECK(platform='ios'),
+        environment TEXT NOT NULL CHECK(environment IN ('sandbox','production')), bundle_id TEXT NOT NULL,
+        cli_enabled INTEGER NOT NULL, reply_bot_ids TEXT NOT NULL CHECK(json_valid(reply_bot_ids)),
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_error TEXT, retry_after INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(workspace_id, owner_user_id, device_id, bundle_id, environment)
+      ) STRICT;
+      CREATE TRIGGER apns_revoke AFTER UPDATE OF revoked_at ON user_sessions WHEN NEW.revoked_at IS NOT NULL
+        BEGIN DELETE FROM apns_devices WHERE session_id=NEW.id; END;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 102, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=103")) this.transaction(() => {
+      // Compensation migration for databases that ran pre-merge PR #33 (where 97=BotLink, 98=Attention
+      // and bot_cli_dispatches lacked prompt_hash/delivery_task_id/delivery_attempts). On normally upgraded
+      // databases every object below already exists, so this runs as a no-op.
+      const hasObject = (type: "table" | "index" | "trigger", name: string) =>
+        Boolean(this.get("SELECT 1 FROM sqlite_master WHERE type=? AND name=?", type, name));
+      if (!hasObject("table", "todo_attachments")) {
+        this.db.exec(todoAttachmentsSchema);
+      } else {
+        if (!hasObject("index", "todo_attachments_attachment")) {
+          this.db.exec("CREATE INDEX todo_attachments_attachment ON todo_attachments(attachment_id);");
+        }
+        for (const op of ["INSERT", "UPDATE", "DELETE"]) {
+          const trigger = `sync_todo_attachments_${op}`;
+          if (!hasObject("trigger", trigger)) {
+            this.db.exec(`CREATE TRIGGER ${trigger} AFTER ${op} ON todo_attachments BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`);
+          }
+        }
+      }
+      const botLinkTables = ["bot_projects", "bot_cli_sessions", "bot_cli_dispatches"];
+      const botLinkIndexes = [
+        "bot_projects_bot",
+        "bot_cli_sessions_bot",
+        "bot_cli_dispatches_active",
+        "bot_cli_dispatches_bot",
+        "bot_cli_dispatches_session",
+      ];
+      if (botLinkTables.some((t) => !hasObject("table", t)) || botLinkIndexes.some((idx) => !hasObject("index", idx))) {
+        this.db.exec(botLinkSchema);
+      }
+      const dispatchCols = new Set(
+        this.all("PRAGMA table_info(bot_cli_dispatches)").map((col) => String(col.name)),
+      );
+      if (!dispatchCols.has("prompt_hash")) {
+        this.db.exec("ALTER TABLE bot_cli_dispatches ADD COLUMN prompt_hash TEXT;");
+      }
+      if (!dispatchCols.has("delivery_task_id")) {
+        this.db.exec("ALTER TABLE bot_cli_dispatches ADD COLUMN delivery_task_id TEXT;");
+      }
+      if (!dispatchCols.has("delivery_attempts")) {
+        this.db.exec("ALTER TABLE bot_cli_dispatches ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (
+        !hasObject("table", "cli_session_attention")
+        || !hasObject("index", "cli_session_attention_scope")
+        || !hasObject("index", "cli_agent_ops_session")
+      ) {
+        this.db.exec(cliAttentionSchema);
+      }
+      this.insert("schema_migrations", { version: 103, checksum: hash("v103-reconcile-pr33-migrations"), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=104")) this.transaction(() => {
+      const schema = `ALTER TABLE cli_team_dispatches ADD COLUMN followup_spec TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN git_base TEXT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 104, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=105")) this.transaction(() => {
+      applyCliAdditions(sortSchema);
+      applyCliAdditions(cliAccountsAndSegmentsSchema);
+      applyCliAdditions(dispatchChecksSchema);
+      this.insert("schema_migrations", {
+        version: 105, checksum: hash(sortSchema + cliAccountsAndSegmentsSchema + dispatchChecksSchema), applied_at: now(),
+      });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=106")) this.transaction(() => {
+      this.db.exec(cliDispatchDefaultsSchema);
+      this.insert("schema_migrations", { version: 106, checksum: hash(cliDispatchDefaultsSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=107")) this.transaction(() => {
+      this.db.exec(jobArchiveSchema);
+      this.insert("schema_migrations", { version: 107, checksum: hash(jobArchiveSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=108")) this.transaction(() => {
+      this.db.exec(cliNextStepSchema);
+      this.insert("schema_migrations", { version: 108, checksum: hash(cliNextStepSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=109")) this.transaction(() => {
+      this.db.exec(cliNextStepUsageSchema);
+      this.insert("schema_migrations", { version: 109, checksum: hash(cliNextStepUsageSchema), applied_at: now() });
+    });
+    const activityTokenSchema = `ALTER TABLE apns_devices ADD COLUMN activity_token TEXT;
+        ALTER TABLE apns_devices ADD COLUMN activity_hash TEXT;`;
+    const activityBotSchema = "ALTER TABLE apns_devices ADD COLUMN activity_bot_enabled INTEGER NOT NULL DEFAULT 0;";
+    // Preview databases used 110/111 for APNs. Only move exact DDL matches, before checking main's migration IDs.
+    for (const [preview, version, schema] of [[110, 112, activityTokenSchema], [111, 113, activityBotSchema]] as const) {
+      const checksum = hash(schema);
+      if (this.get("SELECT 1 FROM schema_migrations WHERE version=? AND checksum=?", preview, checksum)) {
+        this.run("UPDATE schema_migrations SET version=? WHERE version=? AND checksum=?", version, preview, checksum);
+      }
+    }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=111")) this.transaction(() => {
+      const schema = `CREATE TABLE cli_agent_pastes (
+        op_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, sent_at INTEGER NOT NULL,
+        item_id TEXT, layout TEXT NOT NULL, UNIQUE(session_key, item_id)
+      ) STRICT;
+      CREATE INDEX cli_agent_pending_pastes ON cli_agent_pastes(session_key, sent_at) WHERE item_id IS NULL;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 111, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=112")) this.transaction(() => {
+      applyCliAdditions(activityTokenSchema);
+      this.insert("schema_migrations", { version: 112, checksum: hash(activityTokenSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=113")) this.transaction(() => {
+      applyCliAdditions(activityBotSchema);
+      this.insert("schema_migrations", { version: 113, checksum: hash(activityBotSchema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -955,7 +1235,7 @@ CREATE TABLE personal_connector_deliveries (
   }
   /** The legacy single-connection form: provider, endpoint, key, default model and its limits, for the default provider. */
   saveConfig(value: Record<string, unknown>) {
-    const endpoint = connectionEndpoint(value.endpoint), provider = connectionProvider(value.provider);
+    const endpoint = connectionEndpoint(value.endpoint, { allowPrivate: !this.restrictPrivateNetwork }), provider = connectionProvider(value.provider);
     const model = text(value.model, 200);
     const scope = modelLimitScope({ provider, endpoint, model });
     const previous = this.modelLimitSettings(scope).manual;
@@ -982,7 +1262,7 @@ CREATE TABLE personal_connector_deliveries (
     const enabled = value.enabled !== false;
     if (existing?.is_default && !enabled) throw new Error("默认供应商不能停用，请先把其他供应商设为默认");
     return this.transaction(() => {
-      const connectionId = this.writeConnection(existing, { name, provider: connectionProvider(value.provider), endpoint: connectionEndpoint(value.endpoint), apiKey: value.apiKey, defaultModel: value.defaultModel, enabled });
+      const connectionId = this.writeConnection(existing, { name, provider: connectionProvider(value.provider), endpoint: connectionEndpoint(value.endpoint, { allowPrivate: !this.restrictPrivateNetwork }), apiKey: value.apiKey, defaultModel: value.defaultModel, enabled });
       this.audit(existing ? "model.connection.update" : "model.connection.create", "connection", connectionId, { provider: value.provider, enabled });
       return connectionId;
     });
@@ -1014,10 +1294,14 @@ CREATE TABLE personal_connector_deliveries (
     const row = this.connection(text(value.id, 100));
     if (!row) throw new Error("供应商不存在或已删除");
     if (!row.enabled) throw new Error("请先启用这个供应商");
-    if (!String(row.default_model)) throw new Error("请先为这个供应商选择默认模型");
+    if (value.version !== undefined && value.version !== Number(row.version)) throw new Error("供应商已在其他设备修改，请刷新后再试");
+    const model = value.model === undefined ? String(row.default_model) : text(value.model, 200);
+    if (!model) throw new Error("请先为这个供应商选择默认模型");
+    if (value.model !== undefined && this.modelVisibility(String(row.id)).models?.includes(model) === false) throw new Error("所选模型未启用");
     this.transaction(() => {
-      this.run("UPDATE model_connections SET is_default=CASE WHEN id=? THEN 1 ELSE 0 END,version=version+1 WHERE is_default=1 OR id=?", row.id, row.id);
-      this.audit("model.connection.default", "connection", String(row.id), {});
+      this.run("UPDATE model_connections SET is_default=0,version=version+1 WHERE is_default=1 AND id<>?", row.id);
+      this.run("UPDATE model_connections SET is_default=1,default_model=?,version=version+1 WHERE id=?", model, row.id);
+      this.audit("model.connection.default", "connection", String(row.id), { model });
     });
   }
   /** Removes a provider: its key is erased and assistants using it go back to the default provider. */
@@ -1122,19 +1406,36 @@ CREATE TABLE personal_connector_deliveries (
     this.run("INSERT INTO agent_model_settings(bot_id,provider,endpoint,model,reasoning,version) VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,provider,endpoint) DO UPDATE SET model=excluded.model,reasoning=excluded.reasoning,version=excluded.version", botId, connection.provider_id, connection.endpoint, model, reasoning ?? (stored?.reasoning == null ? null : String(stored.reasoning)), version);
     return { model, reasoning };
   }
+  private resolveModel(botId?: string, use: { connectionId?: string; model?: string } = {}):
+    | { ready: false; status: ModelStatus }
+    | { ready: true; status: ModelStatus; usable: Row; secret: Row; selection: Row | undefined; model: string } {
+    const row = use.connectionId ? this.connection(use.connectionId) : botId ? this.botConnection(botId) : this.defaultConnection();
+    const usable = row && row.status === "active" ? row : undefined;
+    if (!usable) return { ready: false, status: { ready: false, reason: "no_provider" } };
+    const provider = String(usable.display_name);
+    const secret = usable.credential_ref ? this.get("SELECT ciphertext FROM secrets WHERE id=?", usable.credential_ref) : undefined;
+    if (!secret) return { ready: false, status: { ready: false, reason: "no_key", provider } };
+    const selection = botId ? this.get("SELECT model,reasoning FROM agent_model_settings WHERE bot_id=? AND provider=? AND endpoint=?", botId, usable.provider_id, usable.endpoint) : undefined;
+    const model = String(use.model || selection?.model || usable.default_model);
+    if (!model) return { ready: false, status: { ready: false, reason: "no_model", provider } };
+    return { ready: true, status: { ready: true, provider }, usable, secret, selection, model };
+  }
+  /** Model readiness for one assistant (or the default provider when botId is omitted), sharing modelConfig's rules. */
+  modelStatus(botId?: string): ModelStatus {
+    return this.resolveModel(botId).status;
+  }
   /**
    * What a request uses: the assistant's provider, its model there (or the provider's default model) and the reasoning
    * level the model offers nearest to the assistant's choice. Without an assistant: the default provider and model.
    * `use` names another provider and/or model, for work that is not the assistant's chat (memory, tidy-up).
    */
   modelConfig(botId?: string, use: { connectionId?: string; model?: string } = {}) {
-    const row = use.connectionId ? this.connection(use.connectionId) : botId ? this.botConnection(botId) : this.defaultConnection();
-    const usable = row && row.status === "active" ? row : undefined;
-    const secret = usable?.credential_ref ? this.get("SELECT ciphertext FROM secrets WHERE id=?", usable.credential_ref) : undefined;
-    if (!usable || !secret) throw new Error("请先在设置中配置 API Key 和模型");
-    const selection = botId ? this.get("SELECT model,reasoning FROM agent_model_settings WHERE bot_id=? AND provider=? AND endpoint=?", botId, usable.provider_id, usable.endpoint) : undefined;
-    const model = String(use.model || selection?.model || usable.default_model);
-    if (!model) throw new Error(`请先为「${usable.display_name}」选择模型`);
+    const resolved = this.resolveModel(botId, use);
+    if (!resolved.ready) {
+      if (resolved.status.reason === "no_model") throw new Error(`请先为「${resolved.status.provider}」选择模型`);
+      throw new Error("请先在设置中配置 API Key 和模型");
+    }
+    const { usable, secret, selection, model } = resolved;
     const scope = modelLimitScope({ provider: usable.provider_id, endpoint: usable.endpoint, model });
     const limits = this.modelLimitSettings(scope);
     validateModelLimits(limits);
@@ -1143,31 +1444,82 @@ CREATE TABLE personal_connector_deliveries (
     const reasoning = resolveReasoning(savedReasoning == null || savedReasoning === "off" ? null : String(savedReasoning), offered);
     return { ...scope, contextWindow: limits.contextWindow, maxOutputTokens: limits.maxOutputTokens, contextBudget: limits.contextBudget, apiKey: this.decrypt(String(secret.ciphertext)), version: Number(usable.version), connectionId: String(usable.id), reasoning, imageInput };
   }
-  /** Resolve a turn override through the same owned provider/configuration entry points as normal chat. No secret is persisted. */
-  resolveInputModel(botId:string,value:unknown){
-    if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('单轮模型选择无效');
-    const input=value as Record<string,unknown>;
-    const connectionId=input.connectionId===undefined?this.botModelSelection(botId)?.selected_connection:text(input.connectionId,100);
-    if(!connectionId)throw new Error('请先配置模型连接');
-    const row=this.connection(connectionId);
-    if(!row||row.workspace_id!==this.workspace||row.owner_user_id!==this.owner||!row.enabled)throw new Error('单轮模型连接不可用');
-    const model=this.modelConfig(botId,{connectionId,...(input.model!==undefined&&input.model!==''?{model:text(input.model,200)}:{})});
-    const enabled=this.modelVisibility(connectionId).models;
-    if(enabled&&!enabled.includes(model.model))throw new Error('此模型未在本人连接中启用');
-    if(input.provider!==undefined&&input.provider!==model.provider||input.endpoint!==undefined&&input.endpoint!==model.endpoint)throw new Error('单轮模型连接已变化');
-    const reasoning=input.reasoning===undefined?model.reasoning:parseReasoningChoice(input.reasoning)!;
-    return {connectionId,model:model.model,reasoning,provider:model.provider,endpoint:model.endpoint};
+  botTaskModel(botId: string): TaskModelSelection {
+    const { connectionId, model, reasoning, provider, endpoint } = this.modelConfig(botId);
+    return { connectionId, model, reasoning, provider, endpoint, botDefault: true };
   }
-  taskModelConfig(taskId:string){
-    const task=this.get('SELECT bot_id FROM tasks WHERE id=?',taskId);
-    if(!task)throw new Error('任务不存在');
-    const saved=this.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId);
-    if(!saved)return this.modelConfig(String(task.bot_id));
-    const selection=this.resolveInputModel(String(task.bot_id),JSON.parse(String(saved.selection_json)));
-    return {...this.modelConfig(String(task.bot_id),{connectionId:selection.connectionId,model:selection.model}),reasoning:selection.reasoning};
+  resolveInputModel(botId: string, value: unknown): TaskModelSelection {
+    const { connectionId, model, reasoning, provider, endpoint } = this.selectionConfig(botId, value, true);
+    return { connectionId, model, reasoning, provider, endpoint };
+  }
+  private selectionConfig(botId: string, value: unknown, checkVisibility: boolean) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("单轮模型选择无效");
+    const input = value as Record<string, unknown>;
+    const connectionId = input.connectionId === undefined ? this.botModelSelection(botId)?.selected_connection : text(input.connectionId, 100);
+    if (!connectionId) throw new Error("请先配置模型连接");
+    const row = this.connection(connectionId);
+    if (!row || row.workspace_id !== this.workspace || row.owner_user_id !== this.owner || !row.enabled) throw new Error("单轮模型连接不可用");
+    const model = this.modelConfig(botId, { connectionId, model: input.model === undefined || input.model === "" ? undefined : text(input.model, 200) });
+    if (checkVisibility && this.modelVisibility(connectionId).models?.includes(model.model) === false) throw new Error("此模型未在本人连接中启用");
+    if ((input.provider !== undefined && input.provider !== model.provider) || (input.endpoint !== undefined && input.endpoint !== model.endpoint)) throw new Error("单轮模型连接已变化");
+    return { ...model, reasoning: parseReasoningChoice(input.reasoning) ?? model.reasoning };
+  }
+  private taskSelection(taskId: string): TaskModelSelection | undefined {
+    const saved = this.get("SELECT selection_json FROM task_model_selections WHERE task_id=?", taskId);
+    return saved ? JSON.parse(String(saved.selection_json)) : undefined;
+  }
+  taskModelOverride(taskId: string) {
+    const selection = this.taskSelection(taskId);
+    return selection?.botDefault ? undefined : selection;
+  }
+  taskModelConfig(taskId: string) {
+    const task = this.get("SELECT bot_id FROM tasks WHERE id=?", taskId);
+    if (!task) throw new Error("任务不存在");
+    const selection = this.taskSelection(taskId);
+    if (!selection) return this.modelConfig(String(task.bot_id));
+    return this.selectionConfig(String(task.bot_id), selection, !selection.botDefault);
+  }
+  userAvatar(): UserAvatarPreference {
+    const row = this.get("SELECT version,value_json FROM user_preferences WHERE key='user.avatar'");
+    if (row) {
+      const value = JSON.parse(String(row.value_json));
+      return { appearance: storedUserAppearance(value.appearance), animated: true, version: Number(row.version) };
+    }
+    const coreId = this.get("SELECT core_id FROM workspaces WHERE id=?", this.workspace)!.core_id;
+    return { appearance: defaultUserAppearance(String(coreId)), animated: true, version: 0 };
+  }
+  updateUserAvatar(data: Record<string, unknown>, byBotId?: string): UserAvatarPreference {
+    const appearance = parseUserAppearance(data.appearance);
+    // Older clients sent a motion preference. Playback now follows system accessibility.
+    if (data.animated !== undefined && typeof data.animated !== "boolean") throw new Error("头像动效设置无效");
+    return this.transaction(() => {
+      const current = this.userAvatar();
+      if (current.version !== data.version) throw new Error("头像已在其他设备更改，请重新打开后再试");
+      if (appearance.kind === "custom") {
+        const file = this.customAvatar(appearance.id);
+        if (!file) throw new Error("自定义头像不存在或已过期，请重新上传");
+        const { bytes, mime } = file;
+        const size = mime === "image/gif" && bytes.length >= 26 && bytes.includes(0x2c, 13) && bytes.at(-1) === 0x3b
+          ? { width: bytes.readUInt16LE(6), height: bytes.readUInt16LE(8) }
+          : imageDimensions(bytes, mime);
+        if (!size?.width || !size.height) throw new Error("头像图片无效，请重新选择");
+        if (size.width * size.height > 40_000_000) throw new Error("图片分辨率过高，请缩小后再试");
+      }
+      this.run(`INSERT INTO user_preferences(key,value_json,updated_at) VALUES('user.avatar',?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,version=version+1,updated_at=excluded.updated_at`,
+        JSON.stringify({ appearance }), now());
+      if (current.appearance.kind === "custom" && current.appearance.id !== appearance.id) {
+        this.deleteUnusedCustomAvatar(current.appearance.id);
+      }
+      const version = current.version + 1;
+      this.audit("user.avatar.update", "user", this.owner, { kind: appearance.kind, version, byBotId });
+      return { appearance, animated: true, version };
+    });
   }
   referencedCustomAvatarIds(): Set<string> {
     const ids = new Set<string>();
+    const { appearance } = this.userAvatar();
+    if (appearance.kind === "custom") ids.add(appearance.id);
     for (const row of this.all("SELECT appearance_json FROM bot_appearance")) {
       try {
         const parsed = parseAppearance(JSON.parse(String(row.appearance_json)));
@@ -1241,7 +1593,6 @@ CREATE TABLE personal_connector_deliveries (
       this.insert("bot_policies", { bot_id: botId, ...this.scope(), policy_json: JSON.stringify({ tools: basicActions, inheritDefaults: true }), approval_mode: "allow_scoped" });
       this.run("INSERT OR IGNORE INTO agent_approval_settings(bot_id,mode,version) VALUES(?,'full',1)", botId);
       this.run("INSERT INTO agent_inboxes(bot_id,workspace_id,owner_user_id) VALUES(?,?,?)", botId, this.workspace, this.owner);
-      this.insert("memory_bank_bindings", { id: id(), ...this.scope(), scope: "bot", bot_id: botId, provider_bank_id: id(), state: "provisioning" });
       this.insert("bot_public_profiles", { bot_id: botId, ...this.scope() });
       if (this.get('SELECT enabled FROM workspace_memory_settings WHERE id=1')?.enabled) {
         this.run('INSERT INTO assistant_memory_settings(bot_id,enabled,updated_at) VALUES(?,1,?)', botId, now());
@@ -1258,22 +1609,23 @@ CREATE TABLE personal_connector_deliveries (
     });
     return conversationId;
   }
-  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?:{connectionId?:string;model?:string}, role: "user" | "system" = "user") {
+  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?: TaskModelSelection, role: "user" | "system" = "user") {
     content = text(content); clientId = text(clientId, 200);
     const requestHash = hash(content);
     const conv = this.get("SELECT * FROM conversations WHERE id=? AND status='open' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", conversationId);
     if (!conv) throw new Error("对话不存在");
     const old = this.get("SELECT * FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", conversationId, clientId);
     if (old) { if (old.request_hash !== requestHash) throw new Error("消息标识已用于不同内容"); return String(old.task_id); }
-    this.modelConfig(String(conv.bot_id),modelUse);
     return this.transaction(() => {
       let task = this.get("SELECT * FROM tasks WHERE conversation_id=? AND ended_at IS NULL", conversationId);
       let kind = "start";
       if (!task) {
         const taskId = id(), createdAt = now();
+        const { connectionId, provider, endpoint, model, reasoning, botDefault } = modelUse ?? this.botTaskModel(String(conv.bot_id));
         // Compatibility fields satisfy the frozen v1 checks only. No effective
         // task limit, deadline or large finite substitute for infinity exists.
         this.insert("tasks", { id: taskId, ...this.scope(), conversation_id: conversationId, bot_id: conv.bot_id, initiated_by_session_id: sessionId, authorized_session_id: sessionId, objective: content, status: "queued", legacy_max_model_calls: 1, legacy_max_tool_calls: 1, legacy_token_budget: 1, legacy_deadline_at: createdAt + 1, created_at: createdAt });
+        this.insert("task_model_selections", { task_id: taskId, selection_json: JSON.stringify({ connectionId, provider, endpoint, model, reasoning, botDefault }) });
         task = this.get("SELECT * FROM tasks WHERE id=?", taskId)!;
       } else {
         if (task.status === "needs_reconciliation" || task.status === "cancelling") throw new Error("该任务须先处理不确定结果或取消");
@@ -1301,18 +1653,24 @@ CREATE TABLE personal_connector_deliveries (
     this.insert("audit_records", { id: id(), workspace_id: this.workspace, actor_user_id: this.owner, action, entity_type: entityType, entity_id: entityId, details_json: JSON.stringify(details), created_at: now() });
   }
   state(includeMemoryBodies = true) {
+    const bots = this.all("SELECT id,name,instructions,version FROM bots WHERE status='active'");
+    const modelStatus: Record<string, ModelStatus> = Object.fromEntries(
+      bots.map((bot) => [String(bot.id), this.modelStatus(String(bot.id))]),
+    );
     return {
       config: this.config(),
       connections: this.connections(),
+      modelStatus,
+      modelStatusDefault: this.modelStatus(),
       modelVisibility: this.modelVisibility(),
       imageModelSelection: this.imageModelSelection(),
-      bots: this.all("SELECT id,name,instructions,version FROM bots WHERE status='active'"),
+      bots,
       conversations: this.all("SELECT c.id,c.bot_id,c.title,c.created_at,t.id task_id,t.status task_status FROM conversations c LEFT JOIN tasks t ON t.conversation_id=c.id AND t.ended_at IS NULL WHERE c.status='open' AND c.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM tasks g JOIN group_task_origins o ON o.task_id=g.id WHERE g.conversation_id=c.id AND o.execution=1) ORDER BY c.created_at DESC"),
-      approvals: this.all("SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,t.task_id,t.id call_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at"),
+      approvals: this.all(`SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,COALESCE((SELECT p.bot_id FROM agent_topics p WHERE p.conversation_id=COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id)),t.bot_id) root_bot_id,t.task_id,t.id call_id,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at`),
       delegations: this.all("SELECT * FROM a2a_messages WHERE sender_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND receiver_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100"),
       memories: this.all(`SELECT d.id,d.scope,d.bot_id,d.title,d.version,d.updated_at${includeMemoryBodies ? ",c.content" : ""} FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.status='active' AND (d.scope='workspace' OR d.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')) ORDER BY d.updated_at DESC`),
       devices: this.all("SELECT id,name,status,capabilities_json FROM devices"),
-      tasks: this.all("SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,(SELECT origin FROM agent_task_links WHERE task_id=tasks.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=tasks.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1) ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200"),
+      tasks: this.all(`SELECT t.id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,t.bot_id,t.objective,t.status,t.result_summary,t.created_at,t.ended_at,(SELECT origin FROM agent_task_links WHERE task_id=t.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=t.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool,t.computer_device_id,d.name computer_device_name,d.platform computer_device_platform,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM (SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,workspace_id,owner_user_id,(SELECT target_id FROM tool_calls WHERE task_id=tasks.id AND tool_name='device.computer' AND status!='rejected' ORDER BY created_at DESC,rowid DESC LIMIT 1) computer_device_id FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1) ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200) t LEFT JOIN devices d ON d.id=t.computer_device_id AND d.workspace_id=t.workspace_id AND d.owner_user_id=t.owner_user_id ORDER BY t.ended_at IS NULL DESC,t.created_at DESC`),
       usage: this.all("SELECT r.bot_id,COUNT(m.id) calls,COALESCE(SUM(m.input_tokens),0) input_tokens,COALESCE(SUM(m.output_tokens),0) output_tokens FROM model_invocations m JOIN task_runs r ON r.id=m.run_id WHERE m.status='succeeded' GROUP BY r.bot_id"),
     };
   }

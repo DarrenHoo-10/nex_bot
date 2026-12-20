@@ -39,12 +39,12 @@ export function approvalRuleScope(args: Record<string, unknown>) {
   // A session key stands for one session, a device id for starting new ones there.
   const target = action.startsWith("device.") ? text(args.deviceId, 100)
     : action === "skill.delete" ? text(args.skillId, 80)
-    : action === "cli.start" ? text(args.deviceId, 128)
+    : action === "cli.start" ? (typeof args.deviceId === "string" && args.deviceId.trim() ? text(args.deviceId, 128) : "default")
       : action.startsWith("cli.") ? text(args.key, 400)
     : action === "connector.call" ? text(args.connectorId, 100)
       : action === "agent.update" ? text(args.botId, 100) : "";
   const operation = action === "device.computer" ? text(args.operation, 80)
-    : action === "cli.start" ? `${text(args.engine, 20)} ${text(args.cwd, 1000)}`
+    : action === "cli.start" ? `${typeof args.engine === "string" && args.engine.trim() ? text(args.engine, 20) : "default"} ${text(args.cwd, 1000)}`
     : action === "connector.call" ? text(args.tool, 200) : "";
   return { action, target, operation };
 }
@@ -52,6 +52,7 @@ export function approvalRuleScope(args: Record<string, unknown>) {
 export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof approvalRuleScope>, options?: { secretOriginMismatch?: boolean; secretMismatchScenes?: readonly string[] }): string {
   if (options?.secretOriginMismatch) return secretOriginMismatchLabel(options.secretMismatchScenes ?? []);
   if (scope.action === "skill.delete") return `删除自定义技能 · ${scope.target}`;
+  if (scope.action === "user.avatar") return "修改你的账号头像";
   const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
   if (scope.action.startsWith("cli.")) {
     const device = scope.action === "cli.start" ? scope.target : scope.target.split(":")[0];
@@ -61,6 +62,27 @@ export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof app
   const table = scope.action.startsWith("device.") ? "devices" : scope.action === "connector.call" ? "personal_connectors" : "bots";
   const name = scope.target ? store.get(`SELECT name FROM ${table} WHERE id=?`, scope.target)?.name ?? scope.target : "";
   return [labels[scope.action] ?? scope.action, name, scope.operation].filter(Boolean).join(" · ");
+}
+
+export function isApprovalRememberDisabled(action: string, options?: { secretOriginMismatch?: boolean }): boolean {
+  return action === "plan.propose" || action === "user.avatar" || options?.secretOriginMismatch === true;
+}
+
+export function matchApprovalRule(
+  store: CoreStore,
+  botId: string,
+  args: Record<string, unknown>,
+  policyVersion: number,
+  resourceVersion: number,
+  options?: { secretOriginMismatch?: boolean },
+): { id: string; scope: ReturnType<typeof approvalRuleScope> } | undefined {
+  const scope = approvalRuleScope(args);
+  if (isApprovalRememberDisabled(scope.action, options)) return undefined;
+  const row = store.get(
+    "SELECT id FROM agent_approval_rules WHERE bot_id=? AND action=? AND target_id=? AND operation=? AND policy_version=? AND resource_version=?",
+    botId, scope.action, scope.target, scope.operation, policyVersion, resourceVersion,
+  );
+  return row ? { id: String(row.id), scope } : undefined;
 }
 
 export function rememberApproval(
@@ -75,6 +97,9 @@ export function rememberApproval(
     throw new Error("目标域名与密钥不符的审批不能记住");
   }
   const { action, target, operation } = approvalRuleScope(args);
+  if (action === "plan.propose") {
+    throw new Error("计划每次单独确认，不能记住授权");
+  }
   store.run(`INSERT INTO agent_approval_rules(id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot_id,action,target_id,operation) DO UPDATE SET
     policy_version=excluded.policy_version,resource_version=excluded.resource_version,created_at=excluded.created_at`,
@@ -84,7 +109,8 @@ export function rememberApproval(
 export function approvalRules(store: CoreStore) {
   return store.all("SELECT r.* FROM agent_approval_rules r JOIN bots b ON b.id=r.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' ORDER BY r.created_at", store.workspace, store.owner)
     .map((row) => {
-      let active = store.get("SELECT version FROM bot_policies WHERE bot_id=?", row.bot_id)?.version === row.policy_version;
+      let active = !isApprovalRememberDisabled(String(row.action))
+        && store.get("SELECT version FROM bot_policies WHERE bot_id=?", row.bot_id)?.version === row.policy_version;
       if (String(row.action).startsWith("device.")) {
         const grant = store.get("SELECT g.policy_version FROM device_local_grants g JOIN devices d ON d.id=g.device_id WHERE g.device_id=? AND g.local_grant_id='shared' AND g.status='active' AND d.status='bound'", row.target_id);
         active = active && grant?.policy_version === row.resource_version;

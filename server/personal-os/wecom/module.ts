@@ -1,3 +1,4 @@
+import { publicFailureText } from "../../../shared/public-errors.ts";
 import { randomInt } from "node:crypto";
 import { looksSecret, maskText } from "../../../shared/secrets.ts";
 import type { WecomAppView, WecomState } from "../../../shared/personal-connectors.ts";
@@ -68,7 +69,7 @@ export class WecomModule {
       const valid = row.bind_code && Number(row.bind_expires_at) > now() && row.enabled === 1;
       return { id: String(row.connector_id), wecomBotId: String(row.wecom_bot_id), name: row.name as string | null,
         botId: String(row.bot_id), botName: String(row.bot_name), connection: row.connection as WecomAppView["connection"],
-        enabled: row.enabled === 1, version: Number(row.version), error: row.error as string | null, ownerBound: !!row.owner_userid,
+        enabled: row.enabled === 1, version: Number(row.version), error: row.error ? publicFailureText(row.error, "连接失败，请稍后重试") : null, ownerBound: !!row.owner_userid,
         bindCode: valid ? this.store.decrypt(String(row.bind_code)) : null, bindExpiresAt: valid ? Number(row.bind_expires_at) : null };
     }) };
   }

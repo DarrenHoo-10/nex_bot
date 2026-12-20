@@ -1,10 +1,13 @@
+import { publicFailureText } from "../../../shared/public-errors.ts";
 import { appOnlyApproval, channelOrigin } from "../channel-tasks.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
+import { defaultAppearance, firstCreatedBotId, parseAppearance } from "../../../shared/personal-appearance.ts";
+import { chatAttachmentReference } from "../../../shared/chat-attachments.ts";
 import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, type MaskEntry } from "../../../shared/secrets.ts";
+import { attachmentLimit, attachmentMime, ChatFiles, chatImageMime } from "../chat-files.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
@@ -13,14 +16,15 @@ import { connectorAccess } from "../connectors.ts";
 import { feishuOrigins, FeishuApi, FeishuApiError, missingScope, type Brand, type UserTokenGrant } from "./api.ts";
 import { wsTransportFactory, type FeishuTransport, type TransportFactory, type RegisterAppFn, normalizeFeishuEvent } from "./transport.ts";
 import { feishuTools, parseToolCall, queryString } from "./tools.ts";
+import { chatFormat, chatPayload, markdownParts, postFits } from "./chat-content.ts";
 import { ensureFeishuDeliverySchema, recentFeishuChatRows, postWindowExpired, retryAt, FEISHU_UUID_WINDOW_MS } from "./delivery.ts";
 import { FeishuStickerStore, type FeishuStickerView } from "./stickers.ts";
+import { decisionStatus } from "../decisions.ts";
 import {
   chooseGroupInteraction,
   type GroupInteraction,
   type JevAssessment,
   evaluatePreGate,
-  jevApiKey,
   judgeGroupMessageWithJev,
   resolveJevConfig,
   sanitizeJevPatch,
@@ -53,27 +57,111 @@ function sleepAbort(ms: number, signal: AbortSignal) {
   });
 }
 
-/** 飞书富文本（post）与文本消息的纯文本提取。 */
-function extractText(message: Record<string, unknown>): string {
-  let payload: unknown;
-  try { payload = JSON.parse(String(message.content ?? "{}")); } catch { return ""; }
-  const data = record(payload);
-  if (pick(message, ["message_type"]) === "text") return typeof data.text === "string" ? data.text : "";
-  const postBody = data.content ? data : record(data.zh_cn ?? data.en_us ?? data.ja_jp ?? Object.values(data).find((value) => value && typeof value === "object" && "content" in (value as Record<string, unknown>)));
+function imageExtensionForMime(mime: string): string {
+  switch (mime.toLowerCase()) {
+    case "image/jpeg":
+    case "image/jpg":
+      return "jpg";
+    case "image/webp":
+      return "webp";
+    case "image/gif":
+      return "gif";
+    default:
+      return "png";
+  }
+}
+
+function extractPostBody(data: Record<string, unknown>): Record<string, unknown> {
+  return data.content
+    ? data
+    : record(
+        data.zh_cn ??
+          data.en_us ??
+          data.ja_jp ??
+          Object.values(data).find(
+            (value) => value && typeof value === "object" && "content" in (value as Record<string, unknown>),
+          ),
+      );
+}
+
+function matchesDeliveryContent(part: Row, body: Record<string, unknown>) {
+  const post = part.msg_type === "post";
+  const received = post ? body.content_v2 ?? body.content : body.content;
+  if (typeof received !== "string") return false;
+  try {
+    const actual = canonical(JSON.parse(received));
+    const expected = JSON.parse(String(part.content));
+    if (actual === canonical(expected)) return true;
+    // GET can return just the selected locale, with an empty default title.
+    // Never accept a lossy plain-text rendering as proof of Markdown delivery.
+    if (!post || !expected?.zh_cn || Object.keys(expected).length !== 1) return false;
+    return actual === canonical(expected.zh_cn) || actual === canonical({ title: "", ...expected.zh_cn });
+  } catch { return false; }
+}
+
+/** 从飞书 image / post 消息中按出现顺序提取所有唯一 image_key。 */
+function extractImageKeys(message: Record<string, unknown>, limit = 10): string[] {
+  const msgType = pick(message, ["message_type", "msg_type"]) ?? "";
+  if (msgType !== "image" && msgType !== "post") return [];
+  const rawContent = typeof message.content === "string"
+    ? message.content
+    : typeof record(message.body).content === "string"
+      ? String(record(message.body).content)
+      : "";
+  const data = record(safeJson(rawContent));
+  if (msgType === "image") {
+    const key = pick(data, ["image_key"]);
+    return key ? [key] : [];
+  }
+  const postBody = extractPostBody(data);
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  const walk = (value: unknown, depth = 0) => {
+    if (depth > 6 || keys.length >= limit) return;
+    if (Array.isArray(value)) { value.forEach((item) => walk(item, depth + 1)); return; }
+    const node = record(value);
+    if (node.tag === "img") {
+      const key = typeof node.image_key === "string" ? node.image_key.trim() : "";
+      if (key && !seen.has(key)) { seen.add(key); keys.push(key); }
+      return;
+    }
+    for (const child of Object.values(node)) if (child && typeof child === "object") walk(child, depth + 1);
+  };
+  walk(postBody.content);
+  return keys;
+}
+
+/** 飞书富文本（post）与文本消息的纯文本提取；传入 imageRefs 时将图片节点替换为真实附件引用。 */
+function extractText(message: Record<string, unknown>, imageRefs?: ReadonlyMap<string, string>): string {
+  const type = pick(message, ["message_type", "msg_type"]);
+  const body = record(message.body);
+  const data = record(safeJson(message.content ?? body.content));
+  if (type === "text") return typeof data.text === "string" ? data.text : "";
+  // Legacy content flattens Markdown. Keep it for image nodes when attaching files.
+  const original = message.content_v2 ?? body.content_v2;
+  const v2 = type === "post" && original && !imageRefs?.size ? extractPostBody(record(safeJson(original))) : {};
+  const postBody = Array.isArray(v2.content) && v2.content.length ? v2 : extractPostBody(data);
   const out: string[] = [];
+  let hasMarkdown = false;
   if (typeof postBody.title === "string" && postBody.title.trim()) out.push(postBody.title.trim());
   const walk = (value: unknown, depth = 0) => {
     if (depth > 6) return;
     if (Array.isArray(value)) { value.forEach((item) => walk(item, depth + 1)); return; }
     const node = record(value);
     const tag = typeof node.tag === "string" ? node.tag : "";
+    if (tag === "md" && typeof node.text === "string") { hasMarkdown = true; out.push(node.text); return; }
     if (tag === "text" || tag === "a") { if (typeof node.text === "string") out.push(node.text); return; }
     if (tag === "at") { out.push(`@${typeof node.user_name === "string" ? node.user_name : "成员"}`); return; }
-    if (tag === "img" || tag === "media" || tag === "file") { out.push(tag === "img" ? "[图片]" : tag === "media" ? "[视频]" : "[文件]"); return; }
+    if (tag === "img") {
+      const key = typeof node.image_key === "string" ? node.image_key.trim() : "";
+      out.push((key && imageRefs?.get(key)) || "[图片]");
+      return;
+    }
+    if (tag === "media" || tag === "file") { out.push(tag === "media" ? "[视频]" : "[文件]"); return; }
     for (const child of Object.values(node)) if (child && typeof child === "object") walk(child, depth + 1);
   };
   walk(postBody.content);
-  return out.join(" ").replace(/[ \t]+/g, " ");
+  return hasMarkdown ? out.join("\n") : out.join(" ").replace(/[ \t]+/g, " ");
 }
 
 function resolveMentions(message: Record<string, unknown>, content: string): string {
@@ -88,7 +176,7 @@ function resolveMentions(message: Record<string, unknown>, content: string): str
 }
 
 /** 从飞书事件或 GET /im/v1/messages/{id} 响应中提取被引用消息的纯文本摘要。 */
-function extractQuotedText(message: Record<string, unknown>, limit = 1500): string {
+function extractQuotedText(message: Record<string, unknown>, limit = 1500, imageRefs?: ReadonlyMap<string, string>): string {
   if (message.deleted === true) return "[原消息已撤回]";
   const type = pick(message, ["message_type", "msg_type"]) ?? "";
   const rawContent = typeof message.content === "string"
@@ -101,7 +189,7 @@ function extractQuotedText(message: Record<string, unknown>, limit = 1500): stri
   if (type === "text") {
     extracted = typeof data.text === "string" ? resolveMentions(message, data.text) : "";
   } else if (type === "post") {
-    extracted = resolveMentions(message, extractText({ message_type: "post", content: rawContent }));
+    extracted = resolveMentions(message, extractText(message, imageRefs));
   } else if (type === "interactive") {
     const out: string[] = [];
     const headerTitle = pick(record(record(data.header).title), ["content"]);
@@ -129,7 +217,8 @@ function extractQuotedText(message: Record<string, unknown>, limit = 1500): stri
     walk(data.elements ?? record(data.body).elements);
     extracted = out.join("\n");
   } else if (type === "image") {
-    extracted = "[图片]";
+    const key = pick(data, ["image_key"]);
+    extracted = (key && imageRefs?.get(key)) || "[图片]";
   } else if (type === "file") {
     extracted = typeof data.file_name === "string" && data.file_name.trim() ? `[文件：${data.file_name.trim()}]` : "[文件]";
   } else if (type === "media") {
@@ -306,6 +395,9 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
   uploadImage?: (appId: string, bytes: Uint8Array<ArrayBuffer>, mime: string, filename: string, beforeSend?: () => void) => Promise<string>;
   otherChannelGroup?: (taskId: string) => boolean;
   jevDecider?: JevDeciderFn;
+  files?: ChatFiles;
+  isAdmin?: boolean;
+  sharedAppId?: string;
 }
 
 /**
@@ -314,6 +406,7 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
  */
 export class FeishuModule {
   readonly stickers: FeishuStickerStore;
+  private readonly files: ChatFiles;
   private readonly api: FeishuApi;
   private readonly transportFactory: TransportFactory;
   private job: RegisterJob | undefined;
@@ -335,7 +428,8 @@ export class FeishuModule {
   private readonly stickerIngestUntil = new Map<string, number>();
   vault?: Vault;
 
-  constructor(private readonly store: CoreStore, readonly changed: () => void, private readonly agents: AgentModule, private readonly runtime: TaskRuntime, private readonly options: FeishuModuleOptions) {
+  constructor(private readonly store: CoreStore, readonly changed: () => void, private readonly agents: AgentModule, private readonly runtime: TaskRuntime, private readonly options: FeishuModuleOptions, files?: ChatFiles) {
+    this.files = files ?? options.files ?? new ChatFiles(store);
     ensureFeishuDeliverySchema(store);
     this.stickers = new FeishuStickerStore(store);
     // Keep existing Feishu connectors synced with newly added built-in tools without bumping version.
@@ -352,11 +446,11 @@ export class FeishuModule {
 
   state() {
     return {
-      ...(this.job ? { job: { stage: this.job.stage, ...(this.job.url ? { url: this.job.url } : {}), ...(this.job.stage === "qr" && this.job.scanToken ? { scanPath: feishuScanPrefix + this.job.scanToken } : {}), ...(this.job.expiresAt ? { expiresAt: this.job.expiresAt } : {}), ...(this.job.error ? { error: this.job.error } : {}) } } : {}),
-      ...(this.userAuth ? { userAuth: { id: this.userAuth.id, stage: this.userAuth.stage, ...(this.userAuth.url ? { url: this.userAuth.url } : {}), ...(this.userAuth.expiresAt ? { expiresAt: this.userAuth.expiresAt } : {}), ...(this.userAuth.error ? { error: this.userAuth.error } : {}) } } : {}),
+      ...(this.job ? { job: { stage: this.job.stage, ...(this.job.url ? { url: this.job.url } : {}), ...(this.job.stage === "qr" && this.job.scanToken ? { scanPath: feishuScanPrefix + this.job.scanToken } : {}), ...(this.job.expiresAt ? { expiresAt: this.job.expiresAt } : {}), ...(this.job.error ? { error: publicFailureText(this.job.error, "飞书连接失败，请稍后重试") } : {}) } } : {}),
+      ...(this.userAuth ? { userAuth: { id: this.userAuth.id, stage: this.userAuth.stage, ...(this.userAuth.url ? { url: this.userAuth.url } : {}), ...(this.userAuth.expiresAt ? { expiresAt: this.userAuth.expiresAt } : {}), ...(this.userAuth.error ? { error: publicFailureText(this.userAuth.error, "飞书授权失败，请稍后重试") } : {}) } } : {}),
       apps: this.store.all("SELECT a.connector_id AS id, a.app_id, a.brand, a.connection AS status, a.error, a.owner_open_id, a.bot_id, a.bot_name, a.bot_avatar, a.profile_status, a.user_token, a.user_scopes_json, a.user_token_expires_at, c.enabled, c.version FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at")
         .map((row) => ({
-          id: String(row.id), appId: String(row.app_id), brand: String(row.brand), status: String(row.status), error: row.error === null ? null : String(row.error),
+          id: String(row.id), appId: String(row.app_id), brand: String(row.brand), status: String(row.status), error: row.error === null ? null : publicFailureText(row.error, "飞书连接失败，请稍后重试"),
           ownerBound: !!row.owner_open_id, botId: String(row.bot_id), botName: String(this.store.get("SELECT name FROM bots WHERE id=?", String(row.bot_id))?.name ?? ""),
           enabled: row.enabled === 1, version: Number(row.version),
           name: row.bot_name ? String(row.bot_name) : null, avatarUrl: row.bot_avatar ? String(row.bot_avatar) : null,
@@ -523,7 +617,7 @@ export class FeishuModule {
     const bot = this.store.get("SELECT b.name, a.appearance_json FROM bots b LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.id=? AND b.status='active'", botId);
     if (!bot) return undefined;
     const appearance = bot.appearance_json ? parseAppearance(JSON.parse(String(bot.appearance_json))) :
-      defaultAppearance(botId, String(this.agents.contacts()[0]?.id ?? ""));
+      defaultAppearance(botId, firstCreatedBotId(this.agents.contacts()));
     if (appearance.kind === "custom") {
       const custom = this.store.customAvatar(appearance.id);
       return {
@@ -534,7 +628,7 @@ export class FeishuModule {
         customAvatar: custom ? { bytes: new Uint8Array(custom.bytes), mime: custom.mime } : undefined,
       };
     }
-    const key = appearance.kind === "companion" ? `companion-${appearance.shape}-${appearance.color}` : `${appearance.kind}-${appearance.id}`;
+    const key = `plush-${appearance.id}`;
     const assetPath = `/feishu-avatars/${key}.png`;
     const assets = this.options.profileAssets;
     const file = assets && path.join(assets.uiDir, assetPath);
@@ -595,6 +689,7 @@ export class FeishuModule {
         signal: job.controller.signal,
       });
       if (job.controller.signal.aborted || this.closed) return;
+      if (this.options.isAdmin === false && this.options.sharedAppId && result.client_id === this.options.sharedAppId) throw new Error("共享飞书应用由主工作区统一管理，不能在此工作区单独添加");
       if (this.store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", result.client_id)) throw new Error("该应用已添加");
       const currentProfile = this.assistantProfile(job.botId);
       if (!currentProfile) throw new Error("助手不存在");
@@ -618,6 +713,7 @@ export class FeishuModule {
     const appId = text(data.appId, 100), appSecret = text(data.appSecret, 300), botId = text(data.botId, 100);
     const brand: Brand = data.brand === "lark" ? "lark" : "feishu";
     if (!appId.startsWith("cli_")) throw new Error("App ID 无效");
+    if (this.options.isAdmin === false && this.options.sharedAppId && appId === this.options.sharedAppId) throw new Error("共享飞书应用由主工作区统一管理，不能在此工作区单独添加");
     if (this.store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", appId)) throw new Error("该应用已添加");
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", botId, this.store.workspace, this.store.owner)) throw new Error("Agent 不存在");
     const connectorId = this.persistApp({ appId, appSecret, brand, ownerOpenId: null, botId });
@@ -798,7 +894,58 @@ export class FeishuModule {
       if (request.method !== "GET" && /^\/open-apis\/(im|bot|application)\//.test(request.path)) throw new Error("消息投递必须使用已核实内容和目的地的投递通道");
       const origin = this.mappingFor(String(call.task_id ?? ""));
       if (request.as === "user" && (origin?.chat_type === "group" || this.options.otherChannelGroup?.(String(call.task_id)))) throw new Error("群话题不能使用主人的私人飞书授权");
-      if (!this.store.get("SELECT 1 FROM personal_feishu_apps WHERE connector_id=?", String(row.id))) throw new Error("飞书应用不存在");
+      const appRow = this.store.get("SELECT * FROM personal_feishu_apps WHERE connector_id=?", String(row.id));
+      if (!appRow) throw new Error("飞书应用不存在");
+      const resourceMatch = request.method === "GET" && request.as === "bot"
+        ? /^\/open-apis\/im\/v1\/messages\/([^/]+)\/resources\/([^/]+)$/.exec(request.path)
+        : null;
+      const resourceType = typeof request.query.type === "string" ? request.query.type.trim().toLowerCase() : "";
+      if (resourceMatch && (!resourceType || resourceType === "image")) {
+        if (!appRow.app_secret) throw new Error("飞书应用凭据未配置");
+        const messageId = decodeURIComponent(resourceMatch[1]!);
+        const fileKey = decodeURIComponent(resourceMatch[2]!);
+        let media: { bytes: Buffer; mime: string };
+        try {
+          media = await this.api.downloadMessageResource(this.credentials(appRow), messageId, fileKey, "image", attachmentLimit);
+        } catch (error) {
+          if (error instanceof FeishuApiError) {
+            const scope = missingScope(error);
+            if (scope?.layer === "app") return { text: JSON.stringify({ error: "missing_scope", layer: "app", scopes: error.scopes, hint: "应用未开通该权限，需在开发者后台开通。" }), images: [], isError: true };
+          }
+          throw error;
+        }
+        await authorize();
+        connectorAccess(this.store, args);
+        const mime = chatImageMime(media.bytes, attachmentMime(media.bytes));
+        if (!media.bytes.length || !mime.startsWith("image/")) {
+          return { text: JSON.stringify({ error: "not_an_image", mime, size: media.bytes.length }), images: [], isError: true };
+        }
+        const botId = String(call.bot_id);
+        const task = call.task_id ? this.store.get("SELECT id,conversation_id,authorized_session_id FROM tasks WHERE id=?", call.task_id) : undefined;
+        const ext = imageExtensionForMime(mime);
+        const file = this.files.upload(
+          { botId, name: `飞书图片.${ext}`, data: media.bytes.toString("base64") },
+          String(task?.authorized_session_id ?? this.store.session),
+        );
+        await this.files.persist(file.id);
+        if (task) {
+          this.store.message(
+            String(task.conversation_id),
+            String(task.id),
+            "assistant",
+            chatAttachmentReference(file.name, file.id),
+            `attachment:feishu:${String(call.id)}`,
+          );
+        }
+        const url = `/api/attachments/${file.id}`;
+        const images = ["image/png", "image/jpeg", "image/webp"].includes(mime)
+          ? [{ type: "image" as const, mimeType: mime, data: media.bytes.toString("base64") }]
+          : [];
+        return {
+          text: JSON.stringify({ attachmentId: file.id, url, name: file.name, mime: file.mime, size: file.size }),
+          images,
+        };
+      }
       let result: Record<string, unknown>;
       try {
         // Only mutating requests (POST/PUT) become unknown once actually sent on the wire.
@@ -908,11 +1055,9 @@ export class FeishuModule {
       const items=record(result.data).items;
       const message=Array.isArray(items)&&items.length===1 ? record(items[0]) : {};
       const sender=record(message.sender);
-      const receivedContent=record(message.body).content;
-      let sameContent=false;
-      try {sameContent=typeof receivedContent==="string" && canonical(JSON.parse(receivedContent))===canonical(JSON.parse(String(part.content)));} catch { /* Malformed or transformed cards cannot establish delivery. */ }
+      const sameContent = matchesDeliveryContent(part, record(message.body));
       const expectedMsgType = String(part.msg_type || "interactive");
-      if(message.message_id!==messageId || message.chat_id!==part.chat_id || message.msg_type!==expectedMsgType || message.deleted===true || sender.sender_type!=="app" || sender.id_type!=="app_id" || sender.id!==part.app_id || !sameContent || (part.root_id && message.root_id!==part.root_id && message.parent_id!==part.root_id))throw new Error("飞书消息的应用、群、发送者、话题或完整卡片内容不匹配，未登记");
+      if(message.message_id!==messageId || message.chat_id!==part.chat_id || message.msg_type!==expectedMsgType || message.deleted===true || sender.sender_type!=="app" || sender.id_type!=="app_id" || sender.id!==part.app_id || !sameContent || (part.root_id && message.root_id!==part.root_id && message.parent_id!==part.root_id))throw new Error("飞书消息的应用、群、发送者、话题或完整内容不匹配，未登记");
     } else if(action!=="not_delivered" || data.confirmedNotDelivered!==true) {
       throw new Error("必须明确核实未送达后才能重试");
     }
@@ -1178,21 +1323,57 @@ export class FeishuModule {
     } finally {this.recovering=false;for(const resolve of this.recoverWaiters)resolve();this.recoverWaiters.clear();}
   }
 
-  private async fetchQuotedMessage(appId: string, chatId: string, parentId: string): Promise<string | undefined> {
+  private async fetchQuotedEnvelope(appId: string, chatId: string, parentId: string): Promise<Record<string, unknown> | undefined> {
     const local = this.store.get("SELECT payload FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND payload IS NOT NULL", appId, chatId, parentId);
     if (local?.payload) {
-      const extracted = extractQuotedText(record(record(safeJson(local.payload)).message));
-      if (extracted) return extracted;
+      const msg = record(record(safeJson(local.payload)).message);
+      if (Object.keys(msg).length > 0) return msg;
     }
     try {
       const result = await this.requestForApp(appId, "GET", `/open-apis/im/v1/messages/${encodeURIComponent(parentId)}?card_msg_content_type=user_card_content`);
       const items = record(result.data).items;
       const message = Array.isArray(items) && items.length > 0 ? record(items[0]) : undefined;
       if (!message || (typeof message.chat_id === "string" && message.chat_id !== chatId)) return undefined;
-      return extractQuotedText(message) || undefined;
+      return message;
     } catch {
       return undefined;
     }
+  }
+
+  private async downloadAndUploadImages(
+    app: Row,
+    botId: string,
+    requests: Array<{ messageId: string; imageKey: string }>,
+    prefetched?: ReadonlyMap<string, { bytes: Buffer; mime: string }>,
+  ): Promise<{ ids: string[]; refs: Map<string, string> }> {
+    const ids: string[] = [];
+    const refs = new Map<string, string>();
+    if (!requests.length || !app.app_secret) return { ids, refs };
+    const credentials = this.credentials(app);
+    const total = requests.length;
+    for (let i = 0; i < requests.length; i++) {
+      if (this.closed) break;
+      const { messageId, imageKey } = requests[i]!;
+      const cacheKey = `${messageId}:${imageKey}`;
+      try {
+        const media = prefetched?.get(cacheKey)
+          ?? await this.api.downloadMessageResource(credentials, messageId, imageKey, "image", attachmentLimit);
+        if (this.closed) break;
+        if (!media.bytes.length || media.bytes.length > attachmentLimit) continue;
+        const ext = imageExtensionForMime(media.mime);
+        const name = total > 1 ? `飞书图片_${i + 1}.${ext}` : `飞书图片.${ext}`;
+        const file = this.files.upload(
+          { botId, name, data: media.bytes.toString("base64") },
+          this.store.session,
+        );
+        await this.files.persist(file.id).catch(() => {});
+        ids.push(file.id);
+        refs.set(cacheKey, chatAttachmentReference(file.name, file.id));
+      } catch {
+        // Skip failed individual downloads so remaining images and text still route cleanly.
+      }
+    }
+    return { ids, refs };
   }
 
   private async routeMessage(row: Row) {
@@ -1203,9 +1384,10 @@ export class FeishuModule {
     const event = record(safeJson(row.payload)), envelope = record(event.message);
     const msgType = pick(envelope, ["message_type", "msg_type"]) ?? "text";
     const bodyData = record(safeJson(envelope.content));
-    const imageKey = msgType === "image" ? pick(bodyData, ["image_key"]) : undefined;
+    const imageKeys = extractImageKeys(envelope);
+    const imageKey = imageKeys[0];
     const fileKey = msgType === "sticker" ? pick(bodyData, ["file_key"]) : undefined;
-    const hasImage = msgType === "image" || msgType === "sticker";
+    const hasImage = imageKeys.length > 0 || msgType === "sticker";
     let content = extractText(envelope).trim();
     const mentionsList = this.extractMentions(envelope);
     for (const m of mentionsList) if (m.openId && m.name) this.cacheUser(appId, m.openId, m.name);
@@ -1264,26 +1446,27 @@ export class FeishuModule {
     const lookup = (ref: string) => this.store.get("SELECT * FROM feishu_topic_aliases WHERE app_id=? AND chat_id=? AND alias=?", appId, chatId, ref);
     const group = row.chat_type === "group" ? this.groupSetting(appId, chatId) : undefined;
     // Regular groups default to inline quote replies (reply_in_thread = 0) unless enabled or already inside a Feishu thread.
-    // When Feishu is not in topic mode (inline), NexBot also stays out of topic mode and routes into the assistant's main chat.
     const inline = row.chat_type === "group" && group?.kind !== "topic" && !threadId && group?.reply_in_thread !== 1;
     // Only claim an unseen external root_id when already inside a Feishu thread (thread_id present)
     // or in p2p (child-before-root delivery). In a group main chat, quoting an unrelated human message
     // carries root_id/parent_id without thread_id; reply on the user's message itself without claiming the quoted message.
     const claimExternalRoot = !!threadId || row.chat_type === "p2p";
-    let alias: Row | undefined;
-    if (claimExternalRoot) {
-      const aliases = [...refs, messageId].map(lookup).filter((v): v is Row => !!v);
-      if (new Set(aliases.map((v) => v.conversation_id)).size > 1) throw new Error("conflicting_topic_aliases");
-      alias = aliases[0];
-    } else {
-      alias = lookup(messageId) ?? (parentId ? lookup(parentId) : undefined);
-    }
-    const existing = alias ? this.store.get("SELECT bot_id,status FROM conversations WHERE id=?", alias.conversation_id) : undefined;
+    const matches = (claimExternalRoot ? [...refs, messageId] : [messageId, ...(parentId ? [parentId] : [])])
+      .map(lookup).filter((v): v is Row => !!v);
+    // A Feishu thread can start on an inline message. Keep the original message's alias in the group.
+    const inlineParent = (ref: Row) => !inline && !ref.job_id && ref.conversation_id === group?.conversation_id;
+    const aliases = matches.filter(ref => !inlineParent(ref));
+    if (claimExternalRoot && new Set(aliases.map((v) => v.conversation_id)).size > 1) throw new Error("conflicting_topic_aliases");
+    const alias = aliases[0];
+    const existing = alias && (!inline || (owner && alias.job_id))
+      ? this.store.get("SELECT bot_id,status FROM conversations WHERE id=?", alias.conversation_id) : undefined;
     if (existing?.status === "deleted") { ignore(); return; }
     const receiver = String(existing?.bot_id ?? app.bot_id);
     const destination = this.store.get("SELECT * FROM feishu_destinations WHERE app_id=? AND chat_id=? AND enabled=1", appId, chatId);
     let triggerReason = row.chat_type === "p2p" ? "p2p" : "mention";
     let quotedTextForJev: string | undefined;
+    let quotedEnvelope: Record<string, unknown> | undefined;
+    const prefetchedImages = new Map<string, { bytes: Buffer; mime: string }>();
 
     if (row.chat_type === "group") {
       // An unclaimed group cannot execute in the owner's workspace.
@@ -1299,7 +1482,7 @@ export class FeishuModule {
         return !!oid && oid !== botOpenId;
       });
       // A reply to a message the bot has already seen or sent counts as joining that conversation.
-      const participated = !!alias;
+      const participated = matches.length > 0;
       const trigger = String(group?.trigger ?? "topic");
       if (trigger === "jev") {
         await this.ensureGroupUsers(appId, chatId);
@@ -1332,19 +1515,23 @@ export class FeishuModule {
           ignore(); return;
         }
         const decider = this.options.jevDecider;
-        const apiKey = jevApiKey();
-        if (pre.decision === "allow" && !decider && !apiKey) {
+        const status = decisionStatus(this.store, "feishuInteraction");
+        if (pre.decision === "allow" && !decider && !status.available) {
           triggerReason = pre.reason;
           this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "allowed", reason: pre.reason });
         } else {
-          if (!decider && !apiKey) {
-            this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "error", reason: "no_api_key", error: "未配置 TYPESAFE_API_KEY" });
+          if (!decider && !status.available) {
+            this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName,
+              preview: resolvedText || (hasImage ? "[图片]" : ""), outcome: "error",
+              reason: status.configured ? "jev_error" : "no_api_key",
+              error: status.configured ? "Jev 暂不可用" : "未配置 TYPESAFE_API_KEY" });
             ignore(); return;
           }
           let imagePayload: { bytes: Buffer; mime: string } | undefined;
           if (imageKey && app.app_secret) {
             try {
               imagePayload = await this.api.downloadMessageResource(this.credentials(app), messageId, imageKey, "image");
+              prefetchedImages.set(`${messageId}:${imageKey}`, imagePayload);
             } catch {
               if (!cleanedForGate && pre.decision !== "allow") {
                 this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: "[图片下载失败]", outcome: "ignored", reason: "image_download_failed" });
@@ -1352,7 +1539,10 @@ export class FeishuModule {
               }
             }
           }
-          if (parentId) quotedTextForJev = await this.fetchQuotedMessage(appId, chatId, parentId);
+          if (parentId) {
+            quotedEnvelope = await this.fetchQuotedEnvelope(appId, chatId, parentId);
+            quotedTextForJev = quotedEnvelope ? (extractQuotedText(quotedEnvelope) || undefined) : undefined;
+          }
           if (this.closed) return;
           const recentMessages: JevMessageContextItem[] = recent.map((item) => ({
             sender: item.senderName || item.senderOpenId,
@@ -1383,7 +1573,7 @@ export class FeishuModule {
               ...(imagePayload ? { image: imagePayload } : {}),
               config: jevConfig,
             };
-            const scores = decider ? await decider(judgeInput) : await judgeGroupMessageWithJev(judgeInput, apiKey!);
+            const scores = decider ? await decider(judgeInput) : await judgeGroupMessageWithJev(this.store, judgeInput);
             if (this.closed || this.groupSetting(appId, chatId)?.version !== group?.version ||
                 canonical(this.effectiveJevConfig(appId, chatId)) !== canonical(jevConfig)) return;
             const sticker = scores.sticker;
@@ -1436,10 +1626,10 @@ export class FeishuModule {
         if (!respond) { ignore(); return; }
         triggerReason = mentioned ? "mention" : trigger;
         content = this.stripMentions(envelope, content, botOpenId).trim();
-        if (!content && !mentioned) { ignore(); return; }
+        if (!content && !mentioned && !imageKeys.length) { ignore(); return; }
       }
     } else {
-      if (!content) { ignore(); return; }
+      if (!content && !imageKeys.length) { ignore(); return; }
       this.store.run("INSERT OR IGNORE INTO feishu_destinations(app_id,chat_id,chat_type,actor_open_id) VALUES(?,?,'p2p',?)", appId, chatId, actor);
     }
 
@@ -1450,47 +1640,113 @@ export class FeishuModule {
         : alias
           ? String(alias.root_id)
           : (row.chat_type === "p2p" ? envelopeRootId : undefined) ?? messageId;
-    const activeJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
-    const targetConversationId = alias ? String(alias.conversation_id) : undefined;
+    const activeJob = alias?.job_id && owner && this.agents.jobs ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
+    const targetConversationId = inline && !activeJob ? group?.conversation_id : alias?.conversation_id;
     const parentInConversation = !!(parentId && targetConversationId && (
       this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state='routed' AND conversation_id=?", appId, chatId, parentId, targetConversationId)
       || this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND message_id=? AND conversation_id=?", appId, chatId, parentId, targetConversationId)
     ));
-    const quotedText = quotedTextForJev ?? (parentId && !activeJob && !parentInConversation
-      ? await this.fetchQuotedMessage(appId, chatId, parentId)
-      : undefined);
+    if (!quotedEnvelope && parentId && !activeJob && !parentInConversation) {
+      quotedEnvelope = await this.fetchQuotedEnvelope(appId, chatId, parentId);
+    }
     if (this.closed) return;
+    const quotedImageKeys = quotedEnvelope && parentId && !activeJob && !parentInConversation
+      ? extractImageKeys(quotedEnvelope)
+      : [];
+    const imageRequests: Array<{ messageId: string; imageKey: string }> = [
+      ...imageKeys.map((key) => ({ messageId, imageKey: key })),
+      ...(parentId ? quotedImageKeys.map((key) => ({ messageId: parentId, imageKey: key })) : []),
+    ].slice(0, 10);
+    const { ids: uploadedIds, refs: uploadedRefMap } = await this.downloadAndUploadImages(app, receiver, imageRequests, prefetchedImages);
+    if (this.closed) return;
+    const ownImageRefs = new Map<string, string>();
+    for (const key of imageKeys) {
+      const ref = uploadedRefMap.get(`${messageId}:${key}`);
+      if (ref) ownImageRefs.set(key, ref);
+    }
+    const quotedImageRefs = new Map<string, string>();
+    if (parentId) {
+      for (const key of quotedImageKeys) {
+        const ref = uploadedRefMap.get(`${parentId}:${key}`);
+        if (ref) quotedImageRefs.set(key, ref);
+      }
+    }
+    if (msgType === "image" && ownImageRefs.size > 0) {
+      content = [...ownImageRefs.values()].join("\n");
+    } else if (msgType === "post" && ownImageRefs.size > 0) {
+      const withImages = extractText(envelope, ownImageRefs).trim();
+      content = row.chat_type === "group"
+        ? this.stripMentions(envelope, withImages, String(app.bot_open_id ?? "")).trim()
+        : withImages;
+    }
+    const quotedText = quotedEnvelope && !activeJob && !parentInConversation
+      ? (extractQuotedText(quotedEnvelope, 1500, quotedImageRefs.size ? quotedImageRefs : undefined) || quotedTextForJev)
+      : quotedTextForJev;
+    if (row.chat_type === "p2p" && !content && !quotedText) { ignore(); return; }
     const userContent = content || (quotedText ? "请查看上述引用消息" : "（在群里 @ 了你）");
     const routedContent = quotedText ? formatQuotedInput(quotedText, userContent) : userContent;
     const clientId = `feishu:${hash(appId + ":" + chatId + ":" + messageId)}`;
     const chatName = typeof group?.name === "string" && group.name ? group.name : undefined;
+    let discardedAttachmentKeys = 0;
     this.store.transaction(() => {
-      if (!this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId)) return;
-      const directJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
-      const aliasTopic = alias ? this.store.get("SELECT audience FROM agent_topics WHERE conversation_id=?", alias.conversation_id) : undefined;
-      const useTopic = !inline || !!aliasTopic;
-      const accepted = directJob && this.agents.jobs && owner
+      if (!this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId)) {
+        for (const fileId of uploadedIds) {
+          discardedAttachmentKeys += this.files.enqueueAttachmentDeletionInTx(fileId).length;
+          this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+        }
+        return;
+      }
+      const directJob = activeJob && this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", activeJob.id, receiver);
+      // Resolve the group binding inside the same transaction as the first input and its receipt.
+      // Legacy message aliases to the owner's main chat can trigger replies but never select the group conversation.
+      const topic = inline
+        ? this.inlineGroupTopic(appId, chatId, receiver)
+        : alias ? this.store.get("SELECT conversation_id,audience FROM agent_topics WHERE conversation_id=?", alias.conversation_id) : undefined;
+      const accepted = directJob && this.agents.jobs
         ? this.agents.jobs.input(String(directJob.id), userContent, clientId, "direct", this.store.session)
-        : useTopic
-          ? this.agents.send(receiver, routedContent, clientId, this.store.session, {
-            ...(aliasTopic && alias ? { conversationId: String(alias.conversation_id) } : { newConversation: true }),
-            audience: aliasTopic ? (aliasTopic.audience === "public" ? "public" : "private") : row.chat_type === "group" ? "public" : "private",
-            ...(!(aliasTopic && alias) ? { sourceContext: { channel: "feishu", appId, chatId, chatType: row.chat_type, actorOpenId: actor, tenantKey: event.tenant_key ?? record(event.sender).tenant_key ?? null, ...(chatName ? { chatName } : {}) } } : {}),
-          })
-          : this.agents.send(receiver, routedContent, clientId, this.store.session, {
-            audience: row.chat_type === "group" ? "public" : "private",
+        : this.agents.send(receiver, routedContent, clientId, this.store.session, {
+            audience: topic ? (topic.audience === "public" ? "public" : "private") : row.chat_type === "group" ? "public" : "private",
+            ...(topic ? { conversationId: String(topic.conversation_id) } : {
+              newConversation: true,
+              sourceContext: {
+                channel: "feishu", appId, chatId, chatType: row.chat_type, actorOpenId: actor,
+                tenantKey: event.tenant_key ?? record(event.sender).tenant_key ?? null,
+                ...(chatName ? { chatName } : {}), ...(inline ? { inline: true } : {}),
+              },
+            }),
           });
+      if (uploadedIds.length > 0) {
+        if (directJob) {
+          const jobMsg = this.store.get("SELECT id FROM agent_messages WHERE source_key=?", `job-input:${directJob.id}:${clientId}`);
+          if (jobMsg) {
+            for (const fileId of uploadedIds) {
+              this.store.run("UPDATE chat_attachments SET message_id=? WHERE id=? AND bot_id=? AND message_id IS NULL", jobMsg.id, fileId, receiver);
+            }
+          }
+        } else if (this.store.get("SELECT id FROM agent_messages WHERE source_key=?", `agent-input:${receiver}:${clientId}`)) {
+          this.files.bind(uploadedIds, receiver, clientId);
+        }
+      }
       const taskId = accepted.taskId;
-      const conversationId = directJob && alias ? String(alias.conversation_id) : "conversationId" in accepted ? String(accepted.conversationId) : String(this.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId!)?.conversation_id);
-      if (useTopic && !aliasTopic && quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", (content ? `${content} · ${quotedText}` : quotedText).replace(/\s+/g, " ").slice(0, 60), conversationId);
+      const conversationId = "conversationId" in accepted ? accepted.conversationId : String(alias.conversation_id);
+      if (!directJob && !topic) {
+        if (inline) this.store.run(`INSERT INTO feishu_group_settings(app_id,chat_id,conversation_id,updated_at) VALUES(?,?,?,?)
+          ON CONFLICT(app_id,chat_id) DO UPDATE SET conversation_id=excluded.conversation_id`, appId, chatId, conversationId, now());
+        if (quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", (content ? `${content} · ${quotedText}` : quotedText).replace(/\s+/g, " ").slice(0, 60), conversationId);
+      }
       const aliasRefs = claimExternalRoot ? [messageId, rootId, ...refs] : [messageId, rootId];
       for (const ref of new Set(aliasRefs)) {
         const old = lookup(ref);
+        // A thread may have claimed this root before the inline event arrived. Preserve its
+        // alias in either delivery order. Inline turns always use the separate group binding.
+        if (old && inline && !directJob) continue;
+        if (old && ref !== messageId && inlineParent(old)) continue;
         if (old && old.conversation_id !== conversationId) throw new Error("conflicting_topic_aliases");
         this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)", appId, chatId, ref, conversationId, rootId, directJob?.id ?? null);
       }
       this.store.run("UPDATE personal_feishu_messages SET state='routed',task_id=?,conversation_id=?,root_id=?,parent_id=?,thread_id=?,inline=?,trigger_reason=?,error=NULL WHERE app_id=? AND chat_id=? AND message_id=?", taskId, conversationId, rootId, parentId ?? null, threadId ?? null, inline ? 1 : 0, triggerReason, appId, chatId, messageId);
     });
+    if (discardedAttachmentKeys > 0) void this.files.drainPendingDeletions();
     this.changed();
   }
 
@@ -1534,6 +1790,16 @@ export class FeishuModule {
     return this.store.get("SELECT * FROM feishu_group_settings WHERE app_id=? AND chat_id=?", appId, chatId);
   }
 
+  private inlineGroupTopic(appId: string, chatId: string, botId: string) {
+    return this.store.get(`SELECT t.conversation_id,t.audience FROM feishu_group_settings g
+      JOIN agent_topics t ON t.conversation_id=g.conversation_id
+      JOIN conversations c ON c.id=t.conversation_id
+      WHERE g.app_id=? AND g.chat_id=? AND t.bot_id=? AND c.status='open' AND t.audience='public'
+        AND json_extract(t.source_context,'$.inline')=1
+        AND json_extract(t.source_context,'$.appId')=g.app_id AND json_extract(t.source_context,'$.chatId')=g.chat_id`,
+      appId, chatId, botId);
+  }
+
   private readonly groupInfoAttempts = new Map<string, number>();
   /** Caches the group's name, member count and whether it is a Feishu topic group. */
   private readonly groupLists = new Map<string, { expiresAt: number; error: string | null }>();
@@ -1564,7 +1830,7 @@ export class FeishuModule {
   private groupRows(appId: string, connectorId: string) {
     this.store.run("INSERT OR IGNORE INTO feishu_group_settings(app_id,chat_id,updated_at) SELECT app_id,chat_id,? FROM feishu_destinations WHERE app_id=? AND chat_type='group' AND enabled=1", now(), appId);
     const globalOverrides = this.globalJevOverrides();
-    const keyConfigured = !!jevApiKey() || !!this.options.jevDecider;
+    const keyConfigured = decisionStatus(this.store, "feishuInteraction").configured || !!this.options.jevDecider;
     return this.store.all("SELECT s.*,d.chat_id AS claimed FROM feishu_group_settings s LEFT JOIN feishu_destinations d ON d.app_id=s.app_id AND d.chat_id=s.chat_id AND d.chat_type='group' AND d.enabled=1 WHERE s.app_id=? AND s.in_group=1 ORDER BY s.name IS NULL,s.name,s.chat_id", appId)
       .map((row) => {
         const groupOverride = sanitizeJevPatch(safeJson(row.jev_config_json));
@@ -1736,28 +2002,37 @@ export class FeishuModule {
     const mapping = this.replyMappingFor(taskId);
     if (!mapping) return;
     const appId = String(mapping.app_id), chatId = String(mapping.chat_id);
-    const placeholder = this.store.get("SELECT * FROM feishu_delivery_parts WHERE source_key=? AND state='sent' AND message_id IS NOT NULL", `placeholder:${appId}:${chatId}:${mapping.message_id}`);
+    const placeholder = this.store.get("SELECT * FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND source_key=? AND state='sent' AND message_id IS NOT NULL", appId, chatId, `placeholder:${appId}:${chatId}:${mapping.message_id}`);
     if (!placeholder?.message_id) return;
     const targetId = String(placeholder.message_id);
-    if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE target_id=? AND operation='patch'", targetId)) return;
+    const key = JSON.stringify([appId, chatId, targetId]);
+    const finalQueued = () => this.store.get(
+      "SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND target_id=? AND operation='patch'",
+      appId, chatId, targetId,
+    );
+    if (finalQueued()) return;
     const maskedProgress = this.redactOutboundText(appId, bodyText);
     const content = `${maskedProgress.length > 3200 ? `${maskedProgress.slice(0, 3200).trimEnd()}…` : maskedProgress}\n\n*正在继续处理…*`;
-    if (this.lastProgressText.get(targetId) === content) return;
-    this.lastProgressText.set(targetId, content);
-    const prev = this.progressPatches.get(targetId) ?? Promise.resolve();
+    if (this.lastProgressText.get(key) === content) return;
+    this.lastProgressText.set(key, content);
+    const prev = this.progressPatches.get(key) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(async () => {
-      if (this.closed || this.quiesced.has(appId)) return;
-      if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE target_id=? AND operation='patch'", targetId)) return;
+      // Superseded progress can be dropped, but the final reply always waits for an in-flight edit.
+      if (this.lastProgressText.get(key) !== content || this.closed || this.quiesced.has(appId)) return;
+      if (finalQueued()) return;
       if (!this.deliveryAllowed(placeholder)) return;
       if (this.options.authorizeActor && !await this.options.authorizeActor(appId, String(placeholder.actor_open_id), chatId, placeholder.audience === "private" ? "p2p" : "group").catch(() => false)) return;
       await this.requestForApp(appId, "PATCH", `/open-apis/im/v1/messages/${encodeURIComponent(targetId)}`, { content: markdownCard(content) }, () => {
         if (!this.deliveryAllowed(placeholder)) throw new DeliveryCancelled("delivery_rules_changed");
-        if (this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE target_id=? AND operation='patch'", targetId)) throw new DeliveryCancelled("final_reply_queued");
+        if (finalQueued()) throw new DeliveryCancelled("final_reply_queued");
       });
-    }).catch(() => {}).finally(() => {
-      if (this.progressPatches.get(targetId) === next) this.progressPatches.delete(targetId);
+    }).catch(() => {
+      // A failed PATCH must not permanently suppress the next identical update.
+      if (this.progressPatches.get(key) === next) this.lastProgressText.delete(key);
+    }).finally(() => {
+      if (this.progressPatches.get(key) === next) this.progressPatches.delete(key);
     });
-    this.progressPatches.set(targetId, next);
+    this.progressPatches.set(key, next);
   }
 
   /** A message the agent just published, by id so simultaneous topic completions cannot race. */
@@ -1846,15 +2121,16 @@ export class FeishuModule {
     const source = `reply:${message.source_key}`, appId = String(mapping.app_id), chatId = String(mapping.chat_id);
     if (this.store.get("SELECT id FROM feishu_delivery_parts WHERE source_key=? AND app_id=? AND chat_id=?", source, appId, chatId)) return;
     const conversationId = String(mapping.conversation_id ?? this.store.get("SELECT conversation_id FROM tasks WHERE id=?", message.task_id)?.conversation_id ?? "");
-    const pendingPlaceholder = !report ? this.store.get("SELECT state FROM feishu_delivery_parts WHERE source_key=?", `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
+    const pendingPlaceholder = !report ? this.store.get("SELECT state FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND source_key=?", appId, chatId, `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
     if (pendingPlaceholder && pendingPlaceholder.state !== "sent" && pendingPlaceholder.state !== "cancelled") return "wait";
     const jobId = report ? this.store.get("SELECT job_id FROM agent_job_reports WHERE id=?", String(message.source_key).slice(11))?.job_id : null;
     const rawText = report ? String(message.content) : message.role === "system" ? `出错了：${message.content}` : String(message.content);
     const safeText = this.redactOutboundText(appId, rawText);
-    const chunks = report ? [reportBody(safeText)] : splitChunks(safeText);
+    const format = !report && message.role === "assistant" && chatFormat(safeText) === "post" ? "post" : "text";
+    const chunks = report ? [reportBody(safeText)] : format === "post" ? markdownParts(safeText) : splitChunks(safeText);
     this.store.transaction(() => {
       this.store.run("INSERT OR IGNORE INTO personal_feishu_outbound(source_key,app_id,chat_id,created_at,job_id) VALUES(?,?,?,?,?)", source, appId, chatId, now(), jobId ?? null);
-      const placeholder = !report ? this.store.get("SELECT message_id FROM feishu_delivery_parts WHERE source_key=? AND state='sent'", `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
+      const placeholder = !report ? this.store.get("SELECT message_id FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND source_key=? AND state='sent'", appId, chatId, `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
       const context = safeJson(this.store.get("SELECT source_context FROM agent_topics WHERE conversation_id=?",conversationId)?.source_context) as Record<string,unknown>;
       chunks.forEach((chunk, part) => {
         const useCard = report || (part === 0 && !!placeholder?.message_id);
@@ -1864,8 +2140,7 @@ export class FeishuModule {
           chatId,
           conversationId,
           rootId: String(mapping.root_id ?? mapping.message_id),
-          content: useCard ? markdownCard(chunk) : JSON.stringify({ text: chunk }),
-          msgType: useCard ? "interactive" : "text",
+          ...(useCard ? { content: markdownCard(chunk), msgType: "interactive" } : chatPayload(chunk, format)),
           actor: String(mapping.sender_open_id),
           audience: mapping.chat_type === "group" ? "public" : "private",
           part,
@@ -1980,8 +2255,9 @@ export class FeishuModule {
         }
         if (Number(this.store.run("UPDATE feishu_delivery_parts SET state='sending',root_id=?,attempts=attempts+1 WHERE id=? AND state='pending'", part.root_id??null, part.id).changes) !== 1) continue;
         if (part.operation === "patch" && part.target_id) {
-          this.lastProgressText.delete(String(part.target_id));
-          await this.progressPatches.get(String(part.target_id))?.catch(() => {});
+          const key = JSON.stringify([part.app_id, part.chat_id, part.target_id]);
+          this.lastProgressText.delete(key);
+          await this.progressPatches.get(key)?.catch(() => {});
           if (this.closed) break;
         }
         try {
@@ -2102,7 +2378,7 @@ export class FeishuModule {
       overrides,
       version: Number(row?.version ?? 1),
       updatedAt: row?.updated_at ? Number(row.updated_at) : null,
-      apiKeyConfigured: !!jevApiKey() || !!this.options.jevDecider,
+      apiKeyConfigured: decisionStatus(this.store, "feishuInteraction").configured || !!this.options.jevDecider,
     };
   }
 
@@ -2479,8 +2755,8 @@ export class FeishuModule {
     }
 
     if (tool === "feishu_send") {
-      const rawContent = text(params.content, 16_000);
-      const format = params.format === "card" || params.format === "post" ? params.format : "text";
+      const rawContent = this.redactOutboundText(appId, text(params.content, 16_000));
+      const format = chatFormat(rawContent, params.format);
       const replyTo = typeof params.reply_to === "string" && params.reply_to.trim() ? params.reply_to.trim() : undefined;
       const replyInThread = typeof params.reply_in_thread === "boolean"
         ? params.reply_in_thread
@@ -2489,46 +2765,27 @@ export class FeishuModule {
       const resolvedMentions: Array<{ openId: string; name: string }> = [];
       for (const ref of rawMentions.slice(0, 10)) {
         const resolved = await this.resolveMentionTarget(appId, chatId, ref);
-        if (resolved && !resolvedMentions.some((m) => m.openId === resolved.openId)) resolvedMentions.push(resolved);
+        if (resolved && /^ou_[\w-]+$/.test(resolved.openId) && !resolvedMentions.some((m) => m.openId === resolved.openId)) resolvedMentions.push(resolved);
       }
 
-      let msgType: "text" | "post" | "interactive" = "text";
-      let payloadContent: string;
-      let readableSummary = rawContent;
-      if (format === "post") {
-        msgType = "post";
-        const paragraphs: Array<Array<Record<string, unknown>>> = [];
-        const lines = rawContent.split(/\r?\n/);
-        lines.forEach((line, index) => {
-          const nodes: Array<Record<string, unknown>> = [];
-          if (index === 0) {
-            for (const m of resolvedMentions) {
-              nodes.push({ tag: "at", user_id: m.openId, user_name: m.name });
-              nodes.push({ tag: "text", text: " " });
-            }
-          }
-          nodes.push({ tag: "text", text: line });
-          paragraphs.push(nodes);
-        });
-        payloadContent = JSON.stringify({ zh_cn: { content: paragraphs } });
-      } else {
-        let formatted = rawContent;
-        const prepended: string[] = [];
-        for (const m of resolvedMentions) {
-          const atMarkup = `<at user_id="${m.openId}">${m.name}</at>`;
-          const needle = `@${m.name}`;
-          if (m.name && formatted.includes(needle)) formatted = formatted.replace(needle, atMarkup);
-          else prepended.push(atMarkup);
-        }
-        if (prepended.length) formatted = `${prepended.join(" ")} ${formatted}`;
-        readableSummary = formatted.replace(/<at\s+user_id="[^"]+">([^<]*)<\/at>/g, "@$1");
-        if (format === "card") {
-          msgType = "interactive";
-          payloadContent = markdownCard(formatted);
-        } else {
-          msgType = "text";
-          payloadContent = JSON.stringify({ text: formatted });
-        }
+      let formatted = rawContent;
+      const prepended: string[] = [];
+      for (const m of resolvedMentions) {
+        const name = m.name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+        const atMarkup = `<at user_id="${m.openId}">${name}</at>`;
+        const needle = `@${m.name}`;
+        if (m.name && formatted.includes(needle)) formatted = formatted.replace(needle, () => atMarkup);
+        else prepended.push(atMarkup);
+      }
+      if (prepended.length) formatted = prepended.join(" ") + (format === "post" ? "\n" : " ") + formatted;
+      const readableSummary = formatted.replace(/<at\s+user_id="([^"]+)">([^<]*)<\/at>/g,
+        (_, openId, name) => "@" + (resolvedMentions.find((m) => m.openId === openId)?.name ?? name));
+      const { msgType, content: payloadContent } = format === "card"
+        ? { msgType: "interactive", content: markdownCard(formatted) }
+        : chatPayload(formatted, format);
+      // A tool invocation represents a single send. Never partially deliver it or retry as text.
+      if (format === "post" && !postFits(payloadContent)) {
+        return { text: JSON.stringify({ error: "飞书富文本过长，请按段落拆成多条消息发送。" }), images: [], isError: true };
       }
 
       const endpoint = replyTo

@@ -139,14 +139,26 @@ export class FakeHc extends EventEmitter implements HcLike {
     return plain(terminal);
   }
 
-  async read(address: string): Promise<{ text: string }> {
+  async read(address: string): Promise<{ text: string; complete: boolean }> {
     if (!this.terminals.has(address)) throw new HcError("not_found", "no such terminal");
     const terminal = this.terminals.get(address)!;
-    return { text: terminal.screen ?? terminal.reason ?? "" };
+    return { text: terminal.screen ?? terminal.reason ?? "", complete: true };
   }
 
   /** plays the CLI after keys were pressed */
   onKeys: ((terminal: FakeTerminal, keys: string[]) => void) | null = null;
+  /** plays the CLI right after a guarded send lands */
+  onSend: ((terminal: FakeTerminal, params: HcSendParams) => void) | null = null;
+
+  async enterGuarded(address: string, deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
+    return this.keysGuarded(address, ["enter"], deadline, allow, signal);
+  }
+
+  async keysGuarded(address: string, keys: string[], deadline: number, allow: (current: HcTerminal, screen: string) => boolean, signal?: AbortSignal): Promise<void> {
+    const [terminal, screen] = await Promise.all([this.get(address), this.read(address)]);
+    if (this.closed || this.drafts.has(address) || !screen.complete || !allow(terminal, screen.text) || signal?.aborted || Date.now() >= deadline) return;
+    await this.keys(address, keys);
+  }
 
   async keys(address: string, keys: string[]): Promise<{ turn: number }> {
     const terminal = this.terminals.get(address);
@@ -161,6 +173,7 @@ export class FakeHc extends EventEmitter implements HcLike {
     const terminal = this.live(params.terminal);
     if (this.drafts.has(terminal.address)) throw new HcError("hc_draft", "a person has an unsent draft", "ask them to send or clear it");
     terminal.sent.push(params);
+    this.onSend?.(terminal, params);
     return { turn: ++this.turn, started: true };
   }
 

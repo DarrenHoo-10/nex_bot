@@ -115,7 +115,7 @@ function Bars({ row, list, scale, now, viewLeft, describe, select, tip }: {
       const room = (wait && b.turns.some(t => t.kind === "run") ? scale.x(wait.s) : left + width) - from - 16;
       const text = fitText(groups[i], room, measure), label = labels[i];
       return <button type="button" key={b.id} className={"tl-bar k-" + blockTone(row, b)} style={{ left, width }} aria-label={label.replace(/\n/g, "，")}
-        {...hoverTip(tip, () => label)} onFocus={e => tip.show(e.currentTarget, label)} onBlur={tip.hide}
+        {...hoverTip(tip, () => label)} onFocus={e => { if (e.currentTarget.matches(":focus-visible")) tip.show(e.currentTarget, label); }} onBlur={tip.hide}
         onClick={() => { tip.hide(); select(row.key); }}>
         <Waits row={row} b={b} left={left} scale={scale} className="tl-bar-wait" />
         {text && <span className="tl-bar-text">{text}</span>}

@@ -1,10 +1,12 @@
 package com.nexorai.nexbot.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonNull
@@ -17,6 +19,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -26,6 +30,8 @@ import okhttp3.Response
 import java.io.IOException
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** A refusal or failure the person can read, plus the HTTP status that caused it. */
 class CoreException(
@@ -84,6 +90,95 @@ class CoreClient(
         bearer = null,
     )
 
+    /** Texts a login code to [phone]. Verification may lead to an account choice. */
+    suspend fun startSmsLogin(phone: String, name: String, clientInstanceId: String? = null): LoginTransaction = post(
+        "/api/auth/start",
+        jsonBody("method" to "sms", "account" to phone, "name" to name, "clientInstanceId" to clientInstanceId),
+        LoginTransaction.serializer(),
+        bearer = null,
+    )
+
+    /** A wrong code is a 401 and leaves the transaction open for another try. */
+    suspend fun respondSmsLogin(transaction: LoginTransaction, code: String): LoginResult {
+        val body = jsonBody(
+            "transactionId" to transaction.transactionId,
+            "bindingToken" to transaction.bindingToken,
+            "stepId" to transaction.stepId,
+            "code" to code,
+        )
+        return decodeLogin(execute("POST", "/api/auth/respond", body, null))
+    }
+
+    suspend fun linkAccount(step: AccountChoice, email: String, password: String): SessionInfo =
+        respondChoice(step, "link", "email" to email, "password" to password)
+
+    suspend fun registerAccount(step: AccountChoice): SessionInfo = respondChoice(step, "register")
+
+    private suspend fun respondChoice(step: AccountChoice, choice: String, vararg credentials: Pair<String, String>): SessionInfo = post(
+        "/api/auth/respond",
+        jsonBody(
+            "transactionId" to step.transactionId,
+            "bindingToken" to step.bindingToken,
+            "stepId" to step.stepId,
+            "choice" to choice,
+            *credentials,
+        ),
+        SessionInfo.serializer(),
+        bearer = null,
+    )
+
+    /**
+     * Opens a Google or Apple login in the system browser. `appReturn` makes
+     * Core's last page send the browser to `nexbot://auth/complete`, which only
+     * brings the app back; the session itself comes from [pollLogin].
+     */
+    suspend fun startBrowserLogin(provider: String, name: String, clientInstanceId: String? = null): BrowserLoginTransaction = post(
+        "/api/auth/start",
+        jsonBody(
+            "method" to "browser",
+            "provider" to provider,
+            "name" to name,
+            "clientInstanceId" to clientInstanceId,
+            "appReturn" to true,
+        ),
+        BrowserLoginTransaction.serializer(),
+        bearer = null,
+    )
+
+    /** Only HTTP 202 keeps polling. A session or an account decision ends the browser wait. */
+    suspend fun pollLogin(login: BrowserLoginTransaction): LoginResult? {
+        val response = execute(
+            "POST",
+            "/api/auth/poll",
+            jsonBody("transactionId" to login.transactionId, "bindingToken" to login.bindingToken),
+            null,
+        )
+        if (response.code == 202) return null
+        return decodeLogin(response)
+    }
+
+    private suspend fun decodeLogin(response: RawHttpResponse): LoginResult {
+        val status = response.code
+        val body = decode(response, JsonObject.serializer())
+        return try {
+            withContext(Dispatchers.Default) {
+                if (body["status"]?.jsonPrimitive?.contentOrNull == "choose_account") {
+                    require(status == 200)
+                    CoreJson.decodeFromJsonElement(AccountChoice.serializer(), body).also {
+                        require(it.provider in setOf("phone", "google", "apple"))
+                        require(it.transactionId.isNotBlank() && it.bindingToken.isNotBlank() && it.stepId.isNotBlank())
+                    }
+                } else {
+                    CoreJson.decodeFromJsonElement(SessionInfo.serializer(), body).also { require(it.token.isNotBlank()) }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw CoreException(status, "服务器返回了无法解析的数据")
+        }
+    }
+
     /** Re-verify a saved token on a cold start. The caller compares `coreId` to the saved one. */
     suspend fun resume(savedToken: String): ResumedSession = post(
         "/api/session",
@@ -107,6 +202,9 @@ class CoreClient(
     }
 
     suspend fun clients(): ClientSessions = get("/api/clients", ClientSessions.serializer())
+
+    /** Single-use DCP ticket, kept separate from the UI transport and never persisted. */
+    suspend fun phoneTicket(): JsonObject = post("/api/devices/phone", EMPTY_BODY, JsonObject.serializer())
 
     suspend fun revokeSession(sessionId: String) {
         post("/api/clients/revoke", jsonBody("sessionId" to sessionId), OkReply.serializer())
@@ -153,7 +251,10 @@ class CoreClient(
             put("clientId", clientId)
             put("attachments", buildJsonArray { attachments.forEach { add(it) } })
         }
-        return post("/api/agents/input", CoreJson.encodeToString(JsonObject.serializer(), body), SendReceipt.serializer())
+        val encoded = withContext(Dispatchers.Default) {
+            CoreJson.encodeToString(JsonObject.serializer(), body)
+        }
+        return post("/api/agents/input", encoded, SendReceipt.serializer())
     }
 
     suspend fun uploadAttachment(botId: String, name: String, data: String): UploadedAttachment = post(
@@ -176,11 +277,11 @@ class CoreClient(
     /** Download an already-sent attachment; the bearer is added like any call. */
     suspend fun download(path: String): ByteArray {
         require(path.startsWith("/api/attachments/")) { "not an attachment path" }
-        val response = execute("GET", path, null, token)
-        return try {
-            withContext(Dispatchers.IO) { response.body?.bytes() ?: ByteArray(0) }
-        } finally {
-            response.close()
+        return executeCall(buildRequest("GET", path, null, token)) { response ->
+            if (!response.isSuccessful) {
+                throw error(response.code, response.body?.string().orEmpty())
+            }
+            response.body?.bytes() ?: ByteArray(0)
         }
     }
 
@@ -294,31 +395,62 @@ class CoreClient(
         bearer: String? = token,
     ): T = decode(execute("POST", path, body, bearer), serializer)
 
-    private suspend fun execute(method: String, path: String, body: String?, bearer: String?): Response {
+    private data class RawHttpResponse(
+        val code: Int,
+        val body: String,
+    )
+
+    private fun buildRequest(method: String, path: String, body: String?, bearer: String?): Request {
         val url = if (path.startsWith("http")) path else origin + path
         val builder = Request.Builder().url(url)
         if (bearer != null) builder.header("Authorization", "Bearer $bearer")
         if (method == "GET") builder.get() else builder.post((body ?: EMPTY_BODY).toRequestBody(jsonMedia))
-        val response = withContext(Dispatchers.IO) { http.newCall(builder.build()).execute() }
-        if (!response.isSuccessful) {
-            val text = withContext(Dispatchers.IO) { response.body?.string().orEmpty() }
-            response.close()
-            throw error(response.code, text)
-        }
-        return response
+        return builder.build()
     }
 
-    private suspend fun <T> decode(response: Response, serializer: KSerializer<T>): T {
-        val text = withContext(Dispatchers.IO) { response.body?.string().orEmpty() }
+    /** Executes, reads, and closes the HTTP [Response] on OkHttp's worker thread and cancels the call immediately on coroutine cancellation. */
+    private suspend fun <T> executeCall(request: Request, read: (Response) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            val call = http.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        val value = response.use(read)
+                        if (continuation.isActive) continuation.resume(value)
+                    } catch (failure: Throwable) {
+                        if (continuation.isActive) continuation.resumeWithException(failure)
+                    }
+                }
+            })
+        }
+
+    private suspend fun execute(method: String, path: String, body: String?, bearer: String?): RawHttpResponse =
+        executeCall(buildRequest(method, path, body, bearer)) { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw error(response.code, text)
+            }
+            RawHttpResponse(code = response.code, body = text)
+        }
+
+    private suspend fun <T> decode(response: RawHttpResponse, serializer: KSerializer<T>): T {
         val status = response.code
-        response.close()
+        val text = response.body
         return try {
-            CoreJson.decodeFromString(serializer, text)
+            withContext(Dispatchers.Default) { CoreJson.decodeFromString(serializer, text) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             throw CoreException(status, "服务器返回了无法解析的数据")
         }
     }
 
+    /** Must be called on a background dispatcher (IO/Default). */
     private fun error(status: Int, text: String): CoreException {
         val parsed = runCatching { CoreJson.parseToJsonElement(text).jsonObject }.getOrNull()
         val message = runCatching { parsed?.get("error")?.jsonPrimitive?.contentOrNull }.getOrNull()
@@ -333,19 +465,22 @@ class CoreClient(
         return builder.build().toString()
     }
 
-    private fun jsonBody(vararg fields: Pair<String, Any?>): String = buildJsonObject {
-        for ((key, value) in fields) {
-            put(
-                key,
-                when (value) {
-                    null -> JsonNull
-                    is Boolean -> JsonPrimitive(value)
-                    is Number -> JsonPrimitive(value)
-                    else -> JsonPrimitive(value.toString())
-                },
-            )
+    private suspend fun jsonBody(vararg fields: Pair<String, Any?>): String = withContext(Dispatchers.Default) {
+        val payload = buildJsonObject {
+            for ((key, value) in fields) {
+                put(
+                    key,
+                    when (value) {
+                        null -> JsonNull
+                        is Boolean -> JsonPrimitive(value)
+                        is Number -> JsonPrimitive(value)
+                        else -> JsonPrimitive(value.toString())
+                    },
+                )
+            }
         }
-    }.let { CoreJson.encodeToString(JsonObject.serializer(), it) }
+        CoreJson.encodeToString(JsonObject.serializer(), payload)
+    }
 
     companion object {
         private const val EMPTY_BODY = "{}"

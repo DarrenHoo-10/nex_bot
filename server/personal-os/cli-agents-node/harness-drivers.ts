@@ -17,7 +17,7 @@ import {
   type CliPermissionMode,
   type CliSessionRef,
 } from "../../../shared/cli-agents.ts";
-import type { AgyRuntime } from "./agy.ts";
+import type { AgyAccountTarget, AgyRuntime } from "./agy.ts";
 import { supportsAgyAcp } from "./agy-native.ts";
 import { archiveClaudeSession, deleteClaudeSession } from "./claude.ts";
 import { DaemonError, codexSkills, manageCodexThread, type CodexDaemons } from "./codex-daemon.ts";
@@ -56,6 +56,15 @@ export interface HarnessDriverHost {
   awaitRow(ref: CliSessionRef, ms: number): Promise<void>;
   scheduleRefresh(): void;
   setAgyNeedsUpdate(value: boolean): void;
+  resolveAccountDir?(engine: CliEngine, accountId?: string): string | undefined;
+  resolveAccountTarget?(engine: CliEngine, accountId?: string): AgyAccountTarget | undefined;
+  prepareAgyResume?<T>(
+    ref: CliSessionRef,
+    configDir: string,
+    explicitAccountId: string | undefined,
+    rowAccountId: string | undefined,
+    launch: (target: AgyAccountTarget | undefined) => Promise<T>,
+  ): Promise<T>;
 }
 
 function launchOptionsOf(args: CliLaunchOptions, fallback?: CliPermissionMode): CliLaunchOptions {
@@ -73,6 +82,13 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
 
   const claudeDriver: HarnessDriver = {
     id: "claude",
+    async regenerate({ ref, row, address, guidance, current }) {
+      // The authenticated inbox's priority-now message interrupts and redirects
+      // in one write. A separate Stop would itself become a second user prompt.
+      if (address || row.sendVia !== "inbox") return null;
+      if (!current()) throw host.fail("turn_changed");
+      return claudeDriver.sendOutside!({ ref, text: guidance }, row, true);
+    },
     async sendOutside(args, row, steer = false) {
       const route = host.discovery.routeFor(args.ref);
       if (!route || route.via !== "inbox" || row.sendVia !== "inbox") return null;
@@ -137,7 +153,8 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       return { outcome: result.delivery === "confirmed" ? "stopped" : "unconfirmed" };
     },
     skills(session, cwd) {
-      return claudeSkills(session?.configDir || env().CLAUDE_CONFIG_DIR || path.join(home(), ".claude"), cwd);
+      return claudeSkills(session?.configDir || env().CLAUDE_CONFIG_DIR || path.join(home(), ".claude"), cwd,
+        session?.liveIn === "nexbot" && session.sendVia === "terminal");
     },
     async archive(_ref, row, archived) {
       const ok = await archiveClaudeSession(row.configDir || env().CLAUDE_CONFIG_DIR || path.join(home(), ".claude"), row.nativeId, archived, host.discovery.claudeDesktopRoots());
@@ -151,6 +168,19 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
 
   const codexDriver: HarnessDriver = {
     id: "codex",
+    async regenerate({ row, address, prompt, guidance, current, verifyOwner }) {
+      const { configDir, nativeId } = row;
+      if (!host.codexDaemons.threads(configDir)?.has(nativeId)) return null;
+      const gate = address ? host.firstCodexGate(address) : undefined;
+      if (gate && !gate.confirmed) throw host.fail("turn_changed");
+      const turnId = prompt.turnId?.endsWith(":started") ? prompt.turnId.slice(0, -8) : undefined;
+      try {
+        await host.codexDaemons.regenerate(configDir, nativeId, guidance, prompt.text, turnId, current, verifyOwner);
+        return { started: false, turn: 0, delivery: "confirmed" };
+      } finally {
+        host.scheduleRefresh();
+      }
+    },
     watchSource(ref): HarnessWatchSource | null {
       const app = host.discovery.appChatFor(ref);
       return app ? { chat: app.chat, db: app.db } : null;
@@ -229,6 +259,11 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
 
   const zcodeDriver: HarnessDriver = {
     id: "zcode",
+    async regenerate(request) {
+      const id = request.row.nativeId;
+      if (!host.zcode.hasManagedSession(id)) return null;
+      return host.zcode.send(id, request.guidance, false, request);
+    },
     async probe() {
       if (!host.shouldProbeZcode) return { available: false, version: null };
       return host.zcode.probe();
@@ -322,6 +357,14 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
 
   const agyDriver: HarnessDriver = {
     id: "agy",
+    async skills(session) {
+      return { skills: [], commands: session?.sendVia === "acp" ? host.agy.commands(session.nativeId) : [] };
+    },
+    async regenerate(request) {
+      const id = request.row.nativeId;
+      if (!host.agy.hasManagedSession(id) || request.row.sendVia !== "acp") return null;
+      return host.agy.send(id, request.guidance, false, request);
+    },
     async probe() {
       if (!host.shouldProbeAgy) return { available: false, version: null };
       const probed = await host.probeCli("agy");
@@ -338,24 +381,34 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     read(_ref, row, before, limit) {
       return host.agy.page(row.nativeId, before ? { before } : {}, limit);
     },
-    async start(args, cwd, budget) {
-      const id = await host.agy.start(cwd, launchOptionsOf(args, "ask"), args.team);
+    async start(args, cwd, budget, accountTarget) {
+      const target = accountTarget ?? host.resolveAccountTarget?.("agy", args.accountId) ?? host.resolveAccountDir?.("agy", args.accountId);
+      const id = await host.agy.start(cwd, launchOptionsOf(args, "full"), args.team, target);
       const ref = cliRef("agy", id);
       await host.awaitRow(ref, budget - 1000);
       return { ref, cwd };
     },
-    async continueSession(args, row) {
+    async continueSession(args, row, _budget, accountTarget) {
       const terminal = host.addressFor(args.ref);
       if (terminal) return { ref: args.ref, terminal };
       await validateCwd(row.cwd, { platform: host.platform, env: host.env });
-      await host.agy.resume(row, launchOptionsOf(args));
+      const opts = launchOptionsOf(args);
+      if (host.prepareAgyResume) {
+        await host.prepareAgyResume(args.ref, row.configDir, args.accountId, row.accountId, (target) => host.agy.resume(row, opts, target));
+      } else {
+        await host.agy.resume(row, opts, accountTarget);
+      }
       return { ref: args.ref };
     },
     async sendOutside(args, row) {
       if (row.sendVia !== "acp") {
         if (!row.writerUnknown && !row.liveIn) throw host.fail("stopped");
         await validateCwd(row.cwd, { platform: host.platform, env: host.env });
-        await host.agy.resume(row, {});
+        if (host.prepareAgyResume) {
+          await host.prepareAgyResume(args.ref, row.configDir, undefined, row.accountId, (target) => host.agy.resume(row, {}, target));
+        } else {
+          await host.agy.resume(row, {});
+        }
       }
       return host.agy.send(row.nativeId, args.text);
     },
@@ -368,8 +421,9 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       if (row.sendVia !== "acp") return null;
       return host.agy.interrupt(row.nativeId);
     },
-    models() {
-      return host.agy.models();
+    models(accountId?: string, deadlineAt?: number) {
+      const target = host.resolveAccountTarget?.("agy", accountId) ?? host.resolveAccountDir?.("agy", accountId);
+      return host.agy.models(target, deadlineAt);
     },
     extraEnv() {
       return host.agy.proxyEnvironment();

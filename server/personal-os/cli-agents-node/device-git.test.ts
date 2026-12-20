@@ -2,10 +2,11 @@
 // creation against real temporary repositories, the way the review fixture
 // does. No shell interpolation, argument arrays only.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { parseCliGitBranches } from "../../../shared/cli-agents.ts";
 
@@ -31,6 +32,46 @@ function tempRepo(commits = 1): string {
   return root;
 }
 
+describe("read-only dispatch checks", () => {
+  it("checks staged and untracked files, missing upstream, ahead and up-to-date branches without pushing", async () => {
+    const repo = tempRepo(2);
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(repo, "cfg"), GIT_CONFIG_NOSYSTEM: "1" };
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { env, windowsHide: true });
+    const check = async () => (await dispatchChecks(repo, ["git:clean", "git:pushed", "file:f0.txt"], { env })).checks;
+    expect(await check()).toEqual([
+      { item: "git:clean", ok: false, detail: "工作区有未提交改动" },
+      { item: "git:pushed", ok: false, detail: "当前分支没有上游分支" },
+      { item: "file:f0.txt", ok: true, detail: "" },
+    ]);
+    git("branch", "upstream", "HEAD~1");
+    git("branch", "--set-upstream-to=upstream", "main");
+    git("restore", "--staged", "--", "dirty.txt");
+    expect((await check()).slice(0, 2)).toMatchObject([{ ok: false }, { ok: false, detail: "有 1 个未推送的提交" }]);
+    rmSync(path.join(repo, "dirty.txt"));
+    git("branch", "-f", "upstream", "HEAD");
+    expect((await check()).every((entry) => entry.ok)).toBe(true);
+  });
+
+  it("skips Git checks on read errors instead of requesting rework", async () => {
+    const result = await dispatchChecks(os.tmpdir(), ["git:clean", "git:pushed"], {
+      run: async () => { throw new Error("git unavailable"); },
+    });
+    expect(result.checks.map(check => check.ok)).toEqual([null, null]);
+  });
+
+  it("rejects a directory and a link outside the session and treats punctuation only as a file name", async () => {
+    const root = tempRepo(), cwd = path.join(root, "session");
+    mkdirSync(cwd);
+    mkdirSync(path.join(cwd, "dir"));
+    symlinkSync(root, path.join(cwd, "outside"), "junction");
+    writeFileSync(path.join(cwd, "a; echo x"), "ok");
+    const { checks } = await dispatchChecks(cwd, ["file:dir", "file:outside/f0.txt", "file:a; echo x"], {
+      run: async () => { throw new Error("file checks do not run git"); },
+    });
+    expect(checks).toMatchObject([{ ok: false }, { ok: false, detail: "路径超出会话目录" }, { ok: true }]);
+  });
+});
+
 describe("git info", () => {
   it("describes a repository: root, branch, head and the changed files with counts", async () => {
     const repo = tempRepo();
@@ -42,6 +83,29 @@ describe("git info", () => {
     expect(info.files).toEqual(["dirty.txt"]);
     expect(info.added).toBe(1);
     expect(info.removed).toBe(0);
+  });
+
+  it("separates committed work and counts all untracked files beyond the filename preview", async () => {
+    const git = new DeviceGit({ run: async (_, args) => {
+      if (args[0] === "status") return " M tracked\0" + Array.from({ length: 507 }, (_, i) => "?? new-" + i + "\0").join("");
+      if (args[0] === "diff") return args.includes("abcdef1") ? "12\t3\tcommitted\0" : "1\t0\ttracked\0";
+      return "fedcba9";
+    } });
+    const result = await git.info("/repo", "abcdef1");
+    expect(result.files).toHaveLength(500);
+    expect(result).toMatchObject({ fileCount: 508, untracked: 507, added: 1, removed: 0, committed: { files: 1, added: 12, removed: 3 } });
+    expect(await git.info("/repo", "--bad-option")).toMatchObject({ source: "failed" });
+  });
+
+  it("does not present an unreadable diff as a clean worktree", async () => {
+    const git = new DeviceGit({ run: async (_, args) => {
+      if (args[0] === "diff") throw new Error("limit");
+      return args[0] === "status" ? "" : "abcdef0";
+    } });
+    const result = await git.info("/repo", "abcdef1");
+    expect(result.incomplete).toBe(true);
+    expect(result.added).toBeUndefined();
+    expect(result.committed).toBeUndefined();
   });
 
   it("reports the main checkout as project and the linked worktree path as worktree", async () => {

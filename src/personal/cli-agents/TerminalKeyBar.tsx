@@ -330,6 +330,13 @@ export function ShortcutsEditor({ open, onClose }: { open: boolean; onClose(): v
   );
 }
 
+const phoneWidth = "(max-width: 720px)";
+function subscribePhoneWidth(onChange: () => void) {
+  const media = window.matchMedia?.(phoneWidth);
+  media?.addEventListener?.("change", onChange);
+  return () => media?.removeEventListener?.("change", onChange);
+}
+
 export interface TerminalKeyBarProps {
   disabled: boolean;
   mods: Modifiers;
@@ -362,6 +369,24 @@ export function TerminalKeyBar({
   onEditShortcuts,
 }: TerminalKeyBarProps) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const phone = useSyncExternalStore(subscribePhoneWidth, () => !!window.matchMedia?.(phoneWidth).matches, () => false);
+  // On narrow screens keep the whole lightning key outside the fading scroll edge.
+  const shortcutsKey = (
+    <button
+      type="button"
+      className="cli-term-cap"
+      data-mod={shortcutsOpen ? "once" : "off"}
+      data-term-shortcuts-trigger="1"
+      disabled={disabled}
+      title="快捷命令"
+      aria-label="快捷命令"
+      aria-pressed={shortcutsOpen}
+      onMouseDown={keepFocus}
+      onClick={() => setShortcutsOpen((open) => !open)}
+    >
+      <Zap size={14} />
+    </button>
+  );
 
   useEffect(() => {
     if (disabled) setShortcutsOpen(false);
@@ -388,20 +413,7 @@ export function TerminalKeyBar({
           <button type="button" className="cli-term-cap" disabled={disabled} title="Esc" aria-label="Esc" onMouseDown={keepFocus} onClick={() => onPressKey("esc")}>Esc</button>
           <button type="button" className="cli-term-cap" disabled={disabled} title="Tab" aria-label="Tab" onMouseDown={keepFocus} onClick={() => onPressKey("tab")}>Tab</button>
           <button type="button" className="cli-term-cap" disabled={disabled} title="发送 Ctrl+C" aria-label="发送 Ctrl+C" onMouseDown={keepFocus} onClick={() => onPressBare("ctrl+c")}>⌃C</button>
-          <button
-            type="button"
-            className="cli-term-cap"
-            data-mod={shortcutsOpen ? "once" : "off"}
-            data-term-shortcuts-trigger="1"
-            disabled={disabled}
-            title="快捷命令"
-            aria-label="快捷命令"
-            aria-pressed={shortcutsOpen}
-            onMouseDown={keepFocus}
-            onClick={() => setShortcutsOpen((open) => !open)}
-          >
-            <Zap size={14} />
-          </button>
+          {!phone && shortcutsKey}
           <button type="button" className="cli-term-cap" disabled={!hasSelection} title="复制选中文本" aria-label="复制选中文本" onMouseDown={keepFocus} onClick={onCopy}>
             <Copy size={14} />
           </button>
@@ -414,6 +426,7 @@ export function TerminalKeyBar({
           <ModifierCap k="alt" label="Alt" name="Option / Alt" state={mods.alt} disabled={disabled} onTap={onTapModifier} onHold={onHoldModifier} onRelease={onReleaseModifier} />
           <ModifierCap k="shift" label="⇧" name="Shift" state={mods.shift} disabled={disabled} onTap={onTapModifier} onHold={onHoldModifier} onRelease={onReleaseModifier} />
         </div>
+        {phone && shortcutsKey}
         <div className="cli-term-keybar-arrows">
           <button type="button" className="cli-term-cap is-icon" disabled={disabled} title="←" aria-label="左方向键" onMouseDown={keepFocus} onClick={() => onPressKey("left")}><ArrowLeft size={14} /></button>
           <button type="button" className="cli-term-cap is-icon" disabled={disabled} title="↑" aria-label="上方向键" onMouseDown={keepFocus} onClick={() => onPressKey("up")}><ArrowUp size={14} /></button>

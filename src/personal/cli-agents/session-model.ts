@@ -1,6 +1,6 @@
 // Pure helpers over the session rows Core sends: grouping, labels and what the
 // composer may do. No React, no network.
-import { CLI_ENGINES, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_ENGINES, compareSessionsByOrder, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView, type SortableCliSession } from "../../../shared/cli-agents";
 
 export const ENGINE_LABEL: Record<CliEngine, string> = { claude: "Claude", codex: "Codex", zcode: "ZCode", agy: "Antigravity" };
 /** The agent names the session list groups by. */
@@ -179,6 +179,40 @@ export function moveProject(saved: readonly string[], key: string, target: strin
   return rest;
 }
 
+/** Newest created session first; falls back to lastActivityAt (legacy Core / same-ms discovery) and key for stability. */
+export function byCreatedDesc(a: Pick<SortableCliSession, "key" | "createdAt" | "lastActivityAt">, b: Pick<SortableCliSession, "key" | "createdAt" | "lastActivityAt">): number {
+  const createdA = a.createdAt ?? a.lastActivityAt;
+  const createdB = b.createdAt ?? b.lastActivityAt;
+  return createdB - createdA || b.lastActivityAt - a.lastActivityAt || a.key.localeCompare(b.key);
+}
+
+/** Sessions ordered by user-defined sortOrder (descending) when present, falling back to createdAt descending. */
+export function orderSessions<T extends SortableCliSession>(rows: readonly T[], overrides?: ReadonlyMap<CliSessionKey, number>): T[] {
+  const withOrder = overrides?.size
+    ? (row: T): SortableCliSession => {
+      const ov = overrides.get(row.key);
+      return ov === undefined ? row : { ...row, sortOrder: ov };
+    }
+    : (row: T): SortableCliSession => row;
+  return [...rows].sort((a, b) => compareSessionsByOrder(withOrder(a), withOrder(b)));
+}
+
+/** Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+ * and breaks ties by cross-platform UTF-16 code-unit order on `key`. */
+export function orderRecentChildren<T extends SortableCliSession>(rows: readonly T[], overrides?: ReadonlyMap<CliSessionKey, number>): T[] {
+  const scoreOf = (row: T): number => {
+    const ov = overrides?.get(row.key);
+    return ov ?? row.sortOrder ?? row.createdAt ?? 0;
+  };
+  return [...rows].sort((a, b) => {
+    const scoreDiff = scoreOf(b) - scoreOf(a);
+    if (scoreDiff !== 0) return scoreDiff;
+    const createdDiff = (b.createdAt ?? 0) - (a.createdAt ?? 0);
+    if (createdDiff !== 0) return createdDiff;
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  });
+}
+
 /** Projects whose sessions are hidden from the list per device; the device-level
  * project manager and the archive view still list and restore them. */
 export type HiddenProjects = Record<string, string[]>;
@@ -246,6 +280,58 @@ export function treeParents(rows: readonly CliSessionView[], parentOf: (row: Cli
     }
   }
   return parents;
+}
+
+/** Follow only eligible parents. The newest hit ranks its entire branch,
+ * including when the hit is a grandchild and its parent missed the search.
+ * Optional `orderChildren` fixes sibling order inside each parent while keeping root branches ranked by recency. */
+export function recentSessionOutline(
+  eligible: readonly CliSessionView[],
+  ranked: readonly CliSessionView[],
+  parentOf: (row: CliSessionView) => CliSessionKey | null | undefined,
+  isClosed: (key: CliSessionKey) => boolean,
+  orderChildren?: (siblings: readonly CliSessionView[]) => CliSessionView[],
+) {
+  const byKey = new Map(eligible.map(s => [s.key, s]));
+  const children = new Map<CliSessionKey | null, CliSessionView[]>();
+  const added = new Set<CliSessionKey>();
+  for (const hit of ranked) {
+    if (added.has(hit.key)) continue;
+    const path: CliSessionView[] = [];
+    const visiting = new Set<CliSessionKey>();
+    let node = byKey.get(hit.key);
+    // Cut cycles at the first repeated node. Each eligible row attaches once.
+    while (node && !added.has(node.key) && !visiting.has(node.key)) {
+      visiting.add(node.key);
+      path.push(node);
+      const key = parentOf(node);
+      node = key ? byKey.get(key) : undefined;
+    }
+    let anchor = node && added.has(node.key) ? node.key : null;
+    for (const entry of path.reverse()) {
+      const siblings: CliSessionView[] = children.get(anchor) ?? [];
+      siblings.push(entry);
+      children.set(anchor, siblings);
+      added.add(entry.key);
+      anchor = entry.key;
+    }
+  }
+  const rows: Array<{ session: CliSessionView; depth: number; childCount: number; guides: number[] }> = [];
+  const stack = (children.get(null) ?? []).map(session => ({ session, depth: 0, guides: [] as number[] })).reverse();
+  while (stack.length) {
+    const node = stack.pop()!;
+    const rawKids = children.get(node.session.key) ?? [];
+    const kids = orderChildren && rawKids.length > 1 ? orderChildren(rawKids) : rawKids;
+    rows.push({ ...node, childCount: kids.length });
+    if (!isClosed(node.session.key)) {
+      for (let i = kids.length - 1; i >= 0; --i) {
+        const depth = node.depth + 1;
+        const guides = i === kids.length - 1 || depth > 4 ? node.guides : [...node.guides, depth];
+        stack.push({ session: kids[i], depth, guides });
+      }
+    }
+  }
+  return rows;
 }
 
 export const RECENT_MS = 7 * 24 * 3600 * 1000;
@@ -344,9 +430,18 @@ export function askedSession<T extends Pick<CliSessionView, "state" | "online">>
   return pending > 0 && session.online && session.state !== "waiting" ? { ...session, state: "waiting" } : session;
 }
 
+export function terminalBlocker(session: CliSessionView, hasPendingHandoff = false): "offline" | "stopped" | "unmanaged" | null {
+  if (!session.online) return "offline";
+  // A pending account handoff starts a new managed terminal on demand.
+  if (hasPendingHandoff) return session.engine === "agy" || session.engine === "zcode" ? "unmanaged" : null;
+  if (session.state === "stopped") return "stopped";
+  if (session.liveIn !== "nexbot" || !session.terminal) return "unmanaged";
+  return null;
+}
+
 /** The session runs in a nex_bot terminal this page can attach to. */
 export function canAttach(session: CliSessionView): boolean {
-  return session.online && session.state !== "stopped" && session.liveIn === "nexbot" && !!session.terminal;
+  return terminalBlocker(session) === null;
 }
 
 /** The session runs on the computer outside nex_bot's terminals and takes messages through its own inbox, daemon, ACP or host channel. */

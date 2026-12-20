@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { TodoItem } from "../../../shared/personal-todos";
 import { api } from "../api";
-import { moveResultText, newTodo, TodoCache } from "./todo-api";
+import { batchResultText, moveResultText, newTodo, TodoCache } from "./todo-api";
 
 vi.mock("../api", () => ({ api: vi.fn() }));
 const request = vi.mocked(api);
@@ -54,5 +54,30 @@ describe("shared workspace todo cache", () => {
     finish({ items: [before] });
     await older;
     expect(cache.snapshot().items).toEqual([after]);
+  });
+  it("runs batch actions once per eligible item, skips running/already-matched items, and reloads once", async () => {
+    const cache = new TodoCache();
+    const open = item("a", 1);
+    const done = { ...item("b", 2), status: "done" as const };
+    const running = { ...item("c", 3), status: "running" as const, taskId: "job" };
+    const after = [{ ...open, status: "done" as const, version: 2 }, done, running];
+    request.mockReset()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ items: after });
+    const result = await cache.batchAction([open, done, running], "complete");
+    expect(result).toEqual({ done: 1, skipped: 2, failed: 0, unattempted: 0 });
+    expect(batchResultText("已完成", result!)).toBe("已完成 1 项，2 项已跳过");
+    expect(request.mock.calls).toHaveLength(2);
+    expect(request.mock.calls[0]?.[0]).toBe("todos/action");
+    expect(request.mock.calls[0]?.[1]).toMatchObject({ id: "a", version: 1, action: "complete" });
+    expect(request.mock.calls[1]).toEqual(["todos"]);
+  });
+  it("returns immediately without network calls when batchUpdate has only locked items", async () => {
+    const cache = new TodoCache();
+    const running = { ...item("c", 3), status: "running" as const, taskId: "job" };
+    request.mockReset();
+    const result = await cache.batchUpdate([running], { priority: "高" });
+    expect(result).toEqual({ done: 0, skipped: 1, failed: 0, unattempted: 0 });
+    expect(request.mock.calls).toHaveLength(0);
   });
 });

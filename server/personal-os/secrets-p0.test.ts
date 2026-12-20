@@ -126,6 +126,7 @@ describe("P0-1: web.fetch cross-origin redirect must not leak secrets", () => {
           },
           undefined,
           { material: resolved.material, mask: resolved.mask },
+          { allowPrivateNetwork: true },
         ),
       ).rejects.toThrow(/跨源重定向/);
     }
@@ -141,6 +142,7 @@ describe("P0-1: web.fetch cross-origin redirect must not leak secrets", () => {
       },
       undefined,
       { material: resolved.material, mask: resolved.mask },
+      { allowPrivateNetwork: true },
     );
     expect(sameRes.ok).toBe(true);
     expect(sameRes.text).toContain("[密钥:Redirect API·API Key]");
@@ -148,7 +150,7 @@ describe("P0-1: web.fetch cross-origin redirect must not leak secrets", () => {
   });
 });
 
-describe("P0-2: model echo is masked before projection, transcript, summary, messages, SSE, memory ledger, and Feishu", () => {
+describe("P0-2: model echo is masked before projection, transcript, summary, messages, SSE, and Feishu", () => {
   it("masks assistant echoes and tool results across all sinks while preserving user messages", async () => {
     const canary = `NEXBOT-P02-ECHO-${randomUUID()}`;
     const canaryB64 = Buffer.from(canary, "utf8").toString("base64");
@@ -157,16 +159,6 @@ describe("P0-2: model echo is masked before projection, transcript, summary, mes
 
     const fakeModel = await startFakeModel();
     const fakeFeishu = await startFakeFeishu();
-    const hindsightRequests: string[] = [];
-    const fakeHindsight = await startHttpServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (c: Buffer) => chunks.push(c));
-      req.on("end", () => {
-        hindsightRequests.push(Buffer.concat(chunks).toString("utf8"));
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, results: [] }));
-      });
-    });
     // Echo server for a plain web.fetch (NO secret refs in args) that returns a stored vault value!
     const leakToolServer = await startHttpServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "text/plain" });
@@ -190,7 +182,6 @@ describe("P0-2: model echo is masked before projection, transcript, summary, mes
       identity: false,
       memoryRuntime: false,
       hostDevice: false,
-      hindsight: { endpoint: fakeHindsight.origin, token: "hs-tok" },
       feishu: { registerApp: fakeFeishu.registerApp, transport: fakeFeishu.createTransport, fetchImpl: proxyFetch },
     });
     cleanups.push(() => app.close());
@@ -250,7 +241,6 @@ describe("P0-2: model echo is masked before projection, transcript, summary, mes
     const userText = "帮我查一下接口";
     const sentInfo = app.agents.send(botId, userText, "p02-msg-1");
     await until(() => app.store.get("SELECT status FROM tasks WHERE id=?", sentInfo.taskId)?.status === "succeeded", 15_000, "app task done");
-    await app.runtime.memory.ledger.flush();
 
     sseController.abort();
     await ssePromise;
@@ -292,11 +282,6 @@ describe("P0-2: model echo is masked before projection, transcript, summary, mes
     expect(sseFrames.length).toBeGreaterThan(0);
     expect(sseFrames.join("")).not.toContain(canary);
     expect(sseFrames.join("")).not.toContain(canaryB64);
-
-    // 7. memory ledger / Hindsight payloads
-    expect(hindsightRequests.length).toBeGreaterThan(0);
-    expect(hindsightRequests.join("\n")).not.toContain(canary);
-    expect(hindsightRequests.join("\n")).not.toContain(canaryB64);
 
     // 8. User's own message containing a secret value is NOT rewritten (coordinator decision)
     const userSecretMsg = `我自己贴的值：${canary}`;
@@ -726,6 +711,7 @@ describe("P0-7: streaming masking before truncation in web.fetch and DeviceNode.
       { url: `${srv.origin}/char-boundary`, maxChars: 100 },
       undefined,
       { material: resolved.material, mask: resolved.mask },
+      { allowPrivateNetwork: true },
     );
     expect(charRes.text).not.toContain(prefix);
     expect(charRes.text).not.toContain(canary);
@@ -735,6 +721,7 @@ describe("P0-7: streaming masking before truncation in web.fetch and DeviceNode.
       { url: `${srv.origin}/byte-boundary`, maxChars: 100_000 },
       undefined,
       { material: resolved.material, mask: resolved.mask },
+      { allowPrivateNetwork: true },
     );
     expect(byteRes.truncated).toBe(true);
     expect(byteRes.text).not.toContain(prefix);

@@ -1,13 +1,15 @@
 // @vitest-environment happy-dom
-// Collaboration UI behavior: failed collaborators are hidden from lists & panels,
-// and collaborator report/review cards render concise briefings instead of raw dumps.
+// Collaboration UI behavior: SessionList hides failed collaborators while TeamPanel
+// retains them with red failure reasons and peek/pin actions, and collaborator report/review
+// cards render concise briefings instead of raw dumps.
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
-import { indexTeams, parseTeamCard, type CliTeamRunView } from "./team";
+import { indexTeams, parseTeamCard, parseTeamRun, type CliTeamRunView } from "./team";
+import type { CliAttentionView } from "./attention";
 
 vi.mock("../AgentDesktop", () => ({
   RichText: ({ value }: { value: string }) => createElement("p", null, value),
@@ -110,8 +112,72 @@ function sampleRun(status: CliTeamRunView["status"] = "active"): CliTeamRunView 
 }
 
 describe("collaboration failed-worker hiding and concise briefings", () => {
-  it("hides failed collaborators in TeamPanel (active and history) and counts only visible workers", async () => {
-    const activeRun = sampleRun("active");
+  it("keeps failed collaborators hidden and publishes each visible order only once", async () => {
+    const lead = session({ deviceId: "d1", key: LEAD_KEY, nativeId: "lead-1", title: "主控", lastActivityAt: Date.now() });
+    const worker = session({ deviceId: "d1", key: OK_KEY, engine: "agy", nativeId: "worker-ok", title: "工人",
+      state: "running", lastActivityAt: Date.now() });
+    const onVisibleOrder = vi.fn();
+    const draw = async (paused: boolean, views: CliAttentionView[]) => {
+      const failed = session({ deviceId: "d1", key: FAIL_KEY, engine: "agy", nativeId: "worker-fail", title: "失败协作者" });
+      const rows = [lead, paused ? { ...worker, state: "idle" as const } : worker, failed];
+      await act(async () => root.render(createElement(SessionList, {
+        groups: groupSessions([device({ id: "d1" })], rows, true),
+        selectedKey: null,
+        teams: indexTeams([sampleRun(paused ? "paused" : "active")]),
+        attention: { byKey: new Map(views.map(view => [view.key, view])), needsYou: views.length, unread: 0 },
+        pending: paused ? undefined : new Map([[lead.key, 2]]),
+        onSelect: vi.fn(), onVisibleOrder, onNew: vi.fn(), reloadSessions: async () => {},
+      })));
+    };
+    localStorage.setItem("nexagent.timeSort", "0");
+    const waiting: CliAttentionView = { key: lead.key, phase: "needs_you", counted: true, rank: 10, since: 200 };
+    await draw(false, [waiting]);
+    expect(container.querySelector(".cli-device .cli-waiting-tag")?.textContent).toBe("等你处理 2");
+    expect(onVisibleOrder).toHaveBeenCalledWith([lead.key, worker.key]);
+    await draw(true, []);
+    expect(onVisibleOrder).toHaveBeenCalledTimes(1);
+    await draw(true, [{ ...waiting, key: FAIL_KEY, phase: "error", rank: 0 }]);
+    expect(container.textContent).not.toContain("失败协作者");
+    expect(onVisibleOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows failed collaborators in TeamPanel (active and history) with red status and reason while hiding unused ones", async () => {
+    const activeRun: CliTeamRunView = {
+      ...sampleRun("active"),
+      workers: [
+        ...sampleRun("active").workers,
+        {
+          id: "w-fail-summary",
+          runId: "team_1",
+          name: "agy-4",
+          engine: "agy",
+          sessionKey: null,
+          cwd: "/repo",
+          role: "实现",
+          title: "实现贪吃蛇（明确原因）",
+          permissions: "full",
+          status: "failed",
+          summary: "工作树创建失败：分支已存在",
+          createdAt: 1009,
+          updatedAt: 1010,
+        },
+        {
+          id: "w-unused",
+          runId: "team_1",
+          name: "agy-unused",
+          engine: "agy",
+          sessionKey: null,
+          cwd: "/repo",
+          role: "实现",
+          title: "未实际启动的工人",
+          permissions: "full",
+          status: "stopped",
+          unused: true,
+          createdAt: 1011,
+          updatedAt: 1012,
+        },
+      ],
+    };
     const failedOnlyHistory: CliTeamRunView = {
       id: "team_old_fail",
       leadKey: LEAD_KEY,
@@ -136,12 +202,128 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     });
 
     const text = container.textContent ?? "";
-    expect(container.querySelectorAll(".na-team-worker-item")).toHaveLength(2);
+    // 5 non-unused workers in activeRun + 1 failed worker in history run
+    expect(container.querySelectorAll(".na-team-worker-item")).toHaveLength(6);
+    expect(text).toContain("agy-1");
+    expect(text).toContain("agy-2");
     expect(text).toContain("agy-3");
     expect(text).toContain("codex-1");
-    expect(text).not.toContain("agy-1");
-    expect(text).not.toContain("agy-2");
-    expect(text).not.toContain("全部失败的历史协作");
+    expect(text).toContain("agy-4");
+    expect(text).not.toContain("agy-unused");
+    expect(text).toContain("全部失败的历史协作");
+
+    const activeItems = container.querySelectorAll(".na-team-panel > .na-team-worker-list .na-team-worker-item");
+    expect(activeItems).toHaveLength(5);
+    // Start failure (no sessionKey, no summary) -> "启动失败"
+    expect(activeItems[0]!.querySelector('.na-team-status[data-tone="failed"]')?.textContent).toBe("失败");
+    expect(activeItems[0]!.querySelector(".na-team-worker-reason")?.textContent).toBe("启动失败");
+    // Mid-run failure (with sessionKey, no summary) -> "已失败"
+    expect(activeItems[1]!.querySelector('.na-team-status[data-tone="failed"]')?.textContent).toBe("失败");
+    expect(activeItems[1]!.querySelector(".na-team-worker-reason")?.textContent).toBe("已失败");
+    // Failure with explicit summary -> uses summary
+    expect(activeItems[4]!.querySelector('.na-team-status[data-tone="failed"]')?.textContent).toBe("失败");
+    expect(activeItems[4]!.querySelector(".na-team-worker-reason")?.textContent).toBe("工作树创建失败：分支已存在");
+    // Non-failed worker has no failure reason
+    expect(activeItems[2]!.querySelector(".na-team-worker-reason")).toBeNull();
+  });
+
+  it("opens trust questions, answers permissions on the worker key and retries failed workers without a session", async () => {
+    const run = sampleRun();
+    run.workers[2]!.status = "waiting";
+    run.workers[2]!.stats = { elapsedMs: 720_000, tokens: 38_000, changes: { files: 5, added: 120, removed: 30 } };
+    run.workers[2]!.pendingRequest = { id: "p1", kind: "permission", tool: "Bash", summary: "读取项目文件" };
+    run.workers[3]!.status = "waiting";
+    run.workers[3]!.pendingRequest = { id: "q1", kind: "question", tool: "TerminalPrompt", summary: "Trust?", trust: true };
+    const onOpenSession = vi.fn();
+    const onAnswer = vi.fn(async () => {});
+    const onRetryWorker = vi.fn(async () => {});
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [parseTeamRun(run)!], selectedKey: LEAD_KEY, onOpenSession, onAnswer, onRetryWorker,
+        permissionDetail: (key, id) => key === OK_KEY && id === "p1" ? "cat README.md" : undefined,
+        onPause: vi.fn(), onResume: vi.fn(), onCancel: vi.fn(), onStopWorker: vi.fn(),
+      }));
+    });
+    const rows = container.querySelectorAll(".na-team-worker-item");
+    const button = (index: number, label: string) => Array.from(rows[index]!.querySelectorAll("button")).find((el) => el.textContent === label);
+    expect(rows[3]?.textContent).toContain("等你确认目录信任");
+    expect(button(3, "允许")).toBeUndefined();
+    await act(async () => button(3, "去处理")!.click());
+    expect(onOpenSession).toHaveBeenCalledWith(REV_KEY);
+    expect(rows[2]?.textContent).toContain("读取项目文件");
+    expect(rows[2]?.textContent).toContain("用时 12 分 · 38K token · 未提交 5 文件 +120/-30");
+    expect(rows[3]?.textContent).not.toContain("用时");
+    expect(rows[2]?.querySelector("details")?.textContent).toContain("cat README.md");
+    await act(async () => button(2, "允许")!.click());
+    expect(onAnswer).toHaveBeenCalledWith(OK_KEY, "p1", "allow");
+    await act(async () => button(2, "拒绝")!.click());
+    expect(onAnswer).toHaveBeenCalledWith(OK_KEY, "p1", "deny");
+    expect(button(0, "换引擎重试")).toBeDefined();
+    await act(async () => button(0, "重试")!.click());
+    expect(onRetryWorker).toHaveBeenCalledWith(run.id, "agy-1", undefined);
+  });
+
+  it("renders peek and pin buttons on TeamPanel workers only when worker has a session", async () => {
+    const onOpenSession = vi.fn();
+    const onPeek = vi.fn();
+    const onPin = vi.fn();
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [sampleRun("active")],
+        selectedKey: LEAD_KEY,
+        onOpenSession,
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+        onPeek,
+        onPin,
+      }));
+    });
+
+    const items = container.querySelectorAll(".na-team-worker-item");
+    expect(items).toHaveLength(4);
+    // w-fail-1 has sessionKey: null -> no peek or pin buttons
+    expect(items[0]!.querySelector('[aria-label="速览"]')).toBeNull();
+    expect(items[0]!.querySelector('[aria-label="在右侧打开"]')).toBeNull();
+    // w-fail-2 has FAIL_KEY -> has peek & pin buttons
+    const failPeek = items[1]!.querySelector<HTMLButtonElement>('[aria-label="速览"]')!;
+    const failPin = items[1]!.querySelector<HTMLButtonElement>('[aria-label="在右侧打开"]')!;
+    expect(failPeek).not.toBeNull();
+    expect(failPin).not.toBeNull();
+
+    await act(async () => { failPeek.click(); });
+    expect(onPeek).toHaveBeenCalledWith(FAIL_KEY, failPeek);
+    await act(async () => { failPin.click(); });
+    expect(onPin).toHaveBeenCalledWith(FAIL_KEY);
+    expect(onOpenSession).not.toHaveBeenCalled();
+
+    // w-ok has OK_KEY
+    const okPin = items[2]!.querySelector<HTMLButtonElement>('[aria-label="在右侧打开"]')!;
+    await act(async () => { okPin.click(); });
+    expect(onPin).toHaveBeenLastCalledWith(OK_KEY);
+
+    // History run workers also expose peek/pin when sessionKey exists
+    const historyRun: CliTeamRunView = { ...sampleRun("finished"), id: "team_hist" };
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [historyRun],
+        selectedKey: LEAD_KEY,
+        onOpenSession,
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+        onPeek,
+        onPin,
+      }));
+    });
+    const histItems = container.querySelectorAll(".na-team-history-run .na-team-worker-item");
+    expect(histItems).toHaveLength(4);
+    expect(histItems[0]!.querySelector('[aria-label="速览"]')).toBeNull();
+    const revPeek = histItems[3]!.querySelector<HTMLButtonElement>('[aria-label="速览"]')!;
+    await act(async () => { revPeek.click(); });
+    expect(onPeek).toHaveBeenLastCalledWith(REV_KEY, revPeek);
   });
 
   it("renders historical collaborations collapsed by default in TeamPanel", async () => {
@@ -166,7 +348,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(details).not.toBeNull();
     expect(details?.open).toBe(false);
     expect(details?.querySelector("summary")?.textContent).toContain("测试协作模式");
-    expect(details?.querySelector("summary")?.textContent).toContain("2 人");
+    expect(details?.querySelector("summary")?.textContent).toContain("4 人");
   });
 
   it("hides failed collaborator sessions from SessionList", async () => {

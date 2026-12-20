@@ -2,15 +2,20 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeTermFrame, TERM_OUTPUT } from "../../../shared/cli-agent-frames";
+import type { CliStatsQuotasResponse } from "../../../shared/cli-stats";
 import { CliApiError, type CliQueue, type CliQueueEntry } from "./api";
-import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache } from "../local-content-cache";
-import { assistantItem, device, permissionRequest, session, toolItem, userItem } from "./fixtures";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, rememberSentPreview } from "../local-content-cache";
+import { assistantItem, device, permissionRequest, questionRequest, session, toolItem, userItem } from "./fixtures";
 import { CliStream, type SocketLike } from "./stream";
+import type { CliAttentionDispatch, CliAttentionView } from "./attention";
 
 const fixture = vi.hoisted(() => ({
   fetchSnapshot: vi.fn(),
+  fetchBoard: vi.fn(),
   fetchTeams: vi.fn(async () => []),
   fetchTranslationEnabled: vi.fn(async () => false),
+  fetchTranslationPolicy: vi.fn(async () => ({ enabled: false, auto: false })),
   fetchItems: vi.fn(),
   fetchTurnDetails: vi.fn(),
   fetchQueue: vi.fn(),
@@ -20,7 +25,9 @@ const fixture = vi.hoisted(() => ({
   fetchSessionSummary: vi.fn(),
   startSession: vi.fn(),
   continueSession: vi.fn(),
+  materializeHandoff: vi.fn(),
   sendMessage: vi.fn(),
+  answerRequest: vi.fn(),
   stopSession: vi.fn(),
   resumeQueue: vi.fn(),
   editQueued: vi.fn(),
@@ -46,12 +53,36 @@ const fixture = vi.hoisted(() => ({
   uploadAttachment: vi.fn(),
   fetchStatsOverview: vi.fn(),
   fetchStatsQuotas: vi.fn(),
+  setAutomationPause: vi.fn(),
 }));
 
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
 vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", null, value) }));
+// Exercise the real browser stream and terminal lifecycle without loading a canvas.
+vi.mock("./terminal-cjk", () => ({ BASE_TERMINAL_FONT_STACK: "monospace", cjkFontStack: () => null, terminalFontReady: () => {} }));
+vi.mock("@xterm/xterm", () => ({
+  Terminal: class {
+    options = {};
+    loadAddon() {}
+    open() {}
+    onData() {}
+    onBinary() {}
+    reset() {}
+    resize() {}
+    focus() {}
+    write(_data: Uint8Array, done: () => void) { done(); }
+    dispose() {}
+  },
+}));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { proposeDimensions() { return { cols: 100, rows: 30 }; } fit() {} } }));
+vi.mock("@xterm/addon-unicode-graphemes", () => ({ UnicodeGraphemesAddon: class {} }));
+vi.mock("@xterm/addon-search", () => ({ SearchAddon: class {} }));
+vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
+vi.mock("@xterm/addon-clipboard", () => ({ ClipboardAddon: class {} }));
+vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 import { CliAgentsWorkspace, type CliAgentsWorkspaceProps } from "./CliAgentsWorkspace";
+import { WorkingRow } from "./TranscriptView";
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -82,7 +113,9 @@ const text = () => container.textContent ?? "";
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
 const button = (label: string, scope: ParentNode = container) => [...scope.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label || entry.getAttribute("aria-label") === label) ?? null;
 const transcript = () => container.querySelector<HTMLElement>("[data-testid=cli-transcript]")!;
-const queueRows = () => [...transcript().querySelectorAll<HTMLElement>(".na-queue-message")];
+const queueTray = () => container.querySelector<HTMLElement>("[data-testid=na-queue-tray]");
+const queueRows = () => [...(queueTray()?.querySelectorAll<HTMLElement>(".na-queue-message") ?? [])];
+const deliveredQueueRows = () => [...transcript().querySelectorAll<HTMLElement>(".na-queue-delivered")];
 const queueEntry = (over: Partial<CliQueueEntry> = {}): CliQueueEntry => ({
   id: "q1", seq: 1, text: "稍后", status: "pending", version: 1, createdAt: 1, updatedAt: 1, ...over,
 });
@@ -105,7 +138,7 @@ async function pickEffort(label: string) {
   await click(button ?? null);
 }
 
-async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Partial<Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter" | "canViewTimeline">>) {
+async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; workbench?: unknown[] }, selected?: string, navigation?: Partial<Pick<CliAgentsWorkspaceProps, "sidebarList" | "onSwitchMode" | "directoryFooter" | "canViewTimeline" | "bots" | "onOpenBot">>) {
   fixture.fetchSnapshot.mockResolvedValue({ ...rows, teams: [] });
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
   await act(async () => {
@@ -119,13 +152,17 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   HTMLElement.prototype.showPopover ??= function () {}; HTMLElement.prototype.hidePopover ??= function () {};
   localStorage.clear();
+  localStorage.setItem("nexagent.timeSort", "0");
+  sessionStorage.clear();
   fixture.fetchModels.mockReset();
   fixture.fetchModels.mockResolvedValue({ models: [] });
   fixture.fetchStatsOverview.mockReset();
   fixture.fetchStatsOverview.mockResolvedValue({ configured: false, period: "today", calendar: [], devices: [], availableAgents: [], availableModels: [] });
   fixture.fetchStatsQuotas.mockReset();
   fixture.fetchStatsQuotas.mockResolvedValue({ configured: false, devices: [] });
-  for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "compactSession", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
+  for (const key of ["fetchSnapshot", "fetchItems", "fetchQueue", "compactSession", "fetchGit", "fetchBranches", "startSession", "continueSession", "sendMessage", "uploadAttachment", "stopSession", "resumeQueue", "editQueued", "withdrawQueued", "steerQueued", "branchSession", "renameWorkbenchSession", "archiveWorkbenchSession", "deleteWorkbenchSession", "interruptSession", "hideSession", "fetchNotes", "createNote", "updateNote", "deleteNote"] as const) fixture[key].mockReset();
+  fixture.materializeHandoff.mockReset();
+  fixture.answerRequest.mockReset().mockResolvedValue({ outcome: "ok" });
   fixture.fetchNotes.mockResolvedValue([]);
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.fetchTurnDetails.mockReset().mockResolvedValue({ items: [], more: false });
@@ -137,6 +174,8 @@ beforeEach(() => {
   fixture.sendMessage.mockResolvedValue({});
   fixture.stopSession.mockResolvedValue({ outcome: "ok" });
   fixture.hideSession.mockResolvedValue({});
+  fixture.setAutomationPause.mockReset();
+  fixture.setAutomationPause.mockImplementation(async (paused: boolean) => ({ paused }));
   socket = new FakeSocket();
   stream = new CliStream({ url: "ws://test", createSocket: () => socket });
   container = document.createElement("div");
@@ -165,6 +204,366 @@ it("pauses summary reads when disabled or unsupported and resumes on a settings 
     await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
     expect(fixture.fetchSessionSummary).toHaveBeenCalledTimes(1);
   } finally { vi.useRealTimers(); }
+});
+
+describe("Agent attention snapshots", () => {
+  const dispatcher = { botId: "qing", name: "阿青" };
+  const bots: CliAgentsWorkspaceProps["bots"] = [
+    { id: "other", name: "小林" },
+    { id: dispatcher.botId, name: dispatcher.name, bot: { id: dispatcher.botId, name: dispatcher.name } },
+  ];
+  const dispatch: CliAttentionDispatch = {
+    id: "d1", botId: dispatcher.botId, title: "核对导航", status: "running", reworkCount: 0, doneWhen: ["能切换会话", "可用键盘"],
+  };
+  const recent = Date.now();
+  const row = (title: string, order = 0) => session({ title, nativeId: "attention-" + order, lastActivityAt: recent - order });
+  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
+  function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
+    return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
+  }
+  const push = (...sessions: CliAttentionView[]) => act(async () => socket.push({
+    type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done" || s.phase === "asked").length,
+  }));
+  const post = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{"ok":true}'));
+  const bodies = (path: string) => post.mock.calls.filter(([url, init]) => url === "/api/" + path && init?.method === "POST")
+    .map(([, init]) => JSON.parse(String(init?.body)));
+  beforeEach(() => {
+    post.mockClear();
+    vi.stubGlobal("fetch", post);
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("keeps attention on the original rows with no duplicate section or owner marks", async () => {
+    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲", "返修", "验收"].map(row);
+    rows[4].state = "running";
+    rows[1].state = "waiting";
+    await mount({ devices: [device()], sessions: rows }, undefined, { bots });
+    await act(async () => socket.open());
+    await push(
+      view(rows[0], "error"), view(rows[1], "needs_you"),
+      view(rows[2], "decide", { dispatch: { ...dispatch, status: "needs_user", question: "继续吗？" } }),
+      view(rows[3], "done"), view(rows[4], "working"), view(rows[5], "dispatched", { dispatch }),
+      view(rows[6], "idle"), view(rows[7], "dispatched", { dispatch: { ...dispatch, reworkCount: 1 } }),
+      view(rows[8], "reviewing", { dispatch }),
+    );
+    expect(container.querySelector(".na-active")).toBeNull();
+    expect(text()).not.toContain("进行中");
+    const item = (title: string) => container.querySelector('.cli-device .cli-row-main[title="' + title + '"]')!;
+    for (const [title, tone, label] of [
+      ["故障", "failed", "出错"], ["待处理", "waiting", "等你处理"], ["决策", "waiting", "待你决定"],
+      ["执行", "bot", "派活中"], ["返修", "bot", "返工 1/2"], ["验收", "muted", "待验收"],
+    ]) expect(item(title).querySelector(`.cli-waiting-tag[data-tone="${tone}"]`)?.textContent).toBe(label);
+    expect(item("运行").querySelector(".cli-waiting-tag")).toBeNull();
+    expect(item("完成").querySelector('[aria-label="有新结果"]')).toBeTruthy();
+    expect(container.querySelectorAll(".cli-device .cli-row")).toHaveLength(rows.length);
+    await click(button("全部已读"));
+    expect(bodies("cli-agents/seen")).toEqual([{ all: true }]);
+    await push();
+    expect(container.querySelector(".na-owner-avatar")).toBeNull();
+    expect(container.querySelector('[aria-label="有新结果"]')).toBeNull();
+    expect(container.querySelector('.cli-waiting-tag[data-tone="bot"]')).toBeNull();
+    expect(button("全部已读")).toBeNull();
+  });
+  it("acknowledges visible results only while the session pane is focused", async () => {
+    const s = row("结果");
+    await mount({ devices: [device()], sessions: [s] }, s.key, { sidebarList: false });
+    await act(async () => socket.open());
+    const done = view(s, "done");
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await push(done);
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    await click(container.querySelector(".cli-device .cli-row-main"));
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    visibility.mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await push(done);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await click(button("返回会话列表"));
+    await click(container.querySelector(".cli-device .cli-row-main"));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    await push(view(s, "needs_you", { since: 200 }));
+    await push(view(s, "error", { since: 300 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    await push(view(s, "asked", { since: 400 }));
+    await push(view(s, "asked", { since: 400 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }, { key: s.key }]);
+  });
+
+  it("acknowledges a silent pending result only in a focused pane and shares its seen token", async () => {
+    const s = row("前台会话");
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push(view(s, "idle", { pendingResult: true }));
+    expect(bodies("cli-agents/seen")).toEqual([]);
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    await push(view(s, "error"));
+    await push(view(s, "idle", { since: 200 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+  });
+
+  it("retries a failed seen on the next focus without an error banner", async () => {
+    const s = row("重试");
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    post.mockRejectedValueOnce(new Error("offline"));
+    await push(view(s, "done"));
+    expect(container.querySelector(".cli-banner")).toBeNull();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+  });
+
+  it("starts reporting the main draft only when the connected Core supports attention", async () => {
+    const s = row("草稿", 20);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+    await typeText(box, "编辑中");
+    expect(bodies("cli-agents/draft")).toEqual([]);
+    await push();
+    expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+    await typeText(box, "");
+    expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }, { key: s.key, active: false }]);
+  });
+
+  it("stops renewing forgotten drafts after 30s idle and immediately when hidden (#6)", async () => {
+    const s = row("静置草稿", 21);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "写了一半");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      // After 10s (still within 30s active window): renews once.
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }, { key: s.key, active: true }]);
+
+      // After 30s total with no further edits: sends active:false and stops renewing forever.
+      await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+      const afterExpiry = bodies("cli-agents/draft");
+      expect(afterExpiry.at(-1)).toEqual({ key: s.key, active: false });
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(bodies("cli-agents/draft")).toHaveLength(afterExpiry.length);
+
+      // Typing again resumes reporting, and hiding the page stops it immediately.
+      await typeText(box, "写了一半，继续");
+      expect(bodies("cli-agents/draft").at(-1)).toEqual({ key: s.key, active: true });
+      const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft").at(-1)).toEqual({ key: s.key, active: false });
+      vis.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes draft presence immediately on returning from hidden without waiting for the 10s throttle", async () => {
+    const s = row("前后台草稿", 22);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "切后台前输入");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: s.key, active: true },
+        { key: s.key, active: false },
+      ]);
+
+      // Returning visible 1s later (3s since initial report) reports active:true right away.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      vis.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: s.key, active: true },
+        { key: s.key, active: false },
+        { key: s.key, active: true },
+      ]);
+      await typeText(box, "");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes draft presence immediately when typing within 1s after a 30s idle expiry", async () => {
+    const s = row("过期续打草稿", 23);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "第一句");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      // Edit at t=25s so renewal at t=50s sets next throttle at t=60s while active window ends at t=55s.
+      await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+      await typeText(box, "第一句，补充");
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      const afterExpiry = bodies("cli-agents/draft");
+      expect(afterExpiry.at(-1)).toEqual({ key: s.key, active: false });
+
+      // Retyping 1s later (t=56s, still before the old t=60s throttle) sends active:true immediately.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      await typeText(box, "第一句，补充，继续");
+      const resumed = bodies("cli-agents/draft");
+      expect(resumed).toHaveLength(afterExpiry.length + 1);
+      expect(resumed.at(-1)).toEqual({ key: s.key, active: true });
+      await typeText(box, "");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports draft presence when typing in the right-hand pinned session pane on wide screens", async () => {
+    const main = row("主窗格会话", 24);
+    const side = row("右侧固定会话", 25);
+    const previousWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent: () => false,
+    }));
+    try {
+      await mount({ devices: [device()], sessions: [main, side] }, main.key, { bots });
+      await act(async () => socket.open());
+      await push();
+
+      const sideRow = container.querySelector('.cli-device .cli-row-main[title="右侧固定会话"]')?.closest(".cli-row") ?? null;
+      expect(sideRow).toBeTruthy();
+      await click(sideRow!.querySelector(".na-more"));
+      const menu = document.querySelector('.na-menu[aria-label="会话操作"]')!;
+      await click(button("在右侧打开", menu));
+
+      const sideBox = container.querySelector<HTMLTextAreaElement>(".na-side .cli-composer textarea");
+      expect(sideBox).toBeTruthy();
+      await typeText(sideBox!, "在右侧固定窗格输入");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: side.key, active: true }]);
+
+      await typeText(sideBox!, "");
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: side.key, active: true },
+        { key: side.key, active: false },
+      ]);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: previousWidth, configurable: true });
+    }
+  });
+
+  it("keeps default avatar color stable by creation order when the list order changes (#19)", async () => {
+    const { defaultAppearance, firstCreatedBotId } = await import("../../../shared/personal-appearance");
+    const first = { id: "bot-first", created_at: 1000 };
+    const second = { id: "bot-second", created_at: 2000 };
+    // Even when second is listed first, firstCreatedBotId still picks bot-first.
+    const sorted = [second, first];
+    const anchor = firstCreatedBotId(sorted);
+    expect(anchor).toBe("bot-first");
+    expect(defaultAppearance(first.id, anchor)).toEqual({ kind: "plush", id: "blue" });
+    expect(defaultAppearance(second.id, anchor)).toEqual(defaultAppearance(second.id, first.id));
+  });
+
+  it("shows only an open dispatch: its Bot, criteria, the question and 取消派活", async () => {
+    const s = row("决定"), onOpenBot = vi.fn();
+    await mount({ devices: [device()], sessions: [s] }, s.key, { bots, onOpenBot });
+    await act(async () => socket.open());
+    await push(view(s, "idle"));
+    expect(container.querySelector(".na-owner")).toBeNull();
+    await push(view(s, "decide", { dispatch: { ...dispatch, status: "needs_user", question: "可以合并吗？" } }));
+    const bar = container.querySelector(".cli-pane-head + .na-owner")!;
+    expect(bar.textContent).toContain("核对导航");
+    expect(bar.textContent).toContain("待你决定");
+    expect(bar.textContent).toContain("可以合并吗？");
+    expect(bar.textContent).not.toMatch(/负责|关联/);
+    await click(button("阿青", bar));
+    await click(button("去回复", bar));
+    expect(onOpenBot.mock.calls).toEqual([[dispatcher.botId], [dispatcher.botId]]);
+    const criteria = button("完成标准", bar)!;
+    expect(criteria.getAttribute("aria-expanded")).toBe("false");
+    await click(criteria);
+    expect(criteria.getAttribute("aria-expanded")).toBe("true");
+    expect([...bar.querySelectorAll("li")].map(item => item.textContent)).toEqual(dispatch.doneWhen);
+    await click(button("取消派活", bar));
+    expect(container.querySelector("dialog")?.textContent).toContain("取消派活「核对导航」？");
+    expect(bodies("bots/dispatches/cancel")).toEqual([]);
+    await push(view(s, "dispatched", { dispatch: { ...dispatch, id: "d2" } }));
+    await click(button("确认", container.querySelector("dialog")!));
+    expect(bodies("bots/dispatches/cancel")).toEqual([{ id: dispatch.id }]);
+    await push(view(s, "idle"));
+    expect(container.querySelector(".na-owner")).toBeNull();
+  });
+
+  it("cancels a dispatch from the row menu and offers nothing else about Bots", async () => {
+    const s = row("派活");
+    await mount({ devices: [device()], sessions: [s] }, s.key, { bots });
+    await act(async () => socket.open());
+    const menu = () => document.querySelector('.na-menu[aria-label="会话操作"]')!;
+    await push(view(s, "dispatched", { dispatch }));
+    await click(container.querySelector(".cli-device .na-more"));
+    expect(menu().textContent).not.toMatch(/负责|关联/);
+    post.mockResolvedValueOnce(new Response('{"error":"取消失败"}', { status: 400 }));
+    await click(button("取消派活", menu()));
+    await click(button("确认", container.querySelector("dialog")!));
+    expect(bodies("bots/dispatches/cancel")).toEqual([{ id: dispatch.id }]);
+    expect(container.querySelector(".cli-banner")?.textContent).toContain("取消失败");
+  });
+
+  it.each(["MacIntel", "Win32"])("cycles through distinct visible rows on %s, respecting folds and IME", async platform => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const [a,b,c,d] = ["甲","乙","丙","丁"].map(row);
+    b.state = "waiting";
+    c.state = "running";
+    await mount({ devices: [device()], sessions: [a,b,c,d] }, b.key);
+    await act(async () => socket.open());
+    await push(view(b, "needs_you"), view(c, "working"));
+    const selected = () => container.querySelector(".cli-pane-title strong")?.textContent;
+    const press = (key: string, extra: KeyboardEventInit = {}, legacyIme = false) => act(async () => {
+      const event = new KeyboardEvent("keydown", { key, altKey: true, metaKey: platform === "MacIntel", ctrlKey: platform !== "MacIntel",
+        bubbles: true, cancelable: true, ...extra });
+      if (legacyIme) Object.defineProperty(event, "keyCode", { value: 229 });
+      window.dispatchEvent(event);
+    });
+    await press("ArrowDown", { isComposing: true });
+    await press("ArrowDown", {}, true);
+    await press("ArrowDown", { altKey: false });
+    expect(selected()).toBe("乙");
+    // the project tree order, newest first, wrapping at the ends
+    await press("ArrowDown");
+    expect(selected()).toBe("丙");
+    await press("ArrowDown");
+    expect(selected()).toBe("丁");
+    await press("ArrowDown");
+    expect(selected()).toBe("甲");
+    await press("ArrowUp");
+    expect(selected()).toBe("丁");
+    // a folded project has no visible rows to step through
+    await click(button("收起alpha"));
+    await press("ArrowUp");
+    expect(selected()).toBe("丁");
+  });
 });
 
 describe("session list", () => {
@@ -236,6 +635,27 @@ describe("session list", () => {
     expect(text()).not.toContain("旧标题");
   });
 
+  it("keeps directory controls in place while connecting, reading and receiving the first session", async () => {
+    fixture.fetchSnapshot.mockReturnValueOnce(new Promise(() => {}));
+    const row = session();
+    await mount({ devices: [], sessions: [] }, row.key, { canViewTimeline: true });
+    const main = container.querySelector(".cli-main")!;
+    const list = container.querySelector(".cli-list")!;
+    const create = list.querySelector(".na-new-session");
+    expect(create).not.toBeNull();
+    expect(list.firstElementChild).toBe(create);
+    expect(create?.nextElementSibling?.classList.contains("na-timeline-entry")).toBe(true);
+    expect(list.querySelector('[role="status"]')?.textContent).toBe("正在连接");
+    expect(main.querySelector(":scope > header")).toBeNull();
+    await act(async () => socket.open());
+    expect(list.querySelector('[role="status"]')?.textContent).toBe("正在读取…");
+    await act(async () => socket.push({ type: "list", devices: [device()], sessions: [row] }));
+    expect(list.firstElementChild).toBe(create);
+    expect(list.querySelector(".cli-empty")).toBeNull();
+    expect(main.querySelector(".cli-pane-head")).not.toBeNull();
+    expect(main.querySelector(":scope > header")).toBeNull();
+  });
+
   it("keeps automatic reconnects out of the conversation header", async () => {
     await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1", { sidebarList: false, onSwitchMode: () => {} });
     await act(async () => socket.open());
@@ -258,16 +678,92 @@ describe("session list", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("switches to NexBot from the mobile directory brand and reopens the directory from the new-session title without losing the draft", async () => {
-    const onSwitchMode = vi.fn();
-    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, onSwitchMode, directoryFooter: "测试账号" });
+  it("restores the ended board and its expanded run after rotating in a session", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia");
+    const lead = session({ title: "主会话" });
+    const now = Date.now();
+    fixture.fetchBoard.mockReset().mockResolvedValue({
+      at: now, dispatches: [], runs: [{
+        id: "ended", leadKey: lead.key, title: "联调", status: "finished",
+        createdAt: now, updatedAt: now, finishedAt: now, tasks: [],
+      }],
+    });
+    const resize = async (wide: boolean) => {
+      match.mockImplementation(query => media(query === "(max-width: 720px)"
+        ? (wide ? "(max-width: 0px)" : "(min-width: 0px)") : query));
+      await mount({ devices: [device()], sessions: [lead] }, undefined, { sidebarList: wide });
+    };
+    try {
+      await resize(false);
+      await click(container.querySelector(".na-tasks-entry"));
+      await click(button("已结束"));
+      await click(container.querySelector(".tb-run-card .tb-row-main"));
+      const scroll = container.querySelector(".tb-scroll");
+      await click(container.querySelector(".tb-run-lead"));
+      await resize(true);
+      expect(container.querySelector(".task-board")?.hasAttribute("hidden")).toBe(true);
+      await resize(false);
+      expect(fixture.fetchBoard).toHaveBeenCalledTimes(1);
+      await click(button("返回任务"));
+      expect(container.querySelector(".tb-scroll")).toBe(scroll);
+      expect(button("已结束")?.getAttribute("aria-selected")).toBe("true");
+      expect(container.querySelector(".tb-run-card")?.getAttribute("data-expanded")).toBe("1");
+    } finally {
+      fixture.fetchBoard.mockReset();
+      match.mockRestore();
+    }
+  });
+
+  it("keeps parallel workers at one level and returns to the lead only for jumps from it", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const now = Date.now();
+      const lead = session({ nativeId: "lead", title: "移动端更新", lastActivityAt: now });
+      const workers = ["实现交互", "检查阅读顺序"].map((title, i) =>
+        session({ nativeId: "member-" + i, engine: "codex", title, cwd: "/work/review-" + i, lastActivityAt: now - i }));
+      await mount({ devices: [device()], sessions: [lead, ...workers] }, undefined, { sidebarList: false });
+      await act(async () => socket.open());
+      await act(async () => socket.push({ type: "cli.team", run: {
+        id: "team", leadKey: lead.key, title: lead.title, status: "active", createdAt: now, updatedAt: now,
+        workers: workers.map((row, i) => ({
+          id: "w" + i, runId: "team", name: "codex-" + i, engine: row.engine, sessionKey: row.key,
+          title: row.title, status: i ? "waiting" : "running", permissions: "readonly", createdAt: now + i, updatedAt: now + i,
+        })),
+      } }));
+      const levels = () => [...container.querySelectorAll(".cli-list .cli-row")].map(row => row.getAttribute("data-level"));
+      expect(levels()).toEqual(["0", "1", "1"]);
+      await click(container.querySelector(".na-child-count"));
+      expect(levels()).toEqual(["0"]);
+      expect(container.querySelector(".na-row-sub")?.textContent).toContain("1 项待处理");
+      await click(container.querySelector(".na-child-count"));
+      await click(container.querySelector(".cli-row[data-parent] .cli-row-main"));
+      await flush();
+      expect(container.querySelectorAll("button.na-assignment")).toHaveLength(2);
+      await click(container.querySelectorAll("button.na-assignment")[1]);
+      expect(container.querySelector(".na-worker-back")?.textContent).toContain(lead.title);
+      await click(button("返回主会话"));
+      expect(container.querySelector(".cli-pane-title")?.textContent).toContain(lead.title);
+      await click(button("返回会话列表"));
+      await click(container.querySelector(".cli-row[data-worker] .cli-row-main"));
+      expect(button("返回主会话")).toBeNull();
+      await click(button("返回会话列表"));
+      expect(container.querySelector(".cli-app")?.getAttribute("data-mobile")).toBe("list");
+    } finally {
+      match.mockRestore();
+    }
+  });
+
+  it("shows static mobile directory brand with bottom footer and reopens the directory from the new-session title without losing the draft", async () => {
+    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, directoryFooter: "底部导航" });
     await act(async () => socket.open());
     const app = container.querySelector(".cli-app")!;
-    const brand = () => container.querySelector(".na-workspace-status button");
+    const brand = () => container.querySelector(".na-workspace-status .na-directory-brand");
     expect(brand()?.textContent).toBe("NexAgent");
-    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
-    await click(brand());
-    expect(onSwitchMode).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".na-workspace-status button")).toBeNull();
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("底部导航");
 
     await click(button("新建会话"));
     expect(app.getAttribute("data-mobile")).toBe("pane");
@@ -281,34 +777,13 @@ describe("session list", () => {
     });
     await click(header.querySelector('button[aria-label="打开会话目录"]'));
     expect(app.getAttribute("data-mobile")).toBe("list");
-    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("测试账号");
+    expect(app.querySelector(".na-directory-footer")?.textContent).toBe("底部导航");
     expect(brand()?.textContent).toBe("NexAgent");
-    expect(onSwitchMode).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".cli-side .na-new-session")?.textContent).toBe("新建会话");
     await click(button("新建会话"));
     expect(app.getAttribute("data-mobile")).toBe("pane");
     expect(container.querySelector("[data-testid=cli-new-session] textarea")).toBe(draft);
     expect(draft.value).toBe("保留新会话草稿");
-  });
-
-  it("folds the pinned 进行中 section to its heading and remembers it", async () => {
-    await mount({ devices: [device()], sessions: [session({ nativeId: "r1", title: "在跑", state: "running" }), session({ nativeId: "w1", title: "等我", state: "waiting" })] });
-    const head = () => container.querySelector<HTMLButtonElement>(".na-active .na-section-head")!;
-    const pinned = () => [...container.querySelectorAll(".na-active .cli-row-title")].map((entry) => entry.textContent);
-    expect(pinned()).toEqual(["在跑", "等我"]);
-    await click(head());
-    expect(head().getAttribute("aria-expanded")).toBe("false");
-    expect(pinned()).toEqual([]);
-    // folded, it still counts them and says one waits
-    expect(head().textContent).toContain("2");
-    expect(head().querySelector(".na-dot[data-tone=waiting]")).toBeTruthy();
-    expect(localStorage.getItem("nexagent.activeFolded")).toBe("1");
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await mount({ devices: [device()], sessions: [session({ nativeId: "r1", title: "在跑", state: "running" })] });
-    expect(head().getAttribute("aria-expanded")).toBe("false");
-    await click(head());
-    expect(pinned()).toEqual(["在跑"]);
   });
 
   it("groups sessions by computer and project, identifies each harness and surfaces actionable states", async () => {
@@ -321,11 +796,10 @@ describe("session list", () => {
       ],
     });
     const devices = [...container.querySelectorAll(".cli-device")];
-    expect(devices.map((entry) => entry.querySelector("strong")?.textContent)).toEqual(["办公室电脑", "笔记本"]);
+    expect([...container.querySelectorAll(".na-device-pills button span")].map((entry) => entry.textContent)).toEqual(["全部", "办公室电脑", "笔记本"]);
     expect([...devices[0].querySelectorAll(".na-engine")].map((entry) => entry.getAttribute("title"))).toEqual(["Codex · 运行中", "Claude Code · 等你处理"]);
-    // the two live sessions are pinned above the computers
-    expect([...container.querySelectorAll(".na-active .cli-row-title")].map((entry) => entry.textContent)).toEqual(["写测试", "修复登录"]);
-    expect([...container.querySelectorAll(".na-active .na-engine")].map((entry) => entry.getAttribute("data-tone"))).toEqual(["running", "waiting"]);
+    // live sessions stay in their projects; nothing is pinned above the computers
+    expect(container.querySelector(".na-active")).toBeNull();
     expect([...devices[0].querySelectorAll(".na-folder strong")].map((entry) => entry.textContent)).toEqual(["beta", "alpha"]);
     expect(devices[0].querySelector(".na-project > .na-branch > .na-node .cli-row-title")?.textContent).toBe("写测试");
     expect(devices[0].querySelector("[data-group]")).toBeNull();
@@ -360,6 +834,78 @@ describe("session list", () => {
     });
     expect(text()).toContain("新任务");
     expect(text()).not.toContain("修复登录");
+  });
+
+  it("warns about workers, does nothing on cancel, then removes only the sessions confirmed by Core", async () => {
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
+    const lead = session({ title: "主会话", lastActivityAt: Date.now() });
+    const worker = session({ nativeId: "worker", title: "协作子会话", lastActivityAt: Date.now() });
+    const other = session({ nativeId: "other", title: "独立会话", lastActivityAt: Date.now() });
+    await mount({ devices: [capable], sessions: [lead, worker, other] }, worker.key);
+    const open = async () => {
+      await click(button("主会话的操作"));
+      await click(button("删除会话", document));
+      return document.querySelector(".na-dialog")!;
+    };
+    const dialog = await open();
+    expect(dialog.textContent).toContain("通过协作创建的子会话");
+    await click(button("关闭", dialog));
+    expect(fixture.deleteWorkbenchSession).not.toHaveBeenCalled();
+    expect(button("协作子会话的操作")).not.toBeNull();
+    fixture.deleteWorkbenchSession.mockResolvedValue({ deletedKeys: [worker.key, lead.key] });
+    fixture.fetchSnapshot.mockImplementation(() => new Promise(() => {}));
+    await click(button("删除会话", await open()));
+    await flush();
+    expect(fixture.deleteWorkbenchSession).toHaveBeenCalledTimes(1);
+    expect(button("主会话的操作")).toBeNull();
+    expect(button("协作子会话的操作")).toBeNull();
+    expect(button("独立会话的操作")).not.toBeNull();
+  });
+
+  it("dismisses deletion immediately, ignores stale list pushes and keeps a newly selected session", async () => {
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
+    const first = session({ title: "待删除", lastActivityAt: Date.now() });
+    const other = session({ nativeId: "other", title: "保留会话", lastActivityAt: Date.now() });
+    let complete!: () => void;
+    fixture.deleteWorkbenchSession.mockImplementation(() => new Promise(resolve => { complete = () => resolve({}); }));
+    await mount({ devices: [capable], sessions: [first, other] }, first.key);
+    await act(async () => { socket.open(); });
+    await click(button("待删除的操作"));
+    await click(button("删除会话", document));
+    await click(button("删除会话", document.querySelector(".na-dialog")!));
+    expect(document.querySelector(".na-dialog")).toBeNull();
+    expect(button("待删除的操作")).toBeNull();
+    await act(async () => { socket.push({ type: "list.delta", upserts: [first], removes: [] }); });
+    expect(button("待删除的操作")).toBeNull();
+    const next = () => container.querySelector('.cli-row-main[title="保留会话"]');
+    await click(next());
+    fixture.fetchSnapshot.mockResolvedValue({ devices: [capable], sessions: [other], teams: [] });
+    await act(async () => { complete(); });
+    expect(next()?.getAttribute("aria-current")).toBe("true");
+    expect(fixture.deleteWorkbenchSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a rejected archive without closing another confirmation", async () => {
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["sessionManage"] } });
+    const first = session({ title: "待归档", lastActivityAt: Date.now() });
+    const other = session({ nativeId: "other", title: "另一条", lastActivityAt: Date.now() });
+    let fail!: () => void;
+    fixture.archiveWorkbenchSession.mockImplementation(() => new Promise((_, reject) => {
+      fail = () => reject(new CliApiError("offline", "device_offline", 502));
+    }));
+    await mount({ devices: [capable], sessions: [first, other] });
+    await click(button("待归档的操作"));
+    await click(button("归档会话", document));
+    await click(button("归档会话", document.querySelector(".na-dialog")!));
+    expect(document.querySelector(".na-dialog")).toBeNull();
+    expect(button("待归档的操作")).toBeNull();
+    await click(button("另一条的操作"));
+    await click(button("删除会话", document));
+    await act(async () => { fail(); });
+    expect(button("待归档的操作")).not.toBeNull();
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("电脑离线");
+    expect(document.querySelector(".na-dialog")?.textContent).toContain("另一条");
+    expect(fixture.deleteWorkbenchSession).not.toHaveBeenCalled();
   });
 
   it("archives a session that has no workbench row yet, by its key", async () => {
@@ -572,8 +1118,10 @@ describe("session pane", () => {
     expect(JSON.parse(localStorage.getItem("nexagent.launch.dev1:claude:s9")!)).toEqual({ model: "opus", effort: "medium" });
   });
 
-  it("switches a Claude running in a NexBot terminal with /model and /effort before the message", async () => {
-    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+  it("binds the Claude settings and message to one send and records only acknowledged settings", async () => {
+    fixture.sendMessage.mockResolvedValue({ status: "sent" });
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["claudeSettings"] } });
+    await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
     await pickModel("Sonnet");
     const input = container.querySelector("textarea")!;
     await act(async () => {
@@ -582,7 +1130,33 @@ describe("session pane", () => {
     });
     await click(container.querySelector('button[aria-label="发送"]'));
     await flush();
-    expect(fixture.sendMessage.mock.calls.map((call) => call[1])).toEqual(["/model sonnet", "/effort high", "下一步"]);
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:s1", "下一步", expect.objectContaining({ claudeSettings: { model: "sonnet", effort: "high" } }));
+    expect(JSON.parse(localStorage.getItem("nexagent.applied.dev1:claude:s1")!)).toEqual({ model: "sonnet", effort: "high" });
+  });
+
+  it("shows new weekly quota in the composer and open context panel after ten minutes without request cards", async () => {
+    const start = Date.parse("2026-12-02T06:00:00Z");
+    vi.useFakeTimers({ now: start, toFake: ["Date"] });
+    try {
+      let deliver!: (data: CliStatsQuotasResponse) => void;
+      fixture.fetchStatsQuotas.mockReturnValueOnce(new Promise<CliStatsQuotasResponse>(resolve => { deliver = resolve; }));
+      const row = session({ engine: "codex", context: { used: 5000, window: 100000 } });
+      await mount({ devices: [device()], sessions: [row] }, row.key);
+      await click(button("上下文用量"));
+      expect(container.querySelector(".na-ctx-quota-box")).toBeNull();
+      vi.setSystemTime(start + 10 * 60_000);
+      await act(async () => deliver({ configured: true, devices: [{
+        deviceId: row.deviceId, installationId: "local", osType: "windows",
+        agents: [{
+          harnessId: "codex", status: "ready", observedAt: new Date().toISOString(),
+          windows: [{ label: "weekly", windowMinutes: 10080, usedPercent: 37, pace: "ok" }],
+        }],
+      }] }));
+      expect(container.querySelector(".na-tel-quota")?.textContent).toContain("63%");
+      expect(container.querySelector(".na-ctx-qbar-label")?.textContent).toBe("周额度");
+      expect(container.querySelector(".na-ctx-qbar-val")?.textContent).toContain("剩余 63%");
+    } finally { vi.useRealTimers(); }
   });
 
   it("shows how full the context is as a ring, with the numbers when opened", async () => {
@@ -631,6 +1205,19 @@ describe("session pane", () => {
     expect(transcript().textContent).not.toContain("/compact");
   });
 
+  it("keeps manual compact retry available without queueing the next idle send", async () => {
+    const row = session({ state: "idle" });
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
+    const failed = queueEntry({ id: "compact", seq: 0, command: "compact", text: "/compact", status: "failed", errorCode: "busy" });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ sessionKey: row.key, entries: [failed], paused: false }));
+    await mount({ devices: [computer], sessions: [row] }, row.key);
+    expect(button("重试", container.querySelector(".na-compact-status")!)).not.toBeNull();
+    await typeText(container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!, "继续");
+    await click(button("发送"));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "继续", expect.objectContaining({ delivery: "send" }));
+    expect(fixture.compactSession).not.toHaveBeenCalled();
+  });
+
   it("retries a failed compact by version and dismisses an uncertain result without resending it", async () => {
     const computer = device({ cliAgents: { ...device().cliAgents!, features: ["compact"] } });
     const failed = queueEntry({ id: "compact", command: "compact", text: "/compact focus", status: "failed", version: 3 });
@@ -664,7 +1251,7 @@ describe("session pane", () => {
         { id: "auto/claude-opus-5-5[1m]", label: "Claude Opus 5.5 · routing group", description: "via gateway", efforts: ["low", "medium", "high"] },
       ],
     });
-    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models"] } });
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "claudeSettings"] } });
     await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
     expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "claude");
     await click(container.querySelector('button[aria-label="模型设置"]'));
@@ -681,7 +1268,8 @@ describe("session pane", () => {
     });
     await click(container.querySelector('button[aria-label="发送"]'));
     await flush();
-    expect(fixture.sendMessage.mock.calls.map((call) => call[1])).toEqual(["/model auto/claude-opus-5-5[1m]", "/effort high", "继续"]);
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:s1", "继续", expect.objectContaining({ claudeSettings: { model: "auto/claude-opus-5-5[1m]", effort: "high" } }));
   });
 
   it("groups ZCode models by plan and API provider with a top switcher and disambiguates duplicate names", async () => {
@@ -814,7 +1402,7 @@ describe("session pane", () => {
   it("offers the design's composer controls outside the review fixture", async () => {
     await mount({ devices: [device()], sessions: [session({ state: "running", model: "claude-opus" })] }, "dev1:claude:s1");
     const box = container.querySelector("[data-testid=cli-composer]")!;
-    expect(box.querySelector("textarea")?.getAttribute("placeholder")).toBe("发消息，或输入 / 使用技能");
+    expect(box.querySelector("textarea")?.getAttribute("placeholder")).toBe("发消息，或输入 / 选择命令和技能");
     expect(box.querySelector('button[aria-label="添加"]')).not.toBeNull();
     expect(box.querySelector('button[aria-label="上下文用量"]')).not.toBeNull();
     expect(box.querySelector('button[aria-label="模型设置"]')?.querySelector('span')?.textContent).toBe("claude-opus");
@@ -843,7 +1431,7 @@ describe("session pane", () => {
     fixture.steerQueued.mockResolvedValue({ entry: queueEntry({ status: "sent" }) });
     await mount({ devices: [computer], sessions: [row] }, row.key);
     expect(queueRows()).toHaveLength(1);
-    expect(button("编辑排队消息", queueRows()[0])).not.toBeNull();
+    expect(button("更多操作", queueRows()[0])).not.toBeNull();
     const steer = button("引导", queueRows()[0]);
     expect(!!steer).toBe(canSteer);
     if (canSteer) {
@@ -852,7 +1440,7 @@ describe("session pane", () => {
     }
   });
 
-  it("edits and withdraws the failed transcript entry by id/version without changing the composer draft", async () => {
+  it("edits and withdraws the failed queued entry in the tray by id/version without changing the composer draft", async () => {
     const original = queueEntry({ id: "failed", status: "failed", version: 4 });
     const claimed = queueEntry({ id: "claimed", text: "投递另一条", status: "claimed", seq: 2 });
     let snapshot = snapshotQueue({ entries: [original, claimed] });
@@ -862,17 +1450,17 @@ describe("session pane", () => {
     await typeText(composerDraft, "下一条草稿");
     expect(queueRows()).toHaveLength(2);
     expect(queueRows().find(row => row.textContent?.includes(claimed.text))?.textContent).toContain("投递中");
-    await click(button("编辑排队消息", transcript()));
-    const editor = transcript().querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑排队消息"]')!;
+    await click(button("更多操作", queueTray()!));
+    await click(button("编辑消息", document.body));
+    const editor = queueTray()!.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑排队消息"]')!;
     expect(editor.value).toBe(original.text);
     await typeText(editor, "重新发送的内容");
     const updated = { ...original, text: "重新发送的内容", version: 5 };
     snapshot = { ...snapshot, entries: [updated, claimed] };
-    await click(button("保存修改", transcript()));
+    await click(button("保存修改", queueTray()!));
     expect(fixture.editQueued).toHaveBeenCalledWith(original.id, 4, updated.text);
-    await click(button("编辑排队消息", transcript()));
     snapshot = { ...snapshot, entries: [claimed] };
-    await click(button("撤销排队", transcript()));
+    await click(button("撤销排队", queueTray()!));
     expect(fixture.withdrawQueued).toHaveBeenCalledWith(original.id, 5);
     expect(queueRows()).toHaveLength(1);
     expect(queueRows()[0].textContent).toContain(claimed.text);
@@ -881,15 +1469,15 @@ describe("session pane", () => {
     await typeText(composerDraft, "");
   });
 
-  it("offers resume in the transcript only while a paused queue has outstanding messages", async () => {
+  it("offers resume in the queue tray only while a paused queue has outstanding messages", async () => {
     const stoppedQueue = snapshotQueue({ paused: true, pauseReason: "stopped" });
     fixture.fetchQueue.mockResolvedValue(stoppedQueue);
     await mount({ devices: [device()], sessions: [session()] }, stoppedQueue.sessionKey);
     await act(async () => socket.open());
-    expect(transcript().textContent).toContain("队列已暂停");
-    expect(transcript().textContent).toContain("已停止");
+    expect(queueTray()?.textContent).toContain("队列已暂停");
+    expect(queueTray()?.textContent).toContain("已停止");
     expect(button("继续队列", container.querySelector("[data-testid=cli-composer]")!)).toBeNull();
-    await click(button("继续队列", transcript()));
+    await click(button("继续队列", queueTray()!));
     expect(fixture.resumeQueue).toHaveBeenCalledWith(stoppedQueue.sessionKey);
     await act(async () => socket.push({ type: "queue", queue: { ...stoppedQueue, entries: [] } }));
     expect(text()).not.toContain("队列已暂停");
@@ -923,35 +1511,66 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-working]")).toBeNull();
   });
 
-  it("offers edit-and-resend only for a fresh message nothing answered", async () => {
+  const regenerationDevice = () => device({ cliAgents: { ...device().cliAgents!, features: ["conversation", "regenerate"] } });
+  it("only exposes actions on the selected prompt and permits regeneration during partial output", async () => {
     const now = Date.now();
     fixture.fetchItems.mockResolvedValue({ more: false, items: [
-      { kind: "user", id: "u2", ts: now - 60_000, text: "太久了" },
-      { kind: "user", id: "u1", ts: now - 5_000, text: "已经答过" },
-      { kind: "assistant", id: "a1", ts: now - 4_000, text: "好的" },
-      { kind: "user", id: "u3", ts: now - 2_000, text: "刚发的" },
+      userItem("u1", now - 90_000, "已经答过"), assistantItem("a1", now - 89_000),
+      userItem("u2", now - 80_000, "还在回复"), assistantItem("a2", now, "部分输出"),
     ] });
-    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+    await mount({ devices: [regenerationDevice()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
     await flush();
     const users = [...container.querySelectorAll("[data-testid=cli-user]")];
-    expect(users.map((user) => [user.querySelector(".cli-bubble")?.textContent, !!user.querySelector(".na-edit-resend")]))
-      .toEqual([["太久了", false], ["已经答过", false], ["刚发的", true]]);
-    // no "你 · time" line over the user's own messages
-    expect(container.querySelector(".na-byline.is-user")).toBeNull();
+    expect(container.querySelector(".na-sent-actions")).toBeNull();
+    await click(users[0].querySelector(".cli-bubble")!);
+    expect(users[0].querySelectorAll(".na-sent-actions button")).toHaveLength(1);
+    await click(users[1].querySelector(".cli-bubble")!);
+    expect(users[0].querySelector(".na-sent-actions")).toBeNull();
+    expect(users[1].querySelectorAll(".na-sent-actions button")).toHaveLength(2);
+    await click(container.querySelector(".cli-transcript")!);
+    expect(container.querySelector(".na-sent-actions")).toBeNull();
   });
 
-  it("edit-and-resend takes the message out of the conversation and back into the box", async () => {
-    const now = Date.now();
-    fixture.fetchItems.mockResolvedValue({ more: false, items: [{ kind: "user", id: "u1", ts: now - 2_000, text: "做个贪吃蛇" }] });
-    await mount({ devices: [device()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+  it("only submits on confirmation and leaves the composer draft intact", async () => {
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [userItem("u1", Date.now(), "原来的问题")] });
+    fixture.sendMessage.mockResolvedValue({ status: "sent" });
+    await mount({ devices: [regenerationDevice()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
     await flush();
-    await click(container.querySelector(".na-edit-resend")!);
-    expect(container.querySelector("[data-testid=cli-user]")).toBeNull();
-    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("做个贪吃蛇");
-    expect(container.querySelector(".na-revising")).toBeNull();
-    // clearing the box drops the edit: the message is back in place
-    await typeText(container.querySelector("textarea")!, "");
-    expect(container.querySelector("[data-testid=cli-user] .cli-bubble")?.textContent).toBe("做个贪吃蛇");
+    const draft = container.querySelector("textarea")!;
+    await typeText(draft, "下一条消息");
+    const edit = async () => {
+      await click(container.querySelector("[data-testid=cli-user] .cli-bubble")!);
+      await click(container.querySelector('[aria-label="编辑并重新生成"]')!);
+    };
+    await edit();
+    expect(container.querySelector<HTMLTextAreaElement>(".na-regenerate textarea")?.value).toBe("原来的问题");
+    await click(container.querySelector('.na-regenerate button[type="button"]')!);
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
+    expect(fixture.interruptSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[data-testid=cli-user] .cli-bubble")?.textContent).toBe("原来的问题");
+    await edit();
+    await typeText(container.querySelector(".na-regenerate textarea")!, "修改后的问题");
+    await click(container.querySelector('.na-regenerate button[type="submit"]')!);
+    expect(fixture.sendMessage).toHaveBeenCalledExactlyOnceWith("dev1:claude:s1", "修改后的问题", expect.objectContaining({ revisesMessageId: "u1", delivery: "send" }));
+    expect(fixture.interruptSession).not.toHaveBeenCalled();
+    expect(draft.value).toBe("下一条消息");
+  });
+
+  it("keeps the draft and reuses the request id when delivery is held", async () => {
+    fixture.fetchItems.mockResolvedValue({ more: false, items: [userItem("u1", Date.now(), "原问题")] });
+    fixture.sendMessage.mockResolvedValue({ status: "sent", delivery: "unconfirmed", held: true });
+    await mount({ devices: [regenerationDevice()], sessions: [session({ state: "running" })] }, "dev1:claude:s1");
+    await flush();
+    await click(container.querySelector("[data-testid=cli-user] .cli-bubble")!);
+    await click(container.querySelector('[aria-label="编辑并重新生成"]')!);
+    await typeText(container.querySelector(".na-regenerate textarea")!, "保留修改");
+    const confirm = () => click(container.querySelector('.na-regenerate button[type="submit"]')!);
+    await confirm();
+    expect(container.querySelector(".na-regenerate [role=status]")?.textContent).toContain("尚未收下");
+    expect(container.querySelector<HTMLTextAreaElement>(".na-regenerate textarea")?.value).toBe("保留修改");
+    expect(container.querySelector('[aria-label="复制草稿"]')).toBeTruthy();
+    await confirm();
+    expect(fixture.sendMessage.mock.calls[1]?.[2].requestId).toBe(fixture.sendMessage.mock.calls[0][2].requestId);
   });
 
   it("keeps model call errors in the conversation without opening a dialog", async () => {
@@ -984,6 +1603,142 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-working]")?.textContent).not.toContain("已送达");
   });
 
+  it.each(["zcode", undefined] as const)("uses the green plush working indicator for %s", async engine => {
+    await act(async () => { root.render(createElement(WorkingRow, { engine, label: "正在思考", byline: false })); });
+    const indicator = container.querySelector('[data-testid="cli-working"] [role="status"]');
+    expect(indicator?.getAttribute("aria-label")).toBe("正在思考");
+    expect(indicator?.querySelector(".plush-body > img")?.getAttribute("src")).toBe("/companions/plush/green.webp");
+    expect(indicator?.querySelector(".plush-gaze img")?.getAttribute("src")).toBe("/companions/plush/green-eyes.webp");
+    expect(indicator?.querySelector(".companion-badge")).toBeNull();
+  });
+
+  it.each(["session-first", "projection-first"])("keeps the same Claude animation from send through projected progress (%s)", async order => {
+    const row = session(), key = row.key;
+    const page = { view: "conversation", epoch: 1, more: false };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [] });
+    await mount({ devices: [regenerationDevice()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "查一下");
+    await click(container.querySelector('button[type="submit"]'));
+    const indicator = () => transcript().querySelector('.na-working-dots[data-kind="claude-ember"]');
+    const original = indicator();
+    expect(original).not.toBeNull();
+    const turnId = "u1", startedAt = Date.now();
+    const prompt = { ...userItem(turnId, startedAt, "查一下"), turnId };
+    const info = { startedAt, hasDetails: false, revision: "r1" };
+    const push = (state: string, ...extra: unknown[]) => act(async () => socket.push({ type: "items", key, ...page,
+      items: [{ ...prompt, turnInfo: { ...info, state } }, ...extra] }));
+    await push("ended"); // The transcript already contains the prompt, but discovery still says idle.
+    expect(transcript().querySelector("[data-testid=cli-user-echo]")).toBeNull();
+    expect(indicator()).toBe(original);
+    const running = () => act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, state: "running" }], removes: [] }));
+    const live = () => push("running");
+    for (const update of order === "session-first" ? [running, live] : [live, running]) {
+      await update();
+      expect(indicator()).toBe(original);
+    }
+    const reply = { ...assistantItem("a1", startedAt + 1, "我先看看"), turnId };
+    await push("running", reply);
+    expect(indicator()).toBe(original);
+    await push("ended", { ...reply, replyPhase: "final" });
+    expect(indicator()).toBeNull();
+  });
+
+  it.each(["ended", "aborted", "failed"])("does not restart the indicator on a late send receipt after a turn %s", async state => {
+    const row = session(), key = row.key;
+    const page = { view: "conversation", epoch: 1, more: false };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [] });
+    let finish!: () => void;
+    fixture.sendMessage.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: "sent" }); }));
+    await mount({ devices: [regenerationDevice()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "继续");
+    await click(container.querySelector('button[type="submit"]'));
+    const startedAt = Date.now();
+    const push = (phase: string) => act(async () => socket.push({ type: "items", key, ...page, items: [{
+      ...userItem("u1", startedAt, "继续"), turnId: "u1", turnInfo: { state: phase, startedAt, hasDetails: false, revision: "r1" },
+    }] }));
+    if (state === "ended") await push("running");
+    await push(state);
+    expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+    await act(async () => finish());
+    expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+  });
+
+  it.each(["final", "native-end", "aborted", "failed"])("keeps one Codex animation through early reasoning and delayed session updates until %s", async end => {
+    const row = session({ engine: "codex" }), key = row.key;
+    const page = { view: "conversation", epoch: 1, more: false };
+    const startedAt = Date.now(), turnId = "current:started";
+    const previous = { ...userItem("prior", startedAt - 20000, "上一轮"), turnId: "previous", turnInfo: {
+      state: "ended", startedAt: startedAt - 20000, endedAt: startedAt - 10000, hasDetails: true, revision: "r0",
+    } };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [previous] });
+    await mount({ devices: [regenerationDevice()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "核对一下");
+    await click(container.querySelector('button[type="submit"]'));
+    const indicator = () => transcript().querySelector('.na-working-dots[data-kind="codex-step"]');
+    const footers = () => transcript().querySelectorAll('.na-reply-actions button[aria-label="执行详情"]');
+    const original = indicator();
+    expect(original).not.toBeNull();
+    const continuous = () => {
+      expect(indicator()).toBe(original);
+      expect(original?.getAttribute("aria-label")).toBe("输出中");
+      expect(footers()).toHaveLength(1); // Only the previous turn has finished.
+    };
+    continuous();
+    const prompt = { ...userItem("u", startedAt, "核对一下"), turnId };
+    const info = { state: "ended", startedAt, endedAt: startedAt + 5000, hasDetails: true, revision: "r1" };
+    const push = (items: unknown[], removeIds?: string[]) => act(async () => {
+      socket.push({ type: "items", key, ...page, items, ...(removeIds && { removeIds }) });
+    });
+    // An older executor can first send an empty placeholder, then only the prompt and details.
+    await push([{ id: turnId, turnId, ts: startedAt, kind: "turn", phase: "ended", turnInfo: { ...info, hasDetails: false } }]);
+    continuous();
+    await push([{ ...prompt, turnInfo: info }], [turnId]);
+    continuous();
+    const live = { ...info, state: "running", endedAt: undefined, nativeComplete: false };
+    await push([{ ...prompt, turnInfo: live }]);
+    continuous();
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, state: "running" }], removes: [] }));
+    continuous();
+    await push([{ ...prompt, turnInfo: { ...info, nativeComplete: false } }]);
+    continuous();
+    if (end === "final") {
+      await push([{ ...prompt, turnInfo: live }, { ...assistantItem("a", startedAt + 6000, "已核对"), turnId, replyPhase: "final" }]);
+      expect(transcript().textContent).toContain("已核对");
+    } else {
+      await push([{ ...prompt, turnInfo: { ...info, state: end === "native-end" ? "ended" : end, nativeComplete: end === "native-end" } }]);
+      expect(footers()).toHaveLength(2);
+    }
+    expect(indicator()).toBeNull();
+  });
+
+  it("keeps the previous turn's collapsed streaming prose hidden when sending flips session state to running before the new prompt lands", async () => {
+    const row = session({ state: "idle" }), key = row.key;
+    const now = Date.now();
+    fixture.fetchItems.mockResolvedValue({
+      items: [
+        userItem("u1", now - 20_000, "第一轮"),
+        assistantItem("a1", now - 15_000, "之前的流式中间输出"),
+        toolItem("t1", now - 14_000, "ok"),
+        assistantItem("a2", now - 10_000, "第一轮最终结论"),
+      ],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    expect(transcript().textContent).toContain("第一轮最终结论");
+    expect(transcript().textContent).not.toContain("之前的流式中间输出");
+
+    await typeText(container.querySelector("textarea")!, "第二轮问题");
+    await click(container.querySelector('button[type="submit"]'));
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, state: "running" }], removes: [] }));
+    expect(transcript().textContent).toContain("第一轮最终结论");
+    expect(transcript().textContent).toContain("第二轮问题");
+    expect(transcript().textContent).not.toContain("之前的流式中间输出");
+  });
+
   it.each(["terminal", "desktop"] as const)("shows Codex working dots from send through the receipt (%s)", async (surface) => {
     const row = surface === "terminal" ? session({ engine: "codex" })
       : session({ engine: "codex", liveIn: "desktop", terminal: undefined, sendVia: "daemon" });
@@ -1007,6 +1762,34 @@ describe("session pane", () => {
     expect(dots()).not.toBeNull();
     await act(async () => socket.push({ type: "items", key: row.key, items: [assistantItem("reply", Date.now(), "done")] }));
     expect(dots()).toBeNull();
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces Codex output dots with an unselected startup choice and submits only on confirmation", async () => {
+    const row = session({ engine: "codex" });
+    fixture.sendMessage.mockResolvedValueOnce({ status: "sent", delivery: "unconfirmed", nativeQueued: true });
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    await typeText(container.querySelector("textarea")!, "hello");
+    await click(container.querySelector('button[type="submit"]'));
+    expect(transcript().querySelector("[data-testid=cli-working]")).not.toBeNull();
+    const question = "Hooks need review\n5 hooks are new or changed.\nHooks can run outside the sandbox after you trust them.";
+    const labels = ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"];
+    const request = questionRequest({ key: row.key, tool: "TerminalPrompt", summary: "Hooks need review",
+      questions: [{ header: "Codex", question, options: labels.map(label => ({ label })), multiSelect: false, allowOther: false }],
+    });
+    await act(async () => socket.push({ type: "requests", key: row.key, requests: [request] }));
+    const card = container.querySelector("section.cli-pane .cli-request")!;
+    expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+    expect(card.textContent).toContain("outside the sandbox");
+    const inputs = card.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    expect(inputs).toHaveLength(3);
+    expect(card.querySelector("input:checked")).toBeNull();
+    expect(button("提交", card)?.disabled).toBe(true);
+    await click(inputs[2]!);
+    expect(fixture.answerRequest).not.toHaveBeenCalled();
+    await click(button("提交", card));
+    expect(fixture.answerRequest).toHaveBeenCalledWith(request.id, "allow", { [question]: labels[2] }, undefined);
     expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
   });
 
@@ -1058,7 +1841,9 @@ describe("session pane", () => {
     expect(first.open).toBe(true);
     expect(first.textContent).toContain("完成");
     expect(details.querySelectorAll("details")).toHaveLength(2);
-    expect(transcript().querySelector(".na-working-preview")?.textContent).toBe("变更已确认");
+    // Live legacy segments now stay inline. Do not duplicate them in the activity preview.
+    expect(transcript().textContent?.match(/变更已确认/g)).toHaveLength(1);
+    expect(transcript().querySelector(".na-working-preview")).toBeNull();
     expect(transcript().querySelector("details")).toBeNull();
     expect(fixture.fetchTurnDetails).not.toHaveBeenCalled();
   });
@@ -1135,6 +1920,30 @@ describe("session pane", () => {
     expect(transcript().querySelector(".na-working-preview")?.textContent).toBe("发现一处问题");
   });
 
+  it("keeps the guided stream in place when Core replaces it with a short preview", async () => {
+    const row = session({ state: "running" });
+    const key = row.key, turnId = "t";
+    const page = { view: "conversation", epoch: 1, more: false };
+    const info = { state: "running", startedAt: 1, hasDetails: false, revision: "r1", provisionalId: "a" };
+    const user = { ...userItem("u", 1), turnId, turnInfo: info };
+    const reply = { ...assistantItem("a", 2, "第一行\n第二行\n第三行\n第四行"), turnId };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [user, reply] });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue());
+    fixture.steerQueued.mockResolvedValue({ entry: queueEntry({ status: "sent" }) });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    const node = transcript().querySelector("[data-testid=cli-assistant]");
+    await click(button("引导", queueRows()[0]));
+    await act(async () => socket.push({ type: "items", key, ...page, removeIds: ["a"], items: [
+      { ...user, turnInfo: { ...info, revision: "r2", provisionalId: undefined, hasDetails: true, preview: "第一行" } },
+      { ...userItem("echo", Date.now(), "稍后"), turnId },
+    ] }));
+    expect(transcript().querySelector("[data-testid=cli-assistant]")).toBe(node);
+    expect(node?.textContent).toContain("第四行");
+    expect(transcript().querySelector(".na-working-preview")).toBeNull();
+    expect(transcript().textContent?.split("稍后")).toHaveLength(2);
+  });
+
   it("coalesces detail refreshes only while the turn is open and aborts a stale read on mobile back", async () => {
     const row = session({ state: "running" });
     const key = row.key;
@@ -1184,9 +1993,64 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-composer-note]")?.textContent).toBe("已发送，未确认");
   });
 
-  it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one transcript bubble (%s)", async (order) => {
+  it.each(["idle", "running"] as const)("shows local images during a slow upload and keeps one copy through dispatch (%s)", async state => {
+    const row = session({ state, nativeId: `images-${state}` });
+    const images = ["one.png", "two.png"].map(name => new File([name], name, { type: "image/png" }));
+    const paths = images.map((_, i) => `/api/cli-agents/images/12345678-0000-4000-8000-00000000000${i}`);
+    const finish: Array<() => void> = [];
+    fixture.uploadAttachment.mockReset().mockImplementation((_key: string, file: File) => new Promise(resolve => {
+      const index = images.indexOf(file);
+      finish[index] = () => {
+        rememberSentPreview(localCacheScope(), paths[index], file);
+        resolve({ path: paths[index] });
+      };
+    }));
+    let acknowledge!: () => void;
+    fixture.sendMessage.mockImplementationOnce(() => new Promise(resolve => { acknowledge = () => resolve({}); }));
+    const local = vi.spyOn(URL, "createObjectURL").mockImplementation(file => `blob:fixture-${images.indexOf(file as File)}`);
+    authorizeLocalCache({ cursor: 1, coreId: "core", bootId: "boot", privacyEpoch: 3 }, "image-owner");
+    try {
+      await mount({ devices: [device()], sessions: [row] }, row.key);
+      const composer = container.querySelector<HTMLElement>("[data-testid=cli-composer]")!;
+      const box = composer.querySelector("textarea")!;
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: { files: images, items: [] } });
+      await act(async () => { box.dispatchEvent(paste); });
+      await typeText(box, "看这两张图");
+      await click(button("发送", composer));
+      const expectImages = () => {
+        expect([...transcript().querySelectorAll(".message-media img")].map(img => img.getAttribute("src"))).toEqual(["blob:fixture-0", "blob:fixture-1"]);
+        expect(transcript().textContent).toContain("看这两张图");
+        expect(transcript().textContent).not.toMatch(/正在上传|\/api\/cli-agents\/images\//);
+        expect(transcript().querySelector(".message-image-loading")).toBeNull();
+      };
+      expectImages();
+      await act(async () => finish[1]());
+      expectImages();
+      expect(fixture.sendMessage).not.toHaveBeenCalled();
+      await act(async () => finish[0]());
+      if (state === "running") {
+        expect(queueRows()).toHaveLength(1);
+        expect(queueRows()[0].textContent).toContain("看这两张图");
+      } else {
+        expectImages();
+      }
+      expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+      expect(fixture.sendMessage.mock.calls[0][1]).toBe(`看这两张图\n\n![one.png](${paths[0]})\n\n![two.png](${paths[1]})`);
+      await act(async () => acknowledge());
+      if (state !== "running") expectImages();
+    } finally { local.mockRestore(); clearLocalCache(); }
+  });
+
+  it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one tray row (%s)", async (order) => {
     const row = session({ state: "running" });
     const snapshot = snapshotQueue();
+    // A tool-only turn can carry the preview on an invisible marker. Its device
+    // timestamp is ahead of the queue receipt even though the preview came first.
+    fixture.fetchItems.mockResolvedValue({ view: "conversation", epoch: 1, more: false, items: [{
+      kind: "turn", phase: "started", id: "t", turnId: "t", ts: 5,
+      turnInfo: { state: "running", startedAt: 5, hasDetails: true, revision: "r1", preview: "正在处理" },
+    }] });
     let acknowledge!: () => void;
     let resolveQueue!: (queue: CliQueue) => void;
     fixture.sendMessage.mockImplementationOnce(() => new Promise((resolve) => {
@@ -1200,28 +2064,30 @@ describe("session pane", () => {
     await typeText(composer.querySelector("textarea")!, "稍后");
     await click(button("发送", composer));
     expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "稍后", expect.objectContaining({ delivery: "queue" }));
-    const expectSingleBubble = () => {
+    const expectSingleRow = () => {
       expect(queueRows()).toHaveLength(1);
-      expect(transcript().textContent?.split("稍后").length).toBe(2);
+      expect(queueRows()[0].textContent).toContain("稍后");
+      expect(transcript().textContent).toContain("正在处理");
+      expect(transcript().textContent).not.toContain("稍后");
       expect(composer.querySelector(".na-queue-message")).toBeNull();
       return queueRows()[0];
     };
-    expect(expectSingleBubble().querySelector("button")).toBeNull();
+    expect(expectSingleRow().querySelector("button")).toBeNull();
     if (order === "stream first") {
       const clientMessageId = fixture.sendMessage.mock.calls[0][2].clientMessageId;
       expect(clientMessageId).toEqual(expect.any(String));
       snapshot.entries[0] = queueEntry({ clientMessageId });
       await act(async () => { socket.open(); socket.push({ type: "queue", queue: snapshot }); });
-      expect(button("编辑排队消息", expectSingleBubble())).not.toBeNull();
+      expect(button("更多操作", expectSingleRow())).not.toBeNull();
     }
     await act(async () => acknowledge());
-    if (order === "receipt first") expect(expectSingleBubble().querySelector("button")).toBeNull();
-    else expect(button("编辑排队消息", expectSingleBubble())).not.toBeNull();
+    if (order === "receipt first") expect(expectSingleRow().querySelector("button")).toBeNull();
+    else expect(button("更多操作", expectSingleRow())).not.toBeNull();
     await act(async () => resolveQueue(snapshot));
-    const bubble = expectSingleBubble();
+    const item = expectSingleRow();
     expect(transcript().querySelector("[data-testid=cli-user-echo]")).toBeNull();
-    expect(button("编辑排队消息", bubble)).not.toBeNull();
-    await click(button("引导", bubble));
+    expect(button("更多操作", item)).not.toBeNull();
+    await click(button("引导", item));
     expect(fixture.steerQueued).toHaveBeenCalledWith("q1", 1, { questionId: undefined });
   });
 
@@ -1235,16 +2101,119 @@ describe("session pane", () => {
     await mount({ devices: [device()], sessions: [session({ state: "running" })] }, snapshot.sessionKey);
     await act(async () => { socket.open(); socket.push({ type: "items", key: snapshot.sessionKey, items: [last] }); });
     const orderedText = () => transcript().textContent ?? "";
-    expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
-    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [{ ...entry, status: "confirmed", version: 2 }] } }));
-    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [] } }));
     expect(queueRows()).toHaveLength(1);
     expect(queueRows()[0].textContent).toContain(entry.text);
-    expect(queueRows()[0].querySelector("button")).toBeNull();
-    await act(async () => socket.push({ type: "items", key: snapshot.sessionKey, items: [first, userItem("u1", 3, entry.text), last], reset: true }));
+    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [{ ...entry, status: "confirmed", version: 2 }] } }));
+    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [] } }));
     expect(queueRows()).toHaveLength(0);
+    expect(deliveredQueueRows()).toHaveLength(1);
+    expect(deliveredQueueRows()[0].textContent).toContain(entry.text);
+    expect(deliveredQueueRows()[0].querySelector("button")).toBeNull();
+    expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
+    await act(async () => socket.push({ type: "items", key: snapshot.sessionKey, items: [first, userItem("u1", 3, entry.text), last], reset: true }));
+    expect(deliveredQueueRows()).toHaveLength(0);
     expect(transcript().querySelectorAll("[data-testid=cli-user]")).toHaveLength(1);
     expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
+  });
+
+  it("keeps pending Codex prompts in the docked tray through stream updates, a preview and withdrawal", async () => {
+    const row = session({ engine: "codex", state: "running" });
+    const key = row.key, turnId = "t";
+    const page = { view: "conversation", epoch: 1, more: false };
+    const info = { state: "running", startedAt: 1, hasDetails: true, revision: "r1", provisionalId: "a" };
+    const user = { ...userItem("u", 1, "检查账号"), turnId, turnInfo: info };
+    const reply = { ...assistantItem("a", 2, "正在查看"), turnId };
+    const first = queueEntry({ text: "先看本机", createdAt: 3 });
+    const second = queueEntry({ id: "q2", seq: 2, text: "再看其他设备", createdAt: 4 });
+    const queue = snapshotQueue({ sessionKey: key, entries: [first, second] });
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [user, reply] });
+    fixture.fetchQueue.mockResolvedValue(queue);
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    const indicator = transcript().querySelector('.na-working-dots[data-kind="codex-step"]');
+    expect(indicator).not.toBeNull();
+    const expectOrder = (...progress: string[]) => {
+      const rows = [...transcript().querySelectorAll(".cli-msg")].map(node => node.textContent);
+      const expected = ["检查账号", ...progress];
+      expect(rows).toEqual(expected.map(text => expect.stringContaining(text)));
+      expect(queueRows().map(node => node.textContent)).toEqual([first.text, second.text].map(text => expect.stringContaining(text)));
+      expect(transcript().querySelector(".na-working-dots")).toBe(indicator);
+      expect(transcript().querySelectorAll(".na-byline")).toHaveLength(1);
+    };
+    expectOrder("正在查看", "输出中");
+    const preview = "正在查看账号列表";
+    await act(async () => socket.push({ type: "items", key, ...page, items: [{ ...reply, ts: 5, text: preview }] }));
+    expectOrder(preview, "输出中");
+    const anchor = { ...user, turnInfo: { ...info, revision: "r2", provisionalId: undefined, preview } };
+    await act(async () => socket.push({ type: "items", key, ...page, removeIds: [reply.id], items: [anchor] }));
+    expect(transcript().querySelector(".na-working-preview")?.textContent).toBe(preview);
+    expectOrder(preview);
+    await act(async () => socket.push({ type: "queue", queue: { ...queue, entries: [second] } }));
+    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0].textContent).toContain(second.text);
+    await act(async () => socket.push({ type: "queue", queue: { ...queue, entries: [] } }));
+    expect(queueRows()).toHaveLength(0);
+    expect(transcript().querySelector(".na-working-dots")).toBe(indicator);
+  });
+
+  it("summarizes annotations in the docked queue and keeps the guide between the streamed and resumed replies", async () => {
+    const row = session({ state: "running" });
+    const turnId = "t", key = row.key;
+    const text = "引用「原文片段」\n注释：请核对";
+    const entry = queueEntry({ text, createdAt: 2 });
+    const page = { view: "conversation", epoch: 1, more: false };
+    const info = { state: "running", startedAt: 1, hasDetails: true, revision: "1", preview: "正在核对" };
+    const first = { ...userItem("u", 1, "检查版本"), turnId, turnInfo: info };
+    const later = queueEntry({ id: "q2", seq: 2, text: "稍后再查", createdAt: 3 });
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [first] });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [entry, later] }));
+    fixture.steerQueued.mockResolvedValue({ entry: { ...entry, status: "sent" } });
+    await mount({ devices: [device()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    const pill = () => transcript().querySelector(".na-sent-notes-pill");
+    expect(queueRows()).toHaveLength(2);
+    expect(queueRows()[0].textContent).toContain("1 条注释");
+    expect(queueRows()[0].textContent).not.toContain("引用「");
+    await click(button("引导", queueRows()[0]));
+    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释/);
+    expect(transcript().querySelector(".na-working-preview")).toBeNull();
+    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0].textContent).toContain("稍后再查");
+    await act(async () => socket.push({ type: "queue", queue: snapshotQueue({ entries: [] }) }));
+    await act(async () => socket.push({ type: "items", key, ...page, reset: true, items: [
+      { ...first, turnInfo: { ...info, revision: "2", preview: undefined, provisionalId: "b" } },
+      { ...assistantItem("a", 3, "正在核对"), turnId },
+      { ...userItem("echo", 4, text.replace("\n", "\r\n")), turnId },
+      { ...assistantItem("b", 5, "核对结果"), turnId },
+    ] }));
+    expect(queueRows()).toHaveLength(0);
+    expect(transcript().querySelectorAll(".na-sent-notes-pill")).toHaveLength(1);
+    expect(transcript().querySelectorAll("[data-testid=cli-assistant]")).toHaveLength(2);
+    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释[\s\S]*核对结果/);
+    await click(pill());
+    expect(transcript().querySelector(".na-note-quote")?.textContent).toBe("原文片段");
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe("请核对");
+  });
+
+  it.each(["pending", "failed", "uncertain", "missing", "offline"] as const)("restores queue controls after losing a steer response: %s", async status => {
+    const row = session({ state: "running" });
+    const original = queueEntry({ text: "先检查日志" });
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [original] }));
+    fixture.steerQueued.mockRejectedValueOnce(new CliApiError("offline"));
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    const latest = status === "offline" || status === "missing" || status === "pending" ? original : { ...original, status, version: 3 };
+    if (status === "offline") fixture.fetchQueue.mockRejectedValueOnce(new CliApiError("offline"));
+    else fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: status === "missing" ? [] : [latest] }));
+    await click(button("引导", queueRows()[0]));
+    expect(transcript().textContent).not.toContain(original.text);
+    expect(queueRows()).toHaveLength(status === "missing" ? 0 : 1);
+    if (status === "missing") return;
+    fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [] }));
+    await click(button("撤销排队", queueRows()[0]));
+    expect(fixture.withdrawQueued).toHaveBeenCalledWith(original.id, latest.version);
+    expect(queueRows()).toHaveLength(0);
+    expect(transcript().textContent).not.toContain(original.text);
   });
 
   it("renders a guide before acknowledgement and keeps one bubble through echo and split reset", async () => {
@@ -1276,6 +2245,107 @@ describe("session pane", () => {
     expect(messages()).toEqual(expected);
     await act(async () => socket.push({ type: "items", key, items: [guide] }));
     expect(messages()).toEqual(expected);
+  });
+
+  it("returns focus after saving a note and sends an annotation-only message on the next Enter", async () => {
+    const row = session({ state: "running" });
+    fixture.fetchItems.mockResolvedValue({ items: [userItem("u", 1), assistantItem("a", 2, "原文片段")], more: false });
+    fixture.sendMessage.mockResolvedValue({ messageId: "q1", queued: true, status: "pending" });
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    const paragraph = transcript().querySelector('[data-testid="cli-assistant"] p')!;
+    const selection = window.getSelection()!;
+    await act(async () => {
+      const range = document.createRange();
+      range.selectNodeContents(paragraph);
+      range.getBoundingClientRect = () => new DOMRect(10, 20, 30, 10);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      paragraph.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    await click(button("添加注释", document));
+    const note = document.querySelector<HTMLInputElement>('[aria-label="注释内容"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(note, "请核对");
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const enter = (options: KeyboardEventInit = {}) => act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options }));
+    });
+    await enter({ isComposing: true });
+    expect(container.querySelector(".na-notes-chip")).toBeNull();
+    expect(fixture.createNote).not.toHaveBeenCalled();
+    await enter();
+    expect(fixture.createNote).not.toHaveBeenCalled();
+    expect(container.querySelector(".na-notes-chip")).not.toBeNull();
+    expect(document.activeElement).toBe(container.querySelector('[data-testid=cli-composer] textarea'));
+    await enter({ repeat: true });
+    await enter({ shiftKey: true });
+    expect(fixture.sendMessage).not.toHaveBeenCalled();
+    await enter();
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "引用「原文片段」\n注释：请核对", expect.objectContaining({ delivery: "queue" }));
+  });
+
+  it("keeps a paste-only send collapsed before and after its native echo", async () => {
+    const row = session({ state: "idle" });
+    const content = "  代码\n" + "🙂".repeat(210);
+    const pasteRanges = [{ start: 0, length: content.length }];
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    const composer = container.querySelector<HTMLElement>("[data-testid=cli-composer]")!;
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [], items: [], getData: () => content } });
+    await act(async () => { composer.querySelector("textarea")!.dispatchEvent(paste); });
+    await click(button("发送", composer));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, content, expect.objectContaining({ pasteRanges }));
+    const pill = () => button("1 段粘贴文本", transcript());
+    expect(pill()).not.toBeNull();
+    expect(transcript().querySelector(".cli-bubble")).toBeNull();
+    await act(async () => socket.push({ type: "items", key: row.key, reset: true, items: [
+      { ...userItem("u", Date.now(), content), pasteRanges },
+    ] }));
+    expect(transcript().querySelectorAll(".na-sent-notes-pill")).toHaveLength(1);
+    expect(transcript().textContent).not.toContain("代码");
+    await click(pill());
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe(content);
+    expect(button("复制", transcript())).not.toBeNull();
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(transcript().querySelector(".na-sent-notes-popover")).toBeNull();
+  });
+
+  it("separates multiple pasted blocks from typed text and real annotations on history load", async () => {
+    const a = "引用「不是注释」\n注释：只是原文" + "甲".repeat(220);
+    const b = "乙".repeat(230);
+    const body = `检查🙂\n\n${a}\n\n${b}\n\n引用「原文」\n注释：真的注释`;
+    const pasteRanges = [a, b].map(part => ({ start: body.indexOf(part), length: part.length }));
+    fixture.fetchItems.mockResolvedValue({ items: [{ ...userItem("u", 1, body), pasteRanges }, userItem("u2", 2, b)], more: false });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const bubbles = transcript().querySelectorAll(".cli-bubble");
+    expect([...bubbles].map(node => node.textContent)).toEqual(["检查🙂", b]);
+    await click(button("2 段粘贴文本", transcript()));
+    expect([...transcript().querySelectorAll(".na-note-comment")].map(node => node.textContent)).toEqual([a, b]);
+    await click(button("1 条注释", transcript()));
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe("真的注释");
+    expect(transcript().textContent).not.toContain("只是原文");
+  });
+
+  it("closes sent annotations on blank space but keeps the detail and trigger interactive", async () => {
+    fixture.fetchItems.mockResolvedValue({ items: [userItem("u", 1, "请检查\n\n引用「原文片段」\n注释：查看版本")], more: false });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const pill = transcript().querySelector(".na-sent-notes-pill");
+    const detail = () => transcript().querySelector(".na-sent-notes-popover");
+    await click(pill);
+    await click(detail()!.querySelector(".na-note-quote"));
+    expect(detail()?.textContent).toContain("查看版本");
+    await click(transcript().querySelector(".na-sent-annotations"));
+    expect(detail()).toBeNull();
+    await click(pill);
+    expect(detail()?.textContent).toContain("原文片段");
+    await act(async () => { transcript().dispatchEvent(new Event("pointerdown", { bubbles: true })); });
+    expect(detail()).toBeNull();
+    await click(pill);
+    await click(pill);
+    expect(detail()).toBeNull();
   });
 
   it("renders the transcript the Core returned", async () => {
@@ -1341,7 +2411,204 @@ it("opens attachable sessions directly in chat without subscribing to terminal o
   expect(container.querySelector(".cli-transcript")).not.toBeNull();
   expect(container.querySelector(".cli-composer textarea")).not.toBeNull();
   expect(container.querySelector(".cli-pane [role=tablist]")).toBeNull();
+  expect(container.querySelector('.cli-view-switch [data-value="chat"]')?.getAttribute("aria-pressed")).toBe("true");
+  expect(container.querySelector(".cli-term")).toBeNull();
   expect(socket.messages().some(message => message.type === "term.open")).toBe(false);
+});
+
+describe("main session terminal", () => {
+  const segment = (view: "chat" | "terminal") => container.querySelector<HTMLButtonElement>(`.cli-view-switch [data-value="${view}"]`)!;
+  const opens = () => socket.messages().filter(message => message.type === "term.open");
+  const closes = () => socket.messages().filter(message => message.type === "term.close");
+  const waitForOpen = async (count: number) => {
+    await vi.waitFor(async () => {
+      await flush();
+      expect(opens()).toHaveLength(count);
+    });
+  };
+  const accept = (sid: number, frame = true) => act(async () => {
+    const { req, observe } = opens().at(-1);
+    socket.push({ type: "term.opened", req, sid, cols: 100, rows: 30, observe });
+    if (frame) socket.onmessage?.({ data: encodeTermFrame(TERM_OUTPUT, sid, new Uint8Array([65])) });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("starts a pending account handoff once and opens the replacement terminal in the main pane", async () => {
+    const from = session({ title: "切换账号", state: "stopped", terminal: undefined });
+    const to = session({ nativeId: "new-account" });
+    const logical = { id: "wb", sessionKey: from.key, cwd: from.cwd, kind: "main", title: from.title,
+      archived: false, deleted: false, version: 1, createdAt: 1, updatedAt: 1, hasPendingHandoff: true };
+    let finish!: (result: { key: string }) => void;
+    fixture.materializeHandoff.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    await mount({ devices: [device()], sessions: [from, to], workbench: [logical] }, from.key);
+    await act(async () => socket.open());
+    expect(segment("terminal").disabled).toBe(false);
+    await click(segment("terminal"));
+    await click(segment("terminal"));
+    expect(fixture.materializeHandoff).toHaveBeenCalledTimes(1);
+    expect(fixture.materializeHandoff.mock.calls[0][0]).toBe(from.key);
+    expect(opens()).toHaveLength(0);
+    await act(async () => { socket.push({ type: "workbench",
+      sessions: [{ ...logical, sessionKey: to.key, hasPendingHandoff: false, version: 2 }] }); });
+    await act(async () => { finish({ key: to.key }); });
+    await waitForOpen(1);
+    expect(opens()[0]).toMatchObject({ key: to.key });
+    expect(container.querySelector(".cli-content .cli-term")).toBeTruthy();
+    expect(container.querySelector(".na-side")).toBeNull();
+  });
+
+  it.each(["MacIntel", "Win32"])("toggles in place on %s and releases only when chat goes into the background", async platform => {
+    const mac = platform === "MacIntel";
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const setVisibility = (value: DocumentVisibilityState) => act(async () => {
+      visibility.mockReturnValue(value);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const toggle = (extra: KeyboardEventInit = {}) => act(async () => {
+      const key = new KeyboardEvent("keydown", { key: "j", ctrlKey: !mac, metaKey: mac, bubbles: true, cancelable: true, ...extra });
+      (container.querySelector(".cli-term") ?? window).dispatchEvent(key);
+    });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    await act(async () => socket.open());
+    expect(segment("terminal").title).toBe(mac ? "终端 ⌘J" : "终端 Ctrl+J");
+    await toggle({ shiftKey: true });
+    expect(container.querySelector(".cli-term")).toBeNull();
+    const input = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+    await typeText(input, "保留草稿");
+    await toggle();
+    await waitForOpen(1);
+    expect(opens()[0]).toMatchObject({ observe: false, key: session().key });
+    await accept(7);
+    const terminal = container.querySelector(".cli-content .cli-term")!;
+    expect(terminal.getAttribute("data-status")).toBe("controlling");
+    expect(container.querySelector(".na-side")).toBeNull();
+    expect(input.closest("[inert]")).not.toBeNull();
+    await setVisibility("hidden");
+    await setVisibility("visible");
+    await toggle();
+    expect(input.closest("[inert]")).toBeNull();
+    expect(input.value).toBe("保留草稿");
+    expect(terminal.hasAttribute("inert")).toBe(true);
+    await click(segment("terminal"));
+    expect(container.querySelector(".cli-term")).toBe(terminal);
+    expect(opens()).toHaveLength(1);
+    expect(closes()).toHaveLength(0);
+    await click(segment("chat"));
+    await setVisibility("hidden");
+    expect(container.querySelector(".cli-term")).toBeNull();
+    expect(closes()).toEqual([{ type: "term.close", sid: 7 }]);
+    await setVisibility("visible");
+    expect(opens()).toHaveLength(1);
+  });
+
+  it("uses the same view from Git, restores observe mode and releases on session change or leaving Agent", async () => {
+    const first = session(), second = session({ nativeId: "s2", title: "写测试" });
+    localStorage.setItem("nexagent.terminal.keyBar", "1");
+    const media = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation(query => media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    await mount({ devices: [device()], sessions: [first, second] }, first.key);
+    await act(async () => socket.open());
+    await click(button("Git 工作区"));
+    await click(button("打开远程终端"));
+    await waitForOpen(1);
+    await accept(8);
+    expect(segment("terminal").getAttribute("aria-pressed")).toBe("true");
+    expect(container.querySelector(".na-workspace-layer[data-open=true]")).toBeNull();
+    expect(container.querySelector(".cli-term-keybar")).not.toBeNull();
+    expect(container.querySelector(".cli-term-keybar-row > [data-term-shortcuts-trigger]")).not.toBeNull();
+    await click(button("只看"));
+    expect(opens().at(-1).observe).toBe(true);
+    const viewport = container.querySelector<HTMLElement>(".cli-term-viewport")!;
+    Object.defineProperty(viewport, "clientWidth", { value: 370 });
+    const screen = document.createElement("div");
+    screen.className = "xterm-screen";
+    Object.defineProperty(screen, "offsetWidth", { value: 1000 });
+    viewport.querySelector(".cli-term-scale")!.append(screen);
+    await accept(9);
+    expect(container.querySelector(".cli-term-keybar")).toBeNull();
+    expect(Number(viewport.style.getPropertyValue("--term-scale"))).toBeCloseTo(9 / 14);
+    expect(container.querySelector(".cli-term-scroll-hint")?.textContent).toBe("左右滑动查看完整画面");
+    await click(container.querySelector('.cli-row-main[title="写测试"]'));
+    expect(closes()).toContainEqual({ type: "term.close", sid: 9 });
+    expect(container.querySelector(".cli-term")).toBeNull();
+    await click(container.querySelector('.cli-row-main[title="修复登录"]'));
+    await waitForOpen(3);
+    expect(opens().at(-1)).toMatchObject({ key: first.key, observe: true });
+    await accept(10);
+    await act(async () => root.render(createElement(CliAgentsWorkspace, { sidebar: null, dark: false, collapsed: false, stream, active: false })));
+    expect(closes()).toContainEqual({ type: "term.close", sid: 10 });
+  });
+
+  it("returns to chat if the session loses its terminal while it is visible", async () => {
+    const row = session();
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    await click(segment("terminal"));
+    await waitForOpen(1);
+    await accept(12);
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, terminal: undefined, state: "stopped" }], removes: [] }));
+    await flush();
+    expect(container.querySelector(".cli-view-switch")).toBeNull();
+    expect(container.querySelector(".cli-term")).toBeNull();
+    expect(container.querySelector(".cli-chat-view")?.getAttribute("aria-hidden")).toBe("false");
+  });
+
+  it("abandons a pending open when switching sessions and closes a late acknowledgment", async () => {
+    await mount({ devices: [device()], sessions: [session(), session({ nativeId: "s2", title: "写测试" })] }, session().key);
+    await act(async () => socket.open());
+    await click(segment("terminal"));
+    await waitForOpen(1);
+    await click(container.querySelector('.cli-row-main[title="写测试"]'));
+    await accept(14, false);
+    expect(closes()).toEqual([{ type: "term.close", sid: 14 }]);
+    expect(container.querySelector(".cli-term")).toBeNull();
+  });
+
+  it("waits for terminal bytes, times out, and retries with a new request", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    await act(async () => socket.open());
+    await click(segment("terminal"));
+    await waitForOpen(1);
+    await accept(11);
+    vi.useFakeTimers();
+    await click(button("重新连接", container.querySelector(".cli-term")!));
+    await accept(12, false);
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const banner = () => container.querySelector(".cli-term-banner");
+    await advance(3999);
+    expect(banner()).toBeNull();
+    await advance(1);
+    expect(banner()?.textContent).toContain("电脑还没响应 · 已等 4 秒");
+    await advance(1000);
+    expect(banner()?.textContent).toContain("已等 5 秒");
+    await advance(5000);
+    expect(banner()?.textContent).toContain("连接超时：电脑可能离线或休眠");
+    expect(container.querySelector('.cli-term-host[data-stale="1"]')).not.toBeNull();
+    expect(closes()).toContainEqual({ type: "term.close", sid: 12 });
+    await click(button("重试", banner()!));
+    expect(opens()).toHaveLength(3);
+    await accept(13);
+    await advance(11000);
+    expect(banner()).toBeNull();
+    expect(closes()).not.toContainEqual({ type: "term.close", sid: 13 });
+  });
+
+  it.each([
+    session({ online: false }),
+    session({ state: "stopped" }),
+    session({ terminal: undefined }),
+    session({ engine: "agy", liveIn: "background", sendVia: "acp", terminal: undefined }),
+  ])("hides both terminal entry points when unavailable: $key ($state)", async row => {
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    expect(container.querySelector(".cli-view-switch")).toBeNull();
+    await click(button("Git 工作区"));
+    expect(container.querySelector(".na-info-card footer")).toBeNull();
+    expect(container.querySelector(".cli-term")).toBeNull();
+  });
 });
 
 describe("new session", () => {
@@ -1383,19 +2650,69 @@ describe("new session", () => {
     await mount({ devices: [computer], sessions: [session({ cwd: ALPHA, engine: "agy" })] });
 
     const first = await openNew();
+    const tabs = [...first.querySelectorAll<HTMLButtonElement>(".na-new-options .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
+    expect(tabs).toEqual(["运行工具", "工作目录", "会话选项", "权限"]);
     await click(first.querySelector('button[aria-label="会话选项"]'));
-    expect(button("完全访问")?.getAttribute("aria-checked")).toBe("true");
-    await click(button("自动接受编辑"));
+    expect(document.querySelector('[role="radiogroup"][aria-label="权限"]')).toBeNull();
+    const firstPerm = first.querySelector<HTMLButtonElement>('button[aria-label="权限"]')!;
+    expect(firstPerm.textContent).toBe("完全访问");
+    await click(firstPerm);
+    const firstMenu = document.querySelector('[role="radiogroup"][aria-label="权限"]')!;
+    expect(button("完全访问", firstMenu)?.getAttribute("aria-checked")).toBe("true");
+    await click(button("自动接受编辑", firstMenu));
+    expect(document.querySelector('[role="radiogroup"][aria-label="权限"]')).toBeNull();
+    expect(firstPerm.textContent).toBe("自动接受编辑");
     await typeInto(first.querySelector("textarea")!, "本次使用较低权限");
     await click(first.querySelector('button[type="submit"]'));
     expect(fixture.startSession).toHaveBeenNthCalledWith(1, "dev1", "agy", ALPHA, { permissions: "edits" });
 
     const second = await openNew();
-    await click(second.querySelector('button[aria-label="会话选项"]'));
-    expect(button("完全访问")?.getAttribute("aria-checked")).toBe("true");
+    const secondPerm = second.querySelector<HTMLButtonElement>('button[aria-label="权限"]')!;
+    expect(secondPerm.textContent).toBe("完全访问");
+    await click(secondPerm);
+    const secondMenu = document.querySelector('[role="radiogroup"][aria-label="权限"]')!;
+    expect(button("完全访问", secondMenu)?.getAttribute("aria-checked")).toBe("true");
     await typeInto(second.querySelector("textarea")!, "使用默认权限");
     await click(second.querySelector('button[type="submit"]'));
     expect(fixture.startSession).toHaveBeenNthCalledWith(2, "dev1", "agy", ALPHA, { permissions: "full" });
+  });
+
+  it("decouples tool selection from multi-account switching in the new-session context bar", async () => {
+    const computer = device({
+      cliAgents: { ...device().cliAgents!, engines: ["claude", "agy"], features: ["dirs", "accounts"] },
+      accounts: [
+        { id: "acc_claude", engine: "claude", name: "默认", builtIn: true, isDefault: true, sharedHome: true, continuationKey: "k1", dirLabel: "", status: "ok" },
+        { id: "acc_isolde", engine: "agy", name: "Isolde", builtIn: false, isDefault: true, sharedHome: false, continuationKey: "k2", dirLabel: "", status: "ok", weekly: [{ provider: "Gemini", usedPercent: 60, observedAt: Date.now() }] },
+        { id: "acc_work", engine: "agy", name: "工作号", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k3", dirLabel: "", status: "ok", weekly: [{ provider: "Gemini", usedPercent: 20, observedAt: Date.now() }] },
+      ],
+    });
+    fixture.startSession.mockResolvedValueOnce({ key: "dev1:agy:acc" });
+    await mount({ devices: [computer], sessions: [session({ cwd: ALPHA, engine: "claude" })] });
+
+    const page = await openNew();
+    // Single-account engine hides the separate account trigger.
+    expect(page.querySelector('button[aria-label="账号"]')).toBeNull();
+
+    // Selecting a multi-account engine applies immediately using its default account without a second step.
+    await click(page.querySelector('button[aria-label="运行工具"]'));
+    const agyRow = [...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] [role="option"]')].find((row) => row.textContent?.includes("Antigravity CLI"))!;
+    await click(agyRow);
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    const accTrigger = page.querySelector<HTMLButtonElement>('button[aria-label="账号"]')!;
+    expect(accTrigger.textContent).toContain("Isolde");
+
+    // Clicking the account trigger opens only the account switcher for the active engine.
+    await click(accTrigger);
+    const accDialog = page.querySelector('[role="dialog"][aria-label="Antigravity CLI 账号"]')!;
+    expect(accDialog).toBeTruthy();
+    const workRow = [...accDialog.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((row) => row.textContent?.includes("工作号"))!;
+    await click(workRow);
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    expect(accTrigger.textContent).toContain("工作号");
+
+    await typeInto(page.querySelector("textarea")!, "使用工作号启动");
+    await click(page.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "agy", ALPHA, { accountId: "acc_work" });
   });
 
   it("selects the computer when the first device list arrives and keeps the new-session draft", async () => {
@@ -1582,12 +2899,12 @@ describe("new session", () => {
     await click(page.querySelector('button[type="submit"]'));
     const pane = container.querySelector("section.cli-pane")!;
     for (let i = 0; i < 10 && !pane.querySelector(".message-media img"); i++) await flush();
-    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^(?:blob:|data:image\/png;base64,)/);
     expect(pane.textContent).not.toContain(png.name);
     expect(fixture.uploadAttachment).not.toHaveBeenCalled();
 
     await act(async () => started({ key: "dev1:claude:new-image" }));
-    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    expect(pane.querySelector(".message-media img")?.getAttribute("src")).toMatch(/^(?:blob:|data:image\/png;base64,)/);
     expect(fixture.sendMessage).not.toHaveBeenCalled();
     await act(async () => uploaded({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" }));
     expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:new-image", "![local-shot.png](/api/cli-agents/images/12345678-0000-4000-8000-000000000000)", expect.objectContaining({ delivery: "send" }));
@@ -1627,8 +2944,8 @@ describe("new session", () => {
     const page = await openNew();
     await flush();
     // the third tab opens the session options: the worktree switch, then the branch it starts on
-    const tabs = [...page.querySelectorAll<HTMLButtonElement>(".na-new-options > .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
-    expect(tabs).toEqual(["工作目录", "运行工具", "会话选项"]);
+    const tabs = [...page.querySelectorAll<HTMLButtonElement>(".na-new-options .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
+    expect(tabs).toEqual(["运行工具", "工作目录", "会话选项"]);
     const options = page.querySelector<HTMLButtonElement>("button[aria-label=会话选项]")!;
     expect(options.textContent).toBe("");
     await click(options);
@@ -1691,6 +3008,36 @@ describe("new session", () => {
       requestId: expect.any(String),
     }));
     expect(fixture.startSession.mock.calls.at(-1)?.[3]).not.toHaveProperty("branch");
+  });
+
+  it("keeps a named worktree under its main project from the pending row through handoff", async () => {
+    const checkout = String.raw`D:\checkouts\login-fix`;
+    const computer = device({ cliAgents: { ...device().cliAgents!, features: ["dirs", "gitBranch"] } });
+    fixture.fetchBranches.mockImplementation(async (_device: string, cwd: string) => ({
+      git: true, current: cwd === checkout ? "topic" : "main", branches: ["main", "topic"], repoRoot: ALPHA,
+      worktrees: [{ path: ALPHA, branch: "main" }, { path: checkout, branch: "topic" }],
+      namedWorktrees: [{ id: "wt", deviceId: "dev1", repoRoot: ALPHA, path: checkout, name: "登录修复", branch: "topic", createdAt: 1, updatedAt: 1 }],
+    }));
+    let started!: (value: { key: string }) => void;
+    fixture.startSession.mockReturnValue(new Promise(resolve => { started = resolve; }));
+    await mount({ devices: [computer], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    await typeInto(page.querySelector("textarea")!, "检查新登录页");
+    await click(page.querySelector("button[aria-label=会话选项]"));
+    await click([...page.querySelectorAll("label")].find(label => label.textContent === "Worktree")!.querySelector("input"));
+    await act(async () => { page.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    const projects = () => [...container.querySelectorAll<HTMLElement>(".na-folder strong")].map(header => header.title);
+    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", checkout, {});
+    expect(projects()).toEqual([ALPHA]);
+    expect(container.querySelector(".na-project")?.textContent).toContain("检查新登录页");
+
+    const real = session({ nativeId: "topic", cwd: checkout, repoRoot: ALPHA, title: "登录页检查" });
+    await act(async () => { started({ key: real.key }); });
+    await flush();
+    await act(async () => { socket.open(); socket.push({ type: "list.delta", upserts: [real], removes: [] }); });
+    await flush();
+    expect(projects()).toEqual([ALPHA]);
+    expect(container.querySelector(".na-project")?.textContent).toContain(real.title);
   });
 
   it("lets the user name a new worktree (or leave blank for a random name) and lists only named worktrees in MRU order without directory picking", async () => {
@@ -2020,6 +3367,54 @@ describe("Git workspace card", () => {
     expect(offlineRow?.querySelector("small")?.textContent).toBe("离线");
   });
 
+  it("keeps the short SHA separate and lets the user reveal the full branch name", async () => {
+    const branch = "nexagent/isolde-long-term-opt";
+    fixture.fetchGit.mockResolvedValue({ source: "worktree", branch, head: "f2391da33", files: [] });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    await click(button("Git 工作区"));
+    const name = container.querySelector<HTMLButtonElement>(".na-info-branch")!;
+    expect(name.title).toBe(branch);
+    expect(name.getAttribute("aria-expanded")).toBe("false");
+    expect(name.nextElementSibling?.textContent).toBe("f2391da33");
+    await click(name);
+    expect(name.getAttribute("aria-expanded")).toBe("true");
+    expect(name.textContent).toBe(branch);
+    await click(name);
+    expect(name.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("polls Git only while visible, never overlaps reads and aborts on close", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    vi.useFakeTimers();
+    try {
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      fixture.fetchGit.mockResolvedValueOnce({ source: "worktree", head: "aaaaaaa", files: [] })
+        .mockResolvedValueOnce({ source: "worktree", head: "bbbbbbb", files: [] })
+        .mockImplementation(() => new Promise(() => {}));
+      await click(button("Git 工作区"));
+      expect(container.querySelector(".na-info-row code")?.textContent).toBe("aaaaaaa");
+      await advance(10_000);
+      expect(container.querySelector(".na-info-row code")?.textContent).toBe("bbbbbbb");
+      visibility.mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(2);
+      visibility.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(3);
+      const signal = fixture.fetchGit.mock.calls[2][1] as AbortSignal;
+      await click(button("Git 工作区"));
+      expect(signal.aborted).toBe(true);
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(3);
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("distinguishes linked worktrees from the main worktree, including fallback for older executors", async () => {
     const linkedCwd = "C:\\Users\\Administrator\\.gemini\\antigravity\\worktrees\\nex_bot\\debug_issue_analysis";
     const mainCwd = "D:\\ProgrammingProjects\\nex_bot";
@@ -2118,9 +3513,7 @@ describe("fork", () => {
     expect([...container.querySelectorAll("[role=alert]")].map((entry) => entry.textContent)).toContain("电脑端版本过旧，无法分支");
   });
 
-  it("offers one-click fork takeover for an externally opened Codex Desktop session and delivers the draft", async () => {
-    fixture.branchSession.mockResolvedValue({ id: "row-takeover", parentId: "row-main", version: 1 });
-    fixture.startSession.mockResolvedValue({ key: "dev1:codex:f9" });
+  it("hides any fork-takeover prompt on externally opened sessions, delivers directly when reachable, and preserves draft on rejection without auto-forking", async () => {
     const desktopCodex = session({
       key: "dev1:codex:s1",
       engine: "codex",
@@ -2128,22 +3521,43 @@ describe("fork", () => {
       liveIn: "desktop",
       terminal: undefined,
     });
+    const rejection = "会话正在电脑其他窗口打开，关闭后可继续";
+    fixture.sendMessage
+      .mockRejectedValueOnce(new CliApiError(rejection, "not_in_terminal", 409, rejection))
+      .mockResolvedValueOnce({ turn: 1, started: true });
     await mount({ devices: [device()], sessions: [desktopCodex] }, desktopCodex.key);
-    expect(container.querySelector(".na-takeover-text")?.textContent).toBe("在 Codex 桌面应用中打开");
-    const input = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
-    await typeText(input, "我想把回读功能独立评估一下");
-    await click(button("分叉接管"));
-    await flush();
-    expect(fixture.startSession).toHaveBeenCalledWith("dev1", "codex", "D:\\work\\alpha", {
-      parentId: "row-takeover",
-      forkFrom: "dev1:codex:s1",
+
+    // No fork/takeover prompt on open or after a live refresh.
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "list.delta", upserts: [desktopCodex], removes: [] });
     });
-    expect(fixture.sendMessage).toHaveBeenCalledWith(
-      "dev1:codex:f9",
-      "我想把回读功能独立评估一下",
-      expect.objectContaining({ delivery: "send" }),
-    );
-    expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:codex:f9");
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
+
+    const input = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
+    await typeText(input, "保留原会话发送");
+    await click(button("发送"));
+    await flush();
+
+    // Rejection surfaces accurate feedback, keeps draft, and never auto-forks.
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(1, desktopCodex.key, "保留原会话发送", undefined);
+    expect(fixture.branchSession).not.toHaveBeenCalled();
+    expect(fixture.startSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")?.textContent).toBe(rejection);
+    expect(input.value).toBe("保留原会话发送");
+
+    // Once the original session accepts delivery, sending delivers straight to it without forking.
+    await click(button("发送"));
+    await flush();
+    expect(fixture.sendMessage).toHaveBeenNthCalledWith(2, desktopCodex.key, "保留原会话发送", undefined);
+    expect(fixture.branchSession).not.toHaveBeenCalled();
+    expect(fixture.startSession).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")).toBeNull();
+    expect(input.value).toBe("");
+    expect(localStorage.getItem("nexbot.cliSelected")).toBe(desktopCodex.key);
   });
 });
 
@@ -2227,5 +3641,27 @@ describe("side chats from Core", () => {
 
     await mount({ devices: [device()], sessions: [session()] }, undefined, { canViewTimeline: true });
     expect(container.querySelector(".na-timeline-entry")?.textContent).toContain("时间线");
+  });
+
+  it("shows the top pause banner when automation is paused via summary push and resumes on click", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
+
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "summary", waiting: 0, running: 0, paused: true });
+    });
+    await flush();
+
+    const banner = container.querySelector(".cli-pause-banner");
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain("已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。");
+    const resumeBtn = button("恢复", banner!);
+    expect(resumeBtn).not.toBeNull();
+
+    await click(resumeBtn);
+    await flush();
+    expect(fixture.setAutomationPause).toHaveBeenCalledWith(false);
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
   });
 });

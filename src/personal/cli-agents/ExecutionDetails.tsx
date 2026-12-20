@@ -1,5 +1,5 @@
 import { createContext, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Blocks, Brain, ChevronRight, FilePenLine, FileText, MessageSquare, Search, SquareTerminal, Wrench } from "lucide-react";
+import { ArrowDown, Blocks, Brain, ChevronRight, FilePenLine, FileText, LoaderCircle, MessageSquare, Search, SquareTerminal, Wrench } from "lucide-react";
 import { CLI_AGENT_MESSAGE_TOOL, type CliItem } from "../../../shared/cli-agents";
 import { parseFileRef } from "../../../shared/cli-files";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
@@ -9,6 +9,8 @@ import type { CliStream } from "./stream";
 import { prependItems, toolSummary, type ActivityItem, type ConversationTurn } from "./transcript";
 import { cachedDetails, rememberDetails, type DetailPage } from "./transcript-cache";
 import type { ExecutionTarget } from "./use-side-chats";
+import { DiffBlock } from "../ui/code-block";
+import { diffFile, looksLikePatch, parsePatch, type DiffFile } from "../ui/text-diff";
 
 // The tab owns navigation. Its content stays under the source transcript's
 // providers so file actions and revisions can never follow a different session.
@@ -32,6 +34,28 @@ export function toolCategory(item: ActivityItem): keyof typeof icons {
   return "other";
 }
 
+/** What a file-editing tool changed, as diffs (§11): from its recorded edits, or from the patch Codex reports. */
+export function toolDiffs(item: Extract<CliItem, { kind: "tool" }>): { files: DiffFile[]; clipped: boolean } | undefined {
+  const edits = item.edits ?? [];
+  const files = edits.flatMap(edit => edit.patch ? parsePatch(edit.patch) : edit.after !== undefined ? [diffFile(edit.path, edit.before ?? "", edit.after)] : []);
+  if (!files.length && item.output && looksLikePatch(item.output)) files.push(...parsePatch(item.output));
+  return files.length ? { files, clipped: edits.some(edit => edit.clipped) } : undefined;
+}
+
+/** Row labels by kind of step (§11): what was done, with the argument beside it as a chip. */
+const STEP_LABELS: Record<keyof typeof icons, string> = { shell: "运行", read: "读取", edit: "编辑", search: "搜索", mcp: "", message: "消息", thinking: "思考", other: "" };
+
+/** A TodoWrite / update_plan call reads as its count, not as raw JSON (the summary is often clipped mid-way). */
+function stepChip(line: string): string {
+  if (!/^\{"(todos|plan)":\[/.test(line)) return line;
+  try {
+    const value = JSON.parse(line) as { todos?: unknown[]; plan?: unknown[] };
+    const rows = value.todos ?? value.plan;
+    if (Array.isArray(rows)) return `${rows.length} 项待办`;
+  } catch { /* clipped */ }
+  return "更新待办";
+}
+
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 function timeLabel(ts: number) { return ts > 0 && Number.isFinite(new Date(ts).getTime()) ? clock.format(ts) : "—"; }
 
@@ -52,14 +76,23 @@ const ExecutionRecord = memo(function ExecutionRecord({ item, searching, detach 
   const peer = category === "message";
   const input = tool?.input.trim() ?? "";
   const output = item.kind === "thinking" ? item.text : item.output;
-  const line = peer ? [input, toolSummary(output ?? "")].filter(Boolean).join(" · ") : tool ? toolSummary(input) || tool.name : "思考过程";
+  const line = peer ? [input, toolSummary(output ?? "")].filter(Boolean).join(" · ") : tool ? toolSummary(input) || tool.name : toolSummary(output ?? "") || "思考过程";
   const path = category === "read" || category === "edit";
+  const diffs = tool && category === "edit" ? toolDiffs(tool) : undefined;
+  const label = STEP_LABELS[category] || tool?.name || "";
+  const added = diffs?.files.reduce((sum, file) => sum + file.added, 0) ?? 0, removed = diffs?.files.reduce((sum, file) => sum + file.removed, 0) ?? 0;
+  const mono = category === "shell" || category === "read" || category === "edit" || category === "search";
   return <details className="cli-step na-step" data-status={tool?.status} open={expanded}>
     <summary onClick={event => { event.preventDefault(); detach(); setExpanded(value => !value); }}>
-      {time}<Icon className="na-step-icon" size={14} aria-hidden="true"/>
-      <span className="na-step-line" title={line}>{line}</span>
+      <span className="na-step-mark" aria-hidden="true">
+        {tool?.status === "running" ? <LoaderCircle className="na-step-icon step-spin" size={14}/> : <Icon className="na-step-icon" size={14}/>}
+        <ChevronRight size={14} className="na-step-chevron"/>
+      </span>
+      {label ? <span className="na-step-name">{label}</span> : null}
+      <span className="na-step-line" data-mono={mono || undefined} title={line}>{stepChip(line)}</span>
+      {diffs ? <span className="na-step-stat"><em data-kind="add">+{added}</em>{removed ? <em data-kind="del">−{removed}</em> : null}</span> : null}
       {tool?.status === "error" ? <small>失败</small> : tool?.status === "running" ? <small>运行中</small> : null}
-      <ChevronRight size={13} className="na-step-chevron" aria-hidden="true"/>
+      {time}
     </summary>
     {expanded && <div className="na-step-card">
       {tool && <div className="na-step-card-head">{peer ? `来自 ${input || "协作者"}` : tool.name}</div>}
@@ -68,7 +101,9 @@ const ExecutionRecord = memo(function ExecutionRecord({ item, searching, detach 
           const ref = parseFileRef(part.trim(), { loose: true });
           return <span key={i}>{i ? "\n" : ""}{ref ? <FileRefInline fileRef={ref}>{part}</FileRefInline> : part}</span>;
         }) : input}</pre> : null}
-        {output ? <pre className="na-step-output">{output}</pre> : null}
+        {diffs ? diffs.files.map((file, index) => <DiffBlock key={index} file={file}
+          note={diffs.clipped && index === diffs.files.length - 1 ? "内容较长，只显示了前一部分" : undefined}/>) : null}
+        {output && !(diffs && looksLikePatch(output)) ? <pre className="na-step-output">{output}</pre> : null}
       </div>
       {tool && !peer && <div className="na-step-card-foot" data-status={tool.status}>{tool.status === "ok" ? "成功" : tool.status === "error" ? "失败" : "运行中"}</div>}
     </div>}

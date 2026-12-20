@@ -7,10 +7,25 @@ export function isImagePart(value: unknown): boolean {
   const type = value && typeof value === 'object' ? (value as { type?: unknown }).type : undefined;
   return type === 'image' || type === 'image_url' || type === 'input_image';
 }
+// Pi and Anthropic use different names for the same opaque replay data. Keep the
+// actual reasoning text, and never change the stored entry or the outgoing block.
+export function withoutThinkingSignature(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  const part = value as Record<string, unknown>;
+  if (part.type === 'thinking' && typeof part.thinking === 'string') {
+    const { thinkingSignature: _pi, signature: _wire, ...content } = part;
+    return content;
+  }
+  if (part.type === 'redacted_thinking' && typeof part.data === 'string') {
+    const { data: _redacted, ...content } = part;
+    return content;
+  }
+  return value;
+}
 export function tokens(value: unknown): number {
   let images = 0;
   const s = typeof value === 'string' ? value : JSON.stringify(value, (_key, item) => {
-    if (!isImagePart(item)) return item;
+    if (!isImagePart(item)) return withoutThinkingSignature(item);
     images++;
     return null;
   }) ?? '';

@@ -35,9 +35,9 @@ struct ModelVisibilitySection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("显示的模型").font(.system(size: 13, weight: .semibold))
+                Text("显示的模型").font(Theme.font(13, weight: .semibold))
                 Spacer()
-                Text(selection == nil ? "全部显示" : "已选 \(selection?.count ?? 0) 个").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                Text(selection == nil ? "全部显示" : "已选 \(selection?.count ?? 0) 个").font(Theme.font(10)).foregroundStyle(Theme.muted)
                     .padding(.horizontal, 8).padding(.vertical, 4).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 5))
                     .accessibilityIdentifier("visibility-status")
             }
@@ -55,7 +55,7 @@ struct ModelVisibilitySection: View {
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
                 HStack(spacing: 8) {
                     TextField("", text: $custom, prompt: Text("手动添加模型 ID").foregroundStyle(Theme.muted.opacity(0.7)))
-                        .textFieldStyle(.plain).font(.system(size: 12)).autocorrectionDisabled()
+                        .textFieldStyle(.plain).font(Theme.font(12)).autocorrectionDisabled()
                         .padding(.horizontal, 12).frame(height: 34)
                         .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
@@ -64,9 +64,9 @@ struct ModelVisibilitySection: View {
                     MBButton(title: "添加", enabled: !custom.trimmingCharacters(in: .whitespaces).isEmpty, action: addCustom)
                 }
                 let status = draft ? "随模型连接一起保存" : (autosave?.busy == true ? "保存中…" : notice)
-                if !status.isEmpty { Text(status).font(.system(size: 11)).foregroundStyle(Theme.muted).accessibilityAddTraits(.updatesFrequently) }
+                if !status.isEmpty { Text(status).font(Theme.font(11)).foregroundStyle(Theme.muted).accessibilityAddTraits(.updatesFrequently) }
                 if let failure = [error, autosave?.error ?? ""].first(where: { !$0.isEmpty }) {
-                    Text(failure).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                    Text(failure).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled)
                 }
             }
             .padding(.top, 16)
@@ -141,10 +141,10 @@ struct ImageModelSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("生图模型").font(.system(size: 13, weight: .semibold))
+                Text("生图模型").font(Theme.font(13, weight: .semibold))
                 Spacer()
                 Text(providers.isEmpty ? (workspace.state?.connections.isEmpty == false ? "需要 OpenAI 兼容的供应商" : "请先连接模型") : "已选 \(total) 个")
-                    .font(.system(size: 10)).foregroundStyle(Theme.muted)
+                    .font(Theme.font(10)).foregroundStyle(Theme.muted)
                     .padding(.horizontal, 8).padding(.vertical, 4).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 5))
                     .accessibilityIdentifier("image-models-status")
             }
@@ -188,10 +188,10 @@ private struct ImageProviderModels: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
                 .disabled(loading)
             let status = loading ? "获取中…" : autosave?.busy == true ? "保存中…" : notice
-            if !status.isEmpty { Text(status).font(.system(size: 11)).foregroundStyle(Theme.muted).accessibilityAddTraits(.updatesFrequently) }
+            if !status.isEmpty { Text(status).font(Theme.font(11)).foregroundStyle(Theme.muted).accessibilityAddTraits(.updatesFrequently) }
             if let failure = [error, autosave?.error ?? ""].first(where: { !$0.isEmpty }) {
                 HStack(spacing: 8) {
-                    Text(failure).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                    Text(failure).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled)
                     if !error.isEmpty { MBButton(title: "重试获取", enabled: !loading) { Task { await load() } } }
                 }
             }

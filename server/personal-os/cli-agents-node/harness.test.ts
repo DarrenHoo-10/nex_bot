@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { SUMMARY_MAX, TOOL_OUTPUT_MAX, parseCliItems, type CliEngine } from "../../../shared/cli-agents.ts";
+import { SUMMARY_MAX, TOOL_OUTPUT_MAX, parseCliItems, type CliEngine, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
+import { createDefaultHarnessDrivers, type HarnessDriverHost } from "./harness-drivers.ts";
 import { allHarnesses, createHarnessRegistry, harnessConfigEnv, harnessFor, type HarnessAdapter } from "./harness.ts";
 import {
   appendItemText,
@@ -52,6 +53,20 @@ describe("unified item builders and input summarization", () => {
 });
 
 describe("extensible harness registry and strategies", () => {
+  it.each(["agy", "zcode"] as const)("defaults new %s sessions to full access but keeps an explicit permission mode", async (engine) => {
+    const launches: CliLaunchOptions[] = [];
+    const start = async (_cwd: string, options: CliLaunchOptions) => {
+      launches.push(options);
+      return `session-${launches.length}`;
+    };
+    const host = { [engine]: { start }, awaitRow: async () => {} } as unknown as HarnessDriverHost;
+    const driver = createDefaultHarnessDrivers(host).get(engine)!;
+    const cwd = "/work/repo";
+    await driver.start!({ engine, cwd }, cwd, 5000);
+    await driver.start!({ engine, cwd, permissions: "ask" }, cwd, 5000);
+    expect(launches).toEqual([{ permissions: "full" }, { permissions: "ask" }]);
+  });
+
   it("declares features and configDir env declaratively for every built-in harness", () => {
     expect(allHarnesses().map((h) => h.id)).toEqual(["claude", "codex", "zcode", "agy"]);
     expect(harnessFor("claude")?.features).toMatchObject({ fork: true, hooks: true, modelPicker: true, screenPrompts: true });

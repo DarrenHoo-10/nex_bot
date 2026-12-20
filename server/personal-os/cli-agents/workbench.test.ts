@@ -10,6 +10,7 @@ import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { CLI_FEATURES, type CliQueueView } from "../../../shared/cli-agents.ts";
+import { CliAgentWorkbench } from "./workbench.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -128,6 +129,96 @@ async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device,
   return key;
 }
 
+it("recovers tracked or handoff claims only and never replays a steer as a normal send", async () => {
+  const { app } = await fixture();
+  const { store, cliHub } = app;
+  app.cliWorkbench.close();
+  const at = Date.now();
+  for (const id of ["untracked", "steer", "tracked", "revision", "compact", "handoff", "handoff-steer"]) {
+    const key = "dev:claude:" + id;
+    store.insert("cli_agent_workbench", {
+      id, session_key: key, created_at: at, updated_at: at,
+      pending_handoff_json: id.startsWith("handoff") ? store.encrypt("{}") : null,
+    });
+    store.insert("cli_agent_outbox", {
+      id, workbench_id: id, session_key: key, seq: id === "compact" ? 0 : 1,
+      delivery: id.endsWith("steer") ? "steer" : "queue", status: "claimed",
+      client_message_id: id, request_id: id, body: store.encrypt(JSON.stringify({ text: "继续" })),
+      op_id: id === "tracked" ? "op1" : null, revises_message_id: id === "revision" ? "old" : null,
+      created_at: at, updated_at: at,
+    });
+  }
+  const restarted = new CliAgentWorkbench(cliHub, store);
+  cleanups.push(() => restarted.close());
+  const status = (id: string) => store.get("SELECT status FROM cli_agent_outbox WHERE id=?", id)?.status;
+  expect(status("untracked")).toBe("claimed");
+  expect(status("steer")).toBe("claimed");
+  expect(status("handoff")).toBe("pending");
+  for (const id of ["tracked", "revision", "compact", "handoff-steer"]) {
+    expect(status(id)).toBe("uncertain");
+    expect(store.get("SELECT pause_reason FROM cli_agent_queue_state WHERE workbench_id=?", id)?.pause_reason).toBe("uncertain");
+  }
+});
+
+describe("regenerate a live prompt", () => {
+  it("binds one device operation to the original item and deduplicates a lost HTTP reply", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "regenerate");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "更新后的问题", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    const reply = await f.call("cli-agents/regenerate", input);
+    expect(reply.data).toMatchObject({ status: "sent", queued: false });
+    expect((await f.call("cli-agents/regenerate", input)).data.messageId).toBe(reply.data.messageId);
+    const otherClient = { ...input, clientMessageId: ids.client(), requestId: ids.request() };
+    expect((await f.call("cli-agents/regenerate", otherClient)).data.code).toBe("turn_changed");
+    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:live", text: input.text, regenerateFrom: "u1" }]);
+    expect(device.ops("interrupt")).toHaveLength(0);
+  });
+
+  it.each([true, false])("replays an unconfirmed receipt without another interruption (held=%s)", async held => {
+    const f = await fixture();
+    const device = await connectDevice(f, "held-revision");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "改写", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    const receipt = { delivery: "unconfirmed", ...(held ? { held: true } : {}) };
+    device.onOp = () => ({ ok: true, result: { turn: 0, started: false, ...receipt } });
+    for (let i = 0; i < 2; i++) {
+      expect((await f.call("cli-agents/regenerate", input)).data).toMatchObject({ status: "sent", ...receipt });
+    }
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("withdraws a late rejection instead of offering an ordinary queue retry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "late-revision");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "改写", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const { data } = await f.call("cli-agents/regenerate", input);
+    expect(data.status).toBe("uncertain");
+    device.turn("live", 1);
+    await until(() => f.app.cliHub.lastTurn(key)?.turn === 1);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries[0]?.status).toBe("uncertain");
+    f.app.cliHub.fromDevice(device.id, { type: "cli.reply", opId: data.operationId, ok: false, error: { code: "turn_changed" } });
+    expect((await f.call("cli-agents/regenerate", input)).data.status).toBe("withdrawn");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.some(entry => entry.id === data.messageId)).toBe(false);
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("does not enqueue a stale prompt even when the device is busy", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "expired");
+    const key = await sessionOn(f, device, "other");
+    const input = { key, delivery: "send", text: "不要排队", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "old" };
+    const handle = device.onOp;
+    device.onOp = message => message.op === "send" ? { ok: false, error: { code: "busy" } } : handle(message);
+    expect((await f.call("cli-agents/regenerate", input)).data.code).toBe("busy");
+    expect((await f.call("cli-agents/regenerate", input)).data.status).toBe("withdrawn");
+    expect(device.ops("send")).toHaveLength(1);
+    expect((await f.call("cli-agents/regenerate", { ...input, delivery: "queue" })).status).toBe(400);
+  });
+});
+
 describe("native context compaction", () => {
   it("orders one compact before queued text, waits for a native receipt and never steers it", async () => {
     const f = await fixture({ graceMs: 0, opTimeoutMs: 4000 });
@@ -159,6 +250,73 @@ describe("native context compaction", () => {
     expect(device.ops("send").map(m => m.args.text)).toEqual(["next"]);
     expect((await f.call("cli-agents/compact", input)).data.queue.entries.some((e: { command?: string }) => e.command)).toBe(false);
     expect(device.ops("compact")).toHaveLength(1);
+  });
+
+  it.each(["busy", "read_only", "unknown"])("only holds messages behind a compact with unresolved delivery (%s)", async code => {
+    const f = await fixture();
+    const device = await connectDevice(f, "compact-refused");
+    const key = await sessionOn(f, device, "refused");
+    const handle = device.onOp;
+    device.onOp = m => m.op === "compact" ? { ok: false, error: { code, message: "private terminal output" } } : handle(m);
+    const queue = () => f.app.cliWorkbench.queueForSessionKey(key);
+    await f.call("cli-agents/compact", { key, requestId: ids.request() });
+    await f.call("cli-agents/send", { key, text: "next", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    device.sessions([runningWire("refused", { state: "idle" })]);
+    const row = await until(() => queue()?.entries.find(e => e.status === "failed" || e.status === "uncertain"));
+    expect(row.errorMessage).not.toBe("private terminal output");
+    if (code === "unknown") {
+      expect(queue()).toMatchObject({ paused: true, pauseReason: "uncertain" });
+      expect(device.ops("send")).toHaveLength(0);
+    } else {
+      await until(() => device.ops("send")[0]);
+      expect(queue()?.paused).toBe(false);
+      expect(device.ops("send").map(m => m.args.text)).toEqual(["next"]);
+      expect(row).toMatchObject({ command: "compact", status: "failed", errorCode: code });
+    }
+    expect(device.ops("compact")).toHaveLength(1);
+    expect(device.ops("interrupt")).toHaveLength(0);
+  });
+
+  it.each(["busy", "unknown"])("keeps a user stop in effect after a %s compact reply", async code => {
+    const f = await fixture({ graceMs: 0, opTimeoutMs: 4000 });
+    const device = await connectDevice(f, "compact-stop");
+    const key = await sessionOn(f, device, "stoppable", "idle");
+    const handle = device.onOp;
+    device.onOp = m => m.op === "compact" ? undefined : handle(m);
+    await f.call("cli-agents/compact", { key, requestId: ids.request() });
+    const op = await until(() => device.ops("compact")[0]);
+    await f.call("cli-agents/send", { key, text: "later", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    await f.call("cli-agents/interrupt", { key, requestId: ids.request() });
+    device.send({ type: "cli.reply", opId: op.opId, ok: false, error: { code } });
+    const queue = () => f.app.cliWorkbench.queueForSessionKey(key);
+    await until(() => queue()?.entries.some(e => e.status === (code === "busy" ? "failed" : "uncertain")));
+    expect(queue()).toMatchObject({ paused: true, pauseReason: "stopped" });
+    expect(device.ops("send")).toHaveLength(0);
+  });
+
+  it("clears a legacy failed compact pause on restart without releasing old messages", async () => {
+    const { app } = await fixture();
+    const { store, cliHub } = app;
+    app.cliWorkbench.close();
+    const at = Date.now();
+    for (const id of ["alone", "pending", "failed", "uncertain"]) {
+      const key = "dev:claude:" + id;
+      store.insert("cli_agent_workbench", { id, session_key: key, created_at: at, updated_at: at });
+      store.insert("cli_agent_queue_state", {
+        workbench_id: id, session_key: key, paused: 1, pause_reason: "failed", updated_at: at,
+      });
+      for (const seq of id === "alone" ? [0] : [0, 1]) {
+        store.insert("cli_agent_outbox", {
+          id: id + seq, workbench_id: id, session_key: key, seq, status: seq === 0 ? "failed" : id,
+          client_message_id: id + seq, request_id: id + seq, delivery: "queue", created_at: at, updated_at: at,
+          body: store.encrypt(JSON.stringify({ text: seq === 0 ? "/compact" : "later" })),
+        });
+      }
+    }
+    const restarted = new CliAgentWorkbench(cliHub, store);
+    cleanups.push(() => restarted.close());
+    expect(restarted.queueForWorkbench("alone").paused).toBe(false);
+    for (const id of ["pending", "failed", "uncertain"]) expect(restarted.queueForWorkbench(id).paused).toBe(true);
   });
 
   it("lets either client cancel or retry, never retrying an uncertain delivery", async () => {
@@ -199,6 +357,65 @@ describe("native context compaction", () => {
 });
 
 describe("queue delivery", () => {
+  it.each(["human", "supervisor", "team:run:worker", "bot:helper"])("pins only human recovery to the original terminal (%s)", async actor => {
+    const f = await fixture();
+    const device = await connectDevice(f, "recovery");
+    const key = await sessionOn(f, device, "interrupted");
+    await f.app.cliWorkbench.submit(actor, key, { text: "next", delivery: "queue", requestId: ids.request(), clientMessageId: ids.client() });
+    device.sessions([runningWire("interrupted", { state: "stopped", liveIn: undefined, terminal: undefined })]);
+    if (actor === "human") {
+      const op = await until(() => device.ops("send")[0]);
+      expect(op.args).toMatchObject({ ref: "claude:interrupted", text: "next", recoverTerminal: "hc://interrupted" });
+    } else {
+      await until(() => f.app.cliWorkbench.queueForSessionKey(key)?.paused);
+      expect(device.ops("send")).toHaveLength(0);
+    }
+    expect(device.ops("interrupt")).toHaveLength(0);
+  });
+
+  it("moves intact pasted blocks with edits to the typed text, but drops changed blocks", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "paste-edit");
+    const key = await sessionOn(f, device, "edit");
+    const card = "示例".repeat(120);
+    const queued = await f.app.cliWorkbench.submit("human", key, {
+      text: `a\n\n${card}`, delivery: "queue", clientMessageId: ids.client(), requestId: ids.request(),
+      pasteRanges: [{ start: 3, length: card.length }],
+    });
+    const edited = f.app.cliWorkbench.editEntry({ entryId: queued.messageId, expectedVersion: queued.version }, `abc\n\n${card}`);
+    expect(edited.pasteRanges).toEqual([{ start: 5, length: card.length }]);
+    const changed = f.app.cliWorkbench.editEntry({ entryId: edited.id, expectedVersion: edited.version }, "abc\n\n新内容");
+    expect(changed.pasteRanges).toBeUndefined();
+  });
+
+  it("keeps paste boundaries through queue delivery, native line endings and transcript reloads", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "paste");
+    const key = await sessionOn(f, device, "paste");
+    const card = "   示例🙂\r\n" + "x".repeat(240);
+    const text = `看下\n\n${card}`;
+    const pasteRanges = [{ start: 4, length: card.length }];
+    const input = { key, text, delivery: "queue", clientMessageId: ids.client(), requestId: ids.request(), pasteRanges };
+    expect((await f.call("cli-agents/send", { ...input, pasteRanges: [{ start: -1, length: 4 }] })).status).toBe(400);
+    expect((await f.call("cli-agents/send", input)).data.queued).toBe(true);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries[0]).toMatchObject({ text, pasteRanges });
+    const hub = f.app.cliHub;
+    const previous = { kind: "user", id: "earlier", text, ts: Date.now() };
+    hub.fromDevice(device.id, { type: "cli.items", ref: "claude:paste", items: [previous] });
+    device.sessions([runningWire("paste", { state: "idle" })]);
+    device.turn("paste", 1);
+    const op = await until(() => device.ops("send")[0]);
+    expect(op.args.text).toBe(text);
+    expect(op.args).not.toHaveProperty("pasteRanges");
+    const item = { kind: "user", id: "native", text: text.replace("\r\n", "\n"), ts: Date.now() };
+    const sameWords = { ...item, id: "later", ts: item.ts + 1 };
+    hub.fromDevice(device.id, { type: "cli.items", ref: "claude:paste", items: [previous, item, sameWords] });
+    const expected = { ...item, pasteRanges: [{ start: 4, length: card.length - 1 }] };
+    expect(hub.cachedPage(key).items).toEqual([previous, expected, sameWords]);
+    device.onOp = () => ({ ok: true, result: { items: [sameWords, item], more: false } });
+    expect((await hub.items("human", key)).items).toEqual([sameWords, expected]);
+  });
+
   it("queues while a turn runs and dispatches in order after each turn ends", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "queue");
@@ -237,6 +454,40 @@ describe("queue delivery", () => {
     device.turn("q1", 2);
     await until(() => device.ops("send").length >= 2, "second dispatch");
     expect(device.ops("send")[1].args.text).toBe("C");
+  });
+
+  it("keeps a Claude change with its queued message, including after edits, and never steers it", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "settings-queue");
+    const key = await sessionOn(f, device, "settings", "running");
+    const claudeSettings = { model: "sonnet", effort: "high" };
+    const request = { key, text: "before", claudeSettings, delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() };
+    const { data } = await f.call("cli-agents/send", request);
+    expect(data.status).toBe("pending");
+    expect((await f.call("cli-agents/send", { ...request, claudeSettings: { effort: "low" } })).status).toBe(409);
+    const edit = f.app.cliWorkbench.editEntry({ entryId: data.messageId, expectedVersion: data.version }, "after");
+    await expect(f.app.cliWorkbench.steerEntry({ entryId: edit.id, expectedVersion: edit.version })).rejects.toMatchObject({ code: "busy" });
+    expect(device.ops("send")).toHaveLength(0);
+    device.sessions([runningWire("settings", { state: "idle" })]);
+    device.turn("settings", 1);
+    const op = await until(() => device.ops("send")[0]);
+    expect(op.args).toMatchObject({ ref: "claude:settings", text: "after", claudeSettings });
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("does not deadlock the queued message behind a queued /effort or /model switch even when the device reports started=true", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "effort-queue");
+    const key = await sessionOn(f, device, "q-effort", "running");
+    await f.call("cli-agents/send", { key, text: "/effort xhigh", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    await f.call("cli-agents/send", { key, text: "这里如果没有就不要渲染", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+
+    // Current turn ends: `/effort xhigh` goes first (and mock returns started=true without a turn.end),
+    // yet the real queued message right behind it must dispatch immediately without waiting forever.
+    device.sessions([runningWire("q-effort", { state: "idle" })]);
+    device.turn("q-effort", 1);
+    await until(() => device.ops("send").length >= 2, "both /effort and queued message dispatched");
+    expect(device.ops("send").map((op) => op.args.text)).toEqual(["/effort xhigh", "这里如果没有就不要渲染"]);
   });
 
   it("releases the ACP queue only for the matching turn, even when it finishes before the receipt", async () => {
@@ -359,6 +610,45 @@ describe("queue delivery", () => {
     expect((await f.call("cli-agents/send", submit)).data).toMatchObject({ ...result, status: "sent", queued: false });
     expect((await f.call("cli-agents/send", submit)).data).toMatchObject({ status: "sent", nativeQueued: true, queued: false, delivery: "unconfirmed" });
     expect(device.ops("send")).toHaveLength(2);
+  });
+
+  it("holds the Codex queue behind every pending card, then wakes without an idle transition", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-approvals");
+    const key = keyOf(device, "held", "codex"), ref = "codex:held";
+    device.sessions([runningWire("held", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.send({ type: "cli.request", ref, id: "q", kind: "question", tool: "request_user_input_async", summary: "OS?",
+      questions: [{ question: "OS?", options: [{ label: "Android" }] }], expiresAt: Date.now() + 60_000 });
+    device.send({ type: "cli.request", ref, id: "p", kind: "permission", tool: "shell", summary: "pwd", expiresAt: Date.now() + 60_000 });
+    await until(() => f.app.cliHub.requests(key).length === 2);
+    const queued = { key, text: "next", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() };
+    await f.call("cli-agents/send", queued);
+    device.send({ type: "cli.request.resolved", id: "p", by: "terminal" });
+    await until(() => f.app.cliHub.requests(key).length === 1);
+    expect(device.ops("send")).toHaveLength(0);
+    device.send({ type: "cli.request.resolved", id: "q", by: "terminal" });
+    await until(() => device.ops("send").length === 1);
+    await f.call("cli-agents/send", queued);
+    expect(device.ops("send").map(op => op.args.text)).toEqual(["next"]);
+  });
+
+  it("repumps Codex after an input lock that outlives the idle event", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-locked");
+    const key = keyOf(device, "locked", "codex");
+    device.sessions([runningWire("locked", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = () => undefined;
+    const first = f.app.cliHub.send("owner", key, "initial");
+    const pending = await until(() => device.ops("send")[0]);
+    await f.call("cli-agents/send", { key, text: "after", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(device.ops("send")).toHaveLength(1);
+    device.onOp = () => ({ ok: true, result: { turn: 1, started: true } });
+    device.send({ type: "cli.reply", opId: pending.opId, ok: true, result: { turn: 0, started: false } });
+    await first;
+    await until(() => device.ops("send").length === 2);
+    expect(device.ops("send").map(op => op.args.text)).toEqual(["initial", "after"]);
   });
 
   it("persists only fixed Codex blockers, drops them on edit, and never revives a withdrawn entry", async () => {
@@ -520,6 +810,23 @@ describe("queue delivery", () => {
 });
 
 describe("idempotency and races", () => {
+  it("reads a lost receipt by both IDs without exposing the message or dispatching again", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "read-receipt");
+    const key = await sessionOn(f, device, "receipt", "idle");
+    const input = { key, text: "private message", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() };
+    const sent = await f.call("cli-agents/send", input);
+    const receipt = (requestId: string, clientMessageId: string) => f.get("cli-agents/send-receipt?" + new URLSearchParams({ key, requestId, clientMessageId }));
+    const found = await receipt(input.requestId, input.clientMessageId);
+    expect(found.status).toBe(200);
+    expect(found.data.messageId).toBe(sent.data.messageId);
+    expect(JSON.stringify(found.data)).not.toContain(input.text);
+    expect((await receipt(ids.request(), input.clientMessageId)).status).toBe(404);
+    expect((await receipt(input.requestId, ids.client())).status).toBe(404);
+    expect((await f.call("cli-agents/send", input)).data.messageId).toBe(sent.data.messageId);
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
   it("reuses the queued entry if the device reports the turn ended during steering", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "late-guide");
@@ -613,6 +920,7 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
     reply({ ok: true, result: { ...unconfirmed, nativeQueued: true } });
     expect(entry()?.status).toBe("sent");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
     expect((await f.call("cli-agents/send", request)).data).toMatchObject({ status: "sent", nativeQueued: true, delivery: "unconfirmed" });
     expect(device.ops("send")).toHaveLength(1);
   });
@@ -650,7 +958,15 @@ describe("uncertain outcomes", () => {
     // a second queued entry stays behind the uncertain head
     const next = await f.call("cli-agents/send", { key, text: "排队的", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
     expect(next.data.queued).toBe(true);
-    await wait(60);
+    device.turn("u1", 9);
+    device.sessions([runningWire("u1", { state: "waiting" })]);
+    device.sessions([runningWire("u1", { state: "running" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "running");
+    device.sessions([runningWire("u1", { state: "idle" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    const retained = f.app.cliWorkbench.queueForSessionKey(key)!;
+    expect(retained).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    expect(retained.entries.map(entry => entry.status)).toEqual(["uncertain", "pending"]);
     expect(device.ops("send")).toHaveLength(1);
     // the device answers the op late; resume settles the head from the op row
     answered = true;
@@ -663,6 +979,69 @@ describe("uncertain outcomes", () => {
     }, "uncertain settled from the op row");
     await until(() => device.ops("send").length === 2, "next entry after reconcile");
     expect(device.ops("send")[1].args.text).toBe("排队的");
+  });
+
+  it("allows withdrawing an uncertain entry to clear the pause and unblock later queued entries", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "withdraw-uncertain");
+    const key = keyOf(device, "wu1", "codex");
+    device.sessions([runningWire("wu1", { engine: "codex", state: "idle", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    let first = true;
+    device.onOp = (message) => {
+      if (message.op === "send" && first) {
+        first = false;
+        return { ok: false, error: { code: "unknown" } };
+      }
+      return { ok: true, result: { turn: 1, started: false } };
+    };
+    const sent = await f.call("cli-agents/send", { key, text: "卡住的引导", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(sent.data.status).toBe("uncertain");
+    await f.call("cli-agents/send", { key, text: "下一条排队", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    const queue = f.app.cliWorkbench.queueForSessionKey(key)!;
+    expect(queue.paused).toBe(true);
+    expect(queue.pauseReason).toBe("uncertain");
+    const uncertain = queue.entries.find((e) => e.status === "uncertain")!;
+    device.sessions([runningWire("wu1", { engine: "codex", state: "running", sendVia: "terminal" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "running");
+    device.sessions([runningWire("wu1", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(true);
+    expect(device.ops("send")).toHaveLength(1);
+    const withdrawn = await f.call("cli-agents/queue/withdraw", { entryId: uncertain.id, expectedVersion: uncertain.version });
+    expect(withdrawn.status).toBe(200);
+    expect(withdrawn.data.entry.status).toBe("withdrawn");
+    await until(() => device.ops("send").length === 2, "next queued entry dispatched after withdrawing uncertain head");
+    expect(device.ops("send")[1].args.text).toBe("下一条排队");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
+  });
+
+  it("keeps an uncertain steer withdrawable across turns without pausing an empty queue", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "steer-unknown");
+    const key = keyOf(device, "sr1", "codex");
+    device.sessions([runningWire("sr1", { engine: "codex", state: "running", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const steered = await f.call("cli-agents/send", { key, text: "引导一下", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(steered.data.status).toBe("uncertain");
+    const before = f.app.cliWorkbench.queueForSessionKey(key)!;
+    expect(before.paused).toBe(false);
+    expect(before.entries.map((e) => e.status)).toEqual(["uncertain"]);
+    for (const state of ["waiting", "running"] as const) {
+      device.sessions([runningWire("sr1", { engine: "codex", state, sendVia: "terminal" })]);
+      await until(() => f.app.cliHub.session(key)?.state === state);
+      expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.map((e) => e.status)).toEqual(["uncertain"]);
+    }
+    device.turn("sr1", 1, "codex");
+    device.sessions([runningWire("sr1", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toEqual(before);
+    const entry = before.entries[0];
+    const result = await f.call("cli-agents/queue/withdraw", { entryId: entry.id, expectedVersion: entry.version });
+    expect(result.data.entry.status).toBe("withdrawn");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries).toEqual([]);
+    expect(device.ops("steer")).toHaveLength(1);
   });
 });
 
@@ -826,7 +1205,8 @@ describe("notes", () => {
     // asking for notes does not create a logical row
     expect((await f.get("cli-agents")).data.workbench.find((s: any) => s.sessionKey === key)).toBeUndefined();
     const noteId = "note-" + ids.client();
-    const created = await f.call("cli-agents/notes", { key, id: noteId, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1 });
+    const context = { prefix: "存在并发", suffix: "的写入路径" };
+    const created = await f.call("cli-agents/notes", { key, id: noteId, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1, context });
     expect(created.status).toBe(200);
     expect(created.data.note).toMatchObject({ id: noteId, sessionKey: key, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1, version: 1 });
     // the same id again is the same note, not a second one
@@ -840,9 +1220,12 @@ describe("notes", () => {
     const stored = f.app.store.all("SELECT content FROM cli_agent_notes").map((row) => String(row.content)).join("");
     expect(stored).not.toContain("竞态条件");
     expect(stored).not.toContain("这里要加锁");
+    expect(stored).not.toContain(context.prefix);
+    expect(stored).not.toContain(context.suffix);
+    expect(listed[0]?.context).toEqual(context);
 
     const edited = await f.call("cli-agents/notes/update", { id: noteId, expectedVersion: 1, body: "改成读写锁" });
-    expect(edited.data.note).toMatchObject({ body: "改成读写锁", version: 2, quote: "竞态条件" });
+    expect(edited.data.note).toMatchObject({ body: "改成读写锁", version: 2, quote: "竞态条件", context });
     const stale = await f.call("cli-agents/notes/update", { id: noteId, expectedVersion: 1, body: "旧版本的修改" });
     expect(stale.status).toBe(409);
     expect((await f.call("cli-agents/notes/delete", { id: noteId, expectedVersion: 1 })).status).toBe(409);
@@ -879,6 +1262,8 @@ describe("notes", () => {
       { key: a, message: "m", quote: "q", body: "" },
       { key: a, message: "m", quote: "q", body: "x", start: 5, end: 5 },
       { key: a, message: "m", quote: "q", body: "x", start: 1 },
+      { key: a, message: "m", quote: "q", body: "x", context: { prefix: 0, suffix: "" } },
+      { key: a, message: "m", quote: "q", body: "x", context: { prefix: "", suffix: "s".repeat(33) } },
       { key: "not a key", message: "m", quote: "q", body: "x" },
     ]) expect((await f.call("cli-agents/notes", bad)).status).toBe(400);
     expect((await f.call("cli-agents/notes", { key: a, message: "m", quote: "q", body: "x".repeat(4001) })).status).toBe(413);
@@ -893,5 +1278,27 @@ describe("notes", () => {
     expect(member?.status).toBe(403);
     const write = await f.app.cliRoutes.handle({ method: "POST", pathname: "/api/cli-agents/notes", search: new URLSearchParams(), sessionId: "s", owner: false, data: { key: "d:claude:a", message: "m", quote: "q", body: "b" } });
     expect(write?.status).toBe(403);
+  });
+
+  it("refuses non-human actors attempting to resume a paused queue while allowing the human owner", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "human-only-resume");
+    const key = await sessionOn(f, device, "r1", "running");
+    const queued = await f.call("cli-agents/send", { key, text: "排队消息", delivery: "queue", clientMessageId: "m-resume-1", requestId: ids.request() });
+    expect(queued.status).toBe(200);
+    await f.call("cli-agents/interrupt", { key, requestId: ids.request() });
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "stopped" });
+
+    for (const actor of ["bot:b1", "team:run1:lead", "supervisor", "system", "bot-links", ""]) {
+      expect(() => f.app.cliWorkbench.resume(actor, key)).toThrow("只有用户本人可以恢复暂停的队列");
+    }
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "stopped" });
+
+    device.sessions([runningWire("r1", { state: "idle" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle", "idle");
+    const resumed = await f.call("cli-agents/queue/resume", { key });
+    expect(resumed.status).toBe(200);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
+    await until(() => device.ops("send").some((op) => op.args.text === "排队消息"), "queued message sent after human resume");
   });
 });

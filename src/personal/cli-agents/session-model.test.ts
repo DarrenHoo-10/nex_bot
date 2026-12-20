@@ -3,7 +3,59 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
-import { canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { computeSessionSortUpdates } from "../../../shared/cli-agents";
+import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderRecentChildren, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+
+describe("recent session branches", () => {
+  it("retains orphans, drops ineligible ancestors and safely cuts cycles", () => {
+    const [a, b, solo, hidden] = ["a", "b", "solo", "hidden"].map(nativeId => session({ nativeId }));
+    const parent = new Map([[a.key, b.key], [b.key, a.key], [solo.key, hidden.key]]);
+    const rows = recentSessionOutline([a, b, solo], [a, b, solo, hidden, solo], s => parent.get(s.key), () => false);
+    expect(rows.map(r => [r.session.key, r.depth])).toEqual([[b.key, 0], [a.key, 1], [solo.key, 0]]);
+  });
+
+  it("keeps a sibling rail under the grandchild and counts direct children when folded", () => {
+    const [lead, worker, review, qa] = ["lead", "worker", "review", "qa"].map(nativeId => session({ nativeId }));
+    const parent = new Map([[worker.key, lead.key], [review.key, worker.key], [qa.key, lead.key]]);
+    const rows = recentSessionOutline([lead, worker, review, qa], [review, qa], s => parent.get(s.key), key => key === worker.key);
+    expect(rows.map(r => [r.session.nativeId, r.childCount, r.guides])).toEqual([
+      ["lead", 2, []], ["worker", 1, [1]], ["qa", 0, []],
+    ]);
+    const open = recentSessionOutline([lead, worker, review, qa], [review, qa], s => parent.get(s.key), () => false);
+    expect(open[2].guides).toEqual([1]);
+  });
+
+  it("keeps root branches ranked by recency while stabilizing sibling order inside each parent", () => {
+    const lead = session({ nativeId: "lead", createdAt: 100, lastActivityAt: 100 });
+    const olderChild = session({ nativeId: "older", createdAt: 200, lastActivityAt: 500 });
+    const newerChild = session({ nativeId: "newer", createdAt: 300, lastActivityAt: 300 });
+    const solo = session({ nativeId: "solo", createdAt: 400, lastActivityAt: 400 });
+    const parent = new Map([[olderChild.key, lead.key], [newerChild.key, lead.key]]);
+    const ranked = [olderChild, solo, newerChild, lead];
+    const rows = recentSessionOutline([lead, olderChild, newerChild, solo], ranked, s => parent.get(s.key), () => false, orderRecentChildren);
+    expect(rows.map(r => [r.session.nativeId, r.depth])).toEqual([
+      ["lead", 0], ["newer", 1], ["older", 1], ["solo", 0],
+    ]);
+  });
+
+  it("keeps recent child order fixed across same-ms createdAt, missing createdAt, sortOrder ties and pendingOrders", () => {
+    const sameA = session({ nativeId: "a", createdAt: 1000, lastActivityAt: 1000 });
+    const sameB = session({ nativeId: "b", createdAt: 1000, lastActivityAt: 9000 });
+    expect(orderRecentChildren([sameB, sameA]).map(s => s.nativeId)).toEqual(["a", "b"]);
+    expect(orderRecentChildren([{ ...sameA, lastActivityAt: 9500 }, { ...sameB, lastActivityAt: 1000 }]).map(s => s.nativeId)).toEqual(["a", "b"]);
+
+    const noCreatedA = session({ nativeId: "x1", createdAt: undefined, lastActivityAt: 100 });
+    const noCreatedB = session({ nativeId: "x2", createdAt: undefined, lastActivityAt: 9000 });
+    expect(orderRecentChildren([noCreatedB, noCreatedA]).map(s => s.nativeId)).toEqual(["x1", "x2"]);
+
+    const tiedA = session({ nativeId: "t1", sortOrder: 500, createdAt: 200, lastActivityAt: 100 });
+    const tiedB = session({ nativeId: "t2", sortOrder: 500, createdAt: 200, lastActivityAt: 9000 });
+    expect(orderRecentChildren([tiedB, tiedA]).map(s => s.nativeId)).toEqual(["t1", "t2"]);
+
+    const overrides = new Map<CliSessionKey, number>([[tiedB.key, 600]]);
+    expect(orderRecentChildren([tiedA, tiedB], overrides).map(s => s.nativeId)).toEqual(["t2", "t1"]);
+  });
+});
 
 describe("grouping", () => {
   it("groups by computer, then agent, newest first, online computers first", () => {
@@ -121,6 +173,22 @@ describe("what the composer offers", () => {
     expect(canAttach(session({ terminal: undefined }))).toBe(false);
     expect(canAttach(session({ state: "stopped" }))).toBe(false);
     expect(canAttach(session({ liveIn: "terminal" }))).toBe(false);
+  });
+
+  it("distinguishes terminal blockers in order of availability", () => {
+    expect(terminalBlocker(session())).toBeNull();
+    expect(terminalBlocker(session({ online: false, state: "stopped" }))).toBe("offline");
+    expect(terminalBlocker(session({ state: "stopped", terminal: undefined }))).toBe("stopped");
+    expect(terminalBlocker(session({ liveIn: "desktop" }))).toBe("unmanaged");
+    expect(terminalBlocker(session({ terminal: undefined }))).toBe("unmanaged");
+  });
+
+  it("can start a pending account handoff only on a connected terminal-capable engine", () => {
+    const stopped = session({ state: "stopped", terminal: undefined });
+    expect(terminalBlocker(stopped, true)).toBeNull();
+    expect(terminalBlocker({ ...stopped, online: false }, true)).toBe("offline");
+    expect(terminalBlocker(session({ engine: "agy" }), true)).toBe("unmanaged");
+    expect(terminalBlocker(session({ engine: "zcode" }), true)).toBe("unmanaged");
   });
 });
 
@@ -349,6 +417,38 @@ describe("project order", () => {
     expect(moveProject(["a", "b", "c"], "c", "a", false)).toEqual(["c", "a", "b"]);
     expect(moveProject(["a", "b", "c"], "a", "b", true)).toEqual(["b", "a", "c"]);
     expect(moveProject(["a", "b"], "a", "missing", true)).toEqual(["a", "b"]);
+  });
+});
+
+describe("session order", () => {
+  const row = (id: string, createdAt: number | undefined, lastActivityAt: number, sortOrder?: number) => ({
+    key: `dev1:claude:${id}` as const,
+    createdAt,
+    lastActivityAt,
+    sortOrder,
+  });
+
+  it("orders sessions without sortOrder by createdAt descending and falls back to lastActivityAt", () => {
+    const rows = [row("old", 10, 99), row("new", 30, 1), row("mid", 20, 50)];
+    expect([...rows].sort(byCreatedDesc).map((r) => r.key)).toEqual(["dev1:claude:new", "dev1:claude:mid", "dev1:claude:old"]);
+    const legacy = [row("a", undefined, 10), row("b", undefined, 30), row("c", undefined, 20)];
+    expect(orderSessions(legacy).map((r) => r.key)).toEqual(["dev1:claude:b", "dev1:claude:c", "dev1:claude:a"]);
+  });
+
+  it("prefers user-defined sortOrder, places newly created sessions first, and keeps newly discovered old sessions in place", () => {
+    const rows = [row("a", 10, 999, 25), row("b", 20, 1), row("c", 5, 2), row("d", 40, 40)];
+    expect(orderSessions(rows).map((r) => r.key)).toEqual(["dev1:claude:d", "dev1:claude:a", "dev1:claude:b", "dev1:claude:c"]);
+    const updates = computeSessionSortUpdates(rows, "dev1:claude:c", "dev1:claude:d", false);
+    expect(updates).toEqual([{ key: "dev1:claude:c", sortOrder: 41 }]);
+    const between = computeSessionSortUpdates(rows, "dev1:claude:c", "dev1:claude:a", false);
+    expect(between).toEqual([{ key: "dev1:claude:c", sortOrder: 32.5 }]);
+  });
+
+  it("rebalances when dragging between sessions with identical scores", () => {
+    const rows = [row("a", 100, 100), row("b", 100, 100), row("c", 100, 100)];
+    const updates = computeSessionSortUpdates(rows, "dev1:claude:c", "dev1:claude:b", false);
+    const merged = new Map(updates.map((u) => [u.key, u.sortOrder!]));
+    expect(orderSessions(rows, merged).map((r) => r.key)).toEqual(["dev1:claude:a", "dev1:claude:c", "dev1:claude:b"]);
   });
 });
 

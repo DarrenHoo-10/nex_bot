@@ -4,7 +4,7 @@
 
 /* ---------- Shell ---------- */
 .app.rk-workspace {
-  --lw: 252px; --rw: 296px; --gap: 14px; --ease: cubic-bezier(.3, .7, .2, 1);
+  --lw: 320px; --rw: 296px; --gap: 14px; --ease: cubic-bezier(.3, .7, .2, 1);
   --me-a: color-mix(in srgb, var(--bot-color, #23756d) 94%, #fff);
   --me-b: var(--bot-color, #23756d);
   display: grid;
@@ -42,7 +42,6 @@
   height: 36px; margin: 0 2px 6px; padding: 0 12px;
   border: 0; border-radius: 12px; background: var(--wash); color: var(--muted-foreground);
 }
-.rk-workspace .sidebar-search:focus-within { box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 45%, transparent); }
 .rk-workspace .sidebar-search input { font-size: 12.5px; }
 .rk-workspace .sidebar-search input::placeholder { color: var(--muted-foreground); opacity: 1; }
 .rk-workspace .contact-list-label { padding: 14px 10px 6px; font-size: 11px; }
@@ -98,7 +97,8 @@
 .rk-workspace .header-actions .bt-round:hover { background: var(--glass-strong); }
 .rk-workspace .header-actions .bt-round.selected { background: var(--foreground); color: var(--background); border-color: transparent; }
 .rk-workspace .header-actions .assistant-inspector-toggle[aria-expanded="true"] { color: var(--identity-accent); background: var(--secondary); border-color: var(--identity-accent); }
-.rk-workspace .memory-pill { display: inline-flex; align-items: center; gap: 5px; max-width: 240px; padding: 5px 12px; border: 0; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--glass-strong); color: var(--identity-accent); font-size: 11.5px; box-shadow: var(--shadow-card); }
+.rk-workspace .memory-pill { display: inline-flex; align-items: center; gap: 5px; max-width: 260px; padding: 5px 10px 5px 12px; border: 0; border-radius: 999px; background: var(--glass-strong); color: var(--identity-accent); font-size: 11.5px; box-shadow: var(--shadow-card); cursor: pointer; }
+.rk-workspace .memory-pill:hover { background: var(--card); box-shadow: var(--shadow-float, var(--shadow-card)); }
 
 .rk-workspace .update-banner, .rk-workspace .error-banner {
   flex: none; align-self: center; display: flex; align-items: center; justify-content: center; gap: 10px;
@@ -170,14 +170,9 @@
 .rk-workspace .message-meta { display: flex; align-items: center; gap: 10px; min-height: 18px; margin: 0; padding: 0 4px; font-size: 11px; color: var(--muted-foreground); opacity: 1; }
 .rk-workspace .message-meta time { margin: 0; font-size: 10.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .rk-workspace .message.user .message-meta { justify-content: flex-end; }
-.rk-workspace .message-tools { display: inline-flex; align-items: center; gap: 2px; opacity: 0; transition: opacity .14s ease 200ms; }
-.rk-workspace .message:hover .message-tools, .rk-workspace .message:focus-within .message-tools { opacity: 1; transition-delay: 0s; }
+.rk-workspace .message-tools { display: inline-flex; align-items: center; gap: 2px; }
 .rk-workspace .message-tools button { padding: 2px 6px; border: 0; border-radius: 6px; background: none; font-size: 11px; color: var(--muted-foreground); }
 .rk-workspace .message-tools button:hover { background: var(--wash); color: var(--foreground); }
-/* Inside a group the actions float over the gap, so only the last message adds a time row. */
-.rk-workspace .message.assistant:not(.group-end) .message-meta { position: absolute; left: 12px; bottom: -13px; z-index: 2; min-height: 0; padding: 1px 4px; border-radius: 999px; background: var(--glass-strong); box-shadow: var(--shadow-card); pointer-events: none; opacity: 0; transition: opacity .14s ease; }
-.rk-workspace .message.assistant:not(.group-end):hover .message-meta, .rk-workspace .message.assistant:not(.group-end):focus-within .message-meta { opacity: 1; pointer-events: auto; }
-.rk-workspace .message.assistant:not(.group-end) .message-tools { opacity: 1; }
 
 /* ---------- Document card ---------- */
 .rk-workspace .doc { width: 100%; overflow: hidden; border-radius: 20px; background: var(--card); box-shadow: var(--shadow-card); }
@@ -230,7 +225,6 @@
   display: flex; flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 6px;
   margin: 0; padding: 8px 8px 7px 10px; border-radius: 23px;
 }
-.rk-workspace .composer.conversation-input:focus-within { border-color: color-mix(in srgb, var(--identity-accent) 55%, var(--glass-edge)); box-shadow: var(--shadow-float), 0 0 0 3px color-mix(in srgb, var(--identity-accent) 10%, transparent); }
 .rk-workspace .composer-toolbar { display: flex; align-items: center; justify-content: flex-start; gap: 4px; width: 100%; min-width: 0; }
 .rk-workspace .composer-actions { display: contents; }
 .rk-workspace .job-composer-actions { justify-content: flex-end; }
@@ -290,7 +284,7 @@
 .rk-workspace .inspector-tabs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0; margin: 0 4px 6px; padding: 3px; border: 0; border-radius: 999px; background: var(--wash); }
 .rk-workspace .inspector-tabs button, .rk-workspace .inspector-tabs button.selected { flex: none; padding: 6px 0; border: 0; border-radius: 999px; background: none; font-size: 12px; font-weight: 500; color: var(--secondary-foreground); }
 .rk-workspace .inspector-tabs button.selected { background: var(--card); color: var(--foreground); box-shadow: 0 1px 4px #1e32501a; }
-.rk-workspace .inspector-content { flex: 1; min-height: 0; padding: 0 4px 8px; overflow-y: auto; scrollbar-width: none; }
+.rk-workspace .inspector-content { flex: 1; min-height: 0; padding: 0 4px 8px; overflow-x: hidden; overflow-y: auto; scrollbar-width: none; }
 .rk-workspace .inspector-content::-webkit-scrollbar { display: none; }
 .rk-workspace .inspector-content h2, .rk-workspace .inspector-content h3.day-label { margin: 14px 2px 6px; font-size: 11.5px; font-weight: 600; color: var(--muted-foreground); }
 .rk-workspace .inspector-content h2:first-child { margin-top: 10px; }
@@ -318,7 +312,7 @@
   .rk-workspace .inspector.ds-drawer > * { min-width: 244px; }
 }
 @media (max-width: 1040px) {
-  .rk-workspace[data-page="agent"] > main > header { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .rk-workspace[data-page="agent"] > main > header { grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr); }
   .app.rk-workspace, .app.rk-workspace[data-right="closed"], .app.rk-workspace[data-right="open"] { --rw: 0px; }
   .rk-workspace .inspector.ds-drawer { position: fixed; z-index: 40; top: 14px; right: 14px; bottom: 14px; width: min(320px, calc(100vw - 28px)); background: var(--drawer-surface); box-shadow: var(--shadow-float); }
   .rk-workspace .inspector.ds-drawer > * { min-width: 0; }
@@ -335,7 +329,7 @@
   .rk-workspace .header-actions .memory-pill { display: none; }
   .rk-workspace .transcript { padding: 8px 12px 16px; }
   .rk-workspace .message.user .message-body { max-width: 86%; }
-  .rk-workspace .message-tools { opacity: 1; }
+  .rk-workspace .message-tools button { min-height: 32px; }
   .rk-workspace .composer-area { padding: 0 10px max(12px, env(safe-area-inset-bottom)); }
   .rk-workspace .inspector.ds-drawer { top: 0; right: 0; bottom: 0; width: min(340px, 94vw); border-radius: 24px 0 0 24px; }
   .app.rk-workspace[data-right="closed"] .inspector.ds-drawer { transform: translateX(100%); }

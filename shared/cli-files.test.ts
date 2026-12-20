@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { fileKind, fileMime, findFileRefs, parseFileRef, relativeInside, resolveFileRef } from "./cli-files.ts";
+import { canPreviewFile, fileKind, fileMime, findFileRefs, parseFileRef, relativeInside, resolveFileRef } from "./cli-files.ts";
 
 describe("parseFileRef", () => {
   it("reads lines and columns in the forms agents write", () => {
+    expect(parseFileRef("README.md:12-13")).toEqual({ path: "README.md", line: 12, endLine: 13 });
+    expect(parseFileRef("javascript:note.md:12")).toBeUndefined();
     expect(parseFileRef("src/a.ts:42")).toEqual({ path: "src/a.ts", line: 42 });
     expect(parseFileRef("src/a.ts:42:7")).toEqual({ path: "src/a.ts", line: 42, column: 7 });
     expect(parseFileRef("src/a.ts#L12-L20")).toEqual({ path: "src/a.ts", line: 12, endLine: 20 });
@@ -42,6 +44,8 @@ describe("paths", () => {
   it("resolves against a folder in its own style", () => {
     expect(resolveFileRef(String.raw`D:\repo\docs`, "../src/a.ts")).toBe(String.raw`D:\repo\src\a.ts`);
     expect(resolveFileRef("/home/u/repo", "./a/b.md")).toBe("/home/u/repo/a/b.md");
+    expect(resolveFileRef("docs", "../report.pdf")).toBe("report.pdf");
+    expect(resolveFileRef("docs", "../../report.pdf")).toBe("../report.pdf");
     expect(resolveFileRef("/x", "/abs.ts")).toBe("/abs.ts");
     expect(resolveFileRef("/x", "~/a.md")).toBe("~/a.md");
   });
@@ -50,6 +54,13 @@ describe("paths", () => {
     expect(relativeInside(String.raw`D:\Repo`, String.raw`d:\repo\docs\x.html`)).toBe("docs/x.html");
     expect(relativeInside("/a/b", "/a/b/c/d.html")).toBe("c/d.html");
     expect(relativeInside("/a/b", "/a/bc/d.html")).toBeUndefined();
+  });
+
+  it("distinguishes files with a viewer from download-only attachments", () => {
+    for (const ext of ["doc", "docx", "XLS", "xlsx", "ppt", "pptx", "pdf", "html", "svg", "mp3", "json", "md"]) {
+      expect(canPreviewFile(`报告.${ext}`)).toBe(true);
+    }
+    for (const ext of ["zip", "tgz", "exe", "wasm", "otf"]) expect(canPreviewFile(`file.${ext}`)).toBe(false);
   });
 
   it("names kinds and content types", () => {

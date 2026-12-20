@@ -85,7 +85,7 @@ try {
     await until(() => evaluate("!document.querySelector('.send').disabled"));
     await click(".send");
   };
-  await until(async () => { if (await evaluate("!!document.querySelector('.approval')")) await click(".approval .actions button"); return evaluate("document.querySelector('.transcript').textContent.includes('已经写入长期记忆。')"); }, "tool reply committed", 60000);
+  await until(async () => { if (await evaluate("!!document.querySelector('.approval')")) await click(".approval .actions button[data-decision=once]"); return evaluate("document.querySelector('.transcript').textContent.includes('已经写入长期记忆。')"); }, "tool reply committed", 60000);
   await evaluate("[...document.querySelectorAll('.transcript details')].forEach(el=>el.open=true)");
   await until(() => evaluate("!!document.querySelector('.transcript .step-row')"), "tool activity row");
   await click(".transcript .step-row");
@@ -112,7 +112,7 @@ try {
   const board = "<div style=\"font:14px system-ui;padding:18px\"><h2>经营看板</h2><p>宽度验证用示例内容</p></div>";
   model.scripts.push({ kind: "openai-tool", calls: [{ id: "board-fixture", name: "broker", args: JSON.stringify({ action: "html.render", content: board }) }] }, { kind: "openai-text", text: "看板已生成。" });
   await send("给我一个交互看板示例。");
-  await until(async () => { if (await evaluate("!!document.querySelector('.approval')")) await click(".approval .actions button"); return evaluate("document.querySelector('.transcript .html-preview iframe') !== null"); }, "published preview card", 60000);
+  await until(async () => { if (await evaluate("!!document.querySelector('.approval')")) await click(".approval .actions button[data-decision=once]"); return evaluate("document.querySelector('.transcript .html-preview iframe') !== null"); }, "published preview card", 60000);
   await until(() => evaluate("document.querySelector('.transcript .html-preview').offsetWidth >= 950"), "preview fills the widened column");
   const edges = await evaluate("(()=>{const card=document.querySelector('.transcript .message.assistant:has(.markdown > .html-preview) .html-preview').getBoundingClientRect();const pill=document.querySelector('.transcript .message.assistant:has(.markdown > .html-preview) .tool-activity-disclosure').getBoundingClientRect();return {card:card.left,pill:pill.left};})()");
   assert.equal(Math.abs(edges.card - edges.pill) < 3, true, "preview left edge aligns with the message column");

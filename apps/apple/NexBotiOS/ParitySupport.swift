@@ -53,11 +53,11 @@ struct Chip: View {
                 Text(title).lineLimit(1)
             }
             .font(.footnote.weight(.medium))
-            .foregroundStyle(selected ? Theme.primaryForeground : Theme.foreground)
+            .foregroundStyle(selected ? Theme.onInk : Theme.foreground)
             .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(selected ? Theme.primary : Theme.secondary, in: Capsule())
+            .background(selected ? Theme.ink : Theme.secondary, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.button)
     }
 }
 
@@ -67,11 +67,11 @@ struct SectionHeader: View {
     var trailing: (icon: String, label: String, action: () -> Void)?
     var body: some View {
         HStack {
-            Text(title).font(.footnote.weight(.bold))
+            Text(title).font(.footnote.weight(.semibold))
             Spacer()
             if let trailing {
                 Button(action: trailing.action) { Image(systemName: trailing.icon).font(.system(size: 15, weight: .medium)).frame(width: 32, height: 28) }
-                    .buttonStyle(.plain).foregroundStyle(Theme.muted).accessibilityLabel(trailing.label)
+                    .iosTonePress(.icon).foregroundStyle(Theme.muted).accessibilityLabel(trailing.label)
             }
         }
     }
@@ -88,16 +88,17 @@ struct SheetError: View {
 extension View {
     /// Form sheets use the app background instead of the grouped gray.
     func sheetFormStyle() -> some View {
-        scrollContentBackground(.hidden).background(Theme.background).textCase(nil)
+        scrollContentBackground(.hidden).background(Theme.canvas).textCase(nil)
     }
 }
 
 #if DEBUG
 /// DEBUG-only UI automation of the agent screens (simulators cannot be tapped from scripts). The file named by
 /// NEXBOT_DEBUG_UI_FILE is polled and consumed line by line as `<name> [argument]`; views react with `.debugCommand`.
-/// Names: createagent, identity, avatar [companion|portrait|state:<id>|pick:<n>], policy, memoryedit,
+/// Names: createagent, identity, avatar [plush:<id>|state:<id>|pick:<n>], policy, memoryedit,
 /// archive, pin, type <text>, quote, mention, search <text>, find <q>, reflect <q>, expand, forgetpreview <q>, filechip <path>,
-/// toolstep, scroll top|bottom, workstop, resume, runroutine, togglegroup.
+/// toolstep, scroll top|bottom, workstop, resume, runroutine, togglegroup,
+/// computer-pill [off], computer-demo <preset|close>, computer-open (live viewer of the active computer task), computer-stop.
 @MainActor @Observable
 final class UIDebug {
     static let shared = UIDebug()

@@ -1,12 +1,53 @@
 import { describe, expect, it } from "vitest";
-import { parseCliItems, type CliItem } from "../../shared/cli-agents.ts";
+import { SUMMARY_MAX, TURN_PREVIEW_MAX, parseCliItems, type CliItem } from "../../shared/cli-agents.ts";
 import { conversationPage, projectConversation } from "./cli-conversation.ts";
 
 const user = (i: number): CliItem => ({ kind: "user", id: `u${i}`, text: `prompt ${i}`, ts: i, seq: i });
 const action = (i: number): CliItem => ({ kind: "tool", id: `t${i}`, name: "Bash", input: "internal command", output: `private output ${i}`, status: "ok", ts: i, seq: i });
 const answer = (i: number): CliItem => ({ kind: "assistant", id: `a${i}`, text: `answer ${i}`, ts: i, seq: i });
 
+describe("each turn carries its own plan", () => {
+  const todo = (i: number, rows: [string, string][]): CliItem => ({ kind: "tool", id: `todo${i}`, name: "TodoWrite",
+    input: JSON.stringify({ todos: rows.map(([content, status]) => ({ content, status })) }), output: "ok", status: "ok", ts: i, seq: i });
+
+  it("keeps the task list, sub-agents and background jobs, finished ones included", () => {
+    const raw: CliItem[] = [
+      user(1), todo(2, [["读取样式", "completed"], ["改颜色", "in_progress"], ["跑检查", "pending"]]),
+      { kind: "tool", id: "agent", name: "Task", input: JSON.stringify({ description: "检查对比度" }), output: "done", status: "ok", ts: 3, seq: 3 },
+      { kind: "tool", id: "job", name: "Bash", input: JSON.stringify({ command: "corepack pnpm exec vite --port 5173", run_in_background: true }),
+        output: "Command running in background with ID: bash_1", status: "ok", ts: 4, seq: 4 },
+      answer(5), user(6), answer(7),
+    ];
+    const turns = projectConversation(raw, true);
+    expect(parseCliItems(turns[0]!.items)?.[0]?.turnInfo?.plan).toEqual({
+      steps: [{ title: "读取样式", state: "done" }, { title: "改颜色", state: "running" }, { title: "跑检查", state: "todo" }],
+      agents: [{ title: "检查对比度", state: "done" }],
+      jobs: [{ title: "Vite 开发服务器", state: "running" }],
+    });
+    expect(turns[1]!.items[0]!.turnInfo?.plan).toBeUndefined();
+  });
+
+  it("drops a malformed plan without losing the item that carries it", () => {
+    const [turn] = projectConversation([user(1), answer(2)], false);
+    const first = { ...turn!.items[0]!, turnInfo: { ...turn!.items[0]!.turnInfo!, plan: { steps: [{ title: "", state: "done" }], agents: [], jobs: [] } } };
+    const parsed = parseCliItems([first, ...turn!.items.slice(1)]);
+    expect(parsed?.[0]?.id).toBe("u1");
+    expect(parsed?.[0]?.turnInfo).not.toHaveProperty("plan");
+  });
+});
+
 describe("conversation and execution are separate feeds", () => {
+  it("distinguishes a delayed idle snapshot from a native end even without a reply", () => {
+    const raw: CliItem[] = [{ kind: "turn", id: "start", phase: "started", ts: 1 }, user(2), action(3)];
+    const project = (active: boolean) => parseCliItems(projectConversation(raw, active)[0]!.items)?.[0]?.turnInfo;
+    expect(project(false)).toMatchObject({ state: "ended", nativeComplete: false, hasDetails: true });
+    expect(project(true)).toMatchObject({ state: "running", nativeComplete: false });
+    raw.push({ kind: "turn", id: "end", phase: "ended", ts: 3 });
+    expect(project(false)).toMatchObject({ state: "ended", nativeComplete: true, hasDetails: true });
+    expect(project(true)).toMatchObject({ state: "ended", nativeComplete: true });
+    expect(projectConversation([user(1)], false)[0]!.items[0]!.turnInfo?.nativeComplete).toBeUndefined();
+  });
+
   it("keeps a confirmed compaction beside the final response without the command or its instructions", () => {
     const turns = projectConversation([user(1), answer(2), { kind: "user", id: "cmd", text: "/compact 保留设计", ts: 3 },
       { kind: "notice", id: "n", level: "info", text: "上下文已压缩 · 527K → 38K", ts: 4 }], false);
@@ -36,7 +77,7 @@ describe("conversation and execution are separate feeds", () => {
     expect(conversationPage(turns, { view: "detail", turnId: "missing" }).items).toEqual([]);
   });
 
-  it("keeps steering and the real final answer visible, with one temporary process conclusion", () => {
+  it("retains the last visible progress before steering, without repeating it below the guide", () => {
     const raw: CliItem[] = [
       { kind: "turn", id: "first", phase: "started", ts: 1 }, user(2),
       { kind: "assistant", id: "old", ts: 3, text: "checking", replyPhase: "commentary" },
@@ -45,17 +86,36 @@ describe("conversation and execution are separate feeds", () => {
       { kind: "tool", id: "op", name: "Bash", input: "not public", status: "running", ts: 7 },
     ];
     const [open] = projectConversation(raw, true);
-    expect(open.items.map(i => i.id)).toEqual(["u2", "u5"]);
-    expect(open.items[0].turnInfo).toMatchObject({ state: "running", preview: "found the cause", activity: "正在执行命令", hasDetails: true });
-    expect(JSON.stringify(open.items)).not.toMatch(/not public|internal text|checking/);
+    // while it runs, every worded segment streams, thinking included; tool inputs never do
+    expect(open.items.map(i => i.id)).toEqual(["u2", "old", "new", "u5", "thought"]);
+    expect(open.items[2]).toMatchObject({ kind: "assistant", text: "found the cause" });
+    expect(open.items[2]).not.toHaveProperty("replyPhase");
+    expect(open.items[4]).toMatchObject({ kind: "assistant", text: "internal text", turnId: "first" });
+    expect(open.items[0].turnInfo).toMatchObject({ state: "running", activity: "正在执行命令", hasDetails: true });
+    expect(open.items[0].turnInfo?.preview).toBeUndefined();
+    expect(JSON.stringify(open.items)).not.toMatch(/not public/);
+    const [quiet] = projectConversation(raw, true, { streamThinking: false });
+    expect(quiet.items.map(i => i.id)).toEqual(["u2", "old", "new", "u5"]);
+    expect(quiet.details.map(i => i.id)).toContain("thought");
     const final: CliItem = { kind: "assistant", id: "final", text: "ready", ts: 8, replyPhase: "final" };
     const [streaming] = projectConversation([...raw, final], true);
     expect(streaming.items.at(-1)).toEqual({ ...final, turnId: "first" });
     expect(streaming.items[0].turnInfo?.preview).toBeUndefined();
     const [closed] = projectConversation([...raw, final, { kind: "turn", id: "end", phase: "ended", ts: 9 }], false);
-    expect(closed.items.map(i => i.id)).toEqual(["u2", "u5", "final"]);
+    expect(closed.items.map(i => i.id)).toEqual(["u2", "new", "u5", "final"]);
     expect(closed.items[0].turnInfo).toMatchObject({ state: "ended", startedAt: 1, endedAt: 9 });
     expect(closed.details.map(i => i.id)).toEqual(["old", "new", "thought", "op"]);
+  });
+
+  it("keeps each streamed segment before its queued user prompt on replay", () => {
+    const guide = { kind: "user" as const, id: "guide", text: "引用「一段」\n注释：调整", ts: 2, queued: true, queuedByUser: true };
+    const raw = [user(1), answer(3), guide, answer(4)];
+    for (const active of [true, false]) {
+      const [turn] = projectConversation(raw, active);
+      expect(turn.items.map(item => item.id)).toEqual(["u1", "a3", "guide", "a4"]);
+      expect(turn.items[0].turnInfo?.preview).toBeUndefined();
+      expect(parseCliItems(turn.items)).toEqual(turn.items);
+    }
   });
 
   it("promotes the same tentative ID, or demotes it when another step follows", () => {
@@ -95,5 +155,20 @@ describe("conversation and execution are separate feeds", () => {
     expect(interrupted.items.at(-1)).toMatchObject({ kind: "notice", text: "已中断" });
     expect(failed.items[0].turnInfo?.state).toBe("failed");
     expect(failed.items.at(-1)?.kind).toBe("notice");
+  });
+
+  it("preserves long live commentary beyond SUMMARY_MAX up to TURN_PREVIEW_MAX", () => {
+    const longCommentary = "过程结论 ".repeat(400).trim();
+    expect(Buffer.byteLength(longCommentary)).toBeGreaterThan(SUMMARY_MAX);
+    expect(Buffer.byteLength(longCommentary)).toBeLessThan(TURN_PREVIEW_MAX);
+    const raw: CliItem[] = [
+      { kind: "turn", id: "t1", phase: "started", ts: 1 },
+      user(2),
+      { kind: "assistant", id: "c1", ts: 3, text: longCommentary, replyPhase: "commentary" },
+      { kind: "tool", id: "op", name: "Bash", input: "test", status: "running", ts: 4 },
+    ];
+    const [running] = projectConversation(raw, true);
+    expect(running.items[0].turnInfo?.preview).toBe(longCommentary);
+    expect(parseCliItems(running.items)).toEqual(running.items);
   });
 });

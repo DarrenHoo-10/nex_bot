@@ -38,17 +38,20 @@ const THREAD_COLUMNS = [
   "archived",
   "agent_role",
   "attached_thread_parent_id",
+  "created_at",
+  "created_at_ms",
   "updated_at",
   "updated_at_ms",
   "recency_at_ms",
 ] as const;
 
 /** The file with the highest `<n>` in `state_<n>.sqlite` style names, or null. */
-export async function latestDb(home: string, prefix: "state" | "thread_history"): Promise<string | null> {
+export async function latestDb(home: string, prefix: "state" | "thread_history", onError?: (error: unknown) => void): Promise<string | null> {
   let names: string[];
   try {
     names = await readdir(home);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
     return null;
   }
   const pattern = new RegExp(`^${prefix}_(\\d+)\\.sqlite$`);
@@ -111,6 +114,7 @@ export interface CodexAppDbOptions {
   maxSessions?: number;
   /** a rollout path that exists marks a chat the rollout scan already covers; tests may replace the check */
   fileExists?: (file: string) => boolean;
+  onError?: (error: unknown) => void;
 }
 
 export class CodexAppDb {
@@ -127,7 +131,7 @@ export class CodexAppDb {
 
   /** All chats that have no rollout file (or within `historyDays` when configured), newest first. */
   async scan(now: number = Date.now()): Promise<LocalSession[]> {
-    const file = await latestDb(this.home, "state");
+    const file = await latestDb(this.home, "state", this.options.onError);
     if (!file) {
       this.cache = null;
       this.nexagentNames.clear();
@@ -141,11 +145,13 @@ export class CodexAppDb {
     this.archivedIds.clear();
     try {
       rows = this.read(file, now);
-    } catch {
-      // a locked or unknown database is left alone
-      rows = [];
+    } catch (error) {
+      // a locked or unreadable database is reported and NOT cached as an empty snapshot
+      this.options.onError?.(error);
+      this.cache = null;
       this.nexagentNames.clear();
       this.archivedIds.clear();
+      return [];
     }
     this.cache = { key, at: now, rows };
     return rows;
@@ -199,6 +205,7 @@ export class CodexAppDb {
         }
         const rollout = text(row.rollout_path);
         if (rollout && exists(rollout)) continue; // the rollout scan has it
+        const createdAt = epochMs(row.created_at_ms) ?? epochMs(row.created_at);
         const session: LocalSession = {
           engine: "codex",
           nativeId: id,
@@ -207,6 +214,7 @@ export class CodexAppDb {
           title: clipUnits(shortTitle(title), CLI_LIMITS.title),
           // the App owns the chat: not stopped, and nex_bot never continues it in a terminal of its own
           state: archived ? "stopped" : "idle",
+          ...(createdAt && createdAt > 0 ? { createdAt } : {}),
           lastActivityAt: at,
           ...(archived ? { archived: true } : { liveIn: "desktop" as const }),
           transcript: "",

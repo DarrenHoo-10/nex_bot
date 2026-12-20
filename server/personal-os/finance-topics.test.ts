@@ -160,3 +160,80 @@ it('counts main and topic unreads against their own read cursors so reading topi
   expect(contact()).toMatchObject({unread_count:0,topic_count:2,topic_unread_count:0});
  }finally{await app.close();await fake.close();rmSync(dir,{recursive:true,force:true});}
 },30000);
+
+it('keeps external group topics silent: no unread badges, no contact preview override, cross-bot isolation, and scoped Feishu group names',async()=>{
+ const dir=mkdtempSync(path.join(tmpdir(),'nex-group-silent-')),key=randomBytes(32),fake=await startFakeModel();
+ const app=await createPersonalApp({dir,key,token:'fixture',identity:false,hostDevice:false,memoryRuntime:false,modelCatalog:{fetchDisabled:true}});
+ try {
+  app.runtime.kick=()=>{};
+  app.store.saveConfig({provider:'openai',endpoint:fake.origin+'/v1',model:'fake',apiKey:'synthetic'});
+  const botId=app.store.createBot('开发专家');
+  const peerBotId=app.store.createBot('协作专家');
+  const main=app.agents.send(botId,'主对话消息','main-silent-1');
+  app.agents.publish(botId,'assistant','message','私聊最新回复','main-silent-ans-1',main.taskId);
+  const mainLastSeq=Number(app.agents.messages(botId,undefined,100,undefined,true).at(-1)!.seq);
+  app.agents.read(botId,mainLastSeq);
+
+  const peerMain=app.agents.send(peerBotId,'协作私聊','peer-main-1');
+  app.agents.publish(peerBotId,'assistant','message','协作私聊回复','peer-main-ans-1',peerMain.taskId);
+  const peerLastSeq=Number(app.agents.messages(peerBotId,undefined,100,undefined,true).at(-1)!.seq);
+  app.agents.read(peerBotId,peerLastSeq);
+
+  // Create feishu_group_settings with two apps sharing a chat_id to verify appId+chatId scoping & refreshed_at ordering.
+  app.store.db.exec(`CREATE TABLE IF NOT EXISTS feishu_group_settings(
+    app_id TEXT NOT NULL,chat_id TEXT NOT NULL,name TEXT,refreshed_at INTEGER,updated_at INTEGER NOT NULL,
+    PRIMARY KEY(app_id,chat_id)) STRICT`);
+  app.store.run('INSERT INTO feishu_group_settings(app_id,chat_id,name,refreshed_at,updated_at) VALUES(?,?,?,?,?)','cli_other','oc_feedback','旧应用群名',100,900);
+  app.store.run('INSERT INTO feishu_group_settings(app_id,chat_id,name,refreshed_at,updated_at) VALUES(?,?,?,?,?)','cli_main','oc_feedback','最新反馈群名',500,200);
+
+  const group=app.agents.send(botId,'键盘收回去的bug还没修复','group-msg-1',undefined,{
+   newConversation:true,
+   audience:'public',
+   sourceContext:{channel:'feishu',appId:'cli_main',chatType:'group',chatId:'oc_feedback',chatName:'旧名字',inline:true},
+  });
+  app.agents.publish(botId,'assistant','message','群里已回复，不应弹出未读','group-ans-1',group.taskId);
+
+  // Cross-bot delegation inside Bot A's external group topic writes into Bot B's inbox under Bot A's root conversation_id.
+  const childConv=app.store.createConversation(peerBotId,'来自开发专家的委派');
+  app.store.run('INSERT INTO agent_topic_children(conversation_id,root_conversation_id) VALUES(?,?)',childConv,group.conversationId);
+  const childTask=app.store.accept(childConv,'委派任务','a2a-child-1',app.store.session);
+  app.agents.publish(peerBotId,'peer','request','群内委派给协作专家','a2a-recv-1',childTask,botId);
+  app.agents.publish(peerBotId,'assistant','result','群内委派已完成','a2a-rep-1',childTask);
+
+  // Private topic with {} sourceContext must still count unread properly (never hit SQL 3-valued NULL).
+  const privTopic=app.agents.send(botId,'私人话题','priv-topic-1',undefined,{newConversation:true,audience:'private',sourceContext:{}});
+  app.agents.publish(botId,'assistant','message','私人话题回复','priv-topic-ans-1',privTopic.taskId);
+
+  // Feishu p2p private chat must NOT be enriched from feishu_group_settings.
+  const p2pTopic=app.agents.send(botId,'飞书私聊','p2p-1',undefined,{
+   newConversation:true,
+   audience:'private',
+   sourceContext:{channel:'feishu',appId:'cli_main',chatType:'p2p',chatId:'oc_feedback'},
+  });
+  app.agents.publish(botId,'assistant','message','飞书私聊回复','p2p-ans-1',p2pTopic.taskId);
+
+  const contact=app.agents.contacts().find(b=>b.id===botId)!;
+  expect(contact).toMatchObject({
+   unread_count:2,
+   topic_count:3,
+   topic_unread_count:2,
+   last_message:'飞书私聊回复',
+  });
+  const peerContact=app.agents.contacts().find(b=>b.id===peerBotId)!;
+  expect(peerContact).toMatchObject({
+   unread_count:0,
+   topic_unread_count:0,
+   last_message:'协作私聊回复',
+  });
+
+  const listed=app.agents.topics(botId);
+  expect(listed).toHaveLength(3);
+  const groupRow=listed.find(t=>t.conversationId===group.conversationId)!;
+  expect(groupRow).toMatchObject({unread_count:0,sourceContext:{chatName:'最新反馈群名'}});
+  const privRow=listed.find(t=>t.conversationId===privTopic.conversationId)!;
+  expect(privRow).toMatchObject({unread_count:1});
+  const p2pRow=listed.find(t=>t.conversationId===p2pTopic.conversationId)!;
+  expect(p2pRow.unread_count).toBe(1);
+  expect((p2pRow.sourceContext as Record<string,unknown>).chatName).toBeUndefined();
+ }finally{await app.close();await fake.close();rmSync(dir,{recursive:true,force:true});}
+},30000);

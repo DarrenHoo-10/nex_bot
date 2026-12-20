@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>cn.nexorai.nexbot.computer</string>
+	<key>CFBundleName</key>
+	<string>NexComputer</string>
+	<key>CFBundleDisplayName</key>
+	<string>NexComputer</string>
+	<key>CFBundleExecutable</key>
+	<string>nex-computer</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>NexComputer reads and operates app windows when an agent you started asks it to.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>NexComputer captures app windows so an agent you started can see them.</string>
+</dict>
+</plist>

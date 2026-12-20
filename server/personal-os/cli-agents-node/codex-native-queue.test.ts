@@ -34,12 +34,23 @@ describe("Codex native queue for an owned terminal", () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["old consumer", "different version", "no queue", "cmd shim", "not a native id"])('does not write with %s', async (condition) => {
+  it.each(["old consumer", "prerelease 0.172", "different version", "no queue", "cmd shim", "not a native id"])('does not write with %s', async (condition) => {
     const run = commands(() => { throw Error("unexpected write"); }, condition === "different version" ? "codex-cli 0.162.1" : undefined, condition === "no queue" ? "Unknown subcommand" : undefined);
-    const input = { ...target, ...(condition === "old consumer" && { version: "0.162.1" }), ...(condition === "cmd shim" && { file: "C:\\bin\\codex.cmd" }), ...(condition === "not a native id" && { threadId: "a session name" }) };
+    const input = { ...target, ...(condition === "old consumer" && { version: "0.162.1" }), ...(condition === "prerelease 0.172" && { version: "0.172.0-alpha.1" }), ...(condition === "cmd shim" && { file: "C:\\bin\\codex.cmd" }), ...(condition === "not a native id" && { threadId: "a session name" }) };
     const guard = vi.fn(async () => 1000);
     expect(await tryManagedCodexQueue(input, guard, run)).toBe(false);
     expect(guard).not.toHaveBeenCalled();
+  });
+
+  it("supports prerelease versions strictly newer than 0.172 when --version and queue --help match", async () => {
+    const run = commands(() => ack, "codex-cli 0.179.0-alpha.5.1");
+    expect(await tryManagedCodexQueue({ ...target, version: "0.179.0-alpha.5.1" }, async () => 3000, run)).toBe(true);
+    expect(run.mock.calls.filter(([, args]) => args.includes("--thread"))).toHaveLength(1);
+  });
+
+  it("trusts the installed queue-capable Codex when the session recorded an older version", async () => {
+    const run = commands(() => ack, "codex-cli 0.177.3");
+    expect(await tryManagedCodexQueue({ ...target, version: "0.162.1" }, async () => 3000, run)).toBe(true);
   });
 
   it.each(["lost reply", "wrong thread", "missing receipt"])('never retries or falls through after a possible write: %s', async (failure) => {

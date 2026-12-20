@@ -1,78 +1,53 @@
 package com.nexorai.nexbot.ui
 
+import android.graphics.BitmapFactory
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CornerBasedShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nexorai.nexbot.core.BotRow
-import com.nexorai.nexbot.core.Copy
 import com.nexorai.nexbot.sync.Repository
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-/**
- * The avatar contract from `shared/personal-appearance.ts`, which is what the
- * current workspace renders: four companion shapes and five colours, with the
- * first Agent as soft/teal and every other Agent hashed into the grid.
- */
-enum class CompanionShape(val label: String, val corners: List<Float>) {
-    Soft("软方", listOf(27f, 35f, 27f, 35f)),
-    Bean("豆角", listOf(50f, 50f, 35f, 50f)),
-    Pebble("卵石", listOf(52f, 40f, 48f, 28f)),
-    Bud("新芽", listOf(52f, 12f, 52f, 12f)),
-}
+// The old Compose reference screens share the workspace artwork and default ID order.
+// Production selection, motion and custom images are handled by WorkspaceScreen's WebView.
+enum class CompanionLook(val file: String, val x: Float, val y: Float, val width: Float, val tilt: Float) {
+    Blue("blue", .414f, .542f, .42f, -9.4f),
+    Green("green", .4553f, .5027f, .421f, 8.6f),
+    Apricot("apricot", .53f, .55f, .41f, -5.7f),
+    Iris("iris", .46f, .56f, .41f, 4.9f),
+    Petal("petal", .52f, .62f, .38f, 6.6f),
+    Slate("slate", .54f, .56f, .41f, -2f);
 
-enum class CompanionColor(val label: String, val value: Color) {
-    Teal("松青", Color(0xFF23756D)),
-    Ink("墨色", Color(0xFF414853)),
-    Blue("雾蓝", Color(0xFF426DAC)),
-    Clay("陶红", Color(0xFFB26351)),
-    Plum("烟紫", Color(0xFF7C608F)),
-}
-
-data class Appearance(val shape: CompanionShape, val color: CompanionColor) {
-    fun cornerShape(size: Dp): CornerBasedShape {
-        val (tl, tr, br, bl) = shape.corners
-        return RoundedCornerShape(
-            topStart = size * (tl / 100f),
-            topEnd = size * (tr / 100f),
-            bottomEnd = size * (br / 100f),
-            bottomStart = size * (bl / 100f),
-        )
-    }
-}
-
-object CompanionLook {
-    val shapes = CompanionShape.entries
-    val colors = CompanionColor.entries
-
-    fun appearanceOf(bot: BotRow?, firstId: String?): Appearance {
-        if (bot == null || bot.id.isEmpty() || bot.id == firstId) {
-            return Appearance(CompanionShape.Soft, CompanionColor.Teal)
+    companion object {
+        fun appearanceOf(bot: BotRow?, firstId: String?): CompanionLook {
+            if (bot == null || bot.id.isEmpty() || bot.id == firstId) return Blue
+            return entries[(bot.id.hashCode().toUInt() % entries.size.toUInt()).toInt()]
         }
-        var seed = 0u
-        for (ch in bot.id) seed = seed * 31u + ch.code.toUInt()
-        return Appearance(
-            shapes[(seed % shapes.size.toUInt()).toInt()],
-            colors[((seed / shapes.size.toUInt()) % colors.size.toUInt()).toInt()],
-        )
     }
 }
 
@@ -112,36 +87,62 @@ fun companionBadge(state: CompanionState, extra: NexExtraColors): Color? = when 
     CompanionState.Idle, CompanionState.Done -> null
 }
 
-/**
- * The brand mark from `src/personal/assets/nexbot-mark.svg`: a blue companion
- * with two attentive eyes and an upward swept corner.
- */
 @Composable
 fun NexMark(size: Dp, modifier: Modifier = Modifier) {
-    Canvas(modifier.size(size)) {
-        val scale = this.size.minDimension / 512f
-        val body = Path().apply {
-            moveTo(64f * scale, 267f * scale)
-            cubicTo(64f * scale, 153f * scale, 138f * scale, 78f * scale, 249f * scale, 78f * scale)
-            cubicTo(291f * scale, 78f * scale, 330f * scale, 91f * scale, 360f * scale, 111f * scale)
-            cubicTo(382f * scale, 104f * scale, 402f * scale, 85f * scale, 419f * scale, 64f * scale)
-            cubicTo(430f * scale, 100f * scale, 427f * scale, 138f * scale, 413f * scale, 166f * scale)
-            cubicTo(438f * scale, 194f * scale, 450f * scale, 230f * scale, 448f * scale, 271f * scale)
-            cubicTo(444f * scale, 378f * scale, 367f * scale, 440f * scale, 257f * scale, 440f * scale)
-            cubicTo(143f * scale, 440f * scale, 64f * scale, 382f * scale, 64f * scale, 267f * scale)
-            close()
+    val assets = LocalContext.current.assets
+    val theme = if (LocalNexExtra.current == DarkExtra) "dark" else "light"
+    val icon = remember(assets, theme) {
+        assets.open("workspace/brand/nexbot-icon-$theme.webp").use { stream ->
+            requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
         }
-        drawPath(
-            path = body,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF5285FF), Color(0xFF2859DC)),
-                start = Offset(150f * scale, 85f * scale),
-                end = Offset(346f * scale, 435f * scale),
-            ),
-        )
-        val eye = Color(0xFFF2F6FF)
-        drawRoundRect(eye, Offset(174f * scale, 212f * scale), Size(43f * scale, 82f * scale), CornerRadius(21.5f * scale))
-        drawRoundRect(eye, Offset(285f * scale, 212f * scale), Size(43f * scale, 82f * scale), CornerRadius(21.5f * scale))
+    }
+    Image(icon, null, modifier.size(size).clip(RoundedCornerShape(22)))
+}
+
+@Composable
+private fun companionLayers(appearance: CompanionLook): List<androidx.compose.ui.graphics.ImageBitmap> {
+    val assets = LocalContext.current.assets
+    return remember(appearance, assets) {
+        val eyes = if (appearance == CompanionLook.Green) "green-eyes" else "blue-eyes"
+        listOf(appearance.file, eyes).map { file ->
+            assets.open("workspace/companions/plush/$file.webp").use { stream ->
+                requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
+            }
+        }
+    }
+}
+
+@Composable
+fun LaunchMascot() {
+    val look = CompanionLook.Blue
+    val layers = companionLayers(look)
+    val phase = rememberInfiniteTransition(label = "launch").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing)),
+        label = "glance",
+    )
+    fun ease(start: Float, end: Float): Float {
+        val t = ((phase.value - start) / (end - start)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+    Box(Modifier.size(64.dp).semantics { contentDescription = "NexBot 正在启动" }.graphicsLayer {
+        val tilt = ease(0f, .21f) - ease(.27f, .53f)
+        val turn = ease(.31f, .54f) - ease(.59f, .84f)
+        rotationZ = 10f * tilt - 8f * turn
+        translationY = -size.height * (.035f * tilt + .015f * turn)
+    }) {
+        Image(layers[0], null, Modifier.fillMaxSize())
+        Image(layers[1], null, Modifier.fillMaxSize().graphicsLayer {
+            val right = ease(0f, .13f) - ease(.26f, .42f)
+            val left = ease(.31f, .45f) - ease(.58f, .74f)
+            val blink = ease(.29f, .32f) - ease(.32f, .36f)
+            translationX = size.width * (look.x - .5f + look.width * (.24f * right - .13f * left))
+            translationY = size.height * (look.y - .5f - look.width * .61f * (.24f * right + .05f * left))
+            rotationZ = look.tilt
+            scaleX = look.width
+            scaleY = look.width * (1f - .9f * blink)
+        })
     }
 }
 
@@ -161,56 +162,20 @@ fun CompanionAvatar(
             .size(size)
             .rotate(if (state == CompanionState.Approval) -6f else 0f),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(size * 0.06f)
-                .clip(appearance.cornerShape(size)),
-        ) {
-            Canvas(Modifier.fillMaxSize()) {
-                val w = this.size.width
-                val h = this.size.height
-                drawRect(appearance.color.value)
-                drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.10f), Color.Transparent), startY = 0f, endY = h * 0.55f))
-                drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.10f)), startY = h * 0.55f, endY = h))
-                val eyeColor = Color(0xFFFFFDF6)
-                if (state == CompanionState.Offline || state == CompanionState.Paused) {
-                    drawRoundRect(eyeColor, Offset(w * 0.27f, h * 0.47f), Size(w * 0.17f, h * 0.09f), CornerRadius(w * 0.05f))
-                    drawRoundRect(eyeColor, Offset(w * 0.56f, h * 0.47f), Size(w * 0.17f, h * 0.09f), CornerRadius(w * 0.05f))
-                } else if (state == CompanionState.Done) {
-                    drawArc(
-                        color = eyeColor,
-                        startAngle = 200f,
-                        sweepAngle = 140f,
-                        useCenter = false,
-                        topLeft = Offset(w * 0.27f, h * 0.38f),
-                        size = Size(w * 0.17f, h * 0.18f),
-                        style = Stroke(width = w * 0.045f),
-                    )
-                    drawArc(
-                        color = eyeColor,
-                        startAngle = 200f,
-                        sweepAngle = 140f,
-                        useCenter = false,
-                        topLeft = Offset(w * 0.56f, h * 0.38f),
-                        size = Size(w * 0.17f, h * 0.18f),
-                        style = Stroke(width = w * 0.045f),
-                    )
-                } else {
-                    drawRoundRect(eyeColor, Offset(w * 0.27f, h * 0.29f), Size(w * 0.17f, h * 0.37f), CornerRadius(w * 0.085f))
-                    drawRoundRect(eyeColor, Offset(w * 0.56f, h * 0.29f), Size(w * 0.17f, h * 0.37f), CornerRadius(w * 0.085f))
-                    drawArc(
-                        color = Color(0x38000000),
-                        startAngle = 20f,
-                        sweepAngle = 140f,
-                        useCenter = false,
-                        topLeft = Offset(w * 0.38f, h * 0.70f),
-                        size = Size(w * 0.24f, h * 0.10f),
-                        style = Stroke(width = w * 0.035f),
-                    )
-                }
+        val layers = companionLayers(appearance)
+        Image(layers[0], null, Modifier.fillMaxSize())
+        Image(layers[1], null, Modifier.fillMaxSize().graphicsLayer {
+            translationX = (appearance.x - .5f) * badgePx
+            translationY = (appearance.y - .5f) * badgePx
+            rotationZ = appearance.tilt
+            scaleX = appearance.width
+            scaleY = appearance.width * when (state) {
+                CompanionState.Offline -> .105f
+                CompanionState.Paused -> .54f
+                CompanionState.Failed -> .64f
+                else -> 1f
             }
-        }
+        })
         companionBadge(state, extra)?.let { color ->
             Canvas(Modifier.fillMaxSize()) {
                 drawCircle(color, radius = badgePx * 0.11f, center = Offset(badgePx * 0.88f, badgePx * 0.88f))

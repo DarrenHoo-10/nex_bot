@@ -60,13 +60,33 @@ public struct KeychainCredentialStore: CredentialStore {
         if let existing = defaults.string(forKey: key), UUID(uuidString: existing) != nil {
             return existing
         }
-        let id = UUID().uuidString
+        // Keep the id an older build stored in the Keychain: Core recognises the computer by it,
+        // and a fresh one would register this machine as a second device.
+        let legacyQuery = Self.genericPasswordQuery(service: Self.service + ".installation", account: account)
+        let id = Self.silentLegacyInstallationId(legacyQuery) ?? UUID().uuidString
         defaults.set(id, forKey: key)
         #if os(macOS)
         // Best-effort cleanup of the legacy Keychain installation entry (deleting does not prompt).
-        let legacyQuery = Self.genericPasswordQuery(service: Self.service + ".installation", account: account)
         _ = SecItemDelete(legacyQuery as CFDictionary)
         #endif
+        return id
+    }
+
+    /// Reads the legacy installation UUID without ever showing a Keychain prompt.
+    private static func silentLegacyInstallationId(_ query: [String: Any]) -> String? {
+        var read = query
+        read[kSecReturnData as String] = true
+        read[kSecMatchLimit as String] = kSecMatchLimitOne
+        #if os(macOS)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        read[kSecUseAuthenticationContext as String] = context
+        #endif
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(read as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let id = String(data: data, encoding: .utf8),
+              UUID(uuidString: id) != nil else { return nil }
         return id
     }
 

@@ -68,6 +68,42 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class AgentRenderingTests: XCTestCase {
+    #if os(iOS)
+    func testLiveActivityEndTimerTracksNewWorkAndReplacementReports() {
+        var state = NexActivityAttributes.ContentState()
+        let empty = state.ending
+        XCTAssertEqual(empty?.delay, .seconds(60))
+        state.unread = 1
+        state.items = [.init(key: "agent", phase: "done", title: "助手", preview: "已更新", since: 1)]
+        let unread = state.ending
+        XCTAssertNotEqual(unread, empty)
+        XCTAssertEqual(unread?.delay, .seconds(180))
+        state.items = [.init(key: "agent", phase: "done", title: "助手", preview: "已更新", since: 2)]
+        XCTAssertNotEqual(state.ending, unread, "a new report at the same count needs its own grace period")
+        state.working = 1
+        XCTAssertNil(state.ending)
+        state.working = 0
+        state.waiting = 1
+        XCTAssertNil(state.ending)
+    }
+
+    @MainActor func testAgentSwitcherKeepsOldDetailCoveredUntilPeerSelection() {
+        var picker = AgentTeamSwitchState()
+        XCTAssertFalse(picker.coversDetail)
+        picker.showing = true
+        XCTAssertTrue(picker.coversDetail)
+        picker.showing = false
+        XCTAssertFalse(picker.coversDetail)
+        XCTAssertNil(picker.destination)
+
+        picker.showing = true
+        picker.choose("win:claude:s2")
+        XCTAssertFalse(picker.showing)
+        XCTAssertTrue(picker.coversDetail)
+        XCTAssertEqual(picker.destination, "win:claude:s2")
+    }
+    #endif
+
     @MainActor private func model() async throws -> CliAgentsModel {
         let session = CoreClient.makeSession(protocolClasses: [AgentFixtureProtocol.self])
         let client = CoreClient(origin: try CoreOrigin("https://agent-fixture.example.test"), token: "synthetic", session: session)
@@ -75,6 +111,91 @@ final class AgentRenderingTests: XCTestCase {
         await model.refresh()
         XCTAssertEqual(model.sessions.count, 5)
         return model
+    }
+
+    @MainActor func testTimelineCacheTracksEditsImagesAndWindowChanges() {
+        let cache = AgentTimelineCache()
+        var user = CliItem(id: "u", ts: 10, kind: .user, text: "**问题**")
+        let first = cache.turns(from: [.user(user)])
+        XCTAssertEqual(first.first?.question, "问题")
+        XCTAssertEqual(cache.turns(from: [.user(user)]), first)
+        user.text = ""
+        XCTAssertEqual(cache.turns(from: [.user(user)]).first?.question, "消息")
+        user.images = ["photo"]
+        XCTAssertEqual(cache.turns(from: [.user(user)]).first?.question, "图片消息")
+        let earlier = CliItem(id: "old", ts: 1, kind: .user, text: "之前")
+        let interrupt = CliItem(id: "stop", ts: 2, kind: .user, text: "[Request interrupted by user]")
+        user.ts = 11
+        let window: [CliBlock] = [.user(earlier), .user(interrupt), .user(user)]
+        XCTAssertEqual(cache.turns(from: window), AgentTimelineBuilder.turns(from: window))
+        XCTAssertEqual(cache.turns(from: window).last?.index, 2)
+        XCTAssertTrue(cache.turns(from: []).isEmpty)
+        XCTAssertEqual(cache.turns(from: [.user(user)]).first?.ts, 11)
+    }
+
+    @MainActor func testPresentationCacheKeepsHistoryAndRefreshesLiveRows() throws {
+        let cache = AgentPresentationCache()
+        let owner = ObjectIdentifier(self)
+        var session = CliSession(key: "first", deviceId: "dev", nativeId: "s", cwd: "/app", state: .running)
+        var transcript = CliAgentsModel.Transcript()
+        transcript.loaded = true
+        let info = try JSONDecoder().decode(CliTurnInfo.self, from: Data(
+            #"{"state":"running","startedAt":2,"hasDetails":true,"revision":"r1","provisionalId":"a"}"#.utf8))
+        transcript.items = [
+            CliItem(id: "h", ts: 1, kind: .user, text: "之前"),
+            CliItem(id: "u", ts: 2, kind: .user, text: "问题", turnId: "turn", turnInfo: info),
+            CliItem(id: "a", ts: 4, kind: .assistant, text: "甲", seq: 3, turnId: "turn")
+        ]
+        var queued = try JSONDecoder().decode(CliQueuedEntry.self, from: Data(
+            #"{"id":"q","version":1,"text":"排队","status":"sent","createdAt":3}"#.utf8))
+        var direct: [AgentPendingSend] = []
+        func render(_ memo: AgentPresentationCache) -> AgentPresentationCache.Presentation {
+            memo.presentation(transcript, owner: owner, session: session, active: true, running: true,
+                              pendingCodexTurn: false, direct: direct, guides: [], entries: [queued], anchors: [:])
+        }
+        let initial = render(cache)
+        XCTAssertEqual(initial.queuedRows?.map(\.id), ["h", "u", "outbox:q", "a"])
+        XCTAssertTrue(render(cache).rows.last === initial.rows.last)
+        transcript.items[1].turnInfo?.revision = "r2"
+        transcript.items[1].turnInfo?.pages = ["/app/index.html"]
+        transcript.items[2].text = "乙"
+        let next = render(cache)
+        XCTAssertEqual(initial.rows.dropLast(), next.rows.dropLast())
+        XCTAssertTrue(initial.rows[1] === next.rows[1])
+        XCTAssertFalse(initial.rows.last === next.rows.last)
+        XCTAssertEqual(next.queuedRows, render(AgentPresentationCache()).queuedRows)
+        XCTAssertEqual(next.last?.conclusion?.text, "乙")
+        XCTAssertEqual(next.rows.last?.footer?.pages, ["/app/index.html"])
+        transcript.items[2].ts = 3
+        XCTAssertEqual(render(cache).queuedRows?.map(\.id), ["h", "u", "a", "outbox:q"])
+        transcript.items[0].text = "改写"
+        XCTAssertEqual(render(cache).turns.first?.question, "改写")
+        queued = try JSONDecoder().decode(CliQueuedEntry.self, from: Data(
+            #"{"id":"q","version":2,"text":"修改","status":"sent","createdAt":3}"#.utf8))
+        XCTAssertEqual(render(cache).queuedRows?.last?.queuedEntry?.text, "修改")
+        direct = [AgentPendingSend(text: "待发", at: 2, known: ["h", "u"])]
+        XCTAssertEqual(render(cache).turns.last?.question, "待发")
+        direct[0].text = "重写"
+        XCTAssertEqual(render(cache).turns.last?.question, "重写")
+        transcript.epoch = 7
+        session.key = "second"
+        XCTAssertEqual(render(cache).target?.key, "second")
+        XCTAssertEqual(render(cache).target?.epoch, 7)
+        transcript.items[2].replyPhase = "final"
+        transcript.items[1].turnInfo?.provisionalId = nil
+        XCTAssertEqual(render(cache).translatable, ["a"])
+        XCTAssertEqual(render(cache).conclusions, ["a"])
+        XCTAssertNil(render(cache).target)
+    }
+
+    @MainActor func testPlainCaptionAndImagePaths() {
+        let plain = AgentImageMessage.contents(of: " \n**正文** ![图](https://example.org/img)\t")
+        XCTAssertEqual(plain.caption, "**正文** ![图](https://example.org/img)")
+        XCTAssertTrue(plain.images.isEmpty)
+        let path = "/api/cli-agents/images/12345678-1234-1234-1234-123456789abc"
+        let media = AgentImageMessage.contents(of: " 说明 ![图](\(path)?ticket=x)\n\(path)")
+        XCTAssertEqual(media.caption, "说明")
+        XCTAssertEqual(media.images.map { $0.path }, [path])
     }
 
     /// The list (new-session button, pinned 进行中 with state dots, projects as headings) beside the new-session page.
@@ -129,6 +250,94 @@ final class AgentRenderingTests: XCTestCase {
         let view = AgentSessionDetail(model: model, workspace: workspace, key: key, openAssistant: { _ in }, onKeyChange: { _ in })
             .background(Theme.card)
         try await snapshot(view, name: "agent-launch-local-image", size: CGSize(width: 760, height: 560), wait: 600)
+    }
+
+    @MainActor func testUsageTrendFillsOnlyIntervalsBetweenSamples() throws {
+        func point(_ bucket: String) throws -> CliStatsTrendPoint {
+            let json = """
+            {"bucket":"\(bucket)","totalTokens":100,"inputTokens":80,"cacheReadTokens":5,"outputTokens":20,
+             "cacheHitRate":{"coverage":"unavailable"},"outputTps":{"coverage":"unavailable"}}
+            """
+            return try JSONDecoder().decode(CliStatsTrendPoint.self, from: Data(json.utf8))
+        }
+        let hourly = try [point("2026-12-13 12:00"), point("2026-12-13 04:00")]
+        let total = AgentStatsPlot.usage(hourly, structure: false, granularity: "hour")
+        XCTAssertEqual(total.buckets, (4...12).map { String(format: "2026-12-13 %02d:00", $0) })
+        XCTAssertEqual(total.series[0].values, [100, 0, 0, 0, 0, 0, 0, 0, 100])
+        let stacked = AgentStatsPlot.usage(hourly, structure: true, granularity: "hour")
+        XCTAssertEqual(stacked.buckets, total.buckets)
+        XCTAssertTrue(stacked.series.allSatisfy { $0.values[4] == 0 })
+        XCTAssertEqual(stacked.totals.reduce(0, +), 200)
+        let days = try [point("2024-02-28"), point("2024-03-01")]
+        XCTAssertEqual(AgentStatsPlot.usage(days, structure: false).buckets, ["2024-02-28", "2024-02-29", "2024-03-01"])
+        let months = try [point("2026-12"), point("2027-02")]
+        XCTAssertEqual(AgentStatsPlot.usage(months, structure: false).buckets, ["2026-12", "2027-01", "2027-02"])
+        XCTAssertTrue(AgentStatsPlot.usage([], structure: false).buckets.isEmpty)
+    }
+
+    @MainActor func testComposerCacheRateFollowsTheSessionContext() throws {
+        func rate(_ context: CliContextUsage?) -> Double? {
+            AgentComposerTelemetrySnapshot.build(context: context, quotas: nil, isRunning: false,
+                                                  engine: .zcode, deviceId: "mac").cacheHitRate
+        }
+        let json = #"{"used":83985,"window":272000,"cacheHitRate":0.875}"#
+        let usage = try JSONDecoder().decode(CliContextUsage.self, from: Data(json.utf8))
+        XCTAssertTrue(CliContext.summary(usage).contains("31%"))
+        XCTAssertEqual(rate(usage), 87.5)
+        XCTAssertEqual(rate(.init(used: 420, cacheHitRate: 0)), 0)
+        XCTAssertEqual(rate(.init(used: 420, cacheHitRate: 1)), 100)
+        XCTAssertNil(rate(.init(used: 420, cacheHitRate: 1.1)))
+        XCTAssertNil(rate(.init(used: 420)))
+        XCTAssertNil(rate(nil))
+    }
+
+    @MainActor func testComposerQuotaFollowsSelectedAccountAndHidesEmptyReports() throws {
+        let json = """
+        {"configured":true,"devices":[
+          {"installationId":"mac","osType":"macOS","agents":[
+            {"harnessId":"codex","accountId":"a","observedAt":"2026-12-01T10:15:00Z","status":"stale",
+             "windows":[{"label":"weekly","windowMinutes":10080,"usedPercent":63,"pace":"idle"}]}]},
+          {"installationId":"win","osType":"windows","agents":[
+            {"harnessId":"codex","accountId":"b","observedAt":"2026-12-01T11:20:00Z","status":"ready",
+             "windows":[{"label":"weekly","windowMinutes":10080,"usedPercent":37,"pace":"ok"}]}]}
+        ]}
+        """
+        let quotas = try JSONDecoder().decode(CliStatsQuotasResponse.self, from: Data(json.utf8))
+        func snapshot(_ source: CliStatsQuotasResponse?, failed: Bool = false) -> AgentComposerTelemetrySnapshot {
+            AgentComposerTelemetrySnapshot.build(context: nil, quotas: source, quotaReadFailed: failed,
+                                                  isRunning: false, engine: .codex, deviceId: "win")
+        }
+        let initial = snapshot(quotas)
+        XCTAssertEqual(initial.accounts.count, 2)
+        XCTAssertEqual(initial.selectedAccount(nil)?.weekly?.remainingPercent, 63)
+        let remote = try XCTUnwrap(initial.accounts.first { $0.accountID == "a" })
+        XCTAssertEqual(remote.statusLabel, "充裕")
+        XCTAssertEqual(remote.weekly?.remainingPercent, 37)
+        XCTAssertNotNil(remote.sampledAt)
+        let failed = snapshot(quotas, failed: true)
+        XCTAssertEqual(failed.quotaMessage, "刷新失败")
+        XCTAssertEqual(failed.selectedAccount(remote.id)?.sampledAt, remote.sampledAt)
+        let empty = try JSONDecoder().decode(CliStatsQuotasResponse.self, from: Data(#"{"configured":true,"devices":[]}"#.utf8))
+        XCTAssertFalse(snapshot(empty).showsQuota)
+        XCTAssertFalse(snapshot(nil).showsQuota)
+    }
+
+    @MainActor func testCodexLocalWaitSurvivesEarlyDetails() throws {
+        let pending = AgentPendingSend(text: "核对一下", at: 1, known: [])
+        let json = #"{"state":"ended","startedAt":1,"endedAt":5001,"hasDetails":true,"revision":"r1","nativeComplete":false}"#
+        var info = try JSONDecoder().decode(CliTurnInfo.self, from: Data(json.utf8))
+        var prompt = CliItem(id: "prompt", ts: 1, kind: .user, text: pending.text, turnId: "turn", turnInfo: info)
+        XCTAssertTrue(pending.awaitingAgent(in: [prompt], engine: .codex))
+        info.state = .running
+        prompt.turnInfo = info
+        XCTAssertTrue(pending.awaitingAgent(in: [prompt], engine: .codex))
+        var reply = CliItem(id: "reply", ts: 5002, kind: .assistant, text: "已核对", turnId: "turn")
+        reply.replyPhase = "final"
+        XCTAssertFalse(pending.awaitingAgent(in: [prompt, reply], engine: .codex))
+        info.state = .ended
+        info.nativeComplete = true
+        prompt.turnInfo = info
+        XCTAssertFalse(pending.awaitingAgent(in: [prompt], engine: .codex))
     }
 
     /// A running session: the working dots under the reply, the context ring in the box.

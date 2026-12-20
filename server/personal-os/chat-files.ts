@@ -33,7 +33,37 @@ export function withoutAttachmentReference(content: string, fileId: string): str
 }
 
 export class ChatFiles {
-  constructor(readonly store: CoreStore) {}
+  private draining: Promise<void> | undefined;
+  private drainAgain = false;
+  private readonly inFlightUploadKeys = new Set<string>();
+  constructor(readonly store: CoreStore) {
+    store.db.exec("CREATE TABLE IF NOT EXISTS pending_attachment_deletions(object_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0) STRICT;");
+    store.db.exec("CREATE TABLE IF NOT EXISTS pending_attachment_uploads(attachment_id TEXT NOT NULL, object_key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(attachment_id, object_key)) STRICT;");
+    const columns = new Set(store.all("PRAGMA table_info(pending_attachment_deletions)").map((row) => String(row.name)));
+    if (!columns.has("attempts")) store.db.exec("ALTER TABLE pending_attachment_deletions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;");
+    if (!columns.has("next_retry_at")) store.db.exec("ALTER TABLE pending_attachment_deletions ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0;");
+  }
+  /** Moves any committed or pending-upload OSS keys for an attachment into pending_attachment_deletions inside the caller's transaction. */
+  enqueueAttachmentDeletionInTx(fileId: string, at = now()): string[] {
+    const keys = new Set<string>();
+    const committed = this.store.get("SELECT object_key FROM attachment_objects WHERE attachment_id=?", fileId);
+    if (typeof committed?.object_key === "string" && committed.object_key) keys.add(committed.object_key);
+    for (const row of this.store.all("SELECT object_key FROM pending_attachment_uploads WHERE attachment_id=?", fileId)) {
+      if (typeof row.object_key === "string" && row.object_key) {
+        const referencedElsewhere = this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=? AND attachment_id<>?", row.object_key, fileId);
+        if (!referencedElsewhere) keys.add(row.object_key);
+      }
+    }
+    for (const key of keys) {
+      this.store.run(
+        "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+        key,
+        at,
+      );
+    }
+    this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=?", fileId);
+    return [...keys];
+  }
   upload(data: Record<string, unknown>, sessionId: string) {
     const raw = typeof data.data === "string" ? data.data.trim() : "";
     if (!raw) throw new Error("文件编码无效");
@@ -55,7 +85,76 @@ export class ChatFiles {
     return file;
   }
   pruneUnbound() {
-    this.store.run("DELETE FROM chat_attachments WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0)", now() - 86400_000);
+    const cutoff = now() - 86400_000;
+    const where = "bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND (t.source_key LIKE 'image:%' OR t.source_key LIKE 'attachment:%') AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0) AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)";
+    this.store.transaction(() => {
+      const candidates = this.store.all(`SELECT id FROM chat_attachments WHERE ${where}`, cutoff)
+        .map((row) => String(row.id))
+        .filter((fileId) => !this.store.attachmentJobs.has(fileId));
+      const at = now();
+      for (const fileId of candidates) {
+        this.enqueueAttachmentDeletionInTx(fileId, at);
+        this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+      }
+    });
+  }
+  /** Asynchronously deletes queued OSS objects outside any DB transaction, with reference recheck and exponential backoff. */
+  drainPendingDeletions(shouldStop: () => boolean = () => false): Promise<void> {
+    if (this.draining) {
+      this.drainAgain = true;
+      return this.draining;
+    }
+    const objects = this.store.attachmentObjects;
+    if (!objects?.delete) return Promise.resolve();
+    const deleteObject = objects.delete.bind(objects);
+    const MAX_CONCURRENCY = 4;
+    this.draining = (async () => {
+      do {
+        this.drainAgain = false;
+        const rows = this.store.all(
+          "SELECT object_key, attempts FROM pending_attachment_deletions WHERE next_retry_at<=? ORDER BY next_retry_at ASC, created_at ASC LIMIT 64",
+          now(),
+        );
+        if (!rows.length) break;
+        let cursor = 0;
+        const worker = async () => {
+          for (;;) {
+            if (shouldStop()) return;
+            const row = rows[cursor++];
+            if (!row) return;
+            const key = String(row.object_key);
+            // Never delete an object key that currently has an in-flight upload/retry.
+            if (this.inFlightUploadKeys.has(key)) continue;
+            // If an outer transaction rolled back or re-attached this object, keep OSS intact and drop the queue entry.
+            if (this.store.get("SELECT 1 FROM attachment_objects WHERE object_key=? UNION ALL SELECT 1 FROM cli_agent_images WHERE object_key=? LIMIT 1", key, key)) {
+              this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key);
+              continue;
+            }
+            try {
+              await deleteObject(key);
+              try { this.store.run("DELETE FROM pending_attachment_deletions WHERE object_key=?", key); } catch { /* store closing */ }
+            } catch (error) {
+              const nextAttempts = Number(row.attempts ?? 0) + 1;
+              const backoffMs = Math.min(60 * 60_000, 60_000 * (2 ** Math.min(nextAttempts - 1, 6)));
+              try {
+                this.store.run(
+                  "UPDATE pending_attachment_deletions SET attempts=?, next_retry_at=? WHERE object_key=?",
+                  nextAttempts,
+                  now() + backoffMs,
+                  key,
+                );
+              } catch { /* store closing */ }
+              console.warn("Failed to delete pending attachment object", key, error instanceof Error ? error.message : String(error));
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENCY, rows.length) }, () => worker()));
+      } while (this.drainAgain && !shouldStop());
+    })().catch(() => {}).finally(() => { this.draining = undefined; });
+    return this.draining;
+  }
+  waitForPendingDeletions(): Promise<void> {
+    return this.draining ?? Promise.resolve();
   }
   references(botId: string, ids: unknown, sessionId: string) {
     if (!Array.isArray(ids) || ids.length > 5 || new Set(ids).size !== ids.length) throw new Error("最多添加 5 个附件");
@@ -74,11 +173,35 @@ export class ChatFiles {
     // Routine output has no inbox message until settlement. A Core-generated
     // image transcript is its durable ownership proof in the meantime; arbitrary
     // user/tool text containing an attachment URL is never sufficient.
-    const row = this.store.get(`SELECT a.id,a.bot_id,a.name,a.mime,a.size,a.message_id FROM chat_attachments a WHERE a.id=? AND a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (
-      EXISTS(SELECT 1 FROM visible_agent_messages m WHERE m.id=a.message_id AND m.bot_id=a.bot_id AND instr(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id))
-      OR (a.message_id IS NULL AND EXISTS(SELECT 1 FROM transcript t JOIN tasks k ON k.id=t.task_id WHERE k.bot_id=a.bot_id AND t.conversation_id=k.conversation_id AND t.role='assistant' AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=k.id)))
-    )`, fileId);
-    if (!row || (botId && row.bot_id !== botId)) throw new Error("附件不存在或不可访问");
+    // Attachments linked to an active todo stay accessible across owner/bot
+    // reassignments or message deletion.
+    const row = this.store.get(`SELECT a.id,a.bot_id,a.name,a.mime,a.size,a.message_id FROM chat_attachments a WHERE a.id=? AND (
+      (a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (
+        EXISTS(SELECT 1 FROM visible_agent_messages m WHERE m.id=a.message_id AND m.bot_id=a.bot_id AND instr(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id))
+        OR (a.message_id IS NULL AND EXISTS(SELECT 1 FROM transcript t JOIN tasks k ON k.id=t.task_id WHERE k.bot_id=a.bot_id AND t.conversation_id=k.conversation_id AND t.role='assistant' AND (t.source_key LIKE 'image:%' OR t.source_key LIKE 'attachment:%') AND instr(t.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=k.id)))
+      ))
+      OR EXISTS(
+        SELECT 1 FROM todo_attachments ta
+        JOIN todos td ON td.id=ta.todo_id
+        WHERE ta.attachment_id=a.id
+          AND td.workspace_id=?
+          AND td.owner_user_id=?
+          AND td.deleted_at IS NULL
+      )
+    )`, fileId, this.store.workspace, this.store.owner);
+    if (!row) throw new Error("附件不存在或不可访问");
+    if (botId && row.bot_id !== botId) {
+      const assignedTodo = this.store.get(
+        `SELECT 1 FROM todo_attachments ta
+         JOIN todos td ON td.id=ta.todo_id
+         WHERE ta.attachment_id=? AND td.bot_id=? AND td.workspace_id=? AND td.owner_user_id=? AND td.deleted_at IS NULL`,
+        fileId,
+        botId,
+        this.store.workspace,
+        this.store.owner,
+      );
+      if (!assignedTodo) throw new Error("附件不存在或不可访问");
+    }
     return row;
   }
   objectKey(fileId: string) {
@@ -113,19 +236,79 @@ export class ChatFiles {
       const row = this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId);
       if (!row || !row.ciphertext) return;
       const ciphertext = String(row.ciphertext);
-      const { key, digest } = await this.writeObject(fileId, ciphertext);
-      this.store.transaction(() => {
-        if (this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId)?.ciphertext !== ciphertext) return;
-        this.store.run('INSERT INTO attachment_objects VALUES(?,?,?) ON CONFLICT(attachment_id) DO UPDATE SET object_key=excluded.object_key,ciphertext_hash=excluded.ciphertext_hash', fileId, key, digest);
-        this.store.run("UPDATE chat_attachments SET ciphertext='' WHERE id=?", fileId);
-      });
+      const key = this.objectKey(fileId);
+      // Persist pending upload intent FIRST; only register inFlightUploadKeys right before entering try/finally
+      // so a SQLite write error can never leak an entry in inFlightUploadKeys.
+      this.store.run(
+        "INSERT OR IGNORE INTO pending_attachment_uploads(attachment_id, object_key, created_at) VALUES(?, ?, ?)",
+        fileId,
+        key,
+        now(),
+      );
+      let shouldDrain = false;
+      let uploadError: unknown;
+      let hasUploadError = false;
+      this.inFlightUploadKeys.add(key);
+      try {
+        let written: { key: string; digest: string } | undefined;
+        try {
+          written = await this.writeObject(fileId, ciphertext);
+        } catch (error) {
+          hasUploadError = true;
+          uploadError = error;
+          // If the attachment row was already deleted (or superseded without an attachment_objects ref),
+          // transfer the pending upload record into pending_attachment_deletions immediately.
+          // If the original row is still intact, keep pending_attachment_uploads so later retries or deletion handle it.
+          try {
+            this.store.transaction(() => {
+              const current = this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId);
+              const referenced = this.store.get('SELECT 1 FROM attachment_objects WHERE object_key=?', key);
+              if (!current || (!referenced && current.ciphertext !== ciphertext)) {
+                this.store.run(
+                  "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+                  key,
+                  now(),
+                );
+                this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=? AND object_key=?", fileId, key);
+                shouldDrain = true;
+              }
+            });
+          } catch { /* store closing or read failure */ }
+        }
+        if (written) {
+          this.store.transaction(() => {
+            if (this.store.get('SELECT ciphertext FROM chat_attachments WHERE id=?', fileId)?.ciphertext !== ciphertext) {
+              // Row was deleted or superseded while uploading; move to pending_attachment_deletions (rechecked before delete).
+              this.store.run(
+                "INSERT INTO pending_attachment_deletions(object_key, created_at, attempts, next_retry_at) VALUES(?, ?, 0, 0) ON CONFLICT(object_key) DO UPDATE SET next_retry_at=0",
+                written.key,
+                now(),
+              );
+              this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=? AND object_key=?", fileId, key);
+              shouldDrain = true;
+              return;
+            }
+            this.store.run('INSERT INTO attachment_objects VALUES(?,?,?) ON CONFLICT(attachment_id) DO UPDATE SET object_key=excluded.object_key,ciphertext_hash=excluded.ciphertext_hash', fileId, written.key, written.digest);
+            this.store.run("UPDATE chat_attachments SET ciphertext='' WHERE id=?", fileId);
+            this.store.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=? AND object_key=?", fileId, key);
+          });
+        }
+      } finally {
+        this.inFlightUploadKeys.delete(key);
+      }
+      if (shouldDrain) {
+        void this.drainPendingDeletions();
+      }
+      if (hasUploadError) {
+        throw uploadError;
+      }
     })();
     this.store.attachmentJobs.set(fileId, job);
     void job.finally(() => this.store.attachmentJobs.delete(fileId)).catch(() => {});
     return job;
   }
   async migrate(shouldStop: () => boolean = () => false) {
-    const rows = this.store.all("SELECT id FROM chat_attachments WHERE ciphertext<>'' AND message_id IS NOT NULL AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') LIMIT 20");
+    const rows = this.store.all("SELECT id FROM chat_attachments WHERE ciphertext<>'' AND (message_id IS NOT NULL OR EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)) AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') LIMIT 20");
     for (const row of rows) { if (shouldStop()) break; await this.persist(String(row.id)); }
     return rows.length;
   }
@@ -157,21 +340,30 @@ export class ChatFiles {
     const task = message.task_id ? this.store.get("SELECT status FROM tasks WHERE id=?", String(message.task_id)) : undefined;
     if (task && !TERMINAL_TASK_STATUSES.has(String(task.status))) throw new Error("正在处理，稍后再删除");
     const remaining = withoutAttachmentReference(String(message.content), fileId);
-    const objectKeys = this.store.all(
-      `SELECT o.object_key FROM chat_attachments a JOIN attachment_objects o ON o.attachment_id=a.id WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"}`,
-      ...(remaining ? [botId, fileId] : [botId, messageId]),
-    ).map((row) => row.object_key).filter((key): key is string => typeof key === "string");
+    const todoLinked = "EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)";
+    const objectKeys: string[] = [];
     this.store.transaction(() => {
+      const targetIds = this.store.all(
+        `SELECT a.id FROM chat_attachments a WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"} AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=a.id AND td.deleted_at IS NULL)`,
+        ...(remaining ? [botId, fileId] : [botId, messageId]),
+      ).map((row) => String(row.id));
+      const at = now();
+      for (const targetId of targetIds) {
+        objectKeys.push(...this.enqueueAttachmentDeletionInTx(targetId, at));
+      }
       if (remaining) {
         this.store.run("UPDATE agent_messages SET content=? WHERE id=? AND bot_id=?", remaining, messageId, botId);
-        this.store.run("DELETE FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=?", fileId, botId, messageId);
+        this.store.run(`UPDATE chat_attachments SET message_id=NULL WHERE id=? AND bot_id=? AND message_id=? AND ${todoLinked}`, fileId, botId, messageId);
+        this.store.run(`DELETE FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=? AND NOT ${todoLinked}`, fileId, botId, messageId);
       } else {
-        this.store.run("DELETE FROM chat_attachments WHERE message_id=? AND bot_id=?", messageId, botId);
+        this.store.run(`UPDATE chat_attachments SET message_id=NULL WHERE message_id=? AND bot_id=? AND ${todoLinked}`, messageId, botId);
+        this.store.run(`DELETE FROM chat_attachments WHERE message_id=? AND bot_id=? AND NOT ${todoLinked}`, messageId, botId);
         this.store.run("DELETE FROM agent_messages WHERE id=? AND bot_id=?", messageId, botId);
       }
     });
-    const objects = this.store.attachmentObjects;
-    if (objects?.delete) await Promise.all(objectKeys.map((key) => objects.delete!(key).catch(() => undefined)));
+    if (objectKeys.length) {
+      await this.drainPendingDeletions();
+    }
     return { deleted: true, messageDeleted: !remaining };
   }
 }

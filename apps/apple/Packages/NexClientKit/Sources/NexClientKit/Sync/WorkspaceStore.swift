@@ -37,34 +37,119 @@ public final class WorkspaceStore {
     public private(set) var client: CoreClient
     /// Latest snapshot; nil until the first sync and while resyncing.
     public private(set) var state: WorkspaceState?
+    private var cachedBots: [Bot] = []
     public private(set) var sync: SyncIdentity?
+    /// The newest invalidation may precede the HTTP snapshot, especially on a slow connection.
+    public private(set) var pendingGeneration: SyncIdentity?
+    public private(set) var workspaceGeneration = 0
     var cacheSessionID: String?
-    @ObservationIgnored var diskCacheScope: String?
-    public var contentCacheScope: String? { state == nil ? nil : diskCacheScope }
+    var diskCacheScope: String?
+    public var contentCacheScope: String? { diskCacheScope }
+    private var retainedAgentScope: String?
+    public var agentWorkspaceScope: String? { retainedAgentScope ?? diskCacheScope }
+    private static let savedScopePrefix = "nexbot.lastCacheScope.v1:"
+    private static let botsCacheKey = "bots-list"
+    private struct StoredBots: Codable, Sendable { var bots: [Bot]; var savedAt: Int }
     public private(set) var connection: ConnectionStatus = .connecting
     /// Human-readable status such as "正在重新同步…"; nil when healthy.
     public private(set) var notice: String?
     public var financeBotID: String? { bots.first(where: \.startsNewTopic)?.id }
     /// The bot whose conversation is kept in sync. Set with ``select(_:)``.
     public private(set) var selectedBotID: String?
+    public static let defaultMaxClientSessions = 10
     public private(set) var sessions: [ClientSession] = []
     public private(set) var managedDevices: [ManagedDevice] = []
     public private(set) var currentSessionID: String?
+    public private(set) var maxClientSessions: Int = WorkspaceStore.defaultMaxClientSessions
     /// The signed-in NexorAI account (display name), loaded when the store starts; nil until then or if unavailable.
     public private(set) var account: AccountStatus?
-    /// Latest known Core NexAgent translation availability (`nil` until loaded or modified).
-    public internal(set) var cliTranslationEnabled: Bool?
+    /// Changing a model can leave translation enabled while invalidating its result text.
+    public internal(set) var cliTranslationState: CliTranslationSettings?
+    public var cliTranslationEnabled: Bool? { cliTranslationState.map { $0.version > 0 && $0.available } }
+    public internal(set) var cliNextStepState: CliNextStepSettings?
+    @ObservationIgnored internal var cliNextStepReadGeneration = 0
+    @ObservationIgnored internal var cliNextStepWriteGeneration = 0
+    @ObservationIgnored internal var cliNextStepInFlightSaves = 0
     var pendingAgentModels: [String: AgentModelChoice] = [:]
     var savedAgentModels: [String: AgentModelReceipt] = [:]
     /// Called once when the session ends (expired, revoked, identity unavailable).
     @ObservationIgnored private var memoryEpochs: [String: Int] = [:]
     @ObservationIgnored public var onSessionEnded: (@MainActor (SessionEnd) -> Void)?
     /// Local OS notification hook for new approvals and unread replies on non-active bots.
-    @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: String) -> Void)?
+    @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind) -> Void)?
     @ObservationIgnored private var streamOpenedAt: Date?
 
     @ObservationIgnored private var topicWindows: [String: [AgentMessage]] = [:]
     @ObservationIgnored private var recentTopicKeys: [String] = []
+    private var topicDrafts: [String: String] = [:]
+    private var editingTopicMessageIDs: [String: String] = [:]
+    private var pendingTopicInputs: [String: TopicInput] = [:]
+    private var sendingTopicBots: Set<String> = []
+
+    private static func topicStateKey(botID: String, topicID: String?) -> String {
+        botID + ":" + (topicID ?? "new")
+    }
+
+    public func topicDraft(botID: String, topicID: String?) -> String {
+        topicDrafts[Self.topicStateKey(botID: botID, topicID: topicID)] ?? ""
+    }
+
+    public func setTopicDraft(_ text: String, botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        if text.isEmpty { topicDrafts.removeValue(forKey: key) }
+        else { topicDrafts[key] = text }
+    }
+
+    public func editingTopicMessageID(botID: String, topicID: String?) -> String? {
+        editingTopicMessageIDs[Self.topicStateKey(botID: botID, topicID: topicID)]
+    }
+
+    public func setEditingTopicMessageID(_ messageID: String?, botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        if let messageID, !messageID.isEmpty { editingTopicMessageIDs[key] = messageID }
+        else { editingTopicMessageIDs.removeValue(forKey: key) }
+    }
+
+    public func cancelTopicEdit(botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        editingTopicMessageIDs.removeValue(forKey: key)
+        topicDrafts.removeValue(forKey: key)
+        pendingTopicInputs.removeValue(forKey: key)
+    }
+
+    public func pendingTopicInput(botID: String, topicID: String?) -> TopicInput? {
+        pendingTopicInputs[Self.topicStateKey(botID: botID, topicID: topicID)]
+    }
+
+    public func setPendingTopicInput(_ input: TopicInput?, botID: String, topicID: String?) {
+        let key = Self.topicStateKey(botID: botID, topicID: topicID)
+        if let input { pendingTopicInputs[key] = input }
+        else { pendingTopicInputs.removeValue(forKey: key) }
+    }
+
+    public func isTopicSending(botID: String) -> Bool {
+        sendingTopicBots.contains(botID)
+    }
+
+    public func setTopicSending(_ sending: Bool, botID: String) {
+        if sending { sendingTopicBots.insert(botID) }
+        else { sendingTopicBots.remove(botID) }
+    }
+
+    /// Refreshes the full compact topic directory for `botID` without overwriting it with single-topic fetches.
+    public func refreshTopics(for botID: String) async {
+        guard connection == .connected, let expectedSync = sync else { return }
+        guard let fetched = try? await client.financeTopics(botID: botID) else { return }
+        guard sync?.sameGeneration(as: expectedSync) == true else { return }
+        conversation(for: botID).setTopics(fetched)
+    }
+
+    private func discardTopicDrafts(for botID: String) {
+        let prefix = botID + ":"
+        topicDrafts = topicDrafts.filter { !$0.key.hasPrefix(prefix) }
+        editingTopicMessageIDs = editingTopicMessageIDs.filter { !$0.key.hasPrefix(prefix) }
+        pendingTopicInputs = pendingTopicInputs.filter { !$0.key.hasPrefix(prefix) }
+    }
 
     public func cachedTopicMessages(botID: String, topicID: String) -> [AgentMessage] {
         topicWindows[botID + ":" + topicID] ?? []
@@ -138,6 +223,8 @@ public final class WorkspaceStore {
     }
 
     func clearLocalAssets() {
+        // Also purge the previous Core/privacy generation's statistics and pending responses.
+        client.statsCache.reset()
         cancelTodoRead()
         invalidateTodoList()
         publishedTodoRevision = nil
@@ -156,8 +243,9 @@ public final class WorkspaceStore {
         let date: String
         let todoRev: Int?
         let invalidation: Int
+        let generation: Int
 
-        func sameDay(as other: Self) -> Bool { sync.sameGeneration(as: other.sync) && date == other.date }
+        func sameDay(as other: Self) -> Bool { generation == other.generation && sync.coreId == other.sync.coreId && date == other.date }
 
         public static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.sameDay(as: rhs) && lhs.invalidation == rhs.invalidation && lhs.todoRev == rhs.todoRev
@@ -179,7 +267,7 @@ public final class WorkspaceStore {
     }
 
     private func scopeTodoDrafts(to next: SyncIdentity) {
-        if let old = todoDraftIdentity, old.coreId != next.coreId || old.privacyEpoch != next.privacyEpoch {
+        if let old = todoDraftIdentity, !next.canKeepWorkspace(after: old) {
             clearTodoDrafts()
         }
         todoDraftIdentity = next
@@ -188,7 +276,7 @@ public final class WorkspaceStore {
     public var supportsTodoInbox: Bool { state?.todoSummary != nil }
     public var todoToday: String { state?.todoSummary?.date ?? TodoDates.key(now()) }
     public var todoListRevision: TodoListRevision? {
-        sync.map { TodoListRevision(sync: $0, date: todoToday, todoRev: state?.todoSummary?.rev, invalidation: todoInvalidation) }
+        sync.map { TodoListRevision(sync: $0, date: todoToday, todoRev: state?.todoSummary?.rev, invalidation: todoInvalidation, generation: workspaceGeneration) }
     }
     private var publishedTodos: [TodoItem]?
     public private(set) var todoPublication = 0
@@ -266,7 +354,7 @@ public final class WorkspaceStore {
         return task
     }
 
-    public var bots: [Bot] { state?.bots ?? [] }
+    public var bots: [Bot] { state?.bots ?? cachedBots }
 
     public func feishuReceiverID(selection: String) -> String {
         bots.contains(where: { $0.id == selection }) ? selection : ""
@@ -274,7 +362,7 @@ public final class WorkspaceStore {
     public var approvals: [Approval] { state?.approvals ?? [] }
     public func approvalRules(botID: String) -> [ApprovalRule] { state?.approvalRules.filter { $0.botID == botID } ?? [] }
     public var pendingApprovalCount: Int { approvals.count }
-    public func bot(_ id: String) -> Bot? { state?.bots.first { $0.id == id } }
+    public func bot(_ id: String) -> Bot? { bots.first { $0.id == id } }
     public func hasTopics(for botID: String) -> Bool {
         (bot(botID)?.topicCount ?? 0) > 0
     }
@@ -287,6 +375,10 @@ public final class WorkspaceStore {
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
+    @ObservationIgnored private var botsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var botPrefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSavedBotsSig: String?
+    @ObservationIgnored private var prefetchedBots: [String: String] = [:]
     @ObservationIgnored private var lastEventID: String?
     @ObservationIgnored private var lastFrame: Date?
     @ObservationIgnored private var chatVisible = true
@@ -348,6 +440,7 @@ public final class WorkspaceStore {
             armConversationEntry(botID)
         }
         selectedBotID = botID
+        if let botID { hydrateCachedHistory(for: botID) }
         if started { openStream(); scheduleRefresh(after: 0) }
     }
 
@@ -416,10 +509,22 @@ public final class WorkspaceStore {
 
     // MARK: Lifecycle
 
+    /// Re-opens the last confirmed durable scope for this login before the first Core sync returns.
+    func restoreDiskCacheScope() {
+        guard diskCacheScope == nil, let sessionID = cacheSessionID, !sessionID.isEmpty,
+              let saved = UserDefaults.standard.string(forKey: Self.savedScopePrefix + sessionID),
+              saved.utf8.count == 64,
+              saved.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+        diskCacheScope = saved
+        Task { await LocalContentCache.shared.authorize(saved, cleanup: false) }
+        Task { [weak self] in await self?.restoreCachedBots(scope: saved) }
+    }
+
     /// Opens the event stream and the fallback timer. A warm start waits for the stream's sync revision.
     public func start() {
         guard !ended, !started else { return }
         started = true
+        restoreDiskCacheScope()
         if state == nil { connection = .connecting }
         openStream()
         midnightTask = Task { [weak self] in
@@ -529,6 +634,7 @@ public final class WorkspaceStore {
             guard !unchanged else { return }
             if granted.token != client.token {
                 tokenGeneration += 1
+                client.statsCache.reset()
                 client = client.withToken(granted.token)
                 if started { openStream() }
             }
@@ -549,7 +655,9 @@ public final class WorkspaceStore {
         started = false; serial += 1
         midnightTask?.cancel(); midnightTask = nil
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
+        botsSaveTask?.cancel(); botPrefetchTask?.cancel()
         streamTask = nil; timerTask = nil; debounceTask = nil
+        botsSaveTask = nil; botPrefetchTask = nil
     }
 
     // MARK: Refresh
@@ -627,10 +735,29 @@ public final class WorkspaceStore {
         }
     }
 
+    func observeGeneration(_ next: SyncIdentity, legacyReset: Bool = false) {
+        scopeTodoDrafts(to: next)
+        let previous = pendingGeneration ?? sync
+        if legacyReset || previous.map({ !next.canKeepWorkspace(after: $0) }) == true {
+            clearContent()
+            return
+        }
+        guard let previous, !previous.sameGeneration(as: next) else { return }
+        serial += 1
+        pendingGeneration = next
+        needsLiveCatchUp = true
+        topicCatchUpRequired = true
+        guard next.isCallRetention(after: previous) else { return }
+        retainedAgentScope = agentWorkspaceScope
+        invalidateContentCache()
+        for conversation in conversations.values { conversation.expireCallDetails(from: previous, to: next) }
+        topicWindows = topicWindows.filter { _, rows in
+            !rows.contains { $0.removingExpiredCallDetails(from: previous, to: next) != $0 }
+        }
+    }
+
     func handleChange(_ change: ChangeEvent) {
-        scopeTodoDrafts(to: change.sync)
-        if (change.reset && change.sync.revision == nil)
-            || sync.map({ !$0.sameGeneration(as: change.sync) || $0.cursor > change.sync.cursor }) == true { clearContent() }
+        observeGeneration(change.sync, legacyReset: change.reset && change.sync.revision == nil)
         let liveBot = chatVisible && activeTopic == nil ? selectedBotID : nil
         let liveReply = liveBot.map { state?.unfinishedTask(botID: $0) != nil || conversations[$0]?.streaming.isEmpty == false } ?? false
         if change.sync.revision == nil || sync != change.sync || (needsLiveCatchUp && liveReply) {
@@ -641,16 +768,44 @@ public final class WorkspaceStore {
         }
     }
 
-    /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
-    func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
-        serial += 1
-        if invalidateDisk, let scope = diskCacheScope {
+    private func invalidateContentCache() {
+        cachedBots = []
+        lastSavedBotsSig = nil
+        prefetchedBots.removeAll()
+        if let sessionID = cacheSessionID, !sessionID.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.savedScopePrefix + sessionID)
+        }
+        if let scope = diskCacheScope {
             diskCacheScope = nil
             Task { await LocalContentCache.shared.clear(scope) }
         }
-        state = nil; sync = nil; sessions = []; managedDevices = []
+        botsSaveTask?.cancel(); botsSaveTask = nil
+        botPrefetchTask?.cancel(); botPrefetchTask = nil
+    }
+
+    /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
+    func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
+        serial += 1
+        if invalidateDisk {
+            retainedAgentScope = nil
+            invalidateContentCache()
+        }
+        else {
+            botsSaveTask?.cancel(); botsSaveTask = nil
+            botPrefetchTask?.cancel(); botPrefetchTask = nil
+        }
+        workspaceGeneration &+= 1
+        state = nil; sync = nil; pendingGeneration = nil; sessions = []; managedDevices = []
+        cliTranslationState = nil
+        cliNextStepState = nil
+        cliNextStepReadGeneration &+= 1
+        cliNextStepWriteGeneration &+= 1
+        cliNextStepInFlightSaves = 0
         clearLocalAssets()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
+        if invalidateDisk {
+            topicDrafts.removeAll(); editingTopicMessageIDs.removeAll(); pendingTopicInputs.removeAll(); sendingTopicBots.removeAll()
+        }
         for c in conversations.values { c.reset(keepAcceptedOptimistic: preserveAcceptedOptimistic) }
     }
 
@@ -699,57 +854,58 @@ public final class WorkspaceStore {
 
     private func performReload() async throws {
         serial += 1
-        let request = serial, current = selectedBotID
+        let startedAt = serial, current = selectedBotID
         let topic = activeTopic.flatMap { $0.id.isEmpty ? nil : $0 }
         let next = try await client.workspaceState(page: chatVisible ? "chat" : "tasks",
             botID: chatVisible ? topic?.bot ?? current : nil, conversationID: topic?.id, resources: visibleResources.sorted())
-        guard request == serial else { return }
+        guard startedAt == serial else { return }
+        observeGeneration(next.sync)
+        let request = serial
         let nextBot = next.bots.first(where: { $0.id == current })
         let showingChat = chatVisible && activeTopic == nil && nextBot?.startsNewTopic != true
         let conv = showingChat ? current.map(conversation(for:)) : nil
         let target = conv?.focusedMessageID
-        if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty, !next.sync.bootId.isEmpty {
-            let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.bootId):\(next.sync.privacyEpoch)")
+        if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty {
+            let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.privacyEpoch)")
+            UserDefaults.standard.set(scope, forKey: Self.savedScopePrefix + sessionID)
             if diskCacheScope != scope {
-                await LocalContentCache.shared.authorize(scope)
+                await LocalContentCache.shared.authorize(scope, retainedAgentScope: retainedAgentScope)
                 guard request == serial else { return }
                 diskCacheScope = scope
             }
         }
-        scopeTodoDrafts(to: next.sync)
         let nextEpochs = Dictionary(uniqueKeysWithValues: next.bots.map { ($0.id, $0.row.int("memory_epoch") ?? 0) })
         for (id, epoch) in memoryEpochs where nextEpochs[id] != epoch {
             conversations[id]?.discardDraft()
             conversations[id]?.focusedMessageID = nil
+            discardTopicDrafts(for: id)
         }
         memoryEpochs = nextEpochs
-        if let old = sync, !old.sameGeneration(as: next.sync) {
-            clearLocalAssets()
-            topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
-            for c in conversations.values { c.reset() }
-        }
         if let current, let conv {
             if nextBot == nil {
-                state = next; sync = next.sync; connection = .connected
+                state = next; sync = next.sync; pendingGeneration = nil; connection = .connected
                 conv.focusedMessageID = nil; conv.reset(); selectedBotID = next.bots.first(where: { $0.row.string("replaces_id") == current })?.id ?? next.bots.first?.id; notice = nil
                 releaseAcceptedSends(request)
                 if selectedBotID != nil { scheduleRefresh(after: 0) }
                 return
             }
-            let memoryHit = target == nil && conv.loadedSync?.sameGeneration(as: next.sync) == true
+            let memoryHit = target == nil && conv.loadedSync?.sameDurableStore(as: next.sync) == true
             let cached = !memoryHit && target == nil ? await cachedHistory(for: current) : nil
             guard request == serial, selectedBotID == current else { return }
-            let cacheHit = cached?.sync.sameGeneration(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
+            let cacheHit = cached?.sync.sameDurableStore(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
             let same = memoryHit || cacheHit
             var history = memoryHit ? conv.messages : cacheHit ? cached?.messages ?? [] : []
             let known = memoryHit ? conv.loadedSync : cacheHit ? cached?.sync : nil
             let feedAfterAccept = target == nil && conv.sendAcceptedSerial.map { request > $0 } == true
             let advanced = next.historySeq.map { $0 > (history.last?.seq ?? 0) } ?? (known?.cursor != next.sync.cursor)
             var feed: Feed?
-            if !same || target != nil || feedAfterAccept || advanced
+            let refreshFrom = memoryHit ? conv.refreshFrom : nil
+            if let refreshFrom { history.removeAll { $0.seq >= refreshFrom } }
+            if !same || target != nil || refreshFrom != nil || known?.bootId != next.sync.bootId || feedAfterAccept || advanced
                 || (needsLiveCatchUp && (next.unfinishedTask(botID: current) != nil || !conv.streaming.isEmpty)) || next.sync.revision == nil {
                 do {
-                    feed = try await client.feed(bot: current, after: same ? (history.last?.seq ?? 0) : nil, around: target,
+                    let after = refreshFrom.map { max(0, $0 - 1) } ?? (history.last?.seq ?? 0)
+                    feed = try await client.feed(bot: current, after: same ? after : nil, around: target,
                         at: target != nil || !same ? next.sync.at : history.last?.row.int("created_at") ?? 0)
                 } catch {
                     guard target != nil, CoreError.wrap(error).message == messageGoneMessage else { throw error }
@@ -761,7 +917,11 @@ public final class WorkspaceStore {
             var older = same ? (memoryHit ? conv.hasOlder : cached?.hasOlder) : feed.map { $0.hasOlder ?? ($0.messages.count >= 100) }
             while let page = feed {
                 guard request == serial, selectedBotID == current else { return }
-                guard page.sync.sameGeneration(as: next.sync) else { clearContent(); scheduleRefresh(after: 0); return }
+                guard page.sync.sameGeneration(as: next.sync) else {
+                    observeGeneration(page.sync)
+                    scheduleRefresh(after: 0)
+                    return
+                }
                 let last = history.last?.seq ?? 0
                 history += page.messages.filter { $0.seq > last }
                 guard page.hasMore, let lastRow = page.messages.last, lastRow.seq > last else { break }
@@ -818,38 +978,82 @@ public final class WorkspaceStore {
                     conv.streaming.first(where: { $0.taskId == partial.taskId && $0.text.hasPrefix(partial.text) }) ?? partial
                 }
             } ?? conv.streaming
-            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: nextTopics)
+            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: target == nil ? nextTopics : nil)
             if target == nil, feed != nil, let scope = diskCacheScope {
                 let page = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
                 Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: "history:" + current) }
             }
             if conv.focusedMessageID == nil { Task { await conv.markReadIfNeeded() } }
         }
+        // Keep the full compact topic/group directory fresh even for Finance Assistant (`startsNewTopic`),
+        // open topics (`activeTopic != nil`), search focus, or when the work panel is visible.
+        let directoryBotID = topic?.bot ?? current
+        if let dirBotID = directoryBotID, let dirBot = next.bots.first(where: { $0.id == dirBotID }) {
+            let alreadyFetchedFullTopics = showingChat && target == nil && dirBotID == current
+            if !alreadyFetchedFullTopics {
+                let dirHasTopics = dirBot.startsNewTopic || dirBot.topicCount > 0 || hasTopics(for: dirBotID)
+                if dirHasTopics {
+                    if let fetched = try? await client.financeTopics(botID: dirBotID) {
+                        guard request == serial else { return }
+                        conversation(for: dirBotID).setTopics(fetched)
+                    }
+                } else {
+                    conversation(for: dirBotID).setTopics([])
+                }
+            }
+        }
         // Publish task status and the matching transcript in one MainActor turn.
         // Otherwise a finished task hides the typing row while its reply is still loading.
         if request == serial {
             let previousState = state
             needsLiveCatchUp = false
-            state = next; sync = next.sync; connection = .connected; notice = nil
+            state = next; cachedBots = []; sync = next.sync; pendingGeneration = nil; connection = .connected; notice = nil
             releaseAcceptedSends(request)
+            scheduleBotsSave(next.bots)
+            scheduleBotPrefetch(bots: next.bots, sync: next.sync)
             if let previousState, let onNotify {
                 emitNotifications(previous: previousState, next: next, notify: onNotify)
             }
         }
     }
 
-    private func emitNotifications(previous: WorkspaceState, next: WorkspaceState, notify: @MainActor (String, String, String, String) -> Void) {
+    private func emitNotifications(previous: WorkspaceState, next: WorkspaceState, notify: @MainActor (String, String, String, BotNotificationKind) -> Void) {
         let oldApprovals = Set(previous.approvals.map(\.id))
-        for approval in next.approvals where !oldApprovals.contains(approval.id) {
-            let botName = next.bots.first(where: { $0.id == approval.botID })?.name ?? "助手"
-            notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, "approval")
+        for approval in next.approvals where !approval.isExternalGroup && !oldApprovals.contains(approval.id) {
+            let bot = next.bots.first(where: { $0.id == approval.botID })
+            #if os(iOS)
+            let action: String
+            if approval.isPlanProposal {
+                action = "方案已整理好，可以开始吗？"
+            } else if approval.toolName == "memory.forget" {
+                action = "需要清理相关记忆，允许吗？"
+            } else if approval.toolName == "connector.call" {
+                action = "需要调用连接器，允许吗？"
+            } else if approval.toolName == "agent.update" {
+                action = "需要修改助手资料，允许吗？"
+            } else if approval.toolName == "user.avatar" {
+                action = "需要修改账号头像，允许吗？"
+            } else if approval.title.isEmpty || approval.title == approval.toolName {
+                action = "有一项操作待你批准"
+            } else {
+                action = "需要\(approval.title)，允许吗？"
+            }
+            notify(bot?.notificationTitle ?? "助手", action, approval.botID, .approval)
+            #else
+            let botName = bot?.name ?? "助手"
+            notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, .approval)
+            #endif
         }
-        let oldUnread = Dictionary(previous.bots.map { ($0.id, $0.unreadCount) }, uniquingKeysWith: { _, latest in latest })
+        let oldBots = Dictionary(previous.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for bot in next.bots {
-            let prev = oldUnread[bot.id] ?? bot.unreadCount
-            guard bot.unreadCount > prev else { continue }
+            guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
+            #if os(iOS)
+            guard let reply = bot.mobileReply(after: prior) else { continue }
+            notify(bot.notificationTitle, reply.body, bot.id, reply.kind)
+            #else
             let preview = bot.lastMessage.map(AttachmentLink.preview).flatMap { $0.isEmpty ? nil : $0 } ?? "收到新消息"
-            notify(bot.name, preview, bot.id, "reply")
+            notify(bot.name, preview, bot.id, .reply)
+            #endif
         }
     }
 
@@ -859,11 +1063,124 @@ public final class WorkspaceStore {
         return scope == diskCacheScope ? cached : nil
     }
 
+    private func restoreCachedBots(scope: String) async {
+        guard let saved = await LocalContentCache.shared.load(StoredBots.self, scope: scope, key: Self.botsCacheKey) else { return }
+        guard state == nil, diskCacheScope == scope, cachedBots.isEmpty, !saved.bots.isEmpty else { return }
+        cachedBots = saved.bots
+        if let selectedBotID { hydrateCachedHistory(for: selectedBotID) }
+    }
+
+    private func hydrateCachedHistory(for botID: String) {
+        guard let scope = diskCacheScope else { return }
+        let conv = conversation(for: botID)
+        guard conv.messages.isEmpty, conv.loadedSync == nil else { return }
+        Task { [weak self] in
+            guard let self, let cached = await LocalContentCache.shared.load(Feed.self, scope: scope, key: "history:" + botID) else { return }
+            guard self.diskCacheScope == scope else { return }
+            self.conversation(for: botID).hydratePreview(cached.messages, hasOlder: cached.hasOlder)
+        }
+    }
+
+    private static func botStamp(_ bot: Bot) -> String {
+        "\(bot.row.int("last_message_at") ?? 0)|\(bot.lastMessage ?? "")|\(bot.unreadCount)|\(bot.readSeq)"
+    }
+
+    private static func botsSignature(_ bots: [Bot]) -> String {
+        bots.map { "\($0.id)|\($0.version)|\($0.name)|\(botStamp($0))" }.joined(separator: "\n")
+    }
+
+    private func scheduleBotsSave(_ bots: [Bot]) {
+        guard let scope = diskCacheScope else { return }
+        let sig = "\(scope)\n\(Self.botsSignature(bots))"
+        guard sig != lastSavedBotsSig else { return }
+        lastSavedBotsSig = sig
+        botsSaveTask?.cancel()
+        botsSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self, self.diskCacheScope == scope else { return }
+            let record = StoredBots(bots: bots, savedAt: Int(Date().timeIntervalSince1970 * 1000))
+            await LocalContentCache.shared.enqueue(record, scope: scope, key: Self.botsCacheKey)
+        }
+    }
+
+    /// Serially prefetches the latest messages of every non-topic Bot in the background after startup.
+    private func scheduleBotPrefetch(bots: [Bot], sync: SyncIdentity) {
+        botPrefetchTask?.cancel()
+        botPrefetchTask = nil
+        guard started, connection == .connected, let scope = diskCacheScope else { return }
+        let activeBot = chatVisible ? selectedBotID : nil
+        let targets = bots.filter { bot in
+            guard !bot.startsNewTopic, bot.id != activeBot else { return false }
+            return prefetchedBots["\(scope)\0\(bot.id)"] != Self.botStamp(bot)
+        }
+        guard !targets.isEmpty else { return }
+        botPrefetchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled, let self else { return }
+            await self.runBotPrefetch(scope: scope, sync: sync, targets: targets)
+        }
+    }
+
+    private func runBotPrefetch(scope: String, sync expected: SyncIdentity, targets: [Bot]) async {
+        for bot in targets {
+            guard !Task.isCancelled, started, connection == .connected, diskCacheScope == scope else { return }
+            if chatVisible && selectedBotID == bot.id { continue }
+            let stampKey = "\(scope)\0\(bot.id)"
+            let stamp = Self.botStamp(bot)
+            if prefetchedBots[stampKey] == stamp { continue }
+            let cached = await LocalContentCache.shared.load(Feed.self, scope: scope, key: "history:" + bot.id)
+            guard !Task.isCancelled, started, connection == .connected, diskCacheScope == scope else { return }
+            let same = cached?.sync.sameDurableStore(as: expected) == true && (cached?.sync.cursor ?? 0) <= expected.cursor
+            var history = same ? (cached?.messages ?? []) : []
+            var feedSync = same ? (cached?.sync ?? expected) : expected
+            var older = same ? cached?.hasOlder : nil
+            var pages = 0
+            do {
+                var feed = try await client.feed(
+                    bot: bot.id,
+                    after: same ? (history.last?.seq ?? 0) : nil,
+                    around: nil,
+                    at: same ? (history.last?.row.int("created_at") ?? 0) : expected.at
+                )
+                while !Task.isCancelled {
+                    guard diskCacheScope == scope else { return }
+                    guard feed.sync.sameDurableStore(as: expected) else { break }
+                    feedSync = feed.sync
+                    if !same && pages == 0 { older = feed.hasOlder ?? (feed.messages.count >= 100) }
+                    let last = history.last?.seq ?? 0
+                    history += feed.messages.filter { $0.seq > last }
+                    pages += 1
+                    guard feed.hasMore, pages < 5, let lastRow = feed.messages.last, lastRow.seq > last else { break }
+                    feed = try await client.feed(bot: bot.id, after: lastRow.seq, around: nil, at: lastRow.row.int("created_at") ?? 0)
+                }
+                if !Task.isCancelled, diskCacheScope == scope {
+                    let stored = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
+                    await LocalContentCache.shared.enqueue(stored, scope: scope, key: "history:" + bot.id)
+                    prefetchedBots[stampKey] = stamp
+                }
+            } catch {
+                if Task.isCancelled { return }
+            }
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+    }
+
     // MARK: Actions
 
     /// Approve or deny. Only the first decision wins; later ones throw Core's error text.
     public func decide(_ approval: Approval, allow: Bool, remember: Bool = false) async throws {
-        do { try await client.decide(approval: approval.id, hash: approval.argumentHash, allow: allow, remember: remember) } catch { throw report(error) }
+        try await decideApproval(id: approval.id, hash: approval.argumentHash, allow: allow, remember: remember)
+    }
+
+    public func decide(_ approval: Approval, decision: ToolApprovalDecision) async throws {
+        do { try await client.decide(approval: approval.id, hash: approval.argumentHash, decision: decision) }
+        catch { throw report(error) }
+        await refresh()
+    }
+
+    /// Approve or deny by explicit approval id and committed argument hash (e.g. a waiting `NexBotPlan`).
+    public func decideApproval(id: String, hash: String, allow: Bool, remember: Bool = false) async throws {
+        do { try await client.decide(approval: id, hash: hash, allow: allow, remember: remember) } catch { throw report(error) }
         await refresh()
     }
 
@@ -878,6 +1195,9 @@ public final class WorkspaceStore {
             let list = try await client.clientSessions()
             sessions = list.sessions
             currentSessionID = list.currentSessionId
+            if let max = list.maxSessions, max > 0 {
+                maxClientSessions = max
+            }
             managedDevices = list.devices ?? ManagedDevice.synthesize(from: list.sessions, currentSessionID: list.currentSessionId)
         } catch {
             throw report(error)
@@ -902,6 +1222,18 @@ public final class WorkspaceStore {
             throw report(error)
         }
         try await loadSessions()
+    }
+
+    @discardableResult
+    public func renameDevice(_ device: ManagedDevice, name: String) async throws -> String {
+        let updated: String
+        do {
+            updated = try await client.renameDevice(deviceID: device.deviceId, sessionID: device.sessionId, name: name)
+        } catch {
+            throw report(error)
+        }
+        try await loadSessions()
+        return updated
     }
 
     @discardableResult

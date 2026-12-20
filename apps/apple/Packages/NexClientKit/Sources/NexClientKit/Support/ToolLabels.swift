@@ -31,6 +31,7 @@ public enum ToolLabels {
         "agent.directory": "查看同伴目录",
         "agent.create": "招募新同伴",
         "agent.update": "更新同伴资料",
+        "user.avatar": "修改用户头像",
         "memory.search": "检索记忆",
         "memory.read": "读取记忆",
         "memory.reflect": "综合记忆",
@@ -58,6 +59,7 @@ public enum ToolLabels {
         "device.inventory": "检查设备目录",
         "device.info": "读取设备信息",
         "device.computer": "操作电脑界面",
+        "device.phone": "操作安卓手机",
         "skill.list": "查看技能目录",
         "skill.read": "阅读技能说明",
         "skill.create": "创建自定义技能",
@@ -74,6 +76,9 @@ public enum ToolLabels {
         "cli.start": "启动 Agent 会话",
         "cli.send": "发给 Agent 会话",
         "cli.interrupt": "中断 Agent 会话",
+        "cli.review": "验收派活",
+        "cli.approve": "审批 Agent 权限",
+        "plan.propose": "提出任务计划",
     ]
     static let phrases: [String: String] = [
         "html.render": "正在准备展示内容",
@@ -88,6 +93,7 @@ public enum ToolLabels {
         "agent.directory": "正在查看同伴目录",
         "agent.create": "正在创建新同伴",
         "agent.update": "正在更新同伴资料",
+        "user.avatar": "正在修改你的头像",
         "memory.search": "正在检索记忆",
         "memory.read": "正在读取记忆",
         "memory.reflect": "正在综合记忆",
@@ -115,6 +121,7 @@ public enum ToolLabels {
         "device.inventory": "正在检查设备状态",
         "device.info": "正在读取设备信息",
         "device.computer": "正在操作电脑界面",
+        "device.phone": "正在操作安卓手机",
         "skill.list": "正在查看技能目录",
         "skill.read": "正在阅读技能说明",
         "skill.create": "正在创建自定义技能",
@@ -131,11 +138,14 @@ public enum ToolLabels {
         "cli.start": "正在启动 Agent 会话",
         "cli.send": "正在发给 Agent 会话",
         "cli.interrupt": "正在中断 Agent 会话",
+        "cli.review": "正在验收派活",
+        "cli.approve": "正在审批 Agent 权限",
     ]
     static let approvalTitles: [String: String] = [
         "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明",
+        "user.avatar": "修改你的账号头像",
         "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件",
-        "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑界面", "connector.call": "调用连接器工具",
+        "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑界面", "device.phone": "操作安卓手机", "connector.call": "调用连接器工具", "plan.propose": "提出任务计划",
     ]
 
     /// Collapsed tool-step label; unknown tools show their name.

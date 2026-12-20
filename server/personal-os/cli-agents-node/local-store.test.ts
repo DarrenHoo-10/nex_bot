@@ -80,6 +80,17 @@ describe("CliLocalStore terminals", () => {
     expect(store.terminal("none")).toBeNull();
   });
 
+  it("never reuses an old terminal's effort or accepts its late receipt at a recycled address", () => {
+    const store = open();
+    const row = { address: "t-1", engine: "claude", nativeId: "x", cwd: "/w" };
+    store.upsertTerminal({ ...row, instance: "1:42", effort: "xhigh" });
+    store.setTerminalEffort(row.address, "1:42", "max");
+    expect(store.terminal(row.address)?.effort).toBe("max");
+    store.upsertTerminal({ ...row, instance: "2:42" });
+    store.setTerminalEffort(row.address, "1:42", "high");
+    expect(store.terminal(row.address)?.effort).toBeUndefined();
+  });
+
   it("keeps the first end time when ended twice", () => {
     let now = 10;
     const store = open(path.join(dir, "b.db"), () => now);

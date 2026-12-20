@@ -11,6 +11,7 @@ import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -31,6 +32,7 @@ class WorkspaceExternalTest {
         openWorkspaceExternal(context, url)
         assertEquals(Intent.ACTION_VIEW, opened?.action)
         assertEquals(url, opened?.dataString)
+        assertTrue((opened?.flags ?: 0) and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
         for (invalid in listOf("javascript:alert(1)", "file:///tmp/private", "https://secret@example.test/", "intent://other")) {
             assertFailsWith<IllegalArgumentException> { openWorkspaceExternal(context, invalid) }
         }

@@ -13,8 +13,8 @@ struct RetrievalSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("记忆检索").font(.system(size: 13, weight: .semibold))
-            if !error.isEmpty { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
+            Text("记忆检索").font(Theme.font(13, weight: .semibold))
+            if !error.isEmpty { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
             if let view {
                 ForEach(RetrievalKind.allCases, id: \.self) { kind in
                     RetrievalModelForm(workspace: workspace, kind: kind, item: view.item(kind), onSaved: { self.view = $0 }).padding(.top, 22)
@@ -62,9 +62,9 @@ private struct RetrievalModelForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(kind.title).font(.system(size: 12, weight: .semibold))
+                Text(kind.title).font(Theme.font(12, weight: .semibold))
                 Spacer()
-                Text(item.statusText).font(.system(size: 10)).foregroundStyle(Theme.muted)
+                Text(item.statusText).font(Theme.font(10)).foregroundStyle(Theme.muted)
                     .padding(.horizontal, 8).padding(.vertical, 4).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 5))
                     .accessibilityIdentifier("\(kind.rawValue)-status")
             }
@@ -79,7 +79,7 @@ private struct RetrievalModelForm: View {
                 }
                 keyField
                 HStack {
-                    Text("启用").font(.system(size: 12, weight: .medium))
+                    Text("启用").font(Theme.font(12, weight: .medium))
                     Spacer()
                     Toggle("启用", isOn: edited($enabled)).labelsHidden().toggleStyle(.switch).tint(Theme.brand).controlSize(.small)
                         .accessibilityIdentifier("\(kind.rawValue)-enabled")
@@ -87,13 +87,13 @@ private struct RetrievalModelForm: View {
             }
             .disabled(pending)
             .padding(.top, 16)
-            if !error.isEmpty { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
+            if !error.isEmpty { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
             HStack(spacing: 14) {
                 MBButton(title: pending ? "测试并保存中…" : "保存", kind: .brand, busy: pending, action: save)
                 if item.custom != nil { MBButton(title: "使用默认", enabled: !pending, action: useDefault) }
                 if saved {
                     HStack(spacing: 5) {
-                        Image(systemName: "checkmark").font(.system(size: 11)); Text("已保存").font(.system(size: 12))
+                        Image(systemName: "checkmark").font(.system(size: 11)); Text("已保存").font(Theme.font(12))
                     }
                     .foregroundStyle(Theme.muted)
                 }
@@ -105,13 +105,13 @@ private struct RetrievalModelForm: View {
 
     private var keyField: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("API Key").font(.system(size: 12, weight: .medium))
+            Text("API Key").font(Theme.font(12, weight: .medium))
             HStack(spacing: 6) {
                 Group {
                     let prompt = Text(item.custom?.hasKey == true ? "留空保留已保存的 Key" : "").foregroundStyle(Theme.muted.opacity(0.7))
                     if showKey { TextField("", text: edited($apiKey), prompt: prompt) } else { SecureField("", text: edited($apiKey), prompt: prompt) }
                 }
-                .textFieldStyle(.plain).font(.system(size: 12)).autocorrectionDisabled()
+                .textFieldStyle(.plain).font(Theme.font(12)).autocorrectionDisabled()
                 .accessibilityLabel("API Key").accessibilityIdentifier("\(kind.rawValue)-apiKey")
                 Button { showKey.toggle() } label: {
                     Image(systemName: showKey ? "eye.slash" : "eye").font(.system(size: 13)).foregroundStyle(Theme.muted)

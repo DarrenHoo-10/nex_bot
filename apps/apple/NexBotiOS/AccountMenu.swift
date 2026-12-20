@@ -1,62 +1,106 @@
 import SwiftUI
 import NexClientKit
 
-/// The account drawer of the web UI as a sheet: settings, dark mode toggle and logout.
+/// The account drawer of the web UI as a sheet: settings, appearance selector and logout.
 struct AccountMenu: View {
     let model: AppModel
     @Bindable var nav: Navigation
-    @Environment(\.colorScheme) private var colorScheme
-    @AppStorage(AppearanceMode.key) private var mode = AppearanceMode.system.rawValue
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @State private var confirmLogout = false
+    @State private var editingAvatar = false
+
+    private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
+    private var appearanceBinding: Binding<AppAppearance> {
+        Binding(get: { appearance }, set: { appearanceRaw = $0.rawValue })
+    }
+    private var appearanceIcon: String {
+        switch appearance {
+        case .system: "circle.lefthalf.filled"
+        case .light: "sun.max"
+        case .dark: "moon"
+        }
+    }
 
     var body: some View {
         VStack(spacing: 14) {
             VStack(spacing: 0) {
                 item("gearshape", "设置") { nav.openSettings() }
-                item(colorScheme == .dark ? "sun.max" : "moon", colorScheme == .dark ? "切换浅色模式" : "切换深色模式") {
-                    mode = (colorScheme == .dark ? AppearanceMode.light : .dark).rawValue
+                Divider().overlay(Theme.hairline).padding(.horizontal, 12)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Image(systemName: appearanceIcon).frame(width: 22).foregroundStyle(Theme.muted)
+                        Text("外观").font(.subheadline.weight(.medium))
+                        Spacer()
+                    }
+                    IOSToneSegmentedControl(items: AppAppearance.allCases, selection: appearanceBinding, label: \.label)
+                        .accessibilityLabel("外观")
                 }
-                Divider().overlay(Theme.border).padding(.horizontal, 12).padding(.vertical, 4)
-                item("rectangle.portrait.and.arrow.right", "退出当前账号") { confirmLogout = true }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                Divider().overlay(Theme.hairline).padding(.horizontal, 12).padding(.vertical, 4)
+                item("rectangle.portrait.and.arrow.right", "退出当前账号", danger: true) { confirmLogout = true }
             }
             .padding(6)
             .cardStyle()
-            AccountIdentityRow(workspace: model.workspace, agentMode: nav.agentMode || nav.path.contains(.agentSessions))
-            .padding(12)
-            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            AccountIdentityRow(
+                workspace: model.workspace,
+                onTapAvatar: model.workspace?.state?.userAvatar != nil ? { editingAvatar = true } : nil
+            )
+                .padding(12)
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
         }
         .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 8)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Theme.sidebar)
         .foregroundStyle(Theme.foreground)
-        .presentationDetents([.height(340)])
+        .presentationDetents([.height(430), .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(Theme.sidebar)
+        .presentationCornerRadius(IOSToneRadius.xl)
+        .presentationBackground {
+            if reduceTransparency {
+                Theme.canvas
+            } else {
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Theme.canvas.opacity(0.82)
+                }
+            }
+        }
+        .sheet(isPresented: $editingAvatar) {
+            if let workspace = model.workspace { UserAvatarPicker(workspace: workspace) }
+        }
         .sheet(isPresented: $confirmLogout) { LogoutConfirmationSheet(model: model, isPresented: $confirmLogout) }
         .onDebugUI { cmd, _ in if cmd == "menulogout" { confirmLogout = true } }
     }
 
-    private func item(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+    private func item(_ icon: String, _ title: String, danger: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: icon).frame(width: 22).foregroundStyle(Theme.muted)
-                Text(title).font(.subheadline.weight(.medium))
+                Image(systemName: icon).frame(width: 22).foregroundStyle(danger ? Theme.danger : Theme.muted)
+                Text(title).font(.subheadline.weight(.medium)).foregroundStyle(danger ? Theme.danger : Theme.foreground)
                 Spacer()
             }
             .padding(.horizontal, 12).padding(.vertical, 12)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.row)
     }
 }
 
 struct AccountIdentityRow: View {
     let workspace: WorkspaceStore?
-    let agentMode: Bool
+    var onTapAvatar: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 10) {
-            AccountAvatar(size: 36, initial: accountInitial(workspace), agentMode: agentMode, connected: workspace?.connection == .connected)
+            if let onTapAvatar {
+                Button(action: onTapAvatar) {
+                    UserAvatar(workspace: workspace, size: 36, connected: workspace?.connection == .connected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更换头像")
+            } else {
+                UserAvatar(workspace: workspace, size: 36, connected: workspace?.connection == .connected)
+            }
             Text(workspace.map(accountName) ?? "NexorAI 账号")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
             Spacer()
@@ -71,11 +115,11 @@ struct AgentDirectoryAccountButton: View {
 
     var body: some View {
         Button { nav.showMenu = true } label: {
-            AccountIdentityRow(workspace: workspace, agentMode: true)
+            AccountIdentityRow(workspace: workspace)
                 .padding(.horizontal, 16).padding(.vertical, 8)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.row)
         .accessibilityLabel("\(accountName(workspace))，账号菜单")
         .accessibilityValue(workspace.connection == .connected ? "在线" : "正在连接")
     }

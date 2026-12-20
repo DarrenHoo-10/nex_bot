@@ -4,22 +4,15 @@ import Foundation
 
 /// Avatar choice for `bots/appearance`.
 public enum AppearanceChoice: Sendable, Hashable, Encodable {
-    case companion(shape: String, color: String)
-    case portrait(String)
-    case graphic(String)
-    case q(String)
+    case plush(PlushAvatar)
     case custom(String)
+
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
         switch self {
-        case .companion(let shape, let color):
-            try c.encode("companion", forKey: .init("kind")); try c.encode(shape, forKey: .init("shape")); try c.encode(color, forKey: .init("color"))
-        case .portrait(let id):
-            try c.encode("portrait", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
-        case .graphic(let id):
-            try c.encode("graphic", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
-        case .q(let id):
-            try c.encode("q", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
+        case .plush(let avatar):
+            try c.encode("plush", forKey: .init("kind"))
+            try c.encode(avatar.rawValue, forKey: .init("id"))
         case .custom(let id):
             try c.encode("custom", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
         }
@@ -95,15 +88,6 @@ public struct MemoryDraft: Sendable, Hashable, Encodable {
     }
 }
 
-/// Body of `plugins/memory` and `plugins/memory/test`.
-public struct MemoryPluginSettings: Sendable, Hashable, Encodable {
-    public var provider = "hindsight"
-    public var enabled: Bool
-    public var endpoint: String?
-    public var token: String?
-    public init(enabled: Bool, endpoint: String? = nil, token: String? = nil) { self.enabled = enabled; self.endpoint = endpoint; self.token = token }
-}
-
 /// Body of `config`. A blank `apiKey` keeps the stored one.
 /// `POST /api/models/list`: query a provider's model catalog. An empty `apiKey` reuses the saved key
 /// only when provider and endpoint match the saved configuration. Listing never saves anything.
@@ -153,6 +137,32 @@ public struct ModelSettings: Sendable, Hashable, Encodable {
 }
 
 // MARK: - Responses
+
+/// Owner's read-only snapshot, including saved items when long-term memory is disabled.
+public struct MemoryLibrary: Decodable, Sendable {
+    public enum Kind: String, Decodable, Sendable { case core, topic, fact, experience, document }
+    public enum Origin: String, Decodable, Sendable { case core, summary, user, assistant, tool, conversation, nexagent, manual }
+    public enum Scope: String, Decodable, Sendable { case workspace, bot, restricted }
+
+    public struct Evidence: Decodable, Sendable {
+        public let content, assistant: String
+        public let origin: Origin
+        public let updatedAt: Double
+    }
+    public struct Item: Decodable, Sendable, Identifiable {
+        public let id, title, content: String
+        public let preview: String?
+        public let kind: Kind
+        public let updatedAt: Double
+        public let origin: Origin
+        public let scope: Scope
+        public let assistants: [String]
+        public let evidence: [Evidence]
+        public let pending: Bool?
+    }
+    public let enabled: Bool
+    public let items: [Item]
+}
 
 /// `memory/recall` result.
 public struct MemoryFact: Sendable, Hashable, Identifiable {
@@ -219,6 +229,41 @@ public struct MemorySaveResult: RowBacked {
     public var version: Int { row.int("version") ?? 0 }
 }
 
+/// Snapshot of a prior stored version of a memory document.
+public struct MemoryDocumentSnapshot: Decodable, Sendable, Equatable {
+    public let version: Int
+    public let title: String
+    public let content: String
+}
+
+/// `GET /api/memory/document`: full current document plus the prior version for diffing.
+public struct MemoryDocumentDetail: Decodable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let title: String
+    public let scope: String
+    public let botId: String?
+    public let version: Int
+    public let updatedAt: Double
+    public let content: String
+    public let previous: MemoryDocumentSnapshot?
+
+    public var isShared: Bool { scope == "workspace" }
+    public var scopeLabel: String { isShared ? "所有 Agent 共享" : "仅当前 Agent" }
+    public var updatedDate: Date? { updatedAt > 0 ? Date(timeIntervalSince1970: updatedAt / 1000) : nil }
+
+    public var asMemory: Memory {
+        Memory(row: [
+            "id": .string(id),
+            "title": .string(title),
+            "scope": .string(scope),
+            "bot_id": botId.map(JSONValue.string) ?? .null,
+            "version": .number(Double(version)),
+            "updated_at": .number(updatedAt),
+            "content": .string(content),
+        ])
+    }
+}
+
 /// `memory/forget-preview`: what a forget would remove. Pass ``revision`` to `forget`.
 public struct ForgetPreview: RowBacked {
     public let row: Row
@@ -227,13 +272,25 @@ public struct ForgetPreview: RowBacked {
     public var documents: [String] { list("documents") }
     public var messages: [String] { list("messages") }
     public var tasks: [String] { list("tasks") }
+    public var workspaceMemories: [String] { list("workspaceMemories") }
+    public var kbBooks: [String] { list("kbBooks") }
     /// Bot ids affected.
     public var bots: [String] { list("bots") }
     public var revision: String { row.string("revision") ?? "" }
     /// The confirmation detail of the web dialog; `botNames` maps ids to names (missing ones show 已归档 Agent).
     public func confirmationDetail(botNames: [String: String]) -> String {
         let names = bots.map { botNames[$0] ?? "已归档 Agent" }
-        return "将清理 \(documents.count) 条记忆、\(messages.count) 条消息，并停止及清理 \(tasks.count) 项相关工作。受影响的 Agent：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
+        var parts: [String]
+        if workspaceMemories.isEmpty && kbBooks.isEmpty {
+            parts = ["\(documents.count) 条记忆"]
+        } else {
+            parts = []
+            if !documents.isEmpty { parts.append("\(documents.count) 份记忆文档") }
+            if !workspaceMemories.isEmpty { parts.append("\(workspaceMemories.count) 条项目/工作区记忆") }
+            if !kbBooks.isEmpty { parts.append("\(kbBooks.count) 本知识库") }
+        }
+        parts.append("\(messages.count) 条消息")
+        return "将清理 \(parts.joined(separator: "、"))，并停止及清理 \(tasks.count) 项相关工作。受影响的 Agent：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
     }
 }
 
@@ -244,6 +301,8 @@ public struct ForgetResult: RowBacked {
     /// `completed` or `cleaning`.
     public var status: String { row.string("status") ?? "" }
     public var documents: Int { row.int("documents") ?? 0 }
+    public var workspaceMemories: Int { row.int("workspaceMemories") ?? 0 }
+    public var kbBooks: Int { row.int("kbBooks") ?? 0 }
     public var messages: Int { row.int("messages") ?? 0 }
     public var statusText: String { MemoryLabels.forgetStatus(status) }
 }
@@ -260,6 +319,19 @@ public struct PreviewImage: Identifiable, Hashable, Sendable {
     }
 }
 
+/// One identifier for the reader, original bytes and annotations. An attachment's label is never a path.
+public enum ChatFileTarget: Hashable, Sendable {
+    case path(CliFileRef)
+    case attachment(AttachmentLink)
+
+    public var parameter: (key: String, value: String) {
+        switch self {
+        case .path(let ref): ("path", ref.path)
+        case .attachment(let link): ("attachmentId", link.id)
+        }
+    }
+}
+
 /// `preview`: a file or a tool call shown in the 资料 tab.
 public struct PreviewItem: RowBacked {
     public let row: Row
@@ -267,6 +339,13 @@ public struct PreviewItem: RowBacked {
     /// `file` or `tool`.
     public var kind: String { row.string("kind") ?? "file" }
     public var isTool: Bool { kind == "tool" }
+    public var fileKind: CliFileKind {
+        if let kind = row.string("fileKind") { return CliFileKind(rawValue: kind) ?? .binary }
+        // Older preview endpoints only returned text, even for historical reads of binary files.
+        let inferred = CliFileRefs.kindByName(title)
+        return inferred == .markdown || inferred == .html ? inferred : .text
+    }
+    public var canDownload: Bool { row.bool("canDownload") == true }
     public var path: String? { row.string("path") }
     /// Tool-call id for tool previews, else the path.
     public var id: String { row.string("id") ?? path ?? "" }
@@ -297,6 +376,19 @@ public struct PreviewItem: RowBacked {
         }
         return [path, size.map { "\($0) B" }].compactMap { $0 }.joined(separator: " · ")
     }
+    /// An older Core can return attachment bytes but no preview metadata or annotation revision.
+    public static func legacyAttachment(name: String, bytes: Data) -> PreviewItem {
+        var kind = CliFileRefs.kindByName(name)
+        var content = ""
+        if CliFileRefs.canHaveSource(kind, name: name) {
+            if bytes.count <= 2 * 1024 * 1024, !bytes.contains(0), let text = String(data: bytes, encoding: .utf8) {
+                content = text
+            } else if kind != .image { kind = .binary }
+        }
+        return PreviewItem(row: ["title": .string(name), "fileKind": .string(kind.rawValue), "content": .string(content),
+                                 "canDownload": .bool(bytes.count <= CliFileView.rawLimit), "size": .number(Double(bytes.count))])
+    }
+
     /// Local fallback card when `preview?callId=` fails (web: `暂无输出内容`).
     public static func fallback(step: ToolStep) -> PreviewItem {
         PreviewItem(row: ["kind": .string("tool"), "id": .string(step.id), "title": .string(step.toolName), "status": .string(step.status), "content": .string(step.preview.isEmpty ? "暂无输出内容" : step.preview)])
@@ -313,8 +405,15 @@ struct PolicyBody: Encodable { let id: String; let version: Int; let tools: [Str
 struct RoutineToggleBody: Encodable { let id: String; let version: Int; let enabled: Bool }
 struct RoutineRunBody: Encodable { let id: String; let clientId: String }
 struct RoutineDeleteBody: Encodable { let id: String; let version: Int }
-struct JobInputBody: Encodable { let jobId: String; let text: String; let clientId: String }
-struct JobIDBody: Encodable { let jobId: String }
+struct JobInputBody: Encodable { let jobId: String; let text: String; let clientId: String; var taskId: String?; var version: Int? }
+struct JobIDBody: Encodable { let jobId: String; var taskId: String?; var version: Int? }
+struct JobArchiveBody: Encodable, Sendable {
+    struct Target: Encodable, Sendable { let id: String; let taskId: String; let version: Int }
+    let botId: String
+    let clientId: String
+    let targets: [Target]?
+    let batchId: String?
+}
 /// `todos/action` sent from a job's report card with the todo id and version the card shows.
 struct JobTodoAction: Encodable { let id: String; let version: Int; let action: String; let clientId: String; let feedback: String? }
 struct ConnectorToggleBody: Encodable { let id: String; let version: Int; let enabled: Bool }
@@ -378,10 +477,6 @@ struct MarkedResult: Decodable, Sendable {
     let marked: Bool
     init(from decoder: Decoder) throws { marked = try decoder.container(keyedBy: AnyKey.self).lenient(.init("marked"))?.boolValue ?? false }
 }
-struct ProviderResult: Decodable, Sendable {
-    let provider: String
-    init(from decoder: Decoder) throws { provider = try decoder.container(keyedBy: AnyKey.self).lenient(.init("provider"))?.stringValue ?? "" }
-}
 
 // MARK: - Client calls
 
@@ -402,6 +497,9 @@ extension CoreClient {
     /// `POST /api/bots/appearance`. `version` is `Bot.appearanceVersion`.
     public func updateAppearance(id: String, appearance: AppearanceChoice, version: Int) async throws {
         try await post("/api/bots/appearance", body: AppearanceBody(id: id, appearance: appearance, version: version))
+    }
+    public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
+        try await post("/api/user/avatar", body: avatar)
     }
     /// Maximum byte size accepted by `POST /api/bots/avatars` (10 MiB).
     public static let botAvatarMaxBytes = 10 * 1024 * 1024
@@ -466,11 +564,15 @@ extension CoreClient {
     // Background jobs
     /// `POST /api/jobs/input`: the user's direct reply to a job (steers its running round or starts the next one).
     /// The same `clientID` is idempotent; Core refuses a stopped job.
-    public func jobInput(jobID: String, text: String, clientID: String) async throws {
-        try await post("/api/jobs/input", body: JobInputBody(jobId: jobID, text: text, clientId: clientID))
+    public func jobInput(jobID: String, text: String, clientID: String, expected: Job? = nil) async throws {
+        try await post("/api/jobs/input", body: JobInputBody(jobId: jobID, text: text, clientId: clientID,
+            taskId: expected?.archiveVersion == nil ? nil : expected?.taskID, version: expected?.archiveVersion))
     }
     /// `POST /api/jobs/stop`: stops the job for good.
-    public func stopJob(jobID: String) async throws { try await post("/api/jobs/stop", body: JobIDBody(jobId: jobID)) }
+    public func stopJob(jobID: String, expected: Job? = nil) async throws {
+        try await post("/api/jobs/stop", body: JobIDBody(jobId: jobID,
+            taskId: expected?.archiveVersion == nil ? nil : expected?.taskID, version: expected?.archiveVersion))
+    }
     /// `POST /api/agents/stop-all`: the main chat and every open job of the assistant.
     public func stopAll(botID: String) async throws { try await post("/api/agents/stop-all", body: TopicBody(botId: botID)) }
     /// `GET /api/jobs/detail`.
@@ -644,16 +746,14 @@ extension CoreClient {
             throw CoreError(kind: .unsupported, message: "当前服务暂不支持获取模型列表，请手动填写模型 ID", status: 404)
         }
     }
-    /// `POST /api/plugins/memory`. Owner only; takes effect after the Core restarts.
-    public func saveMemoryPlugin(_ settings: MemoryPluginSettings) async throws -> MemoryPluginState {
-        try await post("/api/plugins/memory", settings, timeout: 40)
-    }
-    /// `POST /api/plugins/memory/test`. Returns the provider id.
-    public func testMemoryPlugin(_ settings: MemoryPluginSettings) async throws -> String {
-        try await post("/api/plugins/memory/test", settings, timeout: 40, as: ProviderResult.self).provider
-    }
 
     // Memory
+    public func memoryLibrary() async throws -> MemoryLibrary { try await get("/api/memory/library") }
+    public func memoryDocument(id: String, fromVersion: Int? = nil) async throws -> MemoryDocumentDetail {
+        var query: [(String, String)] = [("id", id)]
+        if let fromVersion { query.append(("fromVersion", String(fromVersion))) }
+        return try await get("/api/memory/document", query: query)
+    }
     public func saveMemory(_ draft: MemoryDraft) async throws -> MemorySaveResult { try await post("/api/memory", body: draft) }
     public func deleteMemory(id: String, version: Int) async throws { try await post("/api/memory/delete", body: MemoryDeleteBody(id: id, version: version)) }
     public func recallMemory(bot: String, query: String) async throws -> MemoryRecall {
@@ -688,6 +788,14 @@ extension CoreClient {
     // Preview
     /// `GET /api/preview?path=`.
     public func preview(path: String) async throws -> PreviewItem { try await get("/api/preview", query: [("path", path)]) }
+
+    public func preview(botID: String, target: ChatFileTarget) async throws -> PreviewItem {
+        try await get("/api/preview", query: [("bot", botID), target.parameter])
+    }
+
+    public func previewRaw(botID: String, target: ChatFileTarget) async throws -> Data {
+        try await getData("/api/preview/raw", query: [("bot", botID), target.parameter]).data
+    }
     /// `GET /api/preview?callId=`.
     public func preview(callID: String) async throws -> PreviewItem { try await get("/api/preview", query: [("callId", callID)]) }
 }
@@ -698,8 +806,8 @@ extension CoreClient {
         return list.items
     }
 
-    public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
-        try await post("/api/todos/save", body: TodoSaveRequest(item: item))
+    public func saveTodo(_ item: TodoItem, attachmentIds: [String]? = nil) async throws -> TodoItem {
+        try await post("/api/todos/save", body: TodoSaveRequest(item: item, attachmentIds: attachmentIds))
     }
 
     public func performTodoAction(_ action: TodoAction) async throws {

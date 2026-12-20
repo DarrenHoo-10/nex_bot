@@ -6,26 +6,38 @@ import Observation
 public final class ConversationStore {
     public let botID: String
     /// Oldest first, strictly increasing `seq`.
-    public private(set) var messages: [AgentMessage] = []
+    public private(set) var messages: [AgentMessage] = [] {
+        didSet { cachedTimeline = nil }
+    }
     public func hideDeletedMessages(_ ids: Set<String>) {
         messages.removeAll { ids.contains($0.id) }
         if let focusedMessageID, ids.contains(focusedMessageID) { self.focusedMessageID = nil }
     }
     /// Compact topic cards (Feishu / forked / private topics) interleaved inline in the main timeline.
-    public private(set) var topics: [FinanceTopic] = []
+    public private(set) var topics: [FinanceTopic] = [] {
+        didSet { cachedTimeline = nil }
+    }
     /// Live partial replies, one per running task.
-    public private(set) var streaming: [StreamingText] = []
+    public private(set) var streaming: [StreamingText] = [] {
+        didSet {
+            if streaming.isEmpty != oldValue.isEmpty { hasStreamingReplies = !streaming.isEmpty }
+        }
+    }
+    /// Presence changes only at the edges of a stream. History and placeholders do not need each delta.
+    public private(set) var hasStreamingReplies = false
     /// Optimistic user messages currently in flight so sends appear immediately in the transcript.
     public private(set) var optimisticMessages: [OptimisticMessage] = []
     /// More history exists before ``messages``.first; call ``loadOlder()``.
     public private(set) var hasOlder = false
     public private(set) var isLoadingOlder = false
-    /// The first page for the current generation has arrived.
+    /// A first page or a local preview is ready to display. Only loadedSync confirms a server page.
     public private(set) var isLoaded = false
     /// A search hit is being viewed: ``messages`` is the window around that message (up to 40 before, 60 from it), not the
     /// latest page. Older history, read receipts and "back to bottom" are off until ``WorkspaceStore/showLatest(botID:)``
     /// or a sent message ends the view.
-    public internal(set) var focusedMessageID: String?
+    public internal(set) var focusedMessageID: String? {
+        didSet { cachedTimeline = nil }
+    }
     /// Earliest unread message captured when entering this conversation before read receipts advance.
     public private(set) var unreadAnchorID: String?
     /// Earliest unread topic card when the earliest unread item in the merged timeline is a topic.
@@ -60,6 +72,18 @@ public final class ConversationStore {
 
     @ObservationIgnored let workspace: WorkspaceStore
     @ObservationIgnored var loadedSync: SyncIdentity?
+    @ObservationIgnored private(set) var refreshFrom: Int?
+
+    func expireCallDetails(from previous: SyncIdentity, to next: SyncIdentity) {
+        generation += 1
+        isLoadingOlder = false
+        let clean = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
+        if let index = messages.indices.first(where: { messages[$0] != clean[$0] }) {
+            refreshFrom = min(refreshFrom ?? Int.max, messages[index].seq)
+            messages = clean
+        }
+        loadedSync?.privacyEpoch = next.privacyEpoch
+    }
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var readPosition = 0
     @ObservationIgnored var pendingUnreadReadSeq: Int?
@@ -75,19 +99,48 @@ public final class ConversationStore {
 
     init(botID: String, workspace: WorkspaceStore) { self.botID = botID; self.workspace = workspace }
 
-    /// Main timeline merging regular messages with inline Feishu/private topic cards chronologically
+    @ObservationIgnored private var cachedTimeline: [ChatTimelineItem]?
+
+    /// Private topics rendered chronologically inside the main chat transcript.
+    public var inlineTopics: [FinanceTopic] { topics.filter { !$0.isExternalGroup } }
+
+    /// External group chats (Feishu / WeCom groups) grouped for the right-hand inspector.
+    public var externalGroups: [ExternalGroupChat] { FinanceTopic.groupExternalTopics(topics) }
+
+    /// Replaces the bot's full topic catalog (used by workspace-level directory refreshes).
+    public func setTopics(_ nextTopics: [FinanceTopic]) {
+        if topics != nextTopics { topics = nextTopics }
+    }
+
+    /// Main timeline merging regular messages with inline private topic cards chronologically
     /// (mirroring `topicTimeline()` in `src/personal/FinanceTopics.tsx`).
+    /// External group chats are excluded from the main timeline and shown in the inspector.
     public var timelineItems: [ChatTimelineItem] {
-        guard focusedMessageID == nil, !topics.isEmpty else {
-            return messages.map { .message($0) }
+        // Read all three observed inputs even on hits. A new view can open a warm conversation.
+        let messages = self.messages, topics = self.topics, focus = focusedMessageID
+        if let cachedTimeline { return cachedTimeline }
+        guard focus == nil, !topics.isEmpty else {
+            let items = messages.map(ChatTimelineItem.message)
+            cachedTimeline = items
+            return items
         }
         let topicIDs = Set(topics.map(\.id))
         var items: [ChatTimelineItem] = messages
             .filter { msg in msg.conversationID.map { !topicIDs.contains($0) } ?? true }
             .map { .message($0) }
-        items.append(contentsOf: topics.map { .topic($0) })
+        items.append(contentsOf: inlineTopics.map { .topic($0) })
         items.sort { $0.timestampMs < $1.timestampMs }
+        cachedTimeline = items
         return items
+    }
+
+    /// `timelineItems.isEmpty` without building the merged list on every render.
+    public var timelineIsEmpty: Bool {
+        if focusedMessageID != nil { return messages.isEmpty }
+        if !inlineTopics.isEmpty { return false }
+        if topics.isEmpty { return messages.isEmpty }
+        let topicIDs = Set(topics.map(\.id))
+        return !messages.contains { msg in msg.conversationID.map { !topicIDs.contains($0) } ?? true }
     }
 
     /// Task IDs currently executing inside sub-conversations (topics), excluded from main-chat typing dots.
@@ -98,7 +151,7 @@ public final class ConversationStore {
     /// The bot's newest unfinished main-chat task, if any.
     public var activeTask: AgentTask? {
         let excluded = topicActiveTaskIDs
-        return workspace.state?.unfinishedTasks(botID: botID).first { !excluded.contains($0.id) }
+        return workspace.state?.unfinishedTasks(botID: botID).first { !$0.isExternalGroup && !excluded.contains($0.id) }
     }
     public var canStop: Bool { activeTask.map { $0.status != "cancelling" } ?? false }
 
@@ -129,10 +182,26 @@ public final class ConversationStore {
         awaitingFreshUnread = false
     }
 
+    /// The create acknowledgement establishes an empty conversation. Leave
+    /// loadedSync unset so opening it still fetches the first page normally.
+    func showNewConversationPreview() {
+        guard !isLoaded, loadedSync == nil, messages.isEmpty else { return }
+        isLoaded = true
+    }
+
+    /// Shows cached messages immediately before the first Core sync returns without claiming an authoritative sync.
+    func hydratePreview(_ history: [AgentMessage], hasOlder: Bool?) {
+        guard messages.isEmpty, loadedSync == nil, !history.isEmpty else { return }
+        messages = history
+        isLoaded = true
+        if let hasOlder { self.hasOlder = hasOlder }
+    }
+
     func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil) {
         flushPendingDeltasNow()
         if messages != history { messages = history }
         loadedSync = sync
+        refreshFrom = nil
         if !isLoaded { isLoaded = true }
         if let nextTopics, topics != nextTopics { topics = nextTopics }
         if (pendingUnreadReadSeq != nil || pendingUnreadTopicCount > 0), focusedMessageID == nil {
@@ -161,16 +230,7 @@ public final class ConversationStore {
         } else {
             awaitingFreshUnread = false
         }
-        let excludedTaskIDs = topicActiveTaskIDs
-        let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
-        let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
-        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
-        let nextStreaming = streaming.filter { item in
-            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
-            if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
-            return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
-        }
+        let nextStreaming = remainingReplies(streaming, history: history)
         if self.streaming != nextStreaming { self.streaming = nextStreaming }
         deltaLengths = Dictionary(uniqueKeysWithValues: nextStreaming.map { ($0.taskId, $0.text.utf16.count) })
         if !optimisticMessages.isEmpty {
@@ -184,6 +244,21 @@ public final class ConversationStore {
             sendError = nil
         }
         if let hasOlder, self.hasOlder != hasOlder { self.hasOlder = hasOlder }
+    }
+
+    private func remainingReplies(_ streaming: [StreamingText], history: [AgentMessage]) -> [StreamingText] {
+        // A normal snapshot has no partial text to reconcile against the full assistant history.
+        guard !streaming.isEmpty else { return [] }
+        let excludedTaskIDs = topicActiveTaskIDs
+        let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
+        let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
+        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
+        return streaming.filter { item in
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
+            if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
+            return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
+        }
     }
 
     static func applyDelta(to replies: inout [StreamingText], taskID: String, offset: Int, text: String) -> Bool {
@@ -256,7 +331,7 @@ public final class ConversationStore {
         lastDeltaFlushAt = .distantPast
         messages = []; topics = []; streaming = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
         optimisticMessages = keepAcceptedOptimistic ? optimisticMessages.filter(\.accepted) : []
-        loadedSync = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
+        loadedSync = nil; refreshFrom = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
     }
 
     func discardDraft() {
@@ -343,7 +418,12 @@ public final class ConversationStore {
             if let cached { feed = cached }
             else { feed = try await workspace.client.feed(bot: botID, before: first, at: oldest.row.int("created_at")) }
             guard gen == generation else { return }
-            guard feed.sync.sameGeneration(as: sync) else { workspace.clearContent(); await workspace.refresh(); return }
+            let validSync = cached != nil ? feed.sync.sameDurableStore(as: sync) : feed.sync.sameGeneration(as: sync)
+            guard validSync else {
+                if cached == nil, workspace.pendingGeneration == nil { workspace.observeGeneration(feed.sync) }
+                await workspace.refresh()
+                return
+            }
             messages = feed.messages.filter { $0.seq < first } + messages
             hasOlder = feed.hasOlder ?? (feed.messages.count >= 100)
             if cached == nil, let scope {
@@ -359,15 +439,20 @@ public final class ConversationStore {
     /// Sends `text` (default: the draft) with the ready ``attachments``. The text may be empty when files are attached.
     /// Returns true when Core accepted it. On failure the draft and files stay and calling again with the same text and
     /// the same files reuses the same `clientId` and attachment ids, so a retry is never a duplicate. Files are cleared only
-    /// after success. Returns false while a file is uploading.
+    /// after success. Returns false while a file is uploading. A `plain` send (the answer a card under a reply sends) is
+    /// only the text, to the main chat, whatever files or job reply target the composer holds.
     @discardableResult
-    public func send(text override: String? = nil) async -> Bool {
+    public func send(text override: String? = nil, preserveWhitespace: Bool = false, plain: Bool = false, ask: TaskAskReply? = nil) async -> Bool {
         let submittedDraft = draft
-        let text = (override ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
-        let ids = readyAttachments.map(\.id)
-        guard (!text.isEmpty || !ids.isEmpty), !isSending, !isUploadingAttachments else { return false }
-        if let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
-        if pending?.text != text || pending?.attachmentIDs != ids { pending = (text, ids, UUID().uuidString) }
+        let plain = plain || ask != nil
+        let raw = ask?.text ?? override ?? draft
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = trimmed.isEmpty ? "" : (preserveWhitespace ? raw : trimmed)
+        let ids = plain ? [] : readyAttachments.map(\.id)
+        guard (!trimmed.isEmpty || !ids.isEmpty), !isSending, plain || !isUploadingAttachments else { return false }
+        if !plain, let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
+        let receiptKey = ask.map { "ask:\($0.id):\($0.action.rawValue)" } ?? text
+        if pending?.text != receiptKey || pending?.attachmentIDs != ids { pending = (receiptKey, ids, UUID().uuidString) }
         let clientID = pending!.clientID
         if focusedMessageID != nil { workspace.leaveHistory(botID) }
         clearUnreadAnchor()
@@ -377,13 +462,13 @@ public final class ConversationStore {
             optimisticMessages.append(OptimisticMessage(id: clientID, text: text, createdAt: Date(), replyJobTitle: nil, sourceKey: "agent-input:\(botID):\(clientID)"))
         }
         do {
-            try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids)
+            try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids, ask: ask)
             if let index = optimisticMessages.firstIndex(where: { $0.id == clientID }) {
                 optimisticMessages[index].accepted = true
             }
             pending = nil
             attachments.removeAll { $0.attachment.map { ids.contains($0.id) } ?? false }
-            if override == nil && draft == submittedDraft { draft = "" }
+            if ask == nil && override == nil && draft == submittedDraft { draft = "" }
             // refresh() returns when its reload is superseded, before the snapshot that
             // contains this send is on screen. Keep the typing row and optimistic message until commit() observes source_key.
             workspace.noteAcceptedSend(self)

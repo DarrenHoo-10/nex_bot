@@ -3,7 +3,8 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CliApiError } from "./api";
+import { CliApiError, UncertainSendError } from "./api";
+import { localCacheScope } from "../local-content-cache";
 
 const uploadAttachment = vi.hoisted(() => vi.fn(async () => ({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" })));
 const fetchSkills = vi.hoisted(() => vi.fn(async () => [
@@ -15,6 +16,7 @@ const layout = vi.hoisted(() => ({ compact: false }));
 vi.mock("../components/use-compact-composer", () => ({ useCompactComposer: () => layout.compact }));
 import { Composer, deliveryNote, HELD_NOTE, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
 import { session } from "./fixtures";
+import { CliStream } from "./stream";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -55,6 +57,83 @@ async function type(value: string) {
 
 const submit = async () => { await act(async () => { sendButton().click(); }); await flush(); };
 
+describe("main pane draft presence", () => {
+  const post = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{"ok":true}'));
+  const reports = () => post.mock.calls.filter(([url, init]) => url === "/api/cli-agents/draft" && init?.method === "POST")
+    .map(([, init]) => JSON.parse(String(init?.body)));
+  const render = (nativeId: string, draftStream?: CliStream) => act(async () => {
+    root.render(createElement(Composer, {
+      session: session({ nativeId }), draftStream, onSend: async () => ({}), onInterrupt: async () => ({}),
+    }));
+  });
+  beforeEach(() => {
+    post.mockClear();
+    vi.stubGlobal("fetch", post);
+  });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("renews nonempty text every 10s, throttles rapid edits and releases on clear or send", async () => {
+    const stream = new CliStream();
+    vi.spyOn(stream, "isOpen", "get").mockReturnValue(true);
+    const key = session({ nativeId: "draft-presence" }).key;
+    const start = { key, active: true }, stop = { key, active: false };
+    await render("draft-presence", stream);
+    vi.useFakeTimers();
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    expect(reports()).toEqual([]);
+    await type("草");
+    await advance(5_000);
+    await type("草稿");
+    await advance(4_999);
+    expect(reports()).toEqual([start]);
+    await advance(1);
+    expect(reports()).toEqual([start, start]);
+    await type("");
+    expect(reports()).toEqual([start, start, stop]);
+    await type("下一条");
+    await advance(9_999);
+    expect(reports()).toEqual([start, start, stop]);
+    await advance(1);
+    expect(reports()).toEqual([start, start, stop, start]);
+    await act(async () => { sendButton().click(); });
+    await advance(20_000);
+    expect(reports()).toEqual([start, start, stop, start, stop]);
+    expect(area().value).toBe("");
+  });
+
+  it("clears the old key on switch and the current key on unmount, without posting the previous text for the new key", async () => {
+    const stream = new CliStream();
+    vi.spyOn(stream, "isOpen", "get").mockReturnValue(true);
+    const first = session({ nativeId: "draft-first" }).key, second = session({ nativeId: "draft-second" }).key;
+    await render("draft-first", stream);
+    await type("第一条");
+    await render("draft-second", stream);
+    expect(reports()).toEqual([{ key: first, active: true }, { key: first, active: false }]);
+    expect(area().value).toBe("");
+    await type("第二条");
+    await act(async () => root.render(null));
+    expect(reports().slice(2)).toEqual([{ key: second, active: true }, { key: second, active: false }]);
+  });
+
+  it("stays silent by default, offline and on pending launches, and ignores a failed draft post", async () => {
+    const stream = new CliStream();
+    await render("draft-default");
+    await type("默认");
+    await render("draft-offline", stream);
+    await type("离线");
+    vi.spyOn(stream, "isOpen", "get").mockReturnValue(true);
+    await render("launch-draft", stream);
+    await type("启动中");
+    expect(reports()).toEqual([]);
+    await render("draft-online", stream);
+    post.mockRejectedValueOnce(new Error("offline"));
+    await type("继续");
+    expect(reports()).toEqual([{ key: session({ nativeId: "draft-online" }).key, active: true }]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await type("");
+  });
+});
+
 it.each(["codex", "claude"] as const)("finds a %s skill by partial name and description and keeps the pending draft", async engine => {
   const row = session({ nativeId: "pick-skill", engine, liveIn: "terminal", terminal: undefined, sendVia: engine === "claude" ? "inbox" : "daemon" });
   const onSend = vi.fn(async () => ({}));
@@ -77,34 +156,63 @@ it.each(["codex", "claude"] as const)("finds a %s skill by partial name and desc
   expect(onSend).toHaveBeenCalledWith(invocation + "\n\n分析这个项目");
 });
 
-it.each(["claude", "codex"] as const)("picks /compact before skills load and submits it separately on %s", async engine => {
-  const onCompact = vi.fn(async () => true);
+it("lists only discovered rows, ranks commands like skills and never submits a selection", async () => {
   const onSend = vi.fn(async () => ({}));
-  if (engine === "claude") fetchSkills.mockReturnValueOnce(new Promise(() => {}));
+  const onCompact = vi.fn(async () => true);
+  const command = { name: "compare", description: "比较改动", kind: "command" };
+  fetchSkills.mockResolvedValueOnce([{ name: "agent", description: "比较" }, command]);
   await act(async () => root.render(createElement(Composer, {
-    session: session({ engine, nativeId: "compact-picker" }), features: engine === "claude" ? ["compact", "skills"] : ["compact"],
+    session: session({ nativeId: "command-picker" }), features: ["compact", "skills"],
     onCompact, onSend, onInterrupt: async () => ({}),
   })));
-  const first = () => container.querySelector<HTMLButtonElement>("[data-skill-result]")!;
-  for (const query of ["/", "/comp", "/压缩", "/上下文"]) {
-    await type(query);
-    expect(first().textContent).toContain("/compact");
-    expect(first().textContent).toContain("压缩上下文");
-  }
-  await act(async () => first().click());
-  expect(area().value).toBe("");
-  expect(container.querySelector(".na-skill-chip")?.textContent).toBe("压缩上下文 ×");
-  if (engine === "claude") expect(area().placeholder).toBe("希望保留什么？（选填）");
-  await act(async () => container.querySelector<HTMLButtonElement>(".na-skill-chip")!.click());
-  await type(engine === "claude" ? "/压缩" : "/comp");
+  await type("/");
+  expect([...container.querySelectorAll("[data-skill-result] strong")].map(row => row.textContent)).toEqual(["agent", "compare"]);
+  expect(container.textContent).not.toContain("终端");
+  const down = () => new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+  await act(async () => { area().dispatchEvent(down()); });
+  expect(document.activeElement).toBe(container.querySelector('[data-skill-result="agent"]'));
+  await act(async () => { document.activeElement!.dispatchEvent(down()); });
+  expect(document.activeElement).toBe(container.querySelector('[data-skill-result="compare"]'));
+  await act(async () => { area().focus(); });
+  await type("/com");
   await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
-  expect(container.querySelector(".na-skill-chip")).not.toBeNull();
+  expect(area().value).toBe("/compare ");
   expect(onCompact).not.toHaveBeenCalled();
-  if (engine === "claude") await type("保留接口约定");
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("selects a session command immediately while skills load without switching panes or sending", async () => {
+  const onSend = vi.fn(async () => ({}));
+  const onCompact = vi.fn(async () => true);
+  const commands = [{ name: "compact", description: "压缩上下文" }, { name: "model", description: "切换模型" }];
+  fetchSkills.mockReturnValueOnce(new Promise(() => {}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ nativeId: "immediate-commands", commands }), features: ["compact", "skills"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("/com");
+  expect(container.querySelector("[data-skill-result] strong")?.textContent).toBe("compact");
+  expect(container.querySelector(".skill-picker")?.textContent).not.toContain("终端");
+  await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+  expect(area().value).toBe("/compact ");
+  expect(onCompact).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
   await submit();
-  expect(onCompact).toHaveBeenCalledWith(engine === "claude" ? "保留接口约定" : undefined);
-  expect(container.querySelector(".na-skill-chip")).toBeNull();
-  expect(area().value).toBe("");
+  expect(onCompact).toHaveBeenCalledWith(undefined);
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it.each(["claude", "codex"] as const)("retains the protected transport for explicitly typed /compact on %s", async engine => {
+  const onCompact = vi.fn(async () => true);
+  const onSend = vi.fn(async () => ({}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ engine, nativeId: "compact-explicit", commands: [{ name: "compact", description: "压缩上下文" }] }), features: ["compact", "skills"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("/compact");
+  expect(container.querySelector("[data-skill-result] strong")?.textContent).toBe("compact");
+  await submit();
+  expect(onCompact).toHaveBeenCalledWith(undefined);
   await type("/compact 保留接口约定");
   await submit();
   expect(onCompact).toHaveBeenCalledTimes(engine === "claude" ? 2 : 1);
@@ -144,7 +252,12 @@ it("clears pending annotations from the open list and keeps the message draft", 
   })));
   await type("保留这条草稿");
   await act(async () => container.querySelector<HTMLButtonElement>(".na-notes-chip-toggle")!.click());
+  await act(async () => container.querySelector<HTMLElement>(".na-note-quote")!.click());
   expect(container.querySelector(".na-compose-pop[data-panel=notes]")).not.toBeNull();
+  await act(async () => container.querySelector<HTMLElement>(".na-notes-chip")!.click());
+  expect(container.querySelector(".na-compose-pop[data-panel=notes]")).toBeNull();
+  expect(onNotes).not.toHaveBeenCalled();
+  await act(async () => container.querySelector<HTMLButtonElement>(".na-notes-chip-toggle")!.click());
   await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label=清除待发送注释]")!.click());
   expect(onNotes).toHaveBeenCalledWith([]);
   expect(container.querySelector(".na-compose-pop[data-panel=notes]")).toBeNull();
@@ -172,6 +285,22 @@ describe("composer for a session outside nex_bot's terminals", () => {
     expect(container.querySelector("button[aria-label=中断]")).toBeNull();
   });
 
+  it("keeps both send IDs on an unchanged retry and drops them when the user edits", async () => {
+    const row = session({ nativeId: "retry-timeout", state: "idle" });
+    const retry = { key: row.key, text: "继续", scope: localCacheScope(), options: { delivery: "send" as const, clientMessageId: "c1", requestId: "r1" } };
+    const onSend = vi.fn().mockRejectedValueOnce(new UncertainSendError(408, retry))
+      .mockRejectedValueOnce(new UncertainSendError(408, retry)).mockResolvedValue({ turn: 1 });
+    await show(row, onSend);
+    await type("继续");
+    await submit();
+    expect(area().value).toBe("继续");
+    await submit();
+    expect(onSend).toHaveBeenNthCalledWith(2, "继续", "send", retry);
+    await type("换个任务");
+    await submit();
+    expect(onSend).toHaveBeenNthCalledWith(3, "换个任务");
+  });
+
   it("sends, then reports a delivery it could not confirm", async () => {
     const onSend = vi.fn(async () => ({ turn: 0, started: false, delivery: "unconfirmed" }));
     await show(undefined, onSend);
@@ -195,6 +324,49 @@ describe("composer for a session outside nex_bot's terminals", () => {
     await act(async()=>finish());
     expect(area().value).toBe("下一条草稿");
     expect(sendButton().disabled).toBe(false);
+  });
+
+  it("only collapses the floating composer after confirmed delivery with no newer edit", async () => {
+    let finish!: () => void;
+    const onSend = vi.fn(async (): Promise<unknown> => ({ delivery: "confirmed" }))
+      .mockResolvedValueOnce({ delivery: "unconfirmed" })
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const onFloatSent = vi.fn();
+    await act(async () => root.render(createElement(Composer, {
+      session: session({ nativeId: "float-send" }), onSend, onFloatSent, onInterrupt: async () => ({}),
+    })));
+    await type("请确认");
+    await submit();
+    expect(note()).toBe(UNCONFIRMED_NOTE);
+    expect(onFloatSent).not.toHaveBeenCalled();
+    await type("第一条");
+    await submit();
+    await type("下一条");
+    await act(async () => finish());
+    expect(area().value).toBe("下一条");
+    expect(onFloatSent).not.toHaveBeenCalled();
+    await submit();
+    expect(onFloatSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a failed floating send in its original session even after switching", async () => {
+    let fail!: (error: Error) => void;
+    const onSend = () => new Promise<void>((_resolve, reject) => { fail = reject; });
+    const onFloatSent = vi.fn();
+    const select = async (id: string) => act(async () => root.render(createElement(Composer, {
+      key: id, session: session({ nativeId: id }), onSend, onFloatSent, onInterrupt: async () => ({}),
+    })));
+    await select("float-a");
+    await type("请继续");
+    await submit();
+    await select("float-b");
+    await type("另一份草稿");
+    await act(async () => fail(new CliApiError("发送失败", "invalid", 400, "发送失败")));
+    expect(area().value).toBe("另一份草稿");
+    await select("float-a");
+    expect(area().value).toBe("请继续");
+    expect(container.querySelector("[role=alert]")?.textContent).toBe("发送失败");
+    expect(onFloatSent).not.toHaveBeenCalled();
   });
 
   it("tells a waiting session when its answer will be read", async () => {
@@ -222,15 +394,20 @@ describe("composer for a session outside nex_bot's terminals", () => {
 
   it.each([
     session({ nativeId: "agy-desktop", engine: "agy", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "codex-desktop", engine: "codex", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "claude-desktop", engine: "claude", state: "idle", liveIn: "desktop", terminal: undefined }),
+    session({ nativeId: "codex-term", engine: "codex", state: "running", liveIn: "terminal", terminal: undefined }),
     session({ nativeId: "offline", online: false, state: "running" }),
     session({ nativeId: "unknown", state: "stopped", writerUnknown: true }),
-  ])("attempts to send an editable draft and displays a rejection only afterward ($nativeId)", async row => {
+  ])("renders no fork-takeover prompt, attempts to send an editable draft, and displays a rejection only afterward ($nativeId)", async row => {
     const error = "设备返回的发送失败原因";
     const onSend = vi.fn(async () => ({})).mockRejectedValueOnce(new CliApiError(error, "not_in_terminal", 409, error));
     await show(row, onSend);
     const input = area();
     await type("保留这条草稿");
     expect(input.readOnly).toBe(false);
+    expect(container.querySelector(".na-takeover-bar")).toBeNull();
+    expect(container.textContent).not.toContain("分叉接管");
     expect(container.querySelector("[role=alert], .cli-composer-note")).toBeNull();
     expect(sendButton().disabled).toBe(false);
     expect(onSend).not.toHaveBeenCalled();
@@ -265,7 +442,7 @@ describe("images", () => {
     await act(async () => { root.render(createElement(Composer, { session: row, onSend, onInterrupt: async () => ({}), features: ["attach"] })); });
     await paste(png());
     for (let i = 0; i < 20 && !container.querySelector(".na-file-thumb"); i++) await flush();
-    expect(container.querySelector<HTMLImageElement>(".na-file-chip[data-image] img.na-file-thumb")?.src).toMatch(/^data:image\/png;base64,/);
+    expect(container.querySelector<HTMLImageElement>(".na-file-chip[data-image] img.na-file-thumb")?.src).toMatch(/^(?:blob:|data:image\/png;base64,)/);
     await type("看看这个报错");
     await submit();
     expect(uploadAttachment).toHaveBeenCalledWith(row.key, expect.objectContaining({ name: "shot.png" }));
@@ -286,6 +463,18 @@ describe("images", () => {
     expect(onSend).toHaveBeenCalledTimes(1);
     expect(area().value).toBe("下一条");
     expect(preview).toHaveBeenLastCalledWith(null);
+  });
+
+  it("removes the local bubble and restores the unsent image on upload failure", async () => {
+    uploadAttachment.mockRejectedValueOnce(new CliApiError("upload", "invalid", 400, "图片上传失败"));
+    const onSend = vi.fn(), preview = vi.fn();
+    await act(async () => { root.render(createElement(Composer, { session: session({ nativeId: "upload-failure" }), onSend, onUploadPreview: preview, onInterrupt: async () => ({}) })); });
+    await paste(png()); await type("这张图"); await submit();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(preview).toHaveBeenLastCalledWith(null);
+    expect(area().value).toBe("这张图");
+    expect(container.querySelector(".na-file-chip[data-image]")).not.toBeNull();
+    expect(container.textContent).toContain("图片上传失败");
   });
 
   it("sends an image even when the execution device cannot upload files", async () => {
@@ -348,6 +537,28 @@ describe("the toolbar under the message", () => {
   const press = async (target: Element) => { await act(async () => { target.dispatchEvent(new Event("pointerdown", { bubbles: true })); }); };
   const click = async (label: string) => { await act(async () => { container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click(); }); };
   const menu = () => document.querySelector(".na-model-menu");
+
+  it("shows the worker's reported effort unless a local change is pending, without applying anything on open", async () => {
+    const onLaunch = vi.fn();
+    const render = (reported?: string, chosen = "", applied = "") => act(async () => {
+      root.render(createElement(Composer, {
+        session: session({ nativeId: "worker", engine: "claude", model: "cpa/fixture", effort: reported }),
+        launch: { model: "", effort: chosen }, appliedEffort: applied, onLaunch,
+        features: ["launchOptions"], onSend: async () => ({}), onInterrupt: async () => ({}),
+      }));
+    });
+    const level = () => container.querySelector(".na-effort")?.textContent;
+    await render();
+    expect(level()).toBeUndefined();
+    await render("xhigh");
+    expect(level()).toBe("很高");
+    await render("xhigh", "high", "high");
+    expect(level()).toBe("很高");
+    await render("xhigh", "medium", "high");
+    expect(level()).toBe("中");
+    await click("模型设置");
+    expect(onLaunch).not.toHaveBeenCalled();
+  });
 
   it("shows the model on one button just left of the context ring", async () => {
     await show(session({ model: "claude-opus-5" }));

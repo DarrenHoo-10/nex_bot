@@ -1,7 +1,8 @@
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { mkdirSync, readFileSync, writeFileSync, copyFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 
 const EXPECTED_CUA_VERSION = "0.68.0";
@@ -34,13 +35,27 @@ export async function stagePersonalComputerRuntime({
   }
 
   const native = path.dirname(require.resolve(`${target.pkg}/package.json`));
+  const nativeVersion = JSON.parse(readFileSync(path.join(native, "package.json"), "utf8")).version;
+  const scriptHash = createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex").slice(0, 16);
+  const marker = `${version}|${nativeVersion}|${key}|${scriptHash}`;
+  const markerPath = path.join(output, ".staged-version");
+  const bundle = path.join(output, "sdk.mjs");
+  if (
+    existsSync(markerPath) &&
+    readFileSync(markerPath, "utf8").trim() === marker &&
+    existsSync(bundle) &&
+    existsSync(path.join(output, "native", target.lib)) &&
+    existsSync(path.join(output, "native", "cua_driver_node_runtime.node"))
+  ) {
+    console.log("Personal computer runtime up to date", version, key);
+    return output;
+  }
+
   rmSync(output, { recursive: true, force: true });
   mkdirSync(path.join(output, "native"), { recursive: true });
   for (const name of [target.lib, "cua_driver_node_runtime.node", "node-runtime-NOTICE.md"]) {
     copyFileSync(path.join(native, name), path.join(output, "native", name));
   }
-
-  const bundle = path.join(output, "sdk.mjs");
   await build({
     stdin: {
       contents: 'export { CuaDriver } from "@trycua/cua-driver";',
@@ -73,6 +88,7 @@ export async function stagePersonalComputerRuntime({
     path.join(output, "NOTICE.txt"),
     `CUA Driver SDK ${version} (${key}), MIT license. https://github.com/trycua/cua\nNative Node runtime notice in native/node-runtime-NOTICE.md.\n`,
   );
+  writeFileSync(markerPath, `${marker}\n`, "utf8");
   console.log("Personal computer runtime staged", version, key);
   return output;
 }

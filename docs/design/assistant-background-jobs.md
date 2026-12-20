@@ -1,5 +1,7 @@
 # 助手后台任务：主对话保持可响应
 
+后续设计见[后台任务的手动处理、Agent 代处理与自动归档](background-job-archiving.md)。
+
 状态：设计已确认（2026-11-01，第 13 节四项决定），已在 0.9.27 发布（[发布记录](../verification/background-jobs-release-20261102.md)）。技术方案见 [2026-11-01-background-jobs-implementation.md](../plans/2026-11-01-background-jobs-implementation.md)。
 
 参考：DeepSeek《Super-agent 设计探索》的双层架构（Router / Worker），以及它的原型

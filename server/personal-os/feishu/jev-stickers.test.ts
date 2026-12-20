@@ -11,6 +11,7 @@ import { FeishuModule } from "./module.ts";
 import { feishuTools } from "./tools.ts";
 import {
   buildJevGatePayload,
+  judgeGroupMessageWithJev,
   chooseGroupInteraction,
   type JevAssessment,
   DEFAULT_JEV_CONFIG,
@@ -65,6 +66,37 @@ describe("Feishu Jev gate logic", () => {
     expect(decide({ ...joke, needsAnswer: 0.92, recipient: { value: "others", probability: 0.98 } })).toMatchObject({ action: "silence", reason: "other_participants" });
     expect(decide({ reaction: { value: "THUMBSUP", probability: 0.76 } }, "lively")).toMatchObject({ action: "react" });
     expect(decide({ reaction: { value: "THUMBSUP", probability: 0.76 } })).toMatchObject({ action: "silence" });
+  });
+
+  it("sends one typed image decision through the common service and validates all choices", async () => {
+    vi.stubEnv("TYPESAFE_API_KEY", "feishu-only");
+    vi.stubEnv("TYPESAFE_JEV_PROXY", "");
+    vi.stubEnv("NEX_TRANSLATION_JEV_PROXY", "");
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    vi.stubGlobal("fetch", fetch);
+    cleanups.push(async () => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+    const input: JevJudgeInput = {
+      groupName: "fixture", assistantName: "agent", aliases: [], recentMessages: [],
+      currentMessage: { sender: "sender", text: "[图片]", mentions: [], is_reply_to_assistant: false, has_image: true },
+      image: { bytes: Buffer.from(PNG_1X1_B64, "base64"), mime: "image/png" },
+      stickers: [{ id: "s1", name: "hi", tags: [], usage: "greeting" }], config: DEFAULT_JEV_CONFIG,
+    };
+    const no = { type: "noul", noul: 0.1 };
+    const answers = {
+      named: no, followup: no, banter: no, needsAnswer: no, wantsSilence: no,
+      recipient: { type: "choice", choice: "group", probabilities: { assistant: 0, group: 1, others: 0, unclear: 0 } },
+      reaction: { type: "choice", choice: "none", probabilities: { HEART: 0, THUMBSUP: 0, LAUGH: 0, none: 1 } },
+      sticker: { type: "choice", choice: "s1", probabilities: { s1: 1, none: 0 } },
+    };
+    const store = {} as CoreStore;
+    fetch.mockResolvedValueOnce(Response.json({ answers }));
+    expect(await judgeGroupMessageWithJev(store, input)).toMatchObject({ sticker: { value: "s1", probability: 1 } });
+    const init = fetch.mock.calls[0]![1]!;
+    expect(new Headers(init.headers).get("TypeSafe-Danger-Zone-Images")).toBe("true");
+    expect(JSON.parse(String(init.body))).toMatchObject({ model: "jev-1.14.0", assets: { current_image: { format: "png" } },
+      questions: { named: { type: "noul" }, sticker: { criteria: { s1: { name: "hi" } } } } });
+    fetch.mockResolvedValueOnce(Response.json({ answers: { ...answers, sticker: { ...answers.sticker, choice: "other" } } }));
+    await expect(judgeGroupMessageWithJev(store, input)).rejects.toThrow("malformed");
   });
 
   it("packs raw PNG/JPEG base64 images into TypeSafe top-level assets map", () => {
@@ -182,6 +214,21 @@ describe("FeishuModule Jev mode & atomic tools", () => {
     expect(sent[1]).toMatchObject({ path: "/open-apis/im/v1/messages/om_joke/reactions", body: { reaction_type: { emoji_type: "THUMBSUP" } } });
     expect(sent[2]).toMatchObject({ path: "/open-apis/im/v1/messages/om_joke/reply", body: { msg_type: "image", content: JSON.stringify({ image_key: "img_uploaded_1" }) } });
     expect(channel.stickers.get(sticker.id)?.useCount).toBe(1);
+
+    await exec("feishu_send", { content: "@ou_demo **看这里**", mentions: ["ou_demo"], reply_to: "om_joke", reply_in_thread: true });
+    expect(sent[3]).toMatchObject({ path: "/open-apis/im/v1/messages/om_joke/reply", body: { msg_type: "post", reply_in_thread: true } });
+    expect(JSON.parse(String(sent[3].body.content))).toEqual({
+      zh_cn: { content: [[{ tag: "md", text: '<at user_id="ou_demo">ou_demo</at> **看这里**' }]] },
+    });
+    await exec("feishu_send", { content: "- 甲\n- 乙", format: "post", mentions: ["ou_demo"] });
+    expect(JSON.parse(String(sent[4].body.content))).toEqual({
+      zh_cn: { content: [[{ tag: "md", text: '<at user_id="ou_demo">ou_demo</at>\n- 甲\n- 乙' }]] },
+    });
+    await exec("feishu_send", { content: "**汇报**", format: "card" });
+    expect(sent[5].body.msg_type).toBe("interactive");
+    const oversize = await exec("feishu_send", { content: "**汇报**\n" + "字".repeat(11_000) });
+    expect(oversize).toMatchObject({ isError: true });
+    expect(sent).toHaveLength(6);
 
     // Fallback reply on onPublished must be suppressed because task-1 already took atomic Feishu actions.
     const beforeCount = sent.length;

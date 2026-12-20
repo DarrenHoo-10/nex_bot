@@ -3,6 +3,7 @@ import { type Row, canonical, hash, id, now, text } from "./store.ts";
 import type { CoreStore } from "./store.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import { vectorCache } from "./vector-cache.ts";
+import { retractWorkspaceMemoriesTx } from "./unified-memory.ts";
 import { IdentityError } from "./identity-provider.ts";
 import type { ForgetPlan } from "./memory-privacy.ts";
 
@@ -43,7 +44,7 @@ export class AssistantLifecycle {
     const count=(table:string,filter="1")=>Number(this.store.get(`SELECT count(*) n FROM ${table} WHERE bot_id=? AND ${filter}`,bot)!.n);
     return {
       conversations:count("conversations","status!='deleted'"),messages:count("agent_messages"),
-      memories:count("memory_documents","scope='bot' AND status!='deleted'")+count("assistant_memories","id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user')"),
+      memories:count("memory_documents","scope='bot' AND status!='deleted'")+count("assistant_memories","id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user')")+count("workspace_memories","scope='bot' AND status!='deleted'"),
       routines:count("agent_routines","deleted_at IS NULL"),todos:count("todos"),
     };
   }
@@ -71,8 +72,16 @@ export class AssistantLifecycle {
       s.run("UPDATE bots SET status='deleted',version=version+1,memory_epoch=memory_epoch+1 WHERE id=?",bot);
       const replacement = action==="reset_memory" ? this.replace(bot) : null;
       s.run("UPDATE bot_lifecycle_operations SET replacement_id=? WHERE id=?",replacement,request);
-      if(replacement)s.run("UPDATE agent_roles SET bot_id=? WHERE bot_id=?",replacement,bot);
-      else s.run("DELETE FROM agent_roles WHERE bot_id=?",bot);
+      if(replacement){
+        s.run("UPDATE agent_roles SET bot_id=? WHERE bot_id=?",replacement,bot);
+        // Unfinished dispatches stay with the replacement; a waiting result is told to it again.
+        s.run("UPDATE bot_cli_dispatches SET bot_id=?,conversation_id=NULL,session_id=NULL,delivered_at=NULL,updated_at=? WHERE bot_id=? AND status IN ('running','reviewing','needs_user')",replacement,now(),bot);
+      }
+      else{
+        s.run("DELETE FROM agent_roles WHERE bot_id=?",bot);
+      }
+      // What the old Agent's finished dispatches recorded of a session goes with its memory.
+      s.run("DELETE FROM bot_cli_dispatches WHERE bot_id=?",bot);
       s.run("UPDATE stock_history_aliases SET deleted_at=COALESCE(deleted_at,?) WHERE bot_id=?",now(),bot);
       s.run("UPDATE todos SET bot_id=?,task_id=NULL,version=version+1 WHERE bot_id=?",replacement,bot);
       s.run(
@@ -127,7 +136,7 @@ export class AssistantLifecycle {
     const s=this.store, bot=String(job.bot_id), request=String(job.id);
     const next=(phase:string)=>s.run("UPDATE bot_lifecycle_operations SET phase=?,page_cursor='' WHERE id=?",phase,request);
     const cursor=(value:string)=>s.run("UPDATE bot_lifecycle_operations SET page_cursor=? WHERE id=?",value,request);
-    const plan:ForgetPlan={bots:[],documents:[],memories:[],messages:[],sources:[],tasks:[],banks:[],hashes:[],revision:request,selectorHash:request};
+    const plan:ForgetPlan={bots:[],documents:[],memories:[],messages:[],tasks:[],revision:request,selectorHash:request};
     const redact=()=>this.runtime.memory.privacy.redact(plan,request,true);
     switch(job.phase){
       case "references":
@@ -157,6 +166,12 @@ export class AssistantLifecycle {
         const page=s.all("SELECT id FROM chat_attachments WHERE bot_id=? LIMIT 64",bot);
         for(const row of page){
           s.run("INSERT OR IGNORE INTO bot_lifecycle_objects SELECT ?,object_key FROM attachment_objects WHERE attachment_id=?",request,row.id);
+          try {
+            s.run("INSERT OR IGNORE INTO bot_lifecycle_objects SELECT ?,object_key FROM pending_attachment_uploads WHERE attachment_id=?",request,row.id);
+            s.run("DELETE FROM pending_attachment_uploads WHERE attachment_id=?",row.id);
+          } catch (error) {
+            if (!(error instanceof Error && /no such table/i.test(error.message))) throw error;
+          }
           s.run("DELETE FROM chat_attachments WHERE id=?",row.id);
         }
         if(page.length<64)next("messages");
@@ -188,9 +203,16 @@ export class AssistantLifecycle {
       case "memories": {
         plan.memories=s.all("SELECT id FROM assistant_memories WHERE bot_id=? AND id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user') LIMIT 64",bot).map(row=>String(row.id));
         plan.documents=s.all("SELECT id FROM memory_documents WHERE bot_id=? AND scope='bot' AND id>? ORDER BY id LIMIT 64",bot,job.page_cursor).map(row=>String(row.id));
+        const botWorkspaceMems=s.all("SELECT id FROM workspace_memories WHERE bot_id=? AND scope='bot' LIMIT 64",bot).map(row=>String(row.id));
         if(plan.memories.length||plan.documents.length)redact();
+        if(botWorkspaceMems.length){
+          s.transaction(()=>{ retractWorkspaceMemoriesTx(s,botWorkspaceMems,"purge"); });
+        }
         if(plan.documents.length)cursor(plan.documents.at(-1)!);
-        if(plan.memories.length<64 && plan.documents.length<64)next("archives");
+        if(plan.memories.length<64 && plan.documents.length<64 && botWorkspaceMems.length<64){
+          s.run("UPDATE kb_books SET status='deleted', title='[已遗忘]', description='', slug='redacted-' || substr(id,1,12), index_document_id=NULL, version=version+1, updated_at=? WHERE bot_id=? AND scope='bot'",now(),bot);
+          next("archives");
+        }
         break;
       }
       case "archives": {
@@ -213,16 +235,6 @@ export class AssistantLifecycle {
       case "finish": {
         plan.bots=[bot];
         redact();
-        for(const bank of s.all("SELECT id,provider_bank_id FROM memory_bank_bindings WHERE scope='bot' AND bot_id=?",bot)){
-          if(this.runtime.memory.ledger.client || s.get("SELECT 1 FROM memory_transfers WHERE bank_id=? AND (attempts>0 OR status NOT IN ('queued','cancelled'))",bank.id)){
-            s.run("INSERT OR IGNORE INTO bot_lifecycle_banks VALUES(?,?)",request,bank.provider_bank_id);
-            s.run("INSERT OR IGNORE INTO memory_bank_retirements VALUES(?,?,'queued',?)",bank.provider_bank_id,bank.id,now());
-          }
-          s.run("UPDATE memory_source_registry SET status='retracted' WHERE bank_id=?",bank.id);
-          s.run("UPDATE memory_transfers SET status='cancelled' WHERE bank_id=?",bank.id);
-          s.run("DELETE FROM memory_transfer_receipts WHERE transfer_id IN (SELECT id FROM memory_transfers WHERE bank_id=?)",bank.id);
-          s.run("UPDATE memory_bank_bindings SET provider_bank_id=?,state='deleted' WHERE id=?",id(),bank.id);
-        }
         s.run("DELETE FROM assistant_topic_member_scan WHERE bot_id=?",bot);
         s.run("DELETE FROM assistant_topic_moves WHERE bot_id=? AND topic_id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user')",bot);
         s.run("DELETE FROM assistant_topic_organize WHERE bot_id=?",bot);
@@ -233,6 +245,7 @@ export class AssistantLifecycle {
           s.run(`DELETE FROM ${table} WHERE bot_id=?`,bot);
         s.run("UPDATE device_calls SET result_json='{}' WHERE bot_id=? AND result_json IS NOT NULL",bot);
         s.run("UPDATE agent_inboxes SET active_task_id=NULL,read_seq=next_seq-1 WHERE bot_id=?",bot);
+        s.run("DELETE FROM job_archive_batches WHERE bot_id=?",bot);
         s.run("DELETE FROM agent_job_reports WHERE job_id IN (SELECT id FROM agent_jobs WHERE bot_id=?)",bot);
         s.run("DELETE FROM agent_jobs WHERE bot_id=?",bot);
         s.run("DELETE FROM job_tool_receipts WHERE call_id IN (SELECT id FROM tool_calls WHERE bot_id=?)",bot);
@@ -281,15 +294,13 @@ export class AssistantLifecycle {
     }
     s.run("DELETE FROM user_topic_access WHERE principal=?",bot);
     s.run("DELETE FROM topic_delegations WHERE target_bot_id=? OR task_id IN (SELECT id FROM tasks WHERE bot_id=?)",bot,bot);
-    s.run("UPDATE memory_bank_bindings SET state='deleted' WHERE scope='bot' AND bot_id=?",bot);
     s.run("UPDATE bots SET status='deleted',name='',instructions='',model_connection_id=NULL,model_id=NULL WHERE id=?",bot);
     return [...connectors, ...wecom].map(row=>String(row.connector_id));
   }
   status(request:string){
     const job=this.store.get("SELECT replacement_id,phase,retry_at FROM bot_lifecycle_operations WHERE id=?",request);
     if(!job)throw new IdentityError(404,"操作不存在");
-    const pending=job.phase!=="done" || this.store.get("SELECT 1 FROM bot_lifecycle_objects WHERE operation_id=?",request)
-      ||this.store.get("SELECT 1 FROM bot_lifecycle_banks b JOIN memory_bank_retirements r USING(provider_bank_id) WHERE operation_id=? AND r.status!='succeeded'",request);
+    const pending=job.phase!=="done" || this.store.get("SELECT 1 FROM bot_lifecycle_objects WHERE operation_id=?",request);
     return {operationId:request,replacementId:job.replacement_id,status:pending?(job.retry_at || this.failedObjects.has(request)?"needs_retry":"cleaning"):"completed"};
   }
   private local?:Promise<void>;
@@ -310,7 +321,7 @@ export class AssistantLifecycle {
           return this.cleanPage(job);
         });
         if(disconnected.length)this.disconnect(disconnected);
-        if(job.phase==="finish"){this.runtime.changed();void this.runtime.memory.ledger.flush();this.sweep();}
+        if(job.phase==="finish"){this.runtime.changed();this.sweep();}
       }catch(error){
         this.store.run("UPDATE bot_lifecycle_operations SET retry_at=? WHERE id=?",now()+15_000,job.id);
         console.warn("Assistant cleanup will retry",job.id,job.phase,error instanceof Error ? error.name : "error");

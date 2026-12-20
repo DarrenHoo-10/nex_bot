@@ -157,4 +157,24 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(sent); XCTAssertNil(conv.focusedMessageID)
         XCTAssertEqual(conv.messages.first?.seq, 101)
     }
+
+    func testSearchExcerptStripsMarkdownAndHighlightsHits() {
+        XCTAssertEqual(
+            SearchExcerpt.plain("## 评审结论\n> **重点** `api` ~~旧方案~~ __确认__", query: "重点"),
+            "评审结论\n重点 api 旧方案 确认"
+        )
+        XCTAssertEqual(
+            SearchExcerpt.plain("保留 **标记**", query: "**"),
+            "保留 **标记**"
+        )
+        XCTAssertEqual(
+            SearchExcerpt.segments(snippet: "> Hello **World** and world", query: "world"),
+            [
+                SearchExcerptSegment(text: "Hello ", isHit: false),
+                SearchExcerptSegment(text: "World", isHit: true),
+                SearchExcerptSegment(text: " and ", isHit: false),
+                SearchExcerptSegment(text: "world", isHit: true),
+            ]
+        )
+    }
 }

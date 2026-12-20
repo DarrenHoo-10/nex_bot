@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { permissionRequest, questionRequest } from "./fixtures";
 import { newRequests, requestBody } from "./notifications";
 import {
-  answersComplete, answersFor, cardState, CLOSED_KEEP, CLOSED_SHOW_MS, dropOpen, EMPTY_STORE, EXPIRY_GRACE_MS, markAnswered, mergePending,
+  answersComplete, answersFor, cardState, CLOSED_KEEP, CLOSED_SHOW_MS, dismissRequests, dropOpen, EMPTY_STORE, EXPIRY_GRACE_MS, markAnswered, mergePending,
   nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, questionAnswered, resolveRequest, setPending, shownCards, toggleChoice,
 } from "./requests";
 import { askedSession, waitingCount } from "./session-model";
@@ -13,6 +13,16 @@ const NOW = 100_000;
 const req = (id: string, expiresAt = NOW + 60_000) => permissionRequest({ id, expiresAt });
 
 describe("pending lists", () => {
+  it("puts blocking cards ahead of an older asynchronous Codex question without dropping either", () => {
+    const key = "dev1:codex:s1";
+    const store = setPending(EMPTY_STORE, key, [
+      questionRequest({ key, id: "async", tool: "request_user_input_async" }),
+      permissionRequest({ key, id: "approve" }),
+      questionRequest({ key, id: "menu", tool: "TerminalPrompt" }),
+    ]);
+    expect(shownCards(store.get(key)!, NOW).map(r => r.view.id)).toEqual(["approve", "menu", "async"]);
+  });
+
   it("replaces the open cards of one session and leaves the others", () => {
     let store = setPending(EMPTY_STORE, KEY, [req("a"), req("b")]);
     store = setPending(store, "dev1:claude:s2", [permissionRequest({ id: "c", key: "dev1:claude:s2" })]);
@@ -99,6 +109,30 @@ describe("how a card reads", () => {
     expect(nextExpiry(store, NOW)).toBe(NOW + 2_000 + EXPIRY_GRACE_MS + 1);
     expect(nextExpiry(store, NOW + 20_000)).toBeNull();
     expect(nextExpiry(resolveRequest(store, KEY, "b", "terminal"), NOW)).toBe(NOW + 9_000 + EXPIRY_GRACE_MS + 1);
+  });
+
+  it("keeps a request that timed out until it is retried or dismissed", () => {
+    let store = resolveRequest(setPending(EMPTY_STORE, KEY, [req("a")]), KEY, "a", "timeout");
+    const records = store.get(KEY)!;
+    const closedAt = records[0].closedAt!;
+    expect(shownCards(records, closedAt + CLOSED_SHOW_MS * 100).map((record) => record.view.id)).toEqual(["a"]);
+    expect(nextExpiry(store, closedAt)).toBeNull();
+
+    // Dismissing persists in the store so remounting the pane or receiving stale lists does not bring it back.
+    store = dismissRequests(store, KEY, ["a"]);
+    expect(shownCards(store.get(KEY)!, closedAt)).toEqual([]);
+    expect(dismissRequests(store, KEY, ["a"])).toBe(store);
+    expect(shownCards(setPending(store, KEY, [req("a")]).get(KEY)!, closedAt)).toEqual([]);
+    expect(shownCards(mergePending(store, [req("a")]).get(KEY)!, closedAt)).toEqual([]);
+    expect(shownCards(dropOpen(store).get(KEY)!, closedAt)).toEqual([]);
+
+    // A locally expired (still open) card is also closed as timeout when dismissed so a late list cannot restore it.
+    let local = setPending(EMPTY_STORE, KEY, [req("b", 1_000)]);
+    local = dismissRequests(local, KEY, ["b"]);
+    expect(shownCards(local.get(KEY)!, NOW)).toEqual([]);
+    expect(shownCards(setPending(local, KEY, [req("b", 1_000)]).get(KEY)!, NOW)).toEqual([]);
+    expect(shownCards(resolveRequest(local, KEY, "b", "timeout").get(KEY)!, NOW)).toEqual([]);
+    expect(nextExpiry(local, NOW)).toBeNull();
   });
 
   it("shows a handled card for a moment above the box, then lets it go", () => {

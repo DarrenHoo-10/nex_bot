@@ -204,6 +204,17 @@ it('grants full capabilities to old and new active agents while rejecting archiv
   expect(() => evaluateTool(f.app.store, 'not-an-agent', { action: 'image.models' })).toThrow('无权');
 });
 
+it('keeps an image request valid when only the default chat model changes', async () => {
+  const f = await fixture();
+  f.select(['image-fixture']);
+  const images = new ImageModels(f.app.store);
+  const stamp = images.stamp('default');
+  expect((await f.request('connections/default', { id: 'default', model: 'new-chat-model' })).status).toBe(200);
+  expect(images.unchanged(stamp)).toBe(true);
+  f.app.store.saveConfig({ provider: 'openai', endpoint: f.endpoint, model: 'new-chat-model', apiKey: 'different-key' });
+  expect(images.unchanged(stamp)).toBe(false);
+});
+
 it.each(['selection', 'connection', 'permission'])('does not publish a late image after %s changes', async (change) => {
   const f = await fixture();
   f.select(['image-fixture']);

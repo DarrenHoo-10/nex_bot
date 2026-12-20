@@ -1,0 +1,988 @@
+/* ============================================================================
+   Tone component layer (2026-12-16)
+   Warm sand canvas, ink actions, NexBot blue only as the accent. Component
+   treatments follow beautifului.dev: hairline rings with layered soft shadows,
+   recessed fields, raised selection, quick press feedback, spring overlays.
+   Plan: docs/plans/2026-12-16-tone-ui-redesign.md
+   This file is imported as the `tone` layer, above `components`, so it refines
+   the existing rules without editing them one by one.
+   ============================================================================ */
+
+/* ---------- Type & selection ---------- */
+.rk-workspace,
+.workspace-stage {
+  font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1;
+  text-autospace: ideograph-alpha;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.rk-workspace ::selection { background: color-mix(in srgb, var(--brand) 22%, transparent); }
+.rk-workspace :is(input, textarea) { caret-color: var(--brand); }
+
+/* ---------- Stage: one flat canvas, no atmosphere, no grain ---------- */
+.workspace-stage { background: var(--background); }
+.workspace-stage > .app.rk-workspace { background: var(--background); }
+.workspace-stage > .app.rk-workspace::before,
+.workspace-stage > .app.rk-workspace::after { display: none; }
+
+/* Glass belongs to floating overlays; small chrome buttons and panels are opaque */
+.rk-workspace .glass {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: var(--shadow-raised);
+}
+
+/* ---------- Press feedback: quick in, damped out ---------- */
+.rk-workspace :is(.primary, .danger, .send, .icon-button, .bt-round, .contact-item, .composer-add, .composer-model-trigger, .workspace-tab, .cli-row, .na-new-session, .model-menu-row, .na-menu button) {
+  transition-property: background-color, color, border-color, box-shadow, opacity, scale;
+  transition-duration: 160ms, 160ms, 160ms, 160ms, 160ms, 200ms;
+  transition-timing-function: var(--ease-out), var(--ease-out), var(--ease-out), var(--ease-out), var(--ease-out), var(--ease-release);
+}
+.rk-workspace :is(.primary, .danger, .composer-model-trigger, .na-new-session):active:not(:disabled) { scale: 0.96; transition-duration: 90ms; }
+.rk-workspace :is(.send, .icon-button, .bt-round, .composer-add):active:not(:disabled) { scale: 0.94; transition-duration: 90ms; }
+.rk-workspace :is(.contact-item, .workspace-tab, .cli-row, .model-menu-row, .na-menu button):active:not(:disabled) { scale: 0.985; transition-duration: 90ms; }
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace :active { scale: none !important; }
+}
+
+/* ---------- Buttons: ink primary with a top bevel; quiet secondary ---------- */
+.rk-workspace .primary {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border-color: transparent;
+  font-weight: 500;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+}
+.rk-workspace .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--primary) 88%, var(--background)); }
+.rk-workspace .primary:active:not(:disabled) { background: var(--primary); box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.14); }
+.rk-workspace .danger { font-weight: 500; }
+.rk-workspace .icon-button:hover:not(:disabled) { background: var(--wash); }
+
+/* ---------- Focus: double ring in the accent ---------- */
+.rk-workspace :is(button, summary, [tabindex]):focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--brand), 0 0 0 6px color-mix(in srgb, var(--brand) 18%, transparent);
+}
+.rk-workspace :is(input, textarea, select):focus-visible { outline: none; box-shadow: none; }
+
+/* ---------- Sidebar: opaque sand, recessed search, raised selection ---------- */
+.rk-workspace .contact-sidebar {
+  background: var(--sidebar);
+  border-right-color: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.rk-workspace .workspace-brand strong { font-weight: 600; letter-spacing: -0.01em; }
+.rk-workspace .sidebar-search {
+  background: var(--trough);
+  border-color: transparent;
+  box-shadow: var(--recessed);
+}
+.rk-workspace .sidebar-search:hover { background: var(--trough); }
+.rk-workspace .sidebar-search:focus-within {
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: var(--recessed);
+}
+.rk-workspace .sidebar-search input { font-size: 13px; }
+/* The field's own ring (above) shows focus; the global focus ring would draw a second one inside it. */
+.rk-workspace .sidebar-search input:focus-visible { outline: none; box-shadow: none; }
+/* A message opened from search: a wash that settles back, instead of a hard frame that stays. */
+.rk-workspace .search-message-target { outline: none; animation: search-target 2.6s var(--ease-out) both; }
+@keyframes search-target {
+  0%, 35% { background: var(--wash); box-shadow: 0 0 0 8px var(--wash); }
+  100% { background: transparent; box-shadow: 0 0 0 8px transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace .search-message-target { animation-duration: 1.6s; animation-timing-function: steps(1, end); }
+}
+.rk-workspace :is(.contact-list-label, .sidebar-section-title) { font-weight: 500; }
+.rk-workspace .contact-item { border-color: transparent; }
+.rk-workspace .contact-item:hover { background: color-mix(in srgb, var(--card) 55%, transparent); }
+.rk-workspace .contact-item.is-selected,
+.rk-workspace[data-dark="1"] .contact-item.is-selected {
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: var(--shadow-raised);
+}
+.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222220; }
+.rk-workspace .contact-item.todo-entry.is-selected,
+.rk-workspace .contact-item.todo-entry.is-selected svg { color: var(--foreground); }
+.rk-workspace .contact-item-heading strong { font-size: 14px; font-weight: 500; }
+.rk-workspace .contact-item-heading time { font-size: 12px; }
+.rk-workspace .contact-item-preview { font-size: 13px; }
+.rk-workspace .contact-item-preview .is-working { color: var(--foreground); }
+.rk-workspace .contact-unread { font-size: 12px; box-shadow: none; }
+
+/* ---------- Main rail tabs: neutral selection, blue badge ---------- */
+.rk-workspace .workspace-tab.is-active,
+.rk-workspace .workspace-tab[aria-current="page"],
+.rk-workspace .workspace-tab[aria-selected="true"] {
+  color: var(--foreground);
+}
+
+/* ---------- Chat header: flat pills ---------- */
+.rk-workspace .contact-heading.who {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.rk-workspace .contact-heading.who:hover { background: var(--wash); }
+.rk-workspace .bt-round.glass {
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted-foreground);
+}
+.rk-workspace .bt-round.glass:hover { background: var(--wash); color: var(--foreground); }
+
+/* ---------- Messages: ink user bubble, quiet assistant bubble ---------- */
+.rk-workspace .message .bubble {
+  border: 0;
+  border-radius: 20px;
+  background: var(--chat-assistant);
+  color: var(--foreground);
+  box-shadow: none;
+  font-size: 15px;
+  line-height: 1.72;
+}
+.rk-workspace .message.assistant .bubble { border-top-left-radius: 7px; border-bottom-left-radius: 20px; }
+.rk-workspace .message.assistant.group-end .bubble,
+.rk-workspace .message.assistant.streaming .bubble,
+.rk-workspace .message.assistant.processing-message .bubble { border-bottom-left-radius: 20px; }
+.rk-workspace .message.assistant .doc {
+  border: 0;
+  border-radius: 7px 20px 20px 20px;
+  background: var(--chat-assistant);
+  color: var(--foreground);
+  box-shadow: none;
+}
+.rk-workspace .message.assistant.group-end .doc { border-bottom-left-radius: 20px; }
+.rk-workspace .message.user .bubble,
+.rk-workspace[data-dark="1"] .message.user .bubble {
+  border-radius: 20px 7px 20px 20px;
+  background: var(--chat-user);
+  color: var(--chat-user-foreground);
+  box-shadow: none;
+}
+.rk-workspace .message.user .markdown a:not(.file-chip) { color: inherit; }
+.rk-workspace .message.user .markdown code { background: color-mix(in srgb, var(--chat-user-foreground) 16%, transparent); }
+.rk-workspace .message.system .bubble { background: transparent; }
+.rk-workspace .message.assistant:has(.markdown > .html-preview:only-child) .bubble { background: transparent; }
+.rk-workspace .message-meta,
+.rk-workspace .message-meta time { font-size: 12px; }
+.rk-workspace .markdown :is(strong, b) { font-weight: 600; }
+.rk-workspace .markdown pre { border-radius: var(--radius-md); }
+
+/* Unread divider: a hairline and quiet words */
+.rk-workspace .unread-divider::before,
+.rk-workspace .unread-divider::after { background: var(--border); }
+.rk-workspace .unread-divider span {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+.rk-workspace [data-unread-target="true"] .topic-bubble { box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--brand-ring); }
+
+/* ---------- Composer: opaque paper, quiet focus, ink send ---------- */
+.rk-workspace .composer {
+  background: var(--card);
+  border-color: transparent;
+  border-radius: 22px;
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+  transition: box-shadow 200ms var(--ease-out);
+}
+.rk-workspace .composer .send:not(:disabled):not(.stop) {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+}
+.rk-workspace .composer .send:disabled {
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
+.rk-workspace .composer-model-trigger:hover { background: var(--wash); }
+
+/* ---------- Floating overlays: the only glass, spring in ---------- */
+.rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .model-menu, .na-menu, .connector-account-menu, .image-context-menu) {
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  border-color: transparent;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  backdrop-filter: blur(24px) saturate(165%);
+  animation: tone-pop 220ms var(--ease-spring) both;
+  transform-origin: var(--tone-origin, top left);
+}
+@keyframes tone-pop { from { opacity: 0; translate: 0 -4px; scale: 0.97; } }
+@keyframes tone-fade { from { opacity: 0; } }
+@keyframes tone-rise { from { opacity: 0; translate: 0 6px; scale: 0.98; } }
+
+.rk-workspace .modal-backdrop,
+.na-request-modal-overlay {
+  background: var(--overlay);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  animation: tone-fade 200ms var(--ease-out) both;
+}
+.rk-workspace .modal {
+  border-color: transparent;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-float);
+  animation: tone-rise 260ms var(--ease-out) both;
+}
+
+/* ---------- Switches: ink when on, thumb springs; segmented troughs are recessed ---------- */
+.cli-app .cli-switch,
+.cli-term-options .cli-switch { background: var(--switch-track); transition: background-color 200ms var(--ease-out); }
+.cli-app .cli-switch::after,
+.cli-term-options .cli-switch::after { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); transition: translate 320ms var(--ease-tactile), transform 320ms var(--ease-tactile); }
+.cli-app .cli-switch[aria-checked="true"],
+.cli-term-options .cli-switch[aria-checked="true"] { background: var(--primary); }
+.cli-app .cli-switch[aria-checked="true"]::after,
+.cli-term-options .cli-switch[aria-checked="true"]::after { background: var(--primary-foreground); }
+.rk-workspace .lib-switch { background: var(--trough); box-shadow: var(--recessed); border-radius: 999px; }
+.rk-workspace .lib-switch button { border-radius: 999px; }
+
+/* ---------- Scrollbars: quiet until hovered ---------- */
+.rk-workspace .transcript { scrollbar-color: transparent transparent; }
+.rk-workspace .transcript:hover { scrollbar-color: var(--scrollbar) transparent; }
+
+/* ---------- NexAgent ---------- */
+.na-stage .cli-app .contact-sidebar { background: var(--na-nav); }
+.na-stage .cli-app .na-new-session {
+  background: var(--na-paper);
+  border-color: transparent;
+  box-shadow: var(--shadow-raised);
+}
+.na-stage .cli-app .cli-row[aria-current="true"],
+.na-stage .cli-app .cli-row.is-selected,
+.na-stage .cli-app .cli-row[aria-selected="true"] {
+  background: var(--na-paper);
+  box-shadow: var(--shadow-raised);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .model-menu, .na-menu, .modal, .modal-backdrop),
+  .na-request-modal-overlay { animation-duration: 1ms; }
+}
+
+/* ---------- Main rail (Bot / Agent / 我的): same sand as the sidebar, raised selection ---------- */
+.nex-app-shell,
+.nex-app-shell[data-dark="0"],
+.nex-app-shell[data-mode="agent"][data-dark="0"] {
+  background: var(--background, var(--rail-bg));
+  --rail-bg: #f5f2eb;
+  --rail-border: transparent;
+  --rail-fg: #1a1a17;
+  --rail-muted: #6b6a63;
+  --rail-hover: rgba(26, 26, 23, 0.045);
+  --rail-active-bg: #ffffff;
+  --rail-active-fg: #1a1a17;
+  --rail-active-bar: transparent;
+}
+.nex-app-shell[data-dark="1"],
+.nex-app-shell[data-mode="agent"][data-dark="1"] {
+  --rail-bg: #111110;
+  --rail-border: transparent;
+  --rail-fg: #f0f0ec;
+  --rail-muted: #a19f97;
+  --rail-hover: rgba(240, 240, 236, 0.06);
+  --rail-active-bg: #222220;
+  --rail-active-fg: #f0f0ec;
+  --rail-active-bar: transparent;
+}
+.workspace-tab-label { font-size: 12px; }
+.workspace-tab.is-active .workspace-tab-label { font-weight: 600; }
+.workspace-tabs-bottom,
+.na-stage .workspace-tabs-bottom {
+  background: var(--sidebar, var(--background));
+  border-top-color: var(--border);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.workspace-tabs-bottom .workspace-tab-badge,
+.workspace-tabs-bottom .workspace-tab-avatar i {
+  border-color: var(--sidebar, var(--background));
+}
+.workspace-tabs-bottom .workspace-tab.is-active,
+[data-dark="1"] .workspace-tabs-bottom .workspace-tab.is-active,
+.na-stage .workspace-tabs-bottom .workspace-tab.is-active {
+  color: var(--foreground);
+  background: var(--card);
+  box-shadow: var(--shadow-raised);
+}
+
+/* ---------- Main area: white sheet for library/todo/settings; chat & Me stay on canvas ---------- */
+.rk-workspace > main { background: var(--card); }
+.rk-workspace:is([data-page="agent"], [data-page="groups"], [data-page="me"]) > main { background: var(--background); }
+.na-stage .cli-app[data-page="cli"] > main.cli-main {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--na-canvas);
+  box-shadow: none;
+}
+.na-stage .cli-app[data-page="cli"] .cli-content.glass {
+  background: var(--na-canvas);
+  box-shadow: none;
+}
+.rk-workspace:is([data-page="agent"], [data-page="groups"]) .contact-sidebar,
+.na-stage .cli-app[data-page="cli"]:not([data-left="closed"]) .contact-sidebar { border-right: 1px solid var(--sidebar-border); }
+@media (max-width: 720px) {
+  .na-stage .cli-app[data-mobile="list"] .cli-main,
+  .na-stage .cli-app .cli-side.glass {
+    background: var(--na-nav);
+    box-shadow: none;
+  }
+}
+.rk-workspace .inspector.glass {
+  background: var(--card);
+  box-shadow: none;
+  border-left: 1px solid var(--border);
+}
+
+/* Panels sit flush: sidebar | sheet | inspector, separated by tone, not gutters */
+.app.rk-workspace:not(.cli-app) { --gap: 0px; }
+
+/* ---------- Segmented controls: recessed trough, raised paper thumb ---------- */
+.rk-workspace .inspector-tabs {
+  background: var(--trough);
+  box-shadow: var(--recessed);
+  border: 0;
+  border-radius: 999px;
+  padding: 3px;
+}
+.rk-workspace .inspector-tabs button { border-radius: 999px; color: var(--muted-foreground); font-weight: 500; }
+.rk-workspace .inspector-tabs button:hover { color: var(--foreground); }
+.rk-workspace .inspector-tabs button.selected {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--shadow-raised);
+}
+.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a27; }
+.rk-workspace .field-seg {
+  display: flex;
+  width: 100%;
+  border-radius: var(--radius-md);
+}
+.rk-workspace .field-seg > .seg-thumb,
+.rk-workspace .field-seg > button {
+  border-radius: calc(var(--radius-md) - 3px);
+}
+.rk-workspace .field-seg > button {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  font-size: 13px;
+}
+
+/* ---------- Settings: neutral selection, white raised groups, ink identity ---------- */
+.rk-workspace .preferences-nav button[aria-current="page"] {
+  background: var(--wash);
+  color: var(--foreground);
+  font-weight: 500;
+  box-shadow: none;
+}
+.rk-workspace .preferences-nav button[aria-current="page"] svg { color: var(--foreground); }
+.rk-workspace .preferences-account {
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.rk-workspace .preferences-panel-account {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.rk-workspace .preferences-panel-account .preferences-panel-heading {
+  margin-bottom: 0;
+}
+.rk-workspace .preferences-panel-account .preferences-section {
+  padding: 0;
+  border-bottom: 0;
+}
+.rk-workspace .preferences-panel-account .preferences-account {
+  margin: 0;
+  padding: 16px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.rk-workspace .preferences-account .ds-account-row {
+  flex-wrap: nowrap;
+  gap: 12px;
+}
+.rk-workspace .preferences-account .ds-account-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+  font-weight: 650;
+}
+.rk-workspace .preferences-account .ds-account-actions {
+  flex: none;
+}
+.rk-workspace .preferences-account .ds-account-actions button {
+  min-height: 32px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--secondary);
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.rk-workspace .preferences-account .ds-account-actions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+}
+.rk-workspace .preferences-account .preferences-facts {
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--border);
+  font-size: 13px;
+}
+.rk-workspace .preferences-account .preferences-facts > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+.rk-workspace .preferences-panel-account .preferences-section-heading {
+  margin: 0 4px 8px;
+}
+.rk-workspace .preferences-panel-account .preferences-section-heading h3 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  letter-spacing: 0.01em;
+}
+.rk-workspace .preferences-panel-account .preferences-status {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.rk-workspace .preferences-page .todo-preference {
+  padding: 4px 16px;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.rk-workspace .preferences-page .todo-preference label {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.rk-workspace .preferences-page .todo-preference input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 42px;
+  height: 24px;
+  flex: 0 0 42px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--switch-track);
+  cursor: pointer;
+  transition: background-color 180ms var(--ease-out);
+}
+.rk-workspace .preferences-page .todo-preference input::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 220ms var(--ease-tactile);
+}
+.rk-workspace .preferences-page .todo-preference input:checked {
+  background: var(--primary);
+}
+.rk-workspace .preferences-page .todo-preference input:checked::after {
+  background: var(--primary-foreground);
+  transform: translateX(18px);
+}
+.rk-workspace .preferences-page .todo-preference input:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.rk-workspace .preferences-page .todo-preference [role="alert"] {
+  display: block;
+  padding: 0 0 10px;
+  font-size: 12px;
+  color: var(--destructive);
+}
+.rk-workspace .preferences-page .ds-session-list {
+  border: 0;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+  overflow: hidden;
+}
+.rk-workspace .preferences-page .ds-session-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 0;
+}
+.rk-workspace .preferences-page .ds-session-item + .ds-session-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 62px;
+  right: 14px;
+  height: 0.5px;
+  background: var(--border);
+}
+.rk-workspace .preferences-page .ds-session-item:hover {
+  background: var(--wash);
+}
+.rk-workspace .preferences-page .ds-session-item > svg {
+  box-sizing: content-box;
+  width: 18px;
+  height: 18px;
+  padding: 9px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  flex: none;
+}
+.rk-workspace .preferences-page .ds-session-item.is-current > svg {
+  color: var(--foreground);
+}
+.rk-workspace .preferences-page .ds-session-meta {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.rk-workspace .preferences-page .ds-session-meta strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.3;
+  color: var(--foreground);
+}
+.rk-workspace .preferences-page .ds-session-meta strong > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rk-workspace .preferences-page .ds-session-meta small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rk-workspace .preferences-page .ds-current-pill {
+  flex: none;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+  box-shadow: none;
+}
+.rk-workspace .preferences-page .ds-session-item button {
+  flex: none;
+  margin-left: 0;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 0.5px solid color-mix(in srgb, var(--destructive) 28%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--destructive) 10%, transparent);
+  color: var(--destructive);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.rk-workspace .preferences-page .ds-session-item button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 18%, transparent);
+  border-color: color-mix(in srgb, var(--destructive) 40%, transparent);
+  color: var(--destructive);
+}
+.rk-workspace .preferences-panel-account .account-delete-button {
+  min-height: 40px;
+  padding: 0 16px;
+  border: 0.5px solid color-mix(in srgb, var(--destructive) 28%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--destructive) 8%, transparent);
+  color: var(--destructive);
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.rk-workspace .secrets-toolbar .preferences-status {
+  padding: 0 2px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+.rk-workspace .modal.secret-reveal-modal {
+  width: min(460px, 100%);
+  max-height: min(82dvh, 640px);
+  overflow-y: auto;
+  padding: 18px 20px max(18px, env(safe-area-inset-bottom));
+}
+@media (max-width: 720px) {
+  .rk-workspace[data-page="settings"] > main,
+  .na-stage .cli-app[data-page="settings"] .cli-main {
+    background: var(--background);
+  }
+  .rk-workspace[data-page="settings"] > main > header,
+  .na-stage .cli-app[data-page="settings"] .cli-main > header {
+    background: var(--background);
+    border-bottom: 0.5px solid var(--border);
+  }
+  .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="detail"] {
+    padding: 16px 16px calc(40px + env(safe-area-inset-bottom, 0px));
+  }
+  .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="detail"] .preferences-account {
+    margin-top: 0;
+  }
+  .rk-workspace .preferences-panel-account .account-delete-button {
+    width: 100%;
+    min-height: 44px;
+    border: 0;
+    border-radius: 16px;
+    background: var(--card);
+    box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace .preferences-page .todo-preference input,
+  .rk-workspace .preferences-page .todo-preference input::after {
+    transition: none;
+  }
+}
+.rk-workspace .account-avatar {
+  background: var(--primary);
+  background-image: none;
+  color: var(--primary-foreground);
+  box-shadow: none;
+}
+.rk-workspace .ds-current-pill {
+  background: var(--secondary);
+  color: var(--secondary-foreground);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.rk-workspace :is(input[type="checkbox"], input[type="radio"], input[type="range"]) { accent-color: var(--primary); }
+
+/* ---------- NexAgent composer: ink send, quiet when there is nothing to send ---------- */
+.na-stage .cli-app .na-message-box {
+  border-color: transparent;
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.na-stage .cli-app .na-message-box button.primary:disabled,
+.rk-workspace .composer .send:disabled {
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  box-shadow: none;
+  opacity: 1;
+}
+
+/* ---------- Sidebar toggle icon micro-motion ---------- */
+.rail-toggle-icon .rail-toggle-arrow {
+  transition: transform 180ms var(--ease-spring);
+}
+button:hover > .rail-toggle-icon[data-dir="collapse"] .rail-toggle-arrow {
+  transform: translateX(-1.3px);
+}
+button:hover > .rail-toggle-icon[data-dir="expand"] .rail-toggle-arrow {
+  transform: translateX(1.3px);
+}
+
+/* ---------- Collapsible 62px icon rail + zero-reflow hover-peek overlay ---------- */
+.app.rk-workspace {
+  position: relative;
+}
+.rk-workspace .rail-divider {
+  width: 28px;
+  height: 1px;
+  background: var(--border-strong);
+  margin: 2px auto 6px;
+  flex: none;
+}
+.rk-workspace .rail-peek-scrim {
+  display: none;
+}
+.rk-workspace .rail-session-groups {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px 0 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+}
+.rk-workspace .rail-session-groups::-webkit-scrollbar {
+  display: none;
+}
+.rk-workspace .rail-session-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+.rk-workspace .rail-session-btn {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 13px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out), transform 100ms var(--ease-out);
+}
+.rk-workspace .rail-session-btn:hover {
+  background: color-mix(in srgb, var(--card) 58%, transparent);
+}
+.rk-workspace .rail-session-btn:active {
+  transform: scale(0.95);
+}
+.rk-workspace .rail-session-btn.is-selected {
+  background: var(--card);
+  box-shadow: var(--shadow-raised);
+}
+.rk-workspace .rail-session-btn .na-engine {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.rk-workspace .rail-session-btn .na-engine[data-tone="offline"] {
+  opacity: 0.45;
+}
+.rk-workspace .rail-session-btn .rail-session-dot {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid var(--sidebar);
+  background: var(--muted-foreground);
+  pointer-events: none;
+}
+.rk-workspace .rail-session-btn.is-selected .rail-session-dot {
+  border-color: var(--card);
+}
+.rk-workspace .rail-session-btn .rail-session-dot[data-tone="running"] {
+  background: var(--success);
+}
+.rk-workspace .rail-session-btn .rail-session-dot[data-tone="waiting"] {
+  background: var(--warning);
+}
+.rk-workspace .rail-session-btn .rail-session-dot[data-tone="offline"] {
+  background: var(--muted-foreground);
+}
+
+@media (min-width: 721px) {
+  .app.rk-workspace[data-left="closed"],
+  .todo-app[data-left="closed"] {
+    --lw: 62px;
+  }
+  .app.rk-workspace[data-left="closed"]:not([data-sidebar-hidden="1"]) > main {
+    grid-column: 2;
+  }
+
+  /* Collapsed 62px icon rail */
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] {
+    width: var(--lw);
+    min-width: var(--lw);
+    padding: 0 9px 10px;
+    background: color-mix(in srgb, var(--sidebar) 96%, var(--foreground));
+    border-right: 1px solid var(--sidebar-border);
+    overflow: hidden;
+    transition: width 220ms var(--ease-spring), box-shadow 200ms var(--ease-out), background-color 180ms var(--ease-out);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-groups {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 0 8px;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-groups > section {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .assistant-contact-row {
+    width: auto;
+    display: flex;
+    justify-content: center;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    margin: 0;
+    border-radius: 13px;
+    justify-content: center;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item.is-selected::before {
+    display: none;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item[data-unread]::after {
+    top: 4px;
+    right: 4px;
+    width: 8px;
+    height: 8px;
+    border: 2px solid var(--sidebar);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .contact-item.is-selected[data-unread]::after {
+    border-color: var(--card);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .dock-add {
+    display: grid;
+    place-items: center;
+    width: 42px;
+    height: 40px;
+    flex: none;
+    margin: 6px auto 6px;
+    border: 0;
+    border-radius: 13px;
+    background: var(--secondary);
+    color: var(--foreground);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-rail-collapsed="1"] .dock-add:hover {
+    background: var(--accent);
+  }
+
+  /* Hover-peek floating overlay: keeps grid column 1 at 62px so main chat never shifts */
+  .app.rk-workspace[data-left="closed"] .rail-peek-scrim {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    background: rgba(20, 20, 18, 0.04);
+  }
+  .app.rk-workspace[data-dark="1"][data-left="closed"] .rail-peek-scrim {
+    background: rgba(0, 0, 0, 0.2);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] {
+    position: absolute;
+    top: var(--gap, 0px);
+    bottom: var(--gap, 0px);
+    left: var(--gap, 0px);
+    z-index: 35;
+    width: var(--lw-open, 286px);
+    max-width: min(var(--lw-open, 286px), calc(100vw - 80px));
+    padding: 0 12px 10px;
+    background: var(--sidebar);
+    border-right: 1px solid var(--border-strong);
+    border-radius: 0 16px 16px 0;
+    box-shadow: var(--shadow-float);
+    overflow: hidden;
+    animation: rail-peek-in 200ms var(--ease-spring) both;
+  }
+  @keyframes rail-peek-in {
+    from { width: var(--lw, 62px); box-shadow: none; }
+    to { width: var(--lw-open, 286px); box-shadow: var(--shadow-float); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] {
+      animation: none;
+    }
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-brand.side-switch {
+    flex-direction: row;
+    justify-content: space-between;
+    height: var(--workspace-title-height, 60px);
+    min-height: var(--workspace-title-height, 60px);
+    padding: 0 4px;
+    margin: 0;
+    gap: 6px;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .rail-toggle[data-peeking="1"] {
+    color: var(--brand-ink, var(--brand));
+    background: var(--wash);
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-groups {
+    display: block;
+    padding: 0 0 8px;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item {
+    width: 100%;
+    height: auto;
+    justify-content: flex-start;
+    padding: 9px 8px;
+    border-radius: 15px;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item-copy {
+    display: block;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item.is-selected::before,
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .contact-item[data-unread]::after {
+    display: none;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .dock-add {
+    display: none;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-account {
+    justify-content: flex-start;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-account-name {
+    flex: 1;
+    justify-content: flex-start;
+    padding: 6px 8px;
+  }
+  .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-account-copy {
+    display: grid;
+  }
+}

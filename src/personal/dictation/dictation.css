@@ -28,66 +28,129 @@
   transition: background-color 140ms ease, color 140ms ease;
 }
 
-.dictation-control .dictation-key:hover:not(:disabled),
+.dictation-control .dictation-key[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dictation-control .dictation-key:hover:not([aria-disabled="true"]) {
+  color: var(--foreground, var(--na-ink, currentColor));
+  background: var(--wash, var(--na-hover, rgba(26, 26, 23, 0.045)));
+}
+
 .dictation-control .dictation-key[aria-pressed="true"] {
   color: var(--na-accent, var(--brand, #3569e8));
   background: var(--na-soft, var(--brand-soft, rgba(53, 105, 232, 0.11)));
 }
 
-/* Mobile idle press-to-talk bar overlaid cleanly over the empty unfocused textarea */
-[data-dictation-field-bar="1"] {
-  position: relative;
-}
-
-[data-dictation-field-bar="1"] > textarea:not(:focus) {
-  touch-action: none;
-}
-
-[data-dictation-field-bar="1"] > textarea:not(:focus)::placeholder {
-  opacity: 0;
-}
-
-[data-dictation-field-bar="1"]:has(> textarea:focus) > .dictation-field-bar {
-  visibility: hidden;
-}
-
-.dictation-field-bar {
-  position: absolute;
-  z-index: 3;
-  display: flex;
+/* Hands-free tap-to-dictate inline status ("正在听") beside the composer actions */
+.dictation-listening-bar {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 6px;
-  margin: 0;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--na-muted, var(--muted-foreground, #6b7280));
-  font: inherit;
-  font-size: 15px;
-  text-align: left;
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-select: none;
+  gap: 4px;
+  flex: none;
 }
 
-.dictation-field-icon {
+.dictation-cancel-mini {
   display: inline-grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
   flex: none;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
   border-radius: 50%;
-  border: 1.5px solid currentColor;
-  opacity: 0.72;
+  color: var(--muted-foreground, var(--na-muted, #6b6a63));
+  background: var(--na-inset, var(--wash, rgba(26, 26, 23, 0.06)));
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
-.dictation-field-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.dictation-cancel-mini:hover {
+  color: var(--foreground, var(--na-ink, #1a1a17));
+  background: var(--na-selected, rgba(26, 26, 23, 0.1));
+}
+
+.dictation-listening-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--na-accent, var(--brand, #3569e8)) 28%, transparent);
+  border-radius: 999px;
+  background: var(--na-soft, rgba(53, 105, 232, 0.11));
+  color: var(--na-accent, var(--brand, #3569e8));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
   white-space: nowrap;
-  opacity: 0.82;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.dictation-listening-pill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--na-accent, var(--brand, #3569e8)) 16%, transparent);
+}
+
+.dictation-listening-pill:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.dictation-listening-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+  transform: scale(var(--dic-level, 1));
+  transition: transform 95ms ease-out;
+}
+
+.dictation-listening-dot[data-connecting="true"] {
+  animation: dictation-dot-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes dictation-dot-pulse {
+  from { opacity: 0.45; transform: scale(0.85); }
+  to { opacity: 1; transform: scale(1.18); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dictation-listening-dot,
+  .dictation-listening-dot[data-connecting="true"] {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+}
+
+/* Desktop composers use 32px squares beside the send key (composer.css, Tone §9.5). */
+.composer .dictation-control .dictation-key,
+.na-message-box .dictation-control .dictation-key {
+  border-radius: 10px;
+}
+@media (min-width: 721px) {
+  .composer .dictation-control .dictation-key,
+  .na-message-box .dictation-control .dictation-key {
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    min-height: 32px;
+  }
+}
+
+/* Keep touch press-to-talk armed on the empty unfocused textarea without hiding its placeholder */
+textarea[data-dictation-field-hold="1"]:not(:focus) {
+  touch-action: none;
 }
 
 /* Soft confirmation ring after text drops into draft (Edit zone) */
@@ -269,8 +332,7 @@
   resize: none;
   background: transparent;
   color: inherit;
-  caret-color: #18181b;
-  color-scheme: light;
+  caret-color: var(--dic-edit-ink);
   font: inherit;
   font-size: 18px;
   font-weight: 500;
@@ -365,11 +427,11 @@
   color: #fca5a5;
 }
 
-.dictation-cue[data-zone="edit"] {
-  color: rgba(255, 255, 255, 0.92);
+.dictation-cue[data-zone="send"] {
+  color: var(--dic-send);
 }
 
-/* Bottom arc dock + angled Cancel / Edit pills (no center pill) */
+/* Bottom arc dock + angled Cancel / Send pills (no center pill) */
 .dictation-dock-wrap {
   position: relative;
   flex: none;
@@ -415,8 +477,12 @@
   transform: rotate(-10deg) translateY(10px);
 }
 
-.dictation-zone-pill.is-edit {
+.dictation-zone-pill.is-send {
   transform: rotate(10deg) translateY(10px);
+}
+
+.dictation-zone-pill.is-send[data-disabled] {
+  opacity: 0.42;
 }
 
 .dictation-zone-pill.is-cancel[data-active] {
@@ -426,11 +492,11 @@
   box-shadow: 0 8px 24px rgba(242, 85, 85, 0.36);
 }
 
-.dictation-zone-pill.is-edit[data-active] {
-  background: var(--dic-edit);
-  color: var(--dic-edit-ink);
+.dictation-zone-pill.is-send[data-active] {
+  background: var(--dic-send);
+  color: var(--dic-send-ink);
   transform: rotate(10deg) translateY(4px) scale(1.08);
-  box-shadow: 0 8px 24px rgba(255, 255, 255, 0.22);
+  box-shadow: 0 8px 24px rgba(149, 236, 105, 0.24);
 }
 
 .dictation-arc {

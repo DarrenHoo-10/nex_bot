@@ -28,10 +28,10 @@
 .rk-workspace .preferences-page .model-entry-toggle { width: fit-content; padding: 0; background: transparent; border: 0; color: light-dark(#285cce, #91b3ff); }
 .rk-workspace .preferences-page .field .model-error { color: var(--destructive); }
 .rk-workspace .preferences-page .field { display: flex; flex-direction: column; gap: 9px; margin: 0 0 22px; font-size: 13px; font-weight: 500; color: var(--foreground); }
-.rk-workspace .preferences-page .field input, .rk-workspace .preferences-page .field select { width: 100%; min-width: 0; height: 42px; padding: 10px 12px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font-size: 13px; font-weight: 400; box-shadow: none; }
+.rk-workspace .preferences-page .field input, .rk-workspace .preferences-page .field select, .rk-workspace .preferences-page .field .nb-select-trigger { width: 100%; min-width: 0; height: 42px; padding: 10px 12px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font-size: 13px; font-weight: 400; box-shadow: none; }
 .rk-workspace .preferences-page .field small { color: var(--muted-foreground); font-size: 11px; font-weight: 400; line-height: 1.6; }
 .rk-workspace .preferences-page input::placeholder { color: var(--muted-foreground); opacity: .85; }
-.rk-workspace .preferences-page :is(button, input, select, summary):focus-visible { outline: 2px solid #5086ff; outline-offset: 3px; }
+.rk-workspace .preferences-page :is(button, summary):focus-visible { outline: 2px solid #5086ff; outline-offset: 3px; }
 .rk-workspace .preferences-page button { font-size: 12px; }
 .rk-workspace .preferences-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
 .rk-workspace .preferences-actions button, .rk-workspace .preferences-page .ds-account-actions button, .rk-workspace .preferences-page .ds-session-item button { min-height: 36px; padding: 8px 13px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); white-space: nowrap; }
@@ -48,6 +48,8 @@
 .preferences-facts > div { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 18px; padding: 9px 0; line-height: 1.7; }
 .preferences-facts dt { color: var(--muted-foreground); }
 .preferences-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.preferences-facts dd a { color: light-dark(#285cce, #91b3ff); text-decoration: none; }
+.preferences-facts dd a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .rk-workspace .preferences-account .ds-account-row { display: flex; align-items: center; gap: 13px; }
 .rk-workspace .preferences-account .account-avatar { width: 44px; height: 44px; flex-basis: 44px; }
 .rk-workspace .preferences-account .ds-account-meta { min-width: 0; flex: 1; }
@@ -115,6 +117,31 @@
 .rk-workspace .preferences-secret-input input { width: 100%; padding-right: 48px; }
 .rk-workspace .preferences-secret-input button { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; background: transparent; color: var(--muted-foreground); }
 .rk-workspace .preferences-secret-input button:hover { color: var(--foreground); background: var(--muted); }
+
+/* General settings grouped preference cards */
+.preferences-panel-general .pref-groups { display: flex; flex-direction: column; gap: 22px; padding-top: 22px; }
+.preferences-panel-general .pref-group { display: flex; flex-direction: column; gap: 8px; }
+.preferences-panel-general .pref-group-label { margin: 0; padding-left: 4px; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
+.preferences-panel-general .pref-card { border-radius: 14px; border: 1px solid var(--border, var(--input)); background: var(--card); overflow: hidden; }
+.preferences-panel-general .pref-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 58px; padding: 13px 16px; }
+.preferences-panel-general .pref-row + .pref-row { border-top: 1px solid var(--border, var(--input)); }
+.preferences-panel-general .pref-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.preferences-panel-general .pref-copy strong { font-size: 13.5px; font-weight: 550; color: var(--foreground); }
+.preferences-panel-general .pref-copy small { font-size: 12px; color: var(--muted-foreground); line-height: 1.45; }
+.preferences-panel-general .pref-row-right { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.preferences-panel-general .pref-mini-pets { display: inline-flex; align-items: flex-end; gap: 2px; transition: opacity 0.18s ease, filter 0.18s ease; }
+.preferences-panel-general .pref-mini-pets[data-off="true"] { opacity: 0.3; filter: grayscale(0.9); }
+.preferences-panel-general .pref-mini-pets img { width: 20px; height: 20px; object-fit: contain; display: block; }
+.preferences-panel-general .pref-row-todo .todo-preference { margin: 0; }
+.preferences-panel-general .pref-row-todo .todo-preference label { display: inline-flex; flex-direction: row-reverse; align-items: center; gap: 12px; font-size: 12.5px; color: var(--muted-foreground); cursor: pointer; }
+.preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"] { appearance: none; width: 38px; height: 22px; flex: 0 0 38px; margin: 0; padding: 0; border: 0; border-radius: 999px; background: var(--switch-track, #82858d); position: relative; cursor: pointer; transition: background-color 0.15s ease; }
+.preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"]::after { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.28); transition: transform 0.15s ease; }
+.preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"]:checked { background: var(--brand, #3569e8); }
+.preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"]:checked::after { transform: translateX(16px); }
+@media (max-width: 540px) {
+  .preferences-panel-general .pref-row-theme { flex-direction: column; align-items: stretch; gap: 10px; }
+  .preferences-panel-general .pref-mini-pets { display: none; }
+}
 
 .signed-in-devices { display: grid; }
 .signed-in-device { display: flex; align-items: center; gap: 16px; padding: 22px 0; border-bottom: 1px solid var(--input); }

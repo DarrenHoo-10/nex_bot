@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { changeFileAnnotation, filePreview } from "./file-preview.ts";
+import { changeFileAnnotation, filePreview, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { CoreStore } from "./store.ts";
 import { chatFileFormat, isChatFilePath } from "../../shared/chat-file-formats.ts";
 import { highlightFileSource } from "./file-syntax.ts";
@@ -36,6 +36,48 @@ it.each([
     expect(spans[i].start).toBeGreaterThanOrEqual(i ? spans[i - 1].end : 0);
     expect(spans[i].end).toBeLessThanOrEqual(code.length);
     expect(spans[i].end).toBeGreaterThan(spans[i].start);
+  }
+});
+
+it("separates original bytes from text previews and refuses paths outside the share", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "nex-file-viewer-"));
+  const store = new CoreStore(dir, randomBytes(32), "fixture-owner");
+  try {
+    const bot = store.createBot("Reader"), root = path.join(dir, "share"), outside = path.join(dir, "outside");
+    mkdirSync(root); mkdirSync(outside);
+    const pdf = Buffer.from("%PDF-1.7\0");
+    writeFileSync(path.join(root, "report.pdf"), pdf);
+    writeFileSync(path.join(outside, "hidden.txt"), "outside");
+    symlinkSync(outside, path.join(root, "link"), "junction");
+    expect(filePreview(store, root, "report.pdf", bot)).toMatchObject({ exists: true, fileKind: "pdf", canDownload: true, content: "" });
+    expect(sharedFileBytes(root, "report.pdf").bytes).toEqual(pdf);
+    for (const name of ["../outside/hidden.txt", "link/hidden.txt", path.join(outside, "hidden.txt")]) {
+      expect(filePreview(store, root, name, bot).exists).toBe(false);
+      expect(() => sharedFileBytes(root, name)).toThrow();
+      expect(() => sharedFileMedia(root, name)).toThrow();
+    }
+    writeFileSync(path.join(root, "long.md"), "中".repeat(24_000));
+    const old = filePreview(store, root, "long.md", bot);
+    if (!old.exists) throw new Error("Missing fixture");
+    const note = { botId: bot, path: "long.md", id: "old", revision: old.revision, start: 1, end: 2, body: "旧注释" };
+    changeFileAnnotation(store, root, note, false);
+    writeFileSync(path.join(root, "long.md"), "中".repeat(750_000));
+    const current = filePreview(store, root, "long.md", bot);
+    if (!current.exists) throw new Error("Missing fixture");
+    expect(current.annotations).toMatchObject([{ body: "旧注释" }]);
+    expect(changeFileAnnotation(store, root, { ...note, revision: current.revision }, true).annotations).toEqual([]);
+    expect(filePreview(store, root, "long.md", bot)).toMatchObject({ fileKind: "markdown", truncated: true, canDownload: true });
+    // Media can stream from disk. The raw byte reader and ordinary files still have the 8 MB cap.
+    const large = Buffer.alloc(8 * 1024 * 1024 + 1);
+    writeFileSync(path.join(root, "large.mp3"), large);
+    expect(filePreview(store, root, "large.mp3", bot)).toMatchObject({ fileKind: "audio", canDownload: true });
+    expect(sharedFileMedia(root, "large.mp3")).toMatchObject({ kind: "audio", name: "large.mp3", size: large.length });
+    expect(() => sharedFileBytes(root, "large.mp3")).toThrow("8 MB");
+    writeFileSync(path.join(root, "large.pdf"), large);
+    expect(filePreview(store, root, "large.pdf", bot)).toMatchObject({ fileKind: "pdf", canDownload: false });
+    expect(() => sharedFileBytes(root, "large.pdf")).toThrow("8 MB");
+  } finally {
+    store.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
 

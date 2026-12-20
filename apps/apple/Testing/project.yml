@@ -25,20 +25,27 @@ targetTemplates:
       - path: ../Shared/StaticHTMLMessage.swift
       - path: ../Shared/HTMLPreviewMessage.swift
       - path: ../Shared/AgentAvatar.swift
-      - path: ../Shared/QAvatarBody.swift
+      - path: ../Shared/UserAvatar.swift
+      - path: ../Shared/ChatAnimatedImage.swift
+      - path: ../Shared/PlushAvatarBody.swift
       - path: ../../../public/companions
         type: folder
         buildPhase: resources
-      - path: ../../../src/personal/avatars/character-sprites.json
-        buildPhase: resources
-      - path: ../Shared/GraphicAvatarBody.swift
       - path: ../Shared/RoleAvatarOptions.swift
       - path: ../Shared/Theme.swift
+      - path: ../Shared/LucideIcons.swift
+      - path: ../Shared/AppAppearance.swift
+      - path: ../Shared/AppFonts.swift
       - path: ../Shared/Glass.swift
+      - path: ../Shared/MessageComposerAppearance.swift
+      - path: ../Shared/PastedTextCards.swift
+      - path: ../Shared/TranscriptFollow.swift
       - path: ../Shared/DictationButton.swift
       - path: ../Shared/DictationMicrophone.swift
       - path: ../Shared/DictationOverlay.swift
       - path: ../Shared/ChatMarkdownBlocks.swift
+      - path: ../Shared/ChatAnimatedImage.swift
+      - path: ../Shared/CodeBlockView.swift
       - path: ../Shared/MarkdownText.swift
       - path: ../Shared/ToolStepDetailView.swift
       - path: ../Shared/RoutineOccurrenceDetailView.swift
@@ -46,26 +53,44 @@ targetTemplates:
       - path: ../Shared/DailyTodoPanel.swift
       - path: ../Shared/TodosView.swift
       - path: ../Shared/JobViews.swift
+      - path: ../Shared/NexBotPlanCard.swift
       - path: ../Shared/ConversationActionButtonStyle.swift
       - path: ../Shared/WorkspaceSurface.swift
       - path: ../Shared/AgentTimelineView.swift
       - path: ../Shared/AgentSessionsView.swift
+      - path: ../Shared/AgentAttentionViews.swift
+      - path: ../Shared/AgentTaskBoardView.swift
+      - path: ../Shared/AgentSessionPeek.swift
+      - path: ../Shared/AgentPinnedSessions.swift
       - path: ../Shared/AgentSessionDetail.swift
+      - path: ../Shared/AgentAnnotatedMessage.swift
+      - path: ../Shared/FailureNotice.swift
       - path: ../Shared/SessionFindBar.swift
       - path: ../Shared/SecretViews.swift
       - path: ../Shared/AgentMessageTimeline.swift
       - path: ../Shared/AgentTeamViews.swift
       - path: ../Shared/AgentWorkbenchInspector.swift
+      - path: ../Shared/CliAccountViews.swift
       - path: ../Shared/ChatSkillPicker.swift
       - path: ../Shared/AgentImages.swift
+      - path: ../Shared/ImageClipboard.swift
       - path: ../Shared/VideoMediaSupport.swift
       - path: ../Shared/FinanceTopicsView.swift
+      - path: ../Shared/InspectorGroupChatsView.swift
+      - path: ../Shared/ComputerPreviewEntryBar.swift
+      - path: ../Shared/ComputerPreviewPointer.swift
       - path: ../Shared/MessageSelection.swift
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift
       - path: ../Shared/AgentStatsView.swift
+      - path: ../Shared/AgentInsightCardsView.swift
+      - path: ../Shared/AgentStatsChart.swift
+      - path: ../Shared/AgentTokenCalendarView.swift
       - path: ../Shared/AgentComposerTelemetry.swift
+      - path: ../Shared/AgentFileViewer.swift
+      - path: ../Shared/AgentQueuedMessage.swift
       - path: ../Shared/ComposerContextControl.swift
+      - path: ../Shared/MessageComposerAppearance.swift
       - path: ../Shared/AgentNotifier.swift
       - path: ../Shared/CliTerminalView.swift
       - path: ../Shared/CliTerminalPrefs.swift
@@ -101,6 +126,8 @@ targets:
     sources:
       - path: ../NexBotMac/ApprovalCard.swift
       - path: ../NexBotMac/ChatModelMenu.swift
+      - path: ../NexBotMac/ComputerPreviewMacModel.swift
+      - path: ../NexBotMac/ComputerPreviewMacViewer.swift
       - path: ../NexBotMac/FormParts.swift
       - path: ../NexBotMac/ModelPicker.swift
       - path: ../NexBotMac/ViewSupport.swift
@@ -110,7 +137,15 @@ targets:
     sources:
       - path: ../NexBotiOS/ApprovalCard.swift
       - path: ../NexBotiOS/ChatModelSheet.swift
+      - path: ../NexBotiOS/FormParts.swift
+      - path: ../NexBotiOS/Navigation.swift
+      - path: ../NexBotiOS/ParitySupport.swift
+      - path: ../NexBotiOS/PhoneTaskList.swift
+      - path: ../Shared/PlushTabIcon.swift
       - path: ../NexBotiOS/Support.swift
+      - path: ../NexBotiOS/ComputerPreviewModel.swift
+      - path: ../NexBotiOS/ComputerPreviewViewer.swift
+      - path: ../NexBotiOS/ToneSupport.swift
     settings:
       base:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -123,6 +158,9 @@ targets:
   RenderiOSTests:
     templates: [tests]
     platform: iOS
+    sources:
+      - path: ../Activity/NexActivityAttributes.swift
+      - path: ComputerPreviewRenderingTests.swift
     dependencies:
       - target: RenderiOS
 schemes:

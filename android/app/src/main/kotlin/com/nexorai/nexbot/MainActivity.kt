@@ -14,6 +14,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.nexorai.nexbot.notifications.NotificationNotifier
+import com.nexorai.nexbot.sync.Repository
+import com.nexorai.nexbot.ui.CLI_SESSION_KEY_PATTERN
 import com.nexorai.nexbot.ui.NexBotRoot
 import kotlinx.coroutines.launch
 
@@ -67,9 +69,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        val botId = intent?.getStringExtra(NotificationNotifier.EXTRA_BOT) ?: return
+        if (intent == null) return
+        val kind = intent.getStringExtra(NotificationNotifier.EXTRA_TARGET_KIND)
+        val botId = intent.getStringExtra(NotificationNotifier.EXTRA_BOT)
+        val cliKey = intent.getStringExtra(NotificationNotifier.EXTRA_CLI_SESSION)
+        val accountDigest = intent.getStringExtra(NotificationNotifier.EXTRA_ACCOUNT_DIGEST)
+        intent.removeExtra(NotificationNotifier.EXTRA_TARGET_KIND)
         intent.removeExtra(NotificationNotifier.EXTRA_BOT)
-        repository.openBotWhenReady(botId)
+        intent.removeExtra(NotificationNotifier.EXTRA_CLI_SESSION)
+        intent.removeExtra(NotificationNotifier.EXTRA_ACCOUNT_DIGEST)
+        if (kind != null && accountDigest.isNullOrBlank()) return
+        val target = when {
+            kind == NotificationNotifier.TARGET_CLI && cliKey != null && CLI_SESSION_KEY_PATTERN.matches(cliKey) ->
+                Repository.NotificationTarget.CliSession(cliKey)
+            (kind == null || kind == NotificationNotifier.TARGET_BOT) && !botId.isNullOrBlank() ->
+                Repository.NotificationTarget.Bot(botId)
+            else -> return
+        }
+        repository.openNotificationTarget(target, expectedAccountDigest = accountDigest)
     }
 
     private fun askForNotifications() {

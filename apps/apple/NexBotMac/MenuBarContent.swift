@@ -26,9 +26,15 @@ struct MenuBarContent: View {
             Text(approvals.isEmpty ? "没有待批准的操作" : "待批准 \(approvals.count) 项")
             ForEach(approvals) { approval in
                 Button("\(workspace.bot(approval.botID)?.name ?? "Agent") · \(approval.title)") {
-                    ui.todosVisible = false
-                    ui.agentsVisible = false
-                    workspace.select(approval.botID)
+                    if approval.isExternalGroup, let rootID = approval.rootConversationID {
+                        let targetBotID = approval.rootBotID
+                        ui.openTopic(botID: targetBotID, topicID: rootID)
+                        workspace.select(targetBotID)
+                    } else {
+                        ui.closeTopic(botID: approval.botID)
+                        ui.page = .conversation
+                        workspace.select(approval.botID)
+                    }
                     show()
                 }
             }
@@ -41,6 +47,13 @@ struct MenuBarContent: View {
             Text("未连接")
         }
         Divider()
+        if model.workspace != nil {
+            let float = FloatingPanelController.shared
+            Button(float.isOpen ? "关闭悬浮窗" : "显示悬浮球") {
+                if float.isOpen { float.close() }
+                else { float.open(key: nil, hideMain: false) }
+            }
+        }
         Button("打开 NexBot") { show() }
         Button("退出 NexBot") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }

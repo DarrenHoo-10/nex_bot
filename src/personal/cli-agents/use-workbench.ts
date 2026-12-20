@@ -1,39 +1,147 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
-import type { CliDeviceView, CliSessionView } from "../../../shared/cli-agents";
-import { cliErrorText, fetchSnapshot, fetchTeams, parseWorkbenchRows, type CliWorkbenchSession } from "./api";
+import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, markSeen, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
-import { dropMissingTranscripts, forgetTranscript } from "./transcript-cache";
+import { localCacheScope } from "../local-content-cache";
+import { dropMissingTranscripts, flushDirectoryCache, flushQueuedDirectoryCache, forgetTranscript, persistDirectory, readDirectory, recordSessionActivity, updateProtectedSessions } from "./transcript-cache";
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
+import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
 
 const BACKGROUND_GRACE_MS = 120_000;
 
+/** Main and floating windows acknowledge the same turn only while it is visible and focused. */
+export function useSeen(view: CliAttentionView | undefined) {
+  const seen = useRef(new Set<string>());
+  const key = view?.key, since = view?.since, phase = view?.phase, pendingResult = view?.pendingResult;
+  useEffect(() => {
+    if (!key || since === undefined || (!pendingResult && !isUnreadResult(phase) && phase !== "error")) return;
+    const result = JSON.stringify([key, since]);
+    const read = () => {
+      if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
+      seen.current.add(result);
+      void markSeen({ key }).catch(() => { seen.current.delete(result); });
+    };
+    read();
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [key, since, phase, pendingResult]);
+}
+
 /** One directory per authenticated workspace. Only the visible pane watches a device transcript. */
-export function useWorkbench(stream: CliStream, active: boolean) {
+export function useWorkbench(stream: CliStream, active: boolean, keepAlive = false) {
   const [devices, setDevices] = useState<CliDeviceView[]>([]);
   const [sessions, setSessions] = useState<CliSessionView[]>([]);
+  const [attention, setAttention] = useState<AttentionSnapshot>();
   const [tree, setTree] = useState<CliWorkbenchSession[]>([]);
   const [runs, updateRuns] = useState<CliTeamRunView[]>([]);
+  const [paused, setPaused] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [serverLoaded, setServerLoaded] = useState(false);
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const changing = useRef(new Set<CliSessionKey>());
+  const pauseInFlight = useRef(false);
+  const [pendingRemoval, setPendingRemoval] = useState<ReadonlySet<CliSessionKey>>(() => new Set());
   const [status, setStatus] = useState(stream.status);
   const requests = useCliRequests(stream);
   const mergeRequests = requests.merge;
   const currentRead = useRef<AbortController | null>(null);
   // List, tree, teams and cards are pushed separately. A late HTTP answer may fill in
   // sections that haven't arrived, but must not undo a newer push in any other section.
-  const versions = useRef({ list: 0, tree: 0, teams: 0, requests: 0 });
+  const versions = useRef({ list: 0, tree: 0, teams: 0, requests: 0, pause: 0 });
   const setRuns = useCallback((change: SetStateAction<CliTeamRunView[]>) => {
     versions.current.teams++;
     updateRuns(change);
   }, []);
   const teams = useCliTeams(runs, setRuns);
 
-  // A deletion during a disconnect arrives as an omission in the next snapshot, not a delta.
+  // Hydrate directory preview from durable cache before the first server snapshot arrives.
   useEffect(() => {
-    if (loaded && !error) dropMissingTranscripts(stream, sessions);
-  }, [loaded, error, stream, sessions]);
+    const scope = localCacheScope();
+    if (!scope || versions.current.list > 0) return;
+    let cancelled = false;
+    void readDirectory(scope).then((cached) => {
+      if (cancelled || !cached || versions.current.list > 0) return;
+      recordSessionActivity(cached.sessions);
+      updateProtectedSessions(scope, cached.sessions);
+      setDevices(cached.devices);
+      setSessions(cached.sessions);
+    });
+    return () => { cancelled = true; };
+  }, [stream]);
+
+  // A deletion during a disconnect arrives as an omission in the next snapshot, not a delta.
+  const directorySaveRef = useRef<{
+    dirty: boolean;
+    scope?: string;
+    devices: CliDeviceView[];
+    sessions: CliSessionView[];
+    timer: ReturnType<typeof setTimeout> | null;
+  }>({ dirty: false, devices: [], sessions: [], timer: null });
+
+  const flushPendingDirectory = useCallback((urgent: boolean) => {
+    const state = directorySaveRef.current;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    if (!state.scope) return;
+    if (!state.dirty) {
+      // Even after the 3s timer handed off to the idle queue, pagehide/hide should promote any still-queued cli-dir entry.
+      if (urgent) flushQueuedDirectoryCache(state.scope);
+      return;
+    }
+    state.dirty = false;
+    if (urgent) flushDirectoryCache(state.scope, state.devices, state.sessions);
+    else persistDirectory(state.scope, state.devices, state.sessions);
+  }, []);
+
+  useEffect(() => {
+    recordSessionActivity(sessions);
+    const scope = localCacheScope();
+    updateProtectedSessions(scope, sessions);
+    if (!serverLoaded) return;
+    if (!error) dropMissingTranscripts(stream, sessions);
+    const state = directorySaveRef.current;
+    if (state.dirty && state.scope && state.scope !== scope) {
+      flushPendingDirectory(true);
+    }
+    if (!scope) return;
+    state.dirty = true;
+    state.scope = scope;
+    state.devices = devices;
+    state.sessions = sessions;
+    // Fixed 3s throttle window so periodic 2s list updates do not starve persistence forever.
+    if (state.timer === null) {
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        if (!state.dirty || !state.scope) return;
+        state.dirty = false;
+        persistDirectory(state.scope, state.devices, state.sessions);
+      }, 3000);
+    }
+  }, [serverLoaded, error, stream, devices, sessions, flushPendingDirectory]);
+
+  useEffect(() => {
+    const onPageHide = () => flushPendingDirectory(true);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flushPendingDirectory(true);
+    };
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      flushPendingDirectory(true);
+    };
+  }, [flushPendingDirectory]);
 
   const reload = useCallback(async () => {
     currentRead.current?.abort();
@@ -46,12 +154,15 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       if (controller.signal.aborted) return;
       const now = versions.current;
       if (before.list === now.list) {
+        versions.current.list++;
         setDevices(snapshot.devices);
         setSessions(snapshot.sessions);
       }
       if (before.requests === now.requests) mergeRequests(snapshot.requests ?? []);
       if (before.tree === now.tree) setTree(snapshot.workbench ?? []);
+      if (before.pause === now.pause && typeof snapshot.paused === "boolean") setPaused(snapshot.paused);
       setLoaded(true);
+      setServerLoaded(true);
       if (before.teams === now.teams) {
         // A missing field, unlike an empty array, identifies an older Core.
         const teams = snapshot.teams ?? await fetchTeams(undefined, controller.signal).catch(() => null);
@@ -66,9 +177,70 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     }
   }, [mergeRequests]);
 
+  // A pending removal is only a directory filter. Snapshots and deltas must still update
+  // the underlying sessions, and a rejected deletion must not evict a cached transcript.
+  const removeFromDirectory = useCallback(async (action: "archive" | "delete", key: CliSessionKey, ref: WorkbenchRef, title: string) => {
+    const pending = changing.current;
+    const workers = teams.index.workerKeysByLead.get(key) ?? [];
+    const keys = [key, ...workers];
+    if (keys.some(k => pending.has(k))) {
+      setActionError(`「${title}」有会话操作正在处理`);
+      return false;
+    }
+    for (const k of keys) pending.add(k);
+    setPendingRemoval(new Set(pending));
+    try {
+      // The local team index can be stale. Only remove cached transcripts
+      // for keys confirmed by Core, falling back to the lead on older Cores.
+      const removed = new Set([key]);
+      if (action === "archive") await archiveWorkbenchSession(ref, true);
+      else {
+        const result = await deleteWorkbenchSession(ref);
+        for (const deleted of result.deletedKeys ?? []) removed.add(deleted);
+      }
+      if (pending !== changing.current) return false;
+      versions.current.list++;
+      if (action === "delete") {
+        for (const deleted of removed) forgetTranscript(stream, deleted);
+        setSessions(rows => rows.filter(row => !removed.has(row.key)));
+      } else {
+        setSessions(rows => rows.map(row => row.key === key ? { ...row, archived: true } : row));
+      }
+      return removed;
+    } catch (cause) {
+      if (pending === changing.current) setActionError(`${action === "archive" ? "归档" : "删除"}「${title}」：${cliErrorText(cause)}`);
+      return false;
+    } finally {
+      if (pending === changing.current) {
+        for (const k of keys) pending.delete(k);
+        setPendingRemoval(new Set(pending));
+        void reload();
+      }
+    }
+  }, [reload, stream, teams.index]);
+
+  const togglePause = useCallback(async (next: boolean) => {
+    if (pauseInFlight.current) return;
+    pauseInFlight.current = true;
+    setPauseBusy(true);
+    setActionError("");
+    try {
+      const result = await setAutomationPause(next);
+      versions.current.pause++;
+      setPaused(result.paused);
+    } catch (cause) {
+      setActionError(cliErrorText(cause, next ? "全部暂停失败" : "恢复失败"));
+    } finally {
+      pauseInFlight.current = false;
+      setPauseBusy(false);
+    }
+  }, []);
+
   useEffect(() => {
+    setAttention(undefined);
     const off = stream.on((event) => {
       if (event.type === "status") {
+        if (event.status !== "open") setAttention(undefined);
         setStatus(event.status === "closed" && event.code === undefined ? "idle" : event.status);
         if (event.code === CLOSE_UNAUTHORIZED) window.dispatchEvent(new Event("nex-session-expired"));
         return;
@@ -76,12 +248,19 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       if (event.type !== "message") return;
       const message = event.message;
       const revision = versions.current;
-      if (message.type === "list") {
+      if (message.type === "attention") {
+        setAttention({
+          byKey: new Map(message.sessions.map(view => [view.key, view])),
+          needsYou: message.needsYou,
+          unread: message.unread,
+        });
+      } else if (message.type === "list") {
         revision.list++;
         revision.requests++;
         setDevices(message.devices);
         setSessions(message.sessions);
         setLoaded(true);
+        setServerLoaded(true);
         setError("");
       } else if (message.type === "list.delta") {
         revision.list++;
@@ -102,13 +281,25 @@ export function useWorkbench(stream: CliStream, active: boolean) {
         const { runs, run } = message;
         if (runs) setRuns(runs);
         else if (run) setRuns((current) => mergeRun(current, run));
+      } else if (message.type === "summary") {
+        if (typeof message.paused === "boolean") {
+          revision.pause++;
+          setPaused(message.paused);
+        }
+      } else if (message.type === "cli.accounts") {
+        setDevices((current) => current.map((device) => (
+          device.id === message.deviceId ? { ...device, accounts: message.accounts } : device
+        )));
       } else if (message.type === "requests" || message.type === "request.resolved") {
         revision.requests++;
       }
     });
     const release = stream.subscribeList();
+    setPendingRemoval(new Set());
+    setActionError("");
     void reload();
     return () => {
+      changing.current = new Set();
       currentRead.current?.abort();
       off();
       release();
@@ -116,8 +307,9 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     };
   }, [stream, reload, setRuns]);
 
+  const online = active || keepAlive;
   useEffect(() => {
-    if (!active) {
+    if (!online) {
       const timer = setTimeout(() => stream.stop(), BACKGROUND_GRACE_MS);
       return () => clearTimeout(timer);
     }
@@ -140,7 +332,8 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       window.removeEventListener("focus", wake);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [active, stream, reload]);
+  }, [online, stream, reload]);
 
-  return { devices, sessions, setSessions, tree, teams, requests, loaded, error, setError, status, reload };
+  return { devices, sessions, setSessions, attention, tree, teams, requests, paused, pauseBusy, togglePause, loaded, serverLoaded, error, setError, status, reload,
+    pendingRemoval, removeFromDirectory, actionError, setActionError };
 }

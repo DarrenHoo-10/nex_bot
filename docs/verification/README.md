@@ -1,5 +1,28 @@
 # Verifying OpenMausBot
 
+- [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
+
+- [0.9.103 全量四端发布验收：移动端主会话通知与灵动岛、跨设备独立会话与多端优化（2026-12-20）](release-09103-20261220.md)
+- [0.9.102 全量四端发布验收：AI 下一步提示、大附件加密直传、被动翻译与跨端修复（2026-12-19）](release-09102-20261219.md)
+- [0.9.101 全量四端发布验收：Android 流畅度专项优化、WebView 崩溃恢复与 Codex 投递修复（2026-12-19）](release-09101-20261219.md)
+- [0.9.100 全量四端发布验收：悬浮窗贴边吸入与全屏联动、设备管理弹窗与侧栏优化（2026-12-19）](release-09100-20261219.md)
+- [0.9.99 热修发布验收：修复 Web / Windows / Android 启动 TDZ 崩溃（2026-12-18）](release-0999-20261218.md)
+- [协作分工与派发配置、记忆变更详情、后台任务归档与 0.9.98 全量四端发布验收（2026-12-18）](release-0998-20261218.md)
+- [NexAgent 按设备多账号切换（一期）与 0.9.97 发布验收（Core / Web / Windows / Android · 2026-12-18）](release-0997-20261218.md)
+- [底部 Tab 稳定、暖纸米白、账号/密钥页优化与 0.9.96 全量四端发布验收（2026-12-18）](release-0996-20261218.md)
+- [电脑实时预览、待办多选、排队/会话优化与 0.9.95 发布验收（Core / Windows / Mac / iPhone · 2026-12-17）](release-0995-20261217.md)
+- [Tone 界面改版、统一记忆与 0.9.94 四端发布验收（2026-12-17）](tone-ui-0994-release-20261217.md)
+- [Web 组件 Tone 风格改版第一轮 · Core / Web 部署（2026-12-16）](tone-ui-web-20261216.md)
+- [Mac 与 iPhone 0.2.86 预览版发布验收（2026-12-14）](apple-0286-release-20261214.md)
+- [图片预览交互优化、「我的」去顶标题与 0.9.93 发布验收（Core / Windows / Android · 2026-12-14）](lightbox-me-header-0993-release-20261214.md)
+- [三 Tab 主导航、NexAgent 审批独立弹窗与 0.9.92 四端发布验收（2026-12-13）](three-tab-modal-0992-release-20261213.md)
+- [NexAgent 消息修订、命令选择与 Hooks 审核 · 0.9.91 四端发布（2026-12-13）](nexagent-message-hooks-0991-release-20261213.md)
+- [今日用量统计、异步缓存与知识库 · 0.9.90 四端发布（2026-12-13）](stats-cache-0990-release-20261213.md)
+- [官网左上角 NexBot 矢量字样 · Core / Web 部署（2026-12-13）](homepage-wordmark-20261213.md)
+- [官网标语改为 Vibe Coding Anywhere · Core / Web 部署（2026-12-13）](homepage-tagline-anywhere-20261213.md)
+- [官网 NexBot 磨砂深蓝底与产品切换防跳动 · Core / Web 部署（2026-12-13）](homepage-blue-matte-20261213.md)
+- [官网群组讨论与多 Agent 协作演示 · Core / Web 部署（2026-12-12）](homepage-showcase-20261212.md)
+- [官网双助手动效 · Core / Web 部署（2026-12-12）](homepage-hero-motion-20261212.md)
 - [官网 3D 首页与登录弹窗 · Core / Web 部署（2026-12-12）](homepage-3d-20261212.md)
 - [NexBot 与 NexAgent 官网首页 · Core / Web 部署（2026-12-12）](homepage-dual-web-20261212.md)
 - [NexAgent 全引擎思考动效、实时命令流光、NexBot 蓝精灵与真 CLI 分支 · 0.9.89 四端发布记录（2026-12-12）](nexagent-motion-fork-0989-release-20261212.md)
@@ -25,6 +48,7 @@
 - [删除助手后重连被锁 · 0.9.75 四端与生产 Core 发布记录（2026-12-01）](deleted-assistant-reconnect-0975-release-20261201.md)
 - [Codex 中断后续发与运行中引导 · 0.9.74 四端与生产 Core 发布记录（2026-12-01）](codex-delivery-0974-release-20261201.md)
 
+- [手机与网页实时查看 bot 操作 Mac：开发隔离验证记录（2026-12-16～17）](computer-preview-ios-dev-20261216.md)
 - [NexBot 密钥功能（M0–M8）：开发隔离验证记录（2026-11-30）](nexbot-secrets-dev-20261130.md)
 
 - [NexAgent 项目管理/飞书回复/额度优先权/翻译打标与编辑重发 · 0.9.72 四端与生产 Core 发布记录（2026-11-30）](nexagent-0972-release-20261130.md)
@@ -292,8 +316,28 @@ Use only mapped, tested commands:
 
 The OpenMausBot renderer and its `control-omb ui` commands have been retired.
 The linked OpenMausBot renderer checks are historical verification records.
-For NexBot web development use `pnpm dev`. Use `pnpm build` followed by
-`pnpm preview` to exercise the built renderer with disposable Core data.
+For NexBot web development use `pnpm dev`. For style iteration, run
+`pnpm dev:ui` and open [Bot](http://127.0.0.1:5199/preview) or
+[Agent](http://127.0.0.1:5199/preview/agent) on the same machine. Both use
+Vite hot updates. The Bot conversations use a temporary Core and fake model.
+Agent sessions and collaboration are simulated in memory. The links select a
+local demo account. Keep the server on loopback and use `Ctrl+C` to stop it.
+This preview does not verify real device actions or production session data.
+
+To review on a phone or another computer, run `pnpm dev:remote`. It starts the
+same preview behind an access gate and a Cloudflare quick tunnel, then prints
+temporary HTTPS links for Bot and Agent. Requests without the cookie from those
+links get 401. Every run creates a new address and key, so share only the
+current link. Quick tunnels buffer Server-Sent Events, so the gate relays the
+app's event stream over a WebSocket. A new address can take a few minutes to
+resolve. A quick tunnel's edge can be far away: from mainland China it was San
+Jose, at 1–2 s per request. Relay mode avoids that. Pass `--host=<site>
+--ssh=<user@server>` and an HTTPS site on a nearby server proxies to
+`127.0.0.1:18599`. An SSH reverse tunnel from this machine connects that port
+to the gate and reconnects behind the same link.
+
+Use `pnpm build` followed by `pnpm preview` to exercise the built renderer with
+disposable Core data during release preparation.
 
 The [MCP sign-in fixture](mcp-sign-in.md) checks remote sign-in, callback URL
 paste-back, MCP tools and logout cancellation through the real settings panel

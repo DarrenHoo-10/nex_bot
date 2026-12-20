@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { ChatFiles, withoutAttachmentReference } from "../chat-files.ts";
 import { hash, id, now, text, type CoreStore, type Row } from "../store.ts";
@@ -18,6 +18,8 @@ export interface FeishuStickerView {
 }
 
 const MAX_STICKER_BYTES = 10 * 1024 * 1024;
+export const MAX_STICKER_COUNT = 200;
+export const MAX_STICKER_TOTAL_BYTES = 100 * 1024 * 1024;
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
 function extForMime(mime: string) {
@@ -241,32 +243,55 @@ export class FeishuStickerStore {
       return { sticker: this.toView(duplicate), created: false };
     }
 
+    const existingCount = Number(this.store.get("SELECT COUNT(*) AS n FROM feishu_stickers")?.n ?? 0);
+    if (existingCount >= MAX_STICKER_COUNT) {
+      throw new Error(`表情包数量已达上限（最多 ${MAX_STICKER_COUNT} 个）`);
+    }
+    if (image) {
+      let totalBytes = 0;
+      for (const row of this.store.all("SELECT local_path FROM feishu_stickers WHERE local_path IS NOT NULL")) {
+        const full = this.resolveLocalPath(row.local_path);
+        if (!full) continue;
+        try { totalBytes += statSync(full).size; } catch { /* ignore vanished file */ }
+      }
+      if (totalBytes + image.bytes.length > MAX_STICKER_TOTAL_BYTES) {
+        throw new Error("表情包总容量已达上限（最多 100 MB）");
+      }
+    }
+
     const stickerId = id();
     const ts = now();
     let localRel: string | null = null;
+    let writtenPath: string | undefined;
     if (image) {
       localRel = `${stickerId}.${extForMime(image.mime)}`;
-      writeFileSync(path.join(this.dir(), localRel), image.bytes);
+      writtenPath = path.join(this.dir(), localRel);
+      writeFileSync(writtenPath, image.bytes);
     }
-    this.store.transaction(() => {
-      this.store.insert("feishu_stickers", {
-        id: stickerId,
-        name,
-        tags_json: JSON.stringify(tags),
-        usage_hint: usageHint,
-        source_kind: sourceKind,
-        local_path: localRel,
-        mime: image?.mime ?? "image/png",
-        content_hash: contentHash,
-        use_count: 0,
-        last_used_at: null,
-        created_at: ts,
-        updated_at: ts,
+    try {
+      this.store.transaction(() => {
+        this.store.insert("feishu_stickers", {
+          id: stickerId,
+          name,
+          tags_json: JSON.stringify(tags),
+          usage_hint: usageHint,
+          source_kind: sourceKind,
+          local_path: localRel,
+          mime: image?.mime ?? "image/png",
+          content_hash: contentHash,
+          use_count: 0,
+          last_used_at: null,
+          created_at: ts,
+          updated_at: ts,
+        });
+        if (input.appId && (input.stickerFileKey || input.imageKey)) {
+          this.setKey(stickerId, input.appId, { stickerFileKey: input.stickerFileKey, imageKey: input.imageKey });
+        }
       });
-      if (input.appId && (input.stickerFileKey || input.imageKey)) {
-        this.setKey(stickerId, input.appId, { stickerFileKey: input.stickerFileKey, imageKey: input.imageKey });
-      }
-    });
+    } catch (error) {
+      if (writtenPath) rmSync(writtenPath, { force: true });
+      throw error;
+    }
     return { sticker: this.get(stickerId)!, created: true };
   }
 

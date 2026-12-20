@@ -69,6 +69,20 @@ final class SecretRevealProtector {
 // MARK: - Shared Helpers
 
 private enum SecretFormatting {
+    static func jsonString(fields: [SecretField], values: [String: String]) -> String {
+        var dict: [String: String] = [:]
+        for field in fields {
+            dict[field.key] = values[field.key] ?? ""
+        }
+        for (key, value) in values where dict[key] == nil {
+            dict[key] = value
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+              let text = String(data: data, encoding: .utf8)
+        else { return "{}" }
+        return text
+    }
+
     static func countdown(_ seconds: Int) -> String {
         let clamped = max(0, seconds)
         return String(format: "%d:%02d", clamped / 60, clamped % 60)
@@ -160,6 +174,7 @@ struct SecretCardPanel: View {
     let client: CoreClient
     var compact: Bool = false
     var autoReveal: Bool = false
+    var inSheet: Bool = false
     var onChanged: (() -> Void)? = nil
     var onBurned: (() -> Void)? = nil
 
@@ -173,6 +188,7 @@ struct SecretCardPanel: View {
                 client: client,
                 compact: compact,
                 autoReveal: autoReveal,
+                inSheet: inSheet,
                 onChanged: onChanged,
                 onBurned: onBurned
             )
@@ -241,11 +257,11 @@ struct SecretFillCardView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.brand)
             Text(card.scene)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(Theme.font(12.5, weight: .semibold))
                 .foregroundStyle(Theme.foreground)
                 .lineLimit(1)
             Text("· \(label)")
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 12)
@@ -261,11 +277,11 @@ struct SecretFillCardView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                 Text(card.scene)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                 if card.update {
                     Text("更新")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(Theme.font(10.5, weight: .medium))
                         .foregroundStyle(Theme.brandInk)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -282,7 +298,7 @@ struct SecretFillCardView: View {
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.danger)
             }
 
@@ -318,10 +334,10 @@ struct SecretFillCardView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 3) {
                 Text(field.label)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Theme.font(12, weight: .medium))
                     .foregroundStyle(Theme.foreground)
                 if field.required == true && !card.update {
-                    Text("*").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.danger)
+                    Text("*").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.danger)
                 }
             }
 
@@ -366,7 +382,7 @@ struct SecretFillCardView: View {
             case .text, .email, .url:
                 TextField(placeholder, text: binding)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -380,7 +396,7 @@ struct SecretFillCardView: View {
 
             if let fieldError = fieldErrors[field.key] {
                 Text(fieldError)
-                    .font(.system(size: 11))
+                    .font(Theme.font(11))
                     .foregroundStyle(Theme.danger)
             }
         }
@@ -469,6 +485,7 @@ struct SecretRevealCardView: View {
     let client: CoreClient
     var compact: Bool = false
     var autoReveal: Bool = false
+    var inSheet: Bool = false
     var onChanged: (() -> Void)? = nil
     var onBurned: (() -> Void)? = nil
 
@@ -488,11 +505,14 @@ struct SecretRevealCardView: View {
     @State private var revealGuard = SecretRevealGuard()
     @State private var isMounted = true
 
+    private static let copyAllJSONKey = "__all_json__"
+
     init(
         card: SecretCardView,
         client: CoreClient,
         compact: Bool = false,
         autoReveal: Bool = false,
+        inSheet: Bool = false,
         onChanged: (() -> Void)? = nil,
         onBurned: (() -> Void)? = nil
     ) {
@@ -500,6 +520,7 @@ struct SecretRevealCardView: View {
         self.client = client
         self.compact = compact
         self.autoReveal = autoReveal
+        self.inSheet = inSheet
         self.onChanged = onChanged
         self.onBurned = onBurned
         _status = State(initialValue: card.status)
@@ -590,11 +611,11 @@ struct SecretRevealCardView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.brand)
             Text(card.scene)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(Theme.font(12.5, weight: .semibold))
                 .foregroundStyle(Theme.foreground)
                 .lineLimit(1)
             Text("· \(label)")
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 12)
@@ -610,7 +631,7 @@ struct SecretRevealCardView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                 Text(card.scene)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                 Spacer(minLength: 4)
             }
@@ -618,13 +639,13 @@ struct SecretRevealCardView: View {
             let labels = card.form.fields.map(\.label).joined(separator: " · ")
             if !labels.isEmpty {
                 Text(labels)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.muted)
             }
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.danger)
             }
 
@@ -634,25 +655,36 @@ struct SecretRevealCardView: View {
                 }
                 .buttonStyle(ConversationActionButtonStyle(tone: .dark, size: .compact))
                 .disabled(loading)
+                if inSheet {
+                    Button("关闭") { burn() }
+                        .buttonStyle(ConversationActionButtonStyle(tone: .light, size: .compact))
+                }
                 if loading { ProgressView().controlSize(.small) }
             }
         }
-        .padding(compact ? 12 : 14)
+        .padding(inSheet ? 0 : (compact ? 12 : 14))
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.borderStrong))
+        .background(inSheet ? Color.clear : Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            if !inSheet {
+                RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.borderStrong)
+            }
+        }
     }
 
     private func openCard(_ state: RevealedState) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        let copiedAll = copiedKey == Self.copyAllJSONKey
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
                 Image(systemName: "key.fill")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Theme.brand)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 30, height: 30)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 Text(card.scene)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(inSheet ? 15.5 : 13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Spacer(minLength: 4)
                 Text(SecretFormatting.countdown(remainingSeconds))
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -660,51 +692,98 @@ struct SecretRevealCardView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Theme.approvalSoft, in: Capsule())
-                Button("隐藏") { burn() }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.muted)
-                    .buttonStyle(.plain)
+                if !inSheet {
+                    Button("隐藏") { burn() }
+                        .font(Theme.font(12, weight: .medium))
+                        .foregroundStyle(Theme.muted)
+                        .buttonStyle(.plain)
+                }
             }
 
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(card.form.fields) { field in
                     let val = state.values[field.key] ?? ""
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(field.label)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.muted)
-                            .frame(minWidth: 64, alignment: .leading)
+                    let showKey = !field.key.isEmpty && field.key != field.label
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(field.label)
+                                .font(Theme.font(12, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                            if showKey {
+                                Text(field.key)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Theme.muted.opacity(0.75))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            if !val.isEmpty {
+                                Button { copy(key: field.key, value: val) } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: copiedKey == field.key ? "checkmark" : "doc.on.doc")
+                                            .font(.system(size: 10.5))
+                                        Text(copiedKey == field.key ? "已复制" : "复制")
+                                            .font(Theme.font(11.5, weight: .medium))
+                                    }
+                                    .foregroundStyle(copiedKey == field.key ? Theme.success : Theme.foreground)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Theme.card, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                         Text(val.isEmpty ? "（空）" : val)
                             .font(.system(size: 12.5, design: .monospaced))
                             .foregroundStyle(Theme.foreground)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if !val.isEmpty {
-                            Button { copy(key: field.key, value: val) } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: copiedKey == field.key ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 10.5))
-                                    Text(copiedKey == field.key ? "已复制" : "复制")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(copiedKey == field.key ? Theme.success : Theme.brandInk)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Theme.secondary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    let json = SecretFormatting.jsonString(fields: card.form.fields, values: state.values)
+                    copy(key: Self.copyAllJSONKey, value: json)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: copiedAll ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 12, weight: .medium))
+                        Text(copiedAll ? "已复制 JSON" : "复制 JSON")
+                            .font(Theme.font(13, weight: .medium))
+                    }
+                    .foregroundStyle(copiedAll ? Theme.onDone : Theme.primaryForeground)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .background(copiedAll ? Theme.success : Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if inSheet {
+                    Button { burn() } label: {
+                        Text("关闭")
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.foreground)
+                            .padding(.horizontal, 18)
+                            .frame(minHeight: 38)
+                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
-        .padding(compact ? 12 : 14)
+        .padding(inSheet ? 0 : (compact ? 12 : 14))
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.approval.opacity(0.6)))
+        .background(inSheet ? Color.clear : Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            if !inSheet {
+                RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.approval.opacity(0.6))
+            }
+        }
     }
 
     private var isAppForeground: Bool {
@@ -831,7 +910,11 @@ struct SecretsManagementView: View {
     @State private var showDeleted = false
     @State private var expandedID: String?
     @State private var eventsByID: [String: [SecretEventView]] = [:]
-    @State private var revealCards: [String: SecretCardView] = [:]
+    @State private var revealedCard: SecretCardView?
+    @State private var revealingID: String?
+    @State private var copyingID: String?
+    @State private var copiedID: String?
+    @State private var copyFeedbackTask: Task<Void, Never>?
     @State private var editingItem: SecretItemSummary?
     @State private var pendingDelete: SecretItemSummary?
     @State private var searchTask: Task<Void, Never>?
@@ -840,7 +923,7 @@ struct SecretsManagementView: View {
         VStack(alignment: .leading, spacing: 16) {
             #if os(macOS)
             VStack(alignment: .leading, spacing: 8) {
-                Text("密钥").font(.system(size: 20, weight: .bold))
+                Text("密钥").font(Theme.font(20, weight: .semibold))
                 Rectangle().fill(Theme.border).frame(height: 1).padding(.top, 8)
             }
             #endif
@@ -852,7 +935,7 @@ struct SecretsManagementView: View {
                         .foregroundStyle(Theme.muted)
                     TextField("搜索场景或字段", text: $query)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -872,13 +955,13 @@ struct SecretsManagementView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
 
                 Text("\(items.count) 条")
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.muted)
             }
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.danger)
             }
 
@@ -886,15 +969,20 @@ struct SecretsManagementView: View {
                 ProgressView().controlSize(.small)
             } else if items.isEmpty {
                 Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无密钥" : "无匹配结果")
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     .foregroundStyle(Theme.muted)
                     .padding(.vertical, 8)
             } else {
-                VStack(spacing: 10) {
-                    ForEach(items) { item in
+                VStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 {
+                            Divider().overlay(Theme.hairline).padding(.horizontal, 14)
+                        }
                         secretItemRow(item)
                     }
                 }
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.5))
             }
 
             if !deleted.isEmpty {
@@ -904,7 +992,7 @@ struct SecretsManagementView: View {
                             Image(systemName: showDeleted ? "chevron.down" : "chevron.right")
                                 .font(.system(size: 10, weight: .semibold))
                             Text("最近删除（\(deleted.count)）")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(Theme.font(12.5, weight: .medium))
                         }
                         .foregroundStyle(Theme.muted)
                     }
@@ -916,15 +1004,15 @@ struct SecretsManagementView: View {
                                 HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.scene)
-                                            .font(.system(size: 13, weight: .medium))
+                                            .font(Theme.font(13, weight: .medium))
                                             .foregroundStyle(Theme.foreground)
                                         Text(item.form.fields.map(\.label).joined(separator: " · "))
-                                            .font(.system(size: 11.5))
+                                            .font(Theme.font(11.5))
                                             .foregroundStyle(Theme.muted)
                                     }
                                     Spacer(minLength: 8)
                                     Button("恢复") { restore(item) }
-                                        .font(.system(size: 12, weight: .medium))
+                                        .font(Theme.font(12, weight: .medium))
                                         .foregroundStyle(Theme.brandInk)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 5)
@@ -944,7 +1032,13 @@ struct SecretsManagementView: View {
         .onChange(of: active, initial: true) { _, isActive in
             if isActive {
                 Task { await load(query) }
+            } else {
+                revealedCard = nil
             }
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            revealedCard = nil
         }
         .onChange(of: query) { _, newValue in
             guard active else { return }
@@ -954,6 +1048,26 @@ struct SecretsManagementView: View {
                 guard !Task.isCancelled else { return }
                 await load(newValue)
             }
+        }
+        .sheet(item: $revealedCard) { card in
+            ScrollView {
+                SecretRevealCardView(
+                    card: card,
+                    client: workspace.client,
+                    compact: false,
+                    autoReveal: true,
+                    inSheet: true,
+                    onBurned: { revealedCard = nil }
+                )
+                .padding(20)
+            }
+            .background(Theme.card)
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            #else
+            .frame(minWidth: 420, idealWidth: 460, minHeight: 280)
+            #endif
         }
         .sheet(item: $editingItem) { item in
             SecretEditSheet(item: item, workspace: workspace) {
@@ -981,55 +1095,61 @@ struct SecretsManagementView: View {
 
     private func secretItemRow(_ item: SecretItemSummary) -> some View {
         let isExpanded = expandedID == item.id
+        let isCopied = copiedID == item.id
+        let timeLabel = item.lastUsedAt != nil
+            ? "最近使用 \(SecretFormatting.relative(item.lastUsedAt))"
+            : "更新于 \(SecretFormatting.relative(item.updatedAt))"
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                Button { toggleDetail(item) } label: {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Theme.muted)
-                            .padding(.top, 4)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.scene)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(Theme.foreground)
-                            HStack(spacing: 6) {
-                                Text(item.form.fields.map(\.label).joined(separator: " · "))
-                                Text("·")
-                                Text(SecretFormatting.relative(item.lastUsedAt))
-                            }
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Theme.muted)
+            Button { toggleDetail(item) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "key")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 36, height: 36)
+                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.scene)
+                            .font(Theme.font(14.5, weight: .semibold))
+                            .foregroundStyle(Theme.foreground)
                             .lineLimit(2)
-                        }
+                        Text(timeLabel)
+                            .font(Theme.font(12).monospacedDigit())
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.muted.opacity(0.65))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 }
-                .buttonStyle(.plain)
-
-                HStack(spacing: 6) {
-                    smallActionButton("查看", symbol: "eye") { reveal(item) }
-                    smallActionButton("编辑", symbol: "pencil") { editingItem = item }
-                    smallActionButton("删除", symbol: "trash", danger: true) { pendingDelete = item }
-                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            if let card = revealCards[item.id] {
-                SecretCardPanel(
-                    card: card,
-                    client: workspace.client,
-                    compact: true,
-                    autoReveal: true,
-                    onBurned: { revealCards.removeValue(forKey: item.id) }
-                )
+            HStack(spacing: 6) {
+                smallActionButton(revealingID == item.id ? "读取中…" : "查看", symbol: "eye") {
+                    reveal(item)
+                }
+                .disabled(revealingID == item.id)
+                smallActionButton(
+                    isCopied ? "已复制" : (copyingID == item.id ? "复制中…" : "复制"),
+                    symbol: isCopied ? "checkmark" : "doc.on.doc",
+                    success: isCopied
+                ) {
+                    copyAllJSON(item)
+                }
+                .disabled(copyingID == item.id)
+                smallActionButton("编辑", symbol: "pencil") { editingItem = item }
+                Spacer(minLength: 4)
+                smallActionButton("删除", symbol: "trash", danger: true) { pendingDelete = item }
             }
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     let events = eventsByID[item.id] ?? []
                     if events.isEmpty {
-                        Text("暂无使用记录").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                        Text("暂无使用记录").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
                     } else {
                         ForEach(events) { ev in
                             HStack(spacing: 8) {
@@ -1037,10 +1157,10 @@ struct SecretsManagementView: View {
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(Theme.muted)
                                 Text(SecretFormatting.actionLabel(ev.action))
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(Theme.font(11.5, weight: .medium))
                                     .foregroundStyle(Theme.foreground)
                                 Text(SecretFormatting.actorLabel(ev.actor))
-                                    .font(.system(size: 11.5))
+                                    .font(Theme.font(11.5))
                                     .foregroundStyle(Theme.muted)
                                 if let sink = ev.sink, !sink.isEmpty {
                                     Text(sink)
@@ -1053,25 +1173,23 @@ struct SecretsManagementView: View {
                     }
                 }
                 .padding(.top, 4)
-                .padding(.leading, 16)
             }
         }
-        .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
-    private func smallActionButton(_ title: String, symbol: String, danger: Bool = false, action: @escaping () -> Void) -> some View {
+    private func smallActionButton(_ title: String, symbol: String, danger: Bool = false, success: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: symbol).font(.system(size: 11))
-                Text(title).font(.system(size: 11.5, weight: .medium))
+                Text(title).font(Theme.font(12, weight: .medium))
             }
-            .foregroundStyle(danger ? Theme.danger : Theme.foreground)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+            .foregroundStyle(danger ? Theme.danger : (success ? Theme.success : Theme.foreground))
+            .padding(.horizontal, 11)
+            .frame(minHeight: 30)
+            .background(danger ? Theme.danger.opacity(0.10) : Theme.secondary, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -1090,11 +1208,39 @@ struct SecretsManagementView: View {
     }
 
     private func reveal(_ item: SecretItemSummary) {
+        guard revealingID == nil else { return }
         errorMessage = nil
+        revealingID = item.id
         Task {
+            defer { revealingID = nil }
             do {
                 let ticket = try await workspace.createRevealTicket(id: item.id)
-                revealCards[item.id] = ticket.card
+                revealedCard = ticket.card
+            } catch {
+                errorMessage = CoreError.wrap(error).message
+            }
+        }
+    }
+
+    private func copyAllJSON(_ item: SecretItemSummary) {
+        guard copyingID == nil else { return }
+        errorMessage = nil
+        copyingID = item.id
+        Task {
+            defer { copyingID = nil }
+            do {
+                let ticket = try await workspace.createRevealTicket(id: item.id)
+                let result = try await workspace.client.revealSecretRequest(requestId: ticket.requestId)
+                let json = SecretFormatting.jsonString(fields: result.form.fields, values: result.values)
+                SecretPasteboard.copySensitive(json)
+                copiedID = item.id
+                copyFeedbackTask?.cancel()
+                copyFeedbackTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(1800))
+                    if !Task.isCancelled && copiedID == item.id {
+                        copiedID = nil
+                    }
+                }
             } catch {
                 errorMessage = CoreError.wrap(error).message
             }
@@ -1122,7 +1268,7 @@ struct SecretsManagementView: View {
         Task {
             do {
                 _ = try await workspace.deleteSecret(id: item.id, expectedVersion: item.version)
-                revealCards.removeValue(forKey: item.id)
+                if revealedCard?.itemId == item.id { revealedCard = nil }
                 if expandedID == item.id { expandedID = nil }
                 await load(query)
             } catch {
@@ -1173,21 +1319,21 @@ private struct SecretEditSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("场景").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                        Text("场景").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                         TextField("场景名称", text: $scene)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 13.5))
+                            .font(Theme.font(13.5))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                             .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
 
                     HStack {
-                        Text("字段").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                        Text("字段").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                         Spacer()
                         Button { addField() } label: {
                             Label("添加字段", systemImage: "plus")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                         }
                         .disabled(saving || fields.count >= SecretForm.maxFields)
                     }
@@ -1200,7 +1346,7 @@ private struct SecretEditSheet: View {
                                     set: { fields[index].label = $0 }
                                 ))
                                 .textFieldStyle(.plain)
-                                .font(.system(size: 13))
+                                .font(Theme.font(13))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 6)
                                 .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -1302,7 +1448,7 @@ private struct SecretEditSheet: View {
 
                     if let errorMessage, !errorMessage.isEmpty {
                         Text(errorMessage)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.danger)
                     }
                 }

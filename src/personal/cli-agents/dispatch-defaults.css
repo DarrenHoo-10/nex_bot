@@ -1,0 +1,340 @@
+/* Bot-initiated NexAgent dispatch defaults v2 (compact entry row + modal). */
+.dd-global {
+  padding: 18px 0;
+  border-bottom: 1px solid var(--border);
+}
+.rk-workspace .dd-entry-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--secondary);
+  color: var(--foreground);
+  text-align: left;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.rk-workspace .dd-entry-row:hover {
+  background: var(--card);
+  border-color: var(--border-strong);
+}
+.dd-entry-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.dd-entry-icon {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--na-soft, var(--brand-soft));
+  color: var(--na-accent, var(--brand));
+}
+.dd-entry-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dd-entry-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.dd-entry-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.dd-entry-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-fb-tag {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--trough, var(--card));
+  color: var(--secondary-foreground);
+  font-size: 10.5px;
+}
+.dd-entry-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.rk-workspace .dd-entry-row:hover .dd-entry-action {
+  color: var(--foreground);
+}
+
+/* Bot right-hand inspector */
+.dd-bot {
+  display: flex;
+  flex-direction: column;
+}
+.dd-mode-seg {
+  width: 100%;
+}
+.dd-inherit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+.dd-inherit-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.dd-inherit-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--foreground);
+}
+.dd-inherit-summary.is-empty {
+  color: var(--muted-foreground);
+}
+.dd-inherit-summary > span,
+.dd-inherit-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-inherit-sub {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.dd-jump {
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--na-accent, var(--brand));
+}
+
+/* Detail modal / sheet */
+.dd-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(17, 17, 16, 0.42);
+  backdrop-filter: blur(4px);
+}
+.dd-modal {
+  width: 100%;
+  max-width: 520px;
+  max-height: min(88dvh, 720px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
+  overflow: visible;
+}
+.dd-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 15px 18px 13px;
+  border-bottom: 1px solid var(--border);
+}
+.dd-modal-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.dd-modal-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dd-modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.dd-sec-box {
+  padding: 13px 14px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dd-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dd-sec-title {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.dd-sec-hint {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+.dd-sec-sub {
+  display: block;
+  margin-top: 1px;
+}
+.dd-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dd-field {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.dd-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.dd-harness-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dd-harness-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+  color: var(--secondary-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.dd-harness-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+.dd-harness-btn[aria-checked="true"] {
+  border-color: var(--foreground);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.dd-missing-tag {
+  font-size: 10px;
+  color: #b45309;
+}
+.dd-model-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dd-model-trigger {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12.5px;
+  justify-content: space-between;
+}
+.dd-effort-seg {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--trough, var(--card));
+}
+.dd-effort-seg > button {
+  flex: 1 0 auto;
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dd-effort-seg > button[aria-checked="true"] {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.dd-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+}
+.dd-done-btn {
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 9px;
+  border: 0;
+  background: var(--foreground);
+  color: var(--background);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+@media (max-width: 560px) {
+  .dd-modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .dd-modal {
+    max-width: 100%;
+    max-height: 90dvh;
+    border-radius: 20px 20px 0 0;
+  }
+}

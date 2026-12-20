@@ -85,6 +85,7 @@ describe("CliFiles", () => {
 
   it("downloads raw bytes that never run as a page", async () => {
     const { service } = setup({ "d:\\repo\\icon.svg": "<svg onload='x()'/>" });
+    expect(await service.view("login", KEY, "icon.svg")).toMatchObject({ kind: "image", content: "<svg onload='x()'/>", format: "SVG" });
     const raw = await service.raw("login", KEY, "icon.svg", false);
     expect(raw.status).toBe(200);
     expect(raw.headers["Content-Security-Policy"]).toMatch(/^sandbox;/);

@@ -18,6 +18,28 @@ CREATE TABLE IF NOT EXISTS terminals (address TEXT PRIMARY KEY, engine TEXT NOT 
 CREATE TABLE IF NOT EXISTS ops (op_id TEXT PRIMARY KEY, op TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('running','succeeded','failed')),
   result_json TEXT, created_at INTEGER NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS client_messages (ref TEXT NOT NULL, client_message_id TEXT NOT NULL,
+  text TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (ref, client_message_id)) STRICT;
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  engine TEXT NOT NULL CHECK (engine IN ('claude','codex','agy','zcode')),
+  name TEXT NOT NULL,
+  built_in INTEGER NOT NULL DEFAULT 0 CHECK (built_in IN (0,1)),
+  is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0,1)),
+  shared_home INTEGER NOT NULL DEFAULT 0 CHECK (shared_home IN (0,1)),
+  main_dir TEXT NOT NULL DEFAULT '',
+  config_dir TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS accounts_engine_name ON accounts(engine, lower(name));
+CREATE UNIQUE INDEX IF NOT EXISTS accounts_engine_default ON accounts(engine) WHERE is_default = 1;
+CREATE TABLE IF NOT EXISTS session_accounts (
+  ref TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
 `;
 
 export interface ScanFileRow {
@@ -35,9 +57,25 @@ export interface TerminalRow {
   engine: string;
   nativeId: string;
   cwd: string;
+  accountId: string | null;
+  instance?: string;
+  effort?: string;
   createdAt: number;
   endedAt: number | null;
   exitCode: number | null;
+}
+
+export interface StoredAccountRow {
+  id: string;
+  engine: "claude" | "codex" | "agy" | "zcode";
+  name: string;
+  builtIn: boolean;
+  isDefault: boolean;
+  sharedHome: boolean;
+  mainDir: string;
+  configDir: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 /** What a finished operation answered; stored and replayed as is. */
@@ -57,6 +95,7 @@ type Row = Record<string, unknown>;
 
 export class CliLocalStore {
   private readonly db: DatabaseSync;
+  private readonly sessionAccounts = new Map<string, string>();
   private closed = false;
 
   /** `file` is the database path, or ":memory:". */
@@ -65,10 +104,23 @@ export class CliLocalStore {
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;");
     this.db.exec(SCHEMA);
+    const termCols = this.db.prepare("PRAGMA table_info(terminals)").all() as Row[];
+    for (const column of ["account_id", "instance", "effort"]) {
+      if (!termCols.some(c => c.name === column)) this.db.exec(`ALTER TABLE terminals ADD COLUMN ${column} TEXT`);
+    }
     // A row still `running` at open belongs to a process that no longer exists.
     const fail = JSON.stringify({ ok: false, error: { code: "unknown", message: "the device restarted during the operation" } });
     this.db.prepare("UPDATE ops SET status='failed', result_json=? WHERE status='running'").run(fail);
     this.pruneOps();
+    for (const row of this.db.prepare("SELECT ref, account_id FROM session_accounts").all() as Row[]) {
+      if (typeof row.ref === "string" && typeof row.account_id === "string") {
+        this.sessionAccounts.set(row.ref, row.account_id);
+      }
+    }
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   close(): void {
@@ -103,6 +155,7 @@ export class CliLocalStore {
   }
 
   finishOp(opId: string, reply: StoredReply): void {
+    if (this.closed) return;
     this.db.prepare("UPDATE ops SET status=?, result_json=? WHERE op_id=?").run(reply.ok ? "succeeded" : "failed", JSON.stringify(reply), opId);
   }
 
@@ -112,7 +165,27 @@ export class CliLocalStore {
   }
 
   pruneOps(): number {
-    return Number(this.db.prepare("DELETE FROM ops WHERE created_at<?").run(this.clock() - OPS_RETENTION_MS).changes);
+    const cutoff = this.clock() - OPS_RETENTION_MS;
+    const removed = Number(this.db.prepare("DELETE FROM ops WHERE created_at<?").run(cutoff).changes);
+    this.db.prepare("DELETE FROM client_messages WHERE created_at<?").run(cutoff);
+    return removed;
+  }
+
+  /** A Core outbox entry can be replayed with a new op id after a lost reply.
+   * Keep the accepted result keyed by the durable client message id so a retry
+   * never pastes the same prompt into Codex twice. */
+  clientMessage(ref: string, clientMessageId: string): StoredReply | null {
+    const row = this.db.prepare("SELECT result_json FROM client_messages WHERE ref=? AND client_message_id=?").get(ref, clientMessageId) as Row | undefined;
+    if (!row) return null;
+    try { return JSON.parse(String(row.result_json)) as StoredReply; }
+    catch { return { ok: false, error: { code: "unknown" } }; }
+  }
+
+  rememberClientMessage(ref: string, clientMessageId: string, text: string, reply: StoredReply): void {
+    this.db.prepare(
+      `INSERT INTO client_messages(ref, client_message_id, text, result_json, created_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(ref, client_message_id) DO NOTHING`,
+    ).run(ref, clientMessageId, text, JSON.stringify(reply), this.clock());
   }
 
   opCount(): number {
@@ -121,13 +194,153 @@ export class CliLocalStore {
 
   // -- terminals ------------------------------------------------------------
 
-  upsertTerminal(row: { address: string; engine: string; nativeId: string; cwd: string; createdAt?: number }): void {
+  upsertTerminal(row: { address: string; engine: string; nativeId: string; cwd: string; accountId?: string | null; createdAt?: number; instance?: string; effort?: string }): void {
     this.db
       .prepare(
-        `INSERT INTO terminals(address, engine, native_id, cwd, created_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(address) DO UPDATE SET engine=excluded.engine, native_id=excluded.native_id, cwd=excluded.cwd, ended_at=NULL, exit_code=NULL`,
+        `INSERT INTO terminals(address, engine, native_id, cwd, account_id, created_at, instance, effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(address) DO UPDATE SET engine=excluded.engine, native_id=excluded.native_id, cwd=excluded.cwd,
+           instance=excluded.instance, effort=excluded.effort, account_id=COALESCE(excluded.account_id, terminals.account_id), ended_at=NULL, exit_code=NULL`,
       )
-      .run(row.address, row.engine, row.nativeId, row.cwd, row.createdAt ?? this.clock());
+      .run(row.address, row.engine, row.nativeId, row.cwd, row.accountId ?? null, row.createdAt ?? this.clock(), row.instance ?? null, row.effort ?? null);
+  }
+
+  setTerminalEffort(address: string, instance: string, effort: string | undefined): void {
+    this.db.prepare("UPDATE terminals SET effort=? WHERE address=? AND instance=? AND ended_at IS NULL").run(effort ?? null, address, instance);
+  }
+
+  // -- session_accounts -----------------------------------------------------
+
+  setSessionAccount(ref: string, accountId: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO session_accounts(ref, account_id, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(ref) DO UPDATE SET account_id=excluded.account_id, updated_at=excluded.updated_at`,
+      )
+      .run(ref, accountId, this.clock());
+    this.sessionAccounts.set(ref, accountId);
+  }
+
+  getSessionAccount(ref: string): string | null {
+    return this.sessionAccounts.get(ref) ?? null;
+  }
+
+  // -- accounts -------------------------------------------------------------
+
+  listAccounts(): StoredAccountRow[] {
+    return (this.db.prepare("SELECT * FROM accounts ORDER BY engine, built_in DESC, created_at, id").all() as Row[]).map(toAccount);
+  }
+
+  getAccount(id: string): StoredAccountRow | null {
+    const row = this.db.prepare("SELECT * FROM accounts WHERE id=?").get(id) as Row | undefined;
+    return row ? toAccount(row) : null;
+  }
+
+  upsertAccount(row: {
+    id: string;
+    engine: StoredAccountRow["engine"];
+    name: string;
+    builtIn?: boolean;
+    isDefault?: boolean;
+    sharedHome?: boolean;
+    mainDir?: string;
+    configDir?: string;
+  }): StoredAccountRow {
+    const at = this.clock();
+    const existing = this.getAccount(row.id);
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE accounts SET name=?, shared_home=?, main_dir=?, config_dir=?, updated_at=? WHERE id=?`,
+        )
+        .run(
+          row.name,
+          existing.builtIn ? (existing.sharedHome ? 1 : 0) : (row.sharedHome ? 1 : 0),
+          existing.builtIn ? existing.mainDir : (row.mainDir ?? ""),
+          existing.builtIn ? existing.configDir : (row.configDir ?? ""),
+          at,
+          row.id,
+        );
+    } else {
+      const hasDefault = Boolean(
+        this.db.prepare("SELECT 1 FROM accounts WHERE engine=? AND is_default=1").get(row.engine),
+      );
+      const isDef = row.isDefault ?? !hasDefault;
+      if (isDef) {
+        this.db.prepare("UPDATE accounts SET is_default=0 WHERE engine=? AND is_default=1").run(row.engine);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO accounts(id, engine, name, built_in, is_default, shared_home, main_dir, config_dir, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          row.id,
+          row.engine,
+          row.name,
+          row.builtIn ? 1 : 0,
+          isDef ? 1 : 0,
+          row.sharedHome ? 1 : 0,
+          row.mainDir ?? "",
+          row.configDir ?? "",
+          at,
+          at,
+        );
+    }
+    return this.getAccount(row.id)!;
+  }
+
+  ensureBuiltInAccount(engine: StoredAccountRow["engine"], id: string, sharedHome: boolean): void {
+    const hasRow = this.db.prepare("SELECT 1 FROM accounts WHERE id=?").get(id);
+    if (hasRow) return;
+    const hasDefault = Boolean(
+      this.db.prepare("SELECT 1 FROM accounts WHERE engine=? AND is_default=1").get(engine),
+    );
+    const at = this.clock();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO accounts(id, engine, name, built_in, is_default, shared_home, main_dir, config_dir, created_at, updated_at)
+         VALUES (?, ?, '默认', 1, ?, ?, '', '', ?, ?)`,
+      )
+      .run(id, engine, hasDefault ? 0 : 1, sharedHome ? 1 : 0, at, at);
+  }
+
+  setDefaultAccount(id: string): boolean {
+    const row = this.getAccount(id);
+    if (!row) return false;
+    const at = this.clock();
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("UPDATE accounts SET is_default=0, updated_at=? WHERE engine=? AND is_default=1").run(at, row.engine);
+      this.db.prepare("UPDATE accounts SET is_default=1, updated_at=? WHERE id=?").run(at, id);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  removeAccount(id: string): StoredAccountRow | null {
+    const row = this.getAccount(id);
+    if (!row || row.builtIn) return null;
+    const at = this.clock();
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM accounts WHERE id=?").run(id);
+      if (row.isDefault) {
+        const fallback = this.db
+          .prepare("SELECT id FROM accounts WHERE engine=? ORDER BY built_in DESC, created_at LIMIT 1")
+          .get(row.engine) as Row | undefined;
+        if (fallback) {
+          this.db.prepare("UPDATE accounts SET is_default=1, updated_at=? WHERE id=?").run(at, String(fallback.id));
+        }
+      }
+      this.db.exec("COMMIT");
+      return row;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** A Codex terminal learns its session id once the rollout shows up. */
@@ -203,8 +416,26 @@ function toTerminal(row: Row): TerminalRow {
     engine: String(row.engine),
     nativeId: String(row.native_id),
     cwd: String(row.cwd),
+    accountId: row.account_id === null || row.account_id === undefined ? null : String(row.account_id),
+    ...(typeof row.instance === "string" ? { instance: row.instance } : {}),
+    ...(typeof row.effort === "string" ? { effort: row.effort } : {}),
     createdAt: Number(row.created_at),
     endedAt: row.ended_at === null || row.ended_at === undefined ? null : Number(row.ended_at),
     exitCode: row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
+  };
+}
+
+function toAccount(row: Row): StoredAccountRow {
+  return {
+    id: String(row.id),
+    engine: String(row.engine) as StoredAccountRow["engine"],
+    name: String(row.name),
+    builtIn: Number(row.built_in) === 1,
+    isDefault: Number(row.is_default) === 1,
+    sharedHome: Number(row.shared_home) === 1,
+    mainDir: String(row.main_dir ?? ""),
+    configDir: String(row.config_dir ?? ""),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
   };
 }

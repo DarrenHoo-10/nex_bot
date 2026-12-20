@@ -36,7 +36,7 @@
 .model-menu.na-model-menu .na-provider-list { padding-top: 2px; }
 
 .model-menu.na-model-menu .model-menu-search { margin: 0 4px 6px; padding: 0 9px; height: 32px; border: 1px solid var(--mm-line); border-radius: 9px; background: var(--mm-hover); color: var(--mm-muted); }
-.model-menu.na-model-menu .model-menu-search:focus-within { border-color: var(--mm-accent); background: var(--mm-paper); box-shadow: 0 0 0 3px color-mix(in srgb, var(--mm-accent) 14%, transparent); }
+.model-menu.na-model-menu .model-menu-search:focus-within { background: var(--mm-paper); }
 .model-menu.na-model-menu .model-menu-search input,
 .model-menu.na-model-menu .model-menu-search input:focus { height: 100%; border: 0; outline: 0; box-shadow: none; background: transparent; color: var(--mm-ink); font-size: 13px; }
 

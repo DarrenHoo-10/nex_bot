@@ -1,16 +1,22 @@
 import { createHash } from "node:crypto";
 import {
-  CLI_LIMITS, CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, SUMMARY_MAX,
+  CLI_LIMITS, CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, TURN_PREVIEW_MAX,
   isCliCommandRecord, isCliCompactNotice, isInterruptRecord, normalizeCliTaskItem, truncateUtf8,
   type CliItem, type CliTurnInfo,
 } from "../../shared/cli-agents.ts";
 import { fileName, parseFileRef } from "../../shared/cli-files.ts";
+import { collectTurnPlan } from "../../shared/cli-session-activity.ts";
 
 export interface ProjectedTurn {
   /** The native anchor, not a timestamp or a position in a rolling page. */
   turnId: string;
   items: CliItem[];
   details: CliItem[];
+}
+
+export interface ProjectConversationOptions {
+  /** Stream worded `thinking` items alongside replies while a turn runs (default true). */
+  streamThinking?: boolean;
 }
 
 export interface ConversationPageOptions {
@@ -49,7 +55,7 @@ function activityLabel(tool: Extract<CliItem, { kind: "tool" }>): string {
   return "正在调用工具";
 }
 
-function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
+function projectTurn(raw: readonly CliItem[], active: boolean, streamThinking = true): ProjectedTurn {
   const first = raw[0], last = raw[raw.length - 1];
   const turnId = first.id;
   const items: CliItem[] = [], details: CliItem[] = [];
@@ -62,26 +68,63 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
   const failed = tail?.kind === "notice" && tail.level === "error";
   const state = interrupted ? "aborted" : failed && !active ? "failed" : active ? "running" : "ended";
   let preview: string | undefined, provisionalId: string | undefined;
+  let progress: Extract<CliItem, { kind: "assistant" }> | undefined;
+  const abortedAssistants: Extract<CliItem, { kind: "assistant" }>[] = [];
   const revision = createHash("sha256");
   for (const item of raw) {
     if (item.kind === "turn" || (item.kind === "user" && isInterruptRecord(item.text))) continue;
     if (item.kind === "user" && !isCliCommandRecord(item.text) || item.kind === "notice" && (item.level === "error" || isCliCompactNotice(item.text))) {
+      // Steering is a boundary inside the same native turn. Preserve the last
+      // visible reply here so reopening the session keeps it above the prompt.
+      if (item.kind === "user" && (!item.queued || item.queuedByUser)) {
+        if (progress) {
+          const { id, ts, seq, text, replyPhase } = progress;
+          items.push({ kind: "assistant", id, ts, seq, turnId, text: replyPhase ? truncateUtf8(text.trim(), TURN_PREVIEW_MAX) : text });
+        }
+        progress = undefined;
+        abortedAssistants.length = 0;
+        preview = undefined;
+      }
       items.push({ ...item, turnId });
+      continue;
+    }
+    // Thinking with words streams with the replies while the turn runs: some harnesses store their progress notes
+    // as thinking, and the person saw nothing for minutes. Claude opts out so its reasoning stays in the process
+    // log only; a finished turn always keeps thinking in the process log only.
+    if (streamThinking && item.kind === "thinking" && active && !explicit && !interrupted && !failed && item.text.trim()) {
+      items.push({ kind: "assistant", id: item.id, ts: item.ts, ...(item.seq !== undefined ? { seq: item.seq } : {}), turnId, text: item.text });
+      details.push(item);
+      revision.update(detailSignature(item));
       continue;
     }
     if (item.kind === "assistant") {
       if (item.replyPhase === "artifact" || item.replyPhase === "final") {
+        progress = undefined;
+        abortedAssistants.length = 0;
         items.push({ ...item, turnId });
+        continue;
+      }
+      // While the turn is actively streaming, render every intermediate assistant
+      // text block in the main conversation stream so earlier paragraphs stay visible;
+      // once the turn completes cleanly, only the final conclusion stays in `items`.
+      if (active && !explicit && !interrupted && !failed && item.text.trim()) {
+        if (!item.replyPhase && item === tail) provisionalId = item.id;
+        items.push({ ...item, turnId, ...(item.replyPhase === "commentary" ? { replyPhase: undefined } : {}) });
+        details.push(item);
+        revision.update(detailSignature(item));
         continue;
       }
       // Unmarked engines can extend the same message. Keep its ID when it becomes final;
       // a subsequent operation moves the tentative text to the log instead.
       if (!explicit && !interrupted && !failed && !item.replyPhase && item === tail && item.text.trim()) {
-        if (active) provisionalId = item.id;
-        items.push({ ...item, turnId, ...(!active ? { replyPhase: "final" as const } : {}) });
+        items.push({ ...item, turnId, replyPhase: "final" as const });
         continue;
       }
-      if (active && !explicit && item.text.trim()) preview = truncateUtf8(item.text.trim(), SUMMARY_MAX);
+      if (item.text.trim()) {
+        progress = item;
+        if (interrupted) abortedAssistants.push(item);
+        if (active && !explicit) preview = truncateUtf8(item.text.trim(), TURN_PREVIEW_MAX);
+      }
     }
     if (item.kind === "tool" && item.status === "ok" && (EDIT.test(item.name) || READ.test(item.name))) {
       for (const line of item.input.split("\n")) {
@@ -98,17 +141,33 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
     details.push(item);
     revision.update(detailSignature(item));
   }
+  if (interrupted && abortedAssistants.length) {
+    // Keep all streaming paragraphs that were visible right before interrupt instead of collapsing them.
+    for (const assistant of abortedAssistants) {
+      const { id, ts, seq, text } = assistant;
+      items.push({ kind: "assistant", id, ts, seq, turnId, text });
+    }
+    abortedAssistants.length = 0;
+    progress = undefined;
+  }
   if (interrupted) items.push({ kind: "notice", id: last.id, ts: last.ts, seq: last.seq, turnId, level: "info", text: "已中断" });
   if (!items.length) {
     items.push({ kind: "turn", id: first.id, ts: first.ts, seq: first.seq, turnId, phase: active ? "started" : "ended" });
   }
   const tool = active && !explicit && !provisionalId ? details.findLast(item => item.kind === "tool" && item.status === "running") : undefined;
+  // Discovery can still say idle when the first prompt and reasoning have arrived.
+  // Keep that snapshot separate from the native start/end markers hidden by projection.
+  const closed = last.kind === "turn" && last.phase !== "started";
+  const marked = first.kind === "turn" && first.phase === "started";
+  const plan = collectTurnPlan(raw, active);
   const info: CliTurnInfo = {
     state, startedAt: first.ts, ...(active ? {} : { endedAt: last.ts }),
+    ...(marked || closed ? { nativeComplete: closed } : {}),
     hasDetails: details.length > 0, revision: revision.digest("hex").slice(0, 24),
     ...(provisionalId ? { provisionalId } : preview ? { preview } : {}),
     ...(tool?.kind === "tool" ? { activity: activityLabel(tool) } : {}),
     ...(pages.size ? { pages: [...pages.values()].reverse().slice(0, 20) } : {}),
+    ...(plan ? { plan } : {}),
   };
   if (touched.size) {
     const reply = items.flatMap(item => item.kind === "assistant" ? [item.text] : []).join("\n").toLowerCase();
@@ -121,11 +180,12 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
 
 /** Explicit harness boundaries take precedence over steering prompts. Older logs
  * lack boundaries, so a new ordinary user prompt closes their previous turn. */
-export function projectConversation(items: readonly CliItem[], active: boolean): ProjectedTurn[] {
+export function projectConversation(items: readonly CliItem[], active: boolean, options?: ProjectConversationOptions): ProjectedTurn[] {
+  const streamThinking = options?.streamThinking ?? true;
   const turns: ProjectedTurn[] = [];
   let pending: CliItem[] = [], marked = false;
   const flush = (running: boolean) => {
-    if (pending.length) turns.push(projectTurn(pending, running));
+    if (pending.length) turns.push(projectTurn(pending, running, streamThinking));
     pending = [];
     marked = false;
   };

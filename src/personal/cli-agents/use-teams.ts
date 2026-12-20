@@ -1,6 +1,6 @@
 import { useCallback, useMemo, type Dispatch, type SetStateAction } from "react";
-import { cancelTeam, fetchTeams, pauseTeam, resumeTeam, stopTeamWorker } from "./api";
-import { indexTeams, type CliTeamRunView, type TeamIndex } from "./team";
+import { cancelTeam, fetchTeams, pauseTeam, resumeTeam, retryTeamWorker, stopTeamWorker } from "./api";
+import { indexTeams, type CliTeamRetryOptions, type CliTeamRunView, type TeamIndex } from "./team";
 
 export interface UseCliTeamsResult {
   runs: readonly CliTeamRunView[];
@@ -10,6 +10,7 @@ export interface UseCliTeamsResult {
   resume(runId: string): Promise<void>;
   cancel(runId: string): Promise<void>;
   stopWorker(runId: string, workerName: string): Promise<void>;
+  retryWorker(runId: string, workerName: string, options?: CliTeamRetryOptions): Promise<void>;
 }
 
 export function mergeRun(current: readonly CliTeamRunView[], updated: CliTeamRunView): CliTeamRunView[] {
@@ -51,6 +52,12 @@ export function useCliTeams(runs: CliTeamRunView[], setRuns: Dispatch<SetStateAc
     else await refresh();
   }, [refresh, setRuns]);
 
+  const retryWorker = useCallback(async (runId: string, workerName: string, options?: CliTeamRetryOptions) => {
+    const updated = await retryTeamWorker(runId, workerName, options);
+    if (updated) setRuns((current) => mergeRun(current, updated));
+    else await refresh();
+  }, [refresh, setRuns]);
+
   const index = useMemo(() => indexTeams(runs), [runs]);
-  return { runs, index, refresh, pause, resume, cancel, stopWorker };
+  return { runs, index, refresh, pause, resume, cancel, stopWorker, retryWorker };
 }

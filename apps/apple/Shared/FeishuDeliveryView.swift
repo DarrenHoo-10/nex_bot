@@ -30,7 +30,7 @@ struct FeishuDeliveryView: View {
         VStack(alignment: .leading, spacing: 18) {
             if !apps.isEmpty || !subscriptions.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("账号与投递").font(.system(size: 14, weight: .semibold))
+                    Text("账号与投递").font(Theme.font(14, weight: .semibold))
                     if !error.isEmpty {
                         Text(error).font(.caption).foregroundStyle(Theme.danger).textSelection(.enabled)
                     }
@@ -80,7 +80,7 @@ struct FeishuDeliveryView: View {
                                 HStack(spacing: 8) {
                                     TextField("群 ID", text: $claimChatID)
                                         .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 12.5))
+                                        .font(Theme.font(12.5))
                                         .autocorrectionDisabled()
                                     Button("绑定已验证的群") {
                                         let chat = claimChatID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -96,12 +96,12 @@ struct FeishuDeliveryView: View {
 
                     if !subscriptions.isEmpty || !activeDestinations.isEmpty {
                         Divider().overlay(Theme.border)
-                        Text("订阅").font(.system(size: 13, weight: .semibold))
+                        Text("订阅").font(Theme.font(13, weight: .semibold))
                         ForEach(subscriptions) { sub in
                             HStack(spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("\(sub.chatID) · \(sub.kinds.joined(separator: "、"))")
-                                        .font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                                        .font(Theme.font(12.5, weight: .medium)).lineLimit(1)
                                     Text("\(sub.instanceID) · \(sub.enabled ? "已启用" : "已暂停")")
                                         .font(.caption2).foregroundStyle(Theme.muted)
                                 }
@@ -133,9 +133,9 @@ struct FeishuDeliveryView: View {
                                 .disabled(editing != nil)
 
                                 TextField("金融实例 ID", text: $subInstanceID)
-                                    .textFieldStyle(.roundedBorder).font(.system(size: 12.5)).disabled(editing != nil).autocorrectionDisabled()
+                                    .textFieldStyle(.roundedBorder).font(Theme.font(12.5)).disabled(editing != nil).autocorrectionDisabled()
                                 TextField("内容类型（多个用逗号分隔）", text: $subKinds)
-                                    .textFieldStyle(.roundedBorder).font(.system(size: 12.5)).autocorrectionDisabled()
+                                    .textFieldStyle(.roundedBorder).font(Theme.font(12.5)).autocorrectionDisabled()
                                 Picker("适用场景", selection: $subScenario) {
                                     Text("主动推送").tag("proactive")
                                     Text("主动推送与话题回复").tag("all")
@@ -312,7 +312,7 @@ private struct FeishuOutboxSection: View {
             if !parts.isEmpty || !error.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("投递状态与对账").font(.system(size: 14, weight: .semibold))
+                        Text("投递状态与对账").font(Theme.font(14, weight: .semibold))
                         Spacer()
                         Button("刷新投递状态") { Task { await reload() } }
                             .font(.caption.weight(.medium)).foregroundStyle(Theme.brand).buttonStyle(.plain).disabled(busy)
@@ -363,10 +363,10 @@ private struct FeishuOutboxSection: View {
                     .pickerStyle(.menu)
                     if act.wrappedValue == "delivered" {
                         TextField("已送达的飞书 message_id (om_…)", text: msgID)
-                            .textFieldStyle(.roundedBorder).font(.system(size: 12)).autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder).font(Theme.font(12)).autocorrectionDisabled()
                     }
                     TextField("人工核对依据（记录核对的群、时间与结果）", text: ev, axis: .vertical)
-                        .lineLimit(2...4).textFieldStyle(.roundedBorder).font(.system(size: 12))
+                        .lineLimit(2...4).textFieldStyle(.roundedBorder).font(Theme.font(12))
                     if act.wrappedValue == "not_delivered" {
                         Toggle("选择重新发送时，我已核实此分段未送达", isOn: conf)
                             .font(.caption)
@@ -380,7 +380,7 @@ private struct FeishuOutboxSection: View {
             }
             .padding(.top, 8)
         }
-        .font(.system(size: 12.5, weight: .medium))
+        .font(Theme.font(12.5, weight: .medium))
         .padding(10)
         .background(Theme.wash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }

@@ -43,6 +43,44 @@ final class ApprovalRulesTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(core.recorded("/api/state").count, 5)
     }
 
+    func testDiscussRejectsOnceAndAskActionsLeaveTheDraftAlone() async throws {
+        let core = StubCore()
+        core.handle { request in
+            switch request.path {
+            case "/api/state": return .json(stateJSON())
+            case "/api/approvals", "/api/agents/input": return .json(["ok": true])
+            default: return .json(feedJSON([]))
+            }
+        }
+        let store = WorkspaceStore(client: core.client())
+        let approval = Approval(row: ["id": "p", "argument_hash": "digest", "bot_id": "b1"])
+        try await store.decide(approval, decision: .discuss)
+        let body = try XCTUnwrap(core.recorded("/api/approvals").first?.json)
+        XCTAssertEqual(body["id"] as? String, "p")
+        XCTAssertEqual(body["hash"] as? String, "digest")
+        XCTAssertEqual(body["allow"] as? Bool, false)
+        XCTAssertEqual(body["remember"] as? Bool, false)
+        XCTAssertEqual(body["action"] as? String, "discuss")
+
+        let conversation = store.conversation(for: "b1")
+        conversation.draft = "已有草稿"
+        let reply = TaskAskReply(id: "q", action: .discuss)
+        let sent = await conversation.send(ask: reply)
+        XCTAssertTrue(sent)
+        XCTAssertEqual(conversation.draft, "已有草稿")
+        let question = try XCTUnwrap(core.recorded("/api/agents/input").last?.json)
+        XCTAssertEqual(question["askId"] as? String, "q")
+        XCTAssertEqual(question["askAction"] as? String, "discuss")
+        XCTAssertEqual(question["text"] as? String, "用户想先讨论，暂不执行，请等待用户的下一条消息。")
+        XCTAssertNil(question["attachments"])
+
+        try await store.client.sendInput(bot: "b1", text: "", clientID: "c", ask: TaskAskReply(id: "q2", action: .skip))
+        let skip = try XCTUnwrap(core.recorded("/api/agents/input").last?.json)
+        XCTAssertEqual(skip["askAction"] as? String, "skip")
+        XCTAssertEqual(skip["askId"] as? String, "q2")
+        XCTAssertEqual(skip["text"] as? String, "用户跳过了本次提问，请按你的最佳判断继续。")
+    }
+
     func testOlderCoreAndFailedRevocation() async throws {
         let core = StubCore()
         core.handle { _ in .json(stateJSON()) }

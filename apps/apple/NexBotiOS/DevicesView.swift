@@ -7,6 +7,9 @@ struct DevicesView: View {
     let workspace: WorkspaceStore
     @State private var reconciling: UnknownCall?
     @State private var deleteTarget: ManagedDevice?
+    @State private var manageTarget: DeviceManageTarget?
+    @State private var renameTarget: ManagedDevice?
+    @State private var renameDraft = ""
     @State private var displayedDevices: [ManagedDevice] = []
     @State private var pendingDeleteID: String?
     @State private var reconcileError: String?
@@ -22,7 +25,8 @@ struct DevicesView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Group {
+            VStack(alignment: .leading, spacing: 14) {
             if loaded && !listFailed && !devices.isEmpty {
                 DeviceSummaryBar(
                     onlineCount: onlineCount,
@@ -36,7 +40,13 @@ struct DevicesView: View {
                     localDeviceID: nil,
                     hostDeviceID: workspace.state?.hostDeviceID,
                     pendingDeleteID: pendingDeleteID,
-                    onDelete: { deleteTarget = $0 }
+                    onDelete: { deleteTarget = $0 },
+                    onManageHarnesses: { manageTarget = DeviceManageTarget(device: $0, tab: .harnesses) },
+                    onManageAccounts: { manageTarget = DeviceManageTarget(device: $0, tab: .accounts) },
+                    onRename: { target in
+                        renameDraft = target.name
+                        renameTarget = target
+                    }
                 )
             }
 
@@ -47,22 +57,47 @@ struct DevicesView: View {
             ForEach(node?.unknownCalls ?? [], id: \.callID) { call in unknownCall(call) }
         }
         .onChange(of: workspace.managedDevices, initial: true) { syncDevices() }
-        .task { await poll() }
-        .confirmationDialog(
-            deleteTarget.map { DevicePresentation.deletePrompt(for: $0).title } ?? "删除设备？",
-            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
-            titleVisibility: .visible,
-            presenting: deleteTarget
-        ) { target in
-            Button("确认删除", role: .destructive) { Task { await performDelete(target) } }
-            Button("取消", role: .cancel) {}
-        } message: { target in
-            Text(DevicePresentation.deletePrompt(for: target).detail)
+        .sheet(item: $manageTarget) { target in
+            if let did = target.device.deviceId {
+                DeviceManageSheet(
+                    client: workspace.client,
+                    deviceId: did,
+                    deviceName: target.device.name,
+                    isCurrentDevice: target.device.isCurrent,
+                    initialTab: target.tab
+                )
+            }
         }
-        .confirmationDialog("确认该调用已停止？", isPresented: Binding(get: { reconciling != nil }, set: { if !$0 { reconciling = nil } }), titleVisibility: .visible, presenting: reconciling) { call in
-            Button("已核实停止", role: .destructive) { Task { await reconcile(call) } }
+        .alert(
+            "重命名设备",
+            isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }),
+            presenting: renameTarget
+        ) { target in
+            TextField(target.hostname ?? "设备名称", text: $renameDraft)
+            Button("保存") {
+                let draft = renameDraft
+                Task { await performRename(target, name: draft) }
+            }
             Button("取消", role: .cancel) {}
-        } message: { _ in Text("请先检查设备实际执行结果。确认后不会重试原操作。") }
+        }
+        .task { await poll() }
+        .iosToneConfirmSheet(
+            item: $deleteTarget,
+            title: { DevicePresentation.deletePrompt(for: $0).title },
+            message: { DevicePresentation.deletePrompt(for: $0).detail },
+            confirmTitle: { _ in "确认删除" },
+            destructive: true,
+            onConfirm: { target in Task { await performDelete(target) } }
+        )
+        }
+        .iosToneConfirmSheet(
+            item: $reconciling,
+            title: { _ in "确认该调用已停止？" },
+            message: { _ in "请先检查设备实际执行结果。确认后不会重试原操作。" },
+            confirmTitle: { _ in "已核实停止" },
+            destructive: true,
+            onConfirm: { call in Task { await reconcile(call) } }
+        )
         .onDebugUI { cmd, _ in
             if cmd == "d-reconcile" { reconciling = node?.unknownCalls.first }
         }
@@ -73,12 +108,12 @@ struct DevicesView: View {
             Text("需要核对设备执行结果").font(.subheadline.weight(.semibold))
             Text(call.argumentsText).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             if let reconcileError { InlineBanner(text: reconcileError) }
             Button("已核实停止") { reconciling = call }.buttonStyle(PillButtonStyle())
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
     // MARK: Actions
@@ -104,6 +139,18 @@ struct DevicesView: View {
         defer { pendingDeleteID = nil }
         do {
             try await workspace.deleteDevice(target)
+            syncDevices()
+        } catch {
+            actionError = coreMessage(error)
+        }
+    }
+
+    private func performRename(_ target: ManagedDevice, name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.deviceId == nil && trimmed.isEmpty { return }
+        actionError = nil
+        do {
+            try await workspace.renameDevice(target, name: trimmed)
             syncDevices()
         } catch {
             actionError = coreMessage(error)

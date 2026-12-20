@@ -6,37 +6,57 @@ import AppKit
 import UIKit
 #endif
 
-/// The centred row previews the assistant. The conversation changes only when a row is chosen.
+/// Choosing an assistant is explicit. Filtering and scrolling leave the current chat in place.
 struct AssistantSwitcher: View {
     let workspace: WorkspaceStore
     let selectedID: String
     let choose: (String) -> Void
+    #if os(iOS)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("切换助手").font(Theme.font(18, weight: .semibold))
+                .padding(.horizontal, 12).padding(.top, 20)
+            PhoneSwitcherList(items: workspace.bots, selected: selectedID, prompt: "搜索助手",
+                              matches: { bot, term in bot.name.localizedStandardContains(term) }) { bot in
+                let selected = bot.id == selectedID
+                Button { choose(bot.id) } label: {
+                    HStack(spacing: 12) {
+                        workspace.avatar(of: bot, size: 34, animated: false)
+                        Text(bot.name).lineLimit(1).font(Theme.font(16, weight: .medium))
+                        Spacer()
+                        if selected {
+                            Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold))
+                        } else if bot.unreadCount > 0 {
+                            Text("\(bot.unreadCount)").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 56)
+                    .background(selected ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: 16))
+                    .contentShape(Rectangle())
+                }
+                .chatPress(.row)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .foregroundStyle(Theme.ink).padding(.horizontal, 14).background(Theme.canvas)
+    }
+    #else
     @State private var centered: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if os(iOS)
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    #endif
 
     private let rowHeight: CGFloat = 44
     private let copies = 9
+    private let maxVisibleRows = 8
     private var assistants: [Bot] { workspace.bots }
     private var count: Int { assistants.count }
     private var middle: Int { (copies / 2) * count }
     private var visibleRows: Int {
-        #if os(macOS)
         let limit = Int(((NSScreen.main?.visibleFrame.height ?? 600) - 160) / rowHeight)
-        #else
-        let limit = verticalSizeClass == .compact ? 4 : 9
-        #endif
-        return min(count, max(1, limit))
+        return min(count, max(1, min(maxVisibleRows, limit)))
     }
     private var leadingRows: Int { (visibleRows - 1) / 2 }
     private var fittingWidth: CGFloat {
-        #if os(macOS)
         let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        #else
-        let font = UIFont.systemFont(ofSize: 14, weight: .semibold)
-        #endif
         let nameWidth = assistants.map { ($0.name as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
         return min(240, ceil(nameWidth) + 56)
     }
@@ -98,8 +118,8 @@ struct AssistantSwitcher: View {
     private func option(_ assistant: Bot, highlighted: Bool) -> some View {
         Button { choose(assistant.id) } label: {
             HStack(spacing: 8) {
-                AgentAvatar(appearance: .of(assistant, firstID: assistants.first?.id), size: 30).accessibilityHidden(true)
-                Text(assistant.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                AgentAvatar(appearance: .of(assistant, in: assistants), size: 30).accessibilityHidden(true)
+                Text(assistant.name).font(Theme.font(14, weight: .semibold)).lineLimit(1)
             }
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -107,7 +127,8 @@ struct AssistantSwitcher: View {
             .background(highlighted ? Theme.wash : Color.clear, in: RoundedRectangle(cornerRadius: 11))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .chatPress(.row)
         .accessibilityAddTraits(assistant.id == selectedID ? .isSelected : [])
     }
+    #endif
 }

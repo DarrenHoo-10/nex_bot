@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="从账号设置绑定手机号、Google 或 Apple，体验换方式登录和号码已被占用时的处理。独立模拟，不发送短信。">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>NexBot · 账号与安全交互稿</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f7fc;--paper:#fff;--ink:#151e2e;--sub:#56667e;--line:#e1e7f0;--fill:#edf2fa;--blue:#2352ca;--btn:#315fd6;--soft:#eaf0ff;--error:#b33633;--shadow:0 10px 32px #223c6510}
+@media(prefers-color-scheme:dark){:root{--bg:#101621;--paper:#1b2432;--ink:#f2f6ff;--sub:#aabbd3;--line:#303f55;--fill:#243045;--blue:#a2c0ff;--btn:#365fcd;--soft:#243b65;--error:#ffaaa3;--shadow:none}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;min-height:100dvh}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{border:0;padding:0;background:none;font-weight:550;white-space:nowrap;transition:background .15s,transform .15s}button:active:not(:disabled){transform:scale(.98)}button:disabled{cursor:default;color:var(--sub)}:focus-visible{outline:3px solid var(--blue);outline-offset:3px}svg{display:block;width:21px;height:21px;flex:none}h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:-.6px}h2{font-size:20px;letter-spacing:-.35px}small,.sub{color:var(--sub);font-size:13px}strong{font-weight:600}header,.brand,.tools,.row,.act,.profile,.status,.line,.tabs,.center,.pick{display:flex;align-items:center}header{min-height:60px;padding:8px max(16px,4vw);justify-content:space-between;gap:10px;background:var(--paper);border-bottom:1px solid var(--line)}.brand{gap:9px;font-size:17px;letter-spacing:-.4px}.brand svg{width:30px;height:30px}.brand small{padding-left:12px;margin-left:3px;border-left:1px solid var(--line);letter-spacing:0}.tools{gap:4px}.tools button,.tabs button{border-radius:9px;font-size:13px;padding:0 13px;min-height:36px;color:var(--sub)}.tools button[aria-pressed=true]{color:var(--blue);background:var(--soft)}.tools button:last-child{gap:5px;display:flex;align-items:center}.tools svg,.status svg{width:16px;height:16px}main{width:min(610px,100%);margin:clamp(24px,6vh,70px) auto 0;padding:0 22px 30px}.line{justify-content:space-between;gap:10px}.path{font-size:13px;color:var(--sub);margin-bottom:7px}.profile{margin:22px 0 30px;gap:14px}.avatar{display:grid;place-items:center;width:52px;height:52px;border-radius:50%;background:var(--soft);color:var(--blue);font-size:21px;font-weight:600;flex-shrink:0}.profile strong{font-size:17px}.profile small,.row small{display:block;margin-top:2px;overflow-wrap:anywhere}.profile .link{margin-left:auto}.block{background:var(--paper);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:0 20px}.group{font-size:14px;margin-bottom:10px;letter-spacing:0}.row{gap:15px;min-height:78px}.row+.row{border-top:1px solid var(--line)}.row>svg{margin:0 3px;width:23px;height:23px}.row>div{flex:1;min-width:0}.row .status,.status{display:flex;align-items:center;justify-content:flex-end;gap:5px;font-size:13px;color:var(--sub);flex:none}.status svg{color:var(--blue)}.act{border-radius:11px;min-height:44px;padding:0 16px;justify-content:center;gap:8px;font-size:14px;width:100%;background:var(--fill)}.bind{min-height:36px;width:68px;background:var(--soft);color:var(--blue);flex:none}.link{color:var(--blue);font-size:14px;min-height:42px}.primary{background:var(--btn);color:white}.outline{background:var(--paper);border:1px solid var(--line)}.act:disabled{background:var(--fill)}.foot{font-size:12px;color:var(--sub);margin:14px 0;display:flex;gap:6px;align-items:center}.foot svg{width:16px;height:16px}.demo{font-size:12px;line-height:1.6;color:var(--sub);text-align:center;margin:28px auto 0}.login{max-width:390px;margin:auto;padding:28px}.login .brand{justify-content:center;margin-bottom:22px;font-size:22px}.login .brand svg{width:40px;height:40px}.tabs{gap:3px;background:var(--fill);padding:4px;border-radius:12px;margin:5px 0 20px}.tabs button{flex:1;font-size:14px}.tabs [aria-pressed=true]{background:var(--paper);color:var(--ink);box-shadow:0 2px 5px #283d5c12}.divider{display:flex;align-items:center;gap:12px;color:var(--sub);margin:20px 0;font-size:12px}.divider:before,.divider:after{content:'';height:1px;background:var(--line);flex:1}.stack{display:grid;gap:10px}.stack>*{min-width:0}.center{justify-content:center}.field{font-size:13px;font-weight:550;display:block;margin:17px 0 7px}.box,.pick{border:1px solid var(--line);border-radius:11px;background:var(--paper);min-height:48px;padding:0 13px;width:100%;font-size:15px}.pick{gap:12px}.pick select{border:0;background:var(--paper);flex:1;min-width:0;height:42px}.pick span{padding-right:12px;border-right:1px solid var(--line)}.gap{margin-top:20px}.detail{background:var(--fill);border-radius:12px;padding:13px 15px;margin:18px 0;overflow-wrap:anywhere}.detail div+div{margin-top:10px}.detail small{display:block;margin-bottom:2px}.pin{letter-spacing:5px;font:600 22px ui-monospace,monospace;letter-spacing:5px}.hint{color:var(--blue);background:var(--soft);font-size:13px;border-radius:10px;padding:10px 8px;margin:10px 0 0;width:100%}.error{margin-top:6px;font-size:13px;color:var(--error)}.error:empty{display:none}.warn{color:var(--error)}.close{height:40px;width:40px;border-radius:50%;margin-right:-8px;color:var(--sub);display:grid;place-items:center}.close svg{width:19px;height:19px}dialog{padding:24px 26px 26px;background:var(--paper);color:var(--ink);width:min(400px,calc(100% - 30px));border:none;border-radius:22px;box-shadow:0 24px 75px #07193233;max-height:92dvh;overflow:auto}dialog::backdrop{background:rgba(10,23,45,.38)}body:has(dialog[open]){overflow:hidden}dialog .sub{margin:9px 0;line-height:1.65;font-size:14px}dialog .line h2{display:flex;align-items:center;gap:9px}dialog .demo{margin-top:14px}.toast{display:flex;justify-content:center;align-items:center;gap:7px;pointer-events:none;position:fixed;bottom:max(24px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);max-width:90%;width:max-content;border-radius:13px;padding:12px 17px;font-size:14px;background:var(--ink);color:var(--paper);box-shadow:var(--shadow)}.toast:empty{display:none}
+@media(hover:hover){.tools button:hover,.close:hover,.act:not(.primary):not(:disabled):hover{background:var(--fill);box-shadow:inset 0 0 0 1px var(--line)}.primary:hover{background:#254eba}.link:hover{text-decoration:underline}}
+@media(max-width:620px){header{display:block;padding:11px 12px 8px}.brand{justify-content:center;font-size:15px}.brand svg{width:25px;height:25px}.tools{margin:8px auto 0;max-width:400px;justify-content:center}.tools button{padding:0 7px;flex:auto;min-height:38px}.tools button:last-child{justify-content:center}.tools svg{display:none}main{padding:0 16px 24px;margin-top:24px}h1{font-size:22px}.profile{margin:18px 0 24px;gap:11px}.avatar{width:46px;height:46px}.block{padding:0 15px}.row{gap:11px;min-height:74px}.row>svg{margin:0;width:21px;height:21px}.login{padding:22px 17px}.bind{width:60px;min-height:40px}.foot{align-items:flex-start}.foot svg{margin-top:1px}dialog{width:100%;max-width:none;margin:auto 0 0;border-radius:22px 22px 0 0;padding:15px 21px max(22px,env(safe-area-inset-bottom))}.box,.pick{font-size:16px}.act:not(.bind){min-height:48px}}
+@media(prefers-reduced-motion:no-preference){dialog[open]{animation:open .17s ease-out}@keyframes open{from{transform:translateY(12px);opacity:.4}}} @media(prefers-reduced-motion:reduce){button{transition:none}}
+</style>
+</head>
+<body>
+<template id="marks"><svg data-name="brand" xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>NexBot</title>
+  <desc>A blue companion with two attentive eyes and an upward swept corner.</desc>
+  <defs>
+    <linearGradient id="blue" x1="150" y1="85" x2="346" y2="435" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#5285FF"/>
+      <stop offset="1" stop-color="#2859DC"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#blue)" d="M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z"/>
+  <g fill="#F2F6FF">
+    <rect x="174" y="212" width="43" height="82" rx="21.5"/>
+    <rect x="285" y="212" width="43" height="82" rx="21.5"/>
+  </g>
+</svg>
+<svg data-name="google" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+    <path fill="#FBBC05" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/>
+    <path fill="#EA4335" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/>
+    <path fill="#34A853" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C29.211 35.091 26.715 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/>
+    <path fill="#4285F4" d="M43.611 20.083H42V20H24v8h11.303c-.792 2.237-2.231 4.166-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/>
+  </svg>
+<svg data-name="apple" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>
+<svg data-name="mail" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-mail" aria-hidden="true"><path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"></path><rect x="2" y="4" width="20" height="16" rx="2"></rect></svg>
+<svg data-name="phone" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-smartphone" aria-hidden="true"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"></rect><path d="M12 18h.01"></path></svg>
+<svg data-name="check" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-check" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>
+<svg data-name="reset" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-rotate-ccw" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
+<svg data-name="close" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>
+<svg data-name="shield" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-shield-check" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></svg></template>
+<header><div class="brand"><span id="brand"></span><strong>NexBot</strong><small>交互稿 · 模拟数据</small></div>
+<nav class="tools" aria-label="预览场景"><button data-do="settings">账号设置</button><button data-do="login">登录页</button><button data-do="conflict">号码占用</button><button data-do="reset" id="reset">重置</button></nav></header>
+<main id="view"></main><dialog aria-labelledby="title" id="sheet"></dialog><div class="toast" role="status" id="toast"></div>
+<script>
+const $=id=>document.getElementById(id), view=$('view'), sheet=$('sheet');
+const icons=Object.fromEntries([...$('marks').content.children].map(node=>[node.dataset.name,node.outerHTML]));
+$('brand').innerHTML=icons.brand;$('reset').insertAdjacentHTML('afterbegin',icons.reset);
+const labels={mail:'邮箱',phone:'手机号',google:'Google',apple:'Apple'};
+const examples={mail:'linzhou@example.com',phone:'138 •••• 6291',google:'linzhou@example.com',apple:'隐藏邮箱 · Apple 账号'};
+const used='186 •••• 4072', code='836291';
+let linked, screen, provider, phone, task, timer, countdown, message;
+function button(action,label,style='act primary'){return `<button class="${style}" data-do="${action}">${label}</button>`}
+function note(text){clearTimeout(message);$('toast').textContent=text;message=setTimeout(()=>$('toast').textContent='',3400)}
+function stop(){clearInterval(timer);$('toast').textContent=''}
+function closeSheet(){stop();sheet.close();sheet.replaceChildren()}
+function modal(title,body,icon=''){
+ stop();sheet.innerHTML=`<div class="line"><h2 id="title">${icon}${title}</h2><button data-do="close" aria-label="关闭" class="close">${icons.close}</button></div>${body}`;
+ if(!sheet.open)sheet.showModal();sheet.scrollTop=0;sheet.querySelector('.close').focus({preventScroll:true});
+}
+function scene(name){closeSheet();screen=name;document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.do===name)))}
+function reset(){linked={mail:examples.mail};settings()}
+function settings(){
+ scene('settings');
+ const rows=Object.keys(labels).map(key=>`<div class="row">${icons[key]}<div><strong>${labels[key]}</strong><small>${linked[key]||'未绑定'}</small></div>${linked[key]?`<span class="status">${icons.check}已绑定</span>`:`<button class="act bind" data-do="bind-${key}" aria-label="绑定${labels[key]}">绑定</button>`}</div>`).join('');
+ view.innerHTML=`<p class="path">设置</p><h1>账号与登录设备</h1><div class="profile"><div class="avatar">舟</div><div><strong>林舟</strong><small>个人工作区</small></div>${button('login','退出登录','link')}</div><h2 class="group">登录方式</h2><section class="block" aria-label="登录方式">${rows}</section><p class="foot">${icons.shield}已绑定的登录方式都能进入当前工作区。</p><p class="demo">仅演示登录方式。可点「退出登录」试用刚绑定的账号。</p>`;
+}
+function login(tab='phone'){
+ scene('login');view.innerHTML=`<section class="block login"><h1 class="brand">${icons.brand}登录 NexBot</h1><div class="tabs"><button aria-pressed="${tab==='phone'}" data-do="login">手机号</button><button aria-pressed="${tab==='mail'}" data-do="mail">邮箱</button></div>${tab==='phone'?`${phonePicker()}<div class="gap">${button('login-sms','获取验证码')}</div><div class="center">${button('mail','已有邮箱账号？用邮箱登录','link')}</div>`:`<label class="field" for="email">邮箱</label><input class="box" id="email" readonly value="${examples.mail}"><label class="field" for="pass">密码</label><input class="box" id="pass" readonly value="••••••••••"><div class="gap">${button('enter','登录')}</div>`}<div class="divider">或</div><div class="stack">${button('login-google',icons.google+'使用 Google 账号登录','act outline')}${button('login-apple',icons.apple+'通过 Apple 登录','act outline')}</div></section><p class="demo">示例账号已预填，不会发送短信或打开外部授权页。</p>`;
+}
+function phonePicker(){return `<label for="phone" class="field">手机号</label><div class="pick"><span>+86</span><select id="phone"><option>${examples.phone}</option><option>${used}</option></select></div>`}
+function checkOwner(next){
+ modal('验证当前账号',`<p class="sub">确认是你本人在为林舟添加登录方式。</p><div class="detail">${examples.mail}</div><label class="field" for="verify">当前账号密码</label><input class="box" id="verify" value="••••••••••" readonly><div class="gap">${button(next,'验证并继续')}</div><p class="demo">演示密码已预填，无需输入真实密码。</p>`,icons.shield);
+}
+function startBind(key){provider=key;task='bind';checkOwner(key==='phone'?'choose':'authorize')}
+function choose(){modal('绑定手机号',`${phonePicker()}<div class="gap">${button('send','获取验证码')}</div><p class="demo">模拟号码，尾号 4072 已属于其他账号。</p>`,icons.phone)}
+function sms(){
+ modal('输入验证码',`<p class="sub">验证码已发送至 +86 ${phone}</p><div class="line"><label for="pin">短信验证码</label><button class="link" disabled id="resend" data-do="resend">60 秒后重发</button></div><input class="box pin" id="pin" inputmode="numeric" maxlength="6" autocomplete="off" aria-describedby="error"><div class="error" id="error" role="alert"></div>${button('fill','填入模拟验证码 '+code,'hint')}<div class="gap stack">${button('verify',task==='bind'?'验证并绑定':'继续')}${button('change','更换号码','link')}</div>`,icons.phone);
+ countdown=60;timer=setInterval(()=>{const el=$('resend');if(!el)return clearInterval(timer);el.textContent=--countdown+' 秒后重发';if(!countdown){clearInterval(timer);el.disabled=false;el.textContent='重新发送'}},1000);
+}
+function finish(key){linked[key]=examples[key];settings();note(`${labels[key]}已绑定，下次可以直接登录`)}
+function enter(){settings();note('已登录林舟的个人工作区')}
+function conflict(){modal('手机号已绑定其他账号',`<p class="sub">+86 ${used} 已用于另一个 NexBot 账号。两个账号的数据不会合并。</p><div class="stack gap">${button('choose','换个号码')}${button('settings','返回账号设置','act outline')}</div>`,icons.phone)}
+function verify(){
+ if($('pin').value!==code){$('error').textContent='验证码不正确，请重新输入';$('pin').select();return}
+ if(task==='bind')return phone===used?conflict():finish('phone');
+ if(phone===used)return otherAccount();
+ if(linked.phone)return enter();
+ modal('这个号码还没有账号',`<p class="sub">如果你以前用邮箱登录，绑定原账号就能继续使用原来的聊天和记忆。</p><div class="detail">+86 ${phone}</div><div class="stack">${button('old','用原邮箱登录并绑定')}${button('new','注册新账号','act outline')}</div>`);
+}
+function otherAccount(){modal('已登录另一工作区',`<p class="sub">用户 4072 · +86 ${used}</p><div class="gap">${button('mail','退出并用原邮箱登录')}</div>`)}
+function authorize(){
+ const name=labels[provider];
+ modal(`${name} 授权`, `<p class="sub">${task==='bind'?'选择要绑定到林舟的账号。':'选择登录 NexBot 的账号。'}</p><div class="detail">${examples[provider]}</div><div class="stack">${button('authorized','模拟授权成功')}${button('close','取消授权','act outline')}</div><p class="demo">仅模拟授权返回，不会连接 ${name}。</p>`,icons[provider]);
+}
+function authorized(){
+ if(task==='login'&&linked[provider])return enter();
+ if(task==='login'&&provider==='google')return modal('已找到同邮箱账号',`<p class="sub">验证原账号密码后，可用 Google 登录原工作区。</p><div class="detail">${examples.mail}</div><label for="original" class="field">原账号密码</label><input class="box" readonly id="original" value="••••••••••"><div class="gap">${button('confirm','验证并关联')}</div><p class="demo">演示密码已预填。</p>`);
+ if(task==='login')return modal('此 Apple 账号尚未绑定',`<p class="sub">使用隐藏邮箱时，无法自动识别你的原账号。</p><div class="stack gap">${button('old','用原邮箱登录并绑定')}${button('new','注册新账号','act outline')}</div>`);
+ modal('确认绑定 '+labels[provider]+'？',`<div class="detail"><div><small>NexBot 账号</small>林舟 · ${examples.mail}</div><div><small>${labels[provider]}</small>${examples[provider]}</div></div><div class="stack">${button('confirm','确认绑定')}${button('close','取消','act outline')}</div>`,icons[provider]);
+}
+const actions={settings,reset,login:()=>login(),mail:()=>login('mail'),enter,choose,authorize,authorized,verify,close:closeSheet,
+ conflict:()=>{settings();task='bind';provider='phone';phone=used;conflict()},
+ send:()=>{phone=$('phone').value;sms()},'login-sms':()=>{task='login';provider='phone';phone=$('phone').value;sms()},
+ resend:sms,fill:()=>{$('pin').value=code;$('error').textContent='';sheet.querySelector('[data-do=verify]').focus()},change:()=>task==='bind'?choose():closeSheet(),
+ old:()=>checkOwner('confirm'),confirm:()=>finish(provider),
+ new:()=>modal('注册独立账号？',`<p class="sub">新工作区不包含原账号的聊天、记忆和文件。</p><div class="gap stack">${button('old','改为绑定原账号')}${button('created','确认注册新账号','act outline')}</div>`),
+ created:()=>modal('新工作区已创建',`<p class="sub">${examples[provider]} · 暂无聊天记录</p><div class="gap">${button('mail','结束演示，返回邮箱登录')}</div><p class="demo">此分支不保存新账号。</p>`)
+};
+document.addEventListener('click',event=>{const b=event.target.closest('[data-do]');if(!b)return;const action=b.dataset.do;if(action.startsWith('bind-'))return startBind(action.slice(5));if(action.startsWith('login-')&&action!=='login-sms'){task='login';provider=action.slice(6);return authorize()}actions[action]()});
+sheet.addEventListener('cancel',e=>{e.preventDefault();closeSheet()});sheet.addEventListener('keydown',e=>{if(e.target.id==='pin'&&e.key==='Enter'){e.preventDefault();verify()}});reset();
+</script>
+</body></html>

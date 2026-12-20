@@ -1,20 +1,71 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { Select } from "../ui";
 import { api, desktop } from "../api";
 import { userErrorText } from "../../lib/http-errors";
 import "./message-selection.css";
+
+export interface MessageQuote { author: string; text: string; isSelection: boolean }
+
+export function quotePrefix({ author, text, isSelection }: MessageQuote): string {
+  // Only a whole-message reply is a preview. Keep every selected line in the quote.
+  const body = isSelection ? text.replace(/\r\n?|\n/g, "\n> ") : text.replace(/\s+/g, " ").slice(0, 140);
+  return `> ${author}：${body}\n\n`;
+}
+
+export function useMessageActions(scope: string, disabled: boolean) {
+  const [active, setActive] = useState<string>();
+  const toggle = useCallback((id: string) => setActive(current => current === id ? undefined : id), []);
+  useEffect(() => { setActive(undefined); }, [scope, disabled]);
+  useEffect(() => {
+    if (!active) return;
+    const outside = (event: Event) => {
+      if (!(event.target instanceof Element && event.target.closest('[data-message-actions="open"]'))) setActive(undefined);
+    };
+    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") setActive(undefined); };
+    document.addEventListener("click", outside, true);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("click", outside, true);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [active]);
+  return { active: disabled ? undefined : active, toggle };
+}
+
+export function messageActionTarget(id: string, open: boolean, toggle: (id: string) => void) {
+  return {
+    "data-message-actions": open ? "open" : "closed",
+    tabIndex: 0,
+    "aria-keyshortcuts": "Enter Space",
+    onClick(event: MouseEvent<HTMLElement>) {
+      if (event.defaultPrevented || event.button !== 0 || event.detail > 1 || window.getSelection()?.isCollapsed === false) return;
+      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, select, summary, [role="button"], [role="link"], [contenteditable], audio, video, img, .message-tools, .html-preview')) return;
+      toggle(id);
+    },
+    onKeyDown(event: KeyboardEvent<HTMLElement>) {
+      if (event.target !== event.currentTarget || event.repeat || (event.key !== "Enter" && event.key !== " ")) return;
+      event.preventDefault(); toggle(id);
+    },
+  };
+}
 
 export function SelectableMessage({ id, selection, toggle, children, disabled }: {
   id: string; selection: Set<string> | null; toggle: (id: string) => void; children: ReactNode; disabled?: boolean;
 }) {
   const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null);
   const held = useRef(false);
+  const touchText = useRef(false);
   const cancel = () => { if (press.current) clearTimeout(press.current.timer); press.current = null; };
   useEffect(() => cancel, []);
   const selecting = !!selection && !disabled;
   return <div className={selecting ? "selectable-message selecting" : "selectable-message"}
     onPointerDown={event => {
       cancel(); held.current = false;
-      if (disabled || selection || event.button !== 0 || !event.isPrimary) return;
+      // Let the browser start a range, even when the pointer rests before
+      // dragging. A touch contextmenu can arrive before selectionchange.
+      const text = event.target instanceof Element && !!event.target.closest(".message .markdown");
+      touchText.current = text && event.pointerType === "touch";
+      if (disabled || selection || text || event.button !== 0 || !event.isPrimary) return;
       press.current = { x: event.clientX, y: event.clientY, timer: setTimeout(() => {
         held.current = true; toggle(id); window.getSelection()?.removeAllRanges(); cancel();
       }, 500) };
@@ -24,8 +75,11 @@ export function SelectableMessage({ id, selection, toggle, children, disabled }:
     }}
     onPointerCancel={cancel} onPointerLeave={cancel} onPointerUp={cancel}
     onContextMenu={event => {
-      if (disabled) return;
-      event.preventDefault(); cancel();
+      cancel();
+      if (disabled || event.defaultPrevented || touchText.current) return;
+      const range = window.getSelection();
+      if (range && !range.isCollapsed && range.containsNode(event.currentTarget, true)) return;
+      event.preventDefault();
       if (!selection && !held.current) { held.current = true; toggle(id); }
     }}
     onClickCapture={event => {
@@ -96,10 +150,8 @@ export function MessageSelectionBar({ botId, groupId, ids, close, deleted, updat
   return <div className="message-selection-bar" role="toolbar" aria-label="聊天记录操作">
     <span>已选 {ids.length} 条</span>
     {mode ? <>
-      {mode !== "delete" && <select aria-label="目标会话" value={target} onChange={e => setTarget(e.target.value)}>
-        <option value="">选择目标会话</option>
-        {targets.map((item,index) => <option key={JSON.stringify([item.botId,item.conversationId,item.groupId])} value={index}>{item.name}</option>)}
-      </select>}
+      {mode !== "delete" && <Select aria-label="目标会话" value={target} onChange={setTarget}
+        options={[{ value: "", label: "选择目标会话" }, ...targets.map((item, index) => ({ value: String(index), label: item.name }))]}/>}
       <button disabled={busy || !ids.length || (mode !== "delete" && !target)} onClick={() => void submit()}>{mode === "delete" ? "确认删除" : "确认转发"}</button>
       <button disabled={busy} onClick={() => setMode(null)}>返回</button>
     </> : <>

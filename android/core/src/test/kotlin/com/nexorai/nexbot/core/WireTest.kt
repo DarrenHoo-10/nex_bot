@@ -41,6 +41,33 @@ class WireTest {
     }
 
     @Test
+    fun `phone and browser login replies decode and a password start has no resend wait`() {
+        val password = CoreJson.decodeFromString(LoginTransaction.serializer(), fixture("login-start.json"))
+        assertEquals(0, password.resendAfterSeconds)
+
+        val sms = CoreJson.decodeFromString(
+            LoginTransaction.serializer(),
+            """{"transactionId":"t","bindingToken":"b","stepId":"s","challenge":"sms_otp","expiresAt":1,"resendAfterSeconds":60}""",
+        )
+        assertEquals("sms_otp", sms.challenge)
+        assertEquals(60, sms.resendAfterSeconds)
+
+        val browser = CoreJson.decodeFromString(
+            BrowserLoginTransaction.serializer(),
+            """{"transactionId":"t","bindingToken":"b","authorizeUrl":"https://user.example.test/nexbot/authorize","expiresAt":5,"pollIntervalSeconds":3,"brand_new":true}""",
+        )
+        assertEquals("https://user.example.test/nexbot/authorize", browser.authorizeUrl)
+        assertEquals(3, browser.pollIntervalSeconds)
+        assertEquals(5L, browser.expiresAt)
+
+        val methods = CoreJson.decodeFromString(
+            IdentityInfo.serializer(),
+            """{"version":1,"coreId":"c","loginRequired":true,"initialized":true,"loginMethods":["password","sms","browser:google","browser:apple","apple"]}""",
+        )
+        assertEquals(listOf("password", "sms", "browser:google", "browser:apple", "apple"), methods.loginMethods)
+    }
+
+    @Test
     fun `full state carries memory bodies and the finished-work journal`() {
         val state = CoreJson.decodeFromString(CoreState.serializer(), fixture("state-full.json"))
         assertNull(state.view)

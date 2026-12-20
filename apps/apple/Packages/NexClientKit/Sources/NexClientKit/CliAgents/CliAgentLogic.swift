@@ -39,6 +39,15 @@ public enum CliComposerMode: Sendable, Equatable {
     case blocked(hint: String)
 }
 
+public enum CliSendStrategy: Sendable, Equatable {
+    /// Direct `/send` without outbox contract so the device delivers or reports the real rejection without parking in outbox.
+    case direct
+    /// Idempotent workbench outbox send (`delivery: "send"`).
+    case workbenchSend
+    /// Enqueue into the workbench outbox (`delivery: "queue"`).
+    case workbenchQueue
+}
+
 public enum CliSessions {
     public static func statusLabel(_ s: CliSession) -> String {
         if !s.online { return "电脑离线" }
@@ -71,14 +80,28 @@ public enum CliSessions {
     }
 
     /// The form paths are compared in: no Windows long-path prefix, one separator, no trailing slash, lower case.
+    private static let slashRunRegex = try! NSRegularExpression(pattern: #"[\\/]+"#)
+    private static let trailingSlashRegex = try! NSRegularExpression(pattern: #"[\\/]+$"#)
+    private static let driveRootRegex = try! NSRegularExpression(pattern: #"^[a-zA-Z]:$"#)
+    private static let codexScratchRegex = try! NSRegularExpression(pattern: #"/documents/codex/\d{4}-\d{2}-\d{2}(?:/|$)"#)
+    private static let zcodeScratchRegex = try! NSRegularExpression(pattern: #"/\.zcode/workspace/(?:default|\d{10,}-[0-9a-f]{6,}(?:-[0-9a-f]+)*)(?:/|$)"#)
+    private static let claudeWorktreeRootRegex = try! NSRegularExpression(pattern: #"^(.*?)[\\/]\.claude[\\/]worktrees(?:[\\/]|$)"#, options: .caseInsensitive)
+    private static let nexbotWorktreeRootRegex = try! NSRegularExpression(pattern: #"^(.*?)[\\/]\.nexbot-worktrees[\\/]([^\\/]+)(?:[\\/]|$)"#, options: .caseInsensitive)
+    private static let worktreeNameRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)"#, options: .caseInsensitive),
+        try! NSRegularExpression(pattern: #"[\\/]\.nexbot-worktrees[\\/][^\\/]+[\\/]([^\\/]+)"#, options: .caseInsensitive),
+    ]
+    private static let zhCNLocale = Locale(identifier: "zh-CN")
+
+    private static func regexMatches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
     public static func normalizePath(_ path: String) -> String {
-        var value = path
-        if value.lowercased().hasPrefix("\\\\?\\unc\\") {
-            value = "\\\\" + value.dropFirst(8)
-        } else if value.hasPrefix("\\\\?\\") {
-            value = String(value.dropFirst(4))
+        var value = stripLongPath(path)
+        if value.contains("\\") || value.contains("//") {
+            value = slashRunRegex.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: "/")
         }
-        value = value.replacingOccurrences(of: #"[\\/]+"#, with: "/", options: .regularExpression)
         if value.hasSuffix("/") { value.removeLast() }
         return value.lowercased()
     }
@@ -88,40 +111,44 @@ public enum CliSessions {
     public static func isScratchCwd(_ cwd: String) -> Bool {
         if cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         let clean = normalizePath(cwd)
-        if clean.range(of: #"/documents/codex/\d{4}-\d{2}-\d{2}(?:/|$)"#, options: .regularExpression) != nil { return true }
-        if clean.range(of: #"/\.zcode/workspace/(?:default|\d{10,}-[0-9a-f]{6,}(?:-[0-9a-f]+)*)(?:/|$)"#, options: .regularExpression) != nil { return true }
+        if clean.contains("/documents/codex/"), regexMatches(codexScratchRegex, in: clean) { return true }
+        if clean.contains("/.zcode/workspace/"), regexMatches(zcodeScratchRegex, in: clean) { return true }
         return false
     }
 
     /// Drops the Windows long-path prefix (`\\?\D:\x` -> `D:\x`, `\\?\UNC\h\s` -> `\\h\s`).
     public static func stripLongPath(_ path: String) -> String {
-        if path.lowercased().hasPrefix("\\\\?\\unc\\") { return "\\\\" + path.dropFirst(8) }
-        if path.hasPrefix("\\\\?\\") { return String(path.dropFirst(4)) }
-        return path
+        guard path.hasPrefix("\\\\?\\") else { return path }
+        let rest = path.dropFirst(4)
+        if rest.prefix(4).lowercased() == "unc\\" { return "\\\\" + rest.dropFirst(4) }
+        return String(rest)
     }
 
     private static func folderPath(_ path: String) -> String {
         let clean = stripLongPath(path)
-        let trimmed = clean.replacingOccurrences(of: #"[\\/]+$"#, with: "", options: .regularExpression)
-        return trimmed.isEmpty || trimmed.range(of: #"^[a-zA-Z]:$"#, options: .regularExpression) != nil ? clean : trimmed
+        guard clean.last == "/" || clean.last == "\\" else { return clean }
+        let trimmed = trailingSlashRegex.stringByReplacingMatches(in: clean, range: NSRange(clean.startIndex..., in: clean), withTemplate: "")
+        return trimmed.isEmpty || (trimmed.utf8.count == 2 && regexMatches(driveRootRegex, in: trimmed)) ? clean : trimmed
     }
 
     /// The repository root a linked-worktree cwd belongs to (`<root>/.claude/worktrees/<name>`,
     /// `<parent>/.nexbot-worktrees/<repo>/<name>`); any other cwd is its own root.
     public static func worktreeRoot(_ cwd: String) -> String {
         let clean = folderPath(cwd)
+        guard clean.range(of: "worktrees", options: .caseInsensitive) != nil else {
+            return clean.isEmpty ? cwd : clean
+        }
         let sep = clean.contains("\\") ? "\\" : "/"
-        if let regex = try? NSRegularExpression(pattern: #"^(.*?)[\\/]\.claude[\\/]worktrees(?:[\\/]|$)"#, options: .caseInsensitive),
-           let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+        let fullRange = NSRange(clean.startIndex..., in: clean)
+        if let m = claudeWorktreeRootRegex.firstMatch(in: clean, range: fullRange),
            let r = Range(m.range(at: 1), in: clean) {
             let root = String(clean[r])
-            if root.isEmpty || root.range(of: #"^[a-zA-Z]:$"#, options: .regularExpression) != nil {
+            if root.isEmpty || (root.utf8.count == 2 && regexMatches(driveRootRegex, in: root)) {
                 return root + sep
             }
             return root
         }
-        if let regex = try? NSRegularExpression(pattern: #"^(.*?)[\\/]\.nexbot-worktrees[\\/]([^\\/]+)(?:[\\/]|$)"#, options: .caseInsensitive),
-           let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+        if let m = nexbotWorktreeRootRegex.firstMatch(in: clean, range: fullRange),
            let r1 = Range(m.range(at: 1), in: clean),
            let r2 = Range(m.range(at: 2), in: clean) {
             return "\(clean[r1])\(sep)\(clean[r2])"
@@ -131,9 +158,10 @@ public enum CliSessions {
 
     /// The name of the linked worktree a cwd sits in, or nil.
     public static func worktreeName(_ cwd: String) -> String? {
-        for pattern in [#"[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)"#, #"[\\/]\.nexbot-worktrees[\\/][^\\/]+[\\/]([^\\/]+)"#] {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-               let m = regex.firstMatch(in: cwd, range: NSRange(cwd.startIndex..., in: cwd)),
+        guard cwd.range(of: "worktrees", options: .caseInsensitive) != nil else { return nil }
+        let fullRange = NSRange(cwd.startIndex..., in: cwd)
+        for regex in worktreeNameRegexes {
+            if let m = regex.firstMatch(in: cwd, range: fullRange),
                let r = Range(m.range(at: 1), in: cwd) {
                 return String(cwd[r])
             }
@@ -170,11 +198,12 @@ public enum CliSessions {
             known[s.deviceId] = CliDevice(id: s.deviceId, name: s.deviceId, online: s.online)
             order.append(s.deviceId)
         }
+        let byDevice = Dictionary(grouping: visible, by: \.deviceId)
         let recent: (CliSession, CliSession) -> Bool = { $0.lastActivityAt > $1.lastActivityAt }
         var groups: [CliDeviceGroup] = []
         for id in order {
             guard let device = known[id] else { continue }
-            let mine = visible.filter { $0.deviceId == id }.sorted(by: recent)
+            let mine = (byDevice[id] ?? []).sorted(by: recent)
             var folders: [String: CliFolderGroup] = [:]
             var folderOrder: [String] = []
             // a worktree sits under the repository it was made from; folders that show the same name are one project,
@@ -200,7 +229,7 @@ public enum CliSessions {
         }
         return groups.sorted {
             if $0.device.online != $1.device.online { return $0.device.online }
-            return $0.device.name.compare($1.device.name, locale: Locale(identifier: "zh-CN")) == .orderedAscending
+            return $0.device.name.compare($1.device.name, locale: Self.zhCNLocale) == .orderedAscending
         }
     }
 
@@ -247,6 +276,91 @@ public enum CliSessions {
         guard let idx = next.firstIndex(of: target) else { return [moving] + next }
         next.insert(moving, at: after ? idx + 1 : idx)
         return next
+    }
+
+    /// Compares two sessions newest-created first, falling back to `lastActivityAt` and `key` for deterministic ordering.
+    public static func createdDescending(_ a: CliSession, _ b: CliSession) -> Bool {
+        let ca = a.createdAt ?? a.lastActivityAt
+        let cb = b.createdAt ?? b.lastActivityAt
+        if ca != cb { return ca > cb }
+        if a.lastActivityAt != b.lastActivityAt { return a.lastActivityAt > b.lastActivityAt }
+        return a.key < b.key
+    }
+
+    /// Effective sort score (higher = earlier): user-defined `sortOrder` first, else `createdAt`, else `lastActivityAt`.
+    public static func sortScore(_ s: CliSession) -> Double {
+        s.sortOrder ?? Double(s.createdAt ?? s.lastActivityAt)
+    }
+
+    /// Orders sessions by user-defined `sortOrder` descending when present, falling back to `createdAt` descending, `lastActivityAt` descending, and `key` ascending.
+    public static func orderSessions(_ sessions: [CliSession]) -> [CliSession] {
+        sessions.sorted { a, b in
+            let sa = sortScore(a), sb = sortScore(b)
+            if sa != sb { return sa > sb }
+            return createdDescending(a, b)
+        }
+    }
+
+    /// Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+    /// breaking ties by UTF-16 code-unit order on `key` to match Web identically.
+    public static func orderRecentChildren(_ sessions: [CliSession]) -> [CliSession] {
+        sessions.sorted { a, b in
+            let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
+            let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
+            if sa != sb { return sa > sb }
+            let ca = a.createdAt ?? 0
+            let cb = b.createdAt ?? 0
+            if ca != cb { return ca > cb }
+            return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
+        }
+    }
+
+    /// Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`.
+    public static func computeSessionSortUpdates(
+        siblings: [CliSession],
+        movingKey: CliSessionKey,
+        targetKey: CliSessionKey,
+        after: Bool
+    ) -> [CliSessionSortUpdate] {
+        guard movingKey != targetKey else { return [] }
+        var ordered = orderSessions(siblings)
+        guard let from = ordered.firstIndex(where: { $0.key == movingKey }) else { return [] }
+        let moving = ordered.remove(at: from)
+        guard let targetIdx = ordered.firstIndex(where: { $0.key == targetKey }) else { return [] }
+        let insertAt = targetIdx + (after ? 1 : 0)
+        guard insertAt != from else { return [] }
+        ordered.insert(moving, at: insertAt)
+
+        let above = insertAt > 0 ? sortScore(ordered[insertAt - 1]) : nil
+        let below = insertAt + 1 < ordered.count ? sortScore(ordered[insertAt + 1]) : nil
+
+        if above == nil, let below {
+            return [CliSessionSortUpdate(key: movingKey, sortOrder: below + 1)]
+        }
+        if below == nil, let above {
+            return [CliSessionSortUpdate(key: movingKey, sortOrder: above - 1)]
+        }
+        if let above, let below {
+            let mid = (above + below) / 2
+            if mid < above && mid > below {
+                return [CliSessionSortUpdate(key: movingKey, sortOrder: mid)]
+            }
+            var start = insertAt - 1
+            let end = insertAt + 1
+            let anchor = sortScore(ordered[end])
+            while start > 0 && sortScore(ordered[start - 1]) <= anchor + Double(end - start + 1) {
+                start -= 1
+            }
+            var updates: [CliSessionSortUpdate] = []
+            for i in start..<(end) {
+                let nextScore = anchor + Double(end - i)
+                if ordered[i].sortOrder != nextScore {
+                    updates.append(CliSessionSortUpdate(key: ordered[i].key, sortOrder: nextScore))
+                }
+            }
+            return updates
+        }
+        return []
     }
 
     /// Running or waiting sessions on every computer, newest first: what the list pins above the projects.
@@ -302,13 +416,13 @@ public enum CliSessions {
 
     /// The session runs in a nex_bot terminal the app can attach to.
     public static func canAttach(_ s: CliSession) -> Bool {
-        s.online && s.state != .stopped && s.liveIn == .nexbot && s.terminal != nil
+        s.online && s.state != .stopped && s.liveIn == .nexbot && s.terminal?.isEmpty == false
     }
 
     public static func composerMode(_ s: CliSession) -> CliComposerMode {
         if !s.online { return .blocked(hint: "电脑离线") }
         if s.state == .stopped { return .stopped(hint: s.writerUnknown ? "可能在电脑上打开" : nil) }
-        if s.liveIn == .nexbot && s.terminal != nil { return .send(running: s.state == .running) }
+        if s.liveIn == .nexbot && s.terminal?.isEmpty == false { return .send(running: s.state == .running) }
         if s.sendVia == "acp" || s.sendVia == "host" { return .send(running: s.state == .running || s.state == .waiting) }
         if s.sendVia == "inbox" || s.sendVia == "daemon" {
             let canStop = s.engine == .claude && s.sendVia == "inbox" && (s.state == .running || s.state == .waiting)
@@ -318,6 +432,16 @@ public enum CliSessions {
         if s.liveIn == .desktop && s.engine == .codex { return .blocked(hint: "在 Codex 桌面应用中打开") }
         if s.liveIn == .desktop && s.engine == .zcode { return .blocked(hint: "在 ZCode 桌面应用中打开") }
         return .blocked(hint: s.writerUnknown ? "可能在电脑上打开" : "在电脑上运行")
+    }
+
+    /// How a composer send should hit `/send`: blocked non-stopped sessions bypass the outbox so deliverable
+    /// original sessions succeed directly and truly undeliverable ones surface the exact rejection without
+    /// silently parking in the outbox or wiping drafts.
+    public static func sendStrategy(for s: CliSession, queued: Bool, compactBlocks: Bool) -> CliSendStrategy {
+        if s.state != .stopped, case .blocked = composerMode(s) {
+            return .direct
+        }
+        return (queued || compactBlocks) ? .workbenchQueue : .workbenchSend
     }
 
     /// The absolute path check of the new-session sheet: a Windows drive, a UNC share or a POSIX path.
@@ -342,7 +466,8 @@ public enum CliCompact {
     public static let command = "/compact"
 
     /// nil means ordinary text. A bare command has an empty focus, not a chat payload.
-    public static func instructions(in text: String) -> String? {
+    public static func instructions(in text: String, engine: CliEngine? = nil) -> String? {
+        if let engine, engine != .claude && engine != .codex { return nil }
         let input = text.drop(while: \.isWhitespace)
         guard input.first == "/", input.prefix(command.count).lowercased() == command else { return nil }
         let rest = input.dropFirst(command.count)
@@ -381,7 +506,8 @@ public struct CliConversationTurn: Identifiable, Sendable {
     public let localDetails: [CliItem]?
 
     public var conclusion: CliItem? {
-        items.last { $0.kind == .assistant && $0.replyPhase != "artifact" } ?? items.last { $0.kind == .assistant }
+        let segment = items.suffix(from: (items.lastIndex { $0.kind == .user } ?? -1) + 1)
+        return segment.last { $0.kind == .assistant && $0.replyPhase != "artifact" } ?? segment.last { $0.kind == .assistant }
     }
 
     public var showsProgress: Bool {
@@ -392,6 +518,14 @@ public struct CliConversationTurn: Identifiable, Sendable {
         guard showsProgress, info.provisionalId == nil,
               let text = info.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         return text
+    }
+
+    /// A provisional reply can get a newer timestamp on each chunk. Its preview
+    /// follows the displayed records, including any captured guide.
+    public func pendingQueueStart<Row: Identifiable>(in rows: [Row]) -> Int where Row.ID == String {
+        guard showsProgress else { return 0 }
+        if let id = info.provisionalId, let index = rows.lastIndex(where: { $0.id == id }) { return index + 1 }
+        return preview == nil ? 0 : rows.count
     }
 }
 
@@ -535,11 +669,13 @@ public enum CliTranscript {
             let failed = tail?.kind == .notice && tail?.level == .error
             let state: CliTurnInfo.State = interrupted ? .aborted : live ? .running : failed ? .failed : .ended
             var provisionalId: String?
+            var abortedAssistants: [CliItem] = []
             for var item in pending {
                 switch item.kind {
                 case .turn: continue
                 case .user:
                     if isInterruptRecord(item.text) { continue }
+                    abortedAssistants.removeAll()
                 case .tool, .thinking:
                     details.append(item)
                     continue
@@ -548,24 +684,41 @@ public enum CliTranscript {
                     if item.level == .info && !CliCompact.isNotice(item.text) { details.append(item); continue }
                 case .assistant:
                     if item.replyPhase != "final", item.replyPhase != "artifact" {
-                        guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id,
-                              !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        let nonEmpty = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if live, !hasFinal, !interrupted, !failed, nonEmpty {
+                            if item.replyPhase == nil, item.id == tail?.id { provisionalId = item.id }
                             details.append(item)
-                            continue
+                            if item.replyPhase == "commentary" { item.replyPhase = nil }
+                        } else {
+                            guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id, nonEmpty else {
+                                if interrupted, nonEmpty { abortedAssistants.append(item) }
+                                details.append(item)
+                                continue
+                            }
+                            item.replyPhase = "final"
                         }
-                        if live { provisionalId = item.id } else { item.replyPhase = "final" }
+                    } else {
+                        abortedAssistants.removeAll()
                     }
                 }
                 item.turnId = id
                 appendVisible(item, to: &visible)
             }
+            if interrupted {
+                for var kept in abortedAssistants {
+                    kept.turnId = id
+                    kept.replyPhase = nil
+                    appendVisible(kept, to: &visible)
+                }
+            }
             if interrupted, let last = pending.last {
                 visible.append(CliItem(id: last.id, ts: last.ts, kind: .notice, text: "已中断", turnId: id))
             }
             if !visible.isEmpty || !details.isEmpty || live {
+                let hasVisibleAssistant = visible.contains { $0.kind == .assistant }
                 let info = CliTurnInfo(state: state, startedAt: first.ts, endedAt: live ? nil : pending.last?.ts,
                                        hasDetails: !details.isEmpty, revision: "",
-                                       preview: live && !hasFinal ? details.last(where: { $0.kind == .assistant })?.text : nil,
+                                       preview: live && !hasFinal && !hasVisibleAssistant ? details.last(where: { $0.kind == .assistant })?.text : nil,
                                        provisionalId: provisionalId)
                 turns.append(CliConversationTurn(id: id, info: info, items: visible, localDetails: details))
             }
@@ -591,6 +744,43 @@ public enum CliTranscript {
         }
         flush(live: active)
         return turns
+    }
+
+    /// Reclassify just the open turn when its final assistant record is replaced.
+    /// The caller can keep preceding rows, user anchors and translation eligibility.
+    /// A projected page may also update its leading turn metadata on every chunk.
+    public static func updatedLiveReply(_ last: CliConversationTurn, previous: [CliItem],
+                                        items: [CliItem], active: Bool) -> CliConversationTurn? {
+        guard active, last.showsProgress, previous.count == items.count,
+              let old = previous.last, let reply = items.last,
+              old.kind == .assistant, reply.kind == .assistant, old.replyPhase == nil, reply.replyPhase == nil,
+              old.id == reply.id, old.turnId == reply.turnId,
+              last.items.last?.id == reply.id, last.items.last?.kind == .assistant else { return nil }
+
+        let start: Int
+        if let turnID = reply.turnId {
+            guard last.localDetails == nil, last.id == turnID else { return nil }
+            start = previous.lastIndex { $0.turnId != turnID }.map { $0 + 1 } ?? 0
+        } else {
+            // Classic turns are named after the first raw item, including a start marker.
+            guard last.localDetails != nil, let index = previous.lastIndex(where: { $0.id == last.id }) else { return nil }
+            start = index
+        }
+        let end = items.count - 1
+        guard previous[..<start] == items[..<start] else { return nil }
+        if start < end {
+            var first = previous[start]
+            if reply.turnId != nil { first.turnInfo = items[start].turnInfo }
+            guard first == items[start], previous[(start + 1)..<end] == items[(start + 1)..<end] else { return nil }
+        }
+        // Compaction notices can merge across a turn boundary. Never reuse a prefix
+        // if a standalone classification changes the visible shape of this turn.
+        let turns = conversation(Array(items[start...]), active: active)
+        guard turns.count == 1, let next = turns.first, next.id == last.id, next.showsProgress,
+              (next.localDetails == nil) == (last.localDetails == nil),
+              next.items.last?.id == reply.id, next.items.last?.kind == .assistant,
+              next.items.count == last.items.count else { return nil }
+        return next
     }
 
     public static func completedReplies(_ items: [CliItem], active: Bool) -> Set<String> {
@@ -649,6 +839,9 @@ public enum CliTranscript {
         pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|</?[A-Za-z][^>\r\n]*>|https?://[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|(?<![\w/\\])(?:\.?[\w-]+(?:\.[\w-]+)*)\.(?:tsx?|jsx?|mjs|cjs|json|md|mdx|css|scss|less|html?|xml|svg|png|jpe?g|webp|gif|py|rs|go|java|kts?|swift|c|cpp|h|hpp|sh|zsh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|lock|sql|sqlite3?|db|txt|log|csv|pdf|exe|apk|ipa|dmg|zip|tar|gz|plist|pbxproj|xcodeproj|xcworkspace)\b|(?<![\w.-])\.(?:env|gitignore|dockerignore|npmrc|eslintrc|prettierrc)(?:\.[\w-]+)*\b|\b(?:Dockerfile|Makefile|Procfile)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b"#
     )
     private static let englishWordRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{3,}"#)
+    private static let englishPhraseRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z'’-])[A-Za-z]+(?:['’-][A-Za-z]+)*(?:[ \t]+[A-Za-z]+(?:['’-][A-Za-z]+)*){2,}"#)
+    private static let commandStartRegex = try! NSRegularExpression(pattern: #"^\s*(?:git|npm|pnpm|yarn|npx|bun|node|python|pip|cargo|docker|kubectl|curl|sudo)\s"#)
+    private static let sentenceWordRegex = try! NSRegularExpression(pattern: #"\b(?:a|an|the|this|that|i|we|you|it|is|are|was|were|will|can|please)\b"#, options: .caseInsensitive)
     private static let hanRegex = try! NSRegularExpression(pattern: #"\p{Han}"#)
     private static let letterRegex = try! NSRegularExpression(pattern: #"\p{L}"#)
 
@@ -673,7 +866,8 @@ public enum CliTranscript {
             if let mark { fence = mark; continue }
             if indentedCodeLineRegex.firstMatch(in: line, range: range) != nil &&
                 listItemProseLineRegex.firstMatch(in: line, range: range) == nil { continue }
-            if literalProseLineRegex.firstMatch(in: line, range: range) != nil { continue }
+            if literalProseLineRegex.firstMatch(in: line, range: range) != nil ||
+                commandStartRegex.firstMatch(in: line, range: range) != nil { continue }
             let cleaned = inlineNonProseRegex.stringByReplacingMatches(in: line, range: range, withTemplate: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty { out.append(cleaned) }
@@ -681,22 +875,31 @@ public enum CliTranscript {
         return out
     }
 
-    /// True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation.
-    public static func hasEnglishCandidate(_ source: String) -> Bool {
-        stripProseLines(source).contains { line in
-            let range = NSRange(line.startIndex..., in: line)
-            return englishWordRegex.firstMatch(in: line, range: range) != nil
+    private static func hasEnglishProse(_ prose: String) -> Bool {
+        let range = NSRange(prose.startIndex..., in: prose)
+        guard englishWordRegex.firstMatch(in: prose, range: range) != nil else { return false }
+        guard hanRegex.firstMatch(in: prose, range: range) != nil else { return true }
+        return englishPhraseRegex.matches(in: prose, range: range).contains { match in
+            guard let bounds = Range(match.range, in: prose) else { return false }
+            let phrase = String(prose[bounds])
+            let span = NSRange(phrase.startIndex..., in: phrase)
+            guard commandStartRegex.firstMatch(in: phrase, range: span) == nil else { return false }
+            let words = phrase.split(whereSeparator: \.isWhitespace)
+            if words.count == 3 && sentenceWordRegex.firstMatch(in: phrase, range: span) == nil { return false }
+            return words.filter { $0.first?.isLowercase == true }.count >= 2
         }
     }
 
-    /// Fallback rule for exposing the manual "翻译成中文" button:
-    /// strip code blocks, inline code, links, paths, and filenames; if translatable English words
-    /// remain and Chinese characters make up less than 50% of the remaining prose letters, allow
-    /// showing the translation button.
+    public static func hasEnglishCandidate(_ source: String) -> Bool {
+        stripProseLines(source).contains { line in
+            englishWordRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+        }
+    }
+
     public static func canOfferManualTranslation(_ source: String) -> Bool {
         let prose = stripProseLines(source).joined(separator: "\n")
         let range = NSRange(prose.startIndex..., in: prose)
-        guard englishWordRegex.firstMatch(in: prose, range: range) != nil else { return false }
+        guard hasEnglishProse(prose) else { return false }
         let letters = letterRegex.numberOfMatches(in: prose, range: range)
         guard letters > 0 else { return false }
         let han = hanRegex.numberOfMatches(in: prose, range: range)
@@ -780,6 +983,13 @@ public enum CliTranscript {
         if let removeIds, !removeIds.isEmpty {
             let removed = Set(removeIds)
             out.removeAll { removed.contains($0.id) }
+        }
+        // A single in-place stream update needs only the first matching ID. Leave sequence
+        // changes and batches to the ordered merge below.
+        if items.count == 1, let item = items.first,
+           let at = out.firstIndex(where: { $0.id == item.id }), out[at].seq == item.seq {
+            if out[at] != item { out[at] = item }
+            return SyncState(epoch: nextEpoch, items: out, more: nextMore)
         }
         if !items.isEmpty {
             var index = Dictionary(out.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -921,7 +1131,7 @@ public enum CliTranscript {
                 // the line Claude Code records when the user stops a turn is not the user's words
                 if isInterruptRecord(item.text) { blocks.append(.notice(id: item.id, level: .info, text: "你已中断本次请求")); continue }
                 var shown = item
-                shown.text = unwrapPastedContent(item.text)
+                if item.pasteRanges == nil { shown.text = unwrapPastedContent(item.text) }
                 blocks.append(.user(shown))
             case .assistant: blocks.append(.assistant(item))
             case .tool, .thinking:
@@ -966,9 +1176,20 @@ public enum CliTranscript {
         return unwrapped == text ? text : unwrapped.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let replyMarkerRegex = try! NSRegularExpression(pattern: #"(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)"#, options: .caseInsensitive)
+    private static let quoteChipMarkerRegex = try! NSRegularExpression(pattern: #"@\[Quote(?::|\])"#, options: .caseInsensitive)
+    private static let commandRecordRegex = try! NSRegularExpression(pattern: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#)
+
     public static func hasUserQuoteMarkup(_ text: String) -> Bool {
-        text.range(of: #"(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)"#, options: [.regularExpression, .caseInsensitive]) != nil
-            || text.range(of: #"@\[Quote(?::|\])"#, options: [.regularExpression, .caseInsensitive]) != nil
+        if text.contains("<!--"),
+           replyMarkerRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+            return true
+        }
+        if text.contains("@["),
+           quoteChipMarkerRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+            return true
+        }
+        return false
     }
 
     /// Parses Claude Code `<!-- reply N -->` quote-replies and Antigravity `@[Quote]` markers into structured parts
@@ -1085,10 +1306,13 @@ public enum CliTranscript {
     /// Splits serialized inline annotations (`引用「...」\n注释：...`) out of a sent user message
     /// while leaving side-chat quotes (`引用「...」\n\n...`) and plain text untouched (same rule as the web client).
     public static func parseSentAnnotations(_ raw: String) -> (text: String, annotations: [CliSentAnnotation]) {
-        let normalized = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        guard normalized.contains(annotationOpen), normalized.contains(annotationMid) else {
+        guard raw.contains(annotationOpen), raw.contains("注释：") else {
+            return (raw, [])
+        }
+        let normalized = raw.contains("\r")
+            ? raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : raw
+        guard normalized.contains(annotationMid) else {
             return (raw, [])
         }
         var annotations: [CliSentAnnotation] = []
@@ -1274,12 +1498,15 @@ public enum CliTranscript {
     /// A user record that is only a CLI command's bookkeeping (same rule as the web client).
     /// "[Request interrupted by user]", or "… for tool use" when the turn was stopped at a tool (same rule as the web client).
     public static func isInterruptRecord(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).range(of: #"^\[Request interrupted by user(?: for tool use)?\]$"#, options: .regularExpression) != nil
+        guard text.contains("Request interrupted by user") else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "[Request interrupted by user]" || trimmed == "[Request interrupted by user for tool use]"
     }
 
     public static func isCommandRecord(_ text: String) -> Bool {
-        CliCompact.instructions(in: text) != nil ||
-            text.range(of: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#, options: .regularExpression) != nil
+        if CliCompact.instructions(in: text) != nil { return true }
+        guard text.contains("<") else { return false }
+        return commandRecordRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     /// Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …"); nil for any other notice.
@@ -1323,9 +1550,11 @@ public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     public var by: CliResolvedBy?
     /// When this app saw it close (epoch ms).
     public var closedAt: Int?
+    /// Hidden after the user retried, dismissed it, or sent a follow-up message.
+    public var dismissed: Bool
     public var id: String { view.id }
-    public init(view: CliRequest, closed: Bool = false, decision: CliDecision? = nil, always: Bool = false, by: CliResolvedBy? = nil, closedAt: Int? = nil) {
-        self.view = view; self.closed = closed; self.decision = decision; self.always = always; self.by = by; self.closedAt = closedAt
+    public init(view: CliRequest, closed: Bool = false, decision: CliDecision? = nil, always: Bool = false, by: CliResolvedBy? = nil, closedAt: Int? = nil, dismissed: Bool = false) {
+        self.view = view; self.closed = closed; self.decision = decision; self.always = always; self.by = by; self.closedAt = closedAt; self.dismissed = dismissed
     }
 }
 
@@ -1354,11 +1583,19 @@ public struct CliRequestStore: Sendable, Equatable {
     public init() {}
 
     private mutating func put(_ key: CliSessionKey, _ list: [CliRequestRecord]) {
-        if list.isEmpty { records[key] = nil; return }
+        if list.isEmpty {
+            if records[key] != nil { records.removeValue(forKey: key) }
+            return
+        }
         let closed = list.filter(\.closed)
-        if closed.count <= Self.closedKeep { records[key] = list; return }
-        let drop = Set(closed.prefix(closed.count - Self.closedKeep).map(\.id))
-        records[key] = list.filter { !(drop.contains($0.id) && $0.closed) }
+        let finalList: [CliRequestRecord]
+        if closed.count <= Self.closedKeep {
+            finalList = list
+        } else {
+            let drop = Set(closed.prefix(closed.count - Self.closedKeep).map(\.id))
+            finalList = list.filter { !(drop.contains($0.id) && $0.closed) }
+        }
+        if records[key] != finalList { records[key] = finalList }
     }
 
     /// `requests` of a session is its whole pending list: it replaces the open cards. A card this app closed stays closed.
@@ -1382,7 +1619,7 @@ public struct CliRequestStore: Sendable, Equatable {
     public mutating func dropOpen() {
         var next: [CliSessionKey: [CliRequestRecord]] = [:]
         for (key, list) in records { let closed = list.filter(\.closed); if !closed.isEmpty { next[key] = closed } }
-        records = next
+        if next != records { records = next }
     }
 
     private mutating func close(_ key: CliSessionKey, _ id: String, by: CliResolvedBy?, decision: CliDecision?, always: Bool = false) {
@@ -1403,6 +1640,34 @@ public struct CliRequestStore: Sendable, Equatable {
         close(key, id, by: .nexbot, decision: decision, always: always)
     }
 
+    /// Hides lapsed cards once the user retries, dismisses them, or sends another message.
+    /// An open (locally expired) card is also closed as timeout so late lists do not restore it.
+    public mutating func dismiss(_ key: CliSessionKey, ids: [String]) {
+        guard let list = records[key], !list.isEmpty, !ids.isEmpty else { return }
+        let drop = Set(ids)
+        var changed = false
+        var kept: [CliRequestRecord] = []
+        var newlyClosed: [CliRequestRecord] = []
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        for var record in list {
+            guard drop.contains(record.id), !record.dismissed else {
+                kept.append(record)
+                continue
+            }
+            changed = true
+            record.dismissed = true
+            if record.closed {
+                kept.append(record)
+            } else {
+                record.closed = true
+                record.by = .timeout
+                record.closedAt = nowMs
+                newlyClosed.append(record)
+            }
+        }
+        if changed { put(key, kept + newlyClosed) }
+    }
+
     public static func state(of record: CliRequestRecord, now: Int) -> CliCardState {
         if !record.closed { return now > record.view.expiresAt + expiryGraceMs ? .expired : .pending }
         switch record.by {
@@ -1416,16 +1681,26 @@ public struct CliRequestStore: Sendable, Equatable {
         }
     }
 
-    /// The cards shown above the box: open ones, and closed ones for `closedShowMs` after they closed. Open cards first.
+    /// The cards shown above the box: open ones, closed ones for `closedShowMs` after they closed, and timed-out
+    /// requests indefinitely until retried or dismissed (§11). Open cards first.
     /// Closed `secret-reveal` cards stay mounted for 35 s so the user's 30 s countdown finishes cleanly.
     public static let revealClosedShowMs = 35_000
-    private static func closedDuration(for record: CliRequestRecord) -> Int {
-        record.view.kind == .secretReveal ? revealClosedShowMs : closedShowMs
+    private static func closedDuration(for record: CliRequestRecord) -> Int? {
+        if record.by == .timeout { return nil }
+        return record.view.kind == .secretReveal ? revealClosedShowMs : closedShowMs
     }
 
     public func shown(_ key: CliSessionKey, now: Int) -> [CliRequestRecord] {
-        let list = (records[key] ?? []).filter { !$0.closed || now < ($0.closedAt ?? 0) + Self.closedDuration(for: $0) }
-        return list.filter { !$0.closed } + list.filter(\.closed)
+        let list = (records[key] ?? []).filter { record in
+            guard !record.dismissed else { return false }
+            guard record.closed else { return true }
+            guard let duration = Self.closedDuration(for: record) else { return true }
+            return now < (record.closedAt ?? 0) + duration
+        }
+        let open = list.filter { !$0.closed }
+        let blocking = open.filter { $0.view.tool != "request_user_input_async" }
+        let deferred = open.filter { $0.view.tool == "request_user_input_async" }
+        return blocking + deferred + list.filter(\.closed)
     }
 
     public func pending(_ key: CliSessionKey, now: Int) -> [CliRequestRecord] {
@@ -1448,7 +1723,14 @@ public struct CliRequestStore: Sendable, Equatable {
         var next: Int?
         for list in records.values {
             for r in list {
-                let at = r.closed ? (r.closedAt ?? 0) + Self.closedDuration(for: r) + 1 : r.view.expiresAt + Self.expiryGraceMs + 1
+                if r.dismissed { continue }
+                let at: Int
+                if r.closed {
+                    guard let duration = Self.closedDuration(for: r) else { continue }
+                    at = (r.closedAt ?? 0) + duration + 1
+                } else {
+                    at = r.view.expiresAt + Self.expiryGraceMs + 1
+                }
                 if at <= now { continue }
                 if next == nil || at < next! { next = at }
             }
@@ -1517,6 +1799,12 @@ public struct CliRequestStore: Sendable, Equatable {
 
 public enum CliNotify {
     static let bodyMax = 80
+
+    /// Lock-screen titles must come from Core's sanitized projection, never the session row.
+    public static func mobileTitle(_ value: String?) -> String {
+        guard let title = value?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return "Agent 会话" }
+        return title
+    }
 
     /// Sessions waiting now that were not before. Nothing on the first list (`previous` nil).
     public static func newlyWaiting(previous: [CliSessionKey: CliSessionState]?, sessions: [CliSession]) -> [CliSession] {

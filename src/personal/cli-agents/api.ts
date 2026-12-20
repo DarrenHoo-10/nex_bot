@@ -1,13 +1,22 @@
-import { localCacheScope, queueLocalCache, readLocalCache } from "../local-content-cache";
+import { isSwitchSignal } from "../../../shared/public-errors";
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
+import { api, desktop } from "../api";
+import { cliRequestTimeoutMs } from "../../../shared/cli-request-timeouts.mjs";
+export { cliRequestTimeoutMs };
 import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ATTACH_NAME_MAX,
   CLI_ERROR_TEXT,
+  CLI_TRANSLATION_POLICY_VERSION,
   isCliEngine,
   isCliErrorCode,
+  parseCliAccountView,
+  parseCliAccountViews,
+  parseCliAuthFlowView,
+  parseCliHarnessStatuses,
+  parseCliHarnessUpgradeResult,
   parseCliKey,
   parseCliModelCatalog,
   parseSkillCatalog,
@@ -15,19 +24,34 @@ import {
   parseCliDeviceView,
   parseCliGitBranches,
   parseCliItems,
+  parseCliPasteRanges,
+  type CliPasteRange,
   parseCliSessionActivity,
   MAX_ITEMS_PER_MESSAGE,
   parseCliNamedWorktree,
   parseCliNamedWorktrees,
+  parseCliNoteContext,
+  type CliNoteContext,
+  type CliSessionSortUpdate,
   parseCliRequestView,
   parseCliSessionView,
+  type CliAccountUpsertInput,
+  type CliAccountView,
+  type CliAuthFlowView,
+  type CliAuthStartInput,
+  type CliAuthSubmitInput,
   type CliDelivery,
   type CliDeviceView,
+  type CliPermissionMode,
   type CliEngine,
   type CliErrorCode,
+  type CliForkPoint,
   type CliGitBranches,
+  type CliHarnessStatus,
+  type CliHarnessUpgradeResult,
   type CliItem,
   type CliLaunchOptions,
+  type ClaudeSessionSettings,
   type CliModelCatalog,
   type CliNamedWorktree,
   type CliDirListing,
@@ -40,14 +64,24 @@ import {
   type CliTranslationVerdictRecord,
 } from "../../../shared/cli-agents";
 import { compressPickedImage } from "./image-preview";
+import { agentWorkspaceScope, localCacheScope, rememberSentPreview } from "../local-content-cache";
+import { CLI_OSS_UPLOAD_THRESHOLD, CLI_OSS_PREFIX_BYTES, isCliOssObject } from "../../../shared/cli-oss";
 import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
 import {
   parseTeamRun,
   parseTeamRuns,
   parseTeamSettings,
+  type CliTeamRetryOptions,
   type CliTeamRunView,
   type CliTeamSettings,
 } from "./team";
+import {
+  parseDispatchDefaults,
+  type CliDispatchConfig,
+  type CliDispatchDefaults,
+} from "../../../shared/cli-dispatch";
+import { parseBoard } from "./board";
+import type { CliBoard } from "../../../shared/cli-board";
 import type {
   CliStatsActivityResponse,
   CliStatsModelsResponse,
@@ -56,10 +90,40 @@ import type {
   CliStatsSkillsResponse,
 } from "../../../shared/cli-stats";
 
-import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
+import { httpErrorText, readJson, userErrorText } from "../../lib/http-errors";
+
+export function markSeen(target: { key: CliSessionKey } | { all: true }) {
+  return call<{ ok: true }>("/seen", target);
+}
+
+export function reportDraft(key: CliSessionKey, active: boolean) {
+  return call<{ ok: true }>("/draft", { key, active });
+}
+
+export function acceptDispatch(id: string) {
+  return api<{ ok: true; accepted: boolean }>("bots/dispatches/accept", { id });
+}
+
+export function cancelDispatch(target: { id?: string; key?: CliSessionKey }) {
+  return api<{ ok: true; cancelled: boolean; id?: string; key?: CliSessionKey }>("bots/dispatches/cancel", target);
+}
 
 export function fetchSummarySettings(signal: AbortSignal) {
   return call<{available:boolean}>("/summary-settings",undefined,"GET",signal);
+}
+
+export interface CliNextStepSettings {
+  enabled: boolean;
+}
+
+export async function fetchNextStepSettings(signal?: AbortSignal): Promise<CliNextStepSettings> {
+  const data = await call<{ enabled?: unknown }>("/next-step/settings", undefined, "GET", signal);
+  return { enabled: data.enabled === true };
+}
+
+export async function saveNextStepSettings(enabled: boolean): Promise<CliNextStepSettings> {
+  const data = await call<{ enabled?: unknown }>("/next-step/settings", { enabled }, "PUT");
+  return { enabled: data.enabled === true };
 }
 
 export function fetchSessionSummary(key: string, signal: AbortSignal) {
@@ -68,6 +132,10 @@ export function fetchSessionSummary(key: string, signal: AbortSignal) {
 
 export function fetchTimeline(from: number, to: number, signal: AbortSignal) {
   return call<import("../../../shared/cli-timeline").CliTimeline>(`/timeline?from=${from}&to=${to}`, undefined, "GET", signal);
+}
+
+export async function fetchBoard(signal?: AbortSignal): Promise<CliBoard> {
+  return parseBoard(await call<unknown>("/board", undefined, "GET", signal));
 }
 
 export class CliApiError extends Error {
@@ -81,34 +149,61 @@ export class CliApiError extends Error {
 /** The one line the page shows for a failed call: Core's wording when it sent some, else the code's standard text. */
 export function cliErrorText(error: unknown, fallback = "操作失败"): string {
   if (error instanceof CliApiError) {
-    if (error.code) return error.detail?.trim() || CLI_ERROR_TEXT[error.code];
-    return error.message && !isTechnicalMessage(error.message) ? error.message : fallback;
+    if (error.code) return userErrorText(error.detail, CLI_ERROR_TEXT[error.code]);
+    return userErrorText(error, fallback);
   }
   return userErrorText(error, fallback);
 }
 
-/** `body` is sent as JSON, except a Blob, which goes as it is (an attachment). */
+/** A caller can cancel any request. The deadline covers response headers and the entire body. */
 async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timeout = new CliApiError(httpErrorText(408), undefined, 408);
+  // The Android bridge executes prepare, OSS POST and completion as one native request.
+  const nativeUpload = desktop?.platform === "android" && body instanceof Blob && body.size > CLI_OSS_UPLOAD_THRESHOLD;
+  const timer = setTimeout(() => controller.abort(timeout), nativeUpload ? 360_000 : cliRequestTimeoutMs(path));
+  // Electron protocol.handle creates a new Request without the renderer signal.
+  // This token belongs to one HTTP attempt, independent of the durable send IDs.
+  const token = desktop?.cancelCliRequest ? crypto.randomUUID() : undefined;
+  const headers: Record<string, string> = {};
+  if (token) headers["X-Nex-Cli-Request"] = token;
+  const aborted = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => {
+      reject(controller.signal.reason);
+      if (token) {
+        try { desktop?.cancelCliRequest?.(token); } catch { /* window closed */ }
+      }
+    }, { once: true });
+  });
   let response: Response;
+  let data: unknown;
   try {
-    const init: RequestInit | undefined = body === undefined
-      ? undefined
-      : body instanceof Blob
-        ? { method, headers: { "Content-Type": body.type || "application/octet-stream" }, body }
-        : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-    response = await fetch(`/api/cli-agents${path}`, signal ? { ...init, signal } : init);
-  } catch (error) {
-    // an aborted search is the caller's own doing, not a connection failure
-    if (signal?.aborted) throw error;
+    const init: RequestInit = { signal: controller.signal, headers };
+    if (body !== undefined) {
+      init.method = method;
+      headers["Content-Type"] = body instanceof Blob ? body.type || "application/octet-stream" : "application/json";
+      init.body = body instanceof Blob ? body : JSON.stringify(body);
+    }
+    response = await Promise.race([fetch(`/api/cli-agents${path}`, init), aborted]);
+    data = await Promise.race([readJson(response), aborted]);
+    controller.signal.throwIfAborted();
+  } catch {
+    controller.signal.throwIfAborted();
     throw new CliApiError(httpErrorText(0));
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
   }
-  // empty, or a proxy's HTML page while Core restarts
-  const data: unknown = await readJson(response);
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
+    if (response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
+    if (response.status === 402) window.dispatchEvent(new CustomEvent("nex-subscription-required", { detail: record }));
     const code = isCliErrorCode(record.code) ? record.code : undefined;
-    const detail = typeof record.error === "string" && record.error && !isTechnicalMessage(record.error) ? record.error : undefined;
+    const control = code === "busy" && typeof record.error === "string" && isSwitchSignal(record.error);
+    const detail = control ? String(record.error) : userErrorText(record.error, "") || undefined;
     throw new CliApiError(detail ?? httpErrorText(response.status), code, response.status, detail);
   }
   return data as T;
@@ -135,6 +230,7 @@ export interface CliSnapshot {
   requests: CliRequestView[];
   workbench: CliWorkbenchSession[];
   teams?: CliTeamRunView[];
+  paused?: boolean;
 }
 
 export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> {
@@ -143,7 +239,12 @@ export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> 
   const sessions = (Array.isArray(data.sessions) ? data.sessions : []).map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
   const requests = (Array.isArray(data.requests) ? data.requests : []).map(parseCliRequestView).filter((row): row is CliRequestView => row !== null);
   return { devices, sessions, requests, workbench: parseWorkbenchRows(data.workbench),
-    ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}) };
+    ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}),
+    ...(typeof data.paused === "boolean" ? { paused: data.paused } : {}) };
+}
+
+function hasTranslationTag(row: Record<string, unknown>) {
+  return row.decision !== undefined || row.policyVersion !== undefined || row.sourceHash !== undefined || row.retryAt !== undefined;
 }
 
 function parseTranslationVerdictRecord(value: unknown): CliTranslationVerdictRecord | undefined {
@@ -152,7 +253,15 @@ function parseTranslationVerdictRecord(value: unknown): CliTranslationVerdictRec
   const verdict: CliTranslationVerdict | undefined = row.verdict === "chinese" || row.verdict === "non_chinese" ? row.verdict : undefined;
   const decidedBy: CliTranslationDecider | undefined = row.decidedBy === "jev" || row.decidedBy === "rule" ? row.decidedBy : undefined;
   if (!verdict || typeof row.offerManual !== "boolean") return undefined;
-  return { verdict, offerManual: row.offerManual, decidedBy: decidedBy ?? "rule" };
+  const { decision, policyVersion, sourceHash, confidence, retryAt } = row;
+  if (!hasTranslationTag(row)) {
+    return { verdict, offerManual: row.offerManual, decidedBy: decidedBy ?? "rule" };
+  }
+  if (!decidedBy || (decision !== "skip" && decision !== "translate") || policyVersion !== CLI_TRANSLATION_POLICY_VERSION ||
+      typeof sourceHash !== "string" || !/^[0-9a-f]{64}$/.test(sourceHash)) return undefined;
+  if (confidence !== undefined && (typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0 || confidence > 1)) return undefined;
+  if (retryAt !== undefined && (decidedBy !== "rule" || typeof retryAt !== "number" || !Number.isSafeInteger(retryAt) || retryAt <= 0)) return undefined;
+  return { verdict, offerManual: row.offerManual, decidedBy, decision, policyVersion, sourceHash, confidence, retryAt };
 }
 
 function parseTranslationVerdicts(value: unknown): Record<string, CliTranslationVerdictRecord> | undefined {
@@ -188,7 +297,9 @@ export async function fetchTurnDetails(key: CliSessionKey, turnId: string, epoch
   const params = new URLSearchParams({ key, view: "detail", turnId, epoch: String(epoch) });
   if (before) params.set("before", before);
   const data = await call<Record<string, unknown>>(`/items?${params}`, undefined, "GET", signal);
-  if (data.view !== "detail" || data.epoch !== epoch || (data.key !== undefined && data.key !== key) || (data.turnId !== undefined && data.turnId !== turnId)) {
+  const segMatch = /^s(\d+)(?:@(\d+))?:/.exec(turnId);
+  const expectedEpoch = segMatch ? (segMatch[2] !== undefined ? Number(segMatch[2]) : undefined) : epoch;
+  if (data.view !== "detail" || (expectedEpoch !== undefined && data.epoch !== expectedEpoch) || (data.key !== undefined && data.key !== key) || (data.turnId !== undefined && data.turnId !== turnId)) {
     throw new CliApiError("本轮记录已变化");
   }
   const items = parseCliItems(data.items);
@@ -196,16 +307,18 @@ export async function fetchTurnDetails(key: CliSessionKey, turnId: string, epoch
   return { items, more: data.more === true };
 }
 
-export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
+export async function fetchItems(key: CliSessionKey, before?: string, signal?: AbortSignal): Promise<{
   items: CliItem[];
   view?: "conversation";
   more: boolean;
+  nextBefore?: string;
   epoch?: number;
   translationEnabled?: boolean;
+  translationAuto?: boolean;
   translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
 }> {
   const query = `?key=${encodeURIComponent(key)}&view=conversation${before ? `&before=${encodeURIComponent(before)}` : ""}`;
-  const data = await call<Record<string, unknown>>(`/items${query}`);
+  const data = await call<Record<string, unknown>>(`/items${query}`, undefined, "GET", signal);
   const items = data.view === "conversation" ? parseConversationItems(data.items) : parseCliItems(data.items);
   const epoch = typeof data.epoch === "number" && Number.isSafeInteger(data.epoch) && data.epoch >= 1 ? data.epoch : undefined;
   if (!items || data.view === "detail" || (data.view === "conversation" && !epoch)) throw new CliApiError("记录格式不对");
@@ -213,30 +326,39 @@ export async function fetchItems(key: CliSessionKey, before?: string): Promise<{
   return {
     items,
     more: data.more === true,
+    ...(typeof data.nextBefore === "string" && data.nextBefore ? { nextBefore: data.nextBefore } : {}),
     ...(data.view === "conversation" ? { view: data.view } : {}),
     ...(epoch !== undefined ? { epoch } : {}),
     ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}),
+    ...(typeof data.translationAuto === "boolean" ? { translationAuto: data.translationAuto } : {}),
     ...(translationVerdicts ? { translationVerdicts } : {}),
   };
 }
 
+export interface CliTranslationPolicy {
+  enabled: boolean | null;
+  auto: boolean;
+}
+
+export async function fetchTranslationPolicy(signal?: AbortSignal): Promise<CliTranslationPolicy> {
+  const data = await call<{ version?: unknown; available?: unknown; auto?: unknown }>("/translation-settings", undefined, "GET", signal);
+  return {
+    enabled: typeof data.version === "number" && data.version > 0 ? data.available === true : null,
+    auto: data.auto === true,
+  };
+}
+
 export async function fetchTranslationEnabled(signal?: AbortSignal): Promise<boolean | null> {
-  const data = await call<{ version?: unknown; available?: unknown }>("/translation-settings", undefined, "GET", signal);
-  return typeof data.version === "number" && data.version > 0 ? data.available === true : null;
+  return (await fetchTranslationPolicy(signal)).enabled;
 }
 
-export interface CliTranslationReplyOutcome {
+export interface CliTranslationReplyOutcome extends Partial<CliTranslationVerdictRecord> {
   translation?: string;
-  verdict?: CliTranslationVerdict;
-  offerManual?: boolean;
-  decidedBy?: CliTranslationDecider;
 }
 
-interface CachedTranslationOutcome {
-  translation?: string;
-  verdict?: CliTranslationVerdict;
-  offerManual?: boolean;
-  decidedBy?: CliTranslationDecider;
+async function translationSourceHash(source: string) {
+  const digest = await globalThis.crypto?.subtle?.digest("SHA-256", new TextEncoder().encode(source)).catch(() => undefined);
+  return digest && Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 export async function translateReply(
@@ -244,22 +366,18 @@ export async function translateReply(
   itemId: string,
   source: string,
   signal: AbortSignal,
-  options?: { manual?: boolean; settled?: boolean },
+  options?: { manual?: boolean; settled?: boolean; verdict?: CliTranslationVerdictRecord },
 ): Promise<CliTranslationReplyOutcome> {
-  const scope = localCacheScope();
-  const digest = scope && globalThis.crypto?.subtle ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)).catch(() => undefined) : undefined;
-  const cacheKey = digest ? `cli-translation:zh:v2:${key}:${itemId}:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("")}` : undefined;
-  const stored = cacheKey ? await readLocalCache<CachedTranslationOutcome>(scope, cacheKey, true) : undefined;
-  signal.throwIfAborted();
-  if (stored) {
-    if (typeof stored.translation === "string" && stored.translation && stored.translation !== source) {
-      return stored;
-    }
-    if (!options?.manual && (stored.verdict === "chinese" || stored.verdict === "non_chinese")) {
-      return stored;
-    }
+  // Only a skip tag can satisfy this request locally. Translated text belongs to
+  // Core's selected model, and a streaming edit may reuse the same item ID.
+  const tag = !options?.manual ? parseTranslationVerdictRecord(options?.verdict) : undefined;
+  let hash: string | undefined;
+  if (tag?.decision === "skip" && (tag.retryAt === undefined || tag.retryAt > Date.now())) {
+    hash = await translationSourceHash(source);
+    signal.throwIfAborted();
+    if (hash && tag.sourceHash === hash) return tag;
   }
-  const result = await call<{ translation?: unknown; verdict?: unknown; offerManual?: unknown; decidedBy?: unknown }>(
+  const result = await call<Record<string, unknown>>(
     "/translate",
     {
       key,
@@ -271,16 +389,16 @@ export async function translateReply(
     "POST",
     signal,
   );
-  const translation = typeof result.translation === "string" && result.translation !== source ? result.translation : undefined;
-  const parsedVerdict = parseTranslationVerdictRecord(result);
-  const outcome: CliTranslationReplyOutcome = {
-    ...(translation ? { translation } : {}),
-    ...parsedVerdict,
-  };
-  if (cacheKey && !signal.aborted && (translation || (!options?.manual && parsedVerdict))) {
-    queueLocalCache(scope, cacheKey, outcome);
+  const verdict = parseTranslationVerdictRecord(result);
+  if (hasTranslationTag(result)) {
+    if (!verdict?.sourceHash) return {};
+    hash ??= await translationSourceHash(source);
+    signal.throwIfAborted();
+    if (hash && hash !== verdict.sourceHash) return {};
+    if (!options?.manual && verdict.decision === "skip") return verdict;
   }
-  return outcome;
+  const translation = typeof result.translation === "string" && result.translation !== source ? result.translation : undefined;
+  return { ...verdict, ...(translation ? { translation } : {}) };
 }
 
 /** `parentId` binds the started session to a pending branch row; `forkFrom` makes it a real context fork of that session (same computer and tool).
@@ -289,10 +407,11 @@ export const startSession = (
   deviceId: string,
   engine: CliEngine,
   cwd: string,
-  options: { branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; createDir?: boolean } & CliLaunchOptions = {},
+  options: { accountId?: string; branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; forkAt?: CliForkPoint; createDir?: boolean } & CliLaunchOptions = {},
 ) =>
   call<{ key: CliSessionKey; cwd?: string }>("/start", {
     deviceId, engine, cwd,
+    ...(options.accountId ? { accountId: options.accountId } : {}),
     ...(options.createDir ? { createDir: true } : {}),
     ...(options.branch ? { branch: options.branch } : {}),
     ...(options.branch && options.branchDirty ? { branchDirty: options.branchDirty } : {}),
@@ -303,9 +422,10 @@ export const startSession = (
     ...(options.requestId ? { requestId: options.requestId } : {}),
     ...(options.parentId ? { parentId: options.parentId } : {}),
     ...(options.forkFrom ? { forkFrom: options.forkFrom } : {}),
+    ...(options.forkFrom && options.forkAt ? { forkAt: options.forkAt } : {}),
     ...launchBody(options),
   });
-export const continueSession = (key: CliSessionKey, options: CliLaunchOptions = {}) => call<{ key: CliSessionKey }>("/continue", { key, ...launchBody(options) });
+export const continueSession = (key: CliSessionKey, options: CliLaunchOptions & { accountId?: string } = {}) => call<{ key: CliSessionKey; pendingHandoff?: boolean }>("/continue", { key, ...(options.accountId ? { accountId: options.accountId } : {}), ...launchBody(options) });
 
 function launchBody(options: CliLaunchOptions): CliLaunchOptions {
   return {
@@ -367,7 +487,7 @@ export async function fetchSkills(deviceId: string, engine: CliEngine, cwd: stri
   if (key) query.set("key", key);
   const catalog = parseSkillCatalog(await call<unknown>(`/skills?${query}`, undefined, "GET", signal));
   if (!catalog) throw new CliApiError("技能列表格式不对");
-  return catalog.skills;
+  return [...catalog.skills, ...(catalog.commands ?? []).map(row => ({ ...row, kind: "command" as const }))];
 }
 
 /** A computer's model lists, read again after this long (the CLI's settings may change). */
@@ -375,12 +495,13 @@ const MODELS_TTL_MS = 60_000;
 const modelLists = new Map<string, { at: number; value: Promise<CliModelCatalog> }>();
 
 /** The rows the CLI's own `/model` picker shows on that computer. One request per computer and CLI a minute; a failure is not kept. */
-export function fetchModels(deviceId: string, engine: CliEngine): Promise<CliModelCatalog> {
-  const id = `${deviceId}
-${engine}`;
+export function fetchModels(deviceId: string, engine: CliEngine, accountId?: string): Promise<CliModelCatalog> {
+  const id = `${deviceId}\n${engine}\n${accountId ?? ""}`;
   const cached = modelLists.get(id);
   if (cached && Date.now() - cached.at < MODELS_TTL_MS) return cached.value;
-  const value = call<unknown>(`/models?deviceId=${encodeURIComponent(deviceId)}&engine=${encodeURIComponent(engine)}`, undefined, "GET").then((data) => {
+  const qs = new URLSearchParams({ deviceId, engine });
+  if (accountId) qs.set("accountId", accountId);
+  const value = call<unknown>(`/models?${qs}`, undefined, "GET").then((data) => {
     const catalog = parseCliModelCatalog(data);
     if (!catalog) throw new CliApiError("模型列表格式不对");
     return catalog;
@@ -388,6 +509,93 @@ ${engine}`;
   modelLists.set(id, { at: Date.now(), value });
   value.catch(() => { if (modelLists.get(id)?.value === value) modelLists.delete(id); });
   return value;
+}
+
+export async function fetchAccounts(deviceId: string, signal?: AbortSignal): Promise<CliAccountView[]> {
+  const data = await call<{ accounts?: unknown }>(`/accounts?deviceId=${encodeURIComponent(deviceId)}`, undefined, "GET", signal);
+  return parseCliAccountViews(data.accounts) ?? [];
+}
+
+export async function upsertAccount(deviceId: string, input: CliAccountUpsertInput): Promise<CliAccountView> {
+  const data = await call<{ account?: unknown }>("/accounts/upsert", { deviceId, ...input });
+  const parsed = parseCliAccountView(data.account);
+  if (!parsed) throw new CliApiError("账号格式不对");
+  forgetModels(deviceId);
+  return parsed;
+}
+
+export async function removeAccount(deviceId: string, id: string): Promise<{ ok: true }> {
+  const res = await call<{ ok: true }>("/accounts/remove", { deviceId, id });
+  forgetModels(deviceId);
+  return res;
+}
+
+export async function setDefaultAccount(deviceId: string, id: string): Promise<{ ok: true }> {
+  const res = await call<{ ok: true }>("/accounts/default", { deviceId, id });
+  forgetModels(deviceId);
+  return res;
+}
+
+export async function probeAccounts(deviceId: string, id?: string, includeQuota = true): Promise<CliAccountView[]> {
+  const data = await call<{ accounts?: unknown }>("/accounts/probe", { deviceId, ...(id ? { id } : {}), includeQuota });
+  return parseCliAccountViews(data.accounts) ?? [];
+}
+
+export async function fetchHarnessStatus(deviceId: string, refresh = false): Promise<CliHarnessStatus[]> {
+  const data = await call<{ harnesses?: unknown }>("/harnesses/status", { deviceId, ...(refresh ? { refresh: true } : {}) });
+  return parseCliHarnessStatuses(data.harnesses) ?? [];
+}
+
+export async function upgradeHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessUpgradeResult> {
+  const data = await call<unknown>("/harnesses/upgrade", { deviceId, engine });
+  const parsed = parseCliHarnessUpgradeResult(data);
+  if (!parsed) throw new CliApiError("升级结果格式不对");
+  return parsed;
+}
+
+export async function authStart(deviceId: string, input: CliAuthStartInput): Promise<CliAuthFlowView> {
+  const data = await call<{ flow?: unknown }>("/auth/start", { deviceId, ...input });
+  const parsed = parseCliAuthFlowView(data.flow);
+  if (!parsed) throw new CliApiError("登录状态格式不对");
+  return parsed;
+}
+
+export async function authSubmit(deviceId: string, input: CliAuthSubmitInput): Promise<CliAuthFlowView> {
+  const data = await call<{ flow?: unknown }>("/auth/submit", { deviceId, ...input });
+  const parsed = parseCliAuthFlowView(data.flow);
+  if (!parsed) throw new CliApiError("登录状态格式不对");
+  return parsed;
+}
+
+export async function fetchAuthFlow(deviceId: string, flowId: string): Promise<CliAuthFlowView | null> {
+  const qs = new URLSearchParams({ deviceId, flowId });
+  const data = await call<{ flow?: unknown }>(`/auth/flow?${qs}`, undefined, "GET");
+  return data.flow ? parseCliAuthFlowView(data.flow) : null;
+}
+
+export function materializeHandoff(key: CliSessionKey, options?: CliLaunchOptions): Promise<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean }> {
+  return call<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean }>("/sessions/materialize-handoff", { key, ...(options ? launchBody(options) : {}) });
+}
+
+export function authCancel(deviceId: string, flowId: string): Promise<{ ok: true }> {
+  return call<{ ok: true }>("/auth/cancel", { deviceId, flowId });
+}
+
+export async function switchSessionAccount(
+  key: CliSessionKey,
+  accountId: string,
+  forceStop = false,
+  expectedStartOpId?: string,
+): Promise<{ mode: "noop" | "native" | "handoff"; session: CliWorkbenchSession }> {
+  const data = await call<{ mode: "noop" | "native" | "handoff"; session: unknown }>("/sessions/switch-account", {
+    key,
+    accountId,
+    forceStop,
+    ...(expectedStartOpId ? { expectedStartOpId } : {}),
+  });
+  const parsed = parseWorkbench(data.session);
+  if (!parsed) throw new CliApiError("会话状态格式不对");
+  return { mode: data.mode, session: parsed };
 }
 
 /** Drops a computer's model lists, so a CLI found since they were read gets its own. */
@@ -421,12 +629,56 @@ export async function searchSessions(query: string, signal?: AbortSignal): Promi
   return hits;
 }
 
+type UploadPlan = { mode: "core" } | {
+  mode: "oss"; objectUrl: string; fields: Record<string, string>; ticket: string; fileKey: string;
+};
+
+async function uploadPayload(key: CliSessionKey, kind: "images" | "attach", name: string, file: Blob): Promise<{ path?: unknown }> {
+  const route = `/${kind}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`;
+  const inline = () => call<{ path?: unknown }>(route, file);
+  // Android's isolated WebView can talk only to Core. Its native transport handles OSS.
+  if (file.size <= CLI_OSS_UPLOAD_THRESHOLD || desktop?.platform === "android" || !globalThis.crypto?.subtle) return inline();
+  const scope = agentWorkspaceScope();
+  const plan = await call<UploadPlan>("/uploads/prepare", { key, kind, name, size: file.size }).catch(error => {
+    if (error instanceof CliApiError && error.status === 404 && !error.code) return { mode: "core" as const };
+    throw error;
+  });
+  if (scope !== agentWorkspaceScope()) throw new CliApiError("登录已失效");
+  if (plan?.mode === "core") return inline();
+  if (plan?.mode !== "oss" || !isCliOssObject(plan.objectUrl)) {
+    throw new CliApiError("附件上传地址无效");
+  }
+  const object = new URL(plan.objectUrl);
+  if (object.pathname !== "/" + plan.fields.key) throw new CliApiError("附件地址不匹配");
+  const aes = await crypto.subtle.importKey("raw", Uint8Array.from(atob(plan.fileKey), c => c.charCodeAt(0)), "AES-GCM", false, ["encrypt"]);
+  const parts: BlobPart[] = [];
+  for (const part of [file.slice(0, CLI_OSS_PREFIX_BYTES), file.slice(CLI_OSS_PREFIX_BYTES)]) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    parts.push(iv, await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, await part.arrayBuffer()));
+  }
+  const form = new FormData();
+  for (const [field, value] of Object.entries(plan.fields)) form.append(field, value);
+  form.append("file", new Blob(parts, { type: "application/octet-stream" }), "upload.enc");
+  if (scope !== agentWorkspaceScope()) throw new CliApiError("登录已失效");
+  // A simple PostObject request works without granting the web origin read access
+  // to the bucket. Only Core's authenticated read can confirm the opaque response.
+  try {
+    const response = await fetch(object.origin + "/", {
+      method: "POST", body: form, credentials: "omit", mode: "no-cors",
+      referrerPolicy: "no-referrer", signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok && response.type !== "opaque") throw new Error();
+  } catch { throw new CliApiError("附件上传失败，请重试"); }
+  if (scope !== agentWorkspaceScope()) throw new CliApiError("登录已失效");
+  return call("/uploads/complete", { key, ticket: plan.ticket, objectUrl: plan.objectUrl });
+}
+
 /** Uploads any file (including screenshots) directly to the session's computer and returns its local path for pasting into the terminal. */
 export async function attachTerminalFile(key: CliSessionKey, file: File): Promise<{ path: string }> {
   if (file.size <= 0) throw new CliApiError("空文件无法上传", "invalid", 400);
   if (file.size > CLI_ATTACH_MAX_BYTES) throw new CliApiError("附件不能超过 8 MB", "too_large", 413);
   const name = (file.name || "file").slice(-CLI_ATTACH_NAME_MAX);
-  const data = await call<{ path?: unknown }>(`/attach?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, file);
+  const data = await uploadPayload(key, "attach", name, file);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
   return { path: data.path };
 }
@@ -440,9 +692,12 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
   // Core takes a name of up to 200 units; the end keeps the extension
   const name = (file.name || "file").slice(-CLI_ATTACH_NAME_MAX);
   const media = image || video;
-  const data = await call<{ path?: unknown }>(`/${media ? "images" : "attach"}?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, image ? await compressPickedImage(file) : file);
+  const scope = localCacheScope();
+  const payload = image ? await compressPickedImage(file) : file;
+  const data = await uploadPayload(key, media ? "images" : "attach", name, payload);
   if (typeof data.path !== "string" || !data.path) throw new CliApiError("附件上传结果格式不对");
   if (media && !cliImageId(data.path)) throw new CliApiError(video ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片");
+  if (image) rememberSentPreview(scope, data.path, payload);
   return { path: data.path };
 }
 /** `delivery` and `waiting` come only from a session outside nex_bot's terminals; the
@@ -452,6 +707,8 @@ export interface WorkbenchSendResult { messageId: string; operationId?: string; 
 export type SendOutcome = SendResult & Partial<WorkbenchSendResult>;
 
 export interface SendOptions {
+  pasteRanges?: CliPasteRange[];
+  claudeSettings?: ClaudeSessionSettings;
   delivery?: "send" | "queue" | "steer";
   clientMessageId?: string;
   requestId?: string;
@@ -461,15 +718,43 @@ export interface SendOptions {
   revisesMessageId?: string;
 }
 
+/** The original dispatch identity stays with the restored draft, not all messages with the same text. */
+export interface SendRetry {
+  key: CliSessionKey;
+  text: string;
+  options: SendOptions;
+  scope: ReturnType<typeof agentWorkspaceScope>;
+}
+
+export class UncertainSendError extends CliApiError {
+  constructor(status: number, readonly retry?: SendRetry) {
+    super("发送结果待确认", "unknown", status, "发送结果待确认");
+  }
+}
+
 export async function sendMessage(key: CliSessionKey, text: string, options: SendOptions = {}): Promise<SendOutcome> {
-  const withContract = options.clientMessageId !== undefined || options.requestId !== undefined || options.delivery !== undefined;
+  const scope = agentWorkspaceScope();
+  const { requestId, clientMessageId } = options;
+  const withContract = clientMessageId !== undefined || requestId !== undefined || options.delivery !== undefined;
   const waiting = options.delivery === "steer" && (options.questionId || options.interruptWaiting);
-  const data = await call<Record<string, unknown>>(
-    waiting ? "/steer-waiting" : "/send",
-    withContract
-      ? { key, text, ...options, delivery: options.delivery ?? "send" }
-      : { key, text },
-  );
+  let data: Record<string, unknown>;
+  try {
+    data = await call<Record<string, unknown>>(
+      options.revisesMessageId ? "/regenerate" : waiting ? "/steer-waiting" : "/send",
+      withContract ? { key, text, ...options, delivery: options.delivery ?? "send" } : { key, text, pasteRanges: options.pasteRanges },
+    );
+    if (!data) throw new CliApiError(httpErrorText(0));
+  } catch (error) {
+    if (!(error instanceof CliApiError) || error.code || ![0, 408, 502, 504].includes(error.status)) throw error;
+    if (!clientMessageId || !requestId || scope !== agentWorkspaceScope()) throw new UncertainSendError(error.status);
+    // A lost response can follow a successful write. Only read the receipt here.
+    const query = new URLSearchParams({ key, requestId, clientMessageId });
+    const receipt = await call<Record<string, unknown>>(`/send-receipt?${query}`, undefined, "GET").catch(() => null);
+    if (!receipt || typeof receipt.messageId !== "string" || typeof receipt.status !== "string" || scope !== agentWorkspaceScope()) {
+      throw new UncertainSendError(error.status, { key, text, options, scope });
+    }
+    data = receipt;
+  }
   return {
     turn: typeof data.turn === "number" ? data.turn : 0,
     ...(typeof data.started === "boolean" ? { started: data.started } : {}),
@@ -496,6 +781,8 @@ export const steerQueued = (entryId: string, expectedVersion: number, options: P
   call<{ entry: { status: string } }>(options.questionId || options.interruptWaiting ? "/steer-waiting" : "/queue/steer", { entryId, expectedVersion, ...options });
 export const interruptSession = (key: CliSessionKey) => call<{ outcome: string }>("/interrupt", { key });
 export const hideSession = (key: CliSessionKey, hidden: boolean) => call<{ ok: boolean }>("/hide", { key, hidden });
+export const reorderSessions = (orders: readonly CliSessionSortUpdate[]) =>
+  call<{ ok: boolean; count: number }>("/sessions/reorder", { orders });
 export const hideSessions = async (keys: readonly CliSessionKey[], hidden: boolean): Promise<{ ok: boolean; count: number }> => {
   const unique = [...new Set(keys)];
   if (!unique.length) return { ok: true, count: 0 };
@@ -506,9 +793,9 @@ export const hideSessions = async (keys: readonly CliSessionKey[], hidden: boole
   return call<{ ok: boolean; count: number }>("/hide", { keys: unique, hidden });
 };
 
-/** An answer: allow or deny, with the chosen labels for a question; `always` allows such calls for the rest of the session. */
+/** Discussion and skip discard draft answers and never grant session permission. */
 export const answerRequest = (id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) =>
-  call<{ outcome: string }>("/answer", { id, decision, ...(answers ? { answers } : {}), ...(always ? { always: true } : {}) });
+  call<{ outcome: string }>("/answer", { id, decision, ...(decision === "allow" && answers ? { answers } : {}), ...(decision === "allow" && always ? { always: true } : {}) });
 
 export const forkSession = (key: CliSessionKey, botId: string, itemId?: string) =>
   call<{ botId: string; conversationId: string }>(itemId === undefined ? "/fork" : "/fork-message", { key, botId, itemId });
@@ -527,9 +814,13 @@ export interface CliWorkbenchSession {
   title: string;
   archived: boolean;
   version: number;
+  activeAccountId?: string;
+  segmentCount?: number;
+  hasPendingHandoff?: boolean;
 }
 
 export interface CliQueueEntry {
+  pasteRanges?: CliPasteRange[];
   id: string;
   command?: "compact";
   clientMessageId?: string;
@@ -580,6 +871,9 @@ function parseWorkbench(value: unknown): CliWorkbenchSession | null {
     title: typeof row.title === "string" ? row.title : "",
     archived: row.archived === true,
     version: typeof row.version === "number" ? row.version : 0,
+    ...(typeof row.activeAccountId === "string" && row.activeAccountId ? { activeAccountId: row.activeAccountId } : {}),
+    ...(typeof row.segmentCount === "number" && row.segmentCount > 1 ? { segmentCount: row.segmentCount } : {}),
+    ...(row.hasPendingHandoff === true ? { hasPendingHandoff: true } : {}),
   };
 }
 
@@ -602,6 +896,7 @@ function queueResponse({ queue: value }: { queue: unknown }): CliQueue {
         id: String(entry.id),
         seq: Number(entry.seq) || 0,
         command: entry.command === "compact" ? "compact" : undefined,
+        pasteRanges: parseCliPasteRanges(entry.text, entry.pasteRanges),
         clientMessageId: typeof entry.clientMessageId === "string" ? entry.clientMessageId : undefined,
         delivery: entry.delivery === "queue" || entry.delivery === "send" || entry.delivery === "steer" ? entry.delivery : undefined,
         text: typeof entry.text === "string" ? entry.text : "",
@@ -624,8 +919,8 @@ export async function compactSession(key: CliSessionKey, options: { instructions
   return queueResponse(await call("/compact", { key, requestId: crypto.randomUUID(), ...options }));
 }
 
-export async function fetchGit(key: CliSessionKey): Promise<CliGitInfo> {
-  const data = await call<Record<string, unknown>>(`/sessions/git?key=${encodeURIComponent(key)}`, undefined, "GET");
+export async function fetchGit(key: CliSessionKey, signal?: AbortSignal): Promise<CliGitInfo> {
+  const data = await call<Record<string, unknown>>(`/sessions/git?key=${encodeURIComponent(key)}`, undefined, "GET", signal);
   const source = data.source;
   if (source !== "worktree" && source !== "folder" && source !== "none" && source !== "failed") throw new CliApiError("Git 状态读取失败");
   return {
@@ -655,6 +950,7 @@ export interface CliNote {
   start: number;
   end: number;
   quote: string;
+  context?: CliNoteContext;
   body: string;
   version: number;
 }
@@ -664,6 +960,7 @@ function parseNote(value: unknown): CliNote | null {
   if (!row || typeof row.id !== "string" || typeof row.message !== "string" || typeof row.quote !== "string" || typeof row.body !== "string") return null;
   return {
     id: row.id, message: row.message, quote: row.quote, body: row.body,
+    context: parseCliNoteContext(row.context),
     num: typeof row.num === "number" ? row.num : 1,
     start: typeof row.start === "number" ? row.start : 0,
     end: typeof row.end === "number" ? row.end : 0,
@@ -676,7 +973,7 @@ export async function fetchNotes(key: CliSessionKey): Promise<CliNote[]> {
   return (Array.isArray(data.notes) ? data.notes : []).map(parseNote).filter((note): note is CliNote => note !== null);
 }
 
-export async function createNote(key: CliSessionKey, note: { id: string; message: string; quote: string; body: string; num: number; start?: number; end?: number }): Promise<CliNote> {
+export async function createNote(key: CliSessionKey, note: Omit<CliNote, "version" | "start" | "end"> & { start?: number; end?: number }): Promise<CliNote> {
   const data = await call<{ note?: unknown }>("/notes", { key, ...note });
   const saved = parseNote(data.note);
   if (!saved) throw new CliApiError("注释保存失败");
@@ -699,7 +996,7 @@ export const renameWorkbenchSession = (ref: WorkbenchRef, title: string) =>
 export const archiveWorkbenchSession = (ref: WorkbenchRef, archived: boolean) =>
   call<{ session: unknown }>(archived ? "/sessions/archive" : "/sessions/restore", ref);
 export const deleteWorkbenchSession = (ref: WorkbenchRef) =>
-  call<{ session: unknown }>("/sessions/delete", ref);
+  call<{ session: unknown; deletedKeys?: CliSessionKey[] }>("/sessions/delete", ref);
 
 /** `triage` classifies finished turns with a model; `decide` and `wake` only act on its verdict. */
 export interface SupervisionSettings { transientRetry: boolean; usageLimit: boolean; wakeup: boolean; triage: boolean; decide: boolean; wake: boolean }
@@ -741,6 +1038,16 @@ export async function saveSupervision(settings: Partial<SupervisionSettings>): P
   return parseSupervision(await call<unknown>("/supervision", { settings }, "PUT"));
 }
 
+export async function fetchAutomationPause(signal?: AbortSignal): Promise<{ paused: boolean }> {
+  const data = await call<{ paused?: unknown }>("/pause", undefined, "GET", signal);
+  return { paused: data.paused === true };
+}
+
+export async function setAutomationPause(paused: boolean): Promise<{ paused: boolean }> {
+  const data = await call<{ paused?: unknown }>("/pause", { paused }, "PUT");
+  return { paused: data.paused === true };
+}
+
 // ---------------------------------------------------------------------------
 // Multi-agent collaboration ("协作")
 
@@ -773,6 +1080,15 @@ export async function stopTeamWorker(runId: string, workerName: string): Promise
   return parseTeamRun(data.run);
 }
 
+export async function retryTeamWorker(runId: string, workerName: string, options: CliTeamRetryOptions = {}): Promise<CliTeamRunView | null> {
+  const data = await call<{ run?: unknown }>(
+    `/teams/${encodeURIComponent(runId)}/workers/${encodeURIComponent(workerName)}/retry`,
+    // An unpicked model or effort means the engine default, not an empty override.
+    { requestId: crypto.randomUUID(), ...Object.fromEntries(Object.entries(options).filter(([, value]) => value)) },
+  );
+  return parseTeamRun(data.run);
+}
+
 export async function fetchTeamSettings(): Promise<CliTeamSettings> {
   const data = await call<{ settings?: unknown }>("/team-settings", undefined, "GET");
   return parseTeamSettings(data.settings ?? data);
@@ -781,6 +1097,21 @@ export async function fetchTeamSettings(): Promise<CliTeamSettings> {
 export async function saveTeamSettings(patch: Partial<CliTeamSettings>): Promise<CliTeamSettings> {
   const data = await call<{ settings?: unknown }>("/team-settings", { settings: patch }, "PUT");
   return parseTeamSettings(data.settings ?? data);
+}
+
+export async function fetchDispatchDefaults(): Promise<CliDispatchDefaults> {
+  const data = await call<unknown>("/dispatch-defaults", undefined, "GET");
+  return parseDispatchDefaults(data);
+}
+
+export async function saveGlobalDispatchDefaults(config: CliDispatchConfig | null): Promise<CliDispatchDefaults> {
+  const data = await call<unknown>("/dispatch-defaults", { global: config }, "PUT");
+  return parseDispatchDefaults(data);
+}
+
+export async function saveBotDispatchDefaults(botId: string, config: CliDispatchConfig | null): Promise<CliDispatchDefaults> {
+  const data = await call<unknown>("/dispatch-defaults", { botId, config }, "PUT");
+  return parseDispatchDefaults(data);
 }
 
 // ---------------------------------------------------------------------------

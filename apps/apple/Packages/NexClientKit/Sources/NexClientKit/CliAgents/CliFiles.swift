@@ -15,6 +15,19 @@ public struct CliFileRef: Sendable, Hashable {
     public init(path: String, line: Int? = nil, endLine: Int? = nil, column: Int? = nil) {
         self.path = path; self.line = line; self.endLine = endLine; self.column = column
     }
+
+    /// TextKit selections, syntax spans and file annotations all use UTF-16, not grapheme offsets.
+    public func lineRange(in text: String) -> NSRange? {
+        guard let line, line > 0 else { return nil }
+        let last = max(line, endLine ?? line)
+        var current = 1, start = 0
+        for (index, unit) in text.utf16.enumerated() where unit == 10 {
+            if current == last { return NSRange(location: start, length: index + 1 - start) }
+            current += 1
+            if current == line { start = index + 1 }
+        }
+        return current >= line ? NSRange(location: start, length: text.utf16.count - start) : nil
+    }
 }
 
 public enum CliFileKind: String, Sendable {
@@ -30,6 +43,8 @@ public struct CliFileSpan: Sendable, Hashable, Decodable {
 
 /// What `GET /api/cli-agents/file` answers. `content` is set for text, Markdown and HTML.
 public struct CliFileView: Sendable, Decodable {
+    /// Core's CLI_FILE_MAX_BYTES for original-file requests.
+    public static let rawLimit = 8 * 1024 * 1024
     /// the resolved absolute path on the computer
     public let path: String
     public let name: String
@@ -137,9 +152,28 @@ public enum CliFileRefs {
     private static let audio: Set<String> = ["mp3", "wav", "ogg", "m4a"]
     private static let markdown: Set<String> = ["md", "markdown", "mdown", "mkd", "mdx"]
     private static let html: Set<String> = ["html", "htm", "xhtml"]
+    private static let office: Set<String> = ["docx", "xlsx", "pptx", "doc", "xls", "ppt"]
     /// Files worth linking that the text catalog does not list.
-    private static let other: Set<String> = image.union(video).union(audio)
-        .union(["pdf", "docx", "xlsx", "pptx", "doc", "xls", "ppt", "zip", "woff", "woff2", "ttf", "otf", "wasm"])
+    private static let other: Set<String> = image.union(video).union(audio).union(office)
+        .union(["pdf", "zip", "woff", "woff2", "ttf", "otf", "wasm"])
+
+    public static func isOfficeFile(_ name: String) -> Bool { office.contains(fileExtension(name)) }
+
+    public static func canHaveSource(_ kind: CliFileKind, name: String) -> Bool {
+        [.text, .markdown, .html].contains(kind) || (kind == .image && fileExtension(name) == "svg")
+    }
+
+    /// For pre-fileKind responses and checking media extensions, not for overriding device.read snapshots.
+    public static func kindByName(_ name: String) -> CliFileKind {
+        let ext = fileExtension(name)
+        if markdown.contains(ext) { return .markdown }
+        if html.contains(ext) { return .html }
+        if image.contains(ext) { return .image }
+        if video.contains(ext) { return .video }
+        if audio.contains(ext) { return .audio }
+        if ext == "pdf" { return .pdf }
+        return FilePathMatcher.isKnownFormat(name) ? .text : .binary
+    }
 
     public static func fileName(_ path: String) -> String {
         path.split(whereSeparator: isSeparator).last.map(String.init) ?? path
@@ -176,12 +210,7 @@ public enum CliFileRefs {
             // file:///C:/x → C:/x; file:///home/x → /home/x; file://host/share is a network path
             if value.hasPrefix("/"), isDrive(value.dropFirst()) { value = String(value.dropFirst()) }
             else if !value.hasPrefix("/") { return nil }
-        } else if value.firstMatch(of: /^[A-Za-z][A-Za-z0-9+.\-]+:/) != nil, !isDrive(value) {
-            return nil
         }
-        let lead = Array(value.unicodeScalars.prefix(2))
-        if lead.count == 2, isSeparator(Character(lead[0])), isSeparator(Character(lead[1])) { return nil }
-        if value.hasPrefix("#") || value.hasPrefix("?") { return nil }
 
         var line: Int?, endLine: Int?, column: Int?
         if let match = value.firstMatch(of: /#L([0-9]{1,7})(?:C[0-9]{1,5})?(?:-L?([0-9]{1,7})(?:C[0-9]{1,5})?)?$/) {
@@ -200,10 +229,16 @@ public enum CliFileRefs {
         }
         if let cut = value.firstIndex(where: { $0 == "?" || $0 == "#" }) { value = String(value[..<cut]) }
         if loose, value.contains(/%[0-9A-Fa-f]{2}/) { value = value.removingPercentEncoding ?? value }
-        guard let first = value.first, let last = value.last, !first.isWhitespace, !last.isWhitespace,
+        // Check after the line suffix (README.md:12 is not a URL scheme) and percent decoding.
+        if value.firstMatch(of: /^[A-Za-z][A-Za-z0-9+.\-]*:/) != nil, !isDrive(value) { return nil }
+        let lead = Array(value.unicodeScalars.prefix(2))
+        if lead.count == 2, isSeparator(Character(lead[0])), isSeparator(Character(lead[1])) { return nil }
+        guard !value.hasPrefix("#"), !value.hasPrefix("?"), !value.hasPrefix("/api/attachments/"),
+              !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+              let first = value.first, let last = value.last, !first.isWhitespace, !last.isWhitespace,
               !value.hasSuffix("/"), !value.hasSuffix("\\") else { return nil }
         // `git add src/a.ts` in inline code is a command, not a file; absolute paths may contain spaces
-        if !loose, value.contains(where: \.isWhitespace), !isAbsolute(value) { return nil }
+        if !loose, value.contains(where: \.isWhitespace), !isAbsolute(value), !FilePathMatcher.isFilePath(value) { return nil }
         let name = fileName(value)
         guard !name.isEmpty, name != ".", name != ".." else { return nil }
         let separated = value.contains(where: isSeparator)
@@ -215,6 +250,38 @@ public enum CliFileRefs {
         if let line, line < 1 { return nil }
         let end = endLine.flatMap { end in line.flatMap { end >= $0 ? end : nil } }
         return CliFileRef(path: value, line: line, endLine: end, column: column.flatMap { $0 > 0 ? $0 : nil })
+    }
+
+    // As in shared/cli-files.ts, prose needs a folder and known extension. Don't eat the
+    // surrounding Chinese sentence or recognize the path component of a URL/domain.
+    private static let prosePath = try! NSRegularExpression(pattern:
+        #"(?<![A-Za-z0-9_/\\.~@:-])(?:file:///(?:[A-Za-z]:[\\/])?|(?:~|[A-Za-z]:)?[\\/]|(?:[A-Za-z0-9_.@+-]+|(?<!\p{Han})\p{Han}+)[\\/])"# +
+        #"(?:(?:[A-Za-z0-9_.@+-]+|\p{Han}+)[\\/])*[\p{L}\p{M}\p{N}_.@+-]*\.[A-Za-z0-9]{1,12}"# +
+        #"(?::[0-9]{1,7}(?::[0-9]{1,5})?(?:-[0-9]{1,7})?|#L[0-9]{1,7}(?:C[0-9]{1,5})?(?:-L?[0-9]{1,7}(?:C[0-9]{1,5})?)?)?(?![A-Za-z0-9_/\\])"#)
+
+    public typealias TextMatch = (range: Range<String.Index>, label: String, ref: CliFileRef)
+
+    public static func find(in text: String) -> [TextMatch] {
+        guard text.contains(where: isSeparator) else { return [] }
+        return prosePath.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard match.range.length <= 1024, let range = Range(match.range, in: text) else { return nil }
+            let label = String(text[range])
+            guard let ref = parse(label) else { return nil }
+            return (range, label, ref)
+        }
+    }
+
+    private static let sentFile = try! NSRegularExpression(pattern: #"(?m)^(附件：[^\r\n]+)\r?\n([^\r\n]+)$"#)
+
+    /// The upload label is display-only. The next line must name a file on the session's computer.
+    public static func sentFiles(in text: String) -> [TextMatch] {
+        guard text.contains("附件：") else { return [] }
+        return sentFile.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let range = Range(match.range, in: text), let label = Range(match.range(at: 1), in: text),
+                  let path = Range(match.range(at: 2), in: text), let ref = parse(String(text[path]), loose: true),
+                  ref.path.hasPrefix("/") || isDrive(ref.path) else { return nil }
+            return (range, String(text[label]), ref)
+        }
     }
 
     /// Resolve only a bare name, preserving the line selection and all explicit paths. Look up
@@ -250,9 +317,15 @@ public enum CliFileRefs {
         let separator = windows ? "\\" : "/"
         var parts = base.split(omittingEmptySubsequences: false, whereSeparator: isSeparator).map(String.init)
         if parts.count > 1, parts.last == "" { parts.removeLast() }
+        // Chat can also open shared-root-relative files (docs/index.md → ../report.pdf).
+        let rooted = isAbsolute(base) || base == "~" || isDrive(base + "/")
         for part in path.split(omittingEmptySubsequences: false, whereSeparator: isSeparator) {
             if part.isEmpty || part == "." { continue }
-            if part == ".." { if parts.count > 1 { parts.removeLast() }; continue }
+            if part == ".." {
+                if parts.count > (rooted ? 1 : 0), parts.last != ".." { parts.removeLast() }
+                else if !rooted { parts.append("..") }
+                continue
+            }
             parts.append(String(part))
         }
         let joined = parts.joined(separator: separator)

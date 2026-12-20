@@ -11,7 +11,8 @@ import java.io.IOException
 
 class WorkspaceTransportTest {
     @Test fun `bridge rejects remote urls traversal and credential endpoints`() {
-        for (path in listOf("https://elsewhere.test/api/state", "//elsewhere/api/state", "/api/../secret", "/api/%2e%2e/secret", "/api/a\\b", "/api/session", "/api/auth/respond", "/api/auth/refresh")) {
+        for (path in listOf("https://elsewhere.test/api/state", "//elsewhere/api/state", "/api/../secret", "/api/%2e%2e/secret", "/api/a\\b", "/api/session", "/api/auth/respond", "/api/auth/refresh",
+            "/api/devices/phone", "/api/devices/phone?x=1", "/api/./devices/phone", "/api/devices/phone ")) {
             assertFailsWith<IllegalArgumentException>(path) { WorkspaceTransport.validate(path, "POST") }
         }
         assertFailsWith<IllegalArgumentException> { WorkspaceTransport.validate("/api/state", "DELETE") }
@@ -52,6 +53,29 @@ class WorkspaceTransportTest {
             assertEquals("hi", attachReq.body.readUtf8())
         }
     }
+    @Test fun `attachment threshold and fallback stay inside the native bridge`() {
+        MockWebServer().use { server ->
+            val transport = WorkspaceTransport(server.url("/").toString(), { "fixture" })
+            val path = "/api/cli-agents/attach?key=dev%3Aagy%3Atest&name=file.bin"
+            val limit = 1024 * 1024
+            val small = java.util.Base64.getEncoder().encodeToString(ByteArray(limit))
+            server.enqueue(MockResponse().setBody("{}"))
+            assertEquals(200, transport.request(path, "POST", small).status)
+            assertEquals(path, server.takeRequest().path)
+            val large = java.util.Base64.getEncoder().encodeToString(ByteArray(limit + 1))
+            server.enqueue(MockResponse().setBody("""{"mode":"core"}"""))
+            server.enqueue(MockResponse().setBody("{}"))
+            assertEquals(200, transport.request(path, "POST", large).status)
+            val prepare = server.takeRequest()
+            assertEquals("/api/cli-agents/uploads/prepare", prepare.path)
+            assertTrue(prepare.bodySize < 512)
+            assertEquals((limit + 1).toLong(), server.takeRequest().bodySize)
+            server.enqueue(MockResponse().setBody("""{"mode":"oss","objectUrl":"https://other.invalid/file"}"""))
+            assertFailsWith<IllegalArgumentException> { transport.request(path, "POST", large) }
+            assertEquals(4, server.requestCount)
+        }
+    }
+
     @Test fun `a second viewer uses the private disk copy and logout blocks cache access`() {
         val directory = java.nio.file.Files.createTempDirectory("cli-history").toFile()
         try {
@@ -89,7 +113,7 @@ class WorkspaceTransportTest {
         }
     }
     @Test fun `long-running cli-agents endpoints use the extended timeout`() {
-        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/items", "/api/cli-agents/images", "/api/bots/avatars")) {
+        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/regenerate", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/items", "/api/cli-agents/images", "/api/bots/avatars", "/api/account/delete")) {
             assertTrue(WorkspaceTransport.usesLongTimeout(route, null, "POST"), route)
         }
         assertTrue(WorkspaceTransport.usesLongTimeout("/api/bots/avatars/12345678-0000-4000-8000-000000000000", null, "GET"))
@@ -137,5 +161,43 @@ class WorkspaceTransportTest {
                 assertEquals(0, destination.requestCount)
             }
         }
+    }
+    @Test fun `stale storageGeneration never recreates deleted cache directory or deletes newer files`() {
+        val root = java.nio.file.Files.createTempDirectory("cli-gen-guard").toFile()
+        val directory = java.io.File(root, "cli-images/ns-1")
+        try {
+            MockWebServer().use { server ->
+                var generation = 1L
+                val origin = server.url("/").toString()
+                val path = "/api/cli-agents/images/12345678-0000-4000-8000-000000000000"
+                val client = WorkspaceTransport(
+                    origin = origin,
+                    token = { "fixture" },
+                    storageGeneration = { generation },
+                    expectedStorageGeneration = 1L,
+                )
+                generation = 2L
+                client.saveCachedImage(path, directory, "image/png", byteArrayOf(1, 2, 3), expectedGeneration = 1L)
+                assertFalse(directory.exists())
+                server.enqueue(MockResponse().setHeader("Content-Type", "image/webp").setBody("preview"))
+                assertFailsWith<IOException> { client.imagePreview(path, directory) }
+                assertFalse(directory.exists())
+
+                // If the directory already contains a newer session's file, a stale write must never delete it.
+                directory.mkdirs()
+                val newerFile = java.io.File(directory, "cli-newer.png").apply { writeText("newer-session") }
+                var flipDuringWrite = 0
+                val midWriteClient = WorkspaceTransport(
+                    origin = origin,
+                    token = { "fixture" },
+                    storageGeneration = { if (++flipDuringWrite >= 4) 2L else 1L },
+                    expectedStorageGeneration = 1L,
+                )
+                midWriteClient.saveCachedImage(path, directory, "image/png", byteArrayOf(1, 2, 3), expectedGeneration = 1L)
+                assertTrue(newerFile.isFile)
+                assertEquals("newer-session", newerFile.readText())
+                assertTrue(directory.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+            }
+        } finally { root.deleteRecursively() }
     }
 }

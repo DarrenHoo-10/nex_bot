@@ -2,7 +2,7 @@
 
 
 Core runs under Node.js 24+ on the backend host. It has no Electron window,
-tray, desktop login storage, bundled Hindsight/Python/PostgreSQL or ML weights.
+tray, desktop login storage, bundled Python/PostgreSQL or ML weights.
 Use a native build for the target OS/CPU because the PDF runtime includes a
 platform-specific canvas module. Mac and Windows clients use the same thin
 shell and connect to this service.
@@ -39,9 +39,19 @@ key. Back up the **entire data directory and original vault key together**.
 Hosted account mode disables execution on the service host for all accounts.
 Accounts may pair their own independent execution nodes; client sessions and
 node credentials never select another account's workspace. Internal workspace
-servers do not open additional listening ports. This version supports up to
-100 additional workspaces and retains their background schedulers while the
-service runs. It is not OS-container isolation for untrusted server plugins;
+servers do not open additional listening ports. The number of additional
+workspaces is unlimited unless `NEX_CORE_MAX_WORKSPACES` sets an upper bound;
+every workspace is opened at startup and keeps its background schedulers while
+the service runs, so size the host accordingly.
+
+An additional account can delete itself from a client (Settings → 注销账号). The
+user center disables the account at once; Core revokes its sessions, turns off
+its shared-Feishu bindings and connector grants, closes the workspace and moves
+it to `deleted-workspaces/` in the data directory, then removes the directory
+and its stored attachment objects in the background (retried hourly; a restart
+finishes an interrupted deletion and never reopens that workspace). The owner's
+original workspace cannot be deleted this way. Release backups may still hold
+copies until they expire. It is not OS-container isolation for untrusted server plugins;
 Core only runs its reviewed built-in broker tools.
 
 Startup prints a ready JSON object containing the local address, PID, Core ID
@@ -76,6 +86,8 @@ Google verification requirements, development setup and isolated test evidence.
 | `NEX_CORE_PORT` | HTTP port, default `8799` |
 | `NEX_CORE_PUBLIC_ORIGIN` | Exact external HTTPS root origin behind a reverse proxy |
 | `NEX_CORE_VAULT_KEY` | Optional Base64 encoding of a 32-byte vault key |
+| `NEX_CORE_MAX_WORKSPACES` | Optional upper bound on additional account workspaces; unset means no limit. New accounts beyond it are refused with 503 |
+| `NEX_CORE_USER_SERVICE_SECRET` | Optional hex secret (32+ bytes) shared with the NexorAI user center as its `USER_SERVICE_NEXBOT_CORE_SECRET`. Enables phone login (`loginMethods` gains `sms`); Core signs the client address of every login with it so the user center rate-limits per client. Behind a reverse proxy, also set `NEX_CORE_TRUST_PROXY=1` so that address is the real client. With it, `loginMethods` also lists the browser (`browser:google`, `browser:apple`) and native Apple (`apple`) sign-ins the user center offers; the user center must allow `<public origin>/api/auth/callback` as a redirect URI |
 | `NEX_EMBEDDINGS_BASE_URL`, `NEX_EMBEDDINGS_MODEL` | Optional server default embedding service for memory retrieval (OpenAI-compatible `{base}/embeddings`); both are required for it to apply |
 | `NEX_EMBEDDINGS_DIMENSIONS`, `NEX_EMBEDDINGS_API_KEY` | Optional dimensions sent to that service, and its API key |
 | `NEX_RERANK_BASE_URL`, `NEX_RERANK_MODEL` | Optional server default reranker (`{base}/rerank`); the model is required for the `cohere` format and optional for `tei` |
@@ -109,10 +121,10 @@ state. It loads UI from Core and includes no Agent/Pi runtime, database, PDF
 engine, local terminal or Device Node. Closing it does not stop the backend.
 Account logout revokes that session. Other valid clients remain independent.
 
-Models and memory plugins are configured in Settings after login; their
-credentials are stored in Core's encrypted vault. The external Hindsight
-plugin is independently deployed and configured. Saved plugin changes apply
-when the backend service restarts. Closing a client never stops that service.
+Models are configured in Settings after login; their credentials are stored
+in Core's encrypted vault. Long-term memory is Core's own (SQLite); embeddings
+and reranking use the endpoints in `NEX_EMBEDDINGS_*` and `NEX_RERANK_*`.
+Closing a client never stops the backend service.
 
 ## Deployment management
 
@@ -134,5 +146,4 @@ Stop the old desktop application and keep its profile plus a backup. To reuse an
 Core data directory and 32-byte vault key; copying SQLite alone cannot decrypt
 existing credentials. The former desktop's OS-encrypted vault key requires an
 explicit export/migration. This release does not automatically read, delete or
-migrate a live desktop profile. Embedded Hindsight data is migrated separately
-into the external service before enabling that plugin.
+migrate a live desktop profile.

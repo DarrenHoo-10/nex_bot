@@ -1,4 +1,7 @@
-import { normalizeCliTaskItem, truncateUtf8, type CliItem, type CliSessionState, type CliActivityEntry, type CliSessionActivity } from "./cli-agents.ts";
+import {
+  CLI_PLAN_LIMITS, normalizeCliTaskItem, truncateUtf8,
+  type CliActivityEntry, type CliItem, type CliPlanRow, type CliPlanState, type CliSessionActivity, type CliSessionState, type CliTurnPlan,
+} from "./cli-agents.ts";
 
 export type ActivityEntry = CliActivityEntry;
 
@@ -166,5 +169,98 @@ export function sessionActivity(items: readonly CliItem[], state: CliSessionStat
     todos: inTurn && todos.some(entry => entry.state !== "已完成") ? todos : [],
     agents: [...(inTurn ? foreground.values() : []), ...agents.values(), ...failedAgents.values()],
     jobs: [...jobs.values(), ...failedJobs.values()],
+  };
+}
+
+function planTitle(value: unknown, fallback: string): string {
+  const chars = Array.from(typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "");
+  if (!chars.length) return fallback;
+  return chars.length > CLI_PLAN_LIMITS.title ? chars.slice(0, CLI_PLAN_LIMITS.title - 1).join("") + "…" : chars.join("");
+}
+
+function todoState(status: unknown): CliPlanState {
+  return status === "completed" ? "done" : status === "in_progress" ? "running" : "todo";
+}
+
+/** One turn's task list, sub-agents and background jobs as the harness recorded them.
+ * Unlike sessionActivity, finished rows stay, so the turn's plan card can be reopened.
+ * `raw` holds only this turn's records. */
+export function collectTurnPlan(raw: readonly CliItem[], active: boolean): CliTurnPlan | undefined {
+  let steps: CliPlanRow[] = [];
+  const tasks = new Map<string, CliPlanRow>();
+  const agents = new Map<string, CliPlanRow>();
+  const jobs = new Map<string, CliPlanRow>();
+  const settle = (id: string, failed: boolean) => {
+    for (const rows of [agents, jobs]) {
+      const row = rows.get(id);
+      if (row?.state === "running") row.state = failed ? "failed" : "done";
+    }
+  };
+  for (const input of raw) {
+    const item = normalizeCliTaskItem(input);
+    if (item.kind === "notice" && item.taskEnd) { settle(item.taskEnd.id, item.taskEnd.state === "failed"); continue; }
+    if (item.kind === "user" || item.kind === "notice") {
+      if (item.text.trimStart().startsWith("<subagent_notification>")) {
+        const json = parse(item.text.replace(/<\/?subagent_notification>/g, "").trim());
+        const status = Object.keys(fields(json.status));
+        if (typeof json.agent_path === "string" && status.some(k => finished.test(k))) settle(json.agent_path, status.some(k => /^(failed|errored)$/i.test(k)));
+      }
+      continue;
+    }
+    if (item.kind !== "tool") continue;
+    const name = item.name.toLowerCase().split(".").at(-1) ?? "";
+    const data = parse(item.input);
+    const output = item.output ?? "";
+    const result = parse(output);
+    if (name === "write_stdin" && /process exited with code/i.test(output)) { settle(String(data.session_id), !/exited with code 0\b/i.test(output)); continue; }
+    if (name === "todowrite" || name === "update_plan") {
+      const rows = data.todos ?? data.plan;
+      if (item.status === "error" || !Array.isArray(rows)) continue;
+      steps = rows.flatMap(value => {
+        const row = fields(value), title = row.content ?? row.step;
+        return typeof title === "string" && title.trim() ? [{ title: planTitle(title, ""), state: todoState(row.status) }] : [];
+      });
+    } else if (name === "taskcreate" && item.status !== "error") {
+      const id = output.match(/Task\s+#(\d+)/i)?.[1] ?? fields(result.task).id;
+      if (id && typeof data.subject === "string") tasks.set(String(id), { title: planTitle(data.subject, "任务"), state: "todo" });
+    } else if (name === "taskupdate") {
+      const id = String(data.taskId), task = tasks.get(id);
+      if (data.status === "deleted") tasks.delete(id);
+      else if (task) {
+        if (typeof data.subject === "string") task.title = planTitle(data.subject, task.title);
+        if (data.status) task.state = todoState(data.status);
+      }
+    } else if (["agent", "task", "spawn_agent"].includes(name)) {
+      const title = planTitle(data.description || data.message || data.prompt, "子代理");
+      const detached = result.agent_id ?? (name === "spawn_agent" || /async|background/i.test(output)
+        ? output.match(/(?:agent\s*id|agent_id|task_id)\s*[:=]\s*["']?([\w./-]+)/i)?.[1] : undefined);
+      // A foreground sub-agent's call returns when it is done; a detached one reports back later.
+      const state: CliPlanState = item.status === "error" ? "failed" : item.status === "running" || detached ? "running" : "done";
+      agents.set(detached ? String(detached) : item.id, { title, state });
+    } else if (name === "wait_agent" || name === "wait") {
+      for (const [id, value] of Object.entries(fields(result.status))) {
+        const text = typeof value === "string" ? value : Object.keys(fields(value)).join(" ");
+        if (finished.test(text) || text.split(" ").some(k => finished.test(k))) settle(id, /failed|errored/i.test(text));
+      }
+    } else if (name === "close_agent" && data.id && item.status === "ok") {
+      settle(String(data.id), false);
+    } else if (["bash", "shell", "exec_command", "shell_command"].includes(name)) {
+      const id = output.match(/(?:running in (?:the )?background with (?:task )?id|process running with session id)\s*:?\s*([\w-]+)/i)?.[1];
+      if (id || (data.run_in_background === true && item.status === "running")) {
+        jobs.set(id || item.id, { title: planTitle(backgroundTitle(data, item.input), "后台任务"), state: "running" });
+      }
+    } else if ((name === "taskstop" || name === "taskoutput") && item.status === "ok") {
+      const status = output.match(/<status>(completed|failed|stopped)<\/status>/i)?.[1]?.toLowerCase();
+      if (name === "taskstop" || status) settle(String(data.task_id ?? data.shell_id), status === "failed");
+    }
+  }
+  // An ended turn cannot still be running a foreground call; detached jobs may outlive it.
+  if (!active) for (const row of agents.values()) if (row.state === "running") row.state = "done";
+  const all = [...steps, ...tasks.values()];
+  if (!all.length && !agents.size && !jobs.size) return undefined;
+  return {
+    steps: all.slice(0, CLI_PLAN_LIMITS.steps),
+    agents: [...agents.values()].slice(-CLI_PLAN_LIMITS.tasks),
+    jobs: [...jobs.values()].slice(-CLI_PLAN_LIMITS.tasks),
   };
 }

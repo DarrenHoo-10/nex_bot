@@ -3,6 +3,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { replacementGuidance } from "./regeneration.ts";
 import { CodexDaemons, DaemonError, proxyConnector, type DaemonPeer } from "./codex-daemon.ts";
 
 const THREAD = "019a1b2c-0000-7000-8000-000000000001";
@@ -73,6 +74,7 @@ class FakeServer {
       this.push({ id, error: { code: -32600, message: method === "turn/steer" ? "no active turn to steer" : `${method} refused` } });
       return;
     }
+    if (this.events.emit(method, message)) return;
     const params = (message.params ?? {}) as Rec;
     switch (method) {
       case "initialize":
@@ -88,6 +90,14 @@ class FakeServer {
         break;
       case "thread/turns/list":
         this.reply(id, { data: this.latestTurn ? [this.latestTurn] : [], nextCursor: null, backwardsCursor: null });
+        break;
+      case "thread/queue/list":
+        this.reply(id, { data: [], nextCursor: null });
+        break;
+      case "turn/interrupt":
+        this.latestTurn = { ...this.latestTurn, status: "interrupted" };
+        this.push({ method: "turn/completed", params: { threadId: params.threadId, turn: this.latestTurn } });
+        this.reply(id, { status: "applied" });
         break;
       case "turn/start":
         this.reply(id, { turn: { id: "turn-new", status: "inProgress" } });
@@ -147,8 +157,59 @@ describe("joining the daemon", () => {
     expect(server.methods()).toEqual(["initialize", "initialized", "thread/loaded/list"]);
     const init = server.find("initialize")?.params as Rec;
     expect((init.clientInfo as Rec).name).toBe("nexbot");
+    expect(init.capabilities).toEqual({ experimentalApi: true });
     expect(server.received.every((m) => !("jsonrpc" in m))).toBe(true);
     expect([...(daemons.threads(HOME) ?? [])]).toEqual([THREAD]);
+  });
+
+  it("falls back to capabilities: null on a fresh connection when an older daemon rejects experimentalApi and disconnects asynchronously", async () => {
+    const servers: FakeServer[] = [];
+    const connect = vi.fn(async () => {
+      const s = new FakeServer();
+      servers.push(s);
+      s.events.on("initialize", (message: Rec) => {
+        const params = (message.params ?? {}) as Rec;
+        if (params.capabilities) {
+          s.push({ id: message.id, error: { code: -32602, message: "unsupported capabilities" } });
+          // Simulate an older daemon that returns an error first and drops the peer on the next tick.
+          setTimeout(() => s.drop(), 0);
+        } else {
+          s.push({ id: message.id, result: { userAgent: "legacy" } });
+        }
+      });
+      return s.peer;
+    });
+    const { daemons } = track(setup(undefined, { connect }));
+    await daemons.refresh(HOME);
+    await tick();
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(servers).toHaveLength(2);
+    expect(servers[0]!.closed).toBe(true);
+    expect(servers[1]!.closed).toBe(false);
+    expect((servers[0]!.find("initialize")?.params as Rec | undefined)?.capabilities).toEqual({ experimentalApi: true });
+    expect((servers[1]!.find("initialize")?.params as Rec | undefined)?.capabilities).toBeNull();
+    expect([...(daemons.threads(HOME) ?? [])]).toEqual([THREAD]);
+  });
+
+  it("forwards native thread/prediction/updated completed payloads and ignores failed ones", async () => {
+    const { server, daemons, emitted } = track(setup());
+    await daemons.refresh(HOME);
+    server.push({
+      method: "thread/prediction/updated",
+      params: { threadId: THREAD, sourceTurnId: "turn-1", result: { type: "completed", text: "  运行测试\n验证修复  " } },
+    });
+    server.push({
+      method: "thread/prediction/updated",
+      params: { threadId: THREAD, sourceTurnId: "turn-2", result: { type: "completed", text: null } },
+    });
+    server.push({
+      method: "thread/prediction/updated",
+      params: { threadId: THREAD, sourceTurnId: "turn-3", result: { type: "failed" } },
+    });
+    expect(emitted).toEqual([
+      { type: "cli.suggestion", ref: `codex:${THREAD}`, text: "运行测试 验证修复", turnId: "turn-1" },
+      { type: "cli.suggestion", ref: `codex:${THREAD}`, text: "", turnId: "turn-2" },
+    ]);
   });
 
   it("follows the pages of the thread list and ignores malformed ids", async () => {
@@ -281,6 +342,17 @@ describe("sending through the daemon", () => {
     expect(server.find("turn/start")).toBeDefined();
   });
 
+  it.each(["approval", "new turn"])("does not start a turn when a refused steer raced a %s", async scenario => {
+    const { daemons, server } = track(setup(s => { s.latestTurn = { id: "turn-7", status: "inProgress" }; }));
+    server.events.once("turn/steer", ({ id }) => {
+      if (scenario === "approval") server.push({ id: "p", method: "item/fileChange/requestApproval", params: { threadId: THREAD, turnId: "turn-7" } });
+      else server.push({ method: "turn/started", params: { threadId: THREAD, turn: { id: "turn-8" } } });
+      server.push({ id, error: { code: -32600, message: "no active turn to steer" } });
+    });
+    await expect(daemons.steer(HOME, THREAD, "update")).rejects.toMatchObject({ code: "read_only" });
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
   it("does not submit a second copy if steering times out with the connection open", async () => {
     const { daemons, server } = track(setup(s => {
       s.latestTurn = { id: "turn-7", status: "inProgress" };
@@ -307,6 +379,212 @@ describe("sending through the daemon", () => {
     const daemons = new CodexDaemons({ connect, emit: () => true });
     open.push(daemons);
     await expect(daemons.send(HOME, THREAD, "x")).rejects.toMatchObject({ code: "stopped" });
+  });
+});
+
+describe("native compaction on the connected daemon", () => {
+  it("only uses an already loaded idle thread and never starts a second writer", async () => {
+    const { daemons, server, connect } = track(setup());
+    const guard = vi.fn(async () => {});
+    expect(await daemons.compactLoaded(HOME, THREAD, guard)).toBe(false);
+    expect(connect).not.toHaveBeenCalled();
+    server.latestTurn = { id: "turn-7", status: "completed" };
+    server.events.on("thread/compact/start", ({ id }) => server.push({ id, result: {} }));
+    await daemons.refresh(HOME);
+    expect(await daemons.compactLoaded(HOME, THREAD, guard)).toBe(true);
+    expect(guard).toHaveBeenCalledOnce();
+    expect(server.find("thread/compact/start")?.params).toEqual({ threadId: THREAD });
+    expect(server.methods()).not.toContain("thread/resume");
+    expect(server.methods()).not.toContain("turn/start");
+  });
+
+  it("does not submit after the thread changes or fall back after a lost reply", async () => {
+    const { daemons, server } = track(setup());
+    server.latestTurn = { id: "turn-7", status: "completed" };
+    await daemons.refresh(HOME);
+    await expect(daemons.compactLoaded(HOME, THREAD, async () => {
+      server.push({ method: "thread/queue/changed", params: { threadId: THREAD } });
+    })).rejects.toMatchObject({ code: "busy" });
+    expect(server.find("thread/compact/start")).toBeUndefined();
+    // The fake peer reports method-not-found until a handler is installed.
+    expect(await daemons.compactLoaded(HOME, THREAD, async () => {})).toBe(false);
+    server.events.on("thread/compact/start", () => server.drop());
+    await expect(daemons.compactLoaded(HOME, THREAD, async () => {})).rejects.toMatchObject({ code: "unknown" });
+  });
+});
+
+describe("regenerating on the connected daemon", () => {
+  const prompt = { type: "userMessage", content: [{ type: "text", text: "原文" }] };
+  const running = { id: "turn-7", status: "inProgress", itemsView: "full", items: [prompt, { type: "agentMessage", text: "部分回答" }] };
+
+  async function ready() {
+    const context = track(setup(s => { s.latestTurn = running; }));
+    await context.daemons.refresh(HOME);
+    return context;
+  }
+
+  it("pins the active prompt, confirms interruption and starts exactly once without deleting history", async () => {
+    const { server, daemons, connect } = await ready();
+    await daemons.regenerate(HOME, THREAD, replacementGuidance("修改后"), "原文", "turn-7");
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(server.methods().slice(3)).toEqual([
+      "thread/loaded/list", "thread/queue/list", "thread/turns/list", "turn/interrupt",
+      "thread/loaded/list", "thread/queue/list", "thread/turns/list", "turn/start",
+    ]);
+    expect(server.find("thread/turns/list")?.params).toEqual({ threadId: THREAD, limit: 1, sortDirection: "desc", itemsView: "full" });
+    expect(server.find("turn/interrupt")?.params).toEqual({ threadId: THREAD, turnId: "turn-7" });
+    expect(server.find("turn/start")?.params).toEqual({ threadId: THREAD, input: [{ type: "text", text: expect.stringMatching(/^\[NexAgent revision v1\].*\n---\n修改后$/), text_elements: [] }] });
+  });
+
+  it("guides again from a previous revision without stacking instructions or altering history", async () => {
+    const { server, daemons } = await ready();
+    server.latestTurn = { ...running, items: [{ ...prompt, content: [{ type: "text", text: replacementGuidance("原文") }] }] };
+    const guidance = replacementGuidance("再次修订");
+    await daemons.regenerate(HOME, THREAD, guidance, "原文", "turn-7", () => true, async () => {});
+    expect(server.find("turn/start")?.params).toMatchObject({ input: [{ text: guidance }] });
+    expect(server.methods().filter(method => ["turn/interrupt", "thread/revert", "thread/fork", "thread/resume", "turn/start"].includes(method)))
+      .toEqual(["turn/interrupt", "turn/start"]);
+  });
+
+  it("does not send guidance if the managed terminal changed during interruption", async () => {
+    const { server, daemons } = await ready();
+    const owner = vi.fn(async () => {}).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new DaemonError("turn_changed", "owner lost"));
+    await expect(daemons.regenerate(HOME, THREAD, replacementGuidance("修改后"), "原文", "turn-7", () => true, owner))
+      .rejects.toMatchObject({ code: "turn_changed" });
+    expect(server.find("turn/interrupt")).toBeDefined();
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
+  it("never connects, resumes or takes over a thread that is not loaded here", async () => {
+    const { daemons, connect, server } = track(setup());
+    await expect(daemons.regenerate(undefined, THREAD, "新", "原文")).rejects.toMatchObject({ code: "read_only" });
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "read_only" });
+    expect(connect).not.toHaveBeenCalled();
+    await daemons.refresh(HOME);
+    server.latestTurn = running;
+    server.loaded = [];
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "turn_changed" });
+    expect(server.find("thread/resume")).toBeUndefined();
+    expect(server.find("turn/interrupt")).toBeUndefined();
+  });
+
+  it.each([
+    { status: "completed" }, { status: "interrupted" }, { id: "another-turn" }, { id: "" }, { itemsView: "summary" },
+    { items: [] }, { items: [prompt, prompt] }, { items: [{ ...prompt, content: [...prompt.content, { type: "image" }] }] },
+    { items: [{ ...prompt, content: [{ type: "text", text: "原文 " }] }] },
+  ])("does not interrupt an unverifiable target: %j", async override => {
+    const { daemons, server } = await ready();
+    server.latestTurn = { ...running, ...override };
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文", "turn-7")).rejects.toMatchObject({ code: "turn_changed" });
+    expect(server.find("turn/interrupt")).toBeUndefined();
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
+  it("uses the daemon's exact turn ID when the caller has only the prompt, and waits for interrupted history", async () => {
+    const { daemons, server } = await ready();
+    server.events.once("turn/interrupt", ({ id }) => {
+      server.push({ id, result: {} });
+      server.events.once("thread/turns/list", message => {
+        server.push({ id: message.id, result: { data: [running] } });
+        server.latestTurn = { ...running, status: "interrupted" };
+      });
+    });
+    await daemons.regenerate(HOME, THREAD, "新", "原文");
+    expect(server.find("turn/interrupt")?.params).toEqual({ threadId: THREAD, turnId: "turn-7" });
+    expect(server.methods().filter(m => m === "thread/turns/list")).toHaveLength(3);
+    expect(server.methods().filter(m => m === "turn/start")).toHaveLength(1);
+  });
+
+  it.each([
+    { status: "completed" }, { status: "failed" }, { status: "interrupted", id: "turn-8" },
+    { status: "interrupted", items: [prompt, prompt] },
+  ])("does not restart when the tip changes during interruption: %j", async override => {
+    const { daemons, server } = await ready();
+    server.events.once("turn/interrupt", ({ id }) => {
+      server.latestTurn = { ...running, ...override };
+      server.push({ id, result: { status: "applied" } });
+    });
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "turn_changed" });
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
+  it("rejects an unavailable target even when history says interrupted", async () => {
+    const { daemons, server } = await ready();
+    server.events.once("turn/interrupt", ({ id }) => {
+      server.latestTurn = { ...running, status: "interrupted" };
+      server.push({ id, result: { status: "targetUnavailable" } });
+    });
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "turn_changed" });
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
+  it.each(["turn/started", "thread/reverted", "thread/queue/changed"])("honors a racing %s notification even if the final turn list is stale", async method => {
+    const { daemons, server } = await ready();
+    server.events.once("turn/interrupt", ({ id }) => {
+      server.push({ id, result: {} });
+      server.events.once("thread/turns/list", message => {
+        server.push({ id: message.id, result: { data: [{ ...running, status: "interrupted" }] } });
+        server.push({ method, params: { threadId: THREAD, ...(method === "turn/started" ? { turn: { id: "turn-8" } } : {}) } });
+      });
+    });
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "turn_changed" });
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
+  it("refuses to interrupt if a queued message could start instead", async () => {
+    const { daemons, server } = await ready();
+    server.events.once("thread/queue/list", ({ id }) => server.push({ id, result: { data: [{ id: "queued" }] } }));
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "busy" });
+    expect(server.find("turn/interrupt")).toBeUndefined();
+  });
+
+  it("excludes concurrent retries and sends on the same thread", async () => {
+    const { daemons, server } = await ready();
+    const first = daemons.regenerate(HOME, THREAD, "新", "原文");
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "busy" });
+    await expect(daemons.send(HOME, THREAD, "其他")).rejects.toMatchObject({ code: "busy" });
+    await first;
+    expect(server.methods().filter(m => m === "turn/interrupt")).toHaveLength(1);
+    expect(server.methods().filter(m => m === "turn/start")).toHaveLength(1);
+  });
+
+  it.each(["thread/queue/list", "thread/turns/list", "turn/interrupt", "turn/start"])("never falls back after a rejected %s", async method => {
+    const { daemons, server } = await ready();
+    server.failMethods.add(method);
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "unknown" });
+    expect(server.methods().filter(m => m === "turn/start")).toHaveLength(method === "turn/start" ? 1 : 0);
+    expect(server.find("turn/steer")).toBeUndefined();
+    expect(server.find("thread/resume")).toBeUndefined();
+  });
+
+  it("does not submit after the caller loses the link during the interrupt", async () => {
+    const { daemons, server } = await ready();
+    let connected = true;
+    server.events.once("turn/interrupt", ({ id }) => {
+      server.latestTurn = { ...running, status: "interrupted" };
+      connected = false;
+      server.push({ id, result: { status: "applied" } });
+    });
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文", "turn-7", () => connected)).rejects.toMatchObject({ code: "turn_changed" });
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
+  it.each(["turn/interrupt", "turn/start"])("fails closed on a malformed %s receipt", async method => {
+    const { daemons, server } = await ready();
+    server.events.once(method, ({ id }) => {
+      server.latestTurn = { ...running, status: "interrupted" };
+      server.push({ id });
+    });
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "unknown" });
+    expect(server.methods().filter(m => m === "turn/start")).toHaveLength(method === "turn/start" ? 1 : 0);
+  });
+
+  it("does not retry a start after a dropped connection", async () => {
+    const { daemons, server, connect } = await ready();
+    server.events.once("turn/start", () => server.drop());
+    await expect(daemons.regenerate(HOME, THREAD, "新", "原文")).rejects.toMatchObject({ code: "unknown" });
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(server.methods().filter(m => m === "turn/start")).toHaveLength(1);
   });
 });
 
@@ -347,6 +625,20 @@ describe("approvals", () => {
     expect(server.received.at(-1)).toEqual({ id: "srv-1", result: { decision: "accept" } });
     expect(daemons.owns(request.id)).toBe(false);
     expect(emitted.some((m) => m.type === "cli.request.resolved")).toBe(false);
+  });
+
+  it("retires only the matching turn's approvals and never answers a closed thread", async () => {
+    const { server, emitted, daemons } = await ready();
+    for (const id of ["one", "two"]) server.push({ id, method: "item/fileChange/requestApproval", params: { threadId: THREAD, turnId: id } });
+    const [one, two] = requests(emitted);
+    server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "one" } } });
+    expect(daemons.owns(one.id)).toBe(false);
+    expect(daemons.owns(two.id)).toBe(true);
+    await expect(daemons.send(HOME, THREAD, "held")).rejects.toMatchObject({ code: "read_only" });
+    expect(server.find("turn/start")).toBeUndefined();
+    server.push({ method: "thread/closed", params: { threadId: THREAD } });
+    expect(() => daemons.answer({ id: two.id, decision: "allow" })).toThrow();
+    expect(emitted.at(-1)).toEqual({ type: "cli.request.resolved", id: two.id, by: "gone" });
   });
 
   it("declines a file-change approval", async () => {

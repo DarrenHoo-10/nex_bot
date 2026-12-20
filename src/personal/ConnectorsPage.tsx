@@ -1,4 +1,5 @@
 import { WecomCard, WecomIcon, wecomStatus } from "./WecomCard";
+import { Select } from "./ui";
 import { userErrorText } from "../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, LoaderCircle, MoreHorizontal, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
@@ -8,6 +9,9 @@ import { FeishuCard, FeishuLogo, feishuStatusText } from "./FeishuCard";
 import { FeishuAppDetail, type FeishuGroupCache } from "./FeishuAppDetail";
 import { GmailConnect } from "./GmailConnect";
 import { GithubConnect } from "./GithubConnect";
+import { FormSegmented } from "./ui/motion";
+const DELIVERY_OPTIONS = [{ value: "notify", label: "通知", title: "通知（直达话题）" }, { value: "task", label: "任务", title: "任务（助手处理）" }] as const;
+const TRANSPORT_OPTIONS = [{ value: "http", label: "Streamable HTTP" }, { value: "sse", label: "SSE" }] as const;
 import gmailIcon from "./assets/gmail.png";
 import githubMark from "./assets/github-mark.svg";
 
@@ -165,7 +169,8 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const githubAvailable = state.connectorCatalog?.find((item) => item.id === "github")?.available === true;
   const query = search.trim().toLowerCase();
   const wecomApps = state.wecom?.apps ?? [];
-  const showWecom = !!state.wecom && `企业微信 企微 wecom wework ${wecomApps.map(app => [app.name, app.wecomBotId, app.botName].join(" ")).join(" ")}`.toLowerCase().includes(query);
+  const wecomNames = [...new Set(wecomApps.map(app => app.botName).filter(Boolean))].join("、");
+  const showWecom = !!state.wecom && `企业微信 企微 wecom wework 机器人 群聊 ${wecomApps.map(app => [app.name, app.wecomBotId, app.botName].join(" ")).join(" ")}`.toLowerCase().includes(query);
   const wecomConnections = new Set(wecomApps.map(app => app.connection));
   const wecomLabel = wecomConnections.has("error") ? "连接异常" : wecomConnections.size > 1 && wecomConnections.has("connected") ? "部分已连接"
     : wecomConnections.has("idle") ? "未连接" : wecomStatus[wecomApps[0]?.connection] ?? "未连接";
@@ -259,7 +264,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
             status={accountCatalogStatus(githubAccounts)} count={githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined} open={() => openDetail("github")}>
             {!githubAccounts.length && githubAvailable && <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>}
           </CatalogApp>}
-          {showWecom && <CatalogApp id="wecom" name="企业微信" icon={<WecomIcon/>} description="智能机器人 · WebSocket 长连接"
+          {showWecom && <CatalogApp id="wecom" name="企业微信" icon={<WecomIcon/>} description={wecomNames || "接收和回复企业微信消息"}
             status={{ label: wecomLabel, tone: wecomLabel === "已连接" ? "ready" : wecomLabel === "连接异常" ? "error" : undefined }}
             count={wecomApps.length ? `${wecomApps.length} 个机器人` : undefined} open={() => openDetail("wecom")}/>}
           {showFeishu && <CatalogApp id="feishu" name="飞书" icon={<FeishuLogo/>} description={feishuNames || "接收和回复飞书消息"}
@@ -335,15 +340,22 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
     {monitorEditor && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setMonitorEditor(null); }}><section ref={modal} className="modal connector-modal" role="dialog" aria-modal="true" aria-labelledby="monitor-title"><div className="modal-heading"><h2 id="monitor-title">{monitorEditor.existing ? "编辑监视" : "添加监视"}</h2><button className="icon-button" disabled={!!busy} aria-label="关闭监视编辑" onClick={() => setMonitorEditor(null)}><X size={18}/></button></div>{error && <p role="alert" className="connector-feedback is-error">{error}</p>}<form onSubmit={monitorSave}>
       <label className="field">名称<input name="name" autoFocus required maxLength={80} defaultValue={monitorEditor.existing?.name ?? "GitHub 监视"}/></label>
       <label className="field">仓库（每行一个 owner/name）<textarea name="repos" required rows={3} defaultValue={(monitorEditor.existing?.repos ?? []).join("\n")} placeholder={"owner/repo"}/></label>
-      <label className="field">CI 提醒范围<select name="ciMode" defaultValue={monitorEditor.existing?.ciMode ?? "mine"}><option value="mine">我的 PR</option><option value="default_branch">仅默认分支</option><option value="all">全部 PR</option><option value="off">关闭</option></select></label>
-      <label className="field">投递方式<select name="delivery" defaultValue={monitorEditor.existing?.delivery ?? "notify"}><option value="notify">通知（直达话题）</option><option value="task">任务（助手处理）</option></select></label>
-      <label className="field">投递目标助手<select name="botId" required defaultValue={monitorEditor.existing?.botId ?? ""}>{(state.bots ?? []).map((bot) => <option key={String(bot.id)} value={String(bot.id)}>{String(bot.name)}</option>)}</select></label>
-      <label className="field">轮询间隔<select name="intervalSeconds" defaultValue={String(monitorEditor.existing?.intervalSeconds ?? 300)}><option value="60">1 分钟</option><option value="300">5 分钟</option><option value="900">15 分钟</option><option value="1800">30 分钟</option><option value="3600">1 小时</option></select></label>
+      <label className="field">CI 提醒范围<Select name="ciMode" defaultValue={monitorEditor.existing?.ciMode ?? "mine"} options={[
+        { value: "mine", label: "我的 PR" }, { value: "default_branch", label: "仅默认分支" },
+        { value: "all", label: "全部 PR" }, { value: "off", label: "关闭" },
+      ]}/></label>
+      <div className="field"><span>投递方式</span><FormSegmented className="field-seg" name="delivery" label="投递方式" defaultValue={monitorEditor.existing?.delivery ?? "notify"} options={DELIVERY_OPTIONS}/></div>
+      <label className="field">投递目标助手<Select name="botId" required defaultValue={monitorEditor.existing?.botId}
+        options={(state.bots ?? []).map(bot => ({ value: String(bot.id), label: String(bot.name) }))}/></label>
+      <label className="field">轮询间隔<Select name="intervalSeconds" defaultValue={String(monitorEditor.existing?.intervalSeconds ?? 300)} options={[
+        { value: "60", label: "1 分钟" }, { value: "300", label: "5 分钟" }, { value: "900", label: "15 分钟" },
+        { value: "1800", label: "30 分钟" }, { value: "3600", label: "1 小时" },
+      ]}/></label>
       <label className="field">忽略分支（可选，逗号分隔，支持 *）<input name="ignoreBranches" defaultValue={(monitorEditor.existing?.ignoreBranches ?? []).join(", ")} placeholder="train/*, gh-readonly-queue/*"/></label>
       <label className="field">静音仓库（可选，逗号分隔）<input name="mutedRepos" defaultValue={(monitorEditor.existing?.mutedRepos ?? []).join(", ")} placeholder="owner/repo"/></label>
       {!monitorEditor.existing && <label className="check-field"><input name="webhook" type="checkbox"/>同时生成 Webhook（实时推送，在仓库 Settings 里配置）</label>}
       {monitorEditor.existing?.webhookConfigured && <label className="check-field"><input name="regenerate" type="checkbox"/>重新生成 Webhook 密钥</label>}
       <div className="actions"><button className="primary" disabled={!!busy}>{busy === "monitor-save" ? "保存中…" : "保存监视"}</button><button type="button" disabled={!!busy} onClick={() => setMonitorEditor(null)}>取消</button></div></form></section></div>}
-    {editing && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setEditing(null); }}><section ref={modal} className="modal connector-modal" role="dialog" aria-modal="true" aria-labelledby="connector-title"><div className="modal-heading"><h2 id="connector-title">{editing === "new" ? "添加连接器" : "编辑连接器"}</h2><button className="icon-button" disabled={!!busy} aria-label="关闭连接器编辑" onClick={() => setEditing(null)}><X size={18}/></button></div>{error && <p role="alert" className="connector-feedback is-error">{error}</p>}<form onSubmit={save}><label className="field">名称<input name="name" autoFocus required maxLength={80} defaultValue={editing === "new" ? "" : editing.name} placeholder="例如：团队知识库"/></label><label className="field">MCP 服务地址<input name="url" type="url" required defaultValue={editing === "new" ? "" : editing.url} placeholder="https://example.com/mcp"/></label><label className="field">传输方式<select name="transport" defaultValue={editing === "new" ? "http" : editing.transport}><option value="http">Streamable HTTP</option><option value="sse">SSE</option></select></label><label className="field">Bearer Token（选填）<input name="token" type="password" autoComplete="new-password" placeholder={editing !== "new" && editing.hasToken ? "留空保留原令牌；更换地址时需重新填写" : "服务无需认证时留空"}/></label>{editing !== "new" && editing.hasToken && <label className="check-field"><input name="clearToken" type="checkbox"/>清除已保存的令牌</label>}<p className="muted">地址由后端 Core 访问。本机地址指后端所在的电脑。</p><div className="actions"><button className="primary" disabled={!!busy}>{busy === "save" ? "保存中…" : "保存连接器"}</button><button type="button" disabled={!!busy} onClick={() => setEditing(null)}>取消</button></div></form></section></div>}
+    {editing && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setEditing(null); }}><section ref={modal} className="modal connector-modal" role="dialog" aria-modal="true" aria-labelledby="connector-title"><div className="modal-heading"><h2 id="connector-title">{editing === "new" ? "添加连接器" : "编辑连接器"}</h2><button className="icon-button" disabled={!!busy} aria-label="关闭连接器编辑" onClick={() => setEditing(null)}><X size={18}/></button></div>{error && <p role="alert" className="connector-feedback is-error">{error}</p>}<form onSubmit={save}><label className="field">名称<input name="name" autoFocus required maxLength={80} defaultValue={editing === "new" ? "" : editing.name} placeholder="例如：团队知识库"/></label><label className="field">MCP 服务地址<input name="url" type="url" required defaultValue={editing === "new" ? "" : editing.url} placeholder="https://example.com/mcp"/></label><div className="field"><span>传输方式</span><FormSegmented className="field-seg" name="transport" label="传输方式" defaultValue={editing === "new" ? "http" : editing.transport} options={TRANSPORT_OPTIONS}/></div><label className="field">Bearer Token（选填）<input name="token" type="password" autoComplete="new-password" placeholder={editing !== "new" && editing.hasToken ? "留空保留原令牌；更换地址时需重新填写" : "服务无需认证时留空"}/></label>{editing !== "new" && editing.hasToken && <label className="check-field"><input name="clearToken" type="checkbox"/>清除已保存的令牌</label>}<p className="muted">地址由后端 Core 访问。本机地址指后端所在的电脑。</p><div className="actions"><button className="primary" disabled={!!busy}>{busy === "save" ? "保存中…" : "保存连接器"}</button><button type="button" disabled={!!busy} onClick={() => setEditing(null)}>取消</button></div></form></section></div>}
   </div>;
 }

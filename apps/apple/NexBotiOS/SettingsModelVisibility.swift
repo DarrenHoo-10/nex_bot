@@ -49,7 +49,7 @@ struct ModelVisibilitySection: View {
                 TextField("手动添加模型 ID", text: $custom)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done).onSubmit(addCustom)
                     .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .iosToneInset(radius: IOSToneRadius.md)
                     .accessibilityLabel("添加模型 ID")
                 Button("添加", action: addCustom).buttonStyle(PillButtonStyle()).disabled(custom.trimmingCharacters(in: .whitespaces).isEmpty)
             }

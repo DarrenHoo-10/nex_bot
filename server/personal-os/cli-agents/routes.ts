@@ -1,3 +1,6 @@
+import { CLI_IMAGE_PREFIX } from "../../../shared/cli-images.ts";
+import { publicCliItem } from "../model-errors.ts";
+import { isSwitchSignal, publicFailureText } from "../../../shared/public-errors.ts";
 // HTTP surface of Agent mode. index.ts has already authenticated the caller
 // and handed over the parsed body; this returns a status and a JSON body so
 // index.ts writes the response the way it does for every other route.
@@ -15,30 +18,44 @@ import {
   CLI_WORKTREE_NAME_MAX,
   MAX_SEND_TEXT,
   isAbsoluteCwd,
+  isCliAccountId,
   isCliBranchName,
   isCliDeviceId,
   isCliEffort,
   isCliEngine,
   isCliModel,
+  parseClaudeSettings,
+  parseCliPasteRanges,
+  parseCliAccountUpsertInput,
+  parseCliAuthStartInput,
+  parseCliAuthSubmitInput,
   parseCliKey,
+  parseCliForkPoint,
+  parseCliNoteContext,
   randomWorktreeName,
   utf8ByteLength,
   type CliDeliveryAction,
   type CliEngine,
   type CliErrorCode,
+  type CliItem,
   type CliLaunchOptions,
+  type CliSessionKey,
   type CliSessionRef,
 } from "../../../shared/cli-agents.ts";
+import { createHash, randomUUID } from "node:crypto";
 import type { CoreStore } from "../store.ts";
 import { forkToTopic, type ForkAgents } from "./fork.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
+import type { CliAttention, CliInputGuard } from "./attention.ts";
 import { CliFiles } from "./files.ts";
 import { parseSettings, type CliAgentSupervisor } from "./supervisor.ts";
-import { MAX_TRANSLATION_SOURCE, CliTranslation } from "./translation.ts";
+import { MAX_TRANSLATION_SOURCE, CliTranslation, isAutoTranslationEnabled } from "./translation.ts";
+import { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
+import type { CliNextStepService } from "./next-step.ts";
 import {
   resolveOwnerNexIdentity,
   type CoreDeviceEntry,
@@ -46,6 +63,7 @@ import {
   type TokenDanceClient,
 } from "./tokendance-client.ts";
 
+import { readBoard } from "./board.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
 
 export interface CliRouteRequest {
@@ -78,7 +96,7 @@ const MAX_NOTE_BODY = 4000;
 export function cliErrorResult(code: CliErrorCode, message?: string): CliRouteResult {
   const own = typeof message === "string" ? message.trim().slice(0, MAX_ERROR_TEXT) : "";
   // CliOpError's default message is the code itself, which says nothing more than the code
-  const error = own && own !== code ? own : CLI_ERROR_TEXT[code];
+  const error = code === "busy" && isSwitchSignal(own) ? own : publicFailureText(own, CLI_ERROR_TEXT[code]);
   return { status: STATUS[code] ?? 409, body: { error, code } };
 }
 
@@ -111,11 +129,18 @@ export interface CliRouteExtras {
   tokendance?: TokenDanceClient;
   /** Core device inventory mapper for deviceId <-> installationId enrichment */
   devices?: () => CoreDeviceEntry[];
+  /** Device ID of the computer hosting Core itself, when paired locally. */
+  hostDeviceId?: () => string | undefined;
+  attention?: CliAttention;
+  inputGuard?: CliInputGuard;
+  nextStep?: CliNextStepService;
 }
 
 export class CliAgentRoutes {
   private readonly translation: CliTranslation;
+  private readonly dispatchDefaults: CliDispatchDefaultsStore;
   private readonly worktreeAliases: CliWorktreeAliasStore;
+  private readonly shortSegIds = new Map<string, { seq: number; rawId: string }>();
   /** the file viewer and page previews; index.ts serves their raw bytes */
   readonly files: CliFiles;
 
@@ -125,8 +150,9 @@ export class CliAgentRoutes {
     private readonly extras: CliRouteExtras = {},
   ) {
     this.translation = new CliTranslation(store);
+    this.dispatchDefaults = new CliDispatchDefaultsStore(store);
     this.worktreeAliases = new CliWorktreeAliasStore(store);
-    this.files = new CliFiles(hub, store);
+    this.files = new CliFiles(hub, store, Date.now, extras.hostDeviceId);
   }
 
   /** Null when the path is not an Agent mode route. */
@@ -151,18 +177,35 @@ export class CliAgentRoutes {
             return { status: 200, body: this.hub.summaries.detail(key) };
           }
           case "/api/cli-agents/translation-settings": return { status: 200, body: this.translation.settings() };
+          case "/api/cli-agents/next-step/settings": return { status: 200, body: this.extras.nextStep?.settings() ?? { enabled: false } };
           case "/api/cli-agents/items": return await this.items(request);
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
+          case "/api/cli-agents/send-receipt": {
+            const key = this.key(request.search.get("key"));
+            const requestId = request.search.get("requestId");
+            const clientMessageId = request.search.get("clientMessageId");
+            if (!key || !requestId || requestId.length > 128 || !clientMessageId || clientMessageId.length > 128) return cliErrorResult("invalid");
+            const receipt = this.extras.workbench?.sendReceipt(key, requestId, clientMessageId);
+            return receipt ? { status: 200, body: receipt } : cliErrorResult("not_found");
+          }
           case "/api/cli-agents/supervision": return this.supervision();
+          case "/api/cli-agents/pause": return { status: 200, body: { paused: this.hub.automationPaused() } };
+          case "/api/cli-agents/board": return {
+            status: 200,
+            body: readBoard(this.store, Date.now(), { hub: this.hub, attention: this.extras.attention }),
+          };
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
+          case "/api/cli-agents/dispatch-defaults": return { status: 200, body: this.dispatchDefaults.get() };
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);
           case "/api/cli-agents/file": return await this.fileView(request);
           case "/api/cli-agents/notes": return this.notes(request);
           case "/api/cli-agents/search": return await this.search(request);
           case "/api/cli-agents/skills": return await this.skills(request);
           case "/api/cli-agents/models": return await this.models(request);
+          case "/api/cli-agents/accounts": return this.listAccounts(request);
+          case "/api/cli-agents/auth/flow": return this.getAuthFlow(request);
           case "/api/cli-agents/dirs": return await this.dirs(request);
           case "/api/cli-agents/branches": return await this.branches(request);
           case "/api/cli-agents/worktrees": return this.listWorktrees(request);
@@ -180,6 +223,7 @@ export class CliAgentRoutes {
             status: 200,
             body: {
               ...this.hub.list(),
+              paused: this.hub.automationPaused(),
               requests: this.hub.requests(),
               ...(this.extras.workbench ? { workbench: this.extras.workbench.list(), deletedKeys: this.extras.workbench.deletedKeys(), queues: this.extras.workbench.queues() } : {}),
               ...(this.extras.teams ? { teams: this.extras.teams.listRuns() } : {}),
@@ -190,8 +234,15 @@ export class CliAgentRoutes {
       const data = request.data ?? {};
       if (put) {
         if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
+        if (pathname === "/api/cli-agents/next-step/settings") {
+          if (!this.extras.nextStep) return cliErrorResult("not_found");
+          if (typeof data.enabled !== "boolean") return cliErrorResult("invalid");
+          return { status: 200, body: this.extras.nextStep.saveSettings(data.enabled) };
+        }
         if (pathname === "/api/cli-agents/team-settings") return this.putTeamSettings(data);
-        return this.putSupervision(data);
+        if (pathname === "/api/cli-agents/dispatch-defaults") return this.putDispatchDefaults(data);
+        if (pathname === "/api/cli-agents/pause") return this.putPause(request, data);
+        return this.putSupervision(request, data);
       }
       if (teamPost) return await this.handleTeamPost(request, teamPost);
       switch (pathname) {
@@ -199,6 +250,10 @@ export class CliAgentRoutes {
         case "/api/cli-agents/translate": return await this.translate(data);
         case "/api/cli-agents/start": return await this.start(request, data);
         case "/api/cli-agents/continue": return await this.continueSession(request, data);
+        case "/api/cli-agents/regenerate":
+          // Old Core must reject this request instead of delivering it as an ordinary send.
+          if (!this.extras.workbench || data.delivery !== "send" || !data.revisesMessageId) return cliErrorResult("invalid");
+          return await this.send(request, data, undefined, true);
         case "/api/cli-agents/send": return await this.send(request, data);
         case "/api/cli-agents/compact": return this.compact(request, data);
         case "/api/cli-agents/steer-waiting": return await this.steerWaiting(request, data);
@@ -217,18 +272,55 @@ export class CliAgentRoutes {
         case "/api/cli-agents/queue/steer": return await this.queueSteer(data);
         case "/api/cli-agents/queue/resume": return await this.queueResume(request, data);
         case "/api/cli-agents/sessions/branch": return await this.branchSession(request, data);
+        case "/api/cli-agents/sessions/reorder": return this.reorderSessions(data);
         case "/api/cli-agents/sessions/rename": return await this.sessionUpdate(request, data, "rename");
         case "/api/cli-agents/sessions/archive": return await this.sessionUpdate(request, data, "archive");
         case "/api/cli-agents/sessions/restore": return await this.sessionUpdate(request, data, "restore");
         case "/api/cli-agents/sessions/delete": return await this.sessionUpdate(request, data, "delete");
+        case "/api/cli-agents/sessions/switch-account": return await this.switchAccount(request, data);
+        case "/api/cli-agents/sessions/materialize-handoff": return await this.materializeHandoff(request, data);
+        case "/api/cli-agents/accounts/upsert": return await this.upsertAccount(request, data);
+        case "/api/cli-agents/accounts/remove": return await this.removeAccount(request, data);
+        case "/api/cli-agents/accounts/default": return await this.setDefaultAccount(request, data);
+        case "/api/cli-agents/accounts/probe": return await this.probeAccounts(request, data);
+        case "/api/cli-agents/harnesses/status": return await this.harnessStatus(request, data);
+        case "/api/cli-agents/harnesses/upgrade": return await this.upgradeHarness(request, data);
+        case "/api/cli-agents/auth/start": return await this.authStart(request, data);
+        case "/api/cli-agents/auth/submit": return await this.authSubmit(request, data);
+        case "/api/cli-agents/auth/cancel": return await this.authCancel(request, data);
         case "/api/cli-agents/notes": return this.createNote(request, data);
         case "/api/cli-agents/notes/update": return this.updateNote(data);
         case "/api/cli-agents/notes/delete": return this.deleteNote(data);
         case "/api/cli-agents/worktrees": return this.saveWorktree(request, data);
         case "/api/cli-agents/worktrees/rename": return this.renameWorktree(request, data);
         case "/api/cli-agents/worktrees/delete": return this.deleteWorktree(request, data);
+        case "/api/cli-agents/uploads/prepare":
+        case "/api/cli-agents/uploads/complete": {
+          const key = this.key(data.key);
+          if (!key) return cliErrorResult("invalid");
+          const session = this.hub.session(key);
+          if (!session) return cliErrorResult("not_found");
+          const direct = this.extras.images?.direct;
+          if (pathname.endsWith("/prepare")) {
+            if (data.kind === "attach") {
+              if (!session.online) throw new CliOpError("device_offline");
+              this.hub.requireFeature(session.deviceId, "attach");
+            }
+            return { status: 200, body: direct?.prepare(request.sessionId, key, data) ?? { mode: "core" } };
+          }
+          if (!direct || !request.imageOrigin) return cliErrorResult("invalid");
+          const result = await direct.complete(request.sessionId, key, session.deviceId, request.imageOrigin, data);
+          if (result.kind === "images") return { status: 200, body: { path: CLI_IMAGE_PREFIX + result.fileId } };
+          if (!this.hub.session(key)?.online) throw new CliOpError("device_offline");
+          this.hub.requireFeature(session.deviceId, "attach");
+          const payload = this.hub.hasFeature(session.deviceId, "ossAttach") ? direct.download(result.file) : await direct.read(result.file);
+          this.store.audit("cli.attach", "cli_session", key, { sessionId: request.sessionId, size: result.file.size });
+          return { status: 200, body: await this.hub.attach(request.sessionId, key, result.name, payload) };
+        }
         case "/api/cli-agents/attach": return await this.attach(request);
         case "/api/cli-agents/images": return await this.uploadImage(request);
+        case "/api/cli-agents/seen": return this.seen(data);
+        case "/api/cli-agents/draft": return this.draft(data);
         default: return this.hide(data);
       }
     } catch (error) {
@@ -350,41 +442,61 @@ export class CliAgentRoutes {
       const row = workbench.rename(String(current.id), title.trim(), typeof expected === "number" ? expected : Number(current.version));
       return { status: 200, body: { session: workbench.viewOf(row) } };
     }
-    const existing = workbench.find(ref);
-    if (!existing && !key) return cliErrorResult("not_found");
-    if (existing && expected !== undefined && Number(existing.version) !== expected) return cliErrorResult("conflict");
-    const sessionKey = existing?.session_key ? String(existing.session_key) : key;
-    if (sessionKey) {
-      if (!existing && !this.hub.session(sessionKey)) return cliErrorResult("not_found");
-      this.store.audit(`cli.${action}`, "cli_session", sessionKey, { sessionId: request.sessionId });
-      if (action === "archive") await this.hub.archive(request.sessionId, sessionKey, true);
-      else if (action === "restore") await this.hub.archive(request.sessionId, sessionKey, false);
-      else await this.hub.deleteSession(request.sessionId, sessionKey);
-    }
-    if (action === "delete") {
-      if (!existing) return { status: 200, body: { session: null, deleted: true } };
-      const latest = workbench.find(String(existing.id));
-      if (!latest) return { status: 200, body: { session: null, deleted: true } };
-      const row = workbench.remove(String(latest.id), Number(latest.version));
-      return { status: 200, body: { session: workbench.viewOf(row) } };
-    }
-    const wantArchived = action === "archive";
-    const current = existing ? (workbench.find(String(existing.id)) ?? existing) : workbench.resolve(ref);
-    const updatedRow = (current.archived === 1) === wantArchived
-      ? current
-      : workbench.setArchived(String(current.id), wantArchived, Number(current.version));
-    // Archiving or restoring a lead cascades to all its collaboration workers (design §11.2).
-    if (sessionKey && this.extras.teams) {
-      for (const workerKey of this.extras.teams.workerKeysForLead(sessionKey)) {
-        if (workerKey === sessionKey) continue;
-        await this.hub.archive(request.sessionId, workerKey, wantArchived).catch(() => undefined);
-        const workerWb = workbench.find(workerKey);
-        if (workerWb && (workerWb.archived === 1) !== wantArchived) {
-          try { workbench.setArchived(String(workerWb.id), wantArchived, Number(workerWb.version)); } catch { /* ignore */ }
+    const initial = workbench.find(ref);
+    if (!initial && !key) return cliErrorResult("not_found");
+    const runUpdate = async (): Promise<CliRouteResult> => {
+      const existing = initial ? workbench.find(String(initial.id)) : workbench.find(ref);
+      if (!existing && !key) return cliErrorResult("not_found");
+      if (existing && expected !== undefined && Number(existing.version) !== expected) return cliErrorResult("conflict");
+      const sessionKey = existing?.session_key ? String(existing.session_key) : key;
+      if (!existing && sessionKey && !this.hub.session(sessionKey)) return cliErrorResult("not_found");
+      if (action === "delete") {
+        const leadKeys = existing ? workbench.allSessionKeysFor(String(existing.id)) : sessionKey ? [sessionKey] : [];
+        const teams = this.extras.teams;
+        const workerKeys = leadKeys.flatMap(lead => teams?.workerKeysForLead(lead) ?? []);
+        const remove = () => workbench.deleteWithWorkers(request.sessionId, existing, leadKeys, workerKeys);
+        const body = teams ? await teams.withLeadDeletion(request.sessionId, leadKeys, remove) : await remove();
+        for (const deletedKey of [...leadKeys, ...workerKeys]) {
+          if (parseCliKey(deletedKey)) this.extras.nextStep?.invalidate(deletedKey as CliSessionKey, true);
+        }
+        return { status: 200, body };
+      }
+      if (sessionKey) {
+        this.store.audit(`cli.${action}`, "cli_session", sessionKey, { sessionId: request.sessionId });
+        // Process older folded segments FIRST so if one fails, the representative key remains intact for retries.
+        if (existing) {
+          for (const segKey of workbench.allSessionKeysFor(String(existing.id))) {
+            if (segKey === sessionKey) continue;
+            await this.hub.archive(request.sessionId, segKey, action === "archive").catch((err) => {
+              if (err instanceof CliOpError && err.code === "not_found") return;
+              throw err;
+            });
+          }
+        }
+        await this.hub.archive(request.sessionId, sessionKey, action === "archive");
+      }
+      const wantArchived = action === "archive";
+      if (wantArchived && sessionKey && parseCliKey(sessionKey)) {
+        this.extras.nextStep?.invalidate(sessionKey as CliSessionKey, true);
+      }
+      const current = existing ? (workbench.find(String(existing.id)) ?? existing) : workbench.resolve(ref);
+      const updatedRow = (current.archived === 1) === wantArchived
+        ? current
+        : workbench.setArchived(String(current.id), wantArchived, Number(current.version));
+      // Archiving or restoring a lead cascades to all its collaboration workers (design §11.2).
+      if (sessionKey && this.extras.teams) {
+        for (const workerKey of this.extras.teams.workerKeysForLead(sessionKey)) {
+          if (workerKey === sessionKey) continue;
+          await this.hub.archive(request.sessionId, workerKey, wantArchived).catch(() => undefined);
+          const workerWb = workbench.find(workerKey);
+          if (workerWb && (workerWb.archived === 1) !== wantArchived) {
+            try { workbench.setArchived(String(workerWb.id), wantArchived, Number(workerWb.version)); } catch { /* ignore */ }
+          }
         }
       }
-    }
-    return { status: 200, body: { session: workbench.viewOf(updatedRow) } };
+      return { status: 200, body: { session: workbench.viewOf(updatedRow) } };
+    };
+    return initial ? workbench.withLock(String(initial.id), runUpdate) : runUpdate();
   }
 
   /** Annotations of one conversation, by native key or logical id. */
@@ -407,13 +519,15 @@ export class CliAgentRoutes {
     if (typeof quote !== "string" || !quote.trim()) return cliErrorResult("invalid");
     if (typeof body !== "string" || !body.trim()) return cliErrorResult("invalid");
     if (quote.length > MAX_NOTE_QUOTE || body.length > MAX_NOTE_BODY) return cliErrorResult("too_large");
+    const context = parseCliNoteContext(data.context);
+    if (data.context !== undefined && !context) return cliErrorResult("invalid");
     const integer = (value: unknown, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
     if (num !== undefined && (!integer(num, 100_000) || num < 1)) return cliErrorResult("invalid");
     if ((start === undefined) !== (end === undefined)) return cliErrorResult("invalid");
     if (start !== undefined && (!integer(start, 10_000_000) || !integer(end, 10_000_000) || end <= start)) return cliErrorResult("invalid");
     this.store.audit("cli.note_create", "cli_session", ref, { sessionId: request.sessionId, length: body.length });
     const note = workbench.createNote(ref, {
-      ...(typeof id === "string" ? { id } : {}), message, quote, body,
+      ...(typeof id === "string" ? { id } : {}), message, quote, body, context,
       ...(typeof num === "number" ? { num } : {}),
       ...(typeof start === "number" && typeof end === "number" ? { start, end } : {}),
     });
@@ -462,7 +576,7 @@ export class CliAgentRoutes {
   private async answer(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
     const { id, decision, answers, message, always } = data;
     if (typeof id !== "string" || id.length < 1 || id.length > CLI_LIMITS.requestId) return cliErrorResult("invalid");
-    if (decision !== "allow" && decision !== "deny") return cliErrorResult("invalid");
+    if (decision !== "allow" && decision !== "deny" && decision !== "discuss" && decision !== "skip") return cliErrorResult("invalid");
     if (always !== undefined && typeof always !== "boolean") return cliErrorResult("invalid");
     if (message !== undefined && (typeof message !== "string" || message.length > CLI_LIMITS.answerMessage)) return cliErrorResult("invalid");
     let chosen: Record<string, string> | undefined;
@@ -476,8 +590,10 @@ export class CliAgentRoutes {
         chosen[question] = answer;
       }
     }
-    // The audit row says who answered what kind of decision, never the answer text.
-    this.store.audit("cli.answer", "cli_request", id, { sessionId: request.sessionId, decision, ...(always === true ? { always: true } : {}) });
+    // Card exits are audited after validating the pending card and claiming it in the hub.
+    if (decision === "allow" || decision === "deny") {
+      this.store.audit("cli.answer", "cli_request", id, { sessionId: request.sessionId, decision, ...(always === true ? { always: true } : {}) });
+    }
     const result = await this.hub.answer(request.sessionId, id, decision, chosen, message, always === true);
     return { status: 200, body: { outcome: result.outcome } };
   }
@@ -503,10 +619,35 @@ export class CliAgentRoutes {
     return { status: 200, body: { settings: teams.saveSettings(patch) } };
   }
 
+  private putDispatchDefaults(data: Record<string, unknown>): CliRouteResult {
+    try {
+      if (data.botId !== undefined) {
+        if (typeof data.botId !== "string" || !data.botId.trim()) return cliErrorResult("invalid", "Bot ID 无效");
+        if (!("config" in data)) return cliErrorResult("invalid", "缺少 config 参数");
+        return { status: 200, body: this.dispatchDefaults.saveBot(data.botId, data.config) };
+      }
+      if ("global" in data) {
+        return { status: 200, body: this.dispatchDefaults.saveGlobal(data.global) };
+      }
+      return cliErrorResult("invalid", "请提供 global 或 botId/config");
+    } catch (error) {
+      return cliErrorResult("invalid", error instanceof Error ? error.message : "保存失败");
+    }
+  }
+
   private async handleTeamPost(request: CliRouteRequest, route: TeamPostRoute): Promise<CliRouteResult> {
     const teams = this.extras.teams;
     if (!teams) return cliErrorResult("not_found");
     if (route.action === "stop-worker") return { status: 200, body: { run: await teams.stopWorkerByUser(request.sessionId, route.runId, route.workerName) } };
+    if (route.action === "retry-worker") {
+      const { requestId, engine, model, effort } = request.data ?? {};
+      if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 128 ||
+        (engine !== undefined && !isCliEngine(engine)) ||
+        (model !== undefined && model !== "" && !isCliModel(model)) ||
+        (effort !== undefined && (typeof effort !== "string" || effort.length > 32))) return cliErrorResult("invalid");
+      const run = await teams.retryWorkerByUser(request.sessionId, route.runId, route.workerName, { requestId, engine, model, effort });
+      return { status: 200, body: { run } };
+    }
     if (route.action === "pause") return { status: 200, body: { run: teams.pauseRun(request.sessionId, route.runId) } };
     if (route.action === "resume") return { status: 200, body: { run: teams.resumeRun(request.sessionId, route.runId) } };
     return { status: 200, body: { run: await teams.cancelRun(request.sessionId, route.runId) } };
@@ -517,8 +658,14 @@ export class CliAgentRoutes {
     return supervisor ? { status: 200, body: supervisor.overview() } : cliErrorResult("not_found");
   }
 
+  private putPause(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
+    if (typeof data.paused !== "boolean") return cliErrorResult("invalid");
+    const paused = this.hub.setAutomationPaused(request.sessionId, data.paused);
+    return { status: 200, body: { paused } };
+  }
+
   /** `{cwd?, settings}`: switches for one workspace folder, or for all without `cwd`. `settings: null` removes a folder's override. */
-  private putSupervision(data: Record<string, unknown>): CliRouteResult {
+  private putSupervision(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
     const supervisor = this.extras.supervisor;
     if (!supervisor) return cliErrorResult("not_found");
     const { cwd } = data;
@@ -530,7 +677,7 @@ export class CliAgentRoutes {
       if (!settings) return cliErrorResult("invalid");
     }
     if (settings === null && cwd === undefined) return cliErrorResult("invalid");
-    supervisor.put(cwd as string | undefined, settings);
+    supervisor.put(cwd as string | undefined, settings, request.sessionId);
     return { status: 200, body: supervisor.overview() };
   }
 
@@ -577,7 +724,7 @@ export class CliAgentRoutes {
     const key = this.key(request.search.get("key"));
     if (!key) return cliErrorResult("invalid");
     const before = request.search.get("before") ?? undefined;
-    if (before !== undefined && (before.length < 1 || before.length > 200)) return cliErrorResult("invalid");
+    if (before !== undefined && (before.length < 1 || before.length > 240)) return cliErrorResult("invalid");
     const view = request.search.get("view") ?? undefined;
     if (view === "activity") {
       if (before || request.search.has("turnId")) return cliErrorResult("invalid");
@@ -585,20 +732,218 @@ export class CliAgentRoutes {
       return { status: 200, body: { view, ...activity } };
     }
     if (view !== undefined && view !== "conversation" && view !== "detail") return cliErrorResult("invalid");
-    const turnId = request.search.get("turnId") ?? undefined;
+    const rawTurnIdParam = request.search.get("turnId") ?? undefined;
     const epoch = request.search.has("epoch") ? Number(request.search.get("epoch")) : undefined;
-    if (view === "detail" && (!turnId || turnId.length > 200)) return cliErrorResult("invalid");
+    if (view === "detail" && (!rawTurnIdParam || rawTurnIdParam.length > 240)) return cliErrorResult("invalid");
     if (epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 1)) return cliErrorResult("invalid");
-    const page = await this.hub.items(request.sessionId, key, before, { view, turnId, epoch });
-    if (view === "detail") return { status: 200, body: { ...page, key, turnId } };
+    const workbench = this.extras.workbench;
+    const wb = workbench ? workbench.find(key) : undefined;
+    const segments = wb ? workbench!.segmentsOf(String(wb.id)) : [];
+    const events = wb ? workbench!.eventsOf(String(wb.id)) : [];
+    let targetKey = key;
+    let targetBefore = before;
+    let targetTurnId = rawTurnIdParam;
+    let targetEpoch = epoch;
+    let currentSeq: number | null = null;
+    let expectedSegEpoch: number | undefined;
+    const resolveSegId = (rawId: string): { seq: number; epoch?: number; raw: string } | "expired" | null => {
+      const m = /^s(\d+)(?:@(\d+))?:(.+)$/.exec(rawId);
+      if (!m) return null;
+      const parsedEpoch = m[2] !== undefined ? Number(m[2]) : undefined;
+      if (/^s\d+(?:@\d+)?:h:[0-9a-f]{16}$/.test(rawId)) {
+        const mapped = wb ? this.shortSegIds.get(`${String(wb.id)}\0${rawId}`) : undefined;
+        return mapped ? { seq: mapped.seq, ...(parsedEpoch !== undefined ? { epoch: parsedEpoch } : {}), raw: mapped.rawId } : "expired";
+      }
+      return { seq: Number(m[1]), ...(parsedEpoch !== undefined ? { epoch: parsedEpoch } : {}), raw: m[3] };
+    };
+    const segDetailRef = view === "detail" && rawTurnIdParam && segments.length > 1 ? resolveSegId(rawTurnIdParam) : null;
+    if (segDetailRef === "expired") {
+      return cliErrorResult("conflict", "历史消息引用已过期，请刷新会话");
+    }
+    if (segDetailRef) {
+      const seg = segments.find((s) => s.seq === segDetailRef.seq);
+      if (!seg || segDetailRef.raw.length > CLI_LIMITS.itemId) return cliErrorResult("invalid");
+      targetKey = seg.sessionKey;
+      targetTurnId = segDetailRef.raw;
+      targetEpoch = segDetailRef.epoch;
+      if (segDetailRef.epoch !== undefined) expectedSegEpoch = segDetailRef.epoch;
+    } else if (view !== "detail" && segments.length > 1) {
+      if (before && before.startsWith("seg:")) {
+        const rest = before.slice(4);
+        const sep = rest.indexOf(":");
+        if (sep === -1) return cliErrorResult("invalid");
+        const seqPart = rest.slice(0, sep);
+        const itemCursor = rest.slice(sep + 1);
+        const atIdx = seqPart.indexOf("@");
+        const seqNum = Number(atIdx >= 0 ? seqPart.slice(0, atIdx) : seqPart);
+        if (atIdx >= 0) {
+          const parsedEpoch = Number(seqPart.slice(atIdx + 1));
+          if (!Number.isSafeInteger(parsedEpoch) || parsedEpoch < 1) return cliErrorResult("invalid");
+          expectedSegEpoch = parsedEpoch;
+        }
+        const seg = segments.find((s) => s.seq === seqNum);
+        if (!seg || !Number.isInteger(seqNum) || itemCursor.length > CLI_LIMITS.itemId) return cliErrorResult("invalid");
+        currentSeq = seg.seq;
+        targetKey = seg.sessionKey;
+        targetBefore = itemCursor || undefined;
+      } else if (before && before.length > CLI_LIMITS.itemId) {
+        return cliErrorResult("invalid");
+      } else {
+        // Bind raw non-`seg:` cursors on a multi-segment workbench to the latest segment so
+        // reaching its oldest item still transitions seamlessly to `seg:<prevSeq>:`.
+        const latest = segments[segments.length - 1];
+        currentSeq = latest.seq;
+        targetKey = latest.sessionKey;
+      }
+    } else if ((before && before.length > CLI_LIMITS.itemId) || (rawTurnIdParam && rawTurnIdParam.length > CLI_LIMITS.itemId)) {
+      return cliErrorResult("invalid");
+    }
+    const page = await this.hub.items(request.sessionId, targetKey, targetBefore, { view, turnId: targetTurnId, epoch: targetEpoch });
+    if (expectedSegEpoch !== undefined && page.epoch !== expectedSegEpoch) {
+      return cliErrorResult("conflict", "历史记录已变化，请刷新会话");
+    }
+    if (view === "detail") {
+      if (segDetailRef) {
+        return {
+          status: 200,
+          body: {
+            ...page,
+            key,
+            turnId: rawTurnIdParam,
+            items: page.items.map((item) => ({ ...publicCliItem(item), ...(item.turnId ? { turnId: rawTurnIdParam } : {}) })),
+          },
+        };
+      }
+      return { status: 200, body: { ...page, key, turnId: rawTurnIdParam, items: page.items.map(publicCliItem) } };
+    }
+    const latestSeq = segments.length > 0 ? segments[segments.length - 1].seq : null;
+    const isOlderSeg = segments.length > 1 && currentSeq !== null && latestSeq !== null && currentSeq < latestSeq;
+    const rawItems = [...page.items];
+    const displayIdByRaw = new Map<string, string>();
+    const mapSegId = (rawId: string, includeEpoch = false): string => {
+      if (!isOlderSeg || currentSeq === null || !wb) return rawId;
+      const tag = includeEpoch && page.epoch !== undefined ? `s${currentSeq}@${page.epoch}` : `s${currentSeq}`;
+      const candidate = `${tag}:${rawId}`;
+      if (candidate.length <= CLI_LIMITS.itemId) return candidate;
+      const digest = createHash("sha256").update(rawId).digest("hex").slice(0, 16);
+      const shortId = `${tag}:h:${digest}`;
+      const mapKey = `${String(wb.id)}\0${shortId}`;
+      this.shortSegIds.delete(mapKey);
+      this.shortSegIds.set(mapKey, { seq: currentSeq, rawId });
+      if (this.shortSegIds.size > 2000) {
+        const oldest = this.shortSegIds.keys().next().value;
+        if (oldest !== undefined) this.shortSegIds.delete(oldest);
+      }
+      return shortId;
+    };
+    const mappedItems: CliItem[] = isOlderSeg
+      ? rawItems.map((item) => {
+          const nextId = mapSegId(item.id, false);
+          displayIdByRaw.set(item.id, nextId);
+          return {
+            ...item,
+            id: nextId,
+            ...(item.turnId ? { turnId: mapSegId(item.turnId, true) } : {}),
+          };
+        })
+      : rawItems;
+    let items: CliItem[] = [...mappedItems];
+    let more = page.more;
+    type SwitchEv = (typeof events)[number];
+    const toNotice = (ev: SwitchEv): CliItem => ({
+      kind: "notice",
+      id: `evt:${ev.id}`,
+      turnId: `evt:${ev.id}`,
+      ts: ev.createdAt,
+      level: "info",
+      text: ev.transition === "handoff"
+        ? (ev.pending ? `将在下一条消息切换至「${ev.accountName}」· 待交接上下文` : `已切换至「${ev.accountName}」· 已交接上下文`)
+        : `已切换至「${ev.accountName}」`,
+    });
+    const seenEvents = new Set<string>();
+    const takeEvents = (list: SwitchEv[]) => list.filter((e) => {
+      if (seenEvents.has(e.id)) return false;
+      seenEvents.add(e.id);
+      return true;
+    });
+    const interleaveForSession = (sessionKey: string, isLatestPage: boolean, hasNewerSegment: boolean) => {
+      // Handoff events already live uniquely at the newer segment's top boundary once a newer segment exists.
+      const segEvents = takeEvents(events.filter((e) => e.afterSessionKey === sessionKey && (!hasNewerSegment || e.transition === "native")));
+      if (!segEvents.length) return;
+      const tail: CliItem[] = [];
+      for (const ev of segEvents) {
+        if (ev.afterTurnId && rawItems.length) {
+          let lastRawIdx = -1;
+          for (let i = rawItems.length - 1; i >= 0; i -= 1) {
+            if (rawItems[i].turnId === ev.afterTurnId || rawItems[i].id === ev.afterTurnId) {
+              lastRawIdx = i;
+              break;
+            }
+          }
+          if (lastRawIdx >= 0) {
+            const anchorDisplayId = mappedItems[lastRawIdx].id;
+            const insertAt = items.findIndex((it) => it.id === anchorDisplayId);
+            if (insertAt >= 0) {
+              items.splice(insertAt + 1, 0, toNotice(ev));
+              continue;
+            }
+          }
+          if (ev.pending && isLatestPage) tail.push(toNotice(ev));
+        } else if (isLatestPage) {
+          tail.push(toNotice(ev));
+        }
+      }
+      if (tail.length) items = [...items, ...tail];
+    };
+    if (segments.length > 1 && currentSeq !== null) {
+      const segIdx = segments.findIndex((s) => s.seq === currentSeq);
+      const prevSeg = segIdx > 0 ? segments[segIdx - 1] : null;
+      // Attach only cross-segment handoff boundary events at the top of the newer segment;
+      // native switch notices stay anchored inside `prevSeg` to avoid duplication.
+      if (!page.more && prevSeg) {
+        const beforeEvents = takeEvents(events.filter((e) => e.afterSessionKey === prevSeg.sessionKey && e.transition === "handoff")).map(toNotice);
+        if (beforeEvents.length) items = [...beforeEvents, ...items];
+        more = true;
+      }
+      interleaveForSession(targetKey, !isOlderSeg && !targetBefore, isOlderSeg);
+      // If the latest segment has already grown past one page while a materialized handoff is still pending,
+      // keep the pending notice visible on the first page even before the user scrolls back to the segment boundary.
+      if (!isOlderSeg && !targetBefore && page.more) {
+        const pendingNotices = takeEvents(events.filter((e) => e.pending && e.transition === "handoff")).map(toNotice);
+        if (pendingNotices.length) items = [...items, ...pendingNotices];
+      }
+    } else if (events.length) {
+      interleaveForSession(targetKey, !before, false);
+    }
+    const oldestCursor = rawItems.length
+      ? (view === "conversation" ? (rawItems[0].turnId ?? rawItems[0].id) : rawItems[0].id)
+      : undefined;
+    const segIdx = currentSeq !== null ? segments.findIndex((s) => s.seq === currentSeq) : -1;
+    // Use raw cursors while paging within the latest segment so clients keep full view/epoch/advance checks.
+    // Encode `seg:<seq>@<epoch>:<cursor>` for older segments so Core verifies the source segment epoch.
+    const nextBefore = segments.length > 1 && currentSeq !== null
+      ? (page.more && oldestCursor
+        ? (isOlderSeg
+          ? `seg:${currentSeq}${page.epoch !== undefined ? `@${page.epoch}` : ""}:${oldestCursor}`
+          : undefined)
+        : (!page.more && segIdx > 0
+          ? `seg:${segments[segIdx - 1].seq}:`
+          : undefined))
+      : undefined;
     const translation = this.translation.settings();
-    const translationVerdicts = this.translation.verdictsForItems(key, page.items);
+    const rawVerdicts = this.translation.verdictsForItems(targetKey, rawItems);
+    const translationVerdicts: typeof rawVerdicts = isOlderSeg
+      ? Object.fromEntries(Object.entries(rawVerdicts).map(([rawId, verdict]) => [displayIdByRaw.get(rawId) ?? rawId, verdict]))
+      : rawVerdicts;
     // An untouched setting keeps the browser's local translation behavior.
     return {
       status: 200,
       body: {
         ...page,
-        ...(translation.version ? { translationEnabled: translation.available } : {}),
+        items: items.map(publicCliItem),
+        more,
+        ...(nextBefore !== undefined ? { nextBefore } : {}),
+        ...(translation.version ? { translationEnabled: translation.available, translationAuto: translation.auto } : translation.auto ? { translationAuto: true } : {}),
         ...(Object.keys(translationVerdicts).length ? { translationVerdicts } : {}),
       },
     };
@@ -613,11 +958,35 @@ export class CliAgentRoutes {
     if (settled !== undefined && typeof settled !== "boolean") return cliErrorResult("invalid");
     if (source.length > MAX_TRANSLATION_SOURCE) return { status: 200, body: { translation: null } };
     const isManual = manual === true;
+    // Automatic translation stays gated off by default while model resources are tight;
+    // older clients sending non-manual requests fall back to showing the manual button.
+    if (!isManual && !isAutoTranslationEnabled()) return { status: 200, body: { translation: null } };
     const isSettled = settled === true;
-    const text = this.hub.translationSource(key, itemId, source, { manual: isManual, settled: isSettled });
+    let targetKey = key;
+    let targetItemId = itemId;
+    const segMatch = /^s(\d+):(.+)$/.exec(itemId);
+    if (segMatch && this.extras.workbench) {
+      const wb = this.extras.workbench.find(key);
+      const segments = wb ? this.extras.workbench.segmentsOf(String(wb.id)) : [];
+      if (wb && segments.length > 1) {
+        if (/^s\d+:h:[0-9a-f]{16}$/.test(itemId)) {
+          const mapped = this.shortSegIds.get(`${String(wb.id)}\0${itemId}`);
+          if (!mapped) return cliErrorResult("conflict", "历史消息引用已过期，请刷新会话");
+          const seg = segments.find((s) => s.seq === mapped.seq);
+          if (seg) { targetKey = seg.sessionKey; targetItemId = mapped.rawId; }
+        } else {
+          const seg = segments.find((s) => s.seq === Number(segMatch[1]));
+          if (seg) { targetKey = seg.sessionKey; targetItemId = segMatch[2]; }
+        }
+      }
+    }
+    const text = this.hub.translationSource(targetKey, targetItemId, source, { manual: isManual, settled: isSettled });
     if (!text) return { status: 200, body: { translation: null } };
     try {
-      return { status: 200, body: await this.translation.translateDetailed(text, { sessionKey: key, itemId, manual: isManual }) };
+      return { status: 200, body: await this.translation.translateDetailed(text, {
+        sessionKey: targetKey, itemId: targetItemId, manual: isManual,
+        stillCurrent: () => this.hub.cachedReply(targetKey, targetItemId)?.text === text,
+      }) };
     } catch (error) {
       // the reason stays in Core's log (no text, no key): "翻译失败" alone hid a wrong address for days
       console.warn("[translation] failed:", error instanceof Error ? error.message : String(error));
@@ -642,12 +1011,149 @@ export class CliAgentRoutes {
     return { status: 200, body: await this.hub.skills(request.sessionId, deviceId, { engine, cwd, ...(session && { ref: session.ref }) }) };
   }
 
-  /** `GET /models?deviceId=&engine=`: the rows of that CLI's own model picker on the computer. */
+  /** `GET /models?deviceId=&engine=&accountId=`: the rows of that CLI's own model picker on the computer. */
   private async models(request: CliRouteRequest): Promise<CliRouteResult> {
     const deviceId = request.search.get("deviceId");
     const engine = request.search.get("engine");
+    const accountId = request.search.get("accountId") ?? undefined;
     if (!isCliDeviceId(deviceId) || !isCliEngine(engine)) return cliErrorResult("invalid");
-    return { status: 200, body: await this.hub.models(request.sessionId, deviceId, engine) };
+    if (accountId !== undefined && !isCliAccountId(accountId)) return cliErrorResult("invalid");
+    return { status: 200, body: await this.hub.models(request.sessionId, deviceId, engine, accountId) };
+  }
+
+  private listAccounts(request: CliRouteRequest): CliRouteResult {
+    const deviceId = request.search.get("deviceId");
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    return { status: 200, body: { accounts: this.hub.accounts(deviceId) } };
+  }
+
+  private async upsertAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    const input = parseCliAccountUpsertInput(data);
+    if (!input) return cliErrorResult("invalid");
+    if (input.id && this.extras.workbench?.isAccountReferenced(deviceId, input.id)) {
+      const existing = this.hub.accounts(deviceId).find((a) => a.id === input.id);
+      const changesIdentity = input.configDir !== undefined
+        || input.mainDir !== undefined
+        || (existing !== undefined && input.sharedHome !== undefined && input.sharedHome !== existing.sharedHome);
+      if (changesIdentity) {
+        return cliErrorResult("conflict", "该账号仍有绑定会话，仅支持修改名称；如需更改目录请新建账号");
+      }
+    }
+    this.store.audit("cli.account_upsert", "device", deviceId, { sessionId: request.sessionId, engine: input.engine, id: input.id });
+    const result = await this.hub.upsertAccount(request.sessionId, deviceId, input);
+    return { status: 200, body: result };
+  }
+
+  private async removeAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    const accountId = data.id ?? data.accountId;
+    if (!isCliDeviceId(deviceId) || !isCliAccountId(accountId)) return cliErrorResult("invalid");
+    if (this.extras.workbench?.isAccountReferenced(deviceId, accountId)) {
+      return cliErrorResult("conflict", "仍有会话或待交接记录绑定到该账号，请先切换或归档后再移除");
+    }
+    this.store.audit("cli.account_remove", "device", deviceId, { sessionId: request.sessionId, accountId });
+    const result = await this.hub.removeAccount(request.sessionId, deviceId, accountId);
+    return { status: 200, body: result };
+  }
+
+  private async setDefaultAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    const accountId = data.id ?? data.accountId;
+    if (!isCliDeviceId(deviceId) || !isCliAccountId(accountId)) return cliErrorResult("invalid");
+    this.store.audit("cli.account_default", "device", deviceId, { sessionId: request.sessionId, accountId });
+    const result = await this.hub.setDefaultAccount(request.sessionId, deviceId, accountId);
+    return { status: 200, body: result };
+  }
+
+  private async probeAccounts(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    const accountId = data.id ?? data.accountId;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    if (accountId !== undefined && !isCliAccountId(accountId)) return cliErrorResult("invalid");
+    const includeQuota = typeof data.includeQuota === "boolean" ? data.includeQuota : undefined;
+    const result = await this.hub.probeAccounts(request.sessionId, deviceId, accountId, includeQuota);
+    return { status: 200, body: result };
+  }
+
+  private async harnessStatus(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    const refresh = data.refresh === true ? true : undefined;
+    const result = await this.hub.harnessStatus(request.sessionId, deviceId, refresh);
+    return { status: 200, body: result };
+  }
+
+  private async upgradeHarness(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    const engine = data.engine;
+    if (!isCliDeviceId(deviceId) || !isCliEngine(engine)) return cliErrorResult("invalid");
+    this.store.audit("cli.harness_upgrade", "device", deviceId, { sessionId: request.sessionId, engine });
+    const result = await this.hub.upgradeHarness(request.sessionId, deviceId, engine);
+    return { status: 200, body: result };
+  }
+
+  private async authStart(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    const input = parseCliAuthStartInput(data);
+    if (!input) return cliErrorResult("invalid");
+    this.store.audit("cli.auth_start", "device", deviceId, { sessionId: request.sessionId, accountId: input.accountId, method: input.method });
+    const result = await this.hub.authStart(request.sessionId, deviceId, input);
+    return { status: 200, body: result };
+  }
+
+  private async authSubmit(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    const input = parseCliAuthSubmitInput(data);
+    if (!input) return cliErrorResult("invalid");
+    // Never log the submitted authorization code or API key.
+    this.store.audit("cli.auth_submit", "device", deviceId, { sessionId: request.sessionId, flowId: input.flowId });
+    const result = await this.hub.authSubmit(request.sessionId, deviceId, input);
+    return { status: 200, body: result };
+  }
+
+  private async authCancel(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    const flowId = data.flowId;
+    if (!isCliDeviceId(deviceId) || typeof flowId !== "string" || !flowId || flowId.length > 128) return cliErrorResult("invalid");
+    const result = await this.hub.authCancel(request.sessionId, deviceId, flowId);
+    return { status: 200, body: result };
+  }
+
+  private getAuthFlow(request: CliRouteRequest): CliRouteResult {
+    const deviceId = request.search.get("deviceId");
+    const flowId = request.search.get("flowId");
+    if (!isCliDeviceId(deviceId) || !flowId || flowId.length > 128) return cliErrorResult("invalid");
+    return { status: 200, body: { flow: this.hub.getAuthFlow(deviceId, flowId) } };
+  }
+
+  private async materializeHandoff(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const workbench = this.extras.workbench;
+    if (!workbench) return cliErrorResult("not_found");
+    const key = this.key(data.key);
+    if (!key) return cliErrorResult("invalid");
+    const launch = this.launchOptions(data, parseCliKey(key)!.engine);
+    if (!launch) return cliErrorResult("invalid", "模型或推理强度不可用");
+    const res = await workbench.materializeForTerminal(request.sessionId, key, launch);
+    return { status: 200, body: res };
+  }
+
+  private async switchAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const workbench = this.extras.workbench;
+    if (!workbench) return cliErrorResult("not_found");
+    const key = this.key(data.key);
+    const accountId = data.accountId;
+    const forceStop = data.forceStop === true;
+    const expectedStartOpId = typeof data.expectedStartOpId === "string" && data.expectedStartOpId.length > 0 && data.expectedStartOpId.length <= 128
+      ? data.expectedStartOpId
+      : undefined;
+    if (!key || !isCliAccountId(accountId)) return cliErrorResult("invalid");
+    this.store.audit("cli.switch_account", "cli_session", key, { sessionId: request.sessionId, accountId, forceStop });
+    const result = await workbench.switchAccount(request.sessionId, key, accountId, forceStop, expectedStartOpId);
+    return { status: 200, body: result };
   }
 
   /** `GET /dirs?deviceId=&path=`: the sub-folders of an absolute folder on the computer; no path lists its roots. */
@@ -789,14 +1295,19 @@ export class CliAgentRoutes {
     // A fork is a session of the same device and engine, one this Core knows; the device
     // gets its ref and decides how to resume it (a worktree start and a fork do not mix)
     let forkRef: CliSessionRef | undefined;
+    let forkSourceKey: string | undefined;
     if (data.forkFrom !== undefined) {
       const source = this.key(data.forkFrom);
       const parsed = source ? parseCliKey(source) : null;
       if (!source || !parsed || withWorktree || createDir || switchBranch !== undefined) return cliErrorResult("invalid");
       if (parsed.deviceId !== deviceId || parsed.engine !== engine) return cliErrorResult("invalid");
       if (!this.hub.session(source)) return cliErrorResult("not_found");
+      forkSourceKey = source;
       forkRef = parsed.ref;
     }
+    // a branch made from one reply ends there
+    const forkAt = data.forkAt === undefined ? undefined : parseCliForkPoint(data.forkAt);
+    if (forkAt === null || (forkAt && !forkRef)) return cliErrorResult("invalid");
     if (createDir && withWorktree) return cliErrorResult("invalid", "新建目录不能同时新建工作树");
     this.store.audit("cli.start", "device", deviceId, {
       engine, cwd,
@@ -806,11 +1317,22 @@ export class CliAgentRoutes {
       ...(switchBranch && branchCreate ? { branchCreate: true } : {}),
       ...(withWorktree ? { worktree: worktreeBranch, ...(worktreeBaseBranch ? { worktreeBaseBranch } : {}) } : {}),
       ...(forkRef ? { forkFrom: forkRef } : {}),
+      ...(forkAt ? { forkAt } : {}),
       ...launch, sessionId: request.sessionId,
     });
-    const started = withWorktree && (this.extras.workbench || typeof this.hub.startWorktree === "function")
-      ? await this.hub.startWorktree(request.sessionId, deviceId, engine, cwd, worktreeBranch as string, requestId as string, launch, worktreeBaseBranch as string | undefined)
-      : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate);
+    const rawAccountId = data.accountId;
+    if (rawAccountId !== undefined && !isCliAccountId(rawAccountId)) return cliErrorResult("invalid");
+    const accountId = rawAccountId ?? (forkSourceKey ? this.extras.workbench?.activeAccountIdFor(forkSourceKey) : undefined);
+    const useWorktree = withWorktree && (this.extras.workbench || typeof this.hub.startWorktree === "function");
+    const started = useWorktree
+      ? (accountId !== undefined
+        ? await this.hub.startWorktree(request.sessionId, deviceId, engine, cwd, worktreeBranch as string, requestId as string, launch, worktreeBaseBranch as string | undefined, undefined, undefined, accountId)
+        : await this.hub.startWorktree(request.sessionId, deviceId, engine, cwd, worktreeBranch as string, requestId as string, launch, worktreeBaseBranch as string | undefined))
+      : (forkAt !== undefined
+        ? await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate, accountId, undefined, forkAt)
+        : accountId !== undefined
+          ? await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate, accountId)
+          : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate));
     if (withWorktree) {
       if (started.cwd) {
         try {
@@ -868,10 +1390,25 @@ export class CliAgentRoutes {
     if (!key) return cliErrorResult("invalid");
     const launch = this.launchOptions(data, parseCliKey(key)!.engine);
     if (!launch) return cliErrorResult("invalid", "模型或推理强度不可用");
-    this.store.audit("cli.continue", "cli_session", key, { sessionId: request.sessionId, ...launch });
-    const continued = await this.hub.continueSession(request.sessionId, key, launch);
-    this.touchWorktreeForSession(continued.key);
-    return { status: 200, body: { key: continued.key } };
+    const bodyAccountId = data.accountId;
+    if (bodyAccountId !== undefined && !isCliAccountId(bodyAccountId)) return cliErrorResult("invalid");
+    const workbench = this.extras.workbench;
+    const wb = workbench?.find(key);
+    const runContinue = async (): Promise<CliRouteResult> => {
+      const activeKey = workbench?.activeSessionKeyFor(key) ?? key;
+      if (workbench?.hasPendingHandoff(activeKey)) {
+        const res = await workbench.updatePendingLaunch(request.sessionId, activeKey, launch, bodyAccountId);
+        return { status: 200, body: res };
+      }
+      const accountId = bodyAccountId ?? workbench?.activeAccountIdFor(activeKey);
+      this.store.audit("cli.continue", "cli_session", activeKey, { sessionId: request.sessionId, ...launch, ...(accountId ? { accountId } : {}) });
+      const continued = accountId !== undefined
+        ? await this.hub.continueSession(request.sessionId, activeKey, launch, accountId)
+        : await this.hub.continueSession(request.sessionId, activeKey, launch);
+      this.touchWorktreeForSession(continued.key);
+      return { status: 200, body: { key: continued.key } };
+    };
+    return wb && workbench ? workbench.withLock(String(wb.id), runContinue) : runContinue();
   }
 
   /** A separate route makes older Cores reject waiting actions instead of typing into the terminal. */
@@ -890,17 +1427,22 @@ export class CliAgentRoutes {
     return this.send(request, { ...data, delivery: "steer" }, waitingSteer);
   }
 
-  private async send(request: CliRouteRequest, data: Record<string, unknown>, waitingSteer?: WaitingSteer): Promise<CliRouteResult> {
+  private async send(request: CliRouteRequest, data: Record<string, unknown>, waitingSteer?: WaitingSteer, regenerate = false): Promise<CliRouteResult> {
     const key = this.key(data.key);
     const text = data.text;
     if (!key || typeof text !== "string" || text.length < 1) return cliErrorResult("invalid");
     if (text.length > MAX_SEND_TEXT || utf8ByteLength(text) > MAX_SEND_TEXT) return cliErrorResult("too_large");
+    const pasteRanges = parseCliPasteRanges(text, data.pasteRanges);
+    if (data.pasteRanges !== undefined && !pasteRanges) return cliErrorResult("invalid");
     // The audit row records how much was sent, never the text itself.
     this.store.audit("cli.send", "cli_session", key, { sessionId: request.sessionId, length: text.length });
     this.extras.teams?.recordUserInput(key);
     const workbench = this.extras.workbench;
     const delivery = data.delivery;
     const contract = typeof data.clientMessageId === "string" || typeof data.requestId === "string" || delivery !== undefined;
+    const claudeSettings = data.claudeSettings === undefined ? undefined : parseClaudeSettings(data.claudeSettings);
+    if (claudeSettings === null || (claudeSettings && (!contract || !workbench || regenerate || delivery === "steer" ||
+        data.revisesMessageId !== undefined || parseCliKey(key)?.engine !== "claude"))) return cliErrorResult("invalid");
     if (contract && workbench) {
       if (!isCliDelivery(delivery)) return cliErrorResult("invalid");
       const clientMessageId = data.clientMessageId;
@@ -913,20 +1455,35 @@ export class CliAgentRoutes {
       if (attachments !== undefined && (!Array.isArray(attachments) || attachments.length > 20 || attachments.some((entry) => typeof entry !== "string" || entry.length > 4096))) return cliErrorResult("invalid");
       const result = await workbench.submit(request.sessionId, key, {
         text,
+        pasteRanges,
         delivery,
         clientMessageId,
         requestId,
         ...waitingSteer,
+        claudeSettings,
+        regenerate,
         ...(typeof revisesMessageId === "string" ? { revisesMessageId } : {}),
         ...(Array.isArray(attachments) ? { attachments: attachments as string[] } : {}),
       });
       this.touchWorktreeForSession(key);
       return { status: 200, body: { ...result, messageId: result.messageId } };
     }
-    const deviceId = parseCliKey(key)!.deviceId;
+    if (!contract && workbench?.hasPendingHandoff(key)) {
+      const result = await workbench.submit(request.sessionId, key, {
+        text,
+        pasteRanges,
+        delivery: "send",
+        clientMessageId: randomUUID(),
+        requestId: randomUUID(),
+      });
+      this.touchWorktreeForSession(key);
+      return { status: 200, body: { turn: 0, started: !result.queued, ...result } };
+    }
+    const legacyTargetKey = workbench?.activeSessionKeyFor(key) ?? key;
+    const deviceId = parseCliKey(legacyTargetKey)!.deviceId;
     this.extras.images?.publish(text, deviceId);
-    const result = await this.hub.send(request.sessionId, key, this.extras.images?.delivery(text, deviceId) ?? text);
-    this.touchWorktreeForSession(key);
+    const result = await this.hub.send(request.sessionId, legacyTargetKey, this.extras.images?.delivery(text, deviceId) ?? text, pasteRanges && { text, pasteRanges });
+    this.touchWorktreeForSession(legacyTargetKey);
     return {
       status: 200,
       body: {
@@ -955,6 +1512,24 @@ export class CliAgentRoutes {
     return { status: 200, body: { outcome: result.outcome } };
   }
 
+  private reorderSessions(data: Record<string, unknown>): CliRouteResult {
+    if (!Array.isArray(data.orders) || !data.orders.length || data.orders.length > 500) return cliErrorResult("invalid");
+    const orders: Array<{ key: string; sortOrder: number | null }> = [];
+    for (const raw of data.orders) {
+      if (!raw || typeof raw !== "object") return cliErrorResult("invalid");
+      const entry = raw as Record<string, unknown>;
+      const key = this.key(entry.key);
+      if (!key) return cliErrorResult("invalid");
+      const value = entry.sortOrder;
+      if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < -1e15 || value > 1e15)) {
+        return cliErrorResult("invalid");
+      }
+      orders.push({ key, sortOrder: value });
+    }
+    const count = this.hub.reorder(orders);
+    return { status: 200, body: { ok: true, count } };
+  }
+
   private hide(data: Record<string, unknown>): CliRouteResult {
     if (typeof data.hidden !== "boolean") return cliErrorResult("invalid");
     if (Array.isArray(data.keys)) {
@@ -971,6 +1546,32 @@ export class CliAgentRoutes {
     const key = this.key(data.key);
     if (!key) return cliErrorResult("invalid");
     return this.hub.hide(key, data.hidden) ? { status: 200, body: { ok: true } } : cliErrorResult("not_found");
+  }
+
+  private seen(data: Record<string, unknown>): CliRouteResult {
+    const attention = this.extras.attention;
+    if (!attention) return cliErrorResult("not_found");
+    const hasAll = Object.hasOwn(data, "all") && data.all !== undefined;
+    const hasKey = Object.hasOwn(data, "key") && data.key !== undefined;
+    if (hasAll === hasKey) return cliErrorResult("invalid");
+    if (hasAll) {
+      if (data.all !== true) return cliErrorResult("invalid");
+      attention.seenAll();
+      return { status: 200, body: { ok: true } };
+    }
+    const key = this.key(data.key);
+    if (!key) return cliErrorResult("invalid");
+    attention.seen(key);
+    return { status: 200, body: { ok: true } };
+  }
+
+  private draft(data: Record<string, unknown>): CliRouteResult {
+    const guard = this.extras.inputGuard;
+    if (!guard) return cliErrorResult("not_found");
+    const key = this.key(data.key);
+    if (!key || typeof data.active !== "boolean") return cliErrorResult("invalid");
+    guard.draft(key, data.active);
+    return { status: 200, body: { ok: true } };
   }
 
   private parseStatsParams(search: URLSearchParams): StatsQueryParams {
@@ -1086,6 +1687,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/start",
   "/api/cli-agents/continue",
   "/api/cli-agents/send",
+  "/api/cli-agents/regenerate",
   "/api/cli-agents/compact",
   "/api/cli-agents/steer-waiting",
   "/api/cli-agents/interrupt",
@@ -1100,18 +1702,34 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/queue/steer",
   "/api/cli-agents/queue/resume",
   "/api/cli-agents/sessions/branch",
+  "/api/cli-agents/sessions/reorder",
   "/api/cli-agents/sessions/rename",
   "/api/cli-agents/sessions/archive",
   "/api/cli-agents/sessions/restore",
   "/api/cli-agents/sessions/delete",
+  "/api/cli-agents/sessions/switch-account",
+  "/api/cli-agents/sessions/materialize-handoff",
+  "/api/cli-agents/accounts/upsert",
+  "/api/cli-agents/accounts/remove",
+  "/api/cli-agents/accounts/default",
+  "/api/cli-agents/accounts/probe",
+  "/api/cli-agents/harnesses/status",
+  "/api/cli-agents/harnesses/upgrade",
+  "/api/cli-agents/auth/start",
+  "/api/cli-agents/auth/submit",
+  "/api/cli-agents/auth/cancel",
   "/api/cli-agents/notes",
   "/api/cli-agents/notes/update",
   "/api/cli-agents/notes/delete",
   "/api/cli-agents/worktrees",
   "/api/cli-agents/worktrees/rename",
   "/api/cli-agents/worktrees/delete",
+  "/api/cli-agents/uploads/prepare",
+  "/api/cli-agents/uploads/complete",
   "/api/cli-agents/attach",
   "/api/cli-agents/images",
+  "/api/cli-agents/seen",
+  "/api/cli-agents/draft",
 ]);
 
 const GET_ROUTES = new Set([
@@ -1119,17 +1737,24 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/session-summary",
   "/api/cli-agents/summary-settings",
   "/api/cli-agents/translation-settings",
+  "/api/cli-agents/next-step/settings",
   "/api/cli-agents",
   "/api/cli-agents/items",
   "/api/cli-agents/requests",
   "/api/cli-agents/queue",
+  "/api/cli-agents/send-receipt",
   "/api/cli-agents/supervision",
+  "/api/cli-agents/pause",
+  "/api/cli-agents/board",
   "/api/cli-agents/teams",
   "/api/cli-agents/team-settings",
+  "/api/cli-agents/dispatch-defaults",
   "/api/cli-agents/sessions/git",
   "/api/cli-agents/notes",
   "/api/cli-agents/search",
   "/api/cli-agents/models",
+  "/api/cli-agents/accounts",
+  "/api/cli-agents/auth/flow",
   "/api/cli-agents/skills",
   "/api/cli-agents/dirs",
   "/api/cli-agents/branches",
@@ -1144,22 +1769,28 @@ const GET_ROUTES = new Set([
 
 const PUT_ROUTES = new Set([
   "/api/cli-agents/summary-settings",
+  "/api/cli-agents/next-step/settings",
   "/api/cli-agents/supervision",
+  "/api/cli-agents/pause",
   "/api/cli-agents/team-settings",
+  "/api/cli-agents/dispatch-defaults",
 ]);
 
 type TeamPostRoute =
   | { action: "pause" | "resume" | "cancel"; runId: string }
-  | { action: "stop-worker"; runId: string; workerName: string };
+  | { action: "stop-worker" | "retry-worker"; runId: string; workerName: string };
 
 const TEAM_RUN_ACTION_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/(pause|resume|cancel)$/;
-const TEAM_WORKER_STOP_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/workers\/([a-z0-9._-]{1,64})\/stop$/;
+const TEAM_WORKER_ACTION_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/workers\/([a-z0-9._-]{1,64})\/(stop|retry)$/;
 
 function parseTeamPostRoute(pathname: string): TeamPostRoute | null {
   const runMatch = TEAM_RUN_ACTION_RE.exec(pathname);
   if (runMatch) return { action: runMatch[2] as "pause" | "resume" | "cancel", runId: decodeURIComponent(runMatch[1]!) };
-  const workerMatch = TEAM_WORKER_STOP_RE.exec(pathname);
-  if (workerMatch) return { action: "stop-worker", runId: decodeURIComponent(workerMatch[1]!), workerName: decodeURIComponent(workerMatch[2]!) };
+  const workerMatch = TEAM_WORKER_ACTION_RE.exec(pathname);
+  if (workerMatch) return {
+    action: workerMatch[3] === "retry" ? "retry-worker" : "stop-worker",
+    runId: decodeURIComponent(workerMatch[1]!), workerName: decodeURIComponent(workerMatch[2]!),
+  };
   return null;
 }
 

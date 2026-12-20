@@ -16,3 +16,21 @@ it("counts each image as a fixed cost instead of its base64 length", () => {
   expect(tokens("A".repeat(3000))).toBe(1000);
   expect(tokens("合成")).toBe(3);
 });
+
+it("ignores opaque replay data in both Pi and wire blocks but counts actual reasoning and ordinary fields", () => {
+  const signature = "S".repeat(300_000);
+  const text = { type: "thinking", thinking: "保留这段文字".repeat(200) };
+  const blocks = [
+    { ...text, thinkingSignature: signature },
+    { ...text, signature },
+    { ...text, redacted: true, thinkingSignature: signature },
+    { type: "redacted_thinking", data: signature },
+  ];
+  const payload = { messages: [{ role: "assistant", content: blocks }] };
+  const original = JSON.stringify(payload);
+  expect(tokens(payload)).toBe(tokens({ messages: [{ role: "assistant", content: [text, text, { ...text, redacted: true }, { type: "redacted_thinking" }] }] }));
+  expect(tokens(payload)).toBeGreaterThan(tokens(text.thinking) * 3);
+  expect(JSON.stringify(payload)).toBe(original);
+  expect(tokens({ type: "toolCall", arguments: { signature, thinkingSignature: signature, data: signature } })).toBeGreaterThan(300_000);
+  expect(tokens(JSON.stringify(blocks[0]))).toBeGreaterThan(100_000);
+});

@@ -1,16 +1,32 @@
 import Foundation
 
+internal final class GregorianCalendarCache: @unchecked Sendable {
+    static let shared = GregorianCalendarCache()
+    private let lock = NSLock()
+    private var cache: [TimeZone: Calendar] = [:]
+
+    func calendar(for timeZone: TimeZone) -> Calendar {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = cache[timeZone] { return existing }
+        if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        cache[timeZone] = cal
+        return cal
+    }
+}
+
 /// zh-CN time formatting that matches the web UI (`M/D HH:mm`). Pure functions so tests can pin time zone and clock.
 public enum TimeFormat {
     private static func parts(_ date: Date, _ tz: TimeZone) -> (m: Int, d: Int, h: Int, min: Int) {
-        var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
+        let cal = GregorianCalendarCache.shared.calendar(for: tz)
         let c = cal.dateComponents([.month, .day, .hour, .minute], from: date)
         return (c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
     }
     private static func hm(_ p: (m: Int, d: Int, h: Int, min: Int)) -> String { String(format: "%02d:%02d", p.h, p.min) }
     private static func isSameDay(_ a: Date, _ b: Date, _ tz: TimeZone) -> Bool {
-        var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
-        return cal.isDate(a, inSameDayAs: b)
+        GregorianCalendarCache.shared.calendar(for: tz).isDate(a, inSameDayAs: b)
     }
 
     /// "10/17 09:05".
@@ -25,7 +41,7 @@ public enum TimeFormat {
     /// 今天 / 昨天 / "10月17日" (transcript day dividers).
     public static func dayLabel(_ date: Date, now: Date = Date(), timeZone: TimeZone = .current) -> String {
         if isSameDay(date, now, timeZone) { return "今天" }
-        var cal = Calendar(identifier: .gregorian); cal.timeZone = timeZone
+        let cal = GregorianCalendarCache.shared.calendar(for: timeZone)
         if let yesterday = cal.date(byAdding: .day, value: -1, to: now), cal.isDate(date, inSameDayAs: yesterday) { return "昨天" }
         let p = parts(date, timeZone); return "\(p.m)月\(p.d)日"
     }
@@ -48,7 +64,7 @@ public enum PolicyCatalog {
         "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete",
         "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer",
         "skill.list", "skill.read", "connector.list", "connector.tools", "connector.call",
-        "attachment.read", "image.models", "image.generate", "html.render", "web.fetch", "tool.search",
+        "attachment.read", "user.avatar", "image.models", "image.generate", "html.render", "web.fetch", "tool.search",
     ]
     /// Order of the web checkbox grid, with Chinese labels.
     public static let uiOrder: [PolicyAction] = [
@@ -71,6 +87,7 @@ public enum PolicyCatalog {
         .init(id: "agent.delegate", label: "联系同伴"),
         .init(id: "agent.create", label: "按指示招募新同伴"),
         .init(id: "agent.update", label: "按指示更新同伴资料"),
+        .init(id: "user.avatar", label: "按指示更换我的头像"),
         .init(id: "device.list", label: "查看已授权设备目录"),
         .init(id: "device.read", label: "读取已授权设备文件"),
         .init(id: "device.exec", label: "执行设备终端命令"),
@@ -122,33 +139,66 @@ public enum MemoryLabels {
     }
 }
 
-/// Avatar picker data (names and colors) matching `avatars/appearance.ts`.
-public enum AvatarCatalog {
-    public struct Named: Sendable, Hashable, Identifiable { public let id: String; public let name: String }
-    public struct Color: Sendable, Hashable, Identifiable { public let id: String; public let name: String; public let hex: UInt32 }
-    public static let shapes: [Named] = [.init(id: "soft", name: "软方"), .init(id: "bean", name: "豆荚"), .init(id: "pebble", name: "卵石"), .init(id: "bud", name: "新芽")]
-    public static let colors: [Color] = [
-        .init(id: "teal", name: "松青", hex: 0x23756d), .init(id: "ink", name: "墨色", hex: 0x414853), .init(id: "blue", name: "雾蓝", hex: 0x426dac),
-        .init(id: "clay", name: "陶红", hex: 0xb26351), .init(id: "plum", name: "灰紫", hex: 0x7c608f),
-    ]
-    /// The 20 classic portraits in picker order.
-    public static let portraits: [Named] = [
-        .init(id: "fox", name: "赤狐"), .init(id: "owl", name: "知更"), .init(id: "cat", name: "芝麻"), .init(id: "bear", name: "麦芽"),
-        .init(id: "rabbit", name: "棉朵"), .init(id: "dog", name: "吐司"), .init(id: "panda", name: "竹白"), .init(id: "koala", name: "尤加"),
-        .init(id: "tiger", name: "橘山"), .init(id: "deer", name: "林间"), .init(id: "penguin", name: "南极"), .init(id: "seal", name: "海盐"),
-        .init(id: "otter", name: "栗子"), .init(id: "octopus", name: "墨墨"), .init(id: "frog", name: "青禾"), .init(id: "robot", name: "小钛"),
-        .init(id: "astronaut", name: "阿波罗"), .init(id: "star", name: "星芒"), .init(id: "cloud", name: "云团"), .init(id: "sprout", name: "芽芽"),
-    ]
-    public static func portraitName(_ id: String) -> String { portraits.first { $0.id == id }?.name ?? id }
-    /// "{色名}{形名}", the accessibility label of a companion combination.
-    public static func companionName(shape: String, color: String) -> String {
-        (colors.first { $0.id == color }?.name ?? color) + (shapes.first { $0.id == shape }?.name ?? shape)
+public enum UserAvatarPreset: String, CaseIterable, Sendable {
+    case shades, cap, hoops, beanie, breeze, beat
+
+    public var name: String {
+        switch self {
+        case .shades: "墨镜"
+        case .cap: "蓝帽"
+        case .hoops: "金环"
+        case .beanie: "红帽"
+        case .breeze: "晚风"
+        case .beat: "节拍"
+        }
     }
-    /// Preview state buttons: idle 待命, thinking 思考, working 执行, approval 待确认, done 完成, offline 断线.
-    public static let previewStates: [Named] = [
-        .init(id: "idle", name: "待命"), .init(id: "thinking", name: "思考"), .init(id: "working", name: "执行"),
-        .init(id: "approval", name: "待确认"), .init(id: "done", name: "完成"), .init(id: "offline", name: "断线"),
-    ]
+}
+
+public enum UserAvatarChoice: Codable, Hashable, Sendable {
+    case preset(UserAvatarPreset)
+    case custom(String)
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        let kind = try c.decode(String.self, forKey: .init("kind"))
+        let id = try c.decode(String.self, forKey: .init("id"))
+        if kind == "preset", let avatar = UserAvatarPreset(rawValue: id) { self = .preset(avatar) }
+        else if kind == "custom", CoreClient.isValidCustomAvatarID(id) { self = .custom(id) }
+        else { throw DecodingError.dataCorruptedError(forKey: .init("id"), in: c, debugDescription: "头像配置无效") }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        switch self {
+        case .preset(let avatar):
+            try c.encode("preset", forKey: .init("kind"))
+            try c.encode(avatar.rawValue, forKey: .init("id"))
+        case .custom(let id):
+            try c.encode("custom", forKey: .init("kind"))
+            try c.encode(id, forKey: .init("id"))
+        }
+    }
+}
+
+public struct UserAvatarPreference: Codable, Hashable, Sendable {
+    public var appearance: UserAvatarChoice
+    public let version: Int
+}
+
+/// Built-in avatar IDs in the same order as shared/personal-appearance.ts.
+public enum PlushAvatar: String, CaseIterable, Sendable {
+    case blue, green, apricot, iris, petal, slate
+
+    public var name: String {
+        switch self {
+        case .blue: "NexBot"
+        case .green: "NexAgent"
+        case .apricot: "杏糖"
+        case .iris: "紫苏"
+        case .petal: "桃桃"
+        case .slate: "墨团"
+        }
+    }
 }
 
 /// Detects `code` spans that name a previewable file.
@@ -198,4 +248,19 @@ extension ToolLabels {
     /// Banner texts shared by both apps.
     public static let noModelBanner = "连接模型后，Agent 就能开始工作。"
     public static let offlineBanner = "Core 连接中断，正在重新同步…"
+
+    /// Banner text and action label for an unready model status; nil when ready.
+    public static func modelBanner(for status: ModelStatus) -> ModelBanner? {
+        guard !status.ready else { return nil }
+        let trimmed = status.provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let provider = trimmed.isEmpty ? "当前供应商" : trimmed
+        switch status.reason {
+        case .noKey:
+            return ModelBanner(message: "「\(provider)」还没有保存 API Key。", actionLabel: "去填写")
+        case .noModel:
+            return ModelBanner(message: "还差一步：为「\(provider)」选择默认模型。", actionLabel: "选择模型")
+        case .noProvider, nil:
+            return ModelBanner(message: noModelBanner, actionLabel: "选择模型")
+        }
+    }
 }
