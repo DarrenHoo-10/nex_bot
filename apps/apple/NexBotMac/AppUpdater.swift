@@ -513,7 +513,7 @@ final class AppUpdater {
                 relaunchArgs: relaunchArgs,
                 copyCandidateToPartner: { candURL, partnerURL in
                     try await Task.detached {
-                        try Self.run("/usr/bin/ditto", [candURL.path, partnerURL.path])
+                        _ = try Self.run("/usr/bin/ditto", [candURL.path, partnerURL.path])
                     }.value
                 },
                 verifyStagedPartner: { partnerURL in
@@ -1035,7 +1035,7 @@ final class AppUpdater {
                 let lockedInspect = LocalDeviceController.shared.inspectInstallProfilesForHandoff()
                 guard lockedInspect.canProceed else {
                     let errMsg = lockedInspect.error ?? "无法核实所有后台配置，已延后更新"
-                    checkError = errMsg
+                    self.checkError = errMsg
                     throw CoreError(kind: .unsupported, message: errMsg)
                 }
                 journalStore.journal.profiles = lockedInspect.profiles.map { p in

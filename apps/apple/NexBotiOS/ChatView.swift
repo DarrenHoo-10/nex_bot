@@ -368,38 +368,45 @@ struct ChatView: View {
         .onChange(of: modelBanner) { _, next in
             if next == nil { modelChooserOpen = false }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
-                Button { nav.openAgentDetail(botID) } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Theme.foreground)
-                        .frame(width: 34, height: 34)
-                        .overlay(alignment: .topTrailing) {
-                            if hasOpenJobs {
-                                Circle()
-                                    .fill(Theme.brand)
-                                    .frame(width: 7, height: 7)
-                                    .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
-                                    .offset(x: -4, y: 5)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
-                }
-                .chatPress(.icon)
-                .accessibilityLabel("助手详情")
-            }
-            ToolbarItem(placement: .principal) {
-                if isPhone {
-                    PhoneWorkspaceSwitch(
-                        active: .bot, agentWaiting: workspace.state?.cliAgents?.badge ?? 0,
-                        assistant: bot, selectAssistant: { switchingAssistant = true }
-                    ) { nav.selectTab($0) }
-                    .frame(maxWidth: 230)
-                } else { titleView }
-            }
+        .toolbar { chatToolbarContent }
+    }
+
+    @ToolbarContentBuilder
+    private var chatToolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            detailToolbarButton
         }
+        ToolbarItem(placement: .principal) {
+            if isPhone {
+                PhoneWorkspaceSwitch(
+                    active: .bot, agentWaiting: workspace.state?.cliAgents?.badge ?? 0,
+                    assistant: bot, selectAssistant: { switchingAssistant = true }
+                ) { nav.selectTab($0) }
+                .frame(maxWidth: 230)
+            } else { titleView }
+        }
+    }
+
+    private var detailToolbarButton: some View {
+        let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
+        return Button { nav.openAgentDetail(botID) } label: {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Theme.foreground)
+                .frame(width: 34, height: 34)
+                .overlay(alignment: .topTrailing) {
+                    if hasOpenJobs {
+                        Circle()
+                            .fill(Theme.brand)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
+                            .offset(x: -4, y: 5)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+        }
+        .chatPress(.icon)
+        .accessibilityLabel("助手详情")
     }
 
     @ViewBuilder
