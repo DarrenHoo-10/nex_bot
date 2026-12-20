@@ -1373,14 +1373,19 @@ struct KnowledgeRemindersSection: View {
                     self.error = ""
                     return
                 }
-                self.error = Self.errorText(coreError, fallback: fallbackError)
                 if case .loaded = loadState {
-                    if coreError.status == 409,
-                       let latest = try? await workspace.knowledgeReminders(),
-                       !Task.isCancelled, generation == mine {
-                        applyLoaded(latest)
+                    if coreError.status == 409 {
+                        let latest = try? await workspace.knowledgeReminders()
+                        guard !Task.isCancelled, generation == mine else { return }
+                        if let latest {
+                            applyLoaded(latest)
+                            self.error = ""
+                            return
+                        }
                     }
+                    self.error = Self.errorText(coreError, fallback: fallbackError)
                 } else {
+                    self.error = Self.errorText(coreError, fallback: fallbackError)
                     loadState = .failed
                 }
             }
