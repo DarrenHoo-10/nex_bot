@@ -1012,14 +1012,14 @@ describe("Codex session mapping", () => {
       labels: { nexbot: "1", "nexbot.engine": "codex", "nexbot.native": id, "nexbot.codex-home": codexHome, "nexbot.codex-version": "0.177.3" } });
     const terminal = hc.terminals.get(address)!;
     terminal.status = { state: "working", app: "codex" };
-    const valid = scenario === "steer" || scenario === "lost receipt";
+    const valid = scenario === "steer" || scenario === "lost receipt" || scenario === "queue unavailable";
     terminal.screen = ["• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer",
       scenario === "draft" ? "› local draft" : "› Ask Codex to do anything",
       valid ? "  GPT-6.3-Astra xhigh · fixture" : "  unmapped footer"].join("\n");
     const guarded = hc.sendGuarded.bind(hc);
     hc.sendGuarded = async (params, options) => {
       const sent = await guarded(params, options);
-      if (scenario === "steer") append("event_msg", { type: "user_message", thread_id: id, message: params.text });
+      if (scenario === "steer" || scenario === "queue unavailable") append("event_msg", { type: "user_message", thread_id: id, message: params.text });
       return sent;
     };
     const queued: string[] = [];
@@ -1044,7 +1044,7 @@ describe("Codex session mapping", () => {
     const args = { id: card("question")!.id, decision: "allow" as const, answers: { "哪一端？": "Android" } };
     const answer = await t.call("answer", args, "answer-once");
     expect(await t.call("answer", args, "answer-once")).toEqual(answer);
-    if (scenario === "steer") expect(answer).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    if (scenario === "steer" || scenario === "queue unavailable") expect(answer).toMatchObject({ ok: true, result: { outcome: "ok" } });
     else if (scenario === "unknown footer") expect(answer).toMatchObject({ ok: true, result: { outcome: "queued" } });
     else if (scenario === "answered elsewhere") expect(answer).toMatchObject({ ok: false, error: { code: "not_found" } });
     else expect(answer).toMatchObject({ ok: false, error: { code: scenario === "rebound" ? "stopped" : scenario.startsWith("lost") ? "unknown" : "read_only" } });

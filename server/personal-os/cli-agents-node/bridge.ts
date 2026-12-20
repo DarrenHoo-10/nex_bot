@@ -4204,7 +4204,12 @@ export class CliAgentBridge {
           // checks the live process state at the mutation boundary. A Codex
           // screen may still be repainting while the process is already idle.
           // Do not make a second identical screen frame a prerequisite for sending.
-          const screenSafe = !parsePromptScreen(screen.text) && !hardBlock;
+          // request_user_input_async answers are already tied to a live Codex
+          // question card. A stale prompt-shaped frame can be the TUI's
+          // follow-up-input overlay, so let the owner/process and hard-block
+          // checks decide while preserving definite draft/dialog/selection vetoes.
+          const asyncQuestionReply = checkQuestion && args.text.includes("<send_user_message_question_reply>");
+          const screenSafe = (!parsePromptScreen(screen.text) || asyncQuestionReply) && !hardBlock;
           const frame = !blocked && ready && screenSafe
             ? `${terminal.cols}:${terminal.turn}:${state}:${composer.frame ?? "screen-refreshing"}`
             : null;
@@ -4944,6 +4949,16 @@ export class CliAgentBridge {
             checkQuestion();
             const queued = await this.sendManagedCodex({ ref, text }, address, deadline, { checkQuestion, queueOnly: true });
             if (queued?.nativeQueued) return "queued";
+            // The queue probe may be unavailable on an otherwise writable
+            // managed terminal. The first steer failed before typing, so one
+            // owner-fenced retry is safe and lets the async answer use the
+            // same guarded terminal path as a normal follow-up.
+            try {
+              await this.opSteer({ ref, text }, deadline, checkQuestion);
+              return "ok";
+            } catch (retryError) {
+              if (retryError instanceof OpFailure && retryError.code === "unknown") throw retryError;
+            }
             throw error;
           }
           if (!(error instanceof OpFailure) || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
