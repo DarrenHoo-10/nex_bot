@@ -40,6 +40,8 @@ export class ClientUpdater {
   state(): ClientUpdateSnapshot;
   set(status: string, extra?: Partial<ClientUpdateSnapshot>): void;
   clearReady(): void;
+  hasReadyFile(): boolean;
+  matchesFile(file: string, offer: ClientUpdateOffer): Promise<boolean>;
   restoreReady(error?: string): boolean;
   pruneDownloads(): string[];
   check(origin: string, options?: { background?: boolean; prefetchedOffer?: ClientUpdateOffer }): Promise<ClientUpdateSnapshot>;
@@ -121,6 +123,7 @@ export function prepareWindowsUpdateHandoff(options: Record<string, unknown>): P
 export function finalizeWindowsUpdateHandoffAfterBoot(options: Record<string, unknown>): Promise<{
   ok: boolean;
   status: string;
+  rollbackRuntime?: ReturnType<typeof import("./nex-client-daemon.mjs").verifyPackagedRuntimeBeforeImport>;
   reason?: string;
   error?: string;
   journal?: Record<string, unknown>;

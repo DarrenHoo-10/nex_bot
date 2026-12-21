@@ -1,9 +1,10 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { once } from "node:events";
+import { copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { listInstallProfilesStrict } from "./nex-client-daemon.mjs";
+import { listInstallProfilesStrict, spawnClientDaemon, windowsDaemonPaths } from "./nex-client-daemon.mjs";
 import { RUNTIME_MANIFEST_FILENAME, verifyRuntimeDirectoryTrusted } from "./runtime-manifest-verify.mjs";
 
 const setupPattern = /^NexBot-(\d+\.\d+\.\d+)-x64-Client-Setup\.exe$/;
@@ -1074,6 +1075,8 @@ export async function prepareWindowsUpdateHandoff({
 async function defaultLaunchHandoffDaemon({
   daemonModule,
   request,
+  defaultProfileDir,
+  spawnImpl,
   appVersion,
   guiExecutable,
   uninstallerExecutable,
@@ -1081,41 +1084,22 @@ async function defaultLaunchHandoffDaemon({
   fixtureMode,
   platform = process.platform,
 }) {
-  const runtimeDir = path.resolve(request.runtimePath);
-  const daemonScript = path.join(runtimeDir, "daemon", "desktop-daemon.js");
-  const nodeExe = path.join(runtimeDir, "node", platform === "win32" ? "node.exe" : "node");
-  const winIpcHelper = path.join(runtimeDir, "win-helper", "nexbot-win-ipc.exe");
-  let expectedSid;
-  if (platform === "win32" && existsSync(winIpcHelper)) {
-    expectedSid = execFileSync(winIpcHelper, ["--current-user-sid"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 5_000,
-    }).trim();
+  // Both versions are verified executor trees. Never fall back to Electron if a file is missing.
+  const runtime = windowsDaemonPaths(path.resolve(request.runtimePath));
+  for (const file of [runtime.nodePath, runtime.daemonScript, runtime.winIpcHelper]) {
+    if (!lstatSync(file).isFile()) throw new Error(`后台启动文件异常：${file}`);
   }
-  const args = [
-    daemonScript,
-    `--profile-dir=${request.profileDir}`,
-    "--auto-relaunch",
-    ...(appVersion ? [`--app-version=${appVersion}`] : []),
-    ...(guiExecutable ? [`--gui-exe=${guiExecutable}`, `--updater-exe=${guiExecutable}`] : []),
-    ...(uninstallerExecutable ? [`--uninstaller-exe=${uninstallerExecutable}`] : []),
-    ...(platform === "win32" && existsSync(winIpcHelper) ? [`--win-ipc-helper=${winIpcHelper}`] : []),
-    ...(expectedSid ? [`--expected-sid=${expectedSid}`] : []),
-    ...(requireCodeSignature ? ["--require-code-signature"] : []),
-    ...(fixtureMode ? ["--fixture"] : []),
-  ];
-  const command = existsSync(nodeExe) ? nodeExe : process.execPath;
-  const child = spawn(command, args, {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: {
-      ...process.env,
-      ...(command === process.execPath ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-    },
-  });
-  child.unref();
+  const profileDir = path.resolve(request.profileDir);
+  const isDefault = defaultProfileDir && profileDir.toLowerCase() === path.resolve(defaultProfileDir).toLowerCase();
+  // Read the same profile-local identity as clientInstanceId(), never the initiating GUI's ID.
+  const idFile = path.join(profileDir, "client-instance-id");
+  const machineId = existsSync(idFile) && lstatSync(idFile).isFile() ? readFileSync(idFile, "utf8").trim() : undefined;
+  const child = spawnClientDaemon({
+    runtime, profileDir, profileName: isDefault ? "default" : profileDir, machineId,
+    appVersion, guiExecutable, uninstallerExecutable, requireCodeSignature, fixtureMode, spawnImpl,
+  }, { autoRelaunch: true });
+  // Route asynchronous startup errors back to the coordinator for rollback.
+  await once(child, "spawn");
   if (!child.pid) {
     throw new Error("无法启动后台更新候选进程");
   }
@@ -1138,6 +1122,9 @@ async function defaultLaunchHandoffDaemon({
 export async function finalizeWindowsUpdateHandoffAfterBoot({
   daemonModule,
   installDir,
+  profileDir,
+  defaultProfileDir,
+  spawnImpl,
   localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
   candidateRuntime,
   candidateManifestPath,
@@ -1165,6 +1152,22 @@ export async function finalizeWindowsUpdateHandoffAfterBoot({
   } catch (error) {
     return { ok: false, status: "failed", reason: "corrupt_handoff_journal", error: error instanceof Error ? error.message : String(error) };
   }
+  // A detached GUI may reopen while the verified previous daemon still owns this profile.
+  // Never select a backup from a stale journal or use it to start an idle profile.
+  if (journal?.phase === "rolled_back" && journal.installDir === path.resolve(installDir) &&
+      journal.authorizedCandidatePath === candidateRuntime.runtimeDir && journal.candidateAnchorRootDigest === candidateRuntime.rootDigest &&
+      path.dirname(journal.previousVersionPath) === path.resolve(localAppData, "NexBotClient", "runtime-backup")) {
+    const rec = journal.profiles.find((p) => p.profileDir === profileDir && p.phase === "rolled_back");
+    if (rec?.previousDaemonCreateTime && rec.previousDaemonPid) {
+      const lock = await new daemonModule.ProfileLockManager(profileDir, { platform }).inspectRuntimeLock();
+      if (lock.active && lock.owner?.pid === rec.previousDaemonPid && lock.owner.processCreateTime === rec.previousDaemonCreateTime &&
+          verifyRuntimeDirectoryTrusted(journal.previousVersionPath, {
+            expectedRootDigest: journal.previousAnchorRootDigest, expectedPlatform: platform, expectedArch: process.arch,
+          }).ok) {
+        return { ok: true, status: "none", rollbackRuntime: rollbackRuntime(journal, candidateRuntime) };
+      }
+    }
+  }
   if (!journal || journal.phase !== "swapping") {
     return { ok: true, status: "none" };
   }
@@ -1174,7 +1177,8 @@ export async function finalizeWindowsUpdateHandoffAfterBoot({
       defaultConnectProfileIpc({
         daemonModule,
         profileDir,
-        runtime: candidateRuntime,
+        // The Windows bridge identifies its parent only when both ends use the same helper path.
+        runtime: journal.phase === "rolling_back" ? windowsDaemonPaths(journal.previousVersionPath) : candidateRuntime,
         fixtureMode,
         requireCodeSignature,
         platform,
@@ -1185,6 +1189,8 @@ export async function finalizeWindowsUpdateHandoffAfterBoot({
       defaultLaunchHandoffDaemon({
         daemonModule,
         request,
+        defaultProfileDir,
+        spawnImpl,
         appVersion,
         guiExecutable,
         uninstallerExecutable,
@@ -1195,7 +1201,7 @@ export async function finalizeWindowsUpdateHandoffAfterBoot({
 
   // Resume `"swapping"` journal directly at Phase 4 & 5 (`completeSwappedUpdateHandoff`) so already-prepared
   // profiles actually launch candidates, enforce local readiness deadline, and run strict F03 rollback on failure!
-  return await daemonModule.completeSwappedUpdateHandoff({
+  const result = await daemonModule.completeSwappedUpdateHandoff({
     journalPath,
     journal,
     authorizedCandidatePath: candidateRuntime.runtimeDir,
@@ -1224,4 +1230,18 @@ export async function finalizeWindowsUpdateHandoffAfterBoot({
       }
     },
   });
+  // Only the just-verified rollback for this GUI profile can replace its expected IPC peer.
+  if (result.status === "rolled_back" && result.journal.profiles.some((rec) =>
+    rec.profileDir === profileDir && rec.phase === "rolled_back")) {
+    result.rollbackRuntime = rollbackRuntime(result.journal, candidateRuntime);
+  }
+  return result;
+}
+
+function rollbackRuntime(journal, candidateRuntime) {
+  return {
+    ...windowsDaemonPaths(journal.previousVersionPath),
+    rootDigest: journal.previousAnchorRootDigest,
+    manifestSigned: candidateRuntime.manifestSigned,
+  };
 }
