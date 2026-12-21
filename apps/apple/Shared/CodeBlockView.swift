@@ -396,7 +396,7 @@ struct CodeBlockView: View {
         #if os(macOS)
         let isLong = totalLines > Self.previewLineLimit
         let isExpanded = isLong && activeLimit > Self.previewLineLimit
-        let actionInk = onAccent ? Theme.onUserBubble : Theme.brandInk
+        let actionInk = Theme.brandInk
         #endif
 
         VStack(alignment: .leading, spacing: 0) {

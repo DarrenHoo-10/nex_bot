@@ -1928,7 +1928,7 @@ private struct ChatMarkdownInline: View {
                     if let url = URL(string: destination), Markdown.isOpenable(url) { part.link = url }
                     else { part.link = fileLink(destination, label: plainText(children), allowPaths: linkFiles) }
                     if part.link != nil {
-                        part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
+                        part.foregroundColor = Theme.brandInk
                         part.underlineStyle = .single
                     }
                 }

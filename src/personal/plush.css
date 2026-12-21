@@ -437,6 +437,7 @@
 [data-dark="1"] .task-row { background: var(--card); }
 
 /* ---------- 8. Leftover warm-sand literals from the tone layer ---------- */
+.rk-workspace .contact-sidebar:not([data-peeking="1"]) { box-shadow: none; }
 .rk-workspace .contact-item { border-radius: 10px; }
 .rk-workspace .contact-item:hover { background: var(--wash); }
 .rk-workspace .contact-item.is-selected { background: #ffffff; box-shadow: inset 0 0 0 1px var(--border); }
@@ -471,9 +472,9 @@
 [data-dark="1"] .mode-badge { color: var(--on-solid); }
 
 .ctx-badge[data-tone="ink"] { background: #131417; }
-[data-dark="1"] .ctx-badge[data-tone="ink"] { background: #f2f2ef; color: #0d0d0d; }
-.rt-tag[data-tone="ink"] { --rt-tone: #0d0d0d; }
-[data-dark="1"] .rt-tag { color: color-mix(in srgb, var(--rt-tone) 55%, #f2f2ef); }
+[data-dark="1"] .ctx-badge[data-tone="ink"] { background: #ededf0; color: #131417; }
+.rt-tag[data-tone="ink"] { --rt-tone: #131417; }
+[data-dark="1"] .rt-tag { color: color-mix(in srgb, var(--rt-tone) 55%, #ededf0); }
 
 .na-tcal { --na-tcal-0-bg: #eef0f3; --na-tcal-0-bd: rgba(0, 0, 0, 0.04); }
 :root[data-dark="1"] .na-tcal,
@@ -481,8 +482,8 @@
 .na-stage .cli-app .na-byline .harness-mark { width: 24px; height: 24px; border-radius: 7px; }
 .na-stage .cli-app .na-byline .harness-mark svg { width: 16px; height: 16px; }
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"],
-.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"] { color: #d4d4d0; }
-.na-stage .cli-app .na-working-dots[data-kind="codex-step"] { color: #0d0d0d; }
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"] { color: #c4c5cb; }
+.na-stage .cli-app .na-working-dots[data-kind="codex-step"] { color: #131417; }
 
 @media (prefers-reduced-motion: reduce) {
   .rk-workspace .profile-avatar-button,
@@ -819,7 +820,7 @@
   min-width: 18px;
   height: 18px;
   padding: 0 6px;
-  background: var(--na-inset);
+  background: color-mix(in srgb, var(--na-ink) 6%, transparent);
   border-radius: 6px;
   font-size: 11.5px;
   font-weight: 500;

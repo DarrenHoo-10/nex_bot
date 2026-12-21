@@ -374,7 +374,7 @@ struct AgentTeamPanel: View {
         .background(active ? Theme.nexAgentSoft : Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(active ? Theme.nexAgentAccent.opacity(0.45) : (worker.status == .failed ? Theme.danger.opacity(0.35) : Theme.nexAgentBorder))
+                .strokeBorder(active ? Theme.nexAgentAccent.opacity(0.35) : Theme.nexAgentBorder)
         )
         .modifier(WorkerRowContextMenu(
             sessionKey: worker.sessionKey,
