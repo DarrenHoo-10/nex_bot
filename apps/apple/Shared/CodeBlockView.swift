@@ -96,7 +96,7 @@ enum CodeBlockColors {
         if renderPlain {
             var attr = AttributedString(line)
             attr.font = .system(size: size, design: .monospaced)
-            attr.foregroundColor = onAccent ? .white : Theme.foreground
+            attr.foregroundColor = onAccent ? Theme.onUserBubble : Theme.foreground
             built = attr
         } else {
             built = attributedTokens(CodeSyntax.tokenize(line, language: language), size: size, mark: nil)

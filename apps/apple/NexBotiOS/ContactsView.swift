@@ -259,7 +259,8 @@ struct ContactsView: View {
         VStack(spacing: 0) {
             Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                 HStack {
-                    Label("待办", systemImage: "checklist")
+                    Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
+                    Text("待办")
                     Spacer(minLength: 8)
                     if let summary = workspace.state?.todoSummary {
                         TodoCountBadge(count: summary.total, attention: summary.attention)
@@ -272,7 +273,7 @@ struct ContactsView: View {
             Divider().overlay(Theme.hairline).padding(.horizontal, 12)
             Button { nav.push(.library) } label: {
                 HStack(spacing: 8) {
-                    FeltLibraryMark(size: 23)
+                    Image(systemName: "books.vertical").font(.system(size: 16)).accessibilityHidden(true)
                     Text("知识库")
                 }
                 .padding(.horizontal, 12)
@@ -280,8 +281,7 @@ struct ContactsView: View {
                 .contentShape(Rectangle())
             }
         }
-        .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
-        .cardStyle(radius: IOSToneRadius.lg)
+        .iosTonePress(.row).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
         .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
         .disabled(workspace.state == nil)
         content
@@ -307,7 +307,7 @@ struct ContactsView: View {
                 phoneHeader(tab)
                 sidebarColumn(for: tab)
             }
-            .background(Theme.canvas.ignoresSafeArea())
+            .background(Theme.sidebar.ignoresSafeArea())
             // Both sides of an interactive pop must agree about the system bar.
             // Workspace switching already lives in phoneHeader.
             .toolbar(.hidden, for: .navigationBar, .tabBar)
@@ -329,7 +329,7 @@ struct ContactsView: View {
                     .frame(maxWidth: .infinity)
                     .background(
                         LinearGradient(
-                            colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
+                            colors: [Theme.sidebar.opacity(0), Theme.sidebar.opacity(0.85), Theme.sidebar],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -365,14 +365,17 @@ struct ContactsView: View {
         }
     }
 
+    private var effectiveSelectedBotID: String? {
+        preferences.selectedAgentID.flatMap { workspace.bot($0)?.id }
+            ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
+            ?? workspace.bots.first?.id
+    }
+
     @ViewBuilder private var splitDetailRoot: some View {
         if nav.rootTab == .agent {
             splitAgentDetail
         } else {
-            let targetID = preferences.selectedAgentID.flatMap { id in workspace.bots.contains(where: { $0.id == id }) ? id : nil }
-                ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
-                ?? workspace.bots.first?.id
-            if let id = targetID {
+            if let id = effectiveSelectedBotID {
                 if id == workspace.financeBotID {
                     if let topicID = nav.openTopics[id] {
                         FinanceTopicsView(
@@ -454,7 +457,7 @@ struct ContactsView: View {
                             .font(Theme.font(13, weight: .semibold))
                             .padding(.horizontal, 16).padding(.vertical, 8)
                             .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.primaryForeground)
                     }
                     .buttonStyle(.plain)
                     .disabled(!agents.devices.contains(where: \.online))
@@ -516,6 +519,7 @@ struct ContactsView: View {
     }
 
     @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool) -> some View {
+        let selectedID = effectiveSelectedBotID
         if showHeader {
             Text(title).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
                 .listRowInsets(EdgeInsets(top: 8, leading: 22, bottom: 2, trailing: 22)).plainRow()
@@ -529,6 +533,12 @@ struct ContactsView: View {
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
             } label: {
                 ContactRow(bot: bot, workspace: workspace)
+                    .background {
+                        if selectedID == bot.id {
+                            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
+                        }
+                    }
             }
             .iosTonePress(.row)
             .overlay(alignment: .topTrailing) {
@@ -536,7 +546,7 @@ struct ContactsView: View {
             }
             .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12)).plainRow()
             .swipeActions(edge: .leading) {
-                pinButton(bot).tint(Theme.brand)
+                pinButton(bot).tint(Theme.primary).foregroundStyle(Theme.primaryForeground)
             }
             .contextMenu {
                 pinButton(bot)
@@ -674,7 +684,7 @@ struct ContactsView: View {
                 HStack(spacing: 6) {
                     Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "checklist").accessibilityHidden(true)
+                            Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
                             Text("待办").fixedSize(horizontal: true, vertical: false)
                             if let summary = workspace.state?.todoSummary, summary.total > 0 {
                                 TodoCountBadge(count: summary.total, attention: summary.attention)
@@ -682,23 +692,21 @@ struct ContactsView: View {
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(Theme.secondary, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .iosTonePress(.row)
 
                     Button { nav.push(.library) } label: {
                         HStack(spacing: 6) {
-                            FeltLibraryMark(size: 23)
+                            Image(systemName: "books.vertical").font(.system(size: 16)).accessibilityHidden(true)
                             Text("知识库").fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
-                        .padding(.leading, 9).padding(.trailing, 12).padding(.vertical, 5)
-                        .background(Theme.secondary, in: Capsule())
+                        .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .iosTonePress(.row)
@@ -769,6 +777,7 @@ extension View {
 }
 
 struct ContactRow: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let bot: Bot
     let workspace: WorkspaceStore
 
@@ -779,21 +788,21 @@ struct ContactRow: View {
             workspace.avatar(of: bot, size: 46)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 6) {
-                    Text(bot.name).font(Theme.font(16, weight: .semibold)).lineLimit(1)
+                    Text(bot.name).font(typeSize >= .xxLarge ? .callout.weight(.medium) : Theme.font(14, weight: .medium)).lineLimit(1)
                     Spacer(minLength: 4)
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }
                 HStack(alignment: .center) {
-                    Text(preview).font(.footnote).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                    Text(preview).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                     Spacer(minLength: 4)
                     if let date = bot.lastMessageAt {
                         Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
                     }
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.onInk)
+                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.primaryForeground)
                             .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
-                            .background(Theme.brand, in: Capsule())
+                            .background(Theme.primary, in: Capsule())
                             .accessibilityLabel("\(bot.unreadCount) 条未读")
                     }
                 }

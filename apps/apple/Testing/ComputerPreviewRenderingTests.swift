@@ -212,9 +212,9 @@ final class ComputerPreviewRenderingTests: XCTestCase {
                         Spacer(minLength: 60)
                         Text("帮我在 Safari 里给 PR #418 提交确认评论")
                             .font(.system(size: 15))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Theme.onUserBubble)
                             .padding(.horizontal, 14).padding(.vertical, 10)
-                            .background(userBubbleGradient(dark: dark), in: Bubble.user)
+                            .background(Theme.userBubble, in: Bubble.user)
                     }
                     HStack {
                         Text("好的，我正在 Mac 上打开 Safari 并为你提交评论。")

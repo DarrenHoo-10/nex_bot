@@ -266,13 +266,13 @@ struct ContactsList: View {
                 .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                 .buttonStyle(.plain)
             } else {
-                macBotPill(title: "待办", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
-                    Image(systemName: "checklist").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                macBotShortcut(title: "待办", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                    Image(systemName: "checklist")
                 } action: {
                     ui.page = .todos
                 }
-                macBotPill(title: "知识库", count: 0, attention: false, active: ui.page == .library) {
-                    FeltLibraryMark(size: 23)
+                macBotShortcut(title: "知识库", count: 0, attention: false, active: ui.page == .library) {
+                    Image(systemName: "books.vertical")
                 } action: {
                     ui.page = .library
                 }
@@ -291,7 +291,7 @@ struct ContactsList: View {
         .padding(.vertical, 2)
     }
 
-    private func macBotPill<Icon: View>(
+    private func macBotShortcut<Icon: View>(
         title: String,
         count: Int,
         attention: Bool,
@@ -301,20 +301,14 @@ struct ContactsList: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                icon()
-                Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
-                if count > 0 {
-                    Text(count > 99 ? "99+" : "\(count)")
-                        .font(Theme.font(10.5, weight: .semibold)).monospacedDigit()
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .foregroundStyle(attention ? Theme.approval : Theme.muted)
-                        .background((attention ? Theme.approval.opacity(0.16) : Theme.foreground.opacity(0.08)), in: Capsule())
-                }
+                icon().font(.system(size: 16)).foregroundStyle(Theme.muted)
+                Text(title).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                TodoCountBadge(count: count, attention: attention)
                 Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 9).frame(height: 28)
-            .background(active ? Theme.foreground.opacity(0.11) : Theme.foreground.opacity(0.06), in: Capsule())
-            .contentShape(Capsule())
+            .background(active ? Theme.sidebarAccent : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -611,7 +605,7 @@ private struct SidebarModeSwitch: View {
             .contentShape(Capsule())
             .overlay(alignment: .topTrailing) {
                 if count > 0 {
-                    badge(count)
+                    badge(count, waiting: mode == .agent)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
@@ -623,21 +617,21 @@ private struct SidebarModeSwitch: View {
         .help(mode.rawValue)
     }
 
-    @ViewBuilder private func badge(_ count: Int) -> some View {
+    @ViewBuilder private func badge(_ count: Int, waiting: Bool) -> some View {
         if compact {
-            Circle().fill(Theme.brand)
+            Circle().fill(waiting ? Theme.approval : Theme.brand)
                 .frame(width: 8, height: 8)
                 .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
                 .offset(x: -4, y: 4)
         } else {
             Text(count > 99 ? "99+" : "\(count)")
                 .font(Theme.font(10, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Theme.onInk)
+                .foregroundStyle(waiting ? Theme.approval : Theme.primaryForeground)
                 .padding(.horizontal, 4)
                 .frame(minWidth: 15, minHeight: 15)
                 .fixedSize()
-                .background(Theme.brand, in: Capsule())
-                .overlay(Capsule().stroke(Theme.sidebar, lineWidth: 1))
+                .background(waiting ? .clear : Theme.primary, in: Capsule())
+                .overlay(Capsule().stroke(waiting ? .clear : Theme.sidebar, lineWidth: 1))
                 .offset(y: -4)
         }
     }
@@ -919,7 +913,7 @@ struct ContactRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(bot.name)
-                        .font(Theme.font(14, weight: selected ? .semibold : .medium))
+                        .font(Theme.font(14, weight: .medium))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -943,17 +937,17 @@ struct ContactRow: View {
                 }
                 HStack(spacing: 6) {
                     if !phrase.isEmpty {
-                        Text(phrase).font(Theme.font(13)).foregroundStyle(Theme.foreground).lineLimit(1)
+                        Text(phrase).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                     } else {
-                        Text(Self.preview(bot)).font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(1)
+                        Text(Self.preview(bot)).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
                             .font(Theme.font(11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.primaryForeground)
                             .frame(minWidth: 18, minHeight: 18).padding(.horizontal, bot.unreadCount > 9 ? 5 : 0)
-                            .background(Theme.brand, in: Capsule())
+                            .background(Theme.primary, in: Capsule())
                             .accessibilityLabel("\(bot.unreadCount) 条未读")
                     }
                 }
@@ -962,7 +956,7 @@ struct ContactRow: View {
         .padding(.horizontal, 8).padding(.vertical, 8)
         .background {
             if selected {
-                shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+                shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
             }
         }
         .contentShape(shape)
@@ -1008,7 +1002,7 @@ struct DockRow: View {
             .padding(5)
             .background {
                 if selected {
-                    shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+                    shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
                 }
             }
             .overlay(alignment: .topTrailing) {

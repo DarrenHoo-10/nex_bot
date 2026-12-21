@@ -65,26 +65,19 @@ struct InspectorView: View {
     private var profile: some View {
         VStack(spacing: 4) {
             Button { AgentUI.shared.pickAvatar(botID) } label: {
-                Group {
-                    if let bot, case .plush = workspace.appearance(bot) {
-                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 144, animated: preferences.motionEnabled)
-                    } else {
-                        HeroHalo(accent: bot.map { workspace.appearance($0).accent } ?? Color(hex: Theme.defaultAccent)) {
-                            if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 96, animated: preferences.motionEnabled) }
-                        }
-                    }
+                if let bot {
+                    AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 96, animated: preferences.motionEnabled)
+                        .contentShape(Circle())
                 }
-                .contentShape(Circle())
             }
             .buttonStyle(.plain).help("更换头像").accessibilityLabel("更换 \(bot?.name ?? "") 的头像")
             Button { AgentUI.shared.editIdentity(botID) } label: {
-                Text(bot?.name ?? "").font(Theme.font(17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+                Text(bot?.name ?? "").font(Theme.font(16, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("修改名称").accessibilityLabel("修改 \(bot?.name ?? "") 的名称")
             HStack(spacing: 6) {
-                Circle().fill(heroDot).frame(width: 7, height: 7)
-                    .overlay(Circle().stroke(heroDot.opacity(0.2), lineWidth: 3))
+                Circle().fill(heroDot).frame(width: 6, height: 6)
                 Text(heroState).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
             }
             .accessibilityElement(children: .combine)

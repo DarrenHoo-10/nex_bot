@@ -163,35 +163,22 @@ struct GlassSurface<S: InsettableShape>: ViewModifier {
                 shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
-            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.52 : 0.14), radius: lift == .float ? 20 : 12, y: lift == .float ? 12 : 6)
-            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.30 : 0.06), radius: 2.5, y: 1.5)
+            .shadow(color: Theme.shadowInk.opacity(lift == .float ? (dark ? 0.52 : 0.14) : 0), radius: 20, y: 12)
+            .shadow(color: Theme.shadowInk.opacity(lift == .float ? (dark ? 0.30 : 0.06) : 0), radius: 2.5, y: 1.5)
     }
 }
 
-/// An opaque paper card with a 0.5pt hairline ring and layered soft shadow (no stacked 1pt border).
+/// Resting cards use one thin border. Floating surfaces provide their own shadow.
 struct CardSurface<S: InsettableShape>: ViewModifier {
     let shape: S
     var fill: Color = Theme.card
-    @Environment(\.colorScheme) private var scheme
+    var stroke: Color = Theme.border
 
     func body(content: Content) -> some View {
-        let dark = scheme == .dark
         content
-            .background {
-                // The shadow belongs to the opaque card shape. Shadowing the whole content rendered every text run
-                // offscreen on each frame, which made long chats stutter while scrolling.
-                Group {
-                    if dark {
-                        shape.fill(fill.shadow(.inner(color: Color.white.opacity(0.05), radius: 0, y: 1)))
-                    } else {
-                        shape.fill(fill)
-                    }
-                }
-                .shadow(color: Theme.shadowInk.opacity(dark ? 0.42 : 0.08), radius: 14, y: 6)
-                .shadow(color: Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
-            }
+            .background(shape.fill(fill))
             .overlay {
-                shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
+                shape.strokeBorder(stroke, lineWidth: 1)
                     .allowsHitTesting(false)
             }
     }
@@ -235,7 +222,7 @@ struct RecessedSurface<S: InsettableShape>: ViewModifier {
                 shape.fill(fill.shadow(.inner(color: Color.black.opacity(dark ? 0.35 : 0.08), radius: 1, y: 1)))
             )
             .overlay {
-                shape.strokeBorder(dark ? Color.white.opacity(0.06) : Color(hex: 0x1A1A17).opacity(0.06), lineWidth: 0.5)
+                shape.strokeBorder(dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
     }
@@ -374,12 +361,6 @@ extension AgentAppearance {
         }
     }
     var accent: Color { Color(hex: accentHex) }
-}
-
-/// Flat ink user bubble fill retained under the legacy `LinearGradient` signature for iOS compatibility.
-func userBubbleGradient(accentHex: UInt32 = Theme.defaultAccent, dark: Bool) -> LinearGradient {
-    let color = Color(hex: dark ? 0xE9E8E3 : 0x1A1A17)
-    return LinearGradient(colors: [color, color], startPoint: .top, endPoint: .bottom)
 }
 
 /// `color-mix(in srgb, a weight, b)`.
@@ -620,29 +601,6 @@ struct PillTabs<T: Hashable>: View {
                 .font(Theme.font(12.5, weight: on ? .semibold : .medium))
                 .foregroundStyle(on ? Theme.foreground : Theme.muted)
                 .padding(.vertical, 6)
-        }
-    }
-}
-
-/// A large avatar with a subtle neutral halo.
-struct HeroHalo<Content: View>: View {
-    let accent: Color
-    @ViewBuilder let content: () -> Content
-    @State private var pulse = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(RadialGradient(colors: [Theme.foreground.opacity(0.07), .clear], center: .center, startRadius: 0, endRadius: 56))
-                .frame(width: 124, height: 124).blur(radius: 6)
-                .scaleEffect(reduceMotion ? 1 : (pulse ? 1.05 : 0.96)).opacity(pulse ? 1 : 0.78)
-            content()
-        }
-        .frame(width: 132, height: 132)
-        .onAppear {
-            guard !reduceMotion else { pulse = true; return }
-            withAnimation(.easeInOut(duration: 2.5).repeatForever(autoreverses: true)) { pulse = true }
         }
     }
 }

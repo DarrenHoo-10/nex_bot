@@ -109,7 +109,7 @@ struct EditableNicknameView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, compact ? 4 : 6)
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Theme.ink.opacity(0.28), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Theme.brand, lineWidth: 1))
                     .focused($focused)
                     .disabled(saving)
                     .onSubmit { submit() }
@@ -122,9 +122,9 @@ struct EditableNicknameView: View {
                 Button { submit() } label: {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.onInk)
+                        .foregroundStyle(Theme.primaryForeground)
                         .frame(width: 24, height: 24)
-                        .background(Theme.ink, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .background(Theme.primary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(saving)

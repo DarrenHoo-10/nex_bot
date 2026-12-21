@@ -835,7 +835,7 @@ struct FinanceTopicsView: View {
                     if let current, current.activeTask != nil {
                         Button { Task { await stop(current.id) } } label: {
                             Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(Theme.primaryForeground)
+                                .foregroundStyle(Theme.onDanger)
                                 .frame(width: 34, height: 34)
                                 .background(Theme.danger, in: Circle())
                         }

@@ -165,7 +165,13 @@ struct NexBotToolStepsList: View {
 
                             Spacer(minLength: 4)
 
-                            if step.status != "succeeded" {
+                            if step.status == "succeeded" {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(Theme.done, Theme.brandSoft)
+                                    .font(.system(size: 16))
+                                    .accessibilityHidden(true)
+                            } else {
                                 Text(ToolLabels.statusText(step.status))
                                     .font(Theme.font(11.5))
                                     .foregroundStyle(isFailed ? Theme.danger : Theme.muted)

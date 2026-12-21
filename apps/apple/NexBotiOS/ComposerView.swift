@@ -240,7 +240,7 @@ struct ComposerView: View {
                     }
                 }
             }
-            .iosToneComposerSurface(focused: composerFocused, dictation: dictation)
+            .messageComposerSurface(focused: composerFocused, dictation: dictation)
             .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
             .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID), hidden: hideCompanions))
         }
@@ -377,7 +377,7 @@ struct ComposerView: View {
         .accessibilityValue(model.isEmpty ? name : "\(name) · \(effort)")
     }
 
-    /// Three-state Tone send button: idle (muted gray), ready (ink), running (stop square).
+    /// Three-state Tone send button: idle (muted gray), ready (brand blue), running (stop square).
     @ViewBuilder private var sendActionButton: some View {
         let shape = Circle()
         let isStop = sendState == .stop
@@ -394,22 +394,22 @@ struct ComposerView: View {
                 switch sendState {
                 case .stop:
                     if stopping || allCancelling {
-                        ProgressView().controlSize(.small).tint(Theme.onInk)
+                        ProgressView().controlSize(.small).tint(Theme.primaryForeground)
                     } else {
                         RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(Theme.onInk)
+                            .fill(Theme.primaryForeground)
                             .frame(width: 11, height: 11)
                     }
                 case .sending:
-                    ProgressView().controlSize(.small).tint(Theme.onInk)
+                    ProgressView().controlSize(.small).tint(Theme.primaryForeground)
                 case .ready, .idle:
                     Image(systemName: "arrow.up")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isActive ? Theme.onInk : Theme.muted)
+                        .foregroundStyle(isActive ? Theme.primaryForeground : Theme.muted)
                 }
             }
             .frame(width: 34, height: 34)
-            .background(isActive ? Theme.ink : Theme.secondary, in: shape)
+            .background(isActive ? Theme.primary : Theme.secondary, in: shape)
             .contentShape(shape)
         }
         .chatPress(.icon)
@@ -724,11 +724,11 @@ struct ComposerView: View {
                             else if file.errorMessage != nil {
                                 VStack(spacing: 3) {
                                     Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
-                                        .font(.system(size: 18)).foregroundStyle(.white)
-                                    if file.canRetry { Text("重试").font(.caption2.weight(.semibold)).foregroundStyle(.white) }
+                                        .font(.system(size: 18)).foregroundStyle(Theme.onDanger)
+                                    if file.canRetry { Text("重试").font(.caption2.weight(.semibold)).foregroundStyle(Theme.onDanger) }
                                 }
                                 .padding(8)
-                                .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous))
+                                .background(Theme.danger.opacity(0.92), in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous))
                             }
                         }
                 }
@@ -946,11 +946,11 @@ private struct IOSComposerVideoTile: View {
                     } else if file.errorMessage != nil {
                         VStack(spacing: 3) {
                             Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
-                                .font(.system(size: 18)).foregroundStyle(.white)
-                            if file.canRetry { Text("重试").font(.caption2.weight(.semibold)).foregroundStyle(.white) }
+                                .font(.system(size: 18)).foregroundStyle(Theme.onDanger)
+                            if file.canRetry { Text("重试").font(.caption2.weight(.semibold)).foregroundStyle(Theme.onDanger) }
                         }
                         .padding(8)
-                        .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous))
+                        .background(Theme.danger.opacity(0.92), in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous))
                     }
                 }
             }

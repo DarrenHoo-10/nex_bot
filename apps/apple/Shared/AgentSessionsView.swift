@@ -220,7 +220,7 @@ struct AgentSessionsView: View {
                                 .font(Theme.font(13, weight: .semibold))
                                 .padding(.horizontal, 16).padding(.vertical, 8)
                                 .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .foregroundStyle(Theme.onInk)
+                                .foregroundStyle(Theme.primaryForeground)
                         }
                         .buttonStyle(.plain)
                         .disabled(model.devices.isEmpty)
@@ -466,7 +466,7 @@ private struct AgentConnectEmptyCard: View {
                 Label("接入电脑", systemImage: "plus")
                     .font(Theme.font(15, weight: .semibold))
                     .frame(maxWidth: 244, minHeight: 48)
-                    .foregroundStyle(Theme.onInk).background(Theme.ink, in: Capsule())
+                    .foregroundStyle(Theme.primaryForeground).background(Theme.primary, in: Capsule())
             }
             .chatPress().padding(.top, 26)
             Link(destination: URL(string: "https://bot.nexorai.com.cn/#platforms")!) {
@@ -1043,19 +1043,16 @@ struct AgentSessionList: View {
                     let open = waiting == 0 ? model.publishedOpenTaskCount : 0
                     Button(action: onBoard) {
                         HStack(spacing: 4) {
-                            Image(systemName: "checklist").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
-                            Text("任务").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                            Image(systemName: "checklist").font(.system(size: 16)).foregroundStyle(Theme.nexAgentMuted)
+                            Text("任务").font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                             if waiting > 0 || open > 0 {
                                 Text("\(waiting > 0 ? waiting : open)")
-                                    .font(Theme.font(10.5, weight: .semibold)).monospacedDigit()
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .foregroundStyle(waiting > 0 ? Theme.approval : Theme.nexAgentMuted)
-                                    .background((waiting > 0 ? Theme.approval.opacity(0.16) : Theme.nexAgentInk.opacity(0.08)), in: Capsule())
+                                    .sidebarCount(attention: waiting > 0)
                             }
                             Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                         }
                         .padding(.horizontal, 9).frame(height: 28)
-                        .background(boardSelected ? Theme.nexAgentSelected : Theme.nexAgentInk.opacity(0.06), in: Capsule())
+                        .background(boardSelected ? Theme.nexAgentSelected : .clear, in: RoundedRectangle(cornerRadius: 8))
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -1159,7 +1156,7 @@ struct AgentSessionList: View {
         let detail = waiting > 0 ? "\(waiting) 待处理" : "\(open) 进行中"
         return Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: "checklist").accessibilityHidden(true)
+                Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
                 Text("任务").lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 if count > 0 {
                     ViewThatFits(in: .horizontal) {
@@ -1173,9 +1170,8 @@ struct AgentSessionList: View {
                     .foregroundStyle(Theme.muted).accessibilityHidden(true)
             }
             .lineLimit(1)
-            .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
+            .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.ink)
             .padding(.horizontal, 11).padding(.vertical, 7)
-            .background(Theme.secondary, in: Capsule())
             .frame(minHeight: 44).contentShape(Rectangle())
         }
         .chatPress(.row)
@@ -1188,9 +1184,7 @@ struct AgentSessionList: View {
                 Image(systemName: icon)
                 Text(label)
                 if count > 0 {
-                    Text(String(count)).monospacedDigit().font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.onInk).padding(.horizontal, 6).frame(minHeight: 19)
-                        .background(Theme.ink, in: Capsule())
+                    Text(String(count)).sidebarCount(attention: true)
                 }
             }
             .foregroundStyle(Theme.ink).font(.subheadline.weight(.medium))
@@ -1505,33 +1499,32 @@ struct AgentSessionList: View {
                         #endif
                     }
                 } else {
-                    #if os(iOS)
                     let showDev = !single && activeDeviceID == nil
+                    let childWaiting = childWaitingAncestors(sessions: sessionsByKey, pending: pending)
+                    #if os(iOS)
                     if let split = phoneSplit {
                         if split.pinnedRoots > 0 {
                             Text("进行中 · \(split.pinnedRoots)")
                                 .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
-                            phoneOutline(split.pinned, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                            phoneOutline(split.pinned, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
                         }
                         if split.unreadRoots > 0 {
                             Text("未读 · \(split.unreadRoots)")
                                 .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 8).padding(.top, split.pinnedRoots > 0 ? 10 : 8).padding(.bottom, 2)
-                            phoneOutline(split.unread, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                            phoneOutline(split.unread, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
                         }
                         if split.restRoots > 0 {
                             Text("已读 · \(split.restRoots)")
                                 .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 2)
-                            phoneOutline(split.rest, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                            phoneOutline(split.rest, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
                         }
                     } else {
-                        phoneOutline(outline, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                        phoneOutline(outline, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
                     }
                     #else
-                    let showDev = !single && activeDeviceID == nil
-                    let childWaiting = childWaitingAncestors(sessions: sessionsByKey, pending: pending)
                     if let split = phoneSplit {
                         if split.pinnedRoots > 0 {
                             Text("进行中 · \(split.pinnedRoots)")
@@ -2343,7 +2336,7 @@ struct AgentSessionList: View {
                                 Circle().fill(Theme.approval).frame(width: 6, height: 6).accessibilityLabel("有会话等你处理")
                             case .done:
                                 #if os(iOS)
-                                Circle().fill(Theme.success).frame(width: 7, height: 7).accessibilityLabel("有新结果")
+                                Circle().fill(Theme.attentionDone).frame(width: 7, height: 7).accessibilityLabel("有新结果")
                                 #else
                                 AgentResultDot()
                                 #endif
@@ -2390,7 +2383,8 @@ struct AgentSessionList: View {
                     attentionFilterBar(chips: chips, selected: effectiveFilter)
                 }
                 #if os(iOS)
-                phoneOutline(outline, sessions: sessionsByKey, pending: pending, active: true, filtered: effectiveFilter != nil)
+                phoneOutline(outline, sessions: sessionsByKey, pending: pending, active: true, filtered: effectiveFilter != nil,
+                             childWaiting: childWaitingAncestors(sessions: sessionsByKey, pending: pending))
                 #else
                 ForEach(active) { session in
                     let binding = model.teamIndex.workerBySession[session.key]
@@ -2427,24 +2421,12 @@ struct AgentSessionList: View {
         }
     }
 
-    private func attentionFilterStyle(_ filter: CliAttentionFilter, selected: Bool) -> (fg: Color, bg: Color, border: Color) {
+    private func attentionFilterColor(_ filter: CliAttentionFilter) -> Color {
         switch filter {
-        case .error:
-            return (Theme.danger, Theme.danger.opacity(selected ? 0.24 : 0.13), selected ? Theme.danger : .clear)
-        case .needsYou, .decide:
-            return (Theme.approval, Theme.approval.opacity(selected ? 0.24 : 0.13), selected ? Theme.approval : .clear)
-        case .done:
-            #if os(iOS)
-            return (Theme.success, Theme.successSoft, selected ? Theme.success : .clear)
-            #else
-            return (Theme.attentionDone, Theme.attentionDone.opacity(selected ? 0.24 : 0.13), selected ? Theme.attentionDone : .clear)
-            #endif
-        case .dispatched:
-            return (
-                selected ? Theme.nexAgentAccent : Theme.nexAgentInk,
-                selected ? Theme.nexAgentSoft : Theme.nexAgentInset,
-                selected ? Theme.nexAgentAccent : .clear
-            )
+        case .error: Theme.danger
+        case .needsYou, .decide: Theme.approval
+        case .done: Theme.attentionDone
+        case .dispatched: Theme.muted
         }
     }
 
@@ -2453,7 +2435,7 @@ struct AgentSessionList: View {
             HStack(spacing: 5) {
                 ForEach(chips) { chip in
                     let isSelected = selected == chip.filter
-                    let style = attentionFilterStyle(chip.filter, selected: isSelected)
+                    let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
                     Button {
                         #if os(macOS)
                         focusedListTarget = isSelected ? nil : .filter(chip.filter)
@@ -2470,10 +2452,10 @@ struct AgentSessionList: View {
                         #else
                         .font(Theme.font(11, weight: isSelected ? .semibold : .medium))
                         #endif
-                        .foregroundStyle(style.fg)
+                        .foregroundStyle(attentionFilterColor(chip.filter))
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(style.bg, in: Capsule())
-                        .overlay(Capsule().strokeBorder(style.border, lineWidth: 1.2))
+                        .background(isSelected ? Theme.selectedRow : .clear, in: shape)
+                        .overlay(shape.strokeBorder(isSelected ? Theme.border : .clear, lineWidth: 1))
                         #if os(iOS)
                         .frame(minHeight: 44).contentShape(Rectangle())
                         #else
@@ -2572,9 +2554,7 @@ struct AgentSessionList: View {
                     }
                 }
                 #endif
-                #if os(macOS)
                 let childWaiting = childWaitingAncestors(sessions: sessions, pending: pending)
-                #endif
                 ForEach(rendered.folders) { renderedFolder in
                     let folder = renderedFolder.folder
                     let folderId = folder.id
@@ -2592,17 +2572,13 @@ struct AgentSessionList: View {
                         }
 
                         if !isClosed(folderNodeId) {
-                            #if os(iOS)
-                            VStack(alignment: .leading, spacing: 0) {
-                                folderRows(renderedFolder: renderedFolder, group: group, folderNodeId: folderNodeId, sessions: sessions, pending: pending)
-                            }
-                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            #else
                             VStack(alignment: .leading, spacing: 0) {
                                 folderRows(renderedFolder: renderedFolder, group: group, folderNodeId: folderNodeId, sessions: sessions, pending: pending, childWaiting: childWaiting)
                             }
+                            #if os(iOS)
+                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             #endif
                         }
                     }
@@ -2622,7 +2598,7 @@ struct AgentSessionList: View {
         folderNodeId: String,
         sessions: [CliSessionKey: CliSession],
         pending: [CliSessionKey: Int],
-        childWaiting: Set<CliSessionKey> = []
+        childWaiting: Set<CliSessionKey>
     ) -> some View {
         ForEach(renderedFolder.rows) { entry in
             switch entry {
@@ -2850,7 +2826,7 @@ struct AgentSessionList: View {
         childCount: Int,
         guides: [Int],
         historyStyle: Bool,
-        childWaiting: Bool = false
+        childWaiting: Bool
     ) -> some View {
         #if os(iOS)
         let inCard = true
@@ -3058,7 +3034,8 @@ struct AgentSessionList: View {
     #if os(iOS)
     private func phoneOutline(
         _ outline: [CliSessionOutline], sessions: [CliSessionKey: CliSession],
-        pending: [CliSessionKey: Int], active: Bool, filtered: Bool = false, showDevice: Bool = false
+        pending: [CliSessionKey: Int], active: Bool, filtered: Bool = false, showDevice: Bool = false,
+        childWaiting: Set<CliSessionKey>
     ) -> some View {
         ForEach(outline) { node in
             if let session = sessions[node.id] {
@@ -3071,7 +3048,8 @@ struct AgentSessionList: View {
                 row(session, asked: pending[node.id] ?? 0, context: context, snippet: contentHits[node.id],
                     depth: node.depth, hasChildren: node.childCount > 0, childCount: node.childCount,
                     guides: node.guides, historyStyle: binding?.isActiveRun == false,
-                    activeSection: active, forceOpen: filtered, teamSummary: summary, section: active ? "active" : "flat")
+                    activeSection: active, forceOpen: filtered, teamSummary: summary,
+                    childWaiting: childWaiting.contains(node.id), section: active ? "active" : "flat")
             }
         }
     }
@@ -3134,7 +3112,7 @@ struct AgentSessionList: View {
             case .muted: Theme.muted
             }
             return PhoneStatus(text: text, color: color)
-        case .doneDot: return PhoneStatus(text: "有新结果", color: Theme.success)
+        case .doneDot: return PhoneStatus(text: "有新结果", color: Theme.attentionDone)
         case nil: break
         }
         if tone == .waiting { return PhoneStatus(text: waitingLabel, color: Theme.nexAgentWarn) }
@@ -3327,7 +3305,7 @@ struct AgentSessionList: View {
                 .overlay(alignment: .bottomTrailing) {
                     if status.marked {
                         Circle().fill(status.color).frame(width: depth > 0 ? 8 : 10, height: depth > 0 ? 8 : 10)
-                            .overlay(Circle().stroke(selected ? Theme.nexAgentSelected : Theme.canvas, lineWidth: 2))
+                            .overlay(Circle().stroke(selected ? Theme.selectedRow : Theme.sidebar, lineWidth: 2))
                             .offset(x: 2, y: 2)
                     }
                 }
@@ -3335,7 +3313,7 @@ struct AgentSessionList: View {
         }
 
         private func previewLine(_ text: String) -> some View {
-            Text(verbatim: text).font(.subheadline).foregroundStyle(Theme.muted)
+            Text(verbatim: text).font(typeSize >= .xxLarge ? .subheadline : Theme.font(12.5)).foregroundStyle(Theme.muted)
                 .lineLimit(typeSize.isAccessibilitySize || snippet != nil ? 2 : 1)
         }
 
@@ -3351,7 +3329,7 @@ struct AgentSessionList: View {
                 avatar.padding(.top, child ? 1 : 3)
                 VStack(alignment: .leading, spacing: 4) {
                     top {
-                        Text(title).font(child ? .subheadline.weight(.medium) : .callout.weight(.semibold))
+                        Text(title).font(large ? .callout.weight(.medium) : Theme.font(14, weight: .medium))
                             .foregroundStyle(history ? Theme.muted : Theme.ink)
                             .lineLimit(large ? 3 : child ? 2 : 1)
                             .frame(minWidth: large ? 0 : 60, maxWidth: .infinity, alignment: .leading)
@@ -3368,10 +3346,10 @@ struct AgentSessionList: View {
                                 .lineLimit(large ? 2 : 1).layoutPriority(1)
                         }
                         if showStatus && showMeta && !large {
-                            Text("·").font(.footnote).foregroundStyle(Theme.muted)
+                            Text("·").font(large ? .footnote : Theme.font(12.5)).foregroundStyle(Theme.muted)
                         }
                         if showMeta {
-                            Text(metadata).font(.footnote).foregroundStyle(Theme.muted)
+                            Text(metadata).font(large ? .footnote : Theme.font(12.5)).foregroundStyle(Theme.muted)
                                 .lineLimit(large ? 2 : 1)
                         } else if inline, let line {
                             previewLine(line)
@@ -3615,34 +3593,23 @@ struct AgentSessionList: View {
         .padding(.leading, indent)
         .overlay(alignment: .bottomTrailing) {
             if hasChildren {
+                let hasChildWaiting = childWaiting || (teamSummary?.waiting ?? 0) > 0
                 Button { toggleNode(branchNodeId) } label: {
-                    HStack(spacing: 3) {
-                        Text("\(childCount)").monospacedDigit()
-                        Image(systemName: folded ? "chevron.right" : "chevron.down").font(.caption2.bold())
-                    }
-                    .font(.caption.weight(.semibold)).foregroundStyle(Theme.ink)
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Theme.ink.opacity(0.055), in: Capsule())
-                    .padding(.trailing, 12).padding(.bottom, 8)
-                    .frame(minWidth: 44, minHeight: 36, alignment: .bottomTrailing)
-                    .contentShape(Rectangle())
+                    Text("\(childCount)")
+                        .sidebarCount(attention: hasChildWaiting)
+                        .padding(.trailing, 12).padding(.bottom, 8)
+                        .frame(minWidth: 44, minHeight: 36, alignment: .bottomTrailing)
+                        .contentShape(Rectangle())
                 }
                 .chatPress(.icon).disabled(autoOpen)
-                .accessibilityLabel(autoOpen ? "\(childCount) 个子会话已展开" : folded ? "展开 \(childCount) 个子会话" : "收起 \(childCount) 个子会话")
+                .accessibilityLabel((autoOpen ? "\(childCount) 个子会话已展开" : folded ? "展开 \(childCount) 个子会话" : "收起 \(childCount) 个子会话") + (hasChildWaiting ? "，有待处理" : ""))
             }
         }
         .background {
-            if hasChildren || depth > 0 {
-                let start: CGFloat = depth == 0 ? 16 : 0
-                let end: CGFloat = guides.isEmpty && (!hasChildren || folded) ? 16 : 0
-                UnevenRoundedRectangle(topLeadingRadius: start, bottomLeadingRadius: end,
-                                       bottomTrailingRadius: end, topTrailingRadius: start)
-                    .fill(Theme.ink.opacity(depth > 0 ? 0.029 : 0.046))
-                    .padding(.top, depth > 0 ? -lines.gap : 0)
-            }
-            if isSelected || highlight {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(isSelected ? Theme.nexAgentSelected : Theme.nexAgentWarn.opacity(0.09))
+            if isSelected {
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                shape.fill(Theme.selectedRow)
+                    .overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
                     .padding(.leading, max(0, indent - 5))
                     .padding(.trailing, 6)
             }
@@ -3805,7 +3772,7 @@ struct AgentSessionList: View {
             let iconSize: CGFloat = depth == 0 ? 24 : 20
             let buttonSize: CGFloat = depth == 0 ? 30 : 24
             let radius: CGFloat = depth == 0 ? 8 : 7
-            let halo = isSelected ? Theme.nexAgentSelected : (inFolderCard && depth == 0 ? Theme.nexAgentSurface : Theme.nexAgentNav)
+            let halo = isSelected ? Theme.selectedRow : (inFolderCard && depth == 0 ? Theme.nexAgentSurface : Theme.nexAgentNav)
             if isLaunch {
                 AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: iconSize, failed: failedWorker, reported: reportedWorker, dotHalo: halo)
                     .frame(width: buttonSize, height: buttonSize)
@@ -3835,25 +3802,13 @@ struct AgentSessionList: View {
             }
         }
 
-        private func expandPill(waiting: Bool) -> some View {
-            MacHoverScope { pillHovered in
+        private func branchButton(waiting: Bool) -> some View {
+            MacHoverScope { countHovered in
                 Button(action: onToggleBranch) {
-                    HStack(spacing: 2) {
-                        Text("\(childCount)").monospacedDigit()
-                        Image(systemName: folded ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .font(Theme.font(11.5, weight: .semibold))
-                    .foregroundStyle(waiting ? Theme.nexAgentWarn : Theme.nexAgentInk)
-                    .padding(.horizontal, 6).padding(.vertical, 1.5)
-                    .background(
-                        waiting
-                            ? Theme.nexAgentWarn.opacity(pillHovered ? 0.20 : 0.13)
-                            : Theme.nexAgentInk.opacity(pillHovered ? 0.12 : 0.065),
-                        in: Capsule()
-                    )
-                    .frame(minWidth: 28, minHeight: 18)
-                    .contentShape(Rectangle())
+                    Text("\(childCount)")
+                        .sidebarCount(attention: waiting, hovered: countHovered)
+                        .frame(minWidth: 28, minHeight: 18)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(autoOpen)
@@ -3875,7 +3830,7 @@ struct AgentSessionList: View {
             if isWorker {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
+                        .font(Theme.font(14, weight: .medium))
                         .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3909,12 +3864,12 @@ struct AgentSessionList: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                         if hasChildren {
-                            expandPill(waiting: hasChildWaiting)
+                            branchButton(waiting: hasChildWaiting)
                         }
                     }
                     if let detail, waiting || isError {
                         Text(detail)
-                            .font(Theme.font(11.5))
+                            .font(Theme.font(12.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(2)
                             .allowsHitTesting(false)
@@ -3927,7 +3882,7 @@ struct AgentSessionList: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(title)
-                            .font(Theme.font(isRoot ? 14 : 13, weight: isSelected ? .semibold : .medium))
+                            .font(Theme.font(14, weight: .medium))
                             .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
                             .lineLimit(isRoot ? 1 : 2)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -3956,13 +3911,13 @@ struct AgentSessionList: View {
                                     statusView(status)
                                     if subline != nil && !status.dotOnly {
                                         Text("·")
-                                            .font(Theme.font(isRoot ? 12 : 11.5))
+                                            .font(Theme.font(isRoot ? 12.5 : 11.5))
                                             .foregroundStyle(Theme.nexAgentMuted)
                                     }
                                 }
                                 if let subline {
                                     Text(subline)
-                                        .font(Theme.font(isRoot ? 12 : 11.5))
+                                        .font(Theme.font(isRoot ? 12.5 : 11.5))
                                         .foregroundStyle(Theme.nexAgentMuted)
                                         .lineLimit(1)
                                 }
@@ -3971,7 +3926,7 @@ struct AgentSessionList: View {
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                             if hasChildren {
-                                expandPill(waiting: hasChildWaiting)
+                                branchButton(waiting: hasChildWaiting)
                             }
                         }
                     }
@@ -4018,7 +3973,6 @@ struct AgentSessionList: View {
             let highlight = depth > 0 && waiting
             let lines = MacBranchLines(depth: depth, guides: guides, highlight: highlight)
             let indent = lines.indent(depth)
-            let isGroupEnd = guides.isEmpty && (!hasChildren || folded)
 
             let rowHitShape = RoundedRectangle(cornerRadius: inFolderCard ? 0 : 10, style: .continuous)
 
@@ -4060,7 +4014,7 @@ struct AgentSessionList: View {
                 .padding(.vertical, 4)
                 .frame(maxWidth: .infinity, minHeight: depth == 0 ? 44 : 38, alignment: .leading)
                 .background {
-                    // Full-row hit target behind the interactive menu icon and branch toggle pill.
+                    // Full-row hit target behind the interactive menu icon and branch count button.
                     Button(action: onSelectRow) {
                         Color.clear
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4075,43 +4029,16 @@ struct AgentSessionList: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
                 .background {
-                    if hasChildren || depth > 0 {
-                        let topR: CGFloat = (!inFolderCard && depth == 0) ? 10 : 0
-                        let botR: CGFloat = (!inFolderCard && isGroupEnd) ? 10 : 0
-                        let fillOpacity: Double = (inFolderCard && depth == 0) ? 0 : (depth > 0 ? 0.025 : 0.042)
-                        if fillOpacity > 0 {
-                            UnevenRoundedRectangle(
-                                topLeadingRadius: topR,
-                                bottomLeadingRadius: botR,
-                                bottomTrailingRadius: botR,
-                                topTrailingRadius: topR
-                            )
-                            .fill(Theme.nexAgentInk.opacity(fillOpacity))
-                        }
-                    }
                     if isSelected {
-                        let topR: CGFloat = inFolderCard ? 0 : (depth == 0 ? 10 : 0)
-                        let botR: CGFloat = inFolderCard ? 0 : (isGroupEnd ? 10 : 0)
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: topR,
-                            bottomLeadingRadius: botR,
-                            bottomTrailingRadius: botR,
-                            topTrailingRadius: topR
-                        )
-                        .fill(Theme.nexAgentSelected)
-                    } else if highlight {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Theme.nexAgentWarn.opacity(0.10))
-                            .padding(.leading, max(0, indent - 2))
-                            .padding(.trailing, 4)
-                            .padding(.vertical, 2)
+                        rowHitShape.fill(Theme.selectedRow)
+                            .overlay(rowHitShape.strokeBorder(Theme.border, lineWidth: 1))
                     } else if isHovered && inFolderCard {
-                        Rectangle().fill(Theme.wash)
+                        rowHitShape.fill(Theme.wash)
                     }
                 }
                 .overlay { if depth > 0 { lines } }
                 .contentShape(rowHitShape)
-                .toneGlideItem(id: rowAnchor, suppressed: isSelected || highlight || inFolderCard)
+                .toneGlideItem(id: rowAnchor, suppressed: isSelected || inFolderCard)
             }
             .padding(.top, (!inFolderCard && depth == 0) ? (hasChildren ? 4 : 2) : 0)
             .opacity(isArchived ? 0.65 : historyStyle ? 0.78 : 1)
@@ -4233,18 +4160,14 @@ struct AgentEngineIcon: View {
 
     private var tileBackground: Color {
         switch engine {
-        case .claude: Color(hex: 0xFAF9F5)
-        case .codex: Color.white
-        case .agy: Color.white
+        case .claude, .codex, .agy: Color.white
         case .zcode: Color(hex: 0x171717)
         }
     }
 
     private var tileBorder: Color {
         switch engine {
-        case .claude: Color(hex: 0xE8E0D6)
-        case .codex: Color(hex: 0xE4E4E7)
-        case .agy: Color(hex: 0xDCE4F2)
+        case .claude, .codex, .agy: Color.black.opacity(0.08)
         case .zcode: Theme.dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0, darkAlpha: 0.16)
         }
     }

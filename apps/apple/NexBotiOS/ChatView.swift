@@ -595,10 +595,10 @@ struct ChatView: View {
                 Spacer(minLength: 8)
                 Text("去处理")
                     .font(Theme.font(13, weight: .semibold))
-                    .foregroundStyle(Theme.onInk)
+                    .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 12)
                     .frame(height: 30)
-                    .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                    .background(Theme.primary, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -961,10 +961,10 @@ struct ChatView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
+                        .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.foreground)
                     Text(focusedID != nil ? "返回最新消息" : (showBadge ? "\(follow.unseen) 条新消息" : "回到底部"))
                         .font(Theme.font(12.5, weight: showBadge ? .semibold : .medium).monospacedDigit())
-                        .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
+                        .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.foreground)
                 }
                 .padding(.horizontal, 12).frame(height: 34)
                 .modifier(OptionalFloatingCapsule(floating: !showBadge))
@@ -1206,7 +1206,7 @@ private struct OnboardingChecklist: View {
             .padding(.leading, 16).padding(.trailing, 2)
             HStack(spacing: 4) {
                 ForEach(0..<total, id: \.self) { index in
-                    Capsule().fill(index < completed ? Theme.ink : Theme.borderStrong).frame(height: 3)
+                    Capsule().fill(index < completed ? Theme.brand : Theme.progressTrack).frame(height: 3)
                 }
             }
             .padding(.horizontal, 16).padding(.bottom, 6).accessibilityHidden(true)
@@ -1352,7 +1352,7 @@ private struct OptionalFloatingCapsule: ViewModifier {
             content.iosToneFloatingSurface(Capsule())
         } else {
             content
-                .background(Theme.brand, in: Capsule())
+                .background(Theme.primary, in: Capsule())
                 .shadow(color: Theme.shadowInk.opacity(0.16), radius: 10, y: 4)
         }
     }

@@ -817,7 +817,7 @@ struct SecretRevealCardView: View {
                         Text(copiedAll ? "已复制 JSON" : "复制 JSON")
                             .font(Theme.font(13, weight: .medium))
                     }
-                    .foregroundStyle(copiedAll ? Theme.onDone : Theme.primaryForeground)
+                    .foregroundStyle(copiedAll ? Theme.onSuccess : Theme.primaryForeground)
                     .frame(maxWidth: .infinity, minHeight: 38)
                     .background(copiedAll ? Theme.success : Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

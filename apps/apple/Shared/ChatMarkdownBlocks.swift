@@ -667,7 +667,7 @@ private struct ChatMarkdownBlock: View, Equatable {
                             } else if checked {
                                 Image(systemName: "checkmark.square.fill")
                                     .symbolRenderingMode(.palette)
-                                    .foregroundStyle(Theme.onDone, Theme.done)
+                                    .foregroundStyle(Theme.done, Theme.brandSoft)
                             } else {
                                 Image(systemName: "square")
                                     .foregroundStyle(Theme.muted)

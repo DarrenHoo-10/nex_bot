@@ -2223,7 +2223,7 @@ struct AgentSelectionFloatingOverlay: View {
             Button(action: commitSave) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .bold))
-                    .foregroundStyle(canSave ? Theme.onInk : Theme.nexAgentMuted)
+                    .foregroundStyle(canSave ? Theme.primaryForeground : Theme.nexAgentMuted)
                     .frame(width: 30, height: 30)
                     .background(canSave ? Theme.nexAgentSolid : Theme.nexAgentInset, in: Circle())
             }

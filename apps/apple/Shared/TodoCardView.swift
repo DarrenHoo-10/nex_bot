@@ -31,6 +31,15 @@ private struct TodoListLoader: ViewModifier {
 
 extension View {
     func todoList(_ workspace: WorkspaceStore) -> some View { modifier(TodoListLoader(workspace: workspace)) }
+
+    func sidebarCount(attention: Bool, hovered: Bool = false) -> some View {
+        font(Theme.font(11.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(attention ? Theme.approval : hovered ? Theme.ink : Theme.muted)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(attention ? Color.clear : hovered ? Theme.sidebarAccent : Theme.wash,
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+    }
 }
 
 struct TodoCountBadge: View {
@@ -40,10 +49,7 @@ struct TodoCountBadge: View {
     var body: some View {
         if count > 0 {
             Text(count > 99 ? "99+" : "\(count)")
-                .font(.caption2.bold()).monospacedDigit()
-                .foregroundStyle(attention ? Theme.onInk : Theme.muted)
-                .padding(.horizontal, 5).padding(.vertical, 2)
-                .background(attention ? Theme.brand : Theme.secondary, in: Capsule())
+                .sidebarCount(attention: attention)
         }
     }
 }
@@ -93,7 +99,7 @@ struct TodoActionRow: View {
                     if item.status == "done" {
                         Image(systemName: "checkmark.circle.fill")
                             .symbolRenderingMode(.palette)
-                            .foregroundStyle(Theme.onDone, Theme.done)
+                            .foregroundStyle(Theme.done, Theme.brandSoft)
                     } else {
                         Image(systemName: "circle")
                             .foregroundStyle(Theme.muted)

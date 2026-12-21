@@ -399,7 +399,7 @@ private struct FeishuGroupEditor: View {
                 Spacer()
                 Button("取消", action: cancel).disabled(busy)
                 Button(busy ? "保存中…" : group.claimed ? "保存" : "允许群成员使用") { Task { await save() } }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(busy || !dirty || !canOpen)
+                    .primaryProminentButton().disabled(busy || !dirty || !canOpen)
             }.padding(.top, 8)
         }
         .padding(10)

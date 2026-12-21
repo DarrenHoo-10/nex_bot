@@ -62,7 +62,7 @@ struct PhoneWorkspaceSwitch: View {
                 }
                 .overlay(alignment: .topTrailing) {
                     if count > 0 && !selected {
-                        Circle().fill(Theme.danger).frame(width: 8, height: 8)
+                        Circle().fill(tab == .agent ? Theme.approval : Theme.brand).frame(width: 8, height: 8)
                             .overlay(Circle().stroke(Theme.secondary, lineWidth: 1.5))
                             .offset(x: 1)
                     }
@@ -135,10 +135,10 @@ struct RootSidebarModeSwitch: View {
                 if count > 0 {
                     Text(badgeText(count))
                         .font(Theme.font(11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Theme.onInk)
+                        .foregroundStyle(mode == .agent ? Theme.approval : Theme.primaryForeground)
                         .frame(minWidth: 18, minHeight: 18)
                         .padding(.horizontal, count > 9 ? 5 : 0)
-                        .background(Theme.brand, in: Capsule())
+                        .background(mode == .agent ? .clear : Theme.primary, in: Capsule())
                 }
             }
             .padding(.horizontal, 8)

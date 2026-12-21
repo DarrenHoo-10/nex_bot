@@ -408,7 +408,7 @@ struct ComputerPreviewViewer: View {
                     if model.state.isStopping {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(.white)
+                            .tint(Theme.onDanger)
                         Text(model.state.stopAccepted ? "已请求停止…" : "正在停止…")
                             .font(.system(size: 16, weight: .semibold))
                     } else {
@@ -418,10 +418,10 @@ struct ComputerPreviewViewer: View {
                             .font(.system(size: 16, weight: .semibold))
                     }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.onDanger)
                 .frame(maxWidth: .infinity)
                 .frame(height: 48)
-                .background(Theme.danger.opacity(model.state.isStopping ? 0.55 : 1), in: Capsule())
+                .background(Theme.danger.opacity(model.state.isStopping ? 0.85 : 1), in: Capsule())
                 .contentShape(Capsule())
             }
             .buttonStyle(ViewerCapsulePressStyle())

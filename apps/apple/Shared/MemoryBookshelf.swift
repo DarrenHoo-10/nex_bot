@@ -58,7 +58,7 @@ struct LibraryNotice: View {
 }
 
 struct MemoryBookshelf: View {
-    private static let shelfSurface = Theme.dynamic(light: 0xFFFEFA, dark: 0x1C1C1B)
+    private static let shelfSurface = Theme.card
     private static let freshInk = Theme.dynamic(light: 0x117855, dark: 0x64D6B0)
 
     let model: LibraryModel
@@ -275,7 +275,7 @@ struct MemoryBookshelf: View {
                         }
                     }
                 }
-                .buttonStyle(.borderedProminent).disabled(creatingBook)
+                .primaryProminentButton().disabled(creatingBook)
             }
         }
         .padding(20)

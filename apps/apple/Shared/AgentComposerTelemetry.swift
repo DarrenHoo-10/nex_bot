@@ -649,7 +649,21 @@ struct AgentPixelCompanions: View {
     }
 }
 
-// MARK: - Inline Composer Telemetry Strip + Liquid Test Tube Popover
+// MARK: - Inline Composer Telemetry and Context Popover
+
+private func contextColor(_ usage: CliContextUsage?) -> Color {
+    switch CliContext.level(usage) {
+    case .full: Theme.danger
+    case .high: Theme.approval
+    default: Theme.brand
+    }
+}
+
+private func quotaColor(remaining: Double, normal: Color) -> Color {
+    if remaining <= 5 { return Theme.danger }
+    if remaining <= 25 { return Theme.approval }
+    return normal
+}
 
 struct AgentTelemetryControl: View {
     let usage: CliContextUsage?
@@ -673,14 +687,6 @@ struct AgentTelemetryControl: View {
             withAnimation(.easeOut(duration: 0.16)) { panel.wrappedValue.toggle() }
         } else {
             open.toggle()
-        }
-    }
-
-    private var ringColor: Color {
-        switch CliContext.level(usage) {
-        case .full: Theme.nexAgentDanger
-        case .high: Theme.nexAgentWarn
-        default: Theme.nexAgentAccent
         }
     }
 
@@ -709,7 +715,7 @@ struct AgentTelemetryControl: View {
                                 .foregroundStyle(Theme.nexAgentMuted)
                         }
                         Text(account.preview).fontWeight(.semibold)
-                            .foregroundStyle(account.previewWindow.map { quotaColor(remaining: $0.remainingPercent) } ?? Theme.nexAgentInk)
+                            .foregroundStyle(account.previewWindow.map { quotaColor(remaining: $0.remainingPercent, normal: Theme.ink) } ?? Theme.nexAgentInk)
                     } else {
                         Text(telemetry.accounts.isEmpty ? telemetry.quotaMessage ?? "" : "额度 · \(telemetry.accounts.count) 个账号")
                             .foregroundStyle(Theme.nexAgentMuted)
@@ -741,7 +747,7 @@ struct AgentTelemetryControl: View {
                 onPulse()
                 toggle()
             } label: {
-                ComposerContextIndicator(fraction: CliContext.share(usage), tint: ringColor, open: isOpen)
+                ComposerContextIndicator(fraction: CliContext.share(usage), tint: contextColor(usage), open: isOpen)
             }
             .chatPress(.icon)
             .help(CliContext.summary(usage))
@@ -764,12 +770,6 @@ struct AgentTelemetryControl: View {
         toggle()
     }
     #endif
-
-    private func quotaColor(remaining: Double) -> Color {
-        if remaining <= 5 { return Theme.nexAgentDanger }
-        if remaining <= 25 { return Theme.nexAgentWarn }
-        return Theme.nexAgentInk
-    }
 }
 
 #if os(macOS)
@@ -808,17 +808,14 @@ struct AgentTelemetryPopover: View {
     var contextTitle = "上下文窗口"
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
-    var compactLayout = false
     /// The card form (iOS) closes through this; `dismiss` there would pop the session page.
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var hoveredWindowId: String?
     @State private var expandedWindows: Set<String> = []
     @State private var refreshingQuotas = false
-    @State private var animateTube = false
     #if os(macOS)
     @State private var pickingAccount = false
     @State private var hoveringPicker = false
@@ -826,45 +823,11 @@ struct AgentTelemetryPopover: View {
     #endif
 
     private var share: Double? { CliContext.share(usage) }
-    private var pct: Int { share.map { Int(($0 * 100).rounded()) } ?? 0 }
 
-    private var liquidGradient: LinearGradient {
-        switch CliContext.level(usage) {
-        case .full:
-            LinearGradient(colors: [Color(hex: 0xFB7185), Color(hex: 0xDC2626), Color(hex: 0x881337)], startPoint: .top, endPoint: .bottom)
-        case .high:
-            LinearGradient(colors: [Color(hex: 0xFBBF24), Color(hex: 0xD97706), Color(hex: 0x9A3412)], startPoint: .top, endPoint: .bottom)
-        default:
-            LinearGradient(colors: [Theme.nexAgentAccent2, Theme.nexAgentAccent, Theme.brandInk], startPoint: .top, endPoint: .bottom)
-        }
-    }
-
-    private var barGradient: LinearGradient {
-        switch CliContext.level(usage) {
-        case .full:
-            LinearGradient(colors: [Color(hex: 0xF87171), Color(hex: 0xDC2626)], startPoint: .leading, endPoint: .trailing)
-        default:
-            LinearGradient(colors: [Theme.nexAgentAccent, Theme.nexAgentAccent2], startPoint: .leading, endPoint: .trailing)
-        }
-    }
-
-    private var ticks: [(Double, String)] {
-        if let window = usage?.window, window >= 8000 {
-            return [
-                (0.75, formatTick(Int(Double(window) * 0.75))),
-                (0.50, formatTick(Int(Double(window) * 0.50))),
-                (0.25, formatTick(Int(Double(window) * 0.25))),
-            ]
-        }
-        return [(0.75, "75%"), (0.50, "50%"), (0.25, "25%")]
-    }
-
-    private func formatTick(_ tokens: Int) -> String {
-        if tokens >= 1_000_000 {
-            let m = Double(tokens) / 1_000_000.0
-            return m.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(m))M" : String(format: "%.1fM", m)
-        }
-        return "\(tokens / 1000)k"
+    private var usageDetail: String {
+        guard let usage else { return "暂无记录" }
+        let limit = usage.window.map { $0 > 0 ? " / \(CliContext.tokens($0))" : "" } ?? ""
+        return "已用 \(CliContext.tokens(usage.used))\(limit) tokens"
     }
 
     private var hasMetricRows: Bool {
@@ -882,170 +845,39 @@ struct AgentTelemetryPopover: View {
                 .scrollBounceBehavior(.basedOnSize)
         }
         #if os(macOS)
-        .frame(width: 448)
+        .frame(width: ContextUsageSummary.panelWidth)
         #else
-        .frame(idealWidth: 448, maxWidth: 448)
+        .frame(idealWidth: ContextUsageSummary.panelWidth, maxWidth: ContextUsageSummary.panelWidth)
         #endif
-        .background(Theme.nexAgentSurface)
+        .background(Theme.popover)
     }
 
     private var popoverContent: some View {
-        let tubeWidth: CGFloat = compactLayout ? 96 : 112
-        let columnSpacing: CGFloat = compactLayout ? 12 : 16
-        let tubeHorizontalPadding: CGFloat = compactLayout ? 6 : 9
-        let contentPadding: CGFloat = compactLayout ? 12 : 14
-        return HStack(alignment: .top, spacing: columnSpacing) {
-            liquidTubeColumn(stretches: true, horizontalPadding: tubeHorizontalPadding)
-                .frame(width: tubeWidth)
-            VStack(alignment: .leading, spacing: 10) {
-                contextColumn
-                quotaSection
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 10) {
+            contextColumn
+            quotaSection
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(contentPadding)
-    }
-
-    private func liquidTubeColumn(stretches: Bool = false, horizontalPadding: CGFloat = 9) -> some View {
-        let fillRatio = share.map { max(0.08, min(1.0, $0)) } ?? 0.06
-        let speed = telemetry?.displayTps
-        let dark = colorScheme == .dark
-        let glassColors = dark
-            ? [Color.white.opacity(0.10), Color.white.opacity(0.03), Color.black.opacity(0.30)]
-            : [Color.white.opacity(0.42), Color.white.opacity(0.22), Color.black.opacity(0.06)]
-        let glareColors = dark
-            ? [Color.white.opacity(0.24), Color.white.opacity(0.04)]
-            : [Color.white.opacity(0.62), Color.white.opacity(0.14)]
-        let liquidShape = UnevenRoundedRectangle(topLeadingRadius: 6, bottomLeadingRadius: 16, bottomTrailingRadius: 16, topTrailingRadius: 6)
-        return VStack(spacing: 8) {
-            HStack {
-                Text("CTX").font(Theme.font(10.5, weight: .bold)).tracking(0.6).foregroundStyle(Theme.nexAgentMuted)
-                Spacer()
-                Text(share == nil ? "--" : "\(pct)%").font(Theme.font(12, weight: .bold).monospacedDigit()).foregroundStyle(Theme.nexAgentInk)
-            }
-            if stretches { Spacer(minLength: 0) }
-            ZStack(alignment: .trailing) {
-                HStack(spacing: 4) {
-                    ZStack(alignment: .bottom) {
-                        Capsule()
-                            .fill(LinearGradient(colors: glassColors, startPoint: .leading, endPoint: .trailing))
-                        GeometryReader { geo in
-                            VStack {
-                                Spacer(minLength: 0)
-                                ZStack(alignment: .top) {
-                                    liquidGradient
-                                    Ellipse()
-                                        .fill(Color.white.opacity(0.42))
-                                        .frame(width: 40, height: 7)
-                                        .offset(x: animateTube ? 1.5 : -1.5, y: -2)
-                                        .scaleEffect(y: animateTube ? 1.15 : 1)
-                                        .animation(reduceMotion ? nil : .easeInOut(duration: 2.8).repeatForever(autoreverses: true), value: animateTube)
-                                    if !reduceMotion {
-                                        ZStack(alignment: .bottomLeading) {
-                                            Color.clear
-                                            tubeBubble(size: 4, x: 6, duration: 3.4, delay: 0)
-                                            tubeBubble(size: 3, x: 16, duration: 2.9, delay: 1.1)
-                                            tubeBubble(size: 2.5, x: 11, duration: 3.8, delay: 2.1)
-                                        }
-                                        .padding(.bottom, 6)
-                                    }
-                                }
-                                .frame(height: max(0, geo.size.height * fillRatio))
-                                .clipShape(liquidShape)
-                                .animation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.5), value: fillRatio)
-                            }
-                            .padding(2.5)
-                        }
-                        Capsule()
-                            .fill(LinearGradient(colors: glareColors, startPoint: .top, endPoint: .bottom))
-                            .frame(width: 5)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 5)
-                            .allowsHitTesting(false)
-                        Capsule()
-                            .strokeBorder(Theme.nexAgentBorderStrong, lineWidth: 1.5)
-                    }
-                    .frame(width: 34, height: 154)
-                    .clipShape(Capsule())
-                    .shadow(color: Color.black.opacity(dark ? 0.32 : 0.08), radius: 5, y: 3)
-                    .onAppear { if !reduceMotion { animateTube = true } }
-                    .onDisappear { animateTube = false }
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        Spacer()
-                        ForEach(ticks, id: \.0) { tick in
-                            HStack(spacing: 2) {
-                                Text("—").opacity(0.55)
-                                Text(tick.1)
-                            }
-                            .lineLimit(1)
-                            .font(Theme.font(9.5).monospacedDigit())
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            Spacer()
-                        }
-                    }
-                    .frame(height: 146)
-                }
-            }
-            if stretches { Spacer(minLength: 0) }
-            if let speed {
-                Text("\(AgentComposerTelemetrySnapshot.formatTps(speed)) tok/s")
-                    .font(Theme.font(11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(Theme.nexAgentMuted)
-            }
-        }
-        .padding(.top, 10).padding(.bottom, 9).padding(.horizontal, horizontalPadding)
-        .frame(maxHeight: stretches ? .infinity : nil)
-        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
     }
 
     private var contextColumn: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack {
                 Text(contextTitle)
-                    .font(Theme.font(12.5, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                Spacer()
-                if let usage {
-                    Text(share != nil ? "\(pct)%" : CliContext.tokens(usage.used))
-                        .font(Theme.font(13.5, weight: .bold).monospacedDigit())
-                        .foregroundStyle(Theme.nexAgentInk)
-                }
-            }
-
-            if let share {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Theme.nexAgentInset)
-                        Capsule().fill(barGradient).frame(width: max(4, geo.size.width * min(1, share)))
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: share)
-                    }
-                }
-                .frame(height: 6)
-            }
-            HStack(spacing: 6) {
-                if let usage {
-                    let limit = share == nil ? "" : " / \(CliContext.tokens(usage.window ?? 0))"
-                    Text("已用 \(CliContext.tokens(usage.used))\(limit) tokens")
-                        .font(Theme.font(11.5).monospacedDigit())
-                        .minimumScaleFactor(0.85)
-                } else {
-                    Text("暂无记录").font(.caption)
-                }
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                Spacer(minLength: 0)
                 if let onCompact {
-                    Spacer(minLength: 0)
                     Button {
                         if let onClose { onClose() } else { dismiss() }
                         onCompact()
                     } label: {
                         Text("压缩")
                             .font(Theme.font(12, weight: .medium))
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.ink)
                             .frame(width: 44, height: 24)
-                            .background(Theme.ink, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(Theme.inset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             #if os(iOS)
                             .frame(height: 44)
                             #endif
@@ -1059,22 +891,22 @@ struct AgentTelemetryPopover: View {
                     .disabled(compactDisabled)
                 }
             }
-            .foregroundStyle(Theme.nexAgentMuted)
+            ContextUsageSummary(fraction: share, detail: usageDetail, tint: contextColor(usage))
 
             if hasMetricRows {
-                Divider().overlay(Theme.nexAgentBorder)
-                VStack(spacing: 6) {
+                Rectangle().fill(Theme.border).frame(height: 1)
+                VStack(spacing: 0) {
                     if let modelName, !modelName.isEmpty {
                         metricRow("当前模型", modelName)
-                    }
-                    if let tps = telemetry?.displayTps {
-                        metricRow("TPS", "\(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s")
                     }
                     if let ttft = telemetry?.ttftMs {
                         metricRow("TTFT", AgentComposerTelemetrySnapshot.formatTtft(ttft))
                     }
                     if let cache = telemetry?.cacheHitRate {
                         metricRow("缓存", String(format: "%.1f%%", cache))
+                    }
+                    if let tps = telemetry?.displayTps {
+                        metricRow("TPS", "\(AgentComposerTelemetrySnapshot.formatTps(tps)) tok/s")
                     }
                 }
             }
@@ -1084,7 +916,9 @@ struct AgentTelemetryPopover: View {
     @ViewBuilder
     private var quotaSection: some View {
         if let telemetry, telemetry.showsQuota {
-            Divider().overlay(Theme.nexAgentBorder)
+            if !telemetry.accounts.isEmpty {
+                Rectangle().fill(Theme.border).frame(height: 1)
+            }
             quotaDetails(telemetry)
         }
     }
@@ -1106,17 +940,20 @@ struct AgentTelemetryPopover: View {
     private func quotaDetails(_ telemetry: AgentComposerTelemetrySnapshot) -> some View {
         let account = telemetry.selectedAccount(selectedAccountID)
         let accounts = telemetry.accounts
-        let tone = telemetry.quotaMessage == nil ? account?.statusTone ?? "idle" : "tight"
+        let tone = telemetry.quotaMessage == nil ? account?.statusTone ?? "idle" : "error"
         let color = statusColor(refreshingQuotas ? "idle" : tone)
         let status = refreshingQuotas ? "正在刷新" : (telemetry.quotaMessage ?? account?.statusLabel)
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
-                Text("账号额度").font(Theme.font(12, weight: .semibold)).fixedSize()
+                if !accounts.isEmpty {
+                    Text("账号额度").font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.ink).fixedSize()
+                }
                 if let label = status {
-                    Text(label).font(Theme.font(10.5, weight: .medium))
-                        .foregroundStyle(color)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(color.opacity(0.12), in: Capsule()).fixedSize()
+                    HStack(spacing: 4) {
+                        Circle().fill(color).frame(width: 6, height: 6)
+                        Text(label).font(Theme.font(12)).foregroundStyle(color)
+                    }
+                    .layoutPriority(1)
                 }
                 Spacer(minLength: 0)
                 if let time = account?.sampledAt { quotaSampleTime(time) }
@@ -1178,7 +1015,7 @@ struct AgentTelemetryPopover: View {
                                         quotaOptionRow(item, selected: item.id == account.id)
                                     }
                                 }
-                                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: 8)
+                                .toneGlideContainer(fill: Theme.wash, cornerRadius: 8)
                             }
                             .scrollBounceBehavior(.basedOnSize)
                             .frame(height: min(220, CGFloat(accounts.count) * 48 + CGFloat(max(0, accounts.count - 1)) * 2))
@@ -1232,16 +1069,6 @@ struct AgentTelemetryPopover: View {
             pickingAccount = false
             #endif
         }
-    }
-
-    private func tubeBubble(size: CGFloat, x: CGFloat, duration: Double, delay: Double) -> some View {
-        Circle()
-            .fill(Color.white.opacity(animateTube ? 0 : 0.52))
-            .frame(width: size, height: size)
-            .offset(x: x, y: animateTube ? -46 : 0)
-            .scaleEffect(animateTube ? 1.15 : 0.7)
-            .animation(.easeIn(duration: duration).repeatForever(autoreverses: false).delay(delay), value: animateTube)
-            .allowsHitTesting(false)
     }
 
     #if os(macOS)
@@ -1308,15 +1135,15 @@ struct AgentTelemetryPopover: View {
             if selectable {
                 Image(systemName: "chevron.down")
                     .font(.caption2)
-                    .foregroundStyle(Theme.nexAgentAccent)
+                    .foregroundStyle(Theme.muted)
                     .rotationEffect(.degrees(expanded ? 180 : 0))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: expanded)
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
         .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
-        .background(active ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(active ? Theme.nexAgentAccent : Theme.nexAgentBorder))
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(active ? Theme.borderStrong : Theme.border, lineWidth: 1))
         .contentShape(Rectangle())
     }
 
@@ -1329,27 +1156,19 @@ struct AgentTelemetryPopover: View {
         let row = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(win.label)
-                    .font(Theme.font(11.5))
+                    .font(Theme.font(13))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(2)
                 Spacer(minLength: 8)
                 Text("剩余 " + win.remainingText)
-                    .font(Theme.font(11.5, weight: .medium).monospacedDigit())
+                    .font(Theme.font(13, weight: .medium).monospacedDigit())
                     .foregroundStyle(Theme.nexAgentInk)
                     .fixedSize()
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(expanded ? Theme.nexAgentBorderStrong : Theme.nexAgentInset)
-                    Capsule()
-                        .fill(quotaBarGradient(remaining: clamped))
-                        .frame(width: geo.size.width * CGFloat(clamped) / 100.0)
-                }
-            }
-            .frame(height: 6)
+            ContextUsageBar(fraction: clamped / 100, tint: quotaColor(remaining: clamped, normal: Theme.brand))
             if expanded, let resetsIn = win.resetsIn {
                 Text("\(resetsIn) 后重置")
-                    .font(Theme.font(11.5).monospacedDigit())
+                    .font(Theme.font(13).monospacedDigit())
                     .foregroundStyle(Theme.nexAgentMuted)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -1398,31 +1217,21 @@ struct AgentTelemetryPopover: View {
         }
     }
 
-    private func quotaBarGradient(remaining: Double) -> LinearGradient {
-        if remaining <= 5 {
-            return LinearGradient(colors: [Color(hex: 0xF87171), Color(hex: 0xDC2626)], startPoint: .leading, endPoint: .trailing)
-        }
-        if remaining <= 25 {
-            return LinearGradient(colors: [Color(hex: 0xF59E0B), Color(hex: 0xD97706)], startPoint: .leading, endPoint: .trailing)
-        }
-        return LinearGradient(colors: [Theme.nexAgentAccent, Theme.nexAgentAccent2], startPoint: .leading, endPoint: .trailing)
-    }
-
     private func metricRow(_ title: String, _ value: String) -> some View {
         HStack {
             Text(title).foregroundStyle(Theme.nexAgentMuted)
             Spacer(minLength: 8)
             Text(value)
-                .fontWeight(.medium)
                 .foregroundStyle(Theme.nexAgentInk)
                 .multilineTextAlignment(.trailing)
         }
-        .font(Theme.font(12).monospacedDigit())
+        .font(Theme.font(13).monospacedDigit())
+        .frame(minHeight: 28)
     }
 
     private func statusColor(_ tone: String) -> Color {
         switch tone {
-        case "exhaust": Theme.nexAgentDanger
+        case "exhaust", "error": Theme.nexAgentDanger
         case "tight": Theme.nexAgentWarn
         case "ok": Theme.nexAgentTPS
         default: Theme.nexAgentMuted

@@ -101,28 +101,23 @@ struct AgentDetailView: View {
         }
     }
 
-    /// A large avatar with a soft halo, the name and the status; the pin sits in the corner.
     private var header: some View {
         VStack(spacing: 4) {
             if let bot {
                 Button { sheet = .avatar } label: {
-                    if case .plush = workspace.appearance(of: bot) {
-                        workspace.avatar(of: bot, size: 144, animated: true)
-                    } else {
-                        workspace.avatar(of: bot, size: 96, animated: true)
-                    }
+                    workspace.avatar(of: bot, size: 96, animated: true)
                 }
                 .iosTonePress(.button)
                 .accessibilityLabel("更换 \(bot.name) 的头像")
             }
             Button { sheet = .identity } label: {
-                Text(bot?.name ?? "").font(Theme.font(20, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+                Text(bot?.name ?? "").font(Theme.font(16, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())
             }
             .iosTonePress(.button)
             .accessibilityLabel("修改 \(bot?.name ?? "") 的名称")
             HStack(spacing: 6) {
-                Circle().fill(heroDot).frame(width: 7, height: 7).overlay(Circle().stroke(heroDot.opacity(0.2), lineWidth: 3))
+                Circle().fill(heroDot).frame(width: 6, height: 6)
                 Text(heroState).font(.footnote).foregroundStyle(Theme.muted).lineLimit(1)
             }
             .accessibilityElement(children: .combine)

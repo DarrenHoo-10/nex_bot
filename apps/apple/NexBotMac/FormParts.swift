@@ -31,7 +31,7 @@ struct MBButton: View {
                     shape.strokeBorder(borderColor, lineWidth: 1)
                 }
             }
-            .opacity(enabled ? (hovering ? 0.92 : 1) : 0.45)
+            .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())
         }
         .plainActionFeedback()
@@ -41,15 +41,14 @@ struct MBButton: View {
 
     private var foreground: Color {
         switch kind {
-        case .primary, .brand: Theme.onInk
+        case .primary, .brand: Theme.primaryForeground
         case .secondary: Theme.foreground
-        case .danger: hovering ? .white : Theme.danger
+        case .danger: hovering ? Theme.onDanger : Theme.danger
         }
     }
     private var background: Color {
         switch kind {
-        case .primary: Theme.ink
-        case .brand: Theme.brand
+        case .primary, .brand: hovering ? Theme.primaryHover : Theme.primary
         case .secondary: hovering ? Theme.wash : Theme.card
         case .danger: hovering ? Theme.danger : Theme.card
         }

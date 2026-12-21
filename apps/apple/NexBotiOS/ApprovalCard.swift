@@ -107,12 +107,12 @@ struct ApprovalCard: View {
         let fg: Color = switch style {
         case .quiet: Theme.muted
         case .secondary: Theme.foreground
-        case .primary: Theme.onInk
+        case .primary: Theme.primaryForeground
         }
         let bg: Color = switch style {
         case .quiet: Color.clear
         case .secondary: Theme.secondary
-        case .primary: Theme.ink
+        case .primary: Theme.primary
         }
         return Button { run(action) } label: {
             ZStack {

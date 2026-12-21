@@ -176,7 +176,7 @@ private struct AccountLinkSheet: View {
     }
 
     private func primary(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Text(title).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
+        Button(action: action) { Text(title).frame(maxWidth: .infinity) }.primaryProminentButton()
     }
 
     private var number: String { phone.trimmingCharacters(in: .whitespacesAndNewlines) }
