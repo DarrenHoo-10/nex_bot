@@ -8,6 +8,7 @@ dist-native
 dist-companion
 dist-server
 dist-personal/
+dist-personal-headless/
 *.local
 .DS_Store
 *.tsbuildinfo
