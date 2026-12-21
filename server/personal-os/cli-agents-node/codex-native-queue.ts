@@ -63,11 +63,12 @@ export async function tryManagedCodexQueue(target: CodexQueueTarget & { version:
   const paths = target.platform === "win32" ? path.win32 : path.posix;
   if (!UUID.test(target.threadId) || !paths.isAbsolute(target.home) || !paths.isAbsolute(target.file) ||
     (target.platform === "win32" && !target.file.toLowerCase().endsWith(".exe"))) return unavailable("target");
-  const probe = queueOptions(target, 3_000);
+  const options = queueOptions(target, 3_000);
+  // A synchronous spawn failure must not leave the other probe outside Promise.all.
+  const probe = async (args: string[]) => (await execute(target.file, args, options)).stdout;
   let version: string, help: string;
   try {
-    const results = await Promise.all([execute(target.file, ["--version"], probe), execute(target.file, ["queue", "--help"], probe)]);
-    [version, help] = results.map((result) => result.stdout);
+    [version, help] = await Promise.all([probe(["--version"]), probe(["queue", "--help"])]);
   } catch { return unavailable("probe"); }
   // The session row can retain the version from the process that created the
   // thread. The installed executable is authoritative for this write. This
