@@ -130,6 +130,22 @@ export class CliStream {
     this.connect("reconnecting");
   }
 
+  /** Reopens the CLI WebSocket after an authoritative session token rotation (S2.34). */
+  reopenAfterAuthRefresh(): void {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.clearPing();
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+      try { socket.close(1000); } catch { /* already closed */ }
+    }
+    this.running = true;
+    this.attempt = 0;
+    this.connect("reconnecting");
+  }
+
   /** Called when the window returns to the foreground or regains connectivity:
    * skip any pending reconnect backoff immediately, or probe a quiet open socket. */
   checkAlive(): void {

@@ -20,6 +20,7 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 ### NexAgent · 随时接管电脑上的编程 Agent
 - **统一管理主流 CLI**：支持 **Claude Code、Codex、Antigravity CLI、ZCode**，按「电脑 → 项目 → 会话」整理，支持项目拖动排序、按时间浏览与全文搜索。
 - **随时新建与接管**：直接选择目录、运行工具、模型、推理强度、权限模式与 Git Worktree 发起新会话，或随时续接已停止的本机 CLI 与终端会话。
+- **从会话另开会话**：在 NexBot 或原生工具中用 `nex open codex --text "检查最近的改动"` 在本机当前项目开独立会话。跨设备先用 `nex devices` 查看同账号的电脑、ID 和可用工具，再用 `nex open codex --device "Mac Air" --cwd "~/Projects/app" --text "检查最近的改动"`。两端须在线，重名时用设备 ID。`--cwd` 是目标电脑的已有目录，`~/` 需加引号；`--file` 读取的是发起端文件。原生会话在项目目录用 `~/.nexbot/bin/nex`（PowerShell：`& "$HOME\.nexbot\bin\nex.cmd"`）代替 `nex`。独立会话不继承聊天记录、不自动回报，协作工人仍用 `nex start`。Bot 派发、`nex open` 和 `nex start` 新建的会话均以完全访问（`full`）启动，即使发起会话是只读或计划模式。
 - **独立审批与多 Agent 协作**：权限确认与多选提问以独立弹窗展示，支持长选项详情查看与收起对照上下文；内置 `nex` CLI 与多 Agent 协作编排，主会话下折叠展示协作工人与进度。
 - **媒体预览与用量洞察**：支持图片一键复制／上下张切换预览、本地大视频应用内流式播放、流式过程 Markdown 完整渲染，以及跨设备额度切换、TPS 分位分布与 Token 用量统计。
 
@@ -39,13 +40,13 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.102 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.102-preview.1/NexBot-0.9.102-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
-| Android 8.0+ · 0.2.101 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.102-preview.1/nexbot-0.2.101-debug.apk) | 可覆盖安装同签名的 0.2.100 |
-| Mac（Apple 芯片）· 0.2.93 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.102-preview.1/NexBot-0.2.93-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.93 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.102-preview.1/NexBot-0.2.93-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
-| 校验文件 | [0.9.102 SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.102-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对四端安装包 |
+| Windows x64 · 0.9.110 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.110-preview.1/NexBot-0.9.110-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录 |
+| Android 8.0+ · 0.2.108 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.110-preview.1/nexbot-0.2.108-debug.apk) | 可覆盖安装同签名的 0.2.107 / 0.2.106 |
+| Mac（Apple 芯片）· 0.2.100 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.110-preview.1/NexBot-0.2.100-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.100 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.110-preview.1/NexBot-0.2.100-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
+| 校验文件 | [SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.110-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-当前最新预览版：[0.9.102 发布说明（全量四端 · AI 下一步指令提示、大附件加密直传、被动翻译与跨端修复）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.102-preview.1)（Windows 安装包尚无发布者签名；Android 自行构建见 [Android 说明](android/README.md)）。
+当前最新预览版：[v0.9.110 全量四端发布说明（Codex 引导回执与消息队列修复、跨端会话列表状态对齐与暗黑设置优化）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.110-preview.1)（Windows 安装包尚无发布者签名；Android 自行构建见 [Android 说明](android/README.md)）。
 
 ### Windows
 1. 下载并运行 `NexBot-<版本>-x64-Client-Setup.exe`（从便携版迁移前先退出旧进程）。
@@ -60,7 +61,7 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 ### iPhone
 - **App Store（非中国大陆区）**：在商店搜索 **Nexbot** 或打开 [App Store 页面](https://apps.apple.com/app/id6842043105) 安装。
 - **TestFlight（中国大陆区与预览版）**：安装 Apple 官方 **TestFlight** 后打开 [NexBot TestFlight 邀请链接](https://testflight.apple.com/join/HZTgGRER)。
-- **侧载**：可使用发布页中的 [无签名 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.102-preview.1/NexBot-0.2.93-ios-unsigned.ipa) 自行重签安装。
+- **侧载**：可使用发布页中的 [无签名 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.110-preview.1/NexBot-0.2.100-ios-unsigned.ipa) 自行重签安装。
 
 ### Android
 1. 下载 `nexbot-<版本>-debug.apk`，在浏览器下载列表或文件管理器中打开并允许「安装未知应用」。

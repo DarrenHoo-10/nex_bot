@@ -2,7 +2,7 @@
 //
 // Pure planning plus a little disk access: find the CLI like a shell would,
 // ask it for its version, and build the argv/env/labels handed to
-// `terminal.run`. Nothing here runs the CLI except the 5 s `--version` probe.
+// `terminal.run`. Only bounded version and help probes run the CLI here.
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access, stat } from "node:fs/promises";
@@ -127,7 +127,7 @@ export async function resolveCli(engine: CliEngine, options: PlatformOptions & {
   const env = options.env ?? process.env;
   const pathValue = envValue(env, "PATH", platform) ?? "";
   const pathExt = isWindows(platform) ? (envValue(env, "PATHEXT", platform) ?? ".COM;.EXE;.BAT;.CMD") : "";
-  const home = platform === "darwin" ? (envValue(env, "HOME", platform) || os.homedir()) : "";
+  const home = platform === "darwin" || platform === "linux" ? (envValue(env, "HOME", platform) || os.homedir()) : "";
   const key = `${platform}\n${engine}\n${pathValue}\n${pathExt}\n${home}`;
   const useCache = options.cache !== false;
   if (useCache && resolveCache.has(key)) return resolveCache.get(key) ?? null;
@@ -144,6 +144,9 @@ export async function resolveCli(engine: CliEngine, options: PlatformOptions & {
   // the CLIs install into. They are tried after the PATH entries, never before.
   if (platform === "darwin") {
     for (const directory of macFallbackDirectories(home)) if (!directories.includes(directory)) directories.push(directory);
+  } else if (platform === "linux" && path.posix.isAbsolute(home)) {
+    // A running headless service won't inherit the installer's shell profile changes.
+    directories.push(path.posix.join(home, ".local", "bin"));
   }
   const strategy = launchStrategyFor(engine);
   if (isWindows(platform) && strategy) {
@@ -193,6 +196,10 @@ export async function codexHasNoDaemonFlag(file: string, options: PlatformOption
   return /(?:^|\s)--no-daemon(?:\s|$)/.test(help ?? "");
 }
 
+export function codexQueueHelp(file: string, options: PlatformOptions): Promise<string | null> {
+  return cliOutput(file, ["queue", "--help"], { ...options, timeoutMs: 3_000 });
+}
+
 function cliOutput(file: string, cliArgs: string[], options: PlatformOptions & { timeoutMs?: number }): Promise<string | null> {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
@@ -207,20 +214,15 @@ function cliOutput(file: string, cliArgs: string[], options: PlatformOptions & {
     args = ["/d", "/s", "/c", `""${file}" ${cliArgs.join(" ")}"`];
     verbatim = true;
   }
+  // WindowsApps may allow access() but throw EPERM before execFile can invoke its callback.
   return new Promise<string | null>((resolve) => {
     execFile(
       command,
       args,
-      { timeout, windowsHide: true, windowsVerbatimArguments: verbatim, env, maxBuffer: 64 * 1024, encoding: "utf8" },
-      (error, stdout) => {
-        if (error) {
-          resolve(null);
-          return;
-        }
-        resolve(String(stdout));
-      },
+      { timeout, windowsHide: true, windowsVerbatimArguments: verbatim, shell: false, env, maxBuffer: 64 * 1024, encoding: "utf8" },
+      (error, stdout) => resolve(error ? null : String(stdout)),
     );
-  });
+  }).catch(() => null);
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +405,7 @@ function launchFlags(engine: CliEngine, options: CliLaunchOptions): string[] {
 export function permissionFlags(engine: CliEngine, mode: CliLaunchOptions["permissions"]): string[] {
   const strategy = launchStrategyFor(engine);
   if (mode === undefined || !strategy?.permissionFlags) return [];
+  if (engine === "claude" && mode === "auto") mode = "ask";
   if (!cliPermissionModes(engine).includes(mode)) throw new LaunchError("invalid_argument", `${engine} has no permission mode ${JSON.stringify(mode)}`);
   return strategy.permissionFlags(mode);
 }
@@ -485,9 +488,20 @@ export async function validateCwd(cwd: string, options: PlatformOptions = {}): P
 }
 
 /** Labels stored on the herdr-core terminal so Agent mode can recognise its own
- * terminals after a restart (events.subscribe filters on `nexbot`). */
-export function terminalLabels(engine: CliEngine, nativeId: string): Record<string, string> {
-  return { nexbot: "1", "nexbot.engine": engine, "nexbot.native": nativeId };
+ * terminals after a restart (events.subscribe filters on `nexbot`).
+ * When `ownership` is supplied, embeds full scope & launch provenance labels (P0-01 / R04). */
+export function terminalLabels(
+  engine: CliEngine,
+  nativeId: string,
+  ownership?: { scopeKey?: string; launchId?: string },
+): Record<string, string> {
+  return {
+    nexbot: "1",
+    "nexbot.engine": engine,
+    "nexbot.native": nativeId,
+    ...(ownership?.scopeKey ? { "nexbot.scope": ownership.scopeKey } : {}),
+    ...(ownership?.launchId ? { "nexbot.launchId": ownership.launchId } : {}),
+  };
 }
 
 /** A readable, unique-enough terminal name. */
@@ -535,7 +549,18 @@ export interface PlannedLaunch {
 
 /** Everything `terminal.run` needs for one Agent mode terminal. */
 export async function planLaunch(
-  input: { engine: CliEngine; mode: LaunchMode; nativeId?: string; forkFrom?: string; key?: string; cwd: string; executable?: string; hooks?: HookLaunch } & CliLaunchOptions,
+  input: {
+    engine: CliEngine;
+    mode: LaunchMode;
+    nativeId?: string;
+    forkFrom?: string;
+    key?: string;
+    cwd: string;
+    executable?: string;
+    hooks?: HookLaunch;
+    scopeKey?: string;
+    launchId?: string;
+  } & CliLaunchOptions,
   options: PlatformOptions & { homedir?: string; wrapCmd?: boolean } = {},
 ): Promise<PlannedLaunch> {
   const cwd = await validateCwd(input.cwd, options);
@@ -584,6 +609,10 @@ export async function planLaunch(
       ...(hooks ? { NEXBOT_HOOK_NODE: hooks.node, NEXBOT_HOOK_PIPE: hooks.pipe, NEXBOT_HOOK_TOKEN: hooks.token } : {}),
     },
     name: terminalName(input.engine, input.key ?? input.nativeId ?? ""),
-    labels: terminalLabels(input.engine, nativeId),
+    labels: terminalLabels(
+      input.engine,
+      nativeId,
+      input.scopeKey || input.launchId ? { scopeKey: input.scopeKey, launchId: input.launchId } : undefined,
+    ),
   };
 }

@@ -226,6 +226,22 @@ it("requests Android native microphone permission before getUserMedia and surfac
   expect(ensureMicrophone).toHaveBeenCalledTimes(2);
   expect(getUserMedia).toHaveBeenCalledOnce();
   expect(allowed.listening).toHaveBeenCalledOnce();
+
+  // Subsequent holds reuse granted state without awaiting the bridge again, preserving user activation.
+  allowed.recording.cancel();
+  const second = f.hold();
+  await second.recording.start();
+  expect(ensureMicrophone).toHaveBeenCalledTimes(2);
+  expect(getUserMedia).toHaveBeenCalledTimes(2);
+  second.recording.cancel();
+
+  // If permission is later revoked, NotAllowedError clears the cache and re-checks via ensureMicrophone.
+  getUserMedia.mockRejectedValueOnce(new DOMException("", "NotAllowedError"));
+  ensureMicrophone.mockResolvedValueOnce("granted");
+  const recovered = f.hold();
+  await recovered.recording.start();
+  expect(ensureMicrophone).toHaveBeenCalledTimes(3);
+  expect(recovered.listening).toHaveBeenCalledOnce();
 });
 
 it("explains device errors without treating them as missing permission", async () => {

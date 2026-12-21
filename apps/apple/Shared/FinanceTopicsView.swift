@@ -127,6 +127,7 @@ struct FinanceTopicsView: View {
     @State private var selected: String?
     @State private var messages: [AgentMessage] = []
     @State private var messageSelection: Set<String>?
+    @State private var notesByTopic: [String: [CliNote]] = [:]
     @State private var hasOlder = false
     private var streaming: String { workspace.topicLiveReplies.map(\.text).joined(separator: "\n") }
     @StateObject private var dictation = DictationController()
@@ -184,8 +185,17 @@ struct FinanceTopicsView: View {
             set: { workspace.setTopicDraft($0, botID: botID, topicID: topicKey) }
         )
     }
+    private var notesKey: String { "\(botID)|\(selected ?? "")" }
+    private var activeNotes: [CliNote] { notesByTopic[notesKey] ?? [] }
+    private var notesBinding: Binding<[CliNote]> {
+        let key = notesKey
+        return Binding(
+            get: { notesByTopic[key] ?? [] },
+            set: { notesByTopic[key] = $0.isEmpty ? nil : $0 }
+        )
+    }
     private var canSend: Bool {
-        !dictating && !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        !dictating && !sending && (pending != nil || !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !activeNotes.isEmpty)
     }
 
     var body: some View {
@@ -288,10 +298,7 @@ struct FinanceTopicsView: View {
                         }
                     }
                     .modifier(ChatTextSelection(scope: selected ?? botID, selectingMessages: messageSelection != nil,
-                                                canQuote: !sending && pending == nil) { id, text in
-                        guard let message = messages.first(where: { $0.id == id }) else { return }
-                        let quote = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
-                        draft.wrappedValue = quote.prefix + draft.wrappedValue
+                                                canAnnotate: !sending && pending == nil, notes: notesBinding) {
                         composerFocused = true
                     })
                     .onChange(of: unreadTopicAnchor) { _, target in
@@ -372,8 +379,16 @@ struct FinanceTopicsView: View {
         .onChange(of: botID) {
             computerPreviewTarget = nil
         }
-        .onChange(of: workspace.state == nil) { _, isNil in
-            if isNil { computerPreviewTarget = nil }
+        .onChange(of: workspace.pendingGeneration ?? workspace.sync) { previous, next in
+            guard let previous else { return }
+            guard let next, next.canKeepWorkspace(after: previous) else {
+                generation += 1
+                messages = []; taskRows = []; topics = []; computerPreviewTarget = nil
+                return
+            }
+            if previous.privacyEpoch != next.privacyEpoch {
+                messages = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
+            }
         }
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
@@ -651,13 +666,18 @@ struct FinanceTopicsView: View {
                 .padding(.leading, message.isFromUser ? 0 : 34)
             }
             if message.isFromUser {
-                if !body.isEmpty {
-                    MarkdownText(source: body, hug: true)
+                let parsedAnn = CliTranscript.parseSentAnnotations(body)
+                let visibleBody = parsedAnn.annotations.isEmpty ? body : parsedAnn.text
+                if !visibleBody.isEmpty {
+                    MarkdownText(source: visibleBody, hug: true)
                         .environment(\.agentAnnotationMessageID, message.id)
                         .environment(\.chatInk, Theme.onUserBubble)
                         .environment(\.chatOnAccent, true)
                         .padding(.horizontal, 15).padding(.vertical, 9)
                         .background(Theme.userBubble, in: Bubble.user)
+                }
+                if !parsedAnn.annotations.isEmpty {
+                    ChatSentAnnotationsPill(annotations: parsedAnn.annotations)
                 }
                 if message.row.string("input_status") == "pending" && pending == nil {
                     Button("编辑待运行消息") {
@@ -773,7 +793,14 @@ struct FinanceTopicsView: View {
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !sending && pending == nil && workspace.connection == .connected) {
+            VStack(alignment: .leading, spacing: 4) {
+                if !activeNotes.isEmpty {
+                    ChatComposerNotesChip(notes: notesBinding, disabled: sending || pending != nil) {
+                        composerFocused = true
+                    }
+                    .padding(.horizontal, 4).padding(.top, 2)
+                }
+                DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !sending && pending == nil && workspace.connection == .connected) {
                 HStack(alignment: .bottom, spacing: 8) {
                     TextField(
                         current.map { "回复「\($0.displayTitle(in: activeExternalGroup))」…" } ?? "开始新话题…",
@@ -829,6 +856,7 @@ struct FinanceTopicsView: View {
                     .help(pending == nil ? "发送" : "重试原消息")
                     .accessibilityLabel(pending == nil ? "发送" : "重试原消息")
                 }
+            }
             }
             .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
             .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
@@ -894,7 +922,7 @@ struct FinanceTopicsView: View {
             let history = feed.messages
             let tasks = try await workspace.client.topicTasks(botID: botID, conversationID: id)
             guard epoch == generation, id == selected, workspace.connection == .connected,
-                  workspace.sync?.sameGeneration(as: feed.sync) == true, !Task.isCancelled else { return }
+                  workspace.pendingGeneration == nil, workspace.sync?.sameGeneration(as: feed.sync) == true, !Task.isCancelled else { return }
             if pendingTopicReadSeq == nil, unreadMessageAnchor == nil, let topic = topics.first(where: { $0.id == id }), topic.unread > 0 {
                 pendingTopicReadSeq = topic.readSeq
             }
@@ -917,16 +945,20 @@ struct FinanceTopicsView: View {
                 do { try await workspace.client.readTopic(botID: botID, conversationID: id, seq: seq) }
                 catch { if readSeq[id] == seq { readSeq[id] = previous }; throw error }
             }
-        } catch { if epoch == generation, id == selected { errorText = error.localizedDescription } }
+        } catch is CancellationError { return }
+        catch { if epoch == generation, id == selected { errorText = error.localizedDescription } }
     }
 
     private func send() async {
         guard !dictating, !sending, !workspace.isTopicSending(botID: botID), workspace.connection == .connected else { return }
         let targetTopicID = selected
+        let submittedNotesKey = "\(botID)|\(targetTopicID ?? "")"
         let submittedDraft = workspace.topicDraft(botID: botID, topicID: targetTopicID)
+        let submittedNotes = notesByTopic[submittedNotesKey] ?? []
         let targetEditID = workspace.editingTopicMessageID(botID: botID, topicID: targetTopicID)
+        let composed = CliNote.formatForSend(submittedNotes, body: submittedDraft)
         let input = workspace.pendingTopicInput(botID: botID, topicID: targetTopicID)
-            ?? TopicInput(botID: botID, text: submittedDraft, conversationID: targetTopicID, editingMessageID: targetEditID)
+            ?? TopicInput(botID: botID, text: composed, conversationID: targetTopicID, editingMessageID: targetEditID)
         workspace.setPendingTopicInput(input, botID: botID, topicID: targetTopicID)
         sending = true
         workspace.setTopicSending(true, botID: botID)
@@ -941,6 +973,14 @@ struct FinanceTopicsView: View {
             workspace.setEditingTopicMessageID(nil, botID: botID, topicID: targetTopicID)
             if workspace.topicDraft(botID: botID, topicID: targetTopicID) == submittedDraft {
                 workspace.setTopicDraft("", botID: botID, topicID: targetTopicID)
+            }
+            if !submittedNotes.isEmpty {
+                let sentIds = Set(submittedNotes.map(\.id))
+                notesByTopic[submittedNotesKey]?.removeAll { sentIds.contains($0.id) }
+                if notesByTopic[submittedNotesKey]?.isEmpty == true {
+                    notesByTopic.removeValue(forKey: submittedNotesKey)
+                }
+                for id in sentIds { AgentNoteAnchorCache.shared.remove(id) }
             }
             selected = result.conversationId; generation += 1
             await reload()
@@ -962,7 +1002,8 @@ struct FinanceTopicsView: View {
         guard let before = messages.first?.seq else { return }
         do {
             let feed = try await workspace.cachedTopicFeed(botID: botID, conversationID: id, before: before, at: messages.first?.row.int("created_at"))
-            guard selected == id, workspace.connection == .connected, workspace.sync?.sameGeneration(as: feed.sync) == true else { return }
+            guard selected == id, workspace.connection == .connected, workspace.pendingGeneration == nil,
+                  workspace.sync?.sameGeneration(as: feed.sync) == true else { return }
             hasOlder = feed.hasOlder ?? false
             let existing = Set(messages.map(\.id))
             messages = feed.messages.filter { !existing.contains($0.id) } + messages

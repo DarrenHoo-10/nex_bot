@@ -1,11 +1,14 @@
 import type { LibraryCover } from "../../shared/memory-library";
-import me from "../../apps/apple/Shared/BookCovers/nxb-library-me.jpg";
-import nex from "../../apps/apple/Shared/BookCovers/nxb-library-nex.jpg";
-import invest from "../../apps/apple/Shared/BookCovers/nxb-library-invest.jpg";
-import work from "../../apps/apple/Shared/BookCovers/nxb-library-work.jpg";
-import tech from "../../apps/apple/Shared/BookCovers/nxb-library-tech.jpg";
-import travel from "../../apps/apple/Shared/BookCovers/nxb-library-travel.jpg";
-import read from "../../apps/apple/Shared/BookCovers/nxb-library-read.jpg";
-import notes from "../../apps/apple/Shared/BookCovers/nxb-library-notes.jpg";
+import type { PlushId } from "../../shared/personal-appearance";
 
-export const libraryCovers: Record<LibraryCover, string> = { me, nex, invest, work, tech, travel, read, notes };
+// Existing cover IDs remain stable, including books created on an older Core.
+export const libraryCovers = {
+  nex:    { companion: "blue",    binding: "#355bc7", ribbon: "#ff8252" },
+  tech:   { companion: "iris",    binding: "#7544b9", ribbon: "#efa634" },
+  work:   { companion: "green",   binding: "#167755", ribbon: "#ff9260" },
+  invest: { companion: "green",   binding: "#175e56", ribbon: "#d99a2a" },
+  read:   { companion: "petal",   binding: "#b8435a", ribbon: "#d6365d" },
+  travel: { companion: "apricot", binding: "#b76422", ribbon: "#289b88" },
+  me:     { companion: "apricot", binding: "#bc622b", ribbon: "#ed6751" },
+  notes:  { companion: "slate",   binding: "#354967", ribbon: "#6098fc" },
+} satisfies Record<LibraryCover, { companion: PlushId; binding: string; ribbon: string }>;

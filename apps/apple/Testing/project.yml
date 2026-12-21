@@ -113,6 +113,7 @@ targetTemplates:
       - path: AvatarRenderingTests.swift
       - path: RoutineRenderingTests.swift
       - path: AgentRenderingTests.swift
+      - path: MarkdownTableLayoutTests.swift
     dependencies:
       - package: NexClientKit
       - package: NexMarkdown
@@ -159,6 +160,7 @@ targets:
     templates: [tests]
     platform: iOS
     sources:
+      - path: ../Activity/NexActivityAttributes.swift
       - path: ComputerPreviewRenderingTests.swift
     dependencies:
       - target: RenderiOS

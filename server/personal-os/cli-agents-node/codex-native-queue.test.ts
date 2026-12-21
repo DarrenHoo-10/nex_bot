@@ -10,6 +10,19 @@ function commands(queued: () => string, version = "codex-cli 0.172.0", usage = h
 }
 
 describe("Codex native queue for an owned terminal", () => {
+  it("observes a rejected version probe even when spawning queue help throws synchronously", async () => {
+    const guard = vi.fn(async () => 3000), onFallback = vi.fn();
+    const run = vi.fn((_file: string, args: string[]) => {
+      const denied = Object.assign(new Error("spawn EPERM"), { code: "EPERM" });
+      if (args[0] === "--version") return Promise.reject(denied);
+      throw denied;
+    });
+    expect(await tryManagedCodexQueue({ ...target, onFallback }, guard, run)).toBe(false);
+    expect(onFallback).toHaveBeenCalledWith("probe");
+    expect(guard).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it("enqueues once for the exact owner without opening a turn, invoking a shell or touching its composer", async () => {
     const run = commands(() => ack), guard = vi.fn(async () => 5500);
     expect(await tryManagedCodexQueue(target, guard, run)).toBe(true);
@@ -46,6 +59,11 @@ describe("Codex native queue for an owned terminal", () => {
     const run = commands(() => ack, "codex-cli 0.179.0-alpha.5.1");
     expect(await tryManagedCodexQueue({ ...target, version: "0.179.0-alpha.5.1" }, async () => 3000, run)).toBe(true);
     expect(run.mock.calls.filter(([, args]) => args.includes("--thread"))).toHaveLength(1);
+  });
+
+  it("trusts the installed queue-capable Codex when the session recorded an older version", async () => {
+    const run = commands(() => ack, "codex-cli 0.177.3");
+    expect(await tryManagedCodexQueue({ ...target, version: "0.162.1" }, async () => 3000, run)).toBe(true);
   });
 
   it.each(["lost reply", "wrong thread", "missing receipt"])('never retries or falls through after a possible write: %s', async (failure) => {

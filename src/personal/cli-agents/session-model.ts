@@ -21,6 +21,24 @@ export function sessionTone(session: Pick<CliSessionView, "state" | "online">): 
   return session.online ? session.state : "offline";
 }
 
+/** Child sessions belong to their parent conversation and stay out of top-level directories. */
+export function isChildSession(
+  session: Pick<CliSessionView, "key" | "forkOf" | "sideOf">,
+  meta?: { kind?: string; parent?: string | null; parentId?: string | null },
+  childKeys?: ReadonlySet<CliSessionKey>,
+): boolean {
+  return Boolean(
+    session.forkOf ||
+    session.sideOf ||
+    meta?.parent ||
+    meta?.parentId ||
+    meta?.kind === "fork" ||
+    meta?.kind === "side" ||
+    meta?.kind === "worker" ||
+    childKeys?.has(session.key),
+  );
+}
+
 export function folderLabel(cwd: string): string {
   const parts = cwd.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || cwd || "未知目录";
@@ -197,20 +215,25 @@ export function orderSessions<T extends SortableCliSession>(rows: readonly T[], 
   return [...rows].sort((a, b) => compareSessionsByOrder(withOrder(a), withOrder(b)));
 }
 
-/** Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+/** Compare two sessions by fixed order (user sortOrder ?? createdAt desc, then createdAt desc,
+ * then UTF-16 code-unit order on `key`). Never falls back to mutable `lastActivityAt`. */
+export function compareFixedSessionOrder(
+  a: SortableCliSession,
+  b: SortableCliSession,
+  overrides?: ReadonlyMap<CliSessionKey, number>,
+): number {
+  const scoreA = overrides?.get(a.key) ?? a.sortOrder ?? a.createdAt ?? 0;
+  const scoreB = overrides?.get(b.key) ?? b.sortOrder ?? b.createdAt ?? 0;
+  if (scoreB !== scoreA) return scoreB - scoreA;
+  const createdDiff = (b.createdAt ?? 0) - (a.createdAt ?? 0);
+  if (createdDiff !== 0) return createdDiff;
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+/** Fixed sibling order for Recent view children and live pinned roots: never falls back to mutable `lastActivityAt`,
  * and breaks ties by cross-platform UTF-16 code-unit order on `key`. */
 export function orderRecentChildren<T extends SortableCliSession>(rows: readonly T[], overrides?: ReadonlyMap<CliSessionKey, number>): T[] {
-  const scoreOf = (row: T): number => {
-    const ov = overrides?.get(row.key);
-    return ov ?? row.sortOrder ?? row.createdAt ?? 0;
-  };
-  return [...rows].sort((a, b) => {
-    const scoreDiff = scoreOf(b) - scoreOf(a);
-    if (scoreDiff !== 0) return scoreDiff;
-    const createdDiff = (b.createdAt ?? 0) - (a.createdAt ?? 0);
-    if (createdDiff !== 0) return createdDiff;
-    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
-  });
+  return [...rows].sort((a, b) => compareFixedSessionOrder(a, b, overrides));
 }
 
 /** Projects whose sessions are hidden from the list per device; the device-level

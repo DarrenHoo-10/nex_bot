@@ -109,4 +109,38 @@ describe('NexAgent decisions', () => {
     await memory.flush();
     expect(revision()).toBe(before);
   });
+
+  it('supersedes a project memory when the extraction model marks a newer user decision as a correction', async () => {
+    const { app, chat, bot } = await fixture();
+    const old = await app.runtime.memory.unified.create({
+      scope: 'project',
+      projectKey: 'nex_bot',
+      kind: 'decision',
+      title: '进行中颜色',
+      content: '进行中状态使用亮绿色。',
+    });
+    chat.setOverride((body) => {
+      const instruction = String((body.messages as Array<{ role: string; content: string }>).find((message) => message.role === 'system')?.content ?? '');
+      if (!instruction.includes('从编码会话的轮次里提取')) return undefined;
+      const input = JSON.parse(String((body.messages as Array<{ role: string; content: string }>).at(-1)?.content ?? '{}')) as { turns?: Array<{ ref: string }> };
+      return {
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ items: [{
+          ref: input.turns?.[0]?.ref,
+          statement: '进行中状态使用黄色。',
+          action: 'replace',
+          replaces: [old.item.id],
+        }] }) } }],
+        usage: { prompt_tokens: 400, completion_tokens: 80, prompt_tokens_details: { cached_tokens: 0 } },
+      };
+    });
+    enable(app, bot);
+    session(app, 'replace-session', 'D:/ProgrammingProjects/nex_bot', '纠正记忆', ['进行中状态使用黄色。']);
+    const start = Date.now() + 1000;
+    const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
+    expect(await nexagent.process(undefined, start + NEXAGENT_INTERVAL_MS)).toBe(1);
+    expect(app.runtime.memory.unified.get(old.item.id).status).toBe('superseded');
+    const active = app.runtime.memory.unified.list({ projectKey: 'nex_bot', projectOnly: true, status: 'active' });
+    expect(active.map((item) => item.content)).toContain('进行中状态使用黄色。');
+    expect(String(app.store.get('SELECT content FROM memory_content WHERE document_id=?', nexagentDocument('nex_bot'))?.content ?? '')).not.toContain('亮绿色');
+  }, 60000);
 });

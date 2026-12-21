@@ -70,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -163,8 +164,8 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
             workspace.web.evaluateJavascript("window.dispatchEvent(new Event('nex-android-back'))", null)
         }
     }
-    LaunchedEffect(state.selectedBotId) {
-        state.selectedBotId?.let { workspace.selectBot(it) }
+    LaunchedEffect(state.pendingNavigation) {
+        state.pendingNavigation?.let { workspace.navigate(it) }
     }
     DisposableEffect(workspace, lifecycle) {
         val unregisterWorkspace = repository.registerActiveWorkspace(workspace::teardownForCleanup)
@@ -198,6 +199,14 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     // Use imeAnimationTarget instead of per-frame animated ime insets: resizing a Chromium WebView
     // on every frame of the keyboard slide animation causes severe layout lag and visual jitter.
     val steadyInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime).union(WindowInsets.imeAnimationTarget)
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var wasImeVisible by remember(workspace) { mutableStateOf(false) }
+    LaunchedEffect(imeVisible, renderFailed, workspace) {
+        if (wasImeVisible && !imeVisible && !renderFailed) {
+            workspace.blurFocusedInputOnImeHide()
+        }
+        wasImeVisible = imeVisible
+    }
     if (renderFailed) {
         NexTheme(darkTheme = workspace.darkTheme) {
             Column(
@@ -280,11 +289,12 @@ internal class AndroidWorkspace(
     })
     private var active = true
     @Volatile private var closed = false
-    private var pendingBot: String? = null
     private var loaded = false
+    private var pageReady = false
     @Volatile private var pageNeedsPort = true
     @Volatile private var pageGeneration = 0L
     @Volatile private var bridgePort: WebMessagePort? = null
+    private var recoveryPort: WebMessagePort? = null
     private var reattachJob: Job? = null
     private var reattachAttempts = 0
     private data class OutboundFrame(val kind: String, val id: String, val type: String, val data: String, val estimatedBytes: Int)
@@ -311,6 +321,7 @@ internal class AndroidWorkspace(
     private var microphoneRequest: PermissionRequest? = null
     private var pendingGrantedMicrophone = false
     private var microphonePromptInFlight = false
+    private var microphonePromptRecoveryJob: Job? = null
     private var microphoneRationaleBefore = false
     private val microphoneActions = mutableListOf<PendingAction>()
     var pickFiles: () -> Unit = {}
@@ -511,6 +522,7 @@ internal class AndroidWorkspace(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (isEligibleWorkspaceUrl(url, origin)) {
                     loaded = false
+                    pageReady = false
                     pageNeedsPort = true
                     cancelBridgeReattach(resetAttempts = true)
                     val (_, previousPort, flushJob) = resetBridgeFrames(advanceGeneration = true)
@@ -524,9 +536,7 @@ internal class AndroidWorkspace(
                 // Ignore duplicate onPageFinished callbacks for the same loaded document.
                 if (!pageNeedsPort && bridgePort != null) return
                 loaded = true
-                if (attachBridgePort(view, resetAttempts = true)) {
-                    pendingBot?.let { selectBot(it) }
-                } else if (active) {
+                if (!attachBridgePort(view, resetAttempts = true) && active) {
                     scheduleBridgeReattach()
                 }
             }
@@ -596,6 +606,8 @@ internal class AndroidWorkspace(
     }
 
     private fun clearPageSessionState() {
+        runCatching { recoveryPort?.close() }
+        recoveryPort = null
         val jobsToCancel = synchronized(streamLock) {
             subscriptions.clear()
             streams.values.toList().also { streams.clear() }
@@ -603,6 +615,7 @@ internal class AndroidWorkspace(
         jobsToCancel.forEach { it.cancel() }
         explicitExitRequested = false
         confirmedInvalidatedGeneration = null
+        pageReady = false
         microphoneActions.clear()
         discardFileChooser()
         discardSave()
@@ -653,11 +666,22 @@ internal class AndroidWorkspace(
                 } catch (_: Exception) { /* Ignore malformed bridge messages. */ }
             }
         })
+        var recoveryPeer: WebMessagePort? = null
         try {
-            view.postWebMessage(WebMessage("nex-workspace-port", arrayOf(channel[1])), Uri.parse(origin))
+            // The page may observe a broken data port before the native side does.
+            val recovery = view.createWebMessageChannel()
+            recoveryPort = recovery[0]
+            recoveryPeer = recovery[1]
+            recovery[0].setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+                override fun onMessage(port: WebMessagePort, message: WebMessage) {
+                    if (port === recoveryPort && message.data == "reattach") handleBrokenPort(generation, hostPort)
+                }
+            })
+            view.postWebMessage(WebMessage("nex-workspace-port", arrayOf(channel[1], recovery[1])), Uri.parse(origin))
         } catch (failure: Exception) {
             Log.w(WORKSPACE_LOG_TAG, "Failed to transfer workspace message port (gen=$generation)", failure)
             runCatching { channel[1].close() }
+            runCatching { recoveryPeer?.close() }
             handleBrokenPort(generation, hostPort, scheduleRecovery = false)
             return false
         }
@@ -668,14 +692,7 @@ internal class AndroidWorkspace(
         if (closed || !active || !loaded || bridgePort != null) return
         if (reattachJob?.isActive == true) return
         val expectedGeneration = pageGeneration
-        val attempt = reattachAttempts + 1
-        if (attempt > BRIDGE_REATTACH_MAX_ATTEMPTS) {
-            Log.w(WORKSPACE_LOG_TAG, "Workspace bridge reattach exhausted ($BRIDGE_REATTACH_MAX_ATTEMPTS attempts); reloading page")
-            reattachAttempts = 0
-            pageNeedsPort = true
-            runCatching { web.reload() }
-            return
-        }
+        val attempt = (reattachAttempts + 1).coerceAtMost(BRIDGE_REATTACH_BACKOFF_STEPS)
         reattachAttempts = attempt
         val backoffMs = BRIDGE_REATTACH_BASE_DELAY_MS shl (attempt - 1)
         reattachJob = scope.launch {
@@ -1169,7 +1186,41 @@ internal class AndroidWorkspace(
                         val activity = context as? ComponentActivity ?: error("请在手机上设置")
                         (activity.application as com.nexorai.nexbot.NexBotApp).phoneAccess.configure(activity)
                     }
-                    "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
+                    "ready" -> {
+                        pageReady = true
+                        repository.state.value.pendingNavigation?.let { navigate(it) }
+                    }
+                    "activeView" -> {
+                        val data = JSONObject(value)
+                        val target = when (data.optString("kind")) {
+                            "bot" -> data.optString("id").takeIf { it.isNotBlank() }?.let { Repository.NotificationTarget.Bot(it) }
+                            "cli" -> data.optString("key").takeIf { CLI_SESSION_KEY_PATTERN.matches(it) }
+                                ?.let { Repository.NotificationTarget.CliSession(it) }
+                            else -> null
+                        }
+                        repository.setActiveNotificationTarget(target)
+                    }
+                    "cliNotifyPreference" -> {
+                        require(value == "0" || value == "1") { "无效的通知设置" }
+                        repository.setCliNotificationsEnabled(value == "1")
+                    }
+                    "notificationState" -> {
+                        val result = JSONObject()
+                            .put("enabled", repository.cliNotificationsEnabled.value)
+                            .put("permission", repository.areSystemNotificationsEnabled())
+                            .put("explicit", repository.isNotificationPreferenceExplicit())
+                        reply(generation, id, JSONObject().put("value", result), port)
+                        return@launch
+                    }
+                    "openNotificationSettings" -> {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        val opened = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                            || openAppPermissionSettings()
+                        check(opened) { "无法打开系统通知设置" }
+                    }
                     "coreOrigin" -> { reply(generation, id, JSONObject().put("value", coreOrigin), port); return@launch }
                     "ensureMicrophone" -> { ensureMicrophone(generation, port, id); return@launch }
                     "updateState" -> { reply(generation, id, JSONObject().put("value", updater.state), port); return@launch }
@@ -1444,9 +1495,13 @@ internal class AndroidWorkspace(
                                 val nextAssetGeneration = Triple(frame.coreId, frame.bootId, frame.privacyEpoch)
                                 if (frame.reset || (assetGeneration != null && assetGeneration != nextAssetGeneration)) transport.clearAssets()
                                 assetGeneration = nextAssetGeneration
-                                event(generation, id, "change", JSONObject().put("cursor", frame.cursor).put("privacyEpoch", frame.privacyEpoch)
+                                val change = JSONObject().put("cursor", frame.cursor).put("privacyEpoch", frame.privacyEpoch)
                                     .put("coreId", frame.coreId).put("bootId", frame.bootId).put("reset", frame.reset)
-                                    .put("revision", frame.revision ?: JSONObject.NULL).toString())
+                                    .put("revision", frame.revision ?: JSONObject.NULL)
+                                frame.callRetention?.let { batch ->
+                                    change.put("callRetention", JSONObject().put("since", batch.since).put("tasks", JSONArray(batch.tasks)))
+                                }
+                                event(generation, id, "change", change.toString())
                             }
                             LiveFrame.Revoked -> {
                                 revoked = true
@@ -1497,9 +1552,23 @@ internal class AndroidWorkspace(
         }
         if (started) job.start() else job.cancel()
     }
-    fun selectBot(id: String) {
-        pendingBot = id
-        if (loaded) web.evaluateJavascript("window.dispatchEvent(new CustomEvent('nex-android-agent',{detail:${JSONObject.quote(id)}}))", null)
+    fun navigate(request: Repository.NavigationRequest) {
+        if (!active || !pageReady || !loaded || closed) return
+        if (!repository.isSameSession(sessionId, storageEpoch) ||
+            repository.state.value.pendingNavigation?.nonce != request.nonce) return
+        val eventName = when (request.target) {
+            is Repository.NotificationTarget.Bot -> "nex-android-agent"
+            is Repository.NotificationTarget.CliSession -> "nex-android-cli-session"
+        }
+        val detail = when (request.target) {
+            is Repository.NotificationTarget.Bot -> request.target.botId
+            is Repository.NotificationTarget.CliSession -> request.target.sessionKey
+        }
+        repository.consumeNavigation(request.nonce)
+        web.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('$eventName',{detail:${JSONObject.quote(detail)}}))",
+            null,
+        )
     }
     // The page hears about each ended socket before it is paused, then reconnects on resume ('online' skips its backoff).
     private fun eligibleMicrophoneRequest(request: PermissionRequest): Boolean =
@@ -1533,6 +1602,8 @@ internal class AndroidWorkspace(
     }
 
     fun microphonePermissionResult(granted: Boolean) {
+        microphonePromptRecoveryJob?.cancel()
+        microphonePromptRecoveryJob = null
         microphonePromptInFlight = false
         val allowed = granted || context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val actions = microphoneActions.toList()
@@ -1571,9 +1642,22 @@ internal class AndroidWorkspace(
         pendingGrantedMicrophone = false
     }
 
+    /** Android WebView keeps document.activeElement focused after the soft keyboard closes;
+     * blur regular inputs on IME hide so idle touch-to-dictate on the empty field arms again. */
+    fun blurFocusedInputOnImeHide() {
+        if (closed || !active || !loaded || webDestroyed) return
+        web.evaluateJavascript(
+            "(function(){var el=document.activeElement;if(el&&(el.tagName==='TEXTAREA'||el.tagName==='INPUT')&&!el.closest('.dictation-backdrop')&&typeof el.blur==='function'){el.blur();}})()",
+            null,
+        )
+    }
+
     fun pause() {
         active = false
+        repository.setActiveNotificationTarget(null)
         cancelBridgeReattach(resetAttempts = false)
+        microphonePromptRecoveryJob?.cancel()
+        microphonePromptRecoveryJob = null
         if (!microphonePromptInFlight) discardMicrophoneRequest()
         pauseStreamsForRefresh()
         synchronized(frameLock) { deferFrameFlush = true }
@@ -1581,6 +1665,9 @@ internal class AndroidWorkspace(
             cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true)
         } finally {
             flushFramesOnPause()
+        }
+        if (!closed && loaded && !webDestroyed) {
+            runCatching { web.evaluateJavascript("window.dispatchEvent(new Event('nex-android-pause'))", null) }
         }
         web.onPause(); web.pauseTimers()
     }
@@ -1595,8 +1682,19 @@ internal class AndroidWorkspace(
                 if (eligibleMicrophoneRequest(request)) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                 else request.deny()
             }
-        } else if (microphonePromptInFlight && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            microphonePermissionResult(true)
+        } else if (microphonePromptInFlight) {
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                microphonePermissionResult(true)
+            } else if (microphonePromptRecoveryJob?.isActive != true) {
+                // If the system permission sheet was dismissed without invoking ActivityResult,
+                // unblock pending ensureMicrophone() calls shortly after returning to foreground.
+                microphonePromptRecoveryJob = scope.launch {
+                    delay(600L)
+                    if (!closed && active && microphonePromptInFlight) {
+                        microphonePermissionResult(false)
+                    }
+                }
+            }
         }
         if (!closed && loaded && bridgePort == null) {
             scheduleBridgeReattach()
@@ -1606,12 +1704,18 @@ internal class AndroidWorkspace(
             ids.forEach { startStream(generation, it) }
         }
         web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null)
+        if (pageReady) {
+            repository.state.value.pendingNavigation?.let { navigate(it) }
+        }
     }
     fun close() {
+        repository.setActiveNotificationTarget(null)
         cancelBridgeReattach(resetAttempts = true)
         val (_, previousPort, previousFlushJob) = resetBridgeFrames(advanceGeneration = true, markClosed = true, newPort = null)
         previousFlushJob?.cancel()
         clearPageSessionState()
+        microphonePromptRecoveryJob?.cancel()
+        microphonePromptRecoveryJob = null
         microphonePromptInFlight = false
         discardMicrophoneRequest()
         setContentProtection(false)
@@ -1636,14 +1740,14 @@ internal class AndroidWorkspace(
 }
 
 private const val WORKSPACE_LOG_TAG = "NexBotWorkspace"
-private const val BRIDGE_REATTACH_MAX_ATTEMPTS = 3
+private const val BRIDGE_REATTACH_BACKOFF_STEPS = 6
 private const val BRIDGE_REATTACH_BASE_DELAY_MS = 100L
 private const val FRAME_BATCH_MAX_COUNT = 64
 private const val FRAME_BATCH_MAX_BYTES = 128 * 1024
 private const val FRAME_BATCH_WINDOW_MS = 8L
 private const val CLI_RELAY_MAX_ID = 40
 private val CLI_STREAM_METHODS = setOf("streamOpen", "dictationOpen", "streamText", "streamBinary", "streamClose")
-
+internal val CLI_SESSION_KEY_PATTERN = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:(claude|codex|zcode|agy):[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$")
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()
 private val WORKSPACE_DARK_BG: Int = 0xFF161616.toInt()
 private const val THEME_BOOT_CSP_HASH = "'sha256-sqmx+b1AW17cx2Gmam7NxvAI0F9Aj8v1ZQQXHuQXtPY='"

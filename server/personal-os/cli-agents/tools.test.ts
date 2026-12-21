@@ -25,7 +25,7 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const OWNER = "synthetic-cli-tools-owner";
-const CAP = { version: 1, engines: ["claude", "codex"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+const CAP = { version: 1, engines: ["claude", "codex"], features: ["permissions"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
 const KEY = "dev-1:claude:s1";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -283,8 +283,8 @@ describe("a background job driving a session", () => {
     f.fake.scripts.push(f.tool("start", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "C:/work/other" }), f.say("已启动"));
     f.app.jobs.start({ botId: f.bot, title: "开新会话", prompt: "开一个新会话", sourceKey: "cli-job-start" });
     await until(() => f.call("start")?.status === "succeeded", "start done");
-    expect(f.ops().find((op) => op.op === "start")?.args).toMatchObject({ engine: "claude", cwd: "C:/work/other" });
-    expect(f.result("start")).toEqual({ started: true, key: `${f.deviceId}:claude:fresh` });
+    expect(f.ops().find((op) => op.op === "start")?.args).toMatchObject({ engine: "claude", cwd: "C:/work/other", permissions: "full" });
+    expect(f.result("start")).toEqual({ started: true, key: `${f.deviceId}:claude:fresh`, deviceId: f.deviceId, engine: "claude" });
     expect(f.app.store.get("SELECT entity_id FROM audit_records WHERE action='cli.start'")?.entity_id).toBe(f.deviceId);
   }, 60_000);
 
@@ -315,7 +315,7 @@ describe("a background job driving a session", () => {
   }, 60_000);
 
   it("starts a worktree session with explicit/default branch, checks gitBranch capability, and dedups retries by call id", async () => {
-    const f = await ready([], {}, { features: ["gitBranch"] });
+    const f = await ready([], {}, { features: ["permissions", "gitBranch"] });
 
     f.fake.scripts.push(
       f.tool("wt-explicit", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true, branch: "feat/isolated", baseBranch: "release" }),
@@ -328,11 +328,11 @@ describe("a background job driving a session", () => {
     const startOps = f.ops().filter((op) => op.op === "start");
     expect(startOps).toHaveLength(2);
     expect(startOps[0].args).toMatchObject({
-      engine: "claude", cwd: "/work/repo",
+      engine: "claude", cwd: "/work/repo", permissions: "full",
       worktree: { branch: "feat/isolated", baseBranch: "release", requestId: expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/) },
     });
     expect(f.result("wt-explicit")).toEqual({
-      started: true, key: `${f.deviceId}:claude:wt-1`,
+      started: true, key: `${f.deviceId}:claude:wt-1`, deviceId: f.deviceId, engine: "claude",
       cwd: "/work/.nexbot-worktrees/repo/feat-isolated", branch: "feat/isolated",
     });
     expect(f.app.store.get("SELECT 1 FROM bot_cli_sessions")).toBeUndefined();
@@ -340,8 +340,9 @@ describe("a background job driving a session", () => {
     const defaultBranch = String(startOps[1].args.worktree.branch);
     expect(defaultBranch).toMatch(/^bot\/fix-parser-[0-9a-f]{6}$/);
     expect(startOps[1].args.worktree.requestId).toMatch(/^[A-Za-z0-9-]{8,64}$/);
+    expect(startOps[1].args.permissions).toBe("full");
     expect(f.result("wt-default")).toEqual({
-      started: true, key: `${f.deviceId}:claude:wt-2`,
+      started: true, key: `${f.deviceId}:claude:wt-2`, deviceId: f.deviceId, engine: "claude",
       cwd: `/work/.nexbot-worktrees/repo/${defaultBranch.replace(/[^a-zA-Z0-9._-]/g, "-")}`, branch: defaultBranch,
     });
 
@@ -606,7 +607,20 @@ describe("the main chat", () => {
     expect(sentDedup).not.toContain("来源通道：");
   }, 60_000);
 
-  it("defaults Bot cli.start (direct and worktree, including agy) to full permissions when supported", async () => {
+  it("refuses Bot launches rather than letting an older executor choose its own permissions", async () => {
+    const f = await ready([], {}, { features: [] });
+    const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks);
+    for (const worktree of [false, true]) {
+      const result = await exec(
+        { id: `call-old-${worktree}`, bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+        { deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree },
+      );
+      expect(result).toMatchObject({ code: "invalid", error: "电脑端版本过旧，升级后可用" });
+    }
+    expect(f.ops().filter((op) => op.op === "start")).toHaveLength(0);
+  }, 60_000);
+
+  it("starts Bot cli.start (direct and worktree, including agy) with full permissions", async () => {
     const f = await ready([], {}, { engines: ["claude", "codex", "agy"], features: ["permissions", "gitBranch"] });
     const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks);
 

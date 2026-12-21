@@ -67,6 +67,7 @@ if [ "${RENDER_ONLY:-false}" = true ]; then exit 0; fi
 MAC_APP="$MAC_DD/Build/Products/Release/NexBot.app"
 test -x "$MAC_APP/Contents/Resources/Executor/node"
 codesign --verify --deep --strict "$MAC_APP"
+python3 Executor/runtime-manifest.py verify "$MAC_APP/Contents/Resources/Executor"
 # Start from empty staging folders, so files from an earlier run never end up in these packages.
 rm -rf build/dmg build/ipa
 mkdir -p build/dmg build/ipa/Payload

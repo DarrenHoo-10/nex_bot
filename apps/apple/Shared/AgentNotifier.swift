@@ -5,6 +5,7 @@ import NexClientKit
 import AppKit
 #else
 import UIKit
+import CryptoKit
 #endif
 
 /// Local notifications and iOS push taps share the same NexAgent and Bot deep links.
@@ -19,15 +20,135 @@ final class AgentNotifier: NSObject, CliNotifying {
     var activeBotID: (@MainActor () -> String?)?
 
     #if os(iOS)
+    private enum ActivityTarget {
+        case cli(String)
+        case bot(String)
+    }
     weak var connectedWorkspace: WorkspaceStore?
     var remoteRegistered = false
+    /// Returns the loaded notification preference for the connected workspace, if available.
+    var currentNotificationPreference: (@MainActor () -> MobileNotificationPreference?)?
     private var sessionID: String?
+    private var lastSound: [String: Date] = [:]
+    private var activityLink: (scope: String, target: ActivityTarget)?
+    private var visibleCliSessions: [UUID: (workspaceID: ObjectIdentifier, keys: Set<CliSessionKey>)] = [:]
+
+    func setVisibleCliSession(id: UUID, workspace: WorkspaceStore, keys: Set<CliSessionKey>) {
+        if keys.isEmpty {
+            visibleCliSessions.removeValue(forKey: id)
+        } else {
+            visibleCliSessions[id] = (ObjectIdentifier(workspace), keys)
+        }
+    }
+
+    func isViewingCliSession(_ key: CliSessionKey) -> Bool {
+        guard let connectedWorkspace else { return false }
+        let activeWorkspaceID = ObjectIdentifier(connectedWorkspace)
+        return visibleCliSessions.values.contains { $0.workspaceID == activeWorkspaceID && $0.keys.contains(key) }
+    }
+
+    func shouldSuppressCliNotification(for key: CliSessionKey) -> Bool {
+        Self.foreground && isViewingCliSession(key)
+    }
+
+    func foregroundPresentationOptions(
+        session: String?,
+        cliKey: String?,
+        botID: String?,
+        kind: String?,
+        interruptionLevel: MobileNotificationInterruptionLevel = .active,
+        hasSound: Bool
+    ) -> UNNotificationPresentationOptions {
+        let decision = MobileForegroundNotificationPolicy.decide(
+            activeSessionID: sessionID,
+            payloadSessionID: session,
+            cliSessionKey: cliKey,
+            botID: botID,
+            botKind: kind,
+            interruptionLevel: interruptionLevel,
+            hasSound: hasSound,
+            isViewingCliSession: { self.isViewingCliSession($0) },
+            activeBotID: activeBotID?(),
+            preference: currentNotificationPreference?()
+        )
+        switch decision {
+        case .suppress:
+            return []
+        case .present(let banner, let list, let sound):
+            var options: UNNotificationPresentationOptions = []
+            if banner { options.insert(.banner) }
+            if list { options.insert(.list) }
+            if sound { options.insert(.sound) }
+            return options
+        }
+    }
+
+    static func activityScope(_ session: String) -> String {
+        SHA256.hash(data: Data(session.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func openActivity(_ url: URL) {
+        guard url.scheme == "nexbot-activity", url.host == "open",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let scope = items.first(where: { $0.name == "scope" })?.value, scope.count == 64 else { return }
+        let kind = items.first(where: { $0.name == "kind" })?.value
+        let target: ActivityTarget
+        if kind == "bot" {
+            guard let botID = items.first(where: { $0.name == "botId" })?.value,
+                  !botID.isEmpty, botID.utf8.count <= 128 else { return }
+            target = .bot(botID)
+        } else {
+            guard let key = items.first(where: { $0.name == "key" })?.value,
+                  !key.isEmpty, key.utf8.count <= 1024 else { return }
+            target = .cli(key)
+        }
+        activityLink = (scope, target)
+        if let sessionID { ready(session: sessionID) }
+    }
+
+    private enum DeliveryStyle {
+        case timely
+        case silentActive
+        case passive
+    }
+
+    private func configure(_ content: UNMutableNotificationContent, thread: String, style: DeliveryStyle) {
+        content.threadIdentifier = thread
+        switch style {
+        case .silentActive:
+            // Completion results stay visible on the lock screen without sound or consuming urgent cooldown.
+            content.interruptionLevel = .active
+            content.sound = nil
+        case .passive:
+            content.interruptionLevel = .passive
+            content.sound = nil
+        case .timely:
+            lastSound = lastSound.filter { $0.value.timeIntervalSinceNow > -30 }
+            if lastSound[thread] != nil {
+                content.interruptionLevel = .passive
+                content.sound = nil
+            } else {
+                content.interruptionLevel = .active
+                content.sound = .default
+                lastSound[thread] = Date()
+            }
+        }
+    }
     private var pending: (session: String, cliKey: String?, botID: String?)?
 
     // A cold-start tap can arrive before login resumes and the navigation handlers exist.
     func ready(session: String) {
         guard onOpenBot != nil, onOpenCliSession != nil else { return }
         sessionID = session
+        if let link = activityLink {
+            activityLink = nil
+            if Self.activityScope(session) == link.scope {
+                switch link.target {
+                case .cli(let key): onOpenCliSession?(key)
+                case .bot(let botID): onOpenBot?(botID)
+                }
+            }
+        }
         guard let target = pending else { return }
         pending = nil
         open(session: target.session, cliKey: target.cliKey, botID: target.botID)
@@ -36,8 +157,12 @@ final class AgentNotifier: NSObject, CliNotifying {
     func disconnect() {
         connectedWorkspace = nil
         sessionID = nil
+        activityLink = nil
+        lastSound.removeAll()
+        visibleCliSessions.removeAll()
         pending = nil
         remoteRegistered = false
+        currentNotificationPreference = nil
         onOpenBot = nil
         onOpenCliSession = nil
         activeBotID = nil
@@ -59,6 +184,10 @@ final class AgentNotifier: NSObject, CliNotifying {
 
     private var delegateInstalled = false
 
+    // UserNotifications invokes completion handlers on its own callback queue.
+    // Keep this callback outside the MainActor to avoid a Swift isolation trap.
+    private nonisolated static func ignoreNotificationError(_: Error?) {}
+
     func installDelegate() {
         guard !delegateInstalled else { return }
         delegateInstalled = true
@@ -78,40 +207,68 @@ final class AgentNotifier: NSObject, CliNotifying {
         #endif
     }
 
-    func notify(title: String, body: String, key: CliSessionKey) {
+    func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
         #if os(iOS)
-        if remoteRegistered && !Self.foreground { return }
+        if remoteRegistered { return }
+        if Self.foreground && isViewingCliSession(key) { return }
         #endif
         installDelegate()
         let content = UNMutableNotificationContent()
         content.title = title
+        if let subtitle, !subtitle.isEmpty {
+            content.subtitle = subtitle
+        }
         content.body = body
         content.sound = .default
         content.userInfo = ["cliSessionKey": key]
         #if os(iOS)
-        if let sessionID { content.userInfo["pushSession"] = sessionID }
+        guard let sessionID else { return }
+        content.userInfo["pushSession"] = sessionID
+        configure(content, thread: "cli:" + key, style: kind == .reply ? .silentActive : .timely)
         #endif
         let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { _ in }
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
     }
 
-    func notifyBot(title: String, body: String, botID: String, kind: String) {
+    func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+        notify(title: title, subtitle: nil, body: body, key: key, kind: kind)
+    }
+
+    func notifyBot(title: String, body: String, botID: String, kind: BotNotificationKind) {
         #if os(iOS)
-        if remoteRegistered && !Self.foreground { return }
+        if remoteRegistered { return }
         #endif
-        if Self.foreground && activeBotID?() == botID && kind != "approval" { return }
+        if Self.foreground && activeBotID?() == botID && kind != .approval { return }
         installDelegate()
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
-        content.userInfo = ["botID": botID, "kind": kind]
+        content.sound = kind == .knowledgeReminder ? nil : .default
+        content.userInfo = ["botID": botID, "kind": kind.rawValue]
         #if os(iOS)
-        if let sessionID { content.userInfo["pushSession"] = sessionID }
+        guard let sessionID else { return }
+        content.userInfo["pushSession"] = sessionID
+        let style: DeliveryStyle = kind.silentActive ? .silentActive : kind.passive ? .passive : .timely
+        configure(content, thread: "bot:" + botID, style: style)
+        #else
+        if kind == .knowledgeReminder {
+            content.interruptionLevel = .passive
+            content.threadIdentifier = "bot:" + botID
+        }
         #endif
-        let id = kind == "approval" ? "nexbot-approval-\(botID)-\(Int(Date().timeIntervalSince1970))" : "nexbot-reply-\(botID)"
+        let id: String
+        switch kind {
+        case .approval:
+            id = "nexbot-approval-\(botID)-\(UUID().uuidString)"
+        case .report, .urgentReply:
+            id = "nexbot-report-\(botID)-\(UUID().uuidString)"
+        case .reply:
+            id = "nexbot-reply-\(botID)"
+        case .knowledgeReminder:
+            id = "nexbot-knowledge-reminder-\(botID)"
+        }
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { _ in }
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
     }
 }
 
@@ -121,9 +278,37 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         #if os(iOS)
-        if notification.request.trigger is UNPushNotificationTrigger { return [] }
-        #endif
+        let content = notification.request.content
+        let info = content.userInfo
+        let session = info["pushSession"] as? String
+        let cliKey = info["cliSessionKey"] as? String
+        let botID = info["botID"] as? String
+        let kind = info["kind"] as? String
+        let hasSound = content.sound != nil
+        let level: MobileNotificationInterruptionLevel
+        switch content.interruptionLevel {
+        case .passive: level = .passive
+        case .active: level = .active
+        case .timeSensitive: level = .timeSensitive
+        case .critical: level = .critical
+        @unknown default: level = .active
+        }
+        return await MainActor.run {
+            AgentNotifier.shared.foregroundPresentationOptions(
+                session: session,
+                cliKey: cliKey,
+                botID: botID,
+                kind: kind,
+                interruptionLevel: level,
+                hasSound: hasSound
+            )
+        }
+        #else
+        if notification.request.content.userInfo["kind"] as? String == BotNotificationKind.knowledgeReminder.rawValue {
+            return []
+        }
         return [.banner, .sound]
+        #endif
     }
 
     nonisolated func userNotificationCenter(
@@ -141,10 +326,14 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
 }
 
 extension CliAgentsModel {
-    /// Wires the model to the system: notifications go out only when the app is in the background.
+    /// Wires the model to the system: macOS suppresses notifications while active;
+    /// iOS suppresses only the session currently visible on screen.
     func installNotifier() {
         AgentNotifier.shared.installDelegate()
         notifier = AgentNotifier.shared
         isForeground = { AgentNotifier.foreground }
+        #if os(iOS)
+        suppressesNotification = { key in AgentNotifier.shared.shouldSuppressCliNotification(for: key) }
+        #endif
     }
 }

@@ -39,6 +39,22 @@ final class CliLaunchLogicTests: XCTestCase {
         XCTAssertEqual(CliSessions.projectRoot(CliLaunches.row(CliLaunches.make(legacy, now: 2))), "/work/app")
     }
 
+    func testWorkerEffortIsNotTheCatalogDefaultOrAnOldAppliedChoice() throws {
+        let json = #"{"key":"d:claude:s","deviceId":"d","hidden":false,"online":true,"engine":"claude","nativeId":"s","cwd":"/w","title":"worker","state":"running","lastActivityAt":1,"effort":"xhigh"}"#
+        let session = try JSONDecoder().decode(CliSession.self, from: Data(json.utf8))
+        XCTAssertEqual(session.effort, "xhigh")
+        XCTAssertEqual(CliLaunches.sessionEffort(reported: session.effort, chosen: nil, applied: nil), "xhigh")
+        XCTAssertEqual(CliLaunches.sessionEffort(reported: session.effort, chosen: "high", applied: "high"), "xhigh")
+        XCTAssertEqual(CliLaunches.sessionEffort(reported: session.effort, chosen: "medium", applied: "high"), "medium")
+        XCTAssertEqual(CliLaunches.sessionEffort(reported: nil, chosen: nil, applied: nil), "")
+        let levels = ["low", "medium", "high", "xhigh"]
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: "xhigh", chosen: nil, applied: nil, catalogDefault: nil), "xhigh")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: "xhigh", chosen: "high", applied: "high", catalogDefault: nil), "xhigh")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: "xhigh", chosen: "medium", applied: "xhigh", catalogDefault: nil), "medium")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: nil, chosen: nil, applied: nil, catalogDefault: "xhigh"), "xhigh")
+        XCTAssertEqual(CliLaunches.dynamicSessionEffort(engine: .agy, offered: levels, reported: nil, chosen: nil, applied: nil, catalogDefault: nil), "")
+    }
+
     func testCatalogAndCapabilityDecode() throws {
         let json = #"{"models":[{"id":"auto/claude-opus-5-5[1m]","label":"Opus 5.5","efforts":["low","high"]},{"label":"no id"},{"id":"opus","label":"Opus"}],"current":"opus","currentEffort":"high"}"#
         let catalog = try JSONDecoder().decode(CliModelCatalog.self, from: Data(json.utf8))

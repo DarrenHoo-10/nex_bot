@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Copy, FileText, Trash2, X } from "lucide-react";
 import { copyText } from "../../lib/copy-text";
-import { PASTE_CARD_LABEL, type PastedTextCard } from "../paste-cards";
+import { PASTE_CARD_LABEL, pastedTextPreview, type PastedTextCard } from "../paste-cards";
 import "./pasted-text-cards.css";
 
 export const PastedTextCards = memo(function PastedTextCards({
@@ -33,17 +33,21 @@ export const PastedTextCards = memo(function PastedTextCards({
           const cardLocked = disabled || Boolean(lockedIds?.has(card.id));
           const inspectLabel = cards.length > 1 ? `查看第 ${index + 1} 段${PASTE_CARD_LABEL}` : `查看${PASTE_CARD_LABEL}`;
           const removeLabel = cards.length > 1 ? `移除第 ${index + 1} 段${PASTE_CARD_LABEL}` : `移除${PASTE_CARD_LABEL}`;
+          const preview = pastedTextPreview(card.content);
           return (
             <div key={card.id} className="paste-card" role="listitem" data-testid="paste-text-card">
               <button
                 type="button"
                 className="paste-card-main"
                 aria-label={inspectLabel}
-                title={PASTE_CARD_LABEL}
+                title={preview}
                 onClick={() => (onInspect ? onInspect(card) : setPreviewId(card.id))}
               >
-                <FileText size={14} className="paste-card-icon" aria-hidden="true" />
-                <span className="paste-card-preview">{PASTE_CARD_LABEL}</span>
+                <span className="paste-card-icon-tile" aria-hidden="true"><FileText size={24} className="paste-card-icon" /></span>
+                <span className="paste-card-copy">
+                  <span className="paste-card-preview">{preview}</span>
+                  <span className="paste-card-label">{PASTE_CARD_LABEL}</span>
+                </span>
               </button>
               <button
                 type="button"

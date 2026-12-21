@@ -5,6 +5,7 @@ import {
   CLI_LIMITS,
   type CliAttentionPhase,
   type CliAttentionView,
+  type CliSeenSource,
 } from "../../../shared/cli-agents.ts";
 import type { TurnDigest } from "../../../shared/cli-timeline.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
@@ -15,6 +16,8 @@ export const ATTENTION_DEBOUNCE_MS = 300;
 export const ATTENTION_MAX_WAIT_MS = 1_500;
 /** Unread results and failures must survive this long before interrupting a person. */
 export const ATTENTION_GRACE_MS = 20_000;
+/** Desktop-auto mobile pending results older than grace + this delay expire without replaying. */
+export const MOBILE_PENDING_MAX_DELAY_MS = 120_000;
 export const DRAFT_TTL_MS = 20_000;
 export const HUMAN_SEND_COOLDOWN_MS = 30_000;
 export const INPUT_GUARD_MAX_MS = 90_000;
@@ -26,6 +29,12 @@ const SQL_IN_CHUNK = 500;
 // Stop hooks and the idle fallback can trail the last transcript item. Without
 // a previous turn boundary, don't borrow a reply from an old cached session.
 const FIRST_TURN_TAIL_MS = 30_000;
+/** Exact reply tail cap in `cli-agents-node/turn-ledger.ts` (`[...text].slice(-400)`). */
+const LEDGER_REPLY_LIMIT = 400;
+
+function ledgerReply(text: string): { text: string; truncatedHead: boolean } {
+  return { text, truncatedHead: Array.from(text).length > LEDGER_REPLY_LIMIT };
+}
 
 const PHASE_RANK: Record<CliAttentionPhase, number> = {
   error: 0,
@@ -68,6 +77,7 @@ export interface CliAttentionSnapshot {
   sessions: CliAttentionView[];
   needsYou: number;
   unread: number;
+  mobileCompletions?: CliAttentionView[];
 }
 
 export interface CliAttentionOptions {
@@ -85,7 +95,7 @@ export class CliAttention {
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
   private readonly running = new Set<string>();
   private readonly idleSince = new Map<string, number>();
-  private readonly questions = new Map<string, { previousEnd?: number; asked?: boolean }>();
+  private readonly questions = new Map<string, { previousEnd?: number; asked?: boolean; preview?: string }>();
   private readonly offTurnEnd: () => void;
   private readonly offQueue: () => void;
   private readonly offTeam: () => void;
@@ -119,6 +129,17 @@ export class CliAttention {
       this.store.workspace,
       this.store.owner,
     );
+    // Retire pre-restart desktop-auto pending rows so a Core restart never replays stale mobile alerts.
+    this.store.run(
+      `UPDATE cli_session_attention
+       SET mobile_seen_at=MAX(mobile_seen_at, seen_at)
+       WHERE workspace_id=? AND owner_user_id=?
+         AND turn_ended_at IS NOT NULL
+         AND seen_at>=turn_ended_at
+         AND mobile_seen_at<turn_ended_at`,
+      this.store.workspace,
+      this.store.owner,
+    );
     for (const row of this.store.all("SELECT key FROM cli_agent_sessions WHERE state='running'")) {
       this.running.add(String(row.key));
     }
@@ -129,6 +150,7 @@ export class CliAttention {
       const cached = this.questions.get(key);
       if (cached?.asked === undefined) return;
       delete cached.asked;
+      delete cached.preview;
       this.schedule();
     });
     this.offList = hub.onList((delta) => this.onList(delta));
@@ -194,18 +216,69 @@ export class CliAttention {
     return () => { this.listeners.delete(listener); };
   }
 
+  /** Whether desktop auto-seen may leave `mobile_seen_at` behind so a real main session's
+   * completion or error still reaches mobile after the 20s grace unless mobile views it. */
+  private canPreserveMobilePending(key: string, row: Row, at: number): boolean {
+    if (typeof row.turn_ended_at !== "number") return false;
+    if (row.turn_ended_at <= Number(row.mobile_seen_at ?? 0)) return false;
+    if (at >= row.turn_ended_at + ATTENTION_GRACE_MS) return false;
+    if (row.turn_by_bot) return false;
+    const session = this.hub.session(key);
+    if (!session || session.hidden || session.archived || session.state === "running") return false;
+    if (typeof this.hub.mobileRoots === "function" && !this.hub.mobileRoots([session.key]).has(session.key)) return false;
+    const { dispatches } = this.botLinks.attentionData();
+    if (dispatches.has(key)) return false;
+    const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
+    if (session.online && (pendingRequests.has(key) || (session.state === "waiting" && !held.has(key)))) return false;
+    const route = this.turnRouting([key]).get(key);
+    if (typeof route?.worker_lead === "string" || typeof route?.dispatch_status === "string") return false;
+    if (!this.hub.automationPaused() && route?.supervised === 1) return false;
+    if (session.online && session.state !== "stopped" && this.hub.workbench?.autoSendingKeys([key]).has(key)) return false;
+    const turnReason = typeof row.turn_reason === "string" ? row.turn_reason : null;
+    // `.asked` surfaces immediately with no 20s grace (already notified), whereas `done` and `error`
+    // are still inside the 20s grace window and must still reach mobile unless mobile views them.
+    if (turnReason !== "error" && this.turnAsked(key, row)) return false;
+    return true;
+  }
+
   /** Marks one existing session as seen at current Core time and recomputes immediately. Unknown keys are ignored. */
-  seen(key: string): void {
+  seen(key: string, source: CliSeenSource = "explicit"): void {
     if (this.closed) return;
     if (!this.hub.session(key)) return;
     const at = this.clock();
+    if (source === "desktop-auto") {
+      const existing = this.store.get(
+        "SELECT * FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=? AND session_key=?",
+        this.store.workspace,
+        this.store.owner,
+        key,
+      );
+      if (existing && this.canPreserveMobilePending(key, existing, at)) {
+        // Desktop focus auto-seen during the 20s grace clears desktop unread/error without
+        // suppressing mobile's alert for a real main session unless mobile views it or an explicit read occurs.
+        this.store.run(
+          `UPDATE cli_session_attention
+           SET seen_at=MAX(seen_at, ?)
+           WHERE workspace_id=? AND owner_user_id=? AND session_key=?`,
+          at,
+          this.store.workspace,
+          this.store.owner,
+          key,
+        );
+        this.flush();
+        return;
+      }
+    }
     this.store.run(
-      `INSERT INTO cli_session_attention(session_key, workspace_id, owner_user_id, turn_by_bot, seen_at)
-       VALUES(?,?,?,0,?)
-       ON CONFLICT(session_key) DO UPDATE SET seen_at=MAX(cli_session_attention.seen_at, excluded.seen_at)`,
+      `INSERT INTO cli_session_attention(session_key, workspace_id, owner_user_id, turn_by_bot, seen_at, mobile_seen_at)
+       VALUES(?,?,?,0,?,?)
+       ON CONFLICT(session_key) DO UPDATE SET
+         seen_at=MAX(cli_session_attention.seen_at, excluded.seen_at),
+         mobile_seen_at=MAX(cli_session_attention.mobile_seen_at, excluded.mobile_seen_at)`,
       key,
       this.store.workspace,
       this.store.owner,
+      at,
       at,
     );
     this.questions.delete(key);
@@ -217,7 +290,8 @@ export class CliAttention {
     if (this.closed) return;
     const at = this.clock();
     this.store.run(
-      "UPDATE cli_session_attention SET seen_at=MAX(seen_at, ?) WHERE workspace_id=? AND owner_user_id=?",
+      "UPDATE cli_session_attention SET seen_at=MAX(seen_at, ?), mobile_seen_at=MAX(mobile_seen_at, ?) WHERE workspace_id=? AND owner_user_id=?",
+      at,
       at,
       this.store.workspace,
       this.store.owner,
@@ -232,7 +306,8 @@ export class CliAttention {
     // update arrives within the same debounce. A turn can end before discovery
     // stops reporting "running", so repeated running upserts do not qualify.
     const resumed: string[] = [];
-    for (const { key, state } of delta.upserts) {
+    const hiddenOrArchived: string[] = [];
+    for (const { key, state, hidden, archived } of delta.upserts) {
       if (state !== "running") {
         this.running.delete(key);
       } else if (!this.running.has(key)) {
@@ -240,13 +315,29 @@ export class CliAttention {
         this.questions.delete(key);
         resumed.push(key);
       }
+      if (hidden || archived) hiddenOrArchived.push(key);
     }
     if (resumed.length) {
       this.store.run(
-        `UPDATE cli_session_attention SET seen_at=turn_ended_at
-         WHERE workspace_id=? AND owner_user_id=? AND turn_ended_at>seen_at
-         AND session_key IN (SELECT value FROM json_each(?))`,
+        `UPDATE cli_session_attention
+         SET seen_at=MAX(seen_at, turn_ended_at),
+             mobile_seen_at=MAX(mobile_seen_at, turn_ended_at)
+         WHERE workspace_id=? AND owner_user_id=?
+           AND (turn_ended_at>seen_at OR turn_ended_at>mobile_seen_at)
+           AND session_key IN (SELECT value FROM json_each(?))`,
         this.store.workspace, this.store.owner, JSON.stringify(resumed),
+      );
+    }
+    if (hiddenOrArchived.length) {
+      this.store.run(
+        `UPDATE cli_session_attention
+         SET mobile_seen_at=MAX(mobile_seen_at, turn_ended_at)
+         WHERE workspace_id=? AND owner_user_id=?
+           AND turn_ended_at IS NOT NULL
+           AND seen_at>=turn_ended_at
+           AND turn_ended_at>mobile_seen_at
+           AND session_key IN (SELECT value FROM json_each(?))`,
+        this.store.workspace, this.store.owner, JSON.stringify(hiddenOrArchived),
       );
     }
     if (delta.removes.length) {
@@ -456,7 +547,7 @@ export class CliAttention {
     return result;
   }
 
-  private cachedTurnReply(key: string, row: Row, previousEnd?: number): string {
+  private cachedTurnReply(key: string, row: Row, previousEnd?: number): { text: string; truncatedHead: boolean } {
     const end = Number(row.turn_device_ended_at);
     const after = previousEnd ?? end - FIRST_TURN_TAIL_MS;
     // The ledger covers unwatched sessions and keeps the real tail of long
@@ -467,6 +558,7 @@ export class CliAttention {
       key,
     );
     let fallback: TurnDigest | undefined;
+    let exactLedgerReply: string | undefined;
     if (latest) {
       const digest = JSON.parse(this.store.decrypt(String(latest.digest_json))) as TurnDigest;
       // Some harnesses don't close a ledger turn until the next prompt.
@@ -474,29 +566,43 @@ export class CliAttention {
         ? digest.startedAt > (previousEnd ?? 0) && digest.startedAt <= end
           && Number(latest.updated_at) >= Number(row.turn_ended_at) - FIRST_TURN_TAIL_MS
         : digest.endedAt > after && digest.endedAt <= end;
-      if (matches && digest.endedAt === end && digest.reply) return digest.reply;
+      if (matches && digest.endedAt === end && digest.reply) exactLedgerReply = digest.reply;
       if (matches) fallback = digest;
     }
-    // A newer cached reply or prompt supersedes a lagging ledger. Never
-    // search through another prompt or a native turn start for a question.
+    // Prefer the full untruncated assistant reply when cached in recentItems and consistent
+    // with the closed ledger tail (avoiding `slice(-400)` mid-sentence truncation).
     for (const item of this.hub.recentItems(key)) {
       if (item.ts > end) continue;
       if (item.ts <= after || (fallback && item.ts < fallback.startedAt)) break;
-      if (fallback?.endedAt && item.ts <= fallback.endedAt && fallback.reply) return fallback.reply;
+      if (!exactLedgerReply && fallback?.endedAt && item.ts <= fallback.endedAt && fallback.reply) {
+        return ledgerReply(fallback.reply);
+      }
       if ((item.kind === "user" && !item.queued) || (item.kind === "turn" && item.phase === "started")) {
-        if (fallback && item.ts > fallback.startedAt) return "";
+        if (exactLedgerReply) return ledgerReply(exactLedgerReply);
+        if (fallback && item.ts > fallback.startedAt) return { text: "", truncatedHead: false };
         break;
       }
-      if (item.kind === "assistant" && item.replyPhase !== "commentary" && item.replyPhase !== "artifact") return item.text;
+      if (item.kind === "assistant" && item.replyPhase !== "commentary" && item.replyPhase !== "artifact") {
+        if (!exactLedgerReply) return { text: item.text, truncatedHead: false };
+        if (item.text.length >= exactLedgerReply.length && item.text.trimEnd().endsWith(exactLedgerReply.trimEnd())) {
+          return { text: item.text, truncatedHead: false };
+        }
+        return ledgerReply(exactLedgerReply);
+      }
     }
-    return fallback?.reply ?? "";
+    return ledgerReply(exactLedgerReply ?? fallback?.reply ?? "");
   }
 
   private turnAsked(key: string, row: Row): boolean {
     const cached = this.questions.get(key) ?? {};
     if (cached.asked === undefined) {
       try {
-        cached.asked = isCliReplyQuestion(this.cachedTurnReply(key, row, cached.previousEnd));
+        const { text: reply, truncatedHead } = this.cachedTurnReply(key, row, cached.previousEnd);
+        cached.asked = isCliReplyQuestion(reply);
+        cached.preview = this.hub.notificationText?.(reply, cached.asked, {
+          truncatedHead,
+          skipHollow: !cached.asked,
+        });
       } catch {
         // An unreadable cached transcript must not break the attention list.
         cached.asked = false;
@@ -508,21 +614,32 @@ export class CliAttention {
 
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
-    const visible = this.hub.directoryVisibleSessions();
+    // Keep child sessions in the attention input. Ordinary worker results are
+    // filtered by `child` below, while worker failures and questions still
+    // need to reach the lead inbox.
+    const visible = this.hub.directoryVisibleSessions(true);
     const { dispatches } = this.botLinks.attentionData();
     const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 
     const visibleKeysList = visible.map((session) => session.key);
     const existingRows = this.loadRows(visibleKeysList);
     const failedQueue = this.failedQueueBySession(visibleKeysList);
-    const unseenKeys: string[] = [];
+    const desktopUnseenKeys = new Set<string>();
+    const mobileOnlyKeys: string[] = [];
     for (const [key, row] of existingRows) {
-      if (typeof row.turn_ended_at === "number" && row.turn_ended_at > Number(row.seen_at)) {
-        unseenKeys.push(key);
+      if (typeof row.turn_ended_at !== "number") continue;
+      if (row.turn_ended_at > Number(row.seen_at)) {
+        desktopUnseenKeys.add(key);
+      } else if (row.turn_ended_at > Number(row.mobile_seen_at ?? 0)) {
+        mobileOnlyKeys.push(key);
       }
     }
-    const routing = this.turnRouting(unseenKeys);
-    const autoSending = this.hub.workbench?.autoSendingKeys(unseenKeys);
+    const routingKeys = [...desktopUnseenKeys, ...mobileOnlyKeys];
+    const routing = this.turnRouting(routingKeys);
+    const autoSending = this.hub.workbench?.autoSendingKeys(routingKeys);
+    const mobileOnlyRoots = mobileOnlyKeys.length && typeof this.hub.mobileRoots === "function"
+      ? this.hub.mobileRoots(mobileOnlyKeys)
+      : new Set(mobileOnlyKeys);
     const runningLeads = new Set<string>(visible
       .filter(s => s.online && s.state === "running" && !pendingRequests.has(s.key))
       .map(s => s.key));
@@ -533,6 +650,8 @@ export class CliAttention {
     }
 
     const views: CliAttentionView[] = [];
+    const mobileCompletions: CliAttentionView[] = [];
+    const mobileConsumed: Array<{ key: string; since: number }> = [];
     const updates: Array<{ key: string; phase: CliAttentionPhase; since: number }> = [];
     let needsYou = 0;
     let unread = 0;
@@ -543,7 +662,8 @@ export class CliAttention {
       const dispatch = dispatches.get(session.key);
       const turnReason = typeof row?.turn_reason === "string" ? row.turn_reason : null;
       const turnError = typeof row?.turn_error === "string" && row.turn_error.length > 0 ? row.turn_error : undefined;
-      const route = routing.get(session.key);
+      const route = desktopUnseenKeys.has(session.key) ? routing.get(session.key) : undefined;
+      const mobileRoute = route === undefined ? routing.get(session.key) : undefined;
       // Workers can still fail or ask for help even when launched automatically.
       const child = typeof route?.worker_lead === "string"
         || dispatch !== undefined || typeof route?.dispatch_status === "string";
@@ -597,8 +717,49 @@ export class CliAttention {
           pendingResult = true;
         }
       }
+
+      let mobilePendingResult = false;
+      if (mobileRoute !== undefined && row && typeof row.turn_ended_at === "number") {
+        const endedAt = row.turn_ended_at;
+        const mobileChild = typeof mobileRoute.worker_lead === "string"
+          || dispatch !== undefined || typeof mobileRoute.dispatch_status === "string";
+        const mobileHandling = mobileRoute.dispatch_status === "accepted"
+          || (!paused && (mobileRoute.supervised === 1
+            || (typeof mobileRoute.worker_lead === "string" && runningLeads.has(mobileRoute.worker_lead))));
+        const mobileDraining = session.online && session.state !== "stopped" && autoSending?.has(session.key);
+        const mobileIsError = turnReason === "error";
+        const mobileEligible = phase === "idle"
+          && !session.hidden && !session.archived
+          && mobileOnlyRoots.has(session.key)
+          && !row.turn_by_bot && !mobileChild && !mobileHandling && !mobileDraining
+          && session.state !== "running"
+          && (mobileIsError || !this.turnAsked(session.key, row));
+        if (!mobileEligible) {
+          // Never leave an ineligible session with `mobile_seen_at` lagging behind `turn_ended_at`.
+          mobileConsumed.push({ key: session.key, since: endedAt });
+        } else {
+          const due = endedAt + ATTENTION_GRACE_MS;
+          if (at < due) {
+            nextGraceAt = Math.min(nextGraceAt ?? due, due);
+            mobilePendingResult = true;
+          } else {
+            if (at <= due + MOBILE_PENDING_MAX_DELAY_MS) {
+              mobileCompletions.push({
+                key: session.key,
+                phase: mobileIsError ? "error" : "done",
+                rank: mobileIsError ? PHASE_RANK.error : PHASE_RANK.done,
+                counted: mobileIsError,
+                since: endedAt,
+                ...(mobileIsError && turnError !== undefined ? { error: turnError } : {}),
+              });
+            }
+            mobileConsumed.push({ key: session.key, since: endedAt });
+          }
+        }
+      }
+
       const inSnapshot = displayPhase !== "idle" || dispatch !== undefined
-        || (pendingResult && this.hub.isWatched(session.key));
+        || ((pendingResult || mobilePendingResult) && this.hub.isWatched(session.key));
 
       const prevPhase = typeof row?.phase === "string" ? row.phase : null;
       const prevSince = typeof row?.phase_since === "number" ? row.phase_since : null;
@@ -634,20 +795,49 @@ export class CliAttention {
       const counted = COUNTED_PHASES.has(displayPhase);
       if (counted) needsYou++;
       if (displayPhase === "done" || displayPhase === "asked") unread++;
+      const viewSince = mobilePendingResult && typeof row?.turn_ended_at === "number"
+        ? Number(row.turn_ended_at)
+        : since;
       const errorText = isQueueFailedError ? "消息发送失败" : turnError;
       views.push({
         key: session.key,
         phase: displayPhase,
         rank: PHASE_RANK[displayPhase],
         counted,
-        since,
+        since: viewSince,
         ...(dispatch ? { dispatch } : {}),
         ...(pendingResult ? { pendingResult: true } : {}),
+        ...(mobilePendingResult ? { mobilePendingResult: true } : {}),
         ...(displayPhase === "error" && errorText !== undefined ? { error: errorText } : {}),
       });
     }
 
-    if (updates.length) {
+    const clean = this.hub.notificationText;
+    if (clean && (views.length || mobileCompletions.length)) {
+      const viewCandidates = views.filter(v => !v.dispatch && v.phase !== "idle");
+      const allCandidates = [...viewCandidates, ...mobileCompletions];
+      if (allCandidates.length) {
+        const roots = this.hub.mobileRoots(allCandidates.map(v => v.key));
+        const rootKeys = [...new Set(allCandidates.filter(v => roots.has(v.key)).map(v => v.key))];
+        const titles = this.hub.mobileTitles(rootKeys, new Map(visible.map(s => [s.key, s.title])));
+        const subtitles = typeof this.hub.mobileSubtitles === "function"
+          ? this.hub.mobileSubtitles(rootKeys, new Map(visible.map(s => [s.key, s.deviceId])))
+          : new Map<string, string>();
+        const cards = pendingRequests.size ? this.hub.requestsByKey() : undefined;
+        for (const view of allCandidates) {
+          if (!roots.has(view.key)) continue;
+          view.mobileTitle = titles.get(view.key) ?? "Agent 会话";
+          const subtitle = subtitles.get(view.key);
+          if (subtitle) view.mobileSubtitle = subtitle;
+          const detail = view.phase === "error" ? clean(view.error ?? "")
+            : view.phase === "needs_you" ? cards?.get(view.key)?.[0]?.mobilePreview
+            : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;
+          if (detail) view.mobilePreview = detail;
+        }
+      }
+    }
+
+    if (updates.length || mobileConsumed.length) {
       this.store.transaction(() => {
         for (const update of updates) {
           this.store.run(
@@ -661,13 +851,31 @@ export class CliAttention {
             update.since,
           );
         }
+        for (const item of mobileConsumed) {
+          this.store.run(
+            `UPDATE cli_session_attention
+             SET mobile_seen_at=MAX(mobile_seen_at, ?)
+             WHERE workspace_id=? AND owner_user_id=? AND session_key=?`,
+            item.since,
+            this.store.workspace,
+            this.store.owner,
+            item.key,
+          );
+        }
       });
+      for (const item of mobileConsumed) this.questions.delete(item.key);
     }
 
     this.graceAt = nextGraceAt;
     this.armTimer();
     views.sort((a, b) => a.rank - b.rank || b.since - a.since || a.key.localeCompare(b.key));
-    return { sessions: views, needsYou, unread };
+    mobileCompletions.sort((a, b) => a.rank - b.rank || b.since - a.since || a.key.localeCompare(b.key));
+    return {
+      sessions: views,
+      needsYou,
+      unread,
+      ...(mobileCompletions.length ? { mobileCompletions } : {}),
+    };
   }
 }
 

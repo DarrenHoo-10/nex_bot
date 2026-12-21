@@ -17,21 +17,19 @@ struct ConnectorsView: View {
     @State private var notice: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 10) {
-                ConnectorCatalogSearch(text: $query)
-                Button { editor = ConnectorEditorRequest() } label: {
-                    Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Theme.onInk)
-                        .frame(width: 44, height: 44)
-                        .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
-                }
-                .iosTonePress(.icon)
-                .accessibilityLabel("添加连接器")
-            }
-            ConnectorCatalog(workspace: workspace, search: $query) { target in
+        VStack(alignment: .leading, spacing: 14) {
+            ConnectorCatalogSearch(text: $query)
+            ConnectorCatalog(workspace: workspace, search: $query, onAddMCP: { editor = ConnectorEditorRequest() }) { target in
                 notice = nil
                 selection = target
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { editor = ConnectorEditorRequest() } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("添加连接器")
             }
         }
         .sheet(item: $editor) { request in

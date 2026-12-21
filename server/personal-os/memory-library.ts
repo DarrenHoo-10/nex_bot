@@ -29,6 +29,7 @@ export interface LibraryMaterial {
   refs: Source[];
   evidence: LibraryMaterial[];
   documentId?: string;
+  projectDecision?: boolean;
   summary?: string;
   wiki?: LibraryWikiMeta;
 }
@@ -80,7 +81,8 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
     d.book_id,d.page_slug,d.page_order,d.summary,
     b.slug AS book_slug,b.title AS book_title,b.cover AS book_cover,b.index_document_id AS book_index_id,b.status AS book_status,
     c.content,t.bot_id AS writer,
-    json_extract(d.source_json,'$.actor') actor,json_extract(d.source_json,'$.generatedBy') generator
+    json_extract(d.source_json,'$.actor') actor,json_extract(d.source_json,'$.generatedBy') generator,
+    json_extract(d.source_json,'$.origin') original_source
     FROM memory_documents d JOIN memory_content c ON c.document_id=d.id
     LEFT JOIN kb_books b ON b.id=d.book_id
     LEFT JOIN tool_calls t ON t.id=json_extract(d.source_json,'$.callId')
@@ -124,6 +126,8 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
       refs: [],
       evidence: [],
       documentId: docId,
+      // Manual edits clear generatedBy, but the original project boundary still applies.
+      projectDecision: decisions || doc.original_source === "nexagent-decisions",
       summary: String(doc.summary ?? ""),
       ...(wiki ? { wiki } : {}),
     });

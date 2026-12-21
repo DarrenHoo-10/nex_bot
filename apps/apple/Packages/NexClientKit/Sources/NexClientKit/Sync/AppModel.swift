@@ -37,7 +37,23 @@ public final class AppModel {
     /// A browser sign-in waits for the user to finish in the browser.
     public private(set) var isWaitingForBrowser = false
 
+    /// True on macOS desktop when the background Daemon owns `/api/auth/refresh` (R05).
+    /// Remains false on iOS and no-executor builds.
+    @ObservationIgnored public var externalSessionAuthority = false
+    /// Authoritative session check callback supplied by the macOS Daemon IPC client (R05).
+    @ObservationIgnored public var onCheckSessionAuth: (@MainActor (SessionVersion) async -> SessionAuthResolution)?
+    /// Optional startup hook to adopt a fresher session rotated by a running background Daemon while GUI was closed (R05).
+    @ObservationIgnored public var onBootstrapExternalSession: (@MainActor () async -> StoredCredential?)?
+    /// Explicit callback invoked ONLY when Core/Daemon confirms the active login was invalidated (S2.01 / S2.21).
+    /// Carries the exact invalidated `StoredCredential` so stale workspace A callbacks NEVER stop workspace B!
+    @ObservationIgnored public var onSessionConfirmedInvalidated: (@MainActor (StoredCredential) async -> Void)?
+    /// True ONLY when the current session came from an explicit interactive password login (never inferred from legacy missing `loginGeneration`, S2.24).
+    public private(set) var lastLoginWasInteractive = false
+    /// True when macOS cold start hit locked Keychain (`-25308`) and is awaiting screen unlock retry (S2.20).
+    public private(set) var waitingForKeychainUnlock = false
+
     @ObservationIgnored private let service: LoginService
+    @ObservationIgnored private let urlSession: URLSession
     @ObservationIgnored private var attempt: Task<Void, Never>?
     @ObservationIgnored private var browserLogin: BrowserLogin?
     @ObservationIgnored private var browserPollNow = false
@@ -54,7 +70,10 @@ public final class AppModel {
         var override: CoreOrigin?, problem: String?
         do { override = try options.originOverride() } catch let e { problem = (e as? CoreError)?.message ?? "\(e)" }
         launchError = problem
-        service = LoginService(store: store ?? KeychainCredentialStore(profile: options.profile), session: session ?? CoreClient.makeSession(), overrideOrigin: override)
+        let resolvedStore: CredentialStore = store ?? (options.fixture ? InMemoryCredentialStore() : KeychainCredentialStore(profile: options.profile))
+        let resolvedSession = session ?? CoreClient.makeSession()
+        self.urlSession = resolvedSession
+        service = LoginService(store: resolvedStore, session: resolvedSession, overrideOrigin: override)
     }
 
     /// Production setup: process arguments/environment, Keychain store, hostname as device name.
@@ -72,22 +91,50 @@ public final class AppModel {
     /// Loads the saved login and resumes it. Call once at launch.
     public func start() async {
         guard phase == .launching else { return }
-        let defaults = await service.bootstrap(deviceName: deviceName)
+        if externalSessionAuthority, let live = await onBootstrapExternalSession?() {
+            _ = await service.applyAuthoritativeSession(live)
+        }
+        let defaults = await service.bootstrap(deviceName: deviceName, silent: externalSessionAuthority)
         origin = defaults.origin; deviceName = defaults.name; hasSavedLogin = defaults.hasSavedLogin
-        if defaults.hasSavedLogin { await retryResume() } else { phase = .loggedOut(error: launchError) }
+        waitingForKeychainUnlock = defaults.keychainLocked && !defaults.hasSavedLogin
+        if defaults.hasSavedLogin {
+            await retryResume()
+        } else if waitingForKeychainUnlock {
+            phase = .loggedOut(error: "等待系统解锁后恢复登录")
+        } else {
+            phase = .loggedOut(error: launchError)
+        }
+    }
+
+    /// Retries silent Keychain bootstrap after macOS screen unlock (S2.20).
+    public func retryAfterKeychainUnlock() async {
+        await flushDeferredCredentialWriteback()
+        guard waitingForKeychainUnlock, phase != .connected else { return }
+        let defaults = await service.bootstrap(deviceName: deviceName, silent: true)
+        origin = defaults.origin; deviceName = defaults.name; hasSavedLogin = defaults.hasSavedLogin
+        waitingForKeychainUnlock = defaults.keychainLocked && !defaults.hasSavedLogin
+        if defaults.hasSavedLogin {
+            await retryResume()
+        } else if !defaults.keychainLocked {
+            phase = .loggedOut(error: launchError)
+        }
     }
 
     /// Resumes the saved login (also the retry after a network failure).
     public func retryResume() async {
+        attempt?.cancel()
         phase = .resuming
         let task = Task {
             do {
                 let connection = try await service.resume()
                 if Task.isCancelled { return }
+                lastLoginWasInteractive = false
                 connect(connection)
             } catch {
                 let e = CoreError.wrap(error)
                 if e.isCancellation || Task.isCancelled { return }
+                // Do not overwrite an active connected session established concurrently (S2.21).
+                guard phase != .connected else { return }
                 hasSavedLogin = await service.hasSavedLogin
                 phase = .loggedOut(error: e.message)
             }
@@ -118,7 +165,10 @@ public final class AppModel {
         let task = Task {
             do {
                 let connection = try await service.login(origin: origin.trimmingCharacters(in: .whitespaces), name: name.isEmpty ? "我的设备" : name, account: account.trimmingCharacters(in: .whitespaces), password: password)
-                if !Task.isCancelled { connect(connection) }
+                if !Task.isCancelled {
+                    lastLoginWasInteractive = true
+                    connect(connection)
+                }
             } catch {
                 let e = CoreError.wrap(error)
                 if !e.isCancellation { phase = .loggedOut(error: e.message) }
@@ -134,7 +184,7 @@ public final class AppModel {
         let pushClient = workspace?.state?.apnsTopic == nil ? nil : workspace?.client
         #endif
         workspace?.clearTodoDrafts()
-        workspace?.clearContent(); workspace?.stop(); workspace = nil; credential = nil
+        workspace?.clearContent(); workspace?.invalidateForTeardown(); workspace = nil; credential = nil
         #if os(iOS)
         try? await pushClient?.unregisterPush()
         #endif
@@ -153,7 +203,7 @@ public final class AppModel {
         // No suspension from here on, so a caller can act (the Mac revokes its executor) before observers see the change.
         // The event stream may already have ended the session (401); the content is cleared either way.
         store.clearTodoDrafts()
-        store.clearContent(); store.stop(); workspace = nil; credential = nil
+        store.clearContent(); store.invalidateForTeardown(); workspace = nil; credential = nil
         hasSavedLogin = false
         phase = .loggedOut(error: nil)
     }
@@ -285,7 +335,9 @@ public final class AppModel {
 
     private func accept(_ outcome: LoginOutcome) {
         switch outcome {
-        case .connected(let connection): connect(connection)
+        case .connected(let connection):
+            lastLoginWasInteractive = true
+            connect(connection)
         case .chooseAccount(let choice):
             guard case .loggedOut = phase else { return }
             smsLogin = nil
@@ -310,7 +362,9 @@ public final class AppModel {
         }
         isLoggingIn = true; defer { isLoggingIn = false }
         do {
-            connect(try await service.completeChoice(choice, decision: decision))
+            let connection = try await service.completeChoice(choice, decision: decision)
+            lastLoginWasInteractive = true
+            connect(connection)
         } catch {
             let failure = CoreError.wrap(error)
             if failure.status == 409 || failure.status == 410 || failure.status == 401 || failure.kind == .identityChanged {
@@ -354,17 +408,121 @@ public final class AppModel {
     }
 
     private func connect(_ connection: Connection) {
+        workspace?.invalidateForTeardown()
         let store = WorkspaceStore(client: connection.client, timing: timing)
         store.cacheSessionID = connection.credential.sessionId
         store.restoreDiskCacheScope()
-        store.onSessionEnded = { [weak self] end in self?.sessionEnded(end) }
-        store.enableSessionRefresh(expiresAt: connection.credential.expiresAt, coreID: connection.credential.coreId) { [weak self, weak store] granted in
-            guard let self, self.workspace === store else { return }
-            await self.sessionRefreshed(granted)
+        store.externalSessionAuthority = externalSessionAuthority
+        _ = store.applyExternalSession(connection.credential)
+        let expectedCredential = connection.credential
+        store.onSessionEnded = { [weak self, weak store] end in
+            guard let self, let store, self.workspace === store else { return }
+            self.sessionEnded(end, expected: expectedCredential)
+        }
+        if externalSessionAuthority {
+            store.onAuthCheckRequired = { [weak self, weak store] version in
+                guard let self, let store, self.workspace === store else {
+                    return .invalidated(reason: WorkspaceStore.expiredMessage)
+                }
+                return await self.resolveExternalAuthCheck(forStore: store, expected: expectedCredential, forVersion: version)
+            }
+        } else {
+            store.enableSessionRefresh(expiresAt: connection.credential.expiresAt, coreID: connection.credential.coreId) { [weak self, weak store] granted in
+                guard let self, self.workspace === store else { return }
+                await self.sessionRefreshed(granted)
+            }
         }
         workspace = store; credential = connection.credential; hasSavedLogin = true; smsLogin = nil; accountChoice = nil
         phase = .connected
         store.start()
+    }
+
+    /// Monotonically applies a rotated or switched session pushed by the background Daemon (R05 / S2.21).
+    /// - Same `(origin, coreId, sessionId)`: swaps bearer token in place and reopens SSE.
+    /// - Different `(origin, coreId, sessionId)` while connected: tears down old workspace/caches/authCheckTask
+    ///   and constructs a fresh `CoreClient` targeting the new origin so the new token is NEVER sent to the old Core!
+    @discardableResult
+    public func applyAuthoritativeSession(_ updated: StoredCredential) -> Bool {
+        if let current = credential, current.version > updated.version {
+            return false
+        }
+        credential = updated
+        origin = updated.origin
+        hasSavedLogin = true
+        waitingForKeychainUnlock = false
+        if let workspace {
+            if !workspace.applyExternalSession(updated) {
+                // Cross-origin / cross-Core / cross-session switch: permanently invalidate old store so late
+                // auth checks from A can NEVER clear or stop B (S2.21)!
+                attempt?.cancel(); attempt = nil
+                workspace.invalidateForTeardown()
+                workspace.clearTodoDrafts()
+                workspace.clearContent()
+                self.workspace = nil
+                lastLoginWasInteractive = false
+                if let parsedOrigin = try? CoreOrigin(updated.origin) {
+                    let freshClient = CoreClient(origin: parsedOrigin, token: updated.token, session: urlSession)
+                    connect(Connection(credential: updated, client: freshClient))
+                } else {
+                    phase = .loggedOut(error: "Core 地址无效，请重新登录")
+                }
+            }
+        }
+        let wasResuming = (phase == .resuming)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.service.applyAuthoritativeSession(updated)
+            // If an authoritative snapshot superseded an in-flight resume, re-run resume with the newer token
+            // instead of leaving phase stranded in `.resuming` (S2.21).
+            if wasResuming && self.phase == .resuming {
+                await self.retryResume()
+            }
+        }
+        return true
+    }
+
+    /// Flushes any deferred Keychain writeback once macOS unlocks, verifying `loginGeneration` still matches (P1-03).
+    public func flushDeferredCredentialWriteback() async {
+        _ = await service.flushDeferredWriteback()
+    }
+
+    /// Consulted by CLI stream 4401 handlers before forcing refresh or ending login (R05).
+    public func verifyOrRefreshAuth() async -> Bool {
+        guard let workspace else { return false }
+        if externalSessionAuthority {
+            let res = await workspace.verifyAuthWithAuthority(forVersion: workspace.sessionVersion)
+            switch res {
+            case .useNewerToken, .valid:
+                await workspace.refresh()
+                return workspace.connection == .connected
+            case .networkError, .invalidated:
+                return false
+            }
+        }
+        await workspace.refresh()
+        return workspace.connection == .connected
+    }
+
+    private func resolveExternalAuthCheck(
+        forStore store: WorkspaceStore,
+        expected: StoredCredential,
+        forVersion version: SessionVersion
+    ) async -> SessionAuthResolution {
+        guard self.workspace === store, self.credential?.sameIdentity(as: expected) == true else {
+            return .invalidated(reason: WorkspaceStore.expiredMessage)
+        }
+        guard let checker = onCheckSessionAuth else {
+            return .invalidated(reason: WorkspaceStore.expiredMessage)
+        }
+        let resolution = await checker(version)
+        // Re-verify active store & identity AFTER await so a stale A check never mutates B (S2.21).
+        guard self.workspace === store, self.credential?.sameIdentity(as: expected) == true else {
+            return .invalidated(reason: WorkspaceStore.expiredMessage)
+        }
+        if case .useNewerToken(let cred) = resolution {
+            _ = applyAuthoritativeSession(cred)
+        }
+        return resolution
     }
 
     /// The token was rotated: publish the new credential (``credential`` changes, so observers such as the Mac
@@ -377,9 +535,20 @@ public final class AppModel {
         _ = try? await service.persistRefreshed(granted)
     }
 
-    private func sessionEnded(_ end: SessionEnd) {
-        workspace?.stop(); workspace = nil; credential = nil
-        if end.deleteCredential { hasSavedLogin = false; Task { await service.forget() } }
+    private func sessionEnded(_ end: SessionEnd, expected: StoredCredential) {
+        guard let activeCred = credential, activeCred.sameIdentity(as: expected) else { return }
+        workspace?.invalidateForTeardown(); workspace = nil; credential = nil
+        if end.deleteCredential {
+            hasSavedLogin = false
+            let invalidated = activeCred
+            Task { @MainActor [weak self] in
+                guard let self, self.credential == nil else { return }
+                await self.service.forget()
+            }
+            if let onConfirmed = onSessionConfirmedInvalidated {
+                Task { await onConfirmed(invalidated) }
+            }
+        }
         phase = .loggedOut(error: end.message)
     }
 }

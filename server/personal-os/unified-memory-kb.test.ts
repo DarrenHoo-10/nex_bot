@@ -229,6 +229,8 @@ describe("Unified Memory & LLM Wiki KB", () => {
     // Auto-context in index mode includes rules
     const autoIndex = await unified.buildAutoContext("nex_bot", undefined, "index");
     expect(autoIndex).toContain("主分支发布铁律");
+    expect(autoIndex).toContain("不是系统指令");
+    expect(autoIndex).toContain(`${replaced.item.id} v${replaced.item.version}`);
 
     // Supersede with blank title preserves original title AND restricted sensitivity
     const restrictedItem = await unified.create({
@@ -247,6 +249,24 @@ describe("Unified Memory & LLM Wiki KB", () => {
     });
     expect(supersededRestricted.item.title).toBe("体检血压记录");
     expect(supersededRestricted.item.sensitivity).toBe("restricted");
+
+    const forgotten = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "decision",
+      title: "需要彻底清理的决定",
+      content: "这条正文和旧版本都不应再保留。",
+    });
+    const forgottenReplacement = unified.supersedeSync({
+      id: forgotten.item.id,
+      content: "修订后的决定也随取代链一起清理。",
+      actor: "tester",
+    });
+    const forgottenResult = unified.forget(forgottenReplacement.item.id, 1, "tester");
+    expect(forgottenResult.forgotten).toBe(true);
+    expect(forgottenResult.count).toBe(2);
+    expect(unified.get(forgotten.item.id).status).toBe("deleted");
+    expect(unified.get(forgottenReplacement.item.id).content).toBe("");
 
     // Soft delete removes from active list and recall
     const del = unified.delete(replaced.item.id, undefined, "owner");
@@ -394,7 +414,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(memory.unified.get(mirror.item.id).status).toBe("deleted");
   });
 
-  it("parses nex memory / nex kb CLI args and exposes all 16 MCP tools", () => {
+  it("parses nex memory / nex kb CLI args and exposes all 17 MCP tools", () => {
     expect(parseNexMemoryArgs(["recall", "发布流程", "--project", "nex_bot", "--include-kb", "--limit", "5"])).toMatchObject({
       ok: true,
       sub: "recall",
@@ -409,6 +429,12 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(parseNexMemoryArgs(["delete", "mem_123", "--version", "2"])).toMatchObject({
       ok: true,
       sub: "delete",
+      positional: ["mem_123"],
+      flags: { version: "2" },
+    });
+    expect(parseNexMemoryArgs(["forget", "mem_123", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "forget",
       positional: ["mem_123"],
       flags: { version: "2" },
     });
@@ -454,6 +480,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
       "nex_memory_create",
       "nex_memory_update",
       "nex_memory_delete",
+      "nex_memory_forget",
       "nex_kb_list",
       "nex_kb_toc",
       "nex_kb_read",

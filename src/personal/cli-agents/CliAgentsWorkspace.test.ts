@@ -287,13 +287,20 @@ describe("Agent attention snapshots", () => {
     await act(async () => { window.dispatchEvent(new Event("focus")); });
     await click(button("返回会话列表"));
     await click(container.querySelector(".cli-device .cli-row-main"));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "desktop-auto" }]);
     await push(view(s, "needs_you", { since: 200 }));
     await push(view(s, "error", { since: 300 }));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+    ]);
     await push(view(s, "asked", { since: 400 }));
     await push(view(s, "asked", { since: 400 }));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }, { key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+    ]);
   });
 
   it("acknowledges a silent pending result only in a focused pane and shares its seen token", async () => {
@@ -304,10 +311,27 @@ describe("Agent attention snapshots", () => {
     expect(bodies("cli-agents/seen")).toEqual([]);
     vi.mocked(document.hasFocus).mockReturnValue(true);
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "desktop-auto" }]);
     await push(view(s, "error"));
     await push(view(s, "idle", { since: 200 }));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "desktop-auto" }]);
+  });
+
+  it("ignores mobilePendingResult on desktop while acknowledging it with source=mobile on mobile surfaces", async () => {
+    const s = row("跨端竞态");
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await push(view(s, "idle", { since: 500, mobilePendingResult: true }));
+    expect(bodies("cli-agents/seen")).toEqual([]);
+
+    const uaSpy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)");
+    try {
+      await push(view(s, "idle", { since: 600, mobilePendingResult: true }));
+      expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "mobile" }]);
+    } finally {
+      uaSpy.mockRestore();
+    }
   });
 
   it("retries a failed seen on the next focus without an error banner", async () => {
@@ -319,7 +343,10 @@ describe("Agent attention snapshots", () => {
     await push(view(s, "done"));
     expect(container.querySelector(".cli-banner")).toBeNull();
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+    ]);
   });
 
   it("starts reporting the main draft only when the connected Core supports attention", async () => {
@@ -1118,8 +1145,10 @@ describe("session pane", () => {
     expect(JSON.parse(localStorage.getItem("nexagent.launch.dev1:claude:s9")!)).toEqual({ model: "opus", effort: "medium" });
   });
 
-  it("switches a Claude running in a NexBot terminal with /model and /effort before the message", async () => {
-    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+  it("binds the Claude settings and message to one send and records only acknowledged settings", async () => {
+    fixture.sendMessage.mockResolvedValue({ status: "sent" });
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["claudeSettings"] } });
+    await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
     await pickModel("Sonnet");
     const input = container.querySelector("textarea")!;
     await act(async () => {
@@ -1128,7 +1157,9 @@ describe("session pane", () => {
     });
     await click(container.querySelector('button[aria-label="发送"]'));
     await flush();
-    expect(fixture.sendMessage.mock.calls.map((call) => call[1])).toEqual(["/model sonnet", "/effort high", "下一步"]);
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:s1", "下一步", expect.objectContaining({ claudeSettings: { model: "sonnet", effort: "high" } }));
+    expect(JSON.parse(localStorage.getItem("nexagent.applied.dev1:claude:s1")!)).toEqual({ model: "sonnet", effort: "high" });
   });
 
   it("shows new weekly quota in the composer and open context panel after ten minutes without request cards", async () => {
@@ -1247,7 +1278,7 @@ describe("session pane", () => {
         { id: "auto/claude-opus-5-5[1m]", label: "Claude Opus 5.5 · routing group", description: "via gateway", efforts: ["low", "medium", "high"] },
       ],
     });
-    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models"] } });
+    const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "claudeSettings"] } });
     await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
     expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "claude");
     await click(container.querySelector('button[aria-label="模型设置"]'));
@@ -1264,7 +1295,8 @@ describe("session pane", () => {
     });
     await click(container.querySelector('button[aria-label="发送"]'));
     await flush();
-    expect(fixture.sendMessage.mock.calls.map((call) => call[1])).toEqual(["/model auto/claude-opus-5-5[1m]", "/effort high", "继续"]);
+    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessage).toHaveBeenCalledWith("dev1:claude:s1", "继续", expect.objectContaining({ claudeSettings: { model: "auto/claude-opus-5-5[1m]", effort: "high" } }));
   });
 
   it("groups ZCode models by plan and API provider with a top switcher and disambiguates duplicate names", async () => {
@@ -2281,6 +2313,49 @@ describe("session pane", () => {
     expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "引用「原文片段」\n注释：请核对", expect.objectContaining({ delivery: "queue" }));
   });
 
+  it("keeps a paste-only send collapsed before and after its native echo", async () => {
+    const row = session({ state: "idle" });
+    const content = "  代码\n" + "🙂".repeat(210);
+    const pasteRanges = [{ start: 0, length: content.length }];
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    const composer = container.querySelector<HTMLElement>("[data-testid=cli-composer]")!;
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [], items: [], getData: () => content } });
+    await act(async () => { composer.querySelector("textarea")!.dispatchEvent(paste); });
+    await click(button("发送", composer));
+    expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, content, expect.objectContaining({ pasteRanges }));
+    const pill = () => button("1 段粘贴文本", transcript());
+    expect(pill()).not.toBeNull();
+    expect(transcript().querySelector(".cli-bubble")).toBeNull();
+    await act(async () => socket.push({ type: "items", key: row.key, reset: true, items: [
+      { ...userItem("u", Date.now(), content), pasteRanges },
+    ] }));
+    expect(transcript().querySelectorAll(".na-sent-notes-pill")).toHaveLength(1);
+    expect(transcript().textContent).not.toContain("代码");
+    await click(pill());
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe(content);
+    expect(button("复制", transcript())).not.toBeNull();
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(transcript().querySelector(".na-sent-notes-popover")).toBeNull();
+  });
+
+  it("separates multiple pasted blocks from typed text and real annotations on history load", async () => {
+    const a = "引用「不是注释」\n注释：只是原文" + "甲".repeat(220);
+    const b = "乙".repeat(230);
+    const body = `检查🙂\n\n${a}\n\n${b}\n\n引用「原文」\n注释：真的注释`;
+    const pasteRanges = [a, b].map(part => ({ start: body.indexOf(part), length: part.length }));
+    fixture.fetchItems.mockResolvedValue({ items: [{ ...userItem("u", 1, body), pasteRanges }, userItem("u2", 2, b)], more: false });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const bubbles = transcript().querySelectorAll(".cli-bubble");
+    expect([...bubbles].map(node => node.textContent)).toEqual(["检查🙂", b]);
+    await click(button("2 段粘贴文本", transcript()));
+    expect([...transcript().querySelectorAll(".na-note-comment")].map(node => node.textContent)).toEqual([a, b]);
+    await click(button("1 条注释", transcript()));
+    expect(transcript().querySelector(".na-note-comment")?.textContent).toBe("真的注释");
+    expect(transcript().textContent).not.toContain("只是原文");
+  });
+
   it("closes sent annotations on blank space but keeps the detail and trigger interactive", async () => {
     fixture.fetchItems.mockResolvedValue({ items: [userItem("u", 1, "请检查\n\n引用「原文片段」\n注释：查看版本")], more: false });
     await mount({ devices: [device()], sessions: [session()] }, session().key);
@@ -2298,6 +2373,38 @@ describe("session pane", () => {
     await click(pill);
     await click(pill);
     expect(detail()).toBeNull();
+  });
+
+  it("renders leading recalled memory context outside the user bubble as a collapsible pre-reply strip", async () => {
+    const raw = `<nexbot-memory-context>
+## NexBot 自动召回记忆（nex_bot）
+- [decision] 「进行中」状态应使用亮绿色。：「进行中」状态应使用亮绿色。
+- [rule] 提交只做静态检查：严禁在此阶段构建。
+</nexbot-memory-context>
+
+1、设备在线标识应该是亮绿色`;
+    fixture.fetchItems.mockResolvedValue({
+      items: [userItem("u-mem", 1, raw), { kind: "assistant", id: "a-mem", ts: 2, text: "已收到" }],
+      more: false,
+    });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const bubble = transcript().querySelector("[data-testid=cli-user] .cli-bubble");
+    expect(bubble?.textContent).toBe("1、设备在线标识应该是亮绿色");
+    const strip = transcript().querySelector("[data-testid=cli-recalled-memory]");
+    expect(strip).not.toBeNull();
+    expect(transcript().querySelector("[data-testid=cli-user]")?.contains(strip)).toBe(false);
+    const toggle = strip!.querySelector(".na-memory-recall-toggle");
+    expect(toggle?.textContent).toContain("已召回 2 条记忆 · nex_bot");
+    expect(strip!.querySelector(".na-memory-recall-card")).toBeNull();
+    await click(toggle);
+    const card = strip!.querySelector(".na-memory-recall-card");
+    expect(card?.textContent).toContain("决策");
+    expect(card?.textContent).toContain("「进行中」状态应使用亮绿色。");
+    expect(card?.textContent).toContain("严禁在此阶段构建。");
+    await click(strip!.querySelector(".na-memory-recall-raw-btn"));
+    expect(strip!.querySelector(".na-memory-recall-raw")?.textContent).toContain("<nexbot-memory-context>");
+    await click(toggle);
+    expect(strip!.querySelector(".na-memory-recall-card")).toBeNull();
   });
 
   it("renders the transcript the Core returned", async () => {
@@ -2495,6 +2602,20 @@ describe("main session terminal", () => {
     expect(closes()).toContainEqual({ type: "term.close", sid: 10 });
   });
 
+  it("returns to chat if the session loses its terminal while it is visible", async () => {
+    const row = session();
+    await mount({ devices: [device()], sessions: [row] }, row.key);
+    await act(async () => socket.open());
+    await click(segment("terminal"));
+    await waitForOpen(1);
+    await accept(12);
+    await act(async () => socket.push({ type: "list.delta", upserts: [{ ...row, terminal: undefined, state: "stopped" }], removes: [] }));
+    await flush();
+    expect(container.querySelector(".cli-view-switch")).toBeNull();
+    expect(container.querySelector(".cli-term")).toBeNull();
+    expect(container.querySelector(".cli-chat-view")?.getAttribute("aria-hidden")).toBe("false");
+  });
+
   it("abandons a pending open when switching sessions and closes a late acknowledgment", async () => {
     await mount({ devices: [device()], sessions: [session(), session({ nativeId: "s2", title: "写测试" })] }, session().key);
     await act(async () => socket.open());
@@ -2536,14 +2657,15 @@ describe("main session terminal", () => {
   });
 
   it.each([
-    [session({ online: false }), "电脑离线"],
-    [session({ state: "stopped" }), "会话已停止"],
-    [session({ terminal: undefined }), "这个会话不在 NexBot 管理的终端里运行"],
-  ] as const)("disables unavailable sessions %o with reason %s", async (row, reason) => {
+    session({ online: false }),
+    session({ state: "stopped" }),
+    session({ terminal: undefined }),
+    session({ engine: "agy", liveIn: "background", sendVia: "acp", terminal: undefined }),
+  ])("hides both terminal entry points when unavailable: $key ($state)", async row => {
     await mount({ devices: [device()], sessions: [row] }, row.key);
-    expect(segment("terminal").disabled).toBe(true);
-    expect(segment("terminal").title).toBe(reason);
-    await click(segment("terminal"));
+    expect(container.querySelector(".cli-view-switch")).toBeNull();
+    await click(button("Git 工作区"));
+    expect(container.querySelector(".na-info-card footer")).toBeNull();
     expect(container.querySelector(".cli-term")).toBeNull();
   });
 });
@@ -2578,6 +2700,14 @@ describe("new session", () => {
     await typeInto(page.querySelector("textarea")!, "在项目中继续");
     await click(page.querySelector('button[type="submit"]'));
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
+  });
+
+  it("maps a retired Claude reviewer preference to ask instead of granting full access", async () => {
+    localStorage.setItem("nexagent.new-session.permissions", JSON.stringify({ claude: "auto" }));
+    const computer = device({ cliAgents: { ...device().cliAgents!, engines: ["claude"], features: ["dirs", "permissions", "permissionModes"] } });
+    await mount({ devices: [computer], sessions: [session({ cwd: ALPHA })] });
+    const page = await openNew();
+    expect(page.querySelector('button[aria-label="权限"]')?.textContent).toBe("每次询问");
   });
 
   it("starts each new Antigravity form with full access and sends an explicit override once", async () => {
@@ -2684,9 +2814,13 @@ describe("new session", () => {
     const online = choices.find((choice) => choice.textContent?.includes(notReady.name))!;
     const disconnected = choices.find((choice) => choice.textContent?.includes(offline.name))!;
     expect(online.disabled).toBe(false);
+    expect(online.dataset.offline).toBeUndefined();
     expect(online.textContent).toBe(notReady.name);
-    expect(disconnected.disabled).toBe(true);
+    expect(disconnected.disabled).toBe(false);
+    expect(disconnected.dataset.offline).toBe("true");
     expect(disconnected.textContent).toContain("离线");
+    await click(disconnected);
+    expect(page.querySelector(".na-new-path")?.textContent).toBe("电脑离线");
     await click(online);
     expect(page.querySelector(".na-new-path")?.textContent).toBe("终端组件不可用");
   });
@@ -3302,6 +3436,54 @@ describe("Git workspace card", () => {
     expect(offlineRow?.querySelector("b")?.textContent).toBe("darren-win-1");
     expect(offlineRow?.querySelector(".na-info-dot")?.getAttribute("data-online")).toBe("false");
     expect(offlineRow?.querySelector("small")?.textContent).toBe("离线");
+  });
+
+  it("keeps the short SHA separate and lets the user reveal the full branch name", async () => {
+    const branch = "nexagent/isolde-long-term-opt";
+    fixture.fetchGit.mockResolvedValue({ source: "worktree", branch, head: "f2391da33", files: [] });
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    await click(button("Git 工作区"));
+    const name = container.querySelector<HTMLButtonElement>(".na-info-branch")!;
+    expect(name.title).toBe(branch);
+    expect(name.getAttribute("aria-expanded")).toBe("false");
+    expect(name.nextElementSibling?.textContent).toBe("f2391da33");
+    await click(name);
+    expect(name.getAttribute("aria-expanded")).toBe("true");
+    expect(name.textContent).toBe(branch);
+    await click(name);
+    expect(name.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("polls Git only while visible, never overlaps reads and aborts on close", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, session().key);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    vi.useFakeTimers();
+    try {
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      fixture.fetchGit.mockResolvedValueOnce({ source: "worktree", head: "aaaaaaa", files: [] })
+        .mockResolvedValueOnce({ source: "worktree", head: "bbbbbbb", files: [] })
+        .mockImplementation(() => new Promise(() => {}));
+      await click(button("Git 工作区"));
+      expect(container.querySelector(".na-info-row code")?.textContent).toBe("aaaaaaa");
+      await advance(10_000);
+      expect(container.querySelector(".na-info-row code")?.textContent).toBe("bbbbbbb");
+      visibility.mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(2);
+      visibility.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(3);
+      const signal = fixture.fetchGit.mock.calls[2][1] as AbortSignal;
+      await click(button("Git 工作区"));
+      expect(signal.aborted).toBe(true);
+      await advance(20_000);
+      expect(fixture.fetchGit).toHaveBeenCalledTimes(3);
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("distinguishes linked worktrees from the main worktree, including fallback for older executors", async () => {

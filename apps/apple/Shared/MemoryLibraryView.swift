@@ -11,18 +11,17 @@ import AppKit
 struct LibraryScope: Hashable {
     let workspace: ObjectIdentifier
     let session: String?
-    let origin, core, boot: String
-    let privacyEpoch: Int
+    let origin, core: String
+    let generation: Int
     let assistants: [String: Int]
 
     @MainActor init?(_ workspace: WorkspaceStore) {
         guard workspace.connection == .connected, workspace.state != nil, let sync = workspace.sync else { return nil }
         self.workspace = ObjectIdentifier(workspace)
-        session = workspace.contentCacheScope
+        session = workspace.agentWorkspaceScope
         origin = workspace.client.origin.string
         core = sync.coreId
-        boot = sync.bootId
-        privacyEpoch = sync.privacyEpoch
+        generation = workspace.workspaceGeneration
         assistants = Dictionary(workspace.bots.map { ($0.id, $0.row.int("memory_epoch") ?? 0) }, uniquingKeysWith: max)
     }
 }

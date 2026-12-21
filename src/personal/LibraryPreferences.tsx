@@ -1,4 +1,4 @@
-// The knowledge library's options, in Settings → 长期记忆 (user, 12-17): the library has no settings of
+// The knowledge library's options, in Settings → 模型 → 记忆与压缩 (user, 12-17): the library has no settings of
 // its own, and its light/dark follows NexBot's appearance. Reading size and width stay on this device;
 // background chapter composing is a Core option.
 import { useEffect, useState } from "react";
@@ -7,6 +7,7 @@ import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { postLibrary, useLibrarySettings } from "./library-ui";
 import { SegmentedControl } from "./ui/motion";
+import { KnowledgeReminders } from "./KnowledgeReminders";
 
 const SIZES = [{ value: "15", label: "小" }, { value: "16", label: "标准" }, { value: "18", label: "大" }] as const;
 const WIDTHS = [{ value: "standard", label: "标准" }, { value: "wide", label: "宽版" }] as const;
@@ -54,5 +55,6 @@ export function LibraryPreferences({ active }: { active: boolean }) {
         disabled={!shelf || saving || (!shelf.enabled && !shelf.composeEnabled)} onChange={event => compose(event.target.checked)}/>
     </label>}
     {error && <p role="alert" className="model-error">{error}</p>}
+    {active && <KnowledgeReminders/>}
   </section>;
 }

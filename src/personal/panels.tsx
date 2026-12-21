@@ -5,7 +5,7 @@ import { AccountControls, AccountDeletion, useAccount } from "./auth";
 import { AccountMethods } from "./AccountMethods";
 import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, SlidersHorizontal, Smartphone, UserRound, X } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
-import { api, type State } from "./api";
+import { api, desktop, type State } from "./api";
 import { Devices } from "./DevicesPanel";
 import { ConnectorsPage } from "./ConnectorsPage";
 import { ModelSettingsPanels } from "./ModelSettings";
@@ -57,7 +57,7 @@ export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   stats: "用量统计",
   about: "关于",
 };
-export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
+export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, secretFocusItemId, secretFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; secretFocusItemId?: string | null; secretFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
   const pageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -100,7 +100,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category}/>
         <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>密钥</h2></div>
-          <SecretsSettings active={category === "secrets"} setDialog={setDialog} closeDialog={closeDialog}/>
+          <SecretsSettings active={category === "secrets"} focusItemId={secretFocusItemId} focusNonce={secretFocusNonce} setDialog={setDialog} closeDialog={closeDialog}/>
         </section>
         <section id={`${sectionId}-connectors`} hidden={category !== "connectors"} aria-label="连接器" className="preferences-panel">
           <ConnectorsPage state={state} refresh={refresh}/>
@@ -123,6 +123,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
 }
 
 function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void> }) {
+  const isAndroid = desktop?.platform === "android";
   const companionsEnabled = useCompanionsEnabled();
   const notifySupported = notificationsSupported();
   const [notifyOn, setNotifyOn] = useState(() => notificationsEnabled());
@@ -184,31 +185,35 @@ function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State
         </div>
       </div>
 
-      <div className="pref-group">
-        <h3 className="pref-group-label">工作区与通知</h3>
-        <div className="pref-card">
-          {state.todoSummary ? (
-            <div className="pref-row pref-row-todo">
-              <div className="pref-copy">
-                <strong>今日待办</strong>
+      {(!isAndroid || state.todoSummary) ? (
+        <div className="pref-group">
+          <h3 className="pref-group-label">{isAndroid ? "工作区" : "工作区与通知"}</h3>
+          <div className="pref-card">
+            {state.todoSummary ? (
+              <div className="pref-row pref-row-todo">
+                <div className="pref-copy">
+                  <strong>今日待办</strong>
+                </div>
+                <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh} asSwitch/>
               </div>
-              <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh}/>
-            </div>
-          ) : null}
-          <div className="pref-row">
-            <div className="pref-copy">
-              <strong>会话通知</strong>
-              {!notifySupported ? <small>当前环境不支持系统通知</small> : notifyHint ? <small>{notifyHint}</small> : null}
-            </div>
-            <Switch
-              aria-label="会话通知"
-              checked={notifyOn}
-              disabled={!notifySupported || notifyPending}
-              onChange={(event) => void toggleNotify(event.target.checked)}
-            />
+            ) : null}
+            {!isAndroid ? (
+              <div className="pref-row">
+                <div className="pref-copy">
+                  <strong>会话通知</strong>
+                  {!notifySupported ? <small>当前环境不支持系统通知</small> : notifyHint ? <small>{notifyHint}</small> : null}
+                </div>
+                <Switch
+                  aria-label="会话通知"
+                  checked={notifyOn}
+                  disabled={!notifySupported || notifyPending}
+                  onChange={(event) => void toggleNotify(event.target.checked)}
+                />
+              </div>
+            ) : null}
           </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }

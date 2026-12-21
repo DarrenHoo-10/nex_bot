@@ -498,8 +498,13 @@ extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? sel
 @MainActor
 final class CliAgentsModelTests: XCTestCase {
     final class Notes: CliNotifying {
-        var sent: [(title: String, body: String, key: String)] = []
-        func notify(title: String, body: String, key: CliSessionKey) { sent.append((title, body, key)) }
+        var sent: [(title: String, subtitle: String?, body: String, key: String, kind: CliNotificationKind)] = []
+        func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+            sent.append((title, nil, body, key, kind))
+        }
+        func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+            sent.append((title, subtitle, body, key, kind))
+        }
     }
 
     struct Rig {
@@ -1039,6 +1044,130 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.stop()
     }
 
+    func testMobileNotificationsRequireAnExplicitRoot() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        var unknown = cliSessionJSON("d1:claude:unknown")
+        unknown.removeValue(forKey: "mobileNotify")
+        var worker = cliSessionJSON("d1:claude:worker")
+        worker["mobileNotify"] = false
+        var fork = cliSessionJSON("d1:claude:fork")
+        fork["forkOf"] = "s1"
+        var side = cliSessionJSON("d1:claude:side")
+        side["sideOf"] = "s1"
+        r.socket.push(listMessage([cliSessionJSON(), unknown, worker, fork, side]))
+        await eventually { r.model.sessions.count == 5 }
+        XCTAssertNotNil(r.model.mobileRoot("d1:claude:s1"))
+        for id in ["unknown", "worker", "fork", "side"] {
+            XCTAssertNil(r.model.mobileRoot("d1:claude:" + id))
+        }
+    }
+
+    #if os(iOS)
+    func testNotificationsNeverFallBackToTheRawSessionTitle() async {
+        let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "running")], "requests": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.sessions.count == 1 }
+        r.model.setNotifications(true)
+        r.model.isForeground = { false }
+        let key = "d1:claude:s1"
+        var view = CliAttentionView(key: key, phase: .working, rank: 30, counted: false, since: 1)
+        view.mobileTitle = "安全标题"
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 0, unread: 0)))
+        var waiting = cliSession(state: .waiting)
+        waiting.mobileNotify = true
+        r.model.handle(.message(.list(devices: [], sessions: [waiting])))
+        let request = cliRequest(expires: CliAgentsModel.currentMs() + 60_000)
+        r.model.handle(.message(.requests(key: key, requests: [request])))
+        view.phase = .asked
+        view.mobileTitle = nil
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 0, unread: 0)))
+        XCTAssertEqual(r.notes.sent.map { $0.title }, ["安全标题", "Agent 会话", "Agent 会话"])
+    }
+
+    func testAttentionCompletionDeduplicatesReplayedSnapshots() async {
+        let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "idle")], "requests": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.sessions.count == 1 }
+        r.model.setNotifications(true, persist: false)
+        r.model.isForeground = { false }
+        let key = "d1:claude:s1"
+        var root = cliSession(state: .idle)
+        root.mobileNotify = true
+        r.model.handle(.message(.list(devices: [], sessions: [root])))
+        // Seed initial snapshot silently.
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0)))
+        var done = CliAttentionView(key: key, phase: .done, rank: 20, counted: false, since: 42)
+        done.mobileTitle = "通知重构"
+        done.mobilePreview = "结论：已完成"
+        r.model.handle(.message(.attention(sessions: [done], needsYou: 0, unread: 1)))
+        // Flicker through idle and replay the exact same (key, done, since=42) must not notify twice.
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0)))
+        r.model.handle(.message(.attention(sessions: [done], needsYou: 0, unread: 1)))
+        XCTAssertEqual(r.notes.sent.count, 1)
+        XCTAssertEqual(r.notes.sent[0].title, "通知重构")
+        XCTAssertEqual(r.notes.sent[0].body, "结论：已完成")
+    }
+
+    func testForegroundSessionSuppressionAndMobileCompletionsDeliverOnceOutsideActiveSession() async {
+        let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "idle"), cliSessionJSON("d1:claude:s2", state: "idle")], "requests": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.sessions.count == 2 }
+        r.model.setNotifications(true, persist: false)
+        r.model.isForeground = { true }
+        var activeKey: CliSessionKey? = "d1:claude:s1"
+        r.model.suppressesNotification = { key in activeKey == key }
+
+        var s1 = cliSession("d1:claude:s1", state: .idle)
+        s1.mobileNotify = true
+        var s2 = cliSession("d1:claude:s2", state: .idle)
+        s2.mobileNotify = true
+        r.model.handle(.message(.list(devices: [], sessions: [s1, s2])))
+
+        // Seed initial snapshot including an old mobileCompletion -> must not notify.
+        var oldComp = CliAttentionView(key: s2.key, phase: .done, rank: 20, counted: false, since: 10)
+        oldComp.mobileTitle = "旧任务"
+        oldComp.mobilePreview = "旧结论"
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0, mobileCompletions: [oldComp])))
+        XCTAssertTrue(r.notes.sent.isEmpty)
+
+        // Completion for the currently visible session (s1) is suppressed even in foreground.
+        var visibleComp = CliAttentionView(key: s1.key, phase: .done, rank: 20, counted: false, since: 50)
+        visibleComp.mobileTitle = "正在看的会话"
+        visibleComp.mobilePreview = "不应打扰"
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0, mobileCompletions: [visibleComp])))
+        XCTAssertTrue(r.notes.sent.isEmpty)
+
+        // Completion for another session (s2) via mobileCompletions (desktop auto-seen) fires once silently with safe subtitle.
+        var bgComp = CliAttentionView(key: s2.key, phase: .done, rank: 20, counted: false, since: 60)
+        bgComp.mobileTitle = "主会话"
+        bgComp.mobileSubtitle = "Studio Mac"
+        bgComp.mobilePreview = "结论：电脑自动已读后手机仍收到提醒"
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0, mobileCompletions: [bgComp])))
+        XCTAssertEqual(r.notes.sent.count, 1)
+        XCTAssertEqual(r.notes.sent[0].key, s2.key)
+        XCTAssertEqual(r.notes.sent[0].subtitle, "Studio Mac")
+        XCTAssertEqual(r.notes.sent[0].body, "结论：电脑自动已读后手机仍收到提醒")
+        XCTAssertEqual(r.notes.sent[0].kind, .reply)
+
+        // Error for another session (s2) via mobileCompletions (desktop auto-seen) also fires once with error kind and omitted unsafe subtitle.
+        var bgErr = CliAttentionView(key: s2.key, phase: .error, rank: 0, counted: true, since: 70, error: "HTTP 502")
+        bgErr.mobileTitle = "主会话"
+        bgErr.mobilePreview = "HTTP 502"
+        r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0, mobileCompletions: [bgErr])))
+        XCTAssertEqual(r.notes.sent.count, 2)
+        XCTAssertEqual(r.notes.sent[1].key, s2.key)
+        XCTAssertNil(r.notes.sent[1].subtitle)
+        XCTAssertEqual(r.notes.sent[1].body, "出错：HTTP 502")
+        XCTAssertEqual(r.notes.sent[1].kind, .error)
+
+        // Leaving s1 later must not replay the already-suppressed (s1, done, 50), and replaying s2 must deduplicate.
+        activeKey = nil
+        r.model.handle(.message(.attention(sessions: [visibleComp, bgComp, bgErr], needsYou: 1, unread: 2)))
+        XCTAssertEqual(r.notes.sent.count, 2)
+    }
+    #endif
+
     func testNotificationsOnlyWhenAwayAndNew() async {
         // the first look (the snapshot) is silent, even for a session that is already waiting
         let r = await rig { _ in .json(["devices": [["id": "d1", "name": "办公室", "online": true]],
@@ -1051,14 +1180,28 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertTrue(r.notes.sent.isEmpty, "a session that was already waiting is not new")
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON(state: "waiting")], "removes": []])
         await eventually { r.notes.sent.count == 1 }
-        XCTAssertEqual(r.notes.sent[0].title, "修复登录"); XCTAssertEqual(r.notes.sent[0].body, "等你处理"); XCTAssertEqual(r.notes.sent[0].key, "d1:claude:s1")
+        #if os(iOS)
+        XCTAssertEqual(r.notes.sent[0].title, "Agent 会话")
+        XCTAssertEqual(r.notes.sent[0].body, "需要你确认一下")
+        #else
+        XCTAssertEqual(r.notes.sent[0].title, "修复登录")
+        XCTAssertEqual(r.notes.sent[0].body, "等你处理")
+        #endif
+        XCTAssertEqual(r.notes.sent[0].key, "d1:claude:s1")
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON(state: "waiting")], "removes": []])
         try? await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(r.notes.sent.count, 1, "still waiting is not new")
-        let request: [String: Any] = ["id": "r1", "key": "d1:claude:s1", "kind": "permission", "tool": "Bash", "summary": "rm -rf build", "createdAt": 1, "expiresAt": CliAgentsModel.currentMs() + 60_000]
+        let request: [String: Any] = ["id": "r1", "key": "d1:claude:s1", "kind": "permission", "tool": "Bash", "summary": "rm -rf build",
+                                      "mobileTitle": "安全标题", "mobilePreview": "需要清理构建目录", "createdAt": 1, "expiresAt": CliAgentsModel.currentMs() + 60_000]
         r.socket.push(["type": "requests", "key": "d1:claude:s1", "requests": [request]])
         await eventually { r.notes.sent.count == 2 }
+        #if os(iOS)
+        XCTAssertEqual(r.notes.sent[1].title, "安全标题")
+        XCTAssertEqual(r.notes.sent[1].body, "需要清理构建目录")
+        #else
+        XCTAssertEqual(r.notes.sent[1].title, "修复登录")
         XCTAssertEqual(r.notes.sent[1].body, "Bash rm -rf build")
+        #endif
         r.model.isForeground = { true }
         r.socket.push(["type": "list.delta", "upserts": [cliSessionJSON("d1:claude:w", state: "idle")], "removes": []])
         await eventually { r.model.sessions.contains { $0.key == "d1:claude:w" && $0.state == .idle } }
@@ -1077,6 +1220,9 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertEqual(CliAgentsModel(client: { client }, defaults: defaults).selectedKey, "d1:claude:s1")
         model.setNotifications(true)
         XCTAssertTrue(CliAgentsModel(client: { client }, defaults: defaults).notificationsOn)
+        model.setNotifications(false, persist: false)
+        XCTAssertFalse(model.notificationsOn)
+        XCTAssertTrue(CliAgentsModel(client: { client }, defaults: defaults).notificationsOn, "non-persisted toggle must not overwrite legacy/Mac defaults")
         model.select(nil)
         XCTAssertNil(CliAgentsModel(client: { client }, defaults: defaults).selectedKey)
     }

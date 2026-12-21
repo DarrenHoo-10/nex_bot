@@ -22,6 +22,7 @@ import {
   DRAFT_TTL_MS,
   HUMAN_SEND_COOLDOWN_MS,
   INPUT_GUARD_TIMEOUT_MESSAGE,
+  MOBILE_PENDING_MAX_DELAY_MS,
   isCliReplyQuestion,
   isHumanSendActor,
 } from "./attention.ts";
@@ -814,11 +815,11 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
       { kind: "assistant", id: "final2", ts: 1999, text: "All done.", replyPhase: "final" },
     ] });
     vi.advanceTimersByTime(ATTENTION_GRACE_MS);
-    expect(attention.snapshot().sessions[0]?.phase).toBe("done");
+    expect(attention.snapshot().sessions[0]).toMatchObject({ phase: "done", mobilePreview: "All done." });
     send({ type: "cli.turns", deviceNow: 2010, turns: [
       { ...digest, turnId: "t2", startedAt: 1100, endedAt: 2000, reply: "Which option works?" },
     ] });
-    expect(attention.snapshot().sessions[0]?.phase).toBe("asked");
+    expect(attention.snapshot().sessions[0]).toMatchObject({ phase: "asked", mobilePreview: "Which option works?" });
     attention.seenAll();
     expect(attention.snapshot()).toEqual({ sessions: [], needsYou: 0, unread: 0 });
     expect(device.ops("read")).toHaveLength(0);
@@ -1640,5 +1641,345 @@ describe("review fixes (#4, #5, #7, #14)", () => {
     }
     expect(pushes).toBeGreaterThanOrEqual(1);
     off();
+  });
+
+  it("prefers workbench titles and full cached replies over head-truncated ledger tails for mobile projections", async () => {
+    const f = await fixture();
+    const { cliAttention: attention, cliHub: hub } = f.app;
+    const device = await f.connect("mac-mobile-proj", [
+      wire("s-full", "/w/app", { title: "我想让你看一下为什么还要回到bot里面开启回复提醒啊，其次是锁屏通知" }),
+      wire("s-tail", "/w/app", { title: "我想让你看一下为什么通知摘要从中间截断了" }),
+      wire("s-380", "/w/app", { title: "380 字完整答复测试" }),
+      wire("s-400", "/w/app", { title: "400 字完整答复测试" }),
+    ]);
+    fakeTime(attention);
+    const fullKey = device.key("s-full");
+    const tailKey = device.key("s-tail");
+    const complete380Key = device.key("s-380");
+    const complete400Key = device.key("s-400");
+    f.app.store.run(
+      "INSERT INTO cli_agent_workbench(id,session_key,kind,title,created_at,updated_at) VALUES('wb-full',?,'main','移动端通知总开关',1,1)",
+      fullKey,
+    );
+
+    const longBody = "已完成。\n\n" + "先检查了推送注册与本地兜底路径。".repeat(30) + "\n\n结论：已统一消息通知总开关并独立展示完成结果。";
+    const tailSlice = Array.from(longBody).slice(-400).join("");
+    const send = (ref: string, message: object) => hub.fromDevice(device.id, { ref, ...message });
+
+    // Watched session with full recent item matching the 400-char ledger tail uses the clean full reply + workbench title.
+    send("claude:s-full", { type: "cli.items", items: [{ kind: "assistant", id: "m-full", ts: 1995, text: longBody, replyPhase: "final" }] });
+    send("claude:s-full", { type: "cli.turn", turn: 1, reason: "end", endedAt: 2000 });
+    send("claude:s-full", { type: "cli.turns", deviceNow: 2010, turns: [{
+      turnId: "t-full", startedAt: 1500, endedAt: 2000, outcome: "end", prompt: "检查", reply: tailSlice,
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    }] });
+
+    // Unwatched session with only a 400-char tail-sliced ledger drops the chopped head cleanly and strips title lead-in.
+    const choppedTail = "半截上下文被截断在这里。\n" + "排查详情。".repeat(75) + "\n结论：锁屏摘要不再从中间截断。";
+    send("claude:s-tail", { type: "cli.turn", turn: 1, reason: "end", endedAt: 2000 });
+    send("claude:s-tail", { type: "cli.turns", deviceNow: 2010, turns: [{
+      turnId: "t-tail", startedAt: 1500, endedAt: 2000, outcome: "end", prompt: "检查", reply: Array.from(choppedTail).slice(-400).join(""),
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    }] });
+
+    // Unwatched sessions with complete replies at and below the 400-cp ledger limit must NOT drop line 0.
+    const complete380FirstLine = "第一句是完整结果，共核对 12 项配置全部通过。";
+    const complete380Reply = `${complete380FirstLine}\n${"补充说明。".repeat(70)}`;
+    expect(Array.from(complete380Reply).length).toBeGreaterThan(360);
+    expect(Array.from(complete380Reply).length).toBeLessThan(400);
+    send("claude:s-380", { type: "cli.turn", turn: 1, reason: "end", endedAt: 2000 });
+    send("claude:s-380", { type: "cli.turns", deviceNow: 2010, turns: [{
+      turnId: "t-380", startedAt: 1500, endedAt: 2000, outcome: "end", prompt: "检查", reply: complete380Reply,
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    }] });
+
+    const complete400FirstLine = "恰好四百字符的完整答复，第一行不能被误判为截断而丢失。";
+    const complete400Reply = `${complete400FirstLine}\n${"补充信息。".repeat(67)}${"补".repeat(37)}`;
+    expect(Array.from(complete400Reply).length).toBe(400);
+    send("claude:s-400", { type: "cli.turn", turn: 1, reason: "end", endedAt: 2100 });
+    send("claude:s-400", { type: "cli.turns", deviceNow: 2110, turns: [{
+      turnId: "t-400", startedAt: 2050, endedAt: 2100, outcome: "end", prompt: "再次检查", reply: complete400Reply,
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    }] });
+
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    const byKey = new Map(attention.snapshot().sessions.map(s => [s.key, s]));
+    expect(byKey.get(fullKey)).toMatchObject({
+      phase: "done",
+      mobileTitle: "移动端通知总开关",
+      mobilePreview: "结论：已统一消息通知总开关并独立展示完成结果。",
+    });
+    expect(byKey.get(tailKey)).toMatchObject({
+      phase: "done",
+      mobileTitle: "为什么通知摘要从中间截断了",
+      mobilePreview: "结论：锁屏摘要不再从中间截断。",
+    });
+    expect(byKey.get(complete380Key)?.mobilePreview?.startsWith(complete380FirstLine)).toBe(true);
+    expect(byKey.get(complete400Key)?.mobilePreview?.startsWith(complete400FirstLine)).toBe(true);
+  });
+
+  it("backfills mobile_seen_at from seen_at in migration 119 without replaying old turns", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-attention-m119-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const key = randomBytes(32);
+    let store = new CoreStore(dir, key, "synthetic");
+    cleanups.push(() => store.close());
+    store.db.exec(`ALTER TABLE cli_session_attention DROP COLUMN mobile_seen_at;
+      DELETE FROM schema_migrations WHERE version = 119;`);
+    store.run(
+      `INSERT INTO cli_session_attention(session_key, workspace_id, owner_user_id, turn_ended_at, turn_device_ended_at, turn_reason, turn_by_bot, seen_at)
+       VALUES('dev-1:claude:old', ?, ?, 1000, 999, 'end', 0, 2000)`,
+      store.workspace,
+      store.owner,
+    );
+    store.close();
+
+    store = new CoreStore(dir, key, "synthetic");
+    expect(store.all("SELECT version FROM schema_migrations WHERE version=119")).toHaveLength(1);
+    const row = store.get("SELECT seen_at, mobile_seen_at FROM cli_session_attention WHERE session_key='dev-1:claude:old'");
+    expect(row).toEqual({ seen_at: 2000, mobile_seen_at: 2000 });
+  });
+
+  it("preserves main-session completion and error after desktop-auto seen, excludes non-root/asked without residue, and never replays on expiry or restart", async () => {
+    const f = await fixture();
+    const { cliAttention: attention, cliHub: hub, cliRoutes, cliWorkbench, store } = f.app;
+    const device = await f.connect("Studio Mac", [
+      wire("s-main", "/w/app", { title: "帮我排查通知链路" }),
+      wire("s-error", "/w/app", { title: "帮我检查部署脚本" }),
+      wire("s-asked", "/w/app", { title: "确认发版时间" }),
+      wire("s-race", "/w/app", { title: "竞态验证会话" }),
+      wire("s-all", "/w/app", { title: "全部已读验证" }),
+      wire("s-resume", "/w/app", { title: "继续运行验证" }),
+      wire("s-fork", "/w/app", { title: "分支子会话" }),
+      wire("s-worker", "/w/app", { title: "协作子任务" }),
+      wire("s-after", "/w/app", { title: "超时后电脑已读" }),
+      wire("s-expire", "/w/app", { title: "过期不回放验证" }),
+      wire("s-restart", "/w/app", { title: "重启不回放验证" }),
+    ]);
+    const mainKey = device.key("s-main");
+    const errorKey = device.key("s-error");
+    const askedKey = device.key("s-asked");
+    const raceKey = device.key("s-race");
+    const allKey = device.key("s-all");
+    const resumeKey = device.key("s-resume");
+    const forkKey = device.key("s-fork");
+    const workerKey = device.key("s-worker");
+    const afterKey = device.key("s-after");
+    const expireKey = device.key("s-expire");
+    const restartKey = device.key("s-restart");
+
+    // Legal child session fixtures:
+    // 1) Workbench fork child via cliWorkbench (obeys CHECK kind IN ('main','fork','side')).
+    const parentWb = cliWorkbench.resolve(mainKey);
+    const forkWb = cliWorkbench.branch(String(parentWb.id), "req-fork-desktop-auto", { kind: "fork", title: "分支子会话" });
+    cliWorkbench.bind(String(forkWb.id), forkKey);
+    // 2) Real multi-agent collaboration worker row.
+    const setupAt = Date.now();
+    store.insert("cli_team_runs", {
+      id: "run-desktop-auto", lead_key: mainKey, device_id: device.id, title: "协作任务", cwd: "/w/app",
+      status: "active", limits_json: "{}", created_at: setupAt, updated_at: setupAt,
+    });
+    store.insert("cli_team_workers", {
+      id: "worker-desktop-auto", run_id: "run-desktop-auto", name: "claude-1", engine: "claude",
+      device_id: device.id, session_key: workerKey, cwd: "/w/app", permissions: "ask",
+      status: "active", created_at: setupAt, updated_at: setupAt,
+    });
+
+    // Validate real HTTP 400 rejection on real timers before entering fakeTime.
+    expect((await f.http("cli-agents/seen", { key: mainKey, source: "bogus" })).status).toBe(400);
+    expect((await f.http("cli-agents/seen", { all: true, source: "desktop-auto" })).status).toBe(400);
+
+    fakeTime(attention);
+    const seenRoute = (data: Record<string, unknown>) => cliRoutes.handle({
+      method: "POST",
+      pathname: "/api/cli-agents/seen",
+      search: new URLSearchParams(),
+      sessionId: store.session,
+      owner: true,
+      data,
+    });
+    const attentionRow = (key: string) => store.get(
+      "SELECT turn_ended_at, seen_at, mobile_seen_at FROM cli_session_attention WHERE session_key=?",
+      key,
+    );
+
+    // Watch sessions so pendingResult / mobilePendingResult surface during grace.
+    const unwatch = [mainKey, errorKey, askedKey, raceKey, allKey, resumeKey, forkKey, workerKey].map(k => hub.subscribe(k, () => {}));
+    cleanups.push(() => { for (const off of unwatch) off(); });
+
+    const seenEvents: Array<{
+      unread: number;
+      needsYou: number;
+      mobileCompletions?: Array<{
+        key: string;
+        phase: string;
+        counted: boolean;
+        mobileTitle?: string;
+        mobileSubtitle?: string;
+        mobilePreview?: string;
+      }>;
+    }> = [];
+    const offAttention = attention.onChange((snap) => {
+      seenEvents.push({
+        unread: snap.unread,
+        needsYou: snap.needsYou,
+        mobileCompletions: snap.mobileCompletions?.map(v => ({
+          key: v.key,
+          phase: v.phase,
+          counted: v.counted,
+          mobileTitle: v.mobileTitle,
+          mobileSubtitle: v.mobileSubtitle,
+          mobilePreview: v.mobilePreview,
+        })),
+      });
+    });
+    cleanups.push(offAttention);
+
+    const completeTurn = (ref: string, opts: { turn: number; endedAt: number; reply?: string; error?: string }) => {
+      if (opts.reply !== undefined) {
+        hub.fromDevice(device.id, {
+          ref,
+          type: "cli.items",
+          items: [{ kind: "assistant", id: `m-${ref}-${opts.turn}-${opts.endedAt}`, ts: opts.endedAt - 5, text: opts.reply, replyPhase: "final" }],
+        });
+      }
+      hub.fromDevice(device.id, {
+        ref,
+        type: "cli.turn",
+        turn: opts.turn,
+        reason: opts.error !== undefined ? "error" : "end",
+        endedAt: opts.endedAt,
+        ...(opts.error !== undefined ? { error: opts.error } : {}),
+      });
+    };
+
+    completeTurn("claude:s-main", { turn: 1, endedAt: 2_000, reply: "结论：已修复电脑自动已读吞掉手机提醒的问题。" });
+    completeTurn("claude:s-error", { turn: 1, endedAt: 2_000, error: "HTTP 502" });
+    completeTurn("claude:s-asked", { turn: 1, endedAt: 2_000, reply: "检查完毕，要现在发布吗？" });
+    completeTurn("claude:s-race", { turn: 1, endedAt: 2_000, reply: "结论：竞态测试结果。" });
+    completeTurn("claude:s-all", { turn: 1, endedAt: 2_000, reply: "结论：全部已读测试结果。" });
+    completeTurn("claude:s-resume", { turn: 1, endedAt: 2_000, reply: "结论：继续运行前的旧结果。" });
+    completeTurn("claude:s-fork", { turn: 1, endedAt: 2_000, reply: "结论：分支子会话不应触发手机提醒。" });
+    completeTurn("claude:s-worker", { turn: 1, endedAt: 2_000, reply: "结论：协作子任务不应触发手机提醒。" });
+    vi.advanceTimersByTime(500);
+
+    // `.asked` surfaces immediately with no 20s grace.
+    expect(attention.snapshot().sessions.find(s => s.key === askedKey)?.phase).toBe("asked");
+
+    // Desktop auto-marks all sessions seen during the 20s grace window.
+    for (const key of [mainKey, errorKey, askedKey, raceKey, allKey, resumeKey, forkKey, workerKey]) {
+      expect(await seenRoute({ key, source: "desktop-auto" })).toEqual({ status: 200, body: { ok: true } });
+    }
+    // A second desktop window auto-marking the same main/error turns during grace must not cancel mobile alerts.
+    expect(await seenRoute({ key: mainKey, source: "desktop-auto" })).toEqual({ status: 200, body: { ok: true } });
+    expect(await seenRoute({ key: errorKey, source: "desktop-auto" })).toEqual({ status: 200, body: { ok: true } });
+
+    const afterDesktopAuto = attention.snapshot();
+    expect(afterDesktopAuto.unread).toBe(0);
+    expect(afterDesktopAuto.needsYou).toBe(0);
+    const byKeyDuringGrace = new Map(afterDesktopAuto.sessions.map(s => [s.key, s]));
+    expect(byKeyDuringGrace.get(mainKey)).toMatchObject({ phase: "idle", mobilePendingResult: true });
+    expect(byKeyDuringGrace.get(mainKey)?.pendingResult).toBeUndefined();
+    expect(byKeyDuringGrace.get(errorKey)).toMatchObject({ phase: "idle", mobilePendingResult: true });
+    expect(byKeyDuringGrace.get(errorKey)?.pendingResult).toBeUndefined();
+    expect(byKeyDuringGrace.get(raceKey)).toMatchObject({ phase: "idle", mobilePendingResult: true });
+    expect(byKeyDuringGrace.get(askedKey)).toBeUndefined();
+    expect(byKeyDuringGrace.get(forkKey)).toBeUndefined();
+    expect(byKeyDuringGrace.get(workerKey)).toBeUndefined();
+
+    // Non-root and already-notified `.asked` sessions immediately advance mobile_seen_at (no permanent residue).
+    for (const key of [askedKey, forkKey, workerKey]) {
+      const row = attentionRow(key);
+      expect(Number(row?.mobile_seen_at)).toBeGreaterThanOrEqual(Number(row?.turn_ended_at));
+    }
+
+    // Race: phone opens s-race during grace and sends source="mobile" -> cancels its mobile alert.
+    vi.advanceTimersByTime(2_000);
+    expect(await seenRoute({ key: raceKey, source: "mobile" })).toEqual({ status: 200, body: { ok: true } });
+    expect(attention.snapshot().sessions.find(s => s.key === raceKey)).toBeUndefined();
+    expect(Number(attentionRow(raceKey)?.mobile_seen_at)).toBeGreaterThanOrEqual(Number(attentionRow(raceKey)?.turn_ended_at));
+
+    // Session s-resume starts running again during grace -> cancels old turn's mobile alert.
+    hub.fromDevice(device.id, {
+      type: "cli.sessions", full: false, upserts: [wire("s-resume", "/w/app", { state: "running" })], removes: [], seq: ++seq,
+    });
+    vi.advanceTimersByTime(500);
+    expect(Number(attentionRow(resumeKey)?.mobile_seen_at)).toBeGreaterThanOrEqual(Number(attentionRow(resumeKey)?.turn_ended_at));
+
+    // Let s-error, s-all, and s-main mature past 20s grace while desktop stays read.
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    const emitted = seenEvents.flatMap(e => e.mobileCompletions ?? []);
+    expect(emitted.map(e => e.key)).toEqual([errorKey, allKey, mainKey]);
+    expect(emitted[0]).toMatchObject({
+      key: errorKey,
+      phase: "error",
+      counted: true,
+      mobileTitle: "部署脚本",
+      mobileSubtitle: "Studio Mac",
+      mobilePreview: "HTTP 502",
+    });
+    expect(emitted[2]).toMatchObject({
+      key: mainKey,
+      phase: "done",
+      counted: false,
+      mobileTitle: "排查通知链路",
+      mobileSubtitle: "Studio Mac",
+      mobilePreview: "结论：已修复电脑自动已读吞掉手机提醒的问题。",
+    });
+    expect(attention.snapshot().unread).toBe(0);
+    expect(attention.snapshot().needsYou).toBe(0);
+
+    // Emitted rows immediately consume mobile_seen_at so subsequent recomputes never replay.
+    for (const key of [errorKey, allKey, mainKey]) {
+      const row = attentionRow(key);
+      expect(Number(row?.mobile_seen_at)).toBeGreaterThanOrEqual(Number(row?.turn_ended_at));
+    }
+    const countBefore = seenEvents.filter(e => (e.mobileCompletions?.length ?? 0) > 0).length;
+    attention.flush();
+    expect(seenEvents.filter(e => (e.mobileCompletions?.length ?? 0) > 0).length).toBe(countBefore);
+
+    // Explicit seenAll during grace suppresses a desktop-auto-seen main session.
+    completeTurn("claude:s-all", { turn: 2, endedAt: 50_000, reply: "结论：这次会被全部已读抑制。" });
+    vi.advanceTimersByTime(500);
+    expect(await seenRoute({ key: allKey, source: "desktop-auto" })).toEqual({ status: 200, body: { ok: true } });
+    expect(await seenRoute({ all: true })).toEqual({ status: 200, body: { ok: true } });
+    seenEvents.length = 0;
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    expect(seenEvents.flatMap(e => e.mobileCompletions ?? [])).toEqual([]);
+
+    // Desktop auto-seen AFTER 20s grace (normal done already surfaced) clears both desktop and mobile without re-emitting.
+    completeTurn("claude:s-after", { turn: 1, endedAt: 90_000, reply: "结论：超过 20 秒后在电脑查看。" });
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS + 1_000);
+    expect(attention.snapshot().sessions.find(s => s.key === afterKey)).toMatchObject({
+      phase: "done",
+      mobileSubtitle: "Studio Mac",
+    });
+    seenEvents.length = 0;
+    expect(await seenRoute({ key: afterKey, source: "desktop-auto" })).toEqual({ status: 200, body: { ok: true } });
+    expect(attention.snapshot().sessions.find(s => s.key === afterKey)).toBeUndefined();
+    expect(seenEvents.flatMap(e => e.mobileCompletions ?? [])).toEqual([]);
+    expect(Number(attentionRow(afterKey)?.mobile_seen_at)).toBeGreaterThanOrEqual(Number(attentionRow(afterKey)?.turn_ended_at));
+
+    // Expired desktop-auto pending result (e.g. host sleep past grace + max delay) retires without replaying.
+    completeTurn("claude:s-expire", { turn: 1, endedAt: 130_000, reply: "结论：过期后不应回放。" });
+    vi.advanceTimersByTime(500);
+    expect(await seenRoute({ key: expireKey, source: "desktop-auto" })).toEqual({ status: 200, body: { ok: true } });
+    expect(Number(attentionRow(expireKey)?.mobile_seen_at)).toBeLessThan(Number(attentionRow(expireKey)?.turn_ended_at));
+    seenEvents.length = 0;
+    vi.setSystemTime(Date.now() + ATTENTION_GRACE_MS + MOBILE_PENDING_MAX_DELAY_MS + 5_000);
+    attention.flush();
+    expect(seenEvents.flatMap(e => e.mobileCompletions ?? [])).toEqual([]);
+    expect(Number(attentionRow(expireKey)?.mobile_seen_at)).toBeGreaterThanOrEqual(Number(attentionRow(expireKey)?.turn_ended_at));
+
+    // Core restart retires pre-restart desktop-auto pending rows instead of replaying after boot.
+    completeTurn("claude:s-restart", { turn: 1, endedAt: 170_000, reply: "结论：重启后不应回放。" });
+    vi.advanceTimersByTime(500);
+    expect(await seenRoute({ key: restartKey, source: "desktop-auto" })).toEqual({ status: 200, body: { ok: true } });
+    expect(Number(attentionRow(restartKey)?.mobile_seen_at)).toBeLessThan(Number(attentionRow(restartKey)?.turn_ended_at));
+    const restarted = new CliAttention(store, hub, f.app.botLinks, () => {}, { debounceMs: 30 });
+    cleanups.push(() => restarted.close());
+    expect(Number(attentionRow(restartKey)?.mobile_seen_at)).toBeGreaterThanOrEqual(Number(attentionRow(restartKey)?.turn_ended_at));
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    expect(restarted.snapshot().mobileCompletions).toBeUndefined();
   });
 });

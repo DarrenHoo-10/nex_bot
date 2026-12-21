@@ -69,6 +69,56 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
 
 final class AgentRenderingTests: XCTestCase {
     #if os(iOS)
+    func testIslandReactionTracksWorkButIgnoresTextEdits() throws {
+        var state = NexActivityAttributes.ContentState()
+        XCTAssertNil(state.islandUpdate)
+        state.working = 1
+        state.phase = "working"
+        state.key = "agent"
+        state.items = [.init(key: "agent", phase: "working", title: "助手", preview: "", since: 1)]
+        let first = try XCTUnwrap(state.islandUpdate)
+        state.items = [.init(key: "agent", phase: "working", title: "新标题", preview: "更新", since: 1)]
+        XCTAssertEqual(state.islandUpdate, first)
+        state.working = 2
+        XCTAssertNotEqual(state.islandUpdate, first)
+        state.working = 1
+        state.items = [.init(key: "agent", phase: "working", title: "助手", preview: "", since: 2)]
+        XCTAssertNotEqual(state.islandUpdate, first)
+
+        // APNs may drop the detail rows when the payload is too large.
+        state.items = []
+        state.working = 0
+        state.waiting = 1
+        state.phase = "needs_you"
+        let waiting = try XCTUnwrap(state.islandUpdate)
+        state.key = "other"
+        XCTAssertNotEqual(state.islandUpdate, waiting)
+        state.phase = "error"
+        XCTAssertNil(state.islandUpdate)
+        state.waiting = 0
+        state.unread = 1
+        state.phase = "done"
+        XCTAssertNotNil(state.islandUpdate)
+    }
+
+    func testLiveActivityEndTimerTracksNewWorkAndReplacementReports() {
+        var state = NexActivityAttributes.ContentState()
+        let empty = state.ending
+        XCTAssertEqual(empty?.delay, .seconds(60))
+        state.unread = 1
+        state.items = [.init(key: "agent", phase: "done", title: "助手", preview: "已更新", since: 1)]
+        let unread = state.ending
+        XCTAssertNotEqual(unread, empty)
+        XCTAssertEqual(unread?.delay, .seconds(180))
+        state.items = [.init(key: "agent", phase: "done", title: "助手", preview: "已更新", since: 2)]
+        XCTAssertNotEqual(state.ending, unread, "a new report at the same count needs its own grace period")
+        state.working = 1
+        XCTAssertNil(state.ending)
+        state.working = 0
+        state.waiting = 1
+        XCTAssertNil(state.ending)
+    }
+
     @MainActor func testAgentSwitcherKeepsOldDetailCoveredUntilPeerSelection() {
         var picker = AgentTeamSwitchState()
         XCTAssertFalse(picker.coversDetail)

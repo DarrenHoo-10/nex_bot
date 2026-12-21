@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { installAndroidBridge } from "./android-bridge";
+import {
+  reconcileAndroidNotifyPreference,
+  setAndroidNotificationsEnabled,
+  supportsUnifiedAndroidNotifications,
+} from "./cli-agents/notifications";
 
 let host: Record<string, any>;
 let connectNative: () => void;
@@ -291,9 +296,9 @@ function makeMockPort(postImpl?: (text: string) => void) {
     onmessage: null as ((event: MessageEvent) => void) | null,
   };
 }
-function handoffPort(port: ReturnType<typeof makeMockPort>, source: unknown = null) {
+function handoffPort(port: ReturnType<typeof makeMockPort>, source: unknown = null, recovery?: ReturnType<typeof makeMockPort>) {
   const event = new MessageEvent("message", { data: "nex-workspace-port" });
-  Object.defineProperties(event, { source: { value: source }, ports: { value: [port] } });
+  Object.defineProperties(event, { source: { value: source }, ports: { value: recovery ? [port, recovery] : [port] } });
   host.dispatchEvent(event);
 }
 function postedMessages(port: ReturnType<typeof makeMockPort>) {
@@ -493,22 +498,17 @@ it("rejects only the already-sent call when flushing a queue fails mid-way on a 
   expect(await secondCall).toBe(true);
 });
 
-it("rejects queued calls and notifies both open and queued streams once on one-sided port drop, honoring reload cooldown", async () => {
+it("requests a fresh port without reloading or replaying calls after a one-sided port drop", async () => {
   vi.useFakeTimers();
-  vi.setSystemTime(new Date("2026-12-19T00:00:05.000Z"));
   const reload = vi.fn();
-  const storage = new Map<string, string>([["__nex_bridge_reload_at", String(Date.now() - 2000)]]);
   vi.stubGlobal("location", { origin: "https://fixture.nexbot.invalid", reload });
-  vi.stubGlobal("sessionStorage", {
-    getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => { storage.set(key, value); },
-  });
   try {
     let fail = false;
     const first = makeMockPort(() => {
       if (fail) throw new Error("port dead");
     });
-    handoffPort(first);
+    const recovery = makeMockPort();
+    handoffPort(first, null, recovery);
     const openEvents = new host.EventSource("/api/events?bot=open");
     const openErrors = vi.fn();
     openEvents.onerror = openErrors;
@@ -528,7 +528,7 @@ it("rejects queued calls and notifies both open and queued streams once on one-s
     const socketClosed = vi.fn();
     queuedSocket.onclose = socketClosed;
 
-    // First timeout at t+2s (4s since last reload): skips reload inside 10s cooldown, notifies each stream once.
+    expect(recovery.postMessage).toHaveBeenCalledWith("reattach");
     await vi.advanceTimersByTimeAsync(2000);
     await queuedRejection;
     expect(socketClosed).toHaveBeenCalledWith({ code: 1006 });
@@ -536,13 +536,13 @@ it("rejects queued calls and notifies both open and queued streams once on one-s
     expect(queuedErrors).toHaveBeenCalledTimes(1);
     expect(reload).not.toHaveBeenCalled();
 
-    // Advance past 10s cooldown; subsequent timeout triggers reload once without duplicating stream error.
+    // Subsequent timeouts must not replace the document or duplicate stream errors.
     await vi.advanceTimersByTimeAsync(7000);
     const laterCall = host.nex.setTheme("dark");
     const laterRejection = expect(laterCall).rejects.toThrow("连接已断开");
     await vi.advanceTimersByTimeAsync(2000);
     await laterRejection;
-    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
     expect(openErrors).toHaveBeenCalledTimes(1);
     expect(queuedErrors).toHaveBeenCalledTimes(1);
 
@@ -558,4 +558,107 @@ it("rejects queued calls and notifies both open and queued streams once on one-s
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("forwards Android notification bridge actions with expected payloads", async () => {
+  connectNative();
+  const activeCall = host.nex.setActiveView({ kind: "cli", key: "dev1:claude:s1" });
+  const prefCall = host.nex.setCliNotifyPreference(false);
+  const stateCall = host.nex.notificationState();
+  const settingsCall = host.nex.openNotificationSettings();
+  expect(native.action).toHaveBeenCalledTimes(4);
+  const [id1, name1, val1] = native.action.mock.calls[0];
+  const [id2, name2, val2] = native.action.mock.calls[1];
+  const [id3, name3, val3] = native.action.mock.calls[2];
+  const [id4, name4, val4] = native.action.mock.calls[3];
+  expect([name1, JSON.parse(val1)]).toEqual(["activeView", { kind: "cli", key: "dev1:claude:s1" }]);
+  expect([name2, val2]).toEqual(["cliNotifyPreference", "0"]);
+  expect([name3, val3]).toEqual(["notificationState", ""]);
+  expect([name4, val4]).toEqual(["openNotificationSettings", ""]);
+  host.__nexReply(id1, { value: true });
+  host.__nexReply(id2, { value: true });
+  host.__nexReply(id3, { value: { enabled: false, permission: true, explicit: true } });
+  host.__nexReply(id4, { value: true });
+  expect(await activeCall).toBe(true);
+  expect(await prefCall).toBe(true);
+  expect(await stateCall).toEqual({ enabled: false, permission: true, explicit: true });
+  expect(await settingsCall).toBe(true);
+});
+
+it("reconciles Android notification preferences across legacy APKs, new APKs, and failed writes", async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => { store.set(key, value); },
+    removeItem: (key: string) => { store.delete(key); },
+  });
+  connectNative();
+
+  const replyLatestAction = (reply: { value?: unknown; error?: string }) => {
+    const call = native.action.mock.calls.at(-1)!;
+    host.__nexReply(call[0], reply);
+    return [call[1], call[2]] as const;
+  };
+
+  expect(supportsUnifiedAndroidNotifications(undefined)).toBe(false);
+  expect(supportsUnifiedAndroidNotifications({ enabled: true, permission: true })).toBe(false);
+  expect(supportsUnifiedAndroidNotifications({ enabled: true, permission: true, explicit: false })).toBe(true);
+
+  // 1. Legacy APK (no `explicit`, native `enabled: false`, localStorage unset) must still push enabled=true.
+  const legacyEnable = reconcileAndroidNotifyPreference();
+  expect(replyLatestAction({ value: { enabled: false, permission: true } })).toEqual(["notificationState", ""]);
+  await vi.waitFor(() => expect(native.action).toHaveBeenCalledTimes(2));
+  expect(replyLatestAction({ value: true })).toEqual(["cliNotifyPreference", "1"]);
+  await legacyEnable;
+
+  // 2. Legacy APK with explicit localStorage "0" pushes enabled=false.
+  store.set("nexbot.cliNotify", "0");
+  const legacyDisable = reconcileAndroidNotifyPreference();
+  expect(replyLatestAction({ value: { enabled: true, permission: true } })).toEqual(["notificationState", ""]);
+  await vi.waitFor(() => expect(native.action).toHaveBeenCalledTimes(4));
+  expect(replyLatestAction({ value: true })).toEqual(["cliNotifyPreference", "0"]);
+  await legacyDisable;
+
+  // 3. Older APK where `notificationState` rejects still falls back to pushing localStorage preference.
+  store.delete("nexbot.cliNotify");
+  const legacyRejected = reconcileAndroidNotifyPreference();
+  expect(replyLatestAction({ error: "不支持的操作" })).toEqual(["notificationState", ""]);
+  await vi.waitFor(() => expect(native.action).toHaveBeenCalledTimes(6));
+  expect(replyLatestAction({ value: true })).toEqual(["cliNotifyPreference", "1"]);
+  await legacyRejected;
+
+  // 4. New APK with `explicit: true` mirrors native per-account state into localStorage without overwriting native.
+  store.set("nexbot.cliNotify", "1");
+  const newExplicit = reconcileAndroidNotifyPreference();
+  expect(replyLatestAction({ value: { enabled: false, permission: true, explicit: true } })).toEqual(["notificationState", ""]);
+  await newExplicit;
+  expect(native.action).toHaveBeenCalledTimes(7);
+  expect(store.get("nexbot.cliNotify")).toBe("0");
+
+  // 5. New APK with `explicit: false` and untouched localStorage does not issue redundant writes.
+  store.delete("nexbot.cliNotify");
+  const newUntouched = reconcileAndroidNotifyPreference();
+  expect(replyLatestAction({ value: { enabled: true, permission: true, explicit: false } })).toEqual(["notificationState", ""]);
+  await newUntouched;
+  expect(native.action).toHaveBeenCalledTimes(8);
+
+  // 6. New APK with `explicit: false` and legacy localStorage "0" migrates the opt-out once.
+  store.set("nexbot.cliNotify", "0");
+  const newMigrateOff = reconcileAndroidNotifyPreference();
+  expect(replyLatestAction({ value: { enabled: true, permission: true, explicit: false } })).toEqual(["notificationState", ""]);
+  await vi.waitFor(() => expect(native.action).toHaveBeenCalledTimes(10));
+  expect(replyLatestAction({ value: true })).toEqual(["cliNotifyPreference", "0"]);
+  await newMigrateOff;
+
+  // 7. Failed `setAndroidNotificationsEnabled` rejects without mutating localStorage; succeeded write updates it.
+  store.set("nexbot.cliNotify", "1");
+  const failedWrite = setAndroidNotificationsEnabled(false);
+  expect(replyLatestAction({ error: "连接已断开，请重试" })).toEqual(["cliNotifyPreference", "0"]);
+  await expect(failedWrite).rejects.toThrow("连接已断开，请重试");
+  expect(store.get("nexbot.cliNotify")).toBe("1");
+
+  const okWrite = setAndroidNotificationsEnabled(false);
+  expect(replyLatestAction({ value: true })).toEqual(["cliNotifyPreference", "0"]);
+  await okWrite;
+  expect(store.get("nexbot.cliNotify")).toBe("0");
 });

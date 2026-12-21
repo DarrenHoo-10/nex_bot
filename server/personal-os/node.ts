@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, realpathSync, readdirSync, statSync, statfsSync, openSync, fstatSync, closeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, readdirSync, statSync, statfsSync, openSync, fstatSync, closeSync } from "node:fs";
 import path from "node:path";
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -7,10 +8,25 @@ import { isIP } from "node:net";
 import { WebSocket } from "ws";
 import { hash, now, text, type CoreStore } from "./store.ts";
 import os from "node:os";
-import { ComputerExecutor, isDeviceRead, type PreviewTarget } from "./computer.ts";
+import { ComputerExecutor, isDeviceRead, type ComputerExecutorOptions, type PreviewTarget } from "./computer.ts";
+import { PowerHelperSupervisor, type PowerHelperDiagnostics, type PowerHelperOptions } from "./power-helper.ts";
+import {
+  createPlatformDesktopTargetInspector,
+  createPlatformProcessInspector,
+  createPlatformWindowOwnerInspector,
+} from "./desktop-inspect.ts";
 import { nodeRetentionSchema, pruneNodeCalls, retentionKey } from "./call-retention.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
-import { CollectorSidecarManager } from "./cli-agents-node/collector-sidecar.ts";
+import { CollectorSidecarManager, type CollectorSidecarOptions, type CollectorWorkspaceOwner } from "./cli-agents-node/collector-sidecar.ts";
+import {
+  currentOsUser,
+  deriveScopeKey,
+  endVerifiedProcessTreeWithOutcome,
+  readProcessCreateTime,
+  strictSameProcessStart,
+  verifyProcessTreeExited,
+  type EndProcessTreeOptions,
+} from "./cli-agents-node/ownership.ts";
 import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
@@ -413,6 +429,145 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
 }
 /** Opt-in Agent mode: the executor app passes it, the Core-hosted node never does. */
 export type AgentModeOptions = Partial<Omit<CliAgentBridgeOptions, "dir">>;
+
+export type DeviceConnectionState = "disconnected" | "connecting" | "open" | "bound" | "synced";
+
+export interface ConnectionRecoveryTimings {
+  /** Monotonic recovery cycle ID tying all three timing segments together (S1.15). */
+  recoveryCycleId: number | null;
+  /** Connection generation that established `bound` / `synced` for this cycle (S1.15). */
+  connectionGeneration: number | null;
+  /** Sync round ID that produced `boundToSyncedMs` (null on v1 or before `bound`). */
+  syncRoundId: string | null;
+  /** Milliseconds from wake event to first active probe or reconnect attempt. */
+  wakeToAttemptMs: number | null;
+  /** Milliseconds from network becoming available to `bound` (null when unmeasurable, e.g. offline without a network event). */
+  netToBoundMs: number | null;
+  /** Milliseconds from `bound` to full `synced`. */
+  boundToSyncedMs: number | null;
+  lastWakeAt: number | null;
+  lastNetworkReadyAt: number | null;
+  lastBoundAt: number | null;
+  lastSyncedAt: number | null;
+}
+
+interface ActiveSyncTiming {
+  connectionGeneration: number;
+  syncRoundId: string | null;
+  boundAt: number;
+}
+
+interface RecoveryCycle {
+  cycleId: number;
+  wakeAt: number | null;
+  firstHandledAt: number;
+  attemptStarted: boolean;
+  connectionGeneration: number | null;
+  completed: boolean;
+}
+
+export interface DeviceConnectionOptions {
+  /** Downlink-idle active probe interval in ms (default 20_000; <= 0 disables idle timer). */
+  idleProbeMs?: number;
+  /** Bounded timeout waiting for matching `(connectionGeneration, probeId)` pong in ms (default 5_000). */
+  probeTimeoutMs?: number;
+  /** Initial reconnect backoff after wake / network recovery in ms (default 500). */
+  reconnectBaseMs?: number;
+  /** Maximum reconnect backoff in ms (default 5_000). */
+  reconnectMaxMs?: number;
+  /** Coalesce window for duplicate wake notifications in ms (default 500). */
+  wakeCoalesceMs?: number;
+  /** Clock override for deterministic timing tests. */
+  clock?: () => number;
+}
+
+export interface DeviceNodeRuntimeOptions {
+  computer?: ComputerExecutorOptions;
+  collector?: Partial<CollectorSidecarOptions>;
+  streamMetricsDir?: string;
+  /** Isolated fixture mode: disables collector, isolates CLI discovery/accounts/stream-metrics/housekeeping. */
+  fixtureMode?: boolean;
+  /** Normalized profile name; non-default profiles isolate collector data-root and stream-metrics. */
+  profileName?: string;
+  /** Optional client machine identifier sent in `hello` so Core can backfill pre-migration `machine_id`. */
+  machineId?: string;
+  /** Desktop native keep-awake / wake / lock-state helper (off by default for Core built-in, Linux, and fixtures). */
+  powerHelper?: PowerHelperOptions | false;
+  /** Connection probe, wake coalescing, and reconnect backoff options. */
+  connection?: DeviceConnectionOptions;
+  /** Optional gate checked before accepting new DCP calls or CLI work (F01 desired-state stop gate). */
+  canAcceptNewWork?: () => boolean;
+  /** True during update `draining` (NOT stopping): allows already-accepted active turns/approvals to finish cleanly (R09). */
+  canContinueActiveTurn?: () => boolean;
+  /** Called whenever DCP disconnects and schedules a reconnect retry (R06 revocation check trigger). */
+  onDisconnectRetry?: (reason: string) => void;
+  /** Called when system wake is handled by this node (R06 revocation check trigger). */
+  onSystemWake?: (reason: string) => void;
+  /** Called once DCP authenticates and binds the real `(origin, workspaceCoreId, deviceId, scopeKey)` (S2.02). */
+  onScopeBound?: (scope: { origin: string; workspaceCoreId: string; deviceId: string; scopeKey: string }) => void;
+  /** Test seam: override read-only process-tree exit verification during shutdown (S2.07). */
+  verifyProcessTreeExited?: (pid: number, options: Pick<EndProcessTreeOptions, "platform" | "run" | "expectedCreateTime" | "signal">) => Promise<"exited" | "alive_or_unverified">;
+  /** Test seam: override launch-time process creation timestamp read for `device.exec` (S2.07). */
+  readProcessCreateTime?: (pid: number) => Promise<string | null>;
+}
+
+function assertNoSymlinkPaths(paths: readonly string[]): void {
+  for (const candidate of paths) {
+    try {
+      if (lstatSync(candidate).isSymbolicLink()) {
+        throw new Error(`Refusing symlinked node storage path: ${candidate}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    }
+  }
+}
+
+/**
+ * Single authoritative resolver for collector data-root and StreamObserver metricsDir (P1.11).
+ * Ensures producer (`StreamObserver`) and consumer (`CollectorSidecarManager`) ALWAYS agree,
+ * respects `TOKENDANCE_DATA_ROOT`, and strictly confines fixture mode inside `nodeDir`.
+ */
+export function resolveTelemetryPaths(input: {
+  nodeDir: string;
+  homedir: string;
+  env?: NodeJS.ProcessEnv;
+  profileName?: string;
+  fixtureMode: boolean;
+  explicitCollectorDir?: string;
+  explicitMetricsDir?: string;
+  collectorDisabled?: boolean;
+}): { collectorDir?: string; metricsDir: string; collectorDisabled: boolean } {
+  if (input.fixtureMode) {
+    // Fixture mode strictly confines both collector and stream-metrics inside the isolated node dir.
+    return {
+      collectorDir: path.join(input.nodeDir, "collector"),
+      metricsDir: path.join(input.nodeDir, "stream-metrics"),
+      collectorDisabled: true,
+    };
+  }
+  const envRoot = (input.env ?? process.env).TOKENDANCE_DATA_ROOT?.trim();
+  const profileName = input.profileName?.trim();
+  const isCustomProfile = Boolean(profileName && profileName !== "default");
+  // Custom profiles stay strictly isolated inside their own nodeDir rather than sharing an inherited TOKENDANCE_DATA_ROOT (P1.11).
+  const collectorDir = input.explicitCollectorDir
+    ? path.resolve(input.explicitCollectorDir)
+    : isCustomProfile
+      ? path.join(input.nodeDir, "collector")
+      : envRoot
+        ? path.resolve(envRoot)
+        : undefined;
+  const metricsDir = input.explicitMetricsDir
+    ? path.resolve(input.explicitMetricsDir)
+    : collectorDir
+      ? path.join(collectorDir, "stream-metrics")
+      : path.join(input.homedir, ".nexbot", "stream-metrics");
+  return {
+    ...(collectorDir ? { collectorDir } : {}),
+    metricsDir,
+    collectorDisabled: input.collectorDisabled === true,
+  };
+}
 const rawBuffer = (raw: unknown): Buffer => Buffer.isBuffer(raw) ? raw : Array.isArray(raw) ? Buffer.concat(raw as Buffer[]) : Buffer.from(raw as ArrayBuffer);
 function stopOwnedCommand(child: ChildProcess) {
   if (!child.pid) return;
@@ -437,11 +592,73 @@ export class DeviceNode {
   activeCall?: { bindingId: string; callId: string; digest: string; controller: AbortController };
   readonly operations = new Set<Promise<void>>();
   readonly commands = new Set<ChildProcess>();
-  readonly computer = new ComputerExecutor();
-  readonly collector = new CollectorSidecarManager({ onChange: () => { this.syncCollectorIdentity(); this.changed(); } });
+  private readonly commandStartTimes = new WeakMap<ChildProcess, string | null>();
+  private readonly commandStartPromises = new WeakMap<ChildProcess, Promise<string | null>>();
+  private readonly commandJournalRefs = new WeakMap<ChildProcess, { bindingId: string; callId: string }>();
+  private readonly detachingBridges = new Set<{ bridge: CliAgentBridge; detachPromise: Promise<void> }>();
+  private readonly abortedByShutdownCalls = new Set<string>();
+  private readonly verifyTreeExitedFn: (pid: number, options: Pick<EndProcessTreeOptions, "platform" | "run" | "expectedCreateTime" | "signal">) => Promise<"exited" | "alive_or_unverified">;
+  private readonly readCreateTimeFn: (pid: number) => Promise<string | null>;
+  readonly computer: ComputerExecutor;
+  readonly collector: CollectorSidecarManager;
+  readonly powerHelper: PowerHelperSupervisor | null;
+  connectionState: DeviceConnectionState = "disconnected";
+  private readonly streamMetricsDir: string;
+  private readonly fixtureMode: boolean;
+  private readonly idleProbeMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
+  private readonly wakeCoalesceMs: number;
+  private readonly clock: () => number;
+  private readonly canAcceptNewWork?: () => boolean;
+  private readonly canContinueActiveTurn?: () => boolean;
+  private readonly onDisconnectRetry?: (reason: string) => void;
+  private readonly onSystemWakeCallback?: (reason: string) => void;
+  private readonly onScopeBound?: (scope: { origin: string; workspaceCoreId: string; deviceId: string; scopeKey: string }) => void;
+  private readonly machineId?: string;
+  private connectionGeneration = 0;
+  private boundGeneration = 0;
+  private activeSyncProtocol = 1;
+  private activeSyncRoundId: string | null = null;
+  private readonly reconciledUnknownLocalCalls = new Set<string>();
+  private idleProbeTimer?: NodeJS.Timeout;
+  private activeProbe: { generation: number; probeId: string; timer: NodeJS.Timeout; sentAt: number } | null = null;
+  private reconnectAttempt = 0;
+  private recoveryCycleSeq = 0;
+  private activeRecovery: RecoveryCycle | null = null;
+  /** Active bound/sync timing kept independent of open-socket wake probes so a wake between bound and synced never erases boundAt (S1.15). */
+  private activeSyncTiming: ActiveSyncTiming | null = null;
+  /**
+   * Pending OS/network-available event scoped to a recovery cycle and optional open-socket probe generation (S1.15).
+   * - While probing an OPEN socket (`probedGeneration !== null`), a matching pong or `synced` on that generation
+   *   immediately consumes it so it can NEVER leak to a later unrelated reconnect.
+   * - Only when that probed generation closes/drops without recovering does it hand off (`probedGeneration = null`)
+   *   to the reconnect within the SAME `cycleId`.
+   */
+  private pendingNetworkReady: { at: number; cycleId: number; probedGeneration: number | null } | null = null;
+  private lastWakeCycleHandledAt = Number.NEGATIVE_INFINITY;
+  private networkOnline: boolean | null = null;
+  private connectAttemptWhileOffline = false;
+  private recoveryTimings: ConnectionRecoveryTimings = {
+    recoveryCycleId: null,
+    connectionGeneration: null,
+    syncRoundId: null,
+    wakeToAttemptMs: null,
+    netToBoundMs: null,
+    boundToSyncedMs: null,
+    lastWakeAt: null,
+    lastNetworkReadyAt: null,
+    lastBoundAt: null,
+    lastSyncedAt: null,
+  };
   private collectorBootstrappedFor?: string;
+  private collectorBootstrapOwner?: CollectorWorkspaceOwner;
+  private collectorBootstrapTimer?: NodeJS.Timeout;
+  private collectorBootstrapAttempt = 0;
   private lastReportedCollectorIdentity = "";
   private lastReportedComputerPreview?: boolean | null;
+  private journalClosed = false;
   private telemetryInitTimer?: NodeJS.Timeout;
   private telemetryTimer?: NodeJS.Timeout;
   private telemetryInFlight = false;
@@ -925,13 +1142,15 @@ export class DeviceNode {
     if (!ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping || !this.config) return;
     const cli = this.bridge;
     const ident = this.identity();
-    this.lastReportedCollectorIdentity = `${ident.tokendanceInstallationId ?? ""}|${ident.collectorOwner}`;
+    this.lastReportedCollectorIdentity = `${ident.tokendanceInstallationId ?? ""}|${ident.collectorOwner}|${ident.collectorError ?? ""}`;
     const computer = this.config.computer === true && this.computer.available();
     const computerPreview = computer ? this.computer.supportsPreview() : undefined;
     this.lastReportedComputerPreview = computerPreview ?? null;
     ws.send(JSON.stringify({
       type: "hello",
       policyVersion: this.config.policyVersion,
+      // Only CLI-capable nodes advertise syncProtocol=2; Core built-in and non-CLI nodes preserve v1 handshake (S1.18).
+      ...(cli ? { syncProtocol: 2, cliAgents: cli.capability() } : {}),
       read: true,
       exec: this.config.exec,
       computer,
@@ -941,9 +1160,9 @@ export class DeviceNode {
             ...(computerPreview ? { computerPreviewVersion: COMPUTER_PREVIEW_PROTOCOL_VERSION } : {}),
           }
         : {}),
+      ...(this.machineId ? { machineId: this.machineId } : {}),
       identity: ident,
       platform: ident.platform,
-      ...(cli ? { cliAgents: cli.capability() } : {}),
     }));
   }
   private syncComputerPreviewCapability(previousSupportsPreview?: boolean) {
@@ -955,6 +1174,7 @@ export class DeviceNode {
       this.markPreviewHelperStateLost();
     }
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.binding || this.stopping || !this.config) return;
+    if (this.activeSyncProtocol >= 2 && this.connectionState !== "synced") return;
     const computer = this.config.computer === true && this.computer.available();
     const currentReported: boolean | null = computer ? currentSupports : null;
     const changedSinceHello = this.lastReportedComputerPreview !== undefined && currentReported !== this.lastReportedComputerPreview;
@@ -963,14 +1183,353 @@ export class DeviceNode {
     if (!currentSupports) this.stopPreview();
     this.sendHello(this.socket);
   }
+  private clearCollectorBootstrapTimer() {
+    clearTimeout(this.collectorBootstrapTimer);
+    this.collectorBootstrapTimer = undefined;
+  }
+  private scheduleCollectorBootstrapCheck(ws: WebSocket, collectorOwner: CollectorWorkspaceOwner, delayMs: number) {
+    this.clearCollectorBootstrapTimer();
+    if (this.stopping || this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+    this.collectorBootstrapTimer = setTimeout(() => {
+      this.collectorBootstrapTimer = undefined;
+      if (this.stopping || this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.collectorBootstrapOwner !== collectorOwner) return;
+      if (this.collector.needsBootstrap(collectorOwner)) {
+        ws.send(JSON.stringify({ type: "collector.bootstrap" }));
+        return;
+      }
+      this.collectorBootstrapAttempt = 0;
+      void this.collector.ensureRunning(collectorOwner);
+      this.scheduleCollectorBootstrapCheck(ws, collectorOwner, 60 * 60_000);
+    }, delayMs);
+    this.collectorBootstrapTimer.unref();
+  }
+  private collectorBootstrapBackoffMs(attempt: number, initialMs: number): number {
+    const schedule = [initialMs, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+    return schedule[Math.min(Math.max(0, attempt), schedule.length - 1)]!;
+  }
   private syncCollectorIdentity() {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.binding || this.stopping) return;
-    const current = `${this.collector.installationId() ?? ""}|${this.collector.owner()}`;
+    const instId = this.collector.installationId();
+    const owner = this.collector.owner();
+    const collectorError = this.collector.error();
+    const current = `${instId ?? ""}|${owner}|${collectorError ?? ""}`;
     if (current === this.lastReportedCollectorIdentity) return;
-    this.sendHello(this.socket);
+    this.lastReportedCollectorIdentity = current;
+    // Decoupled from `hello` so collector identity updates never reset active sync rounds (R07).
+    this.socket.send(JSON.stringify({
+      type: "collector.identity",
+      ...(instId ? { tokendanceInstallationId: instId } : {}),
+      collectorOwner: owner,
+      ...(collectorError ? { collectorError } : {}),
+    }));
+  }
+  private syncPowerWorkload() {
+    if (!this.powerHelper) return;
+    const activeTasks = (this.executing ? 1 : 0) + (this.bridge?.activeSessionCount() ?? 0);
+    const online = this.socket?.readyState === WebSocket.OPEN && (this.connectionState === "bound" || this.connectionState === "synced");
+    this.powerHelper.updateWorkload({ online, activeTasks });
+  }
+  private clearProbeState() {
+    if (this.idleProbeTimer) { clearTimeout(this.idleProbeTimer); this.idleProbeTimer = undefined; }
+    if (this.activeProbe) { clearTimeout(this.activeProbe.timer); this.activeProbe = null; }
+  }
+  private noteInboundActivity(ws: WebSocket) {
+    if (this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping) return;
+    if (this.idleProbeTimer) { clearTimeout(this.idleProbeTimer); this.idleProbeTimer = undefined; }
+    if (this.idleProbeMs <= 0) return;
+    const gen = this.connectionGeneration;
+    this.idleProbeTimer = setTimeout(() => {
+      this.idleProbeTimer = undefined;
+      this.triggerActiveProbe(ws, gen);
+    }, this.idleProbeMs);
+    this.idleProbeTimer.unref?.();
+  }
+  private triggerActiveProbe(ws: WebSocket, gen: number): boolean {
+    if (this.socket !== ws || gen !== this.connectionGeneration || ws.readyState !== WebSocket.OPEN || this.stopping) return false;
+    // Deduplicate concurrent idle/wake probes on the same connection generation (F04).
+    if (this.activeProbe && this.activeProbe.generation === gen) return false;
+    if (this.activeProbe) { clearTimeout(this.activeProbe.timer); this.activeProbe = null; }
+    const probeId = randomUUID().slice(0, 12);
+    const payload = Buffer.from(JSON.stringify({ g: gen, p: probeId }), "utf8");
+    const timer = setTimeout(() => {
+      if (this.activeProbe?.generation === gen && this.activeProbe.probeId === probeId && this.socket === ws) {
+        this.dropSocketAndReconnect(ws, 0);
+      }
+    }, this.probeTimeoutMs);
+    timer.unref?.();
+    this.activeProbe = { generation: gen, probeId, timer, sentAt: this.clock() };
+    try {
+      ws.ping(payload);
+      return true;
+    } catch {
+      this.dropSocketAndReconnect(ws, 0);
+      return false;
+    }
+  }
+  private emptyRecoveryTimings(cycleId: number): ConnectionRecoveryTimings {
+    return {
+      recoveryCycleId: cycleId,
+      connectionGeneration: null,
+      syncRoundId: null,
+      wakeToAttemptMs: null,
+      netToBoundMs: null,
+      boundToSyncedMs: null,
+      lastWakeAt: null,
+      lastNetworkReadyAt: null,
+      lastBoundAt: null,
+      lastSyncedAt: null,
+    };
+  }
+  private handoffProbedNetworkOnClose(closedGen: number) {
+    if (!this.pendingNetworkReady || this.pendingNetworkReady.probedGeneration === null) return;
+    if (
+      this.pendingNetworkReady.probedGeneration === closedGen &&
+      this.activeRecovery &&
+      !this.activeRecovery.completed &&
+      this.activeRecovery.cycleId === this.pendingNetworkReady.cycleId
+    ) {
+      this.pendingNetworkReady = { ...this.pendingNetworkReady, probedGeneration: null };
+    } else {
+      this.pendingNetworkReady = null;
+    }
+  }
+  private handlePong(ws: WebSocket, gen: number, data: Buffer) {
+    if (this.socket !== ws || gen !== this.connectionGeneration || this.stopping) return;
+    const active = this.activeProbe;
+    if (!active || active.generation !== gen) return;
+    let parsed: { g?: unknown; p?: unknown } | null = null;
+    try {
+      const textData = data.toString("utf8");
+      if (textData) parsed = JSON.parse(textData) as { g?: unknown; p?: unknown };
+    } catch {
+      parsed = null;
+    }
+    // Strictly require matching `(connectionGeneration, probeId)`; stale/wrong pongs are ignored (F04).
+    if (!parsed || parsed.g !== gen || parsed.p !== active.probeId) return;
+    clearTimeout(active.timer);
+    this.activeProbe = null;
+    // Matching pong proves this live connection generation survived: immediately consume any network event
+    // that was probing this generation — even while still `bound` before `synced` (S1.15).
+    if (this.pendingNetworkReady?.probedGeneration === gen) {
+      this.pendingNetworkReady = null;
+    }
+    // Pong proves transport liveness only; never substitutes for `synced` and never clears wakeCoalesce window (F04 / S1.14).
+    if (this.connectionState === "synced" && this.activeRecovery && !this.activeRecovery.completed && this.activeRecovery.connectionGeneration === gen) {
+      this.activeRecovery.completed = true;
+    }
+    this.noteInboundActivity(ws);
+  }
+  /** Sole reconnect scheduler for the node (F04). */
+  private scheduleReconnect(explicitDelayMs?: number, reason = "disconnect") {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.stopping || !this.config) return;
+    if (this.canAcceptNewWork?.() === false && this.canContinueActiveTurn?.() !== true) return;
+    try { this.onDisconnectRetry?.(reason); } catch { /* ignore listener errors */ }
+    if (this.stopping || !this.config) return;
+    const recovering = this.activeRecovery !== null && !this.activeRecovery.completed;
+    const delayMs = explicitDelayMs !== undefined
+      ? Math.max(0, explicitDelayMs)
+      : recovering
+        ? Math.min(this.reconnectMaxMs, this.reconnectBaseMs * (2 ** Math.min(this.reconnectAttempt, 4)))
+        : this.reconnectMaxMs;
+    this.reconnectAttempt += 1;
+    if (delayMs === 0) {
+      this.connect();
+      return;
+    }
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (this.canAcceptNewWork?.() === false && this.canContinueActiveTurn?.() !== true) return;
+      this.connect();
+    }, delayMs);
+    this.timer.unref?.();
+  }
+  private dropSocketAndReconnect(ws: WebSocket, delayMs?: number) {
+    if (this.socket !== ws || this.stopping) return;
+    const closedGen = this.connectionGeneration;
+    this.socket = undefined;
+    this.boundGeneration = 0;
+    this.activeSyncTiming = null;
+    this.handoffProbedNetworkOnClose(closedGen);
+    this.reconciledUnknownLocalCalls.clear();
+    this.clearProbeState();
+    this.stopTelemetry();
+    this.bridge?.unlink();
+    this.activeSyncRoundId = null;
+    this.connectionState = "disconnected";
+    this.status = "离线，正在重连";
+    this.syncPowerWorkload();
+    this.changed();
+    try { ws.terminate(); } catch { /* ignore */ }
+    this.scheduleReconnect(delayMs, "probe_timeout");
+  }
+  /** Coalesced wake notification from native helper or host: probes open link or reconnects immediately (F04 / S1.14 / S1.15). */
+  notifySystemWake(reason = "system_wake") {
+    if (this.stopping || !this.config) return;
+    const at = this.clock();
+    // Apply wake coalescing BEFORE every state branch so duplicate wake notifications never re-ping after pong
+    // or reset an active offline backoff timer (S1.14).
+    if (at - this.lastWakeCycleHandledAt <= this.wakeCoalesceMs) return;
+    this.lastWakeCycleHandledAt = at;
+    this.bridge?.notifySystemWake();
+    try { this.onSystemWakeCallback?.(reason); } catch { /* ignore */ }
+    if (this.stopping || !this.config) return;
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      const gen = this.connectionGeneration;
+      const midSync =
+        this.connectionState === "bound" &&
+        this.activeSyncTiming?.connectionGeneration === gen &&
+        this.activeRecovery !== null &&
+        !this.activeRecovery.completed &&
+        this.activeRecovery.connectionGeneration === gen;
+      if (midSync && this.activeRecovery) {
+        // Mid-sync wake on an active `bound -> synced` connection: keep this cycle's in-progress timings intact (S1.15).
+        this.activeRecovery.wakeAt = at;
+        this.activeRecovery.attemptStarted = true;
+        this.recoveryTimings = {
+          ...this.recoveryTimings,
+          wakeToAttemptMs: 0,
+          lastWakeAt: at,
+        };
+      } else {
+        // Fresh wake probe on an already-synced (or pre-bound) socket: NEVER carry over old cycle metrics (S1.15).
+        const cycleId = ++this.recoveryCycleSeq;
+        this.pendingNetworkReady = null;
+        this.activeRecovery = {
+          cycleId,
+          wakeAt: at,
+          firstHandledAt: at,
+          attemptStarted: true,
+          connectionGeneration: gen,
+          completed: false,
+        };
+        this.recoveryTimings = {
+          ...this.emptyRecoveryTimings(cycleId),
+          connectionGeneration: gen,
+          wakeToAttemptMs: 0,
+          lastWakeAt: at,
+        };
+      }
+      this.triggerActiveProbe(this.socket, gen);
+      return;
+    }
+    // Disconnected, waiting on backoff, or stuck on a pre-wake CONNECTING socket: start a fresh recovery cycle.
+    const cycleId = ++this.recoveryCycleSeq;
+    this.pendingNetworkReady = null;
+    this.activeRecovery = {
+      cycleId,
+      wakeAt: at,
+      firstHandledAt: at,
+      attemptStarted: false,
+      connectionGeneration: null,
+      completed: false,
+    };
+    this.recoveryTimings = {
+      ...this.emptyRecoveryTimings(cycleId),
+      lastWakeAt: at,
+    };
+    this.reconnectAttempt = 0;
+    this.scheduleReconnect(0);
+  }
+  /** Notifies the node that network connectivity changed / recovered (R13 / S1.15). */
+  notifyNetworkChange(online = true) {
+    if (this.stopping || !this.config) return;
+    const at = this.clock();
+    this.networkOnline = online;
+    this.bridge?.notifyNetworkChange(online);
+    if (!online) {
+      this.pendingNetworkReady = null;
+      if (this.socket?.readyState === WebSocket.CONNECTING) {
+        this.connectAttemptWhileOffline = true;
+      }
+      return;
+    }
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      // Interface switch (e.g. Wi-Fi <-> Ethernet): actively probe the open link without dropping healthy sockets,
+      // binding this network event strictly to this cycle and probed connection generation (S1.15).
+      const gen = this.connectionGeneration;
+      const midSync =
+        this.connectionState === "bound" &&
+        this.activeSyncTiming?.connectionGeneration === gen &&
+        this.activeRecovery !== null &&
+        !this.activeRecovery.completed &&
+        this.activeRecovery.connectionGeneration === gen;
+      if (midSync && this.activeRecovery) {
+        this.pendingNetworkReady = { at, cycleId: this.activeRecovery.cycleId, probedGeneration: gen };
+      } else {
+        const cycleId = ++this.recoveryCycleSeq;
+        this.activeRecovery = {
+          cycleId,
+          wakeAt: null,
+          firstHandledAt: at,
+          attemptStarted: true,
+          connectionGeneration: gen,
+          completed: false,
+        };
+        this.pendingNetworkReady = { at, cycleId, probedGeneration: gen };
+        this.recoveryTimings = {
+          ...this.emptyRecoveryTimings(cycleId),
+          connectionGeneration: gen,
+          lastNetworkReadyAt: at,
+        };
+      }
+      this.triggerActiveProbe(this.socket, gen);
+      return;
+    }
+    if (!this.activeRecovery || this.activeRecovery.completed) {
+      const cycleId = ++this.recoveryCycleSeq;
+      this.activeRecovery = {
+        cycleId,
+        wakeAt: null,
+        firstHandledAt: at,
+        attemptStarted: false,
+        connectionGeneration: null,
+        completed: false,
+      };
+      this.pendingNetworkReady = { at, cycleId, probedGeneration: null };
+      this.recoveryTimings = {
+        ...this.emptyRecoveryTimings(cycleId),
+        lastNetworkReadyAt: at,
+      };
+    } else {
+      const cycleId = this.activeRecovery.cycleId;
+      if (!this.pendingNetworkReady || this.pendingNetworkReady.cycleId !== cycleId || this.pendingNetworkReady.probedGeneration !== null) {
+        this.pendingNetworkReady = { at, cycleId, probedGeneration: null };
+      }
+      this.recoveryTimings = {
+        ...this.recoveryTimings,
+        lastNetworkReadyAt: this.pendingNetworkReady.at,
+      };
+    }
+    if (!this.socket || this.socket.readyState === WebSocket.CLOSED || this.socket.readyState === WebSocket.CLOSING) {
+      this.reconnectAttempt = 0;
+      this.scheduleReconnect(0);
+    } else if (this.socket.readyState === WebSocket.CONNECTING && this.connectAttemptWhileOffline) {
+      this.reconnectAttempt = 0;
+      this.scheduleReconnect(0);
+    }
+  }
+  getConnectionDiagnostics(): {
+    connectionState: DeviceConnectionState;
+    connectionGeneration: number;
+    syncProtocol: number;
+    syncRoundId: string | null;
+    recoveryTimings: ConnectionRecoveryTimings;
+    powerHelper: PowerHelperDiagnostics | null;
+  } {
+    return {
+      connectionState: this.connectionState,
+      connectionGeneration: this.connectionGeneration,
+      syncProtocol: this.activeSyncProtocol,
+      syncRoundId: this.activeSyncRoundId,
+      recoveryTimings: { ...this.recoveryTimings },
+      powerHelper: this.powerHelper?.diagnostics() ?? null,
+    };
   }
   identity() {
     const instId = this.collector.installationId();
+    const collectorError = this.collector.error();
     return {
       hostname: os.hostname(),
       platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
@@ -980,15 +1539,55 @@ export class DeviceNode {
       supported: ["device.info", "device.list", "device.read", "device.exec", "secret-material", ...(this.computer.available() ? ["device.computer"] : []), ...(this.bridge ? ["cli.agents"] : [])],
       ...(instId ? { tokendanceInstallationId: instId } : {}),
       collectorOwner: this.collector.owner(),
+      ...(collectorError ? { collectorError } : {}),
     };
   }
   /** Agent mode runs while this build supports it and the device setting is on (default on). */
   agentEnabled(config = this.config) { return !!this.agent && config?.cliAgents !== false; }
   /** Creates or drops the bridge to match the setting; a reconnect starts from an unlinked bridge. */
   syncBridge() {
-    if (this.agentEnabled() && !this.bridge) this.bridge = new CliAgentBridge({ ...this.agent, dir: path.join(this.store.dir, "node") });
-    else if (!this.agentEnabled() && this.bridge) { const old = this.bridge; this.bridge = undefined; void old.detach(); }
-    else this.bridge?.unlink();
+    if (this.agentEnabled() && !this.bridge) {
+      const nodeDir = path.join(this.store.dir, "node");
+      const fixtureAgentOverrides: Partial<CliAgentBridgeOptions> = this.fixtureMode
+        ? {
+            // Isolate fixture runs from real user CLI transcripts, accounts, desktop queues, proxies and sweep (P1.12).
+            claudeDirs: this.agent?.claudeDirs ?? [path.join(nodeDir, "fixture-claude")],
+            codexHomes: this.agent?.codexHomes ?? [path.join(nodeDir, "fixture-codex")],
+            zcodeHomes: this.agent?.zcodeHomes ?? [path.join(nodeDir, "fixture-zcode")],
+            agyDir: this.agent?.agyDir ?? path.join(nodeDir, "fixture-agy"),
+            homedir: this.agent?.homedir ?? path.join(nodeDir, "fixture-home"),
+            env: this.agent?.env ?? { PATH: process.env.PATH ?? "" },
+            resolveCli: this.agent?.resolveCli ?? (async () => null),
+            systemProxy: this.agent?.systemProxy ?? (async () => ({})),
+            housekeeping: false,
+            sweepHerdrCores: false,
+          }
+        : {};
+      this.bridge = new CliAgentBridge({
+        ...this.agent,
+        ...fixtureAgentOverrides,
+        dir: nodeDir,
+        // Producer (StreamObserver) ALWAYS uses the same unified metricsDir as CollectorSidecarManager (P1.11).
+        metricsDir: this.streamMetricsDir,
+        ...(this.canAcceptNewWork ? { canAcceptNewWork: this.canAcceptNewWork } : {}),
+        ...(this.canContinueActiveTurn ? { canContinueActiveTurn: this.canContinueActiveTurn } : {}),
+        onActivityChange: () => {
+          this.agent?.onActivityChange?.();
+          this.syncPowerWorkload();
+        },
+      });
+    } else if (!this.agentEnabled() && this.bridge) {
+      const old = this.bridge;
+      this.bridge = undefined;
+      // Track detached bridges so `DeviceNode.close()` waits until `cli-agents.db` is closed before releasing runtime.lock (S2.08).
+      const entry = { bridge: old, detachPromise: Promise.resolve() };
+      entry.detachPromise = old.detach().finally(() => {
+        void old.waitForClosed(0).then((closed) => {
+          if (closed) this.detachingBridges.delete(entry);
+        });
+      });
+      this.detachingBridges.add(entry);
+    } else this.bridge?.unlink();
   }
   private bridgeLink(ws: WebSocket) {
     const open = () => ws.readyState === WebSocket.OPEN && ws === this.socket;
@@ -997,7 +1596,60 @@ export class DeviceNode {
       binary: (frame: Uint8Array) => { if (!open()) return false; ws.send(frame, { binary: true }); return true; },
     };
   }
-  constructor(readonly store: Pick<CoreStore, "dir" | "get" | "run" | "encrypt" | "decrypt">, readonly changed: () => void, enabled = true, readonly agent: AgentModeOptions | null = null) {
+  constructor(
+    readonly store: Pick<CoreStore, "dir" | "get" | "run" | "encrypt" | "decrypt">,
+    readonly changed: () => void,
+    enabled = true,
+    readonly agent: AgentModeOptions | null = null,
+    runtimeOptions: DeviceNodeRuntimeOptions = {},
+  ) {
+    const dir = path.join(store.dir, "node");
+    const dbPath = path.join(dir, "node.db");
+    // Reject symlinked node directory or SQLite files before creating/opening (S2.32).
+    assertNoSymlinkPaths([dir, dbPath, `${dbPath}-wal`, `${dbPath}-shm`]);
+    mkdirSync(dir, { recursive: true });
+    this.fixtureMode = runtimeOptions.fixtureMode === true || process.env.NEXBOT_FIXTURE === "1";
+    this.verifyTreeExitedFn = runtimeOptions.verifyProcessTreeExited ?? verifyProcessTreeExited;
+    this.readCreateTimeFn = runtimeOptions.readProcessCreateTime ?? ((pid) => readProcessCreateTime(pid, { platform: process.platform }));
+    this.idleProbeMs = runtimeOptions.connection?.idleProbeMs ?? 20_000;
+    this.probeTimeoutMs = runtimeOptions.connection?.probeTimeoutMs ?? 5_000;
+    this.reconnectBaseMs = runtimeOptions.connection?.reconnectBaseMs ?? 500;
+    this.reconnectMaxMs = runtimeOptions.connection?.reconnectMaxMs ?? 5_000;
+    this.wakeCoalesceMs = runtimeOptions.connection?.wakeCoalesceMs ?? 500;
+    this.clock = runtimeOptions.connection?.clock ?? now;
+    this.canAcceptNewWork = runtimeOptions.canAcceptNewWork;
+    this.canContinueActiveTurn = runtimeOptions.canContinueActiveTurn;
+    this.onDisconnectRetry = runtimeOptions.onDisconnectRetry;
+    this.onSystemWakeCallback = runtimeOptions.onSystemWake;
+    this.onScopeBound = runtimeOptions.onScopeBound;
+    this.machineId = typeof runtimeOptions.machineId === "string" && runtimeOptions.machineId.trim() ? runtimeOptions.machineId.trim() : undefined;
+    const home = agent?.homedir ?? os.homedir();
+    const telemetry = resolveTelemetryPaths({
+      nodeDir: dir,
+      homedir: home,
+      env: agent?.env ?? process.env,
+      profileName: runtimeOptions.profileName,
+      fixtureMode: this.fixtureMode,
+      explicitCollectorDir: runtimeOptions.collector?.collectorDir,
+      explicitMetricsDir: runtimeOptions.streamMetricsDir,
+      collectorDisabled: runtimeOptions.collector?.disabled,
+    });
+    this.streamMetricsDir = telemetry.metricsDir;
+    // Desktop hosts wire live OS process-identity, window-owner and desktop hit/focus inspection by default (P0.02 / P1.08),
+    // while Core built-in and Linux nodes without runtimeOptions.computer keep default behavior untouched.
+    const powerHelperEnabled = !this.fixtureMode && Boolean(runtimeOptions.powerHelper && runtimeOptions.powerHelper.enabled === true);
+    const computerOptions: ComputerExecutorOptions | undefined = runtimeOptions.computer
+      ? {
+          inspectProcess: runtimeOptions.computer.inspectProcess ?? createPlatformProcessInspector(),
+          inspectWindowOwner: runtimeOptions.computer.inspectWindowOwner ?? createPlatformWindowOwnerInspector(),
+          inspectDesktopTarget: runtimeOptions.computer.inspectDesktopTarget ?? createPlatformDesktopTargetInspector(),
+          ...(powerHelperEnabled && runtimeOptions.computer.initialLockState === undefined ? { initialLockState: "unknown" as const } : {}),
+          ...runtimeOptions.computer,
+        }
+      : powerHelperEnabled
+        ? { initialLockState: "unknown" as const }
+        : undefined;
+    this.computer = new ComputerExecutor(computerOptions);
     this.computer.onCapabilityChange = (supported) => {
       if ((supported ?? this.computer.supportsPreview()) === false) {
         this.markPreviewHelperStateLost();
@@ -1005,11 +1657,62 @@ export class DeviceNode {
       this.syncComputerPreviewCapability();
     };
     this.computer.onPreviewTargetChange = (_target, generation, previous) => this.onComputerPreviewTargetChanged(previous, generation);
-    const dir = path.join(store.dir, "node"); mkdirSync(dir, { recursive: true });
+    this.collector = new CollectorSidecarManager({
+      ...runtimeOptions.collector,
+      ...(telemetry.collectorDir ? { collectorDir: telemetry.collectorDir } : {}),
+      metricsDir: this.streamMetricsDir,
+      disabled: telemetry.collectorDisabled,
+      onChange: () => { this.syncCollectorIdentity(); this.changed(); },
+    });
+    const powerHelperOpts = !this.fixtureMode && runtimeOptions.powerHelper && runtimeOptions.powerHelper.enabled === true
+      ? runtimeOptions.powerHelper
+      : null;
+    this.powerHelper = powerHelperOpts
+      ? new PowerHelperSupervisor({
+          ...powerHelperOpts,
+          onLockState: (lockState, reason) => {
+            this.computer.setLockState(lockState, reason);
+            powerHelperOpts.onLockState?.(lockState, reason);
+            this.changed();
+          },
+          onWake: (reason) => {
+            this.notifySystemWake(reason);
+            powerHelperOpts.onWake?.(reason);
+          },
+          onNetworkChange: (online, reason) => {
+            this.notifyNetworkChange(online);
+            powerHelperOpts.onNetworkChange?.(online, reason);
+          },
+          onSessionSwitch: (reason) => {
+            this.computer.notifySessionSwitched();
+            powerHelperOpts.onSessionSwitch?.(reason);
+            this.changed();
+          },
+          onHelperDisconnected: (reason) => {
+            this.computer.notifyHelperDisconnected();
+            powerHelperOpts.onHelperDisconnected?.(reason);
+            this.changed();
+          },
+          onChange: (diag) => {
+            powerHelperOpts.onChange?.(diag);
+            this.changed();
+          },
+        })
+      : null;
+    this.powerHelper?.start();
     this.journal = new DatabaseSync(path.join(dir, "node.db"));
     if (!this.journal.prepare("SELECT name FROM sqlite_master WHERE name='node_bindings'").get()) this.journal.exec(readFileSync(new URL("./node-schema.sql", import.meta.url), "utf8"));
     this.journal.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
     this.journal.exec(nodeRetentionSchema);
+    const inflightIdx = this.journal.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='node_one_inflight'").get() as { sql?: string } | undefined;
+    if (!inflightIdx?.sql || inflightIdx.sql.includes("'unknown'")) {
+      // Allow reconciled-unknown local calls to coexist with conflict-free reads (S1.07)
+      // while still enforcing at most one active received/running call per binding.
+      this.journal.exec(`
+        DROP INDEX IF EXISTS node_one_inflight;
+        CREATE UNIQUE INDEX node_one_inflight ON node_calls(binding_id) WHERE status IN ('received','running');
+      `);
+    }
     const prune = () => {
       try { pruneNodeCalls(this.journal); } catch { console.warn("Device call retention will retry"); }
     };
@@ -1027,7 +1730,23 @@ export class DeviceNode {
     const saved = store.get("SELECT ciphertext FROM secrets WHERE id='node-config'");
     if (saved && enabled) { this.config = JSON.parse(store.decrypt(String(saved.ciphertext))); this.connect(); }
   }
-  publicState() { return { status: this.status, origin: this.config?.origin ?? "", root: this.config?.root ?? "", exec: this.config?.exec ?? false, computer: this.config?.computer ?? false, computerSupported: this.computer.available(), cliAgents: this.agent ? { enabled: this.agentEnabled(), ...(this.bridge?.state() ?? { hc: "starting" as const, hcError: "", engines: [] }) } : null, deviceId: this.binding?.deviceId ?? "", connected: this.socket?.readyState === WebSocket.OPEN, unknownCalls: this.journal.prepare("SELECT call_id,capability,arguments_json,version FROM node_calls WHERE status='unknown'").all() }; }
+  publicState() {
+    return {
+      status: this.status,
+      connectionState: this.connectionState,
+      recoveryTimings: { ...this.recoveryTimings },
+      powerHelper: this.powerHelper?.diagnostics() ?? null,
+      origin: this.config?.origin ?? "",
+      root: this.config?.root ?? "",
+      exec: this.config?.exec ?? false,
+      computer: this.config?.computer ?? false,
+      computerSupported: this.computer.available(),
+      cliAgents: this.agent ? { enabled: this.agentEnabled(), ...(this.bridge?.state() ?? { hc: "starting" as const, hcError: "", engines: [] }) } : null,
+      deviceId: this.binding?.deviceId ?? "",
+      connected: this.socket?.readyState === WebSocket.OPEN && this.connectionState === "synced",
+      unknownCalls: this.journal.prepare("SELECT call_id,capability,arguments_json,version FROM node_calls WHERE status='unknown'").all(),
+    };
+  }
   configure(data: Record<string, unknown>) {
     if (this.executing) throw new Error("设备执行中，请等调用结束再更改授权");
     const origin = new URL(text(data.origin, 2048));
@@ -1042,20 +1761,64 @@ export class DeviceNode {
     const cliAgents = this.agent ? (data.cliAgents === undefined ? this.config?.cliAgents !== false : data.cliAgents === true) : false;
     this.stopTelemetry();
     this.stopPreview();
+    this.clearCollectorBootstrapTimer();
     if (!computer || this.config?.token !== token) this.computer.clearPreviewTarget();
-    this.socket?.close(); clearTimeout(this.timer);
+    this.clearProbeState();
+    this.boundGeneration = 0;
+    this.activeSyncTiming = null;
+    this.pendingNetworkReady = null;
+    this.reconciledUnknownLocalCalls.clear();
+    const prevSocket = this.socket;
+    this.socket = undefined;
+    prevSocket?.close();
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.reconnectAttempt = 0;
     const changedPolicy = !this.config || this.config.root !== root || this.config.token !== token || this.config.exec !== exec || (this.config.computer ?? false) !== computer || (this.agent ? this.config.cliAgents !== false : false) !== cliAgents;
     this.config = { origin: origin.origin, root, token, exec, computer, cliAgents, policyVersion: (this.config?.policyVersion ?? 0) + (changedPolicy ? 1 : 0) };
     this.store.run("INSERT INTO secrets VALUES('node-config',?) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext", this.store.encrypt(JSON.stringify(this.config)));
-    this.connect(); return this.publicState();
+    if (this.canAcceptNewWork?.() !== false || this.canContinueActiveTurn?.() === true) this.connect();
+    return this.publicState();
   }
   connect() {
-    if (this.stopping || !this.config) return;
+    if (this.stopping || !this.config || (this.canAcceptNewWork?.() === false && this.canContinueActiveTurn?.() !== true)) return;
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    this.clearProbeState();
+    this.stopTelemetry();
     this.stopPreview();
+    this.clearCollectorBootstrapTimer();
+    if (this.socket) {
+      const prev = this.socket;
+      this.socket = undefined;
+      try { prev.terminate(); } catch { /* ignore */ }
+    }
+    const gen = ++this.connectionGeneration;
+    this.boundGeneration = 0;
+    this.activeSyncTiming = null;
+    this.reconciledUnknownLocalCalls.clear();
+    this.activeSyncProtocol = 1;
+    this.activeSyncRoundId = null;
+    this.connectionState = "connecting";
+    this.connectAttemptWhileOffline = this.networkOnline === false;
+    const attemptAt = this.clock();
+    if (this.activeRecovery && !this.activeRecovery.completed) {
+      if (this.activeRecovery.wakeAt !== null && !this.activeRecovery.attemptStarted) {
+        this.activeRecovery.attemptStarted = true;
+        this.recoveryTimings = {
+          ...this.recoveryTimings,
+          wakeToAttemptMs: Math.max(0, attemptAt - this.activeRecovery.wakeAt),
+        };
+      }
+      this.activeRecovery.connectionGeneration = gen;
+      this.recoveryTimings = {
+        ...this.recoveryTimings,
+        connectionGeneration: gen,
+      };
+    }
     const endpoint = new URL(this.config.origin); endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:"; endpoint.pathname = "/dcp/v1/connect";
     // Core may send one Agent attachment (base64 of CLI_ATTACH_MAX_BYTES) in a single message
     const ws = new WebSocket(endpoint, { headers: { Authorization: `Bearer ${this.config.token}` }, maxPayload: CLI_LINK_FRAME_MAX, handshakeTimeout: 10_000 });
-    this.socket = ws; this.collectorBootstrappedFor = undefined; this.lastReportedCollectorIdentity = ""; this.lastReportedComputerPreview = undefined; this.status = "连接中"; this.syncBridge(); this.changed();
+    this.socket = ws; this.collectorBootstrappedFor = undefined; this.collectorBootstrapOwner = undefined; this.collectorBootstrapAttempt = 0; this.lastReportedCollectorIdentity = ""; this.lastReportedComputerPreview = undefined; this.status = "连接中"; this.syncBridge(); this.syncPowerWorkload(); this.changed();
     const hello = () => {
       this.sendHello(ws);
       if (this.config?.computer && !this.computer.supportsPreview() && this.socket === ws && !this.stopping) {
@@ -1064,26 +1827,54 @@ export class DeviceNode {
         }).catch(() => {});
       }
     };
-    ws.on("open", () => { if (this.socket !== ws || this.stopping) return; const cli = this.bridge; if (cli) void cli.prepare().then(hello, hello); else hello(); });
+    ws.on("open", () => {
+      if (this.socket !== ws || this.stopping) return;
+      this.connectionState = "open";
+      this.noteInboundActivity(ws);
+      const cli = this.bridge;
+      if (cli) void cli.prepare().then(hello, hello); else hello();
+    });
+    ws.on("ping", () => {
+      if (this.socket !== ws || this.stopping) return;
+      this.noteInboundActivity(ws);
+    });
+    ws.on("pong", (data: Buffer) => {
+      if (this.socket !== ws || this.stopping) return;
+      this.handlePong(ws, gen, data);
+    });
     ws.on("message", (raw, isBinary) => {
+      if (this.socket !== ws || this.stopping) return;
+      this.noteInboundActivity(ws);
       try {
-        if (isBinary) { if (ws === this.socket && this.binding) this.bridge?.binary(new Uint8Array(rawBuffer(raw))); return; }
+        if (isBinary) { if (ws === this.socket && this.boundGeneration === gen && this.binding) this.bridge?.binary(new Uint8Array(rawBuffer(raw))); return; }
         const event = JSON.parse(raw.toString());
-        if (typeof event?.type === "string" && event.type.startsWith("cli.")) { if (ws === this.socket && this.binding) this.bridge?.handle(event); return; }
-        const operation = this.message(ws, event).catch(() => ws.close(1008, "Invalid command")); this.operations.add(operation); void operation.finally(() => this.operations.delete(operation));
+        if (typeof event?.type === "string" && event.type.startsWith("cli.")) { if (ws === this.socket && this.boundGeneration === gen && this.binding) this.bridge?.handle(event); return; }
+        const operation = this.message(ws, event, gen).catch(() => ws.close(1008, "Invalid command")); this.operations.add(operation); void operation.finally(() => this.operations.delete(operation));
       } catch { ws.close(1008, "Invalid message"); }
     });
     ws.on("error", () => { if (this.socket !== ws || this.stopping) return; this.status = "连接失败，检查 Core 地址和配对令牌"; this.changed(); });
     ws.on("close", () => {
       if (this.socket !== ws || this.stopping) return;
+      this.socket = undefined;
+      this.boundGeneration = 0;
+      this.activeSyncTiming = null;
+      this.handoffProbedNetworkOnClose(gen);
+      this.reconciledUnknownLocalCalls.clear();
+      this.clearProbeState();
       this.stopTelemetry();
       this.stopPreview();
+      this.clearCollectorBootstrapTimer();
       this.bridge?.unlink();
-      this.status = "离线，正在重连"; this.changed(); this.timer = setTimeout(() => this.connect(), 5000);
+      this.activeSyncRoundId = null;
+      this.connectionState = "disconnected";
+      this.status = "离线，正在重连";
+      this.syncPowerWorkload();
+      this.changed();
+      this.scheduleReconnect();
     });
   }
-  async message(ws: WebSocket, event: Record<string, unknown>) {
-    if (ws !== this.socket || this.stopping) return;
+  async message(ws: WebSocket, event: Record<string, unknown>, gen = this.connectionGeneration) {
+    if (ws !== this.socket || gen !== this.connectionGeneration || this.stopping) return;
     if (event.type === "bound") {
       const coreId = text(event.coreId, 100), deviceId = text(event.deviceId, 100), ownerId = text(event.ownerId, 100), bindingId = coreId + ":" + deviceId;
       const previousBindingId = this.binding ? `${this.binding.coreId}:${this.binding.deviceId}` : undefined;
@@ -1091,6 +1882,8 @@ export class DeviceNode {
         this.stopPreview();
         this.computer.clearPreviewTarget();
       }
+      const negotiatedProtocol = Number(event.syncProtocol) >= 2 && typeof event.syncRoundId === "string" && event.syncRoundId ? 2 : 1;
+      const syncRoundId = negotiatedProtocol === 2 ? String(event.syncRoundId) : null;
       this.journal.exec("BEGIN IMMEDIATE");
       try {
         this.journal.prepare("UPDATE node_bindings SET status='revoked' WHERE id!=?").run(bindingId);
@@ -1098,36 +1891,193 @@ export class DeviceNode {
         this.journal.prepare("INSERT INTO local_grants VALUES(?,'shared',?,?,?,'active',?) ON CONFLICT(binding_id,id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,root_mapping_ref=excluded.root_mapping_ref,status='active',updated_at=excluded.updated_at").run(bindingId, this.config!.policyVersion, JSON.stringify({ info: true, read: !!this.config!.root, exec: this.config!.exec, computer: this.config!.computer === true }), this.config!.root, now());
         this.journal.exec("COMMIT");
       } catch (e) { this.journal.exec("ROLLBACK"); throw e; }
-      this.binding = { coreId, deviceId, ownerId }; this.status = "已连接"; this.changed();
+      const boundAt = this.clock();
+      this.reconnectAttempt = 0;
+      this.connectAttemptWhileOffline = false;
+      this.boundGeneration = gen;
+      this.activeSyncTiming = { connectionGeneration: gen, syncRoundId, boundAt };
+      // Measure netToBoundMs STRICTLY from a network-available event belonging to this active recovery cycle
+      // and NOT an open-socket probe from another connection (S1.15).
+      const activeCycle = this.activeRecovery && !this.activeRecovery.completed ? this.activeRecovery : null;
+      const observedNetAt =
+        activeCycle &&
+        this.pendingNetworkReady &&
+        this.pendingNetworkReady.probedGeneration === null &&
+        this.pendingNetworkReady.cycleId === activeCycle.cycleId
+          ? this.pendingNetworkReady.at
+          : null;
+      this.pendingNetworkReady = null;
+      const netToBoundMs = observedNetAt !== null ? Math.max(0, boundAt - observedNetAt) : null;
+      if (!activeCycle) {
+        const cycleId = ++this.recoveryCycleSeq;
+        this.activeRecovery = {
+          cycleId,
+          wakeAt: null,
+          firstHandledAt: boundAt,
+          attemptStarted: true,
+          connectionGeneration: gen,
+          completed: negotiatedProtocol < 2,
+        };
+        this.recoveryTimings = {
+          ...this.emptyRecoveryTimings(cycleId),
+          connectionGeneration: gen,
+          syncRoundId,
+          netToBoundMs,
+          boundToSyncedMs: negotiatedProtocol < 2 ? 0 : null,
+          lastNetworkReadyAt: observedNetAt,
+          lastBoundAt: boundAt,
+          lastSyncedAt: negotiatedProtocol < 2 ? boundAt : null,
+        };
+      } else {
+        activeCycle.connectionGeneration = gen;
+        this.recoveryTimings = {
+          ...this.emptyRecoveryTimings(activeCycle.cycleId),
+          connectionGeneration: gen,
+          syncRoundId,
+          wakeToAttemptMs: activeCycle.wakeAt !== null ? this.recoveryTimings.wakeToAttemptMs : null,
+          netToBoundMs,
+          boundToSyncedMs: negotiatedProtocol < 2 ? 0 : null,
+          lastWakeAt: activeCycle.wakeAt,
+          lastNetworkReadyAt: observedNetAt,
+          lastBoundAt: boundAt,
+          lastSyncedAt: negotiatedProtocol < 2 ? boundAt : null,
+        };
+        if (negotiatedProtocol < 2) {
+          activeCycle.completed = true;
+        }
+      }
+      this.activeSyncProtocol = negotiatedProtocol;
+      this.activeSyncRoundId = syncRoundId;
+      this.binding = { coreId, deviceId, ownerId };
+      if (negotiatedProtocol < 2) {
+        this.connectionState = "synced";
+        this.status = "已连接";
+      } else {
+        this.connectionState = "bound";
+        this.status = "同步中";
+      }
+      this.syncPowerWorkload();
+      this.changed();
       this.syncComputerPreviewCapability();
       this.startTelemetry(ws);
-      if (this.bridge && this.config) { this.bridge.setScope(this.config.origin, ownerId); this.bridge.link(this.bridgeLink(ws)); }
-      if (this.collectorBootstrappedFor !== bindingId) {
-        this.collectorBootstrappedFor = bindingId;
-        if (this.collector.needsBootstrap(ownerId)) ws.send(JSON.stringify({ type: "collector.bootstrap" }));
-        else void this.collector.ensureRunning();
+      const collectorOwner: CollectorWorkspaceOwner = { origin: this.config!.origin, workspaceCoreId: coreId, deviceId };
+      const ownerMetricsDir = this.collector.getMetricsDir(collectorOwner) ?? this.streamMetricsDir;
+      if (this.bridge && this.config) {
+        this.bridge.setScope(this.config.origin, coreId, { deviceId, metricsDir: ownerMetricsDir });
+        this.bridge.link(this.bridgeLink(ws), { syncRoundId });
+      }
+      if (this.config && this.onScopeBound) {
+        const scopeKey =
+          this.bridge?.getScopeKey() ??
+          deriveScopeKey(
+            {
+              osUser: currentOsUser(this.agent?.env),
+              profileDir: path.join(this.store.dir, "node"),
+              origin: this.config.origin,
+              workspaceCoreId: coreId,
+              deviceId,
+            },
+            process.platform,
+          ).scopeKey;
+        try {
+          this.onScopeBound({ origin: this.config.origin, workspaceCoreId: coreId, deviceId, scopeKey });
+        } catch { /* ignore listener errors */ }
+      }
+      const rawNexUserId = typeof event.nexUserId === "string" ? event.nexUserId.trim() : "";
+      const collectorKey = rawNexUserId ? `${bindingId}:${rawNexUserId}` : bindingId;
+      if (this.collectorBootstrappedFor !== collectorKey) {
+        this.collectorBootstrappedFor = collectorKey;
+        this.collectorBootstrapOwner = collectorOwner;
+        this.collectorBootstrapAttempt = 0;
+        this.clearCollectorBootstrapTimer();
+        if (this.collector.needsBootstrap(collectorOwner)) {
+          ws.send(JSON.stringify({ type: "collector.bootstrap" }));
+        } else {
+          void this.collector.ensureRunning(collectorOwner);
+          if (this.collector.available()) this.scheduleCollectorBootstrapCheck(ws, collectorOwner, 60 * 60_000);
+        }
       }
       for (const row of this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND result_acknowledged_at IS NULL").all(bindingId)) this.deliver(ws, row);
+      return;
+    }
+    if (event.type === "synced") {
+      if (this.boundGeneration !== gen || this.activeSyncProtocol !== 2 || !this.activeSyncRoundId || event.syncRoundId !== this.activeSyncRoundId) return;
+      const syncedAt = this.clock();
+      this.connectionState = "synced";
+      this.status = "已连接";
+      if (
+        this.activeSyncTiming &&
+        this.activeSyncTiming.connectionGeneration === gen &&
+        this.activeSyncTiming.syncRoundId === this.activeSyncRoundId
+      ) {
+        this.recoveryTimings = {
+          ...this.recoveryTimings,
+          connectionGeneration: gen,
+          syncRoundId: this.activeSyncRoundId,
+          boundToSyncedMs: Math.max(0, syncedAt - this.activeSyncTiming.boundAt),
+          lastSyncedAt: syncedAt,
+        };
+        this.activeSyncTiming = null;
+        if (this.activeRecovery && this.activeRecovery.connectionGeneration === gen) {
+          this.activeRecovery.completed = true;
+        }
+      }
+      if (this.pendingNetworkReady?.probedGeneration === gen) {
+        this.pendingNetworkReady = null;
+      }
+      this.bridge?.markSynced(this.activeSyncRoundId);
+      this.syncPowerWorkload();
+      this.changed();
+      this.syncComputerPreviewCapability();
+      return;
     }
     if (event.type === "collector.bootstrap.result") {
+      if (this.boundGeneration !== gen) return;
+      const collectorOwner: CollectorWorkspaceOwner | undefined =
+        this.collectorBootstrapOwner ??
+        (this.binding && this.config
+          ? { origin: this.config.origin, workspaceCoreId: this.binding.coreId, deviceId: this.binding.deviceId }
+          : undefined);
       if (event.ok === true && event.payload && typeof event.payload === "object") {
         const p = event.payload as Partial<CollectorBootstrapPayload>;
         if (typeof p.apiBaseUrl === "string" && typeof p.sessionBearer === "string" && p.apiBaseUrl && p.sessionBearer) {
+          this.collector.clearBootstrapFailure();
+          const attempt = this.collectorBootstrapAttempt;
+          this.collectorBootstrapAttempt += 1;
           void this.collector.applyBootstrap({
             apiBaseUrl: p.apiBaseUrl,
             sessionBearer: p.sessionBearer,
             deviceGrantToken: typeof p.deviceGrantToken === "string" ? p.deviceGrantToken : undefined,
             bindingStatusVersion: typeof p.bindingStatusVersion === "number" ? p.bindingStatusVersion : 1,
             expiresAt: typeof p.expiresAt === "string" ? p.expiresAt : "",
-          }, this.binding?.ownerId);
+          }, collectorOwner);
+          if (collectorOwner) {
+            this.scheduleCollectorBootstrapCheck(ws, collectorOwner, this.collectorBootstrapBackoffMs(attempt, 5 * 60_000));
+          }
         }
-      } else if (this.collector.hasSavedSession()) {
-        void this.collector.ensureRunning();
+      } else {
+        if (event.error !== "not_configured") {
+          this.collector.noteBootstrapFailure();
+          if (collectorOwner) {
+            const delay = this.collectorBootstrapBackoffMs(this.collectorBootstrapAttempt, 60_000);
+            this.collectorBootstrapAttempt += 1;
+            this.scheduleCollectorBootstrapCheck(ws, collectorOwner, delay);
+          }
+        }
+        if (collectorOwner && this.collector.hasProvenSession(collectorOwner)) {
+          void this.collector.ensureRunning(collectorOwner);
+        }
       }
       return;
     }
-    if (event.type === "ack" && this.binding) this.journal.prepare("UPDATE node_calls SET result_acknowledged_at=coalesce(result_acknowledged_at,?) WHERE binding_id=? AND call_id=? AND result_hash=?").run(now(), this.binding.coreId + ":" + this.binding.deviceId, String(event.callId), String(event.resultHash));
-    if (event.type === "reconcile" && this.binding && ws === this.socket && Array.isArray(event.calls)) {
+    if (event.type === "ack" && this.boundGeneration === gen && this.binding) {
+      this.journal.prepare("UPDATE node_calls SET result_acknowledged_at=coalesce(result_acknowledged_at,?) WHERE binding_id=? AND call_id=? AND result_hash=?").run(now(), this.binding.coreId + ":" + this.binding.deviceId, String(event.callId), String(event.resultHash));
+      return;
+    }
+    if (event.type === "reconcile" && this.boundGeneration === gen && this.binding && ws === this.socket && Array.isArray(event.calls)) {
+      const roundId = typeof event.syncRoundId === "string" && event.syncRoundId ? event.syncRoundId : null;
+      const batchId = typeof event.batchId === "string" && event.batchId ? event.batchId : null;
+      if (roundId && this.activeSyncRoundId && roundId !== this.activeSyncRoundId) return;
       const bindingId = this.binding.coreId + ":" + this.binding.deviceId;
       for (const call of event.calls.slice(0, 100) as Array<{ id: string; argument_hash: string }>) {
         const row = this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, call.id);
@@ -1138,13 +2088,21 @@ export class DeviceNode {
           ws.send(JSON.stringify({ type: "result", callId: call.id, argumentHash: call.argument_hash, resultHash: hash(JSON.stringify(result)), result, failed: true }));
         }
       }
+      if (roundId && batchId && this.activeSyncRoundId === roundId && ws === this.socket && ws.readyState === WebSocket.OPEN) {
+        if (event.hasMore === true) {
+          ws.send(JSON.stringify({ type: "reconcile.page.done", syncRoundId: roundId, batchId }));
+        } else {
+          ws.send(JSON.stringify({ type: "dcp.sync.done", syncRoundId: roundId, batchId }));
+        }
+      }
+      return;
     }
     if (event.type === "computer.preview") {
       this.handleComputerPreview(ws, event);
       return;
     }
     if (event.type === "cancel") {
-      if (!this.binding || ws !== this.socket) throw new Error("Device is not bound");
+      if (!this.binding || this.boundGeneration !== gen || ws !== this.socket) throw new Error("Device is not bound");
       const bindingId = this.binding.coreId + ":" + this.binding.deviceId;
       const callId = text(event.callId, 100);
       const row = this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId);
@@ -1157,7 +2115,7 @@ export class DeviceNode {
       return;
     }
     if (event.type !== "call") return;
-    if (!this.binding || !this.config || ws !== this.socket) throw new Error("Device is not bound");
+    if (!this.binding || !this.config || this.boundGeneration !== gen || ws !== this.socket) throw new Error("Device is not bound");
     const callId = text(event.callId, 100), envelope = text(event.canonicalEnvelope, 100_000), digest = hash(envelope), source = JSON.parse(envelope) as Record<string, unknown>;
     if (event.argumentHash !== digest || source.callId !== callId || source.targetId !== this.binding.deviceId) throw new Error("DCP identity conflict");
     const bindingId = this.binding.coreId + ":" + this.binding.deviceId;
@@ -1167,8 +2125,20 @@ export class DeviceNode {
     // Past this point the call is not in the journal, so each refusal is answered
     // with a confirmed "not executed". Dropping the socket instead would hide the
     // reason and leave Core waiting out its timeout and a reconnect.
+    if (this.canAcceptNewWork?.() === false) return this.refuse(ws, callId, digest, "设备正在停止或排空，未执行");
+    if (this.activeSyncProtocol >= 2 && this.connectionState !== "synced") return this.refuse(ws, callId, digest, "设备正在同步状态，未执行");
     if (Number(event.localPolicyVersion) !== this.config.policyVersion) return this.refuse(ws, callId, digest, "设备本地权限版本已变化，未执行");
-    if (this.executing || this.journal.prepare("SELECT call_id FROM node_calls WHERE binding_id=? AND status IN ('received','running','unknown')").get(bindingId)) return this.refuse(ws, callId, digest, "设备正在执行其他调用或有未核实的调用，未执行");
+    const capability = text(source.capability, 50), args = source.arguments && typeof source.arguments === "object" ? (source.arguments as Record<string, unknown>) : {};
+    if (this.executing || this.journal.prepare("SELECT call_id FROM node_calls WHERE binding_id=? AND status IN ('received','running')").get(bindingId)) return this.refuse(ws, callId, digest, "设备正在执行其他调用，未执行");
+    const unknownRows = this.journal.prepare("SELECT call_id FROM node_calls WHERE binding_id=? AND status='unknown'").all(bindingId);
+    if (unknownRows.length > 0) {
+      const readOnly = isDeviceRead(capability, args);
+      const hasUnreconciled = unknownRows.some((row) => !this.reconciledUnknownLocalCalls.has(String(row.call_id)));
+      // Keep blocking writes and unreconciled reads; allow conflict-free reads once every local unknown call has been reconciled (S1.07).
+      if (!readOnly || hasUnreconciled) {
+        return this.refuse(ws, callId, digest, "设备正在执行其他调用或有未核实的调用，未执行");
+      }
+    }
     // The lease is a duration counted from receipt. Core's wall clock and this
     // device's drift apart (an unsynced PC is ahead or behind by seconds), so the
     // absolute `leaseExpiresAt` is only checked for being wildly stale.
@@ -1178,7 +2148,6 @@ export class DeviceNode {
     if (expires < received - CLOCK_SKEW_TOLERANCE_MS) return this.refuse(ws, callId, digest, "设备系统时钟与 Core 相差超过 5 分钟，请校准系统时间；未启动操作");
     const leaseEnd = received + leaseMs;
     const execEnd = received + Math.min(DEVICE_DEADLINE_MS, leaseMs + Math.max(0, deadline - expires));
-    const capability = text(source.capability, 50), args = source.arguments as Record<string, unknown>;
     if (!["device.info", "device.list", "device.read", "device.exec", "device.computer"].includes(capability)) return this.refuse(ws, callId, digest, "设备不支持该能力，未执行");
     // Transient secret material is kept strictly in memory for this call and never written to node_calls.
     let secretMaterial: { env?: Record<string, string>; text?: string; labels?: Record<string, string> } | undefined;
@@ -1208,6 +2177,7 @@ export class DeviceNode {
     }
     this.journal.prepare("INSERT INTO node_calls(binding_id,call_id,local_grant_id,local_policy_version,capability,arguments_json,canonical_envelope,argument_hash,status,lease_seq,lease_expires_at,deadline_at,received_at) VALUES(?,?,'shared',?,?,?,?,?,'received',?,?,?,?)").run(bindingId, callId, this.config.policyVersion, capability, JSON.stringify(args), envelope, digest, leaseSeq, expires, deadline, received);
     this.executing = true;
+    this.syncPowerWorkload();
     const controller = new AbortController();
     this.activeCall = { bindingId, callId, digest, controller };
     this.journal.prepare("UPDATE node_calls SET status='running' WHERE binding_id=? AND call_id=?").run(bindingId, callId);
@@ -1229,6 +2199,22 @@ export class DeviceNode {
             params.value = secretMaterial.text;
           }
         }
+        const computerIdentityBase = { kind: "device_computer", pid: process.pid, operation: op, startedAt: now() };
+        try {
+          this.journal
+            .prepare("UPDATE node_calls SET process_identity_json=? WHERE binding_id=? AND call_id=? AND status='running'")
+            .run(JSON.stringify({ ...computerIdentityBase, processCreateTime: null }), bindingId, callId);
+        } catch { /* ignore */ }
+        void readProcessCreateTime(process.pid, { platform: process.platform })
+          .then((ct) => {
+            if (!ct || this.journalClosed) return;
+            try {
+              this.journal
+                .prepare("UPDATE node_calls SET process_identity_json=? WHERE binding_id=? AND call_id=? AND status IN ('running','unknown')")
+                .run(JSON.stringify({ ...computerIdentityBase, processCreateTime: ct }), bindingId, callId);
+            } catch { /* ignore */ }
+          })
+          .catch(() => {});
         const beforeSupportsPreview = this.computer.supportsPreview();
         try {
           result = await this.computer.execute(op, params, Math.min(110_000, execEnd - now()), controller.signal, callId);
@@ -1237,7 +2223,7 @@ export class DeviceNode {
           this.syncComputerPreviewCapability(beforeSupportsPreview);
         }
       } else if (capability === "device.exec") {
-        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env, maskEntries);
+        result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env, maskEntries, { bindingId, callId });
         streamMasked = result && typeof result === "object" && typeof (result as { masked?: unknown }).masked === "number" ? (result as { masked: number }).masked : 0;
         failed = !!(result as { error?: string }).error;
       } else {
@@ -1277,6 +2263,7 @@ export class DeviceNode {
       this.executing = false;
       this.activeCall = undefined;
       secretMaterial = undefined;
+      this.syncPowerWorkload();
     }
     if (maskEntries.length > 0) {
       const masked = maskDeep(result, maskEntries);
@@ -1287,14 +2274,31 @@ export class DeviceNode {
       }
       maskEntries.length = 0;
     }
+    const callKey = `${bindingId}:${callId}`;
+    if (this.journalClosed || this.abortedByShutdownCalls.has(callKey)) {
+      // Shutdown already froze this call as `unknown`; NEVER overwrite `unknown` with a late completion/error (S2.13).
+      this.abortedByShutdownCalls.delete(callKey);
+      return;
+    }
     if (capability === "device.computer" && (result as { unknown?: boolean })?.unknown) {
-      this.journal.prepare("UPDATE node_calls SET status='unknown',version=version+1 WHERE binding_id=? AND call_id=?").run(bindingId, callId);
-      this.deliver(ws, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId)!); this.changed(); return;
+      const updated = this.journal
+        .prepare("UPDATE node_calls SET status='unknown',version=version+1 WHERE binding_id=? AND call_id=? AND status IN ('received','running')")
+        .run(bindingId, callId);
+      if (Number(updated.changes) > 0) {
+        this.deliver(ws, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId)!);
+        this.changed();
+      }
+      return;
     }
     const json = JSON.stringify(result);
-    this.journal.prepare("UPDATE node_calls SET status=?,result_json=?,result_hash=?,finished_at=?,version=version+1 WHERE binding_id=? AND call_id=?").run(failed ? "failed" : "succeeded", json, hash(json), now(), bindingId, callId);
-    this.deliver(ws, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId)!);
-    this.changed();
+    // Conditional update: NEVER clobber a row already transitioned to `unknown` by shutdown or recovery (S2.13).
+    const updated = this.journal
+      .prepare("UPDATE node_calls SET status=?,result_json=?,result_hash=?,finished_at=?,version=version+1 WHERE binding_id=? AND call_id=? AND status IN ('received','running')")
+      .run(failed ? "failed" : "succeeded", json, hash(json), now(), bindingId, callId);
+    if (Number(updated.changes) > 0) {
+      this.deliver(ws, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(bindingId, callId)!);
+      this.changed();
+    }
   }
   /** Answers a call that never reached the journal; Core fails it immediately instead of timing out. */
   refuse(ws: WebSocket, callId: string, argumentHash: string, error: string) {
@@ -1303,12 +2307,30 @@ export class DeviceNode {
     ws.send(JSON.stringify({ type: "result", callId, argumentHash, resultHash: hash(JSON.stringify(result)), result, failed: true }));
   }
   deliver(ws: WebSocket, row: Record<string, unknown>) {
-    // An owned operation can finish after its transport reconnects. Deliver
-    // the durable receipt to the current socket only for the same binding.
-    if (this.socket && ws !== this.socket && this.binding && row.binding_id === this.binding.coreId + ":" + this.binding.deviceId) ws = this.socket;
+    // An owned operation can finish after its transport reconnects. Redirect to the
+    // current socket ONLY after the current connection generation is `bound` for the
+    // same binding (S1.03); otherwise keep the durable receipt in node_calls for `bound`.
+    if (ws !== this.socket) {
+      if (
+        this.socket &&
+        this.boundGeneration === this.connectionGeneration &&
+        this.boundGeneration > 0 &&
+        this.binding &&
+        row.binding_id === this.binding.coreId + ":" + this.binding.deviceId
+      ) {
+        ws = this.socket;
+      } else {
+        return;
+      }
+    }
+    if (this.boundGeneration !== this.connectionGeneration || this.boundGeneration <= 0) return;
     if (ws.readyState !== WebSocket.OPEN) return;
-    if (row.status === "unknown") ws.send(JSON.stringify({ type: "unknown", callId: row.call_id }));
-    else if (row.result_json) ws.send(JSON.stringify({ type: "result", callId: row.call_id, argumentHash: row.argument_hash, resultHash: row.result_hash, result: JSON.parse(String(row.result_json)), failed: row.status === "failed" }));
+    if (row.status === "unknown") {
+      this.reconciledUnknownLocalCalls.add(String(row.call_id));
+      ws.send(JSON.stringify({ type: "unknown", callId: row.call_id }));
+    } else if (row.result_json) {
+      ws.send(JSON.stringify({ type: "result", callId: row.call_id, argumentHash: row.argument_hash, resultHash: row.result_hash, result: JSON.parse(String(row.result_json)), failed: row.status === "failed" }));
+    }
   }
   command(
     command: string,
@@ -1317,6 +2339,7 @@ export class DeviceNode {
     signal?: AbortSignal,
     extraEnv?: Record<string, string>,
     maskEntries: readonly MaskEntry[] = [],
+    journalRef?: { bindingId: string; callId: string },
   ) {
     // Terminal authority is explicit and covers all OS rights of this user;
     // cwd is convenience, never described as a shell security sandbox.
@@ -1332,6 +2355,38 @@ export class DeviceNode {
         ? spawn("powershell.exe", ["-NoLogo", "-NonInteractive", "-NoProfile", "-Command", windowsUtf8Prelude + command], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env })
         : spawn("/bin/sh", ["-c", command], { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
       this.commands.add(child);
+      this.commandStartTimes.set(child, null);
+      if (journalRef) this.commandJournalRefs.set(child, journalRef);
+      if (child.pid && journalRef && !this.journalClosed) {
+        const pid = child.pid;
+        const persistIdentity = (createTime: string | null) => {
+          if (this.journalClosed) return;
+          try {
+            this.journal
+              .prepare("UPDATE node_calls SET process_identity_json=? WHERE binding_id=? AND call_id=? AND status IN ('received','running','unknown')")
+              .run(
+                JSON.stringify({
+                  kind: "device_exec",
+                  pid,
+                  processCreateTime: createTime,
+                  ...(process.platform !== "win32" ? { processGroupId: pid } : {}),
+                  startedAt: now(),
+                }),
+                journalRef.bindingId,
+                journalRef.callId,
+              );
+          } catch { /* journal closing */ }
+        };
+        persistIdentity(null);
+        const startPromise = this.readCreateTimeFn(pid)
+          .then((ct) => {
+            this.commandStartTimes.set(child, ct);
+            if (ct) persistIdentity(ct);
+            return ct;
+          })
+          .catch(() => null);
+        this.commandStartPromises.set(child, startPromise);
+      }
       const outCollector = new BoundedOutputCollector(200_000, 50_000, maskEntries);
       const errCollector = new BoundedOutputCollector(40_000, 10_000, maskEntries);
       let timedOut = false, cancelled = false;
@@ -1366,21 +2421,479 @@ export class DeviceNode {
     if (!row) throw new Error("调用状态已变化");
     const json = JSON.stringify({ error: "设备用户已核实此调用停止；结果不可恢复，未再次执行", reconciled: true });
     this.journal.prepare("UPDATE node_calls SET status='failed',result_json=?,result_hash=?,finished_at=?,version=version+1 WHERE binding_id=? AND call_id=? AND status='unknown' AND version=?").run(json, hash(json), now(), row.binding_id, callId, version);
+    this.reconciledUnknownLocalCalls.delete(callId);
     if (this.socket) this.deliver(this.socket, this.journal.prepare("SELECT * FROM node_calls WHERE binding_id=? AND call_id=?").get(row.binding_id, callId)!);
     this.changed();
   }
   private wasRetired(bindingId: string, callId: string) {
     return this.journal.prepare("SELECT 1 FROM retired_call_keys WHERE digest=?").get(retentionKey("node",bindingId,callId));
   }
+  /** Returns active `device.exec` command PIDs with their spawn-time `processCreateTime` (never re-read at stop time, S2.07). */
+  activeCommandIdentities(): Array<{ pid: number; processCreateTime: string | null; callId?: string; bindingId?: string }> {
+    const out: Array<{ pid: number; processCreateTime: string | null; callId?: string; bindingId?: string }> = [];
+    for (const child of this.commands) {
+      if (typeof child.pid === "number") {
+        const ref = this.commandJournalRefs.get(child);
+        out.push({
+          pid: child.pid,
+          processCreateTime: this.commandStartTimes.get(child) ?? null,
+          ...(ref ? { callId: ref.callId, bindingId: ref.bindingId } : {}),
+        });
+      }
+    }
+    return out;
+  }
+  /** Waits boundedly for any in-flight spawn-time `processCreateTime` lookups to settle before recording `pendingCleanup` (S2.07). */
+  async awaitCommandIdentities(timeoutMs = 500): Promise<Array<{ pid: number; processCreateTime: string | null; callId?: string; bindingId?: string }>> {
+    const pending: Array<Promise<unknown>> = [];
+    for (const child of this.commands) {
+      const p = this.commandStartPromises.get(child);
+      if (p && this.commandStartTimes.get(child) === null) pending.push(p);
+    }
+    if (pending.length > 0) {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref?.()),
+      ]);
+    }
+    return this.activeCommandIdentities();
+  }
+  /** True only after this node completed DCP `bound` AND configured its bridge with the real workspace scope (S2.06). */
+  hasBoundBridgeForScope(expectedScopeKey: string | null): boolean {
+    if (!this.bridge || !expectedScopeKey || this.boundGeneration <= 0) return false;
+    return this.bridge.getScopeKey() === expectedScopeKey;
+  }
+  /**
+   * Freezes this node generation immediately on revocation/supersession or full stop (R06 / F01):
+   * - Stops reconnect timers and closes DCP socket (after closing pending approvals as `gone`),
+   * - Marks any in-flight `device.exec` / `device.computer` call `unknown` and aborts its child process,
+   * - Optionally stops all NexBot-owned CLI terminals/runtimes in this scope and verifies process exit.
+   */
+  async shutdownAndCleanup(options: { stopOwnedCli?: boolean; markActiveUnknown?: boolean; reason?: string } = {}): Promise<{
+    verified: boolean;
+    activeCallsAborted: number;
+    approvalsClosedGone: number;
+    approvalsPersistUnverified?: boolean;
+    cliCleanup: Awaited<ReturnType<CliAgentBridge["stopAllOwned"]>> | null;
+    unverifiedCommands: number[];
+    dbCloseUnverified?: boolean;
+  }> {
+    this.stopping = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.stopTelemetry();
+    this.clearProbeState();
+    const approvalsClosedGone = this.bridge?.closePendingApprovalsGone() ?? 0;
+    const approvalsPersistUnverified = Boolean(this.bridge?.hasUnpersistedGoneRequests?.());
+    this.clearCollectorBootstrapTimer();
+    const ws = this.socket;
+    this.socket = undefined;
+    this.boundGeneration = 0;
+    this.activeSyncTiming = null;
+    this.pendingNetworkReady = null;
+    this.reconciledUnknownLocalCalls.clear();
+    this.connectionState = "disconnected";
+    this.activeSyncRoundId = null;
+    if (options.reason) this.status = options.reason;
+    ws?.terminate();
+
+    let activeCallsAborted = 0;
+    if (this.activeCall) {
+      activeCallsAborted += 1;
+      if (options.markActiveUnknown !== false) {
+        this.abortedByShutdownCalls.add(`${this.activeCall.bindingId}:${this.activeCall.callId}`);
+        try {
+          this.journal.prepare("UPDATE node_calls SET status='unknown',version=version+1 WHERE binding_id=? AND call_id=? AND status IN ('received','running')").run(this.activeCall.bindingId, this.activeCall.callId);
+        } catch { /* journal may already be closing */ }
+      }
+      this.activeCall.controller.abort();
+    }
+    const trackedCommands = Array.from(this.commands);
+    for (const child of trackedCommands) stopOwnedCommand(child);
+
+    // Wait boundedly for aborted device.exec commands AND verify whole process-tree exit (S2.07).
+    const unverifiedCommands: number[] = [];
+    if (trackedCommands.length > 0) {
+      await Promise.race([
+        Promise.allSettled(
+          trackedCommands.map(
+            (child) =>
+              new Promise<void>((resolve) => {
+                if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+                child.once("close", () => resolve());
+                child.once("exit", () => resolve());
+              }),
+          ),
+        ),
+        new Promise<void>((resolve) => setTimeout(resolve, 3_000).unref?.()),
+      ]);
+      for (const child of trackedCommands) {
+        if (typeof child.pid !== "number") continue;
+        if (child.exitCode === null && child.signalCode === null) {
+          unverifiedCommands.push(child.pid);
+          continue;
+        }
+        const pendingStart = this.commandStartPromises.get(child);
+        if (pendingStart && this.commandStartTimes.get(child) === null) {
+          await Promise.race([pendingStart, new Promise<void>((resolve) => setTimeout(resolve, 300).unref?.())]);
+        }
+        const recordedStart = this.commandStartTimes.get(child) ?? null;
+        const callRef = this.commandJournalRefs.get(child);
+        if (!recordedStart) {
+          // Never claim a process tree exited without launch-time creation identity (S2.07).
+          unverifiedCommands.push(child.pid);
+          continue;
+        }
+        const outcome = await this.verifyTreeExitedFn(child.pid, {
+          platform: process.platform,
+          expectedCreateTime: recordedStart,
+        }).catch(() => "alive_or_unverified" as const);
+        if (outcome !== "exited") {
+          unverifiedCommands.push(child.pid);
+        } else if (callRef && !this.journalClosed) {
+          try {
+            this.journal
+              .prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=? AND capability='device.exec'")
+              .run(callRef.bindingId, callRef.callId);
+          } catch { /* ignore */ }
+        }
+      }
+    }
+
+    let cliCleanup: Awaited<ReturnType<CliAgentBridge["stopAllOwned"]>> | null = null;
+    if (options.stopOwnedCli && this.bridge) {
+      cliCleanup = await this.bridge.stopAllOwned();
+    }
+
+    let dbCloseUnverified = false;
+    try {
+      await this.close();
+    } catch {
+      dbCloseUnverified = true;
+    }
+    const verified =
+      !dbCloseUnverified &&
+      !approvalsPersistUnverified &&
+      unverifiedCommands.length === 0 &&
+      (!cliCleanup ||
+        (cliCleanup.failed.length === 0 &&
+          cliCleanup.unverified.length === 0 &&
+          cliCleanup.runtimesStatus !== "unverified"));
+    return {
+      verified,
+      activeCallsAborted,
+      approvalsClosedGone,
+      ...(approvalsPersistUnverified ? { approvalsPersistUnverified: true } : {}),
+      cliCleanup,
+      unverifiedCommands,
+      ...(dbCloseUnverified ? { dbCloseUnverified: true } : {}),
+    };
+  }
   async close() {
     clearInterval(this.retentionTimer);
     this.stopTelemetry();
     this.stopPreview();
-    this.stopping = true; clearTimeout(this.timer); this.socket?.terminate();
+    this.clearProbeState();
+    this.stopping = true; clearTimeout(this.timer); this.timer = undefined;
+    this.clearCollectorBootstrapTimer();
+    const ws = this.socket;
+    this.socket = undefined;
+    this.boundGeneration = 0;
+    this.activeSyncTiming = null;
+    this.pendingNetworkReady = null;
+    this.reconciledUnknownLocalCalls.clear();
+    this.connectionState = "disconnected";
+    this.activeSyncRoundId = null;
+    ws?.terminate();
     this.computer.beginClose();
     this.activeCall?.controller.abort();
     for (const child of this.commands) stopOwnedCommand(child);
     const bridge = this.bridge; this.bridge = undefined;
-    await Promise.allSettled([...this.operations, this.previewInFlight, bridge?.detach(), this.collector.stop()]); await this.computer.close(); this.journal.close();
+    const detachedEntries = Array.from(this.detachingBridges);
+    await Promise.allSettled([
+      ...this.operations,
+      this.previewInFlight,
+      bridge?.detach(),
+      ...detachedEntries.map((entry) => entry.detachPromise),
+      this.collector.stop(),
+      this.powerHelper?.stop(),
+    ]);
+    const bridgesToVerify: CliAgentBridge[] = [];
+    if (bridge) bridgesToVerify.push(bridge);
+    for (const entry of detachedEntries) bridgesToVerify.push(entry.bridge);
+    let allBridgesClosed = true;
+    for (const b of bridgesToVerify) {
+      const closed = await b.waitForClosed(10_000);
+      if (!closed) allBridgesClosed = false;
+    }
+    for (const entry of detachedEntries) {
+      if (await entry.bridge.waitForClosed(0)) this.detachingBridges.delete(entry);
+    }
+    let computerCloseError: unknown = null;
+    try {
+      await this.computer.close();
+    } catch (error) {
+      computerCloseError = error;
+    }
+    let journalCloseError: unknown = null;
+    if (!this.journalClosed) {
+      // Any `device.computer` call owned by this daemon PID is verified stopped ONLY once `this.computer.close()` succeeds (S2.07).
+      if (!computerCloseError) {
+        try {
+          const compRows = this.journal
+            .prepare("SELECT binding_id, call_id, process_identity_json FROM node_calls WHERE capability='device.computer' AND status='unknown' AND process_identity_json IS NOT NULL")
+            .all() as Array<{ binding_id: string; call_id: string; process_identity_json: string }>;
+          for (const r of compRows) {
+            try {
+              const parsed = JSON.parse(r.process_identity_json) as { pid?: number };
+              if (parsed.pid === process.pid) {
+                this.journal
+                  .prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=?")
+                  .run(r.binding_id, r.call_id);
+              }
+            } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      }
+      try {
+        this.journal.close();
+        this.journalClosed = true;
+      } catch (error) {
+        journalCloseError = error;
+      }
+    }
+    if (journalCloseError) {
+      throw journalCloseError instanceof Error ? journalCloseError : new Error(String(journalCloseError));
+    }
+    if (computerCloseError) {
+      throw computerCloseError instanceof Error ? computerCloseError : new Error(String(computerCloseError));
+    }
+    if (!allBridgesClosed) {
+      throw new Error("CliAgentBridge database did not finish closing before shutdown timeout");
+    }
   }
+}
+
+/**
+ * Crash-recovery verifier for persisted `node_calls` rows in `node.db` (S2.07).
+ * Inspects open/running/unknown calls, stops & verifies whole process trees for `device_exec`
+ * ONLY when `processCreateTime` is verified (NEVER signalling bare PIDs), and reports any
+ * missing-identity or surviving-descendant targets as `unverified`.
+ */
+export interface VerifiedPersistedNodeCall {
+  bindingId: string;
+  capability: string;
+  kind: "device_exec" | "device_computer";
+  callId: string;
+}
+
+export async function verifyAndCleanPersistedNodeCalls(
+  nodeDir: string,
+  options: {
+    platform?: NodeJS.Platform;
+    /** Restrict queries & mutations strictly to this binding (`coreId:deviceId`) so foreign bindings in the same DB are never touched (S2.02). */
+    expectedBindingId?: string;
+    expectedBinding?: { coreId: string; deviceId: string };
+    readCreateTime?: (pid: number) => Promise<string | null>;
+    probePid?: (pid: number) => "alive" | "absent" | "unknown";
+    run?: EndProcessTreeOptions["run"];
+    signal?: EndProcessTreeOptions["signal"];
+  } = {},
+): Promise<{
+  verified: boolean;
+  unverified: Array<{ kind: string; id: string; reason: string }>;
+  verifiedCallIds: string[];
+  verifiedCalls: VerifiedPersistedNodeCall[];
+}> {
+  const dbPath = path.join(nodeDir, "node.db");
+  const unverified: Array<{ kind: string; id: string; reason: string }> = [];
+  const verifiedCallIds: string[] = [];
+  const verifiedCalls: VerifiedPersistedNodeCall[] = [];
+  const recordVerified = (bindingId: string, capability: string, callId: string) => {
+    verifiedCallIds.push(callId);
+    if (capability === "device.exec" || capability === "device.computer") {
+      verifiedCalls.push({
+        bindingId,
+        capability,
+        kind: capability === "device.exec" ? "device_exec" : "device_computer",
+        callId,
+      });
+    }
+  };
+  const platform = options.platform ?? process.platform;
+  const targetBindingId = options.expectedBindingId
+    ?? (options.expectedBinding ? `${options.expectedBinding.coreId}:${options.expectedBinding.deviceId}` : null);
+  let db: DatabaseSync | null = null;
+  try {
+    // Reject symlinked nodeDir or SQLite files BEFORE checking existence or opening (S2.32).
+    assertNoSymlinkPaths([nodeDir, dbPath, `${dbPath}-wal`, `${dbPath}-shm`]);
+    if (!existsSync(dbPath)) return { verified: true, unverified, verifiedCallIds, verifiedCalls };
+    db = new DatabaseSync(dbPath);
+    const rows = (
+      targetBindingId
+        ? db
+            .prepare("SELECT binding_id, call_id, capability, status, process_identity_json FROM node_calls WHERE binding_id=? AND status IN ('received','running','unknown')")
+            .all(targetBindingId)
+        : db
+            .prepare("SELECT binding_id, call_id, capability, status, process_identity_json FROM node_calls WHERE status IN ('received','running','unknown')")
+            .all()
+    ) as Array<{ binding_id: string; call_id: string; capability: string; status: string; process_identity_json: string | null }>;
+    for (const row of rows) {
+      if (row.status === "received" || row.status === "running") {
+        db.prepare("UPDATE node_calls SET status='unknown',version=version+1 WHERE binding_id=? AND call_id=? AND status IN ('received','running')").run(row.binding_id, row.call_id);
+      }
+      if (!row.process_identity_json) {
+        if (row.capability === "device.exec" || row.capability === "device.computer") {
+          unverified.push({
+            kind: row.capability === "device.exec" ? "device_exec" : "device_computer",
+            id: row.call_id,
+            reason: "persisted in-flight call lacks process creation identity; cannot verify exit",
+          });
+        }
+        continue;
+      }
+      let identity: { kind?: string; pid?: number; processCreateTime?: string | null; verifiedExited?: boolean } | null = null;
+      try {
+        identity = JSON.parse(row.process_identity_json) as { kind?: string; pid?: number; processCreateTime?: string | null; verifiedExited?: boolean };
+      } catch {
+        unverified.push({ kind: row.capability, id: row.call_id, reason: "corrupt process_identity_json" });
+        continue;
+      }
+      if (identity?.verifiedExited === true) {
+        recordVerified(row.binding_id, row.capability, row.call_id);
+        continue;
+      }
+      if (row.capability === "device.exec") {
+        if (!identity?.pid || !identity.processCreateTime) {
+          unverified.push({
+            kind: "device_exec",
+            id: row.call_id,
+            reason: "persisted device.exec lacks verified PID/createTime; refused bare-PID kill",
+          });
+          continue;
+        }
+        // First run read-only whole-tree verification: handles already-exited or safely recycled PIDs with ZERO signals (R2.02 / S2.07).
+        const alreadyExited = await verifyProcessTreeExited(identity.pid, {
+          platform,
+          expectedCreateTime: identity.processCreateTime,
+          ...(options.run ? { run: options.run } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        }).catch(() => "alive_or_unverified" as const);
+        if (alreadyExited === "exited") {
+          db.prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=?").run(row.binding_id, row.call_id);
+          recordVerified(row.binding_id, row.capability, row.call_id);
+          continue;
+        }
+        const outcome = await endVerifiedProcessTreeWithOutcome(identity.pid, {
+          platform,
+          expectedCreateTime: identity.processCreateTime,
+          readProcessCreateTime: options.readCreateTime,
+          ...(options.run ? { run: options.run } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        if (outcome !== "stopped") {
+          unverified.push({
+            kind: "device_exec",
+            id: row.call_id,
+            reason: "persisted device.exec process tree could not be verified exited",
+          });
+        } else {
+          // Record verified exit in JSON so subsequent cleanups never misread a cleared column as missing identity (S2.07).
+          db.prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=?").run(row.binding_id, row.call_id);
+          recordVerified(row.binding_id, row.capability, row.call_id);
+        }
+      } else if (row.capability === "device.computer") {
+        // Computer driver calls run inside the daemon PID; missing PID/createTime or live current-PID without verifiedExited MUST remain unverified (S2.07).
+        if (!identity?.pid || !Number.isInteger(identity.pid) || identity.pid <= 0 || !identity.processCreateTime) {
+          unverified.push({
+            kind: "device_computer",
+            id: row.call_id,
+            reason: "persisted device.computer lacks verified PID/createTime; cannot verify exit",
+          });
+          continue;
+        }
+        if (identity.pid === process.pid) {
+          let selfStart: string | null = null;
+          try {
+            selfStart = await (options.readCreateTime
+              ? options.readCreateTime(identity.pid)
+              : readProcessCreateTime(identity.pid, { platform }));
+          } catch {
+            selfStart = null;
+          }
+          const selfMatch = strictSameProcessStart(identity.processCreateTime, selfStart);
+          if (selfMatch !== "mismatch") {
+            unverified.push({
+              kind: "device_computer",
+              id: row.call_id,
+              reason: `persisted device.computer belongs to current live daemon PID ${identity.pid} without verifiedExited`,
+            });
+            continue;
+          }
+          db.prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=?").run(row.binding_id, row.call_id);
+          recordVerified(row.binding_id, row.capability, row.call_id);
+          continue;
+        }
+        // Strictly distinguish ESRCH (definitively absent) from EPERM/read errors/unknowns (fail closed, S2.07).
+        let probeState: "alive" | "absent" | "unknown";
+        if (options.probePid) {
+          try {
+            probeState = options.probePid(identity.pid);
+          } catch {
+            probeState = "unknown";
+          }
+        } else {
+          try {
+            process.kill(identity.pid, 0);
+            probeState = "alive";
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            probeState = code === "ESRCH" ? "absent" : "unknown";
+          }
+        }
+        if (probeState === "absent") {
+          db.prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=?").run(row.binding_id, row.call_id);
+          recordVerified(row.binding_id, row.capability, row.call_id);
+          continue;
+        }
+        if (probeState === "unknown") {
+          unverified.push({
+            kind: "device_computer",
+            id: row.call_id,
+            reason: `previous daemon PID ${identity.pid} could not be probed definitively for computer call`,
+          });
+          continue;
+        }
+        let currentStart: string | null = null;
+        let readFailed = false;
+        try {
+          currentStart = await (options.readCreateTime
+            ? options.readCreateTime(identity.pid)
+            : readProcessCreateTime(identity.pid, { platform }));
+        } catch {
+          readFailed = true;
+        }
+        const match = readFailed ? "unknown" : strictSameProcessStart(identity.processCreateTime, currentStart);
+        if (match !== "mismatch") {
+          unverified.push({
+            kind: "device_computer",
+            id: row.call_id,
+            reason: `previous daemon PID ${identity.pid} still alive or creation time unreadable for computer call`,
+          });
+        } else {
+          db.prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=?").run(row.binding_id, row.call_id);
+          recordVerified(row.binding_id, row.capability, row.call_id);
+        }
+      }
+    }
+  } catch (error) {
+    unverified.push({
+      kind: "node_journal",
+      id: dbPath,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+  return { verified: unverified.length === 0, unverified, verifiedCallIds, verifiedCalls };
 }

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
-import { indexTeams, type CliTeamRunView, type TeamIndex } from "./team";
+import { indexTeams, isRunLive, type CliTeamRunView, type TeamIndex } from "./team";
 import type { AttentionSnapshot, CliAttentionView } from "./attention";
 import { SessionList, type WorkbenchActions, type WorkbenchMeta } from "./SessionList";
 import { SessionPeek } from "./SessionPeek";
@@ -481,7 +481,7 @@ describe("time view", () => {
           reloadSessions: async () => {},
         }));
       });
-      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
       expect(titles()).toEqual(["运行中任务", "普通会话"]);
       expect([...container.querySelectorAll(".na-row-sub")].map((el) => el.textContent)).toEqual(["nex_bot · Mac Air", "nex_bot · Windows"]);
       const pills = () => [...container.querySelectorAll<HTMLButtonElement>(".na-device-pills button")];
@@ -555,14 +555,14 @@ describe("time view", () => {
     const child = forked("p", { nativeId: "c", title: "子任务等你", cwd: String.raw`D:\work\alpha`, state: "waiting", lastActivityAt: recent(2) });
     const idle = session({ nativeId: "i", title: "普通会话", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(1) });
     await mount([parent, child, idle]);
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["父任务", "子任务等你", "普通会话"]);
     const parentRow = () => container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
     expect(parentRow()?.getAttribute("data-child-waiting")).toBe("1");
     expect(parentRow()?.querySelector("button.na-child-count")?.getAttribute("aria-label")).toContain("有待处理");
     // Collapsing the parent keeps its branch in 进行中 and retains the amber child-waiting pill state.
     await click(parentRow()!.querySelector("button.na-child-count"));
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["父任务", "普通会话"]);
     expect(parentRow()?.getAttribute("data-child-waiting")).toBe("1");
     expect(parentRow()?.querySelector("button.na-child-count")?.getAttribute("aria-label")).toContain("有待处理");
@@ -570,9 +570,9 @@ describe("time view", () => {
 
   it("keeps active collaboration runs (including sessionless starting workers) in 进行中 while excluding historical runs", async () => {
     localStorage.removeItem("nexagent.timeSort");
-    const lead = session({ nativeId: "lead", title: "协作主任务", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(10) });
-    const worker = session({ nativeId: "w1", title: "工人一", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(9) });
-    const startingLead = session({ nativeId: "lead2", title: "刚派活主任务", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(8) });
+    const lead = session({ nativeId: "lead", title: "协作主任务", cwd: String.raw`D:\work\alpha`, state: "idle", createdAt: recent(10), lastActivityAt: recent(10) });
+    const worker = session({ nativeId: "w1", title: "工人一", cwd: String.raw`D:\work\alpha`, state: "idle", createdAt: recent(10), lastActivityAt: recent(9) });
+    const startingLead = session({ nativeId: "lead2", title: "刚派活主任务", cwd: String.raw`D:\work\beta`, state: "idle", createdAt: recent(8), lastActivityAt: recent(8) });
     const oldLead = session({ nativeId: "old", title: "历史主任务", cwd: String.raw`D:\work\gamma`, state: "idle", lastActivityAt: recent(1) });
     const oldWorker = session({ nativeId: "ow1", title: "历史工人", cwd: String.raw`D:\work\gamma`, state: "idle", lastActivityAt: recent(1) });
     const runs: CliTeamRunView[] = [
@@ -648,7 +648,7 @@ describe("time view", () => {
       },
     ];
     await mount([lead, worker, startingLead, oldLead, oldWorker], { teams: indexTeams(runs) });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
     expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务", "历史工人"]);
     // A historical run's stale waiting status does not leak live waiting UI onto an idle worker row.
     const oldWorkerRow = container.querySelector<HTMLElement>('.na-flat .cli-row-main[title="历史工人"]')?.closest<HTMLElement>(".cli-row");
@@ -658,7 +658,217 @@ describe("time view", () => {
     // Collapsing the active lead keeps it in 进行中.
     const activeLeadRow = container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
     await click(activeLeadRow!.querySelector("button.na-child-count"));
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
+  });
+
+  it("fixes 进行中 root order (waiting first, then fixed order ignoring lastActivityAt) while keeping 已读 ordered by activity", async () => {
+    localStorage.removeItem("nexagent.timeSort");
+    const runOlder = session({ nativeId: "r-old", title: "先创建运行中", cwd: String.raw`D:\work\alpha`, state: "running", createdAt: recent(30), lastActivityAt: recent(1) });
+    const runNewer = session({ nativeId: "r-new", title: "后创建运行中", cwd: String.raw`D:\work\beta`, state: "running", createdAt: recent(10), lastActivityAt: recent(5) });
+    const waitOlder = session({ nativeId: "w-old", title: "等待处理", cwd: String.raw`D:\work\gamma`, state: "waiting", createdAt: recent(40), lastActivityAt: recent(20) });
+    const idleNew = session({ nativeId: "i-new", title: "最近活跃空闲", cwd: String.raw`D:\work\delta`, state: "idle", createdAt: recent(60), lastActivityAt: recent(2) });
+    const idleOld = session({ nativeId: "i-old", title: "较早活跃空闲", cwd: String.raw`D:\work\epsilon`, state: "idle", createdAt: recent(5), lastActivityAt: recent(15) });
+    await mount([runOlder, runNewer, waitOlder, idleNew, idleOld]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 3", "已读 · 2"]);
+    expect(titles()).toEqual(["等待处理", "后创建运行中", "先创建运行中", "最近活跃空闲", "较早活跃空闲"]);
+
+    // Updating lastActivityAt on running sessions must not reorder 进行中.
+    await mount([
+      { ...runOlder, lastActivityAt: now + 5_000 },
+      { ...runNewer, lastActivityAt: recent(8) },
+      waitOlder,
+      idleNew,
+      idleOld,
+    ]);
+    expect(titles()).toEqual(["等待处理", "后创建运行中", "先创建运行中", "最近活跃空闲", "较早活跃空闲"]);
+  });
+
+  it("splits non-live unread branches into 未读 between 进行中 and 已读 (including collapsed unread children)", async () => {
+    localStorage.removeItem("nexagent.timeSort");
+    const running = session({ nativeId: "run", title: "运行中任务", cwd: String.raw`D:\work\alpha`, state: "running", createdAt: recent(10), lastActivityAt: recent(5) });
+    const unreadA = session({ nativeId: "u1", title: "未读新结果", cwd: String.raw`D:\work\beta`, state: "idle", createdAt: recent(20), lastActivityAt: recent(2) });
+    const unreadParent = session({ nativeId: "up", title: "父会话", cwd: String.raw`D:\work\gamma`, state: "idle", createdAt: recent(30), lastActivityAt: recent(8) });
+    const unreadChild = forked("up", { nativeId: "uc", title: "未读子会话", cwd: String.raw`D:\work\gamma`, state: "idle", createdAt: recent(25), lastActivityAt: recent(4) });
+    const read = session({ nativeId: "read", title: "已读旧会话", cwd: String.raw`D:\work\delta`, state: "idle", createdAt: recent(5), lastActivityAt: recent(1) });
+    const attention: AttentionSnapshot = {
+      byKey: new Map<CliSessionKey, CliAttentionView>([
+        [running.key, { key: running.key, phase: "done", rank: 20, since: recent(3), counted: false }],
+        [unreadA.key, { key: unreadA.key, phase: "done", rank: 20, since: recent(2), counted: false }],
+        [unreadChild.key, { key: unreadChild.key, phase: "asked", rank: 20, since: recent(4), counted: false }],
+      ]),
+      needsYou: 0,
+      unread: 3,
+    };
+    await mount([running, unreadA, unreadParent, unreadChild, read], { attention });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "未读 · 2", "已读 · 1"]);
+    // Live session stays only in 进行中 (not duplicated into 未读); unread branches stay ordered by recency.
+    expect(titles()).toEqual(["运行中任务", "未读新结果", "父会话", "已读旧会话"]);
+
+    // When no sessions are running, 未读 and 已读 still render without a 进行中 header.
+    await mount([unreadA, read], { attention });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["未读 · 1", "已读 · 1"]);
+    expect(titles()).toEqual(["未读新结果", "已读旧会话"]);
+  });
+
+  it("keeps idle paused collaboration runs out of 进行中 unless visible work or pending items remain", async () => {
+    localStorage.removeItem("nexagent.timeSort");
+    expect(isRunLive("paused")).toBe(true);
+
+    const pausedIdleLead = session({ nativeId: "p-idle", title: "已暂停空闲主任务", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(1) });
+    const pausedDoneWorker = session({ nativeId: "pw-done", title: "已汇报工人", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(2) });
+    const pausedWaitingLead = session({ nativeId: "p-wait", title: "已暂停待处理主任务", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(5) });
+    const pausedWaitingWorker = session({ nativeId: "pw-wait", title: "待处理工人", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(4) });
+    const pausedWorkingLead = session({ nativeId: "p-work", title: "已暂停仍运行主任务", cwd: String.raw`D:\work\gamma`, state: "idle", lastActivityAt: recent(6) });
+    const normalIdle = session({ nativeId: "idle-other", title: "普通空闲会话", cwd: String.raw`D:\work\delta`, state: "idle", lastActivityAt: recent(3) });
+
+    const pausedIdleRun: CliTeamRunView = {
+      id: "run-paused-idle",
+      leadKey: pausedIdleLead.key,
+      title: "空闲暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(20),
+      updatedAt: recent(1),
+      workers: [
+        {
+          id: "w-done",
+          runId: "run-paused-idle",
+          name: "codex-1",
+          engine: "codex",
+          sessionKey: pausedDoneWorker.key,
+          cwd: String.raw`D:\work\alpha`,
+          role: "实现",
+          title: "已汇报工人",
+          permissions: "full",
+          status: "reported",
+          createdAt: recent(20),
+          updatedAt: recent(2),
+        },
+        {
+          id: "w-fail-hidden",
+          runId: "run-paused-idle",
+          name: "agy-1",
+          engine: "agy",
+          sessionKey: null,
+          cwd: String.raw`D:\work\alpha`,
+          role: "审查",
+          title: "失败工人",
+          permissions: "readonly",
+          status: "failed",
+          createdAt: recent(20),
+          updatedAt: recent(2),
+        },
+      ],
+    };
+    const pausedWaitingRun: CliTeamRunView = {
+      id: "run-paused-waiting",
+      leadKey: pausedWaitingLead.key,
+      title: "待处理暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(15),
+      updatedAt: recent(4),
+      workers: [{
+        id: "w-wait",
+        runId: "run-paused-waiting",
+        name: "codex-2",
+        engine: "codex",
+        sessionKey: pausedWaitingWorker.key,
+        cwd: String.raw`D:\work\beta`,
+        role: "审查",
+        title: "待处理工人",
+        permissions: "readonly",
+        status: "waiting",
+        createdAt: recent(15),
+        updatedAt: recent(4),
+      }],
+    };
+    const pausedWorkingRun: CliTeamRunView = {
+      id: "run-paused-working",
+      leadKey: pausedWorkingLead.key,
+      title: "仍运行暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(12),
+      updatedAt: recent(6),
+      workers: [{
+        id: "w-work",
+        runId: "run-paused-working",
+        name: "agy-2",
+        engine: "agy",
+        sessionKey: null,
+        cwd: String.raw`D:\work\gamma`,
+        role: "实现",
+        title: "仍在运行工人",
+        permissions: "full",
+        status: "running",
+        createdAt: recent(12),
+        updatedAt: recent(6),
+      }],
+    };
+
+    const teams = indexTeams([pausedIdleRun, pausedWaitingRun, pausedWorkingRun]);
+    expect(teams.activeRunByLead.get(pausedIdleLead.key)?.status).toBe("paused");
+
+    await mount(
+      [pausedIdleLead, pausedDoneWorker, pausedWaitingLead, pausedWaitingWorker, pausedWorkingLead, normalIdle],
+      { teams },
+    );
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 2"]);
+    expect(titles()).toEqual(["已暂停待处理主任务", "已暂停仍运行主任务", "已暂停空闲主任务", "普通空闲会话"]);
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停空闲主任务"] .na-row-sub')?.textContent).toContain("协作已暂停");
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待处理主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
+
+    // When no paused run has active work or pending items, no 进行中 section is shown at all.
+    await mount([pausedIdleLead, pausedDoneWorker, normalIdle], { teams: indexTeams([pausedIdleRun]) });
+    expect(container.querySelector(".na-section-label")).toBeNull();
+    expect(titles()).toEqual(["已暂停空闲主任务", "普通空闲会话"]);
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停空闲主任务"] .na-row-sub')?.textContent).toContain("协作已暂停");
+
+    // If the lead session itself is running while collaboration is paused, it stays in 进行中.
+    await mount([{ ...pausedIdleLead, state: "running" }, pausedDoneWorker, normalIdle], { teams: indexTeams([pausedIdleRun]) });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect(titles()).toEqual(["已暂停空闲主任务", "普通空闲会话"]);
+
+    // Covers activeWorkingWorkers's pending map branch: an idle lead with only a reported, unlisted worker
+    // (no live lead/worker state and no listed descendant) enters 进行中 solely via pending[workerKey] > 0.
+    const pausedPendingLead = session({ nativeId: "p-pending", title: "已暂停待审批主任务", cwd: String.raw`D:\work\epsilon`, state: "idle", lastActivityAt: recent(7) });
+    const unlistedPendingWorkerKey: CliSessionKey = "dev1:codex:pw-pending-unlisted";
+    const pausedPendingRun: CliTeamRunView = {
+      id: "run-paused-pending",
+      leadKey: pausedPendingLead.key,
+      title: "待审批暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(10),
+      updatedAt: recent(7),
+      workers: [{
+        id: "w-pending",
+        runId: "run-paused-pending",
+        name: "codex-3",
+        engine: "codex",
+        sessionKey: unlistedPendingWorkerKey,
+        cwd: String.raw`D:\work\epsilon`,
+        role: "审查",
+        title: "已汇报待审批工人",
+        permissions: "readonly",
+        status: "reported",
+        createdAt: recent(10),
+        updatedAt: recent(7),
+      }],
+    };
+    const pendingTeams = indexTeams([pausedPendingRun]);
+    await mount([pausedPendingLead, normalIdle], { teams: pendingTeams });
+    expect(container.querySelector(".na-section-label")).toBeNull();
+    expect(titles()).toEqual(["普通空闲会话", "已暂停待审批主任务"]);
+
+    await mount([pausedPendingLead, normalIdle], {
+      teams: pendingTeams,
+      pending: new Map([[unlistedPendingWorkerKey, 1]]),
+    });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect(titles()).toEqual(["已暂停待审批主任务", "普通空闲会话"]);
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待审批主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
   });
 
   it("reuses DOM nodes, preserves focus, and repositions an open SessionPeek when a session moves from 进行中 to 最近", async () => {
@@ -709,7 +919,7 @@ describe("time view", () => {
       const finishedA = { ...taskA, state: "idle" as const };
       before.focus();
       await renderWithPeek([finishedA, taskB, idle], { session: finishedA, anchor: before });
-      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 2"]);
+      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 2"]);
       expect(mainBtn("将完成的任务")).toBe(before);
       expect(before.isConnected).toBe(true);
       expect(document.activeElement).toBe(before);
@@ -845,6 +1055,61 @@ describe("time view", () => {
     await mount(rows, { selectedKey: oldest.key, onVisibleOrder: (keys) => lastOrder.push(keys) });
     expect(titles()).toHaveLength(65);
     expect(container.querySelector(`[data-session-key="${oldest.key}"]`)).not.toBeNull();
+  });
+
+  it("does not auto-scroll or expand past page 1 for a persisted selection on phone viewports", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    vi.stubGlobal("IntersectionObserver", undefined);
+    try {
+      const rows: Row[] = [];
+      for (let i = 0; i < 65; i++) {
+        rows.push(session({ nativeId: `m${i}`, title: `手机会话 ${i}`, cwd: String.raw`D:\work\alpha`, createdAt: recent(100 - i), lastActivityAt: recent(100 - i) }));
+      }
+      const oldest = rows[0]!;
+      await mount(rows, { selectedKey: oldest.key });
+      expect(titles()).toHaveLength(60);
+      expect(container.querySelector(`[data-session-key="${oldest.key}"]`)).toBeNull();
+      expect(scroll).not.toHaveBeenCalled();
+
+      // Switching between 最近 and 目录 or changing selection on narrow viewports still never yanks scroll.
+      const modeButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".na-mode-seg button")];
+      await click(modeButtons()[1]);
+      await click(modeButtons()[0]);
+      await mount(rows, { selectedKey: rows[1]!.key });
+      expect(titles()).toHaveLength(60);
+      expect(scroll).not.toHaveBeenCalled();
+    } finally {
+      scroll.mockRestore();
+      match.mockRestore();
+    }
+  });
+
+  it("does not auto-scroll on initial desktop mount with a persisted selection, but scrolls when selection changes afterward", async () => {
+    localStorage.setItem("nexagent.timeSort", "1");
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    vi.stubGlobal("IntersectionObserver", undefined);
+    try {
+      const rows: Row[] = [];
+      for (let i = 0; i < 65; i++) {
+        rows.push(session({ nativeId: `d${i}`, title: `桌面会话 ${i}`, cwd: String.raw`D:\work\alpha`, createdAt: recent(100 - i), lastActivityAt: recent(100 - i) }));
+      }
+      const oldest = rows[0]!;
+      const secondOldest = rows[1]!;
+
+      // Initial mount with a persisted selection must not scroll the sidebar away from the top.
+      await mount(rows, { selectedKey: oldest.key });
+      expect(scroll).not.toHaveBeenCalled();
+
+      // A subsequent external selection change (e.g. keyboard stepping) scrolls the target into view once.
+      await mount(rows, { selectedKey: secondOldest.key });
+      expect(scroll).toHaveBeenCalledTimes(1);
+      expect(scroll.mock.contexts[0]).toBe(container.querySelector(`[data-session-key="${secondOldest.key}"]`));
+    } finally {
+      scroll.mockRestore();
+    }
   });
 
   it("strips volatile live team stats in pane projection while preserving alerts, permissions, and empty-worker active runs", () => {

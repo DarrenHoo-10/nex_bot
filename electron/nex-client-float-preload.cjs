@@ -24,7 +24,7 @@ if (process.isMainFrame && process.platform === "win32") {
       end: () => post("end"),
       menu: () => post("menu"),
       main: () => post("main"),
-      expired: () => post("expired"),
+      expired: version => post("expired", version && typeof version === "object" ? version : undefined),
     },
     onClipboardImage: callback => subscribe("nex:clipboard-image", image => {
       if (image?.type !== "image/png" || !image.bytes?.length) return;

@@ -25,6 +25,7 @@ import com.nexorai.nexbot.core.UploadedAttachment
 import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
+import com.nexorai.nexbot.notifications.notificationAccountDigest
 import java.io.IOException
 import java.net.URI
 import java.security.MessageDigest
@@ -104,6 +105,24 @@ class Repository(
 
     private enum class UnauthorizedOutcome { EXPIRED, IGNORED_ROTATED, DEFERRED_TRANSIENT }
 
+    /** Deep-link target for a notification tap or foreground active-view tracking. */
+    sealed interface NotificationTarget {
+        data class Bot(val botId: String) : NotificationTarget
+
+        data class CliSession(val sessionKey: String) : NotificationTarget
+    }
+
+    /** A monotonic navigation request delivered to the workspace WebView and consumed once handled. */
+    data class NavigationRequest(
+        val target: NotificationTarget,
+        val nonce: Long,
+    )
+
+    private data class PendingNotificationOpen(
+        val target: NotificationTarget,
+        val expectedAccountDigest: String?,
+    )
+
     data class UiState(
         val phase: Phase = Phase.Starting,
         val connection: StoredConnection? = null,
@@ -113,6 +132,7 @@ class Repository(
         val messages: List<MessageRow> = emptyList(),
         val streaming: List<StreamingText> = emptyList(),
         val selectedBotId: String? = null,
+        val pendingNavigation: NavigationRequest? = null,
         val hasMore: Boolean = false,
         val connected: Boolean = false,
         val busy: Boolean = false,
@@ -151,6 +171,14 @@ class Repository(
     private var backgroundJob: Job? = null
     private var started = false
     @Volatile private var foreground = true
+    private val _liveStreamActive = MutableStateFlow(false)
+    val liveStreamActive: StateFlow<Boolean> = _liveStreamActive.asStateFlow()
+    private val _cliNotificationsEnabled = MutableStateFlow(false) // Wait for the signed-in workspace preference.
+    val cliNotificationsEnabled: StateFlow<Boolean> = _cliNotificationsEnabled.asStateFlow()
+    @Volatile private var notificationPreferenceExplicit = false
+    @Volatile private var activeTarget: NotificationTarget? = null
+    @Volatile private var botsAnnounceSeeded = false
+    private val announcedBotSeq = mutableMapOf<String, Long>()
     @Volatile private var refreshInFlight = false
     private var refreshDeferred: CompletableDeferred<Unit>? = null
     private val logoutBarrierCounts = mutableMapOf<String, Int>()
@@ -224,7 +252,8 @@ class Repository(
     private var reloadToken = 0L
     private var reloadScheduledAt = Long.MAX_VALUE
     private var reloadScheduledUrgent = false
-    private var pendingBotId: String? = null
+    private var pendingNotificationOpen: PendingNotificationOpen? = null
+    private var navigationNonce = 0L
     private var pendingSend: Pair<Pair<String, String>, String>? = null
 
     /** A Core that passed the identity checks for one sign-in method. */
@@ -641,6 +670,14 @@ class Repository(
         prepared.core.useToken(session.token)
         val previous = synchronized(persistenceLock) { _state.value.connection }
         if (previous != null && (previous.token.isNotBlank() || previous.sessionId.isNotBlank())) {
+            pendingNotificationOpen = null
+            activeTarget = null
+            botsAnnounceSeeded = false
+            announcedBotSeq.clear()
+            _cliNotificationsEnabled.value = false
+            notificationPreferenceExplicit = false
+            _liveStreamActive.value = false
+            notifier.cancelAllMessageNotifications()
             val prevNamespaces = workspaceCleanupNamespaces(previous)
             val (pendingNamespaces, failedCommit) = withContext(persistDispatcher) {
                 synchronized(persistenceLock) {
@@ -835,21 +872,36 @@ class Repository(
 
     private suspend fun enterReady(expectedClient: CoreClient) {
         if (client !== expectedClient) return
+        botsAnnounceSeeded = false
+        announcedBotSeq.clear()
+        restoreNotificationPreference(_state.value.connection)
         synchronized(syncLock) { syncGeneration++ }
         _state.update {
             if (client === expectedClient) it.copy(connected = false, error = null) else it
         }
         if (foreground) {
+            _liveStreamActive.value = true
             reload(forceSnapshot = true)
             if (client !== expectedClient) return
             startStream()
+        } else {
+            _liveStreamActive.value = false
         }
         if (client !== expectedClient) return
         startPolling()
-        pendingBotId?.let { botId ->
+        pendingNotificationOpen?.let { pending ->
             if (client === expectedClient) {
-                pendingBotId = null
-                _state.update { it.copy(selectedBotId = botId) }
+                pendingNotificationOpen = null
+                val currentDigest = currentAccountDigest()
+                if (pending.expectedAccountDigest == null || pending.expectedAccountDigest == currentDigest) {
+                    val request = NavigationRequest(pending.target, ++navigationNonce)
+                    _state.update {
+                        it.copy(
+                            pendingNavigation = request,
+                            selectedBotId = if (pending.target is NotificationTarget.Bot) pending.target.botId else it.selectedBotId,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1455,6 +1507,14 @@ class Repository(
             selectedSeq = 0
             syncGeneration++
         }
+        pendingNotificationOpen = null
+        activeTarget = null
+        botsAnnounceSeeded = false
+        announcedBotSeq.clear()
+        _cliNotificationsEnabled.value = false
+        notificationPreferenceExplicit = false
+        _liveStreamActive.value = false
+        notifier.cancelAllMessageNotifications()
         scheduleWorkspaceCleanup(cleanupNamespaces, failedStoreCommit = failedStoreCommit)
         onSessionEnd()
         stopLive()
@@ -1615,13 +1675,99 @@ class Repository(
         }
     }
 
-    /** A notification tap that arrives before the session is ready. */
+    /** A notification tap that arrives before or after the session is ready. */
     fun openBotWhenReady(botId: String) {
-        val ready = _state.value
-        if (ready.phase == Phase.Ready && ready.bots.any { it.id == botId }) {
-            _state.update { it.copy(selectedBotId = botId) }
-        } else pendingBotId = botId
+        openNotificationTarget(NotificationTarget.Bot(botId), expectedAccountDigest = null)
     }
+
+    /** Routes a Bot or Agent main-session notification tap, enforcing account isolation when a digest is present. */
+    fun openNotificationTarget(target: NotificationTarget, expectedAccountDigest: String? = null) {
+        val current = _state.value
+        when (current.phase) {
+            Phase.Ready -> {
+                if (expectedAccountDigest != null && expectedAccountDigest != currentAccountDigest()) return
+                val request = NavigationRequest(target, ++navigationNonce)
+                _state.update {
+                    it.copy(
+                        pendingNavigation = request,
+                        selectedBotId = if (target is NotificationTarget.Bot) target.botId else it.selectedBotId,
+                    )
+                }
+            }
+            Phase.Starting -> {
+                pendingNotificationOpen = PendingNotificationOpen(target, expectedAccountDigest)
+            }
+            Phase.Login -> {
+                pendingNotificationOpen = null
+            }
+        }
+    }
+
+    fun consumeNavigation(nonce: Long) {
+        _state.update { if (it.pendingNavigation?.nonce == nonce) it.copy(pendingNavigation = null) else it }
+    }
+
+    fun setActiveNotificationTarget(target: NotificationTarget?) {
+        activeTarget = target
+        if (!foreground || target == null) return
+        when (target) {
+            is NotificationTarget.Bot -> notifier.cancelBot(target.botId)
+            is NotificationTarget.CliSession -> notifier.cancelCliSession(target.sessionKey)
+        }
+    }
+
+    fun setCliNotificationsEnabled(enabled: Boolean) {
+        _cliNotificationsEnabled.value = enabled
+        notificationPreferenceExplicit = true
+        synchronized(persistenceLock) {
+            notificationPreferenceScope(_state.value.connection)?.let { scopeKey ->
+                store.saveNotificationPreference(scopeKey, enabled)
+            }
+        }
+    }
+
+    fun isNotificationPreferenceExplicit(): Boolean = notificationPreferenceExplicit
+
+    private fun notificationPreferenceScope(conn: StoredConnection?): String? {
+        if (conn == null || conn.origin.isBlank() || conn.workspaceCoreId.isBlank()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("${conn.origin}\n${conn.publicCoreId}\n${conn.workspaceCoreId}".toByteArray())
+        return digest.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun restoreNotificationPreference(conn: StoredConnection?) {
+        synchronized(persistenceLock) {
+            val scopeKey = notificationPreferenceScope(conn)
+            if (scopeKey == null) {
+                if (!notificationPreferenceExplicit) {
+                    _cliNotificationsEnabled.value = true
+                }
+                return
+            }
+            if (notificationPreferenceExplicit) {
+                store.saveNotificationPreference(scopeKey, _cliNotificationsEnabled.value)
+                return
+            }
+            val saved = store.loadNotificationPreference(scopeKey)
+            _cliNotificationsEnabled.value = saved ?: true
+            notificationPreferenceExplicit = saved != null
+        }
+    }
+
+    fun areSystemNotificationsEnabled(): Boolean = notifier.isSystemEnabled()
+
+    fun currentAccountDigest(): String? = synchronized(persistenceLock) {
+        val current = _state.value
+        val active = current.connection ?: return@synchronized null
+        if (current.phase != Phase.Ready) return@synchronized null
+        notificationAccountDigest(active.origin, active.publicCoreId, active.sessionId)
+    }
+
+    fun isSameAccountDigest(digest: String?): Boolean =
+        !digest.isNullOrBlank() && digest == currentAccountDigest()
+
+    fun isCliSessionSuppressedInForeground(sessionKey: String): Boolean =
+        foreground && (activeTarget as? NotificationTarget.CliSession)?.sessionKey == sessionKey
 
     fun clearSelection() {
         nativeChatVisible = false
@@ -1784,13 +1930,17 @@ class Repository(
         }
     }
 
+    private fun isLiveStreamAllowed(): Boolean = foreground || _liveStreamActive.value
+
     fun setForeground(value: Boolean) {
         foreground = value
         if (value) {
             backgroundJob?.cancel()
+            backgroundJob = null
             when (_state.value.phase) {
                 Phase.Starting -> bootstrapWake.trySend(Unit)
                 Phase.Ready -> {
+                    _liveStreamActive.value = true
                     if (!refreshInFlight && (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true)) startStream()
                     val hasPendingSnapshot = synchronized(syncLock) { snapshotWanted }
                     if (hasPendingSnapshot) requestReload(forceSnapshot = true, immediate = true)
@@ -1799,21 +1949,35 @@ class Repository(
             }
             return
         }
-        val pendingToPause = synchronized(syncLock) {
-            if (!reloadInFlight && !snapshotUrgent && reloadJob?.isActive == true) {
-                scheduleToken++
-                reloadScheduledAt = Long.MAX_VALUE
-                reloadScheduledUrgent = false
-                reloadJob.also { reloadJob = null }
-            } else null
-        }
-        pendingToPause?.cancel()
         backgroundJob?.cancel()
+        if (_state.value.phase != Phase.Ready || streamJob?.isActive != true) {
+            _liveStreamActive.value = false
+            val pendingToPause = synchronized(syncLock) {
+                if (!reloadInFlight && !snapshotUrgent && reloadJob?.isActive == true) {
+                    scheduleToken++
+                    reloadScheduledAt = Long.MAX_VALUE
+                    reloadScheduledUrgent = false
+                    reloadJob.also { reloadJob = null }
+                } else null
+            }
+            pendingToPause?.cancel()
+            return
+        }
         backgroundJob = scope.launch {
             delay(backgroundGraceMs)
             if (!foreground) {
+                _liveStreamActive.value = false
                 streamJob?.cancel()
                 streamJob = null
+                val pendingToPause = synchronized(syncLock) {
+                    if (!reloadInFlight && !snapshotUrgent && reloadJob?.isActive == true) {
+                        scheduleToken++
+                        reloadScheduledAt = Long.MAX_VALUE
+                        reloadScheduledUrgent = false
+                        reloadJob.also { reloadJob = null }
+                    } else null
+                }
+                pendingToPause?.cancel()
             }
         }
     }
@@ -1848,7 +2012,7 @@ class Repository(
         val delayMs = SyncPolicy.backoffMs(attempt)
         val now = clock()
         snapshotRetryAt = if (delayMs >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + delayMs
-        return foreground || snapshotUrgent
+        return isLiveStreamAllowed() || snapshotUrgent
     }
 
     private fun computeReloadDelayLocked(now: Long, urgent: Boolean, immediate: Boolean): Long {
@@ -1886,7 +2050,7 @@ class Repository(
             if (!snapshotWanted) return
             val urgent = snapshotUrgent
             val immediate = snapshotImmediate
-            if (!foreground && !urgent) return
+            if (!isLiveStreamAllowed() && !urgent) return
             if (reloadInFlight) {
                 val active = reloadJob
                 if (immediate && active != null && (!reloadInFlightImmediate || reloadInFlightGen != syncGeneration)) {
@@ -1994,7 +2158,7 @@ class Repository(
             val remaining = maxOf(throttleRemaining, retryRemaining)
             val intervalElapsed = last == null || throttleRemaining == 0L
             val wanted = claimUrgent || snapshotWanted || intervalElapsed
-            if (!wanted || (!claimUrgent && !nativeChatVisible && !foreground)) {
+            if (!wanted || (!claimUrgent && !nativeChatVisible && !isLiveStreamAllowed())) {
                 shouldFetch = false
             } else if (!claimUrgent && remaining > 0L) {
                 if (fromScheduler) reloadJob = null
@@ -2042,6 +2206,7 @@ class Repository(
                 }
                 if (outcome.applied) {
                     outcome.connectionToSave?.let { saved ->
+                        restoreNotificationPreference(saved)
                         val expectedGeneration = outcome.persistenceGeneration
                         scope.launch(persistDispatcher) {
                             saveConnectionIfCurrent(saved, expectedGeneration)
@@ -2050,7 +2215,7 @@ class Repository(
                     if (outcome.invalid) {
                         requestReload(forceSnapshot = true)
                     }
-                    announce(outcome.previousState, outcome.nextState)
+                    announce(outcome.previousState, outcome.nextState, invalid = outcome.invalid)
                 } else if (outcome.stale) {
                     forceRescheduleAfter = synchronized(syncLock) {
                         if (client === core) recordSnapshotFailureLocked(startedDemand) else false
@@ -2097,7 +2262,7 @@ class Repository(
                         reloadInFlightImmediate = false
                         reloadInFlightGen = 0L
                         if (fromScheduler && expectedScheduleToken == scheduleToken) reloadJob = null
-                        val hasNewDemand = snapshotDemandSeq != startedDemand && (foreground || snapshotUrgent)
+                        val hasNewDemand = snapshotDemandSeq != startedDemand && (isLiveStreamAllowed() || snapshotUrgent)
                         (forceRescheduleAfter || hasNewDemand) && client === core && snapshotWanted
                     } else {
                         false
@@ -2281,17 +2446,101 @@ class Repository(
         }
     }
 
-    private fun announce(previous: UiState, next: UiState) {
-        if (!foreground || previous.bots.isEmpty()) return
-        val selected = next.selectedBotId
+    private fun announce(previous: UiState, next: UiState, invalid: Boolean) {
+        if (invalid) {
+            botsAnnounceSeeded = false
+            announcedBotSeq.clear()
+            return
+        }
+        if (!botsAnnounceSeeded) {
+            botsAnnounceSeeded = true
+            announcedBotSeq.clear()
+            for (bot in next.bots) {
+                val seq = bot.notificationSeq
+                if (seq != null && seq > 0L) announcedBotSeq[bot.id] = seq
+            }
+            return
+        }
+        val accountDigest = currentAccountDigest() ?: return
+        if (!_cliNotificationsEnabled.value) {
+            for (bot in next.bots) {
+                val seq = bot.notificationSeq
+                if (seq != null && seq > 0L) {
+                    announcedBotSeq[bot.id] = maxOf(announcedBotSeq[bot.id] ?: 0L, seq)
+                }
+            }
+            return
+        }
+        val suppressedBotId = if (foreground) {
+            (activeTarget as? NotificationTarget.Bot)?.botId ?: next.selectedBotId.takeIf { nativeChatVisible }
+        } else {
+            null
+        }
+        fun notificationName(bot: BotRow?): String = bot?.notificationTitle?.takeIf { it.isNotBlank() } ?: "NexBot"
         val knownApprovals = previous.approvals.map { it.id }.toSet()
-        next.approvals.firstOrNull { it.id !in knownApprovals && it.botId != selected }?.let { approval ->
-            notifier.approval(approval.botId, next.bots.firstOrNull { it.id == approval.botId }?.name ?: "Agent")
+        val approvedBots = mutableSetOf<String>()
+        for (approval in next.approvals) {
+            if (approval.externalGroup != 0 || approval.id in knownApprovals || approval.botId == suppressedBotId) continue
+            if (!approvedBots.add(approval.botId)) continue
+            notifier.approval(
+                botId = approval.botId,
+                botName = notificationName(next.bots.firstOrNull { it.id == approval.botId }),
+                accountDigest = accountDigest,
+                preview = approval.toolName.takeIf { Regex("[A-Za-z0-9_.-]{1,48}").matches(it) }?.let { tool ->
+                    when (tool) {
+                        "plan.propose" -> "方案已整理好，可以开始吗？"
+                        "memory.forget" -> "需要清理相关记忆，允许吗？"
+                        "connector.call" -> "需要调用连接器，允许吗？"
+                        "agent.update" -> "需要修改助手资料，允许吗？"
+                        "device.phone" -> "需要操作安卓手机，允许吗？"
+                        "secret.delete" -> "需要删除密钥，允许吗？"
+                        "user.avatar" -> "需要修改账号头像，允许吗？"
+                        else -> {
+                            val label = Copy.approvalLabel(tool)
+                            if (label == tool) "有一项操作待你批准" else "需要${label}，允许吗？"
+                        }
+                    }
+                },
+                eventId = "bot-approval:${approval.id}",
+            )
         }
         for (bot in next.bots) {
-            if (bot.id == selected) continue
-            val before = previous.bots.firstOrNull { it.id == bot.id }?.unreadCount ?: 0
-            if (bot.unreadCount > before) notifier.reply(bot.id, bot.name)
+            val seq = bot.notificationSeq
+            if (bot.id == suppressedBotId || bot.id in approvedBots) {
+                if (seq != null && seq > 0L) {
+                    announcedBotSeq[bot.id] = maxOf(announcedBotSeq[bot.id] ?: 0L, seq)
+                }
+                continue
+            }
+            val prior = previous.bots.firstOrNull { it.id == bot.id }
+            if (seq != null) {
+                if (seq <= 0L || bot.unreadCount <= 0L) continue
+                val lastSeq = maxOf(prior?.notificationSeq ?: 0L, announcedBotSeq[bot.id] ?: 0L)
+                if (seq <= lastSeq) continue
+                announcedBotSeq[bot.id] = seq
+            } else if (bot.unreadCount <= (prior?.unreadCount ?: 0L)) {
+                continue
+            }
+            val isReport = bot.notificationReport == true
+            val title = if (isReport) {
+                bot.notificationReportTitle?.takeIf { it.isNotBlank() } ?: notificationName(bot)
+            } else {
+                notificationName(bot)
+            }
+            val preview = bot.notificationPreview ?: if (isReport) "查看最新回复" else null
+            val eventId = if (seq != null) {
+                "bot-reply:${bot.id}:seq:$seq"
+            } else {
+                "bot-reply:${bot.id}:${bot.unreadCount}:${bot.lastMessageAt ?: 0L}"
+            }
+            notifier.reply(
+                botId = bot.id,
+                botName = title,
+                accountDigest = accountDigest,
+                preview = preview,
+                urgent = bot.notificationUrgent == true,
+                eventId = eventId,
+            )
         }
     }
 
@@ -2394,7 +2643,7 @@ class Repository(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var attempt = 0
             android.util.Log.d("NexBotRepo", "stream starting cursor=$cursor")
-            while (isActive && foreground) {
+            while (isActive && isLiveStreamAllowed()) {
                 val streamOwner = captureOwnership()?.takeIf {
                     it.client === core && !refreshInFlight && streamGeneration == myStreamGen
                 } ?: break
@@ -2412,7 +2661,7 @@ class Repository(
                             is LiveFrame.Unknown -> Unit
                         }
                     }
-                    if (!foreground || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
+                    if (!isLiveStreamAllowed() || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     android.util.Log.d("NexBotRepo", "stream ended, reconnecting")
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (stopped: StreamStopped) {
@@ -2432,7 +2681,7 @@ class Repository(
                     delay(SyncPolicy.backoffMs(attempt++))
                 } catch (failure: Exception) {
                     android.util.Log.w("NexBotRepo", "stream failed", failure)
-                    if (!foreground || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
+                    if (!isLiveStreamAllowed() || client !== core || refreshInFlight || streamGeneration != myStreamGen) break
                     markLost(null)
                     delay(SyncPolicy.backoffMs(attempt++))
                 }
@@ -2616,6 +2865,8 @@ class Repository(
         reloadToCancel?.cancel()
         backgroundJob?.cancel()
         nativeChatVisible = false
+        botsAnnounceSeeded = false
+        _liveStreamActive.value = false
         lastStreamFrameAt = null
         val (refreshToCancel, deferredToComplete) = synchronized(persistenceLock) {
             refreshInFlight = false

@@ -1062,10 +1062,11 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     return counts;
   }, [active, requests.store, requests.now, launcher.launches]);
 
-  // one notification per new request, and per session that starts waiting, while the page is hidden
+  // one notification per new request, and per session that starts waiting, while the page is hidden (web/desktop)
   const previous = useRef<Map<string, CliSessionView["state"]> | null>(null);
   const previousRequests = useRef<Set<string> | null>(null);
   useEffect(() => {
+    if (desktop?.platform === "android") return;
     if (!active || !loaded) {
       previous.current = null;
       previousRequests.current = null;
@@ -1080,6 +1081,24 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     previous.current = sessionStates(sessions);
     previousRequests.current = new Set(open.map((request) => request.id));
   }, [active, loaded, sessions, requests.store, requests.now, select]);
+
+  const paneVisibleForNotify = active && !settingsView && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected && !pastePreview));
+  const activeAndroidCliKey = paneVisibleForNotify && paneSession && !isLaunchKey(paneSession.key) ? paneSession.key : null;
+
+  useEffect(() => {
+    if (desktop?.platform !== "android" || !active) return;
+    const report = () => {
+      if (document.visibilityState === "hidden") return;
+      void desktop?.setActiveView?.(activeAndroidCliKey ? { kind: "cli", key: activeAndroidCliKey } : { kind: "none" }).catch(() => undefined);
+    };
+    report();
+    window.addEventListener("focus", report);
+    document.addEventListener("visibilitychange", report);
+    return () => {
+      window.removeEventListener("focus", report);
+      document.removeEventListener("visibilitychange", report);
+    };
+  }, [active, activeAndroidCliKey]);
 
   // Use the live card, never copy potentially sensitive arguments into team history.
   const permissionDetail = useCallback((key: CliSessionKey, id: string) => requests.store.get(key)
@@ -1172,6 +1191,21 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     return () => window.removeEventListener("nex-android-back", back);
   }, [active, showingSettings, peek, pastePreview, sideChats, sidebarList, mobileView, leavePane]);
 
+  const compactRailSessions = useMemo(() => {
+    if (!active || !slotted) return EMPTY_LISTED;
+    const rows = listed.filter((session) => {
+      const meta = listMeta.get(session.key);
+      if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
+      if (meta?.archived || session.archived || session.hidden) return false;
+      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
+      const worker = teams.index.workerBySession.get(session.key);
+      if (worker && session.key !== selectedKey) return false;
+      return true;
+    });
+    rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+    return rows.slice(0, 24);
+  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+
   if (!active) return null;
 
   const hasGroups = devices.length > 0 || launcher.launches.length > 0 || sessions.some((session) => !pendingRemoval.has(session.key));
@@ -1217,20 +1251,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         onCreate={openComposer}
       />
   );
-  const compactRailSessions = useMemo(() => {
-    if (!active || !slotted) return EMPTY_LISTED;
-    const rows = listed.filter((session) => {
-      const meta = listMeta.get(session.key);
-      if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
-      if (meta?.archived || session.archived || session.hidden) return false;
-      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
-      const worker = teams.index.workerBySession.get(session.key);
-      if (worker && session.key !== selectedKey) return false;
-      return true;
-    });
-    rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
-    return rows.slice(0, 24);
-  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+
   const compactList = (
     <div className="rail-session-list" role="list" aria-label="最近会话">
       {compactRailSessions.map((session) => {
@@ -1490,7 +1511,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 })()
                 : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/>}
+                  onSend={(text, _delivery, _retry, ranges)=>sideChats.send(sideDraft,text,ranges)} onInterrupt={async()=>{}}/>}
               </> : null}
             </aside>}
           </div>

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { MessageSquareText, Quote } from "lucide-react";
-import { isPlainUserMessageParts, parseSentAnnotations, parseUserMessageParts, unwrapPastedContent, type CliSentAnnotation } from "../../../shared/cli-agents";
+import { FileText, MessageSquareText, Quote } from "lucide-react";
+import { isPlainUserMessageParts, parseSentAnnotations, parseUserMessageParts, splitCliPastes, stripLeadingMemoryContext, unwrapPastedContent, type CliPasteRange, type CliSentAnnotation } from "../../../shared/cli-agents";
 import { parseFileRef } from "../../../shared/cli-files";
 import { MessageImages } from "../components/MessageImages";
 import { parseMessageMedia, type MessageImage } from "../message-media";
+import { CopyMessage, EditMessageButton } from "./SentMessageActions";
 import { FILE_ATTACHMENT_BLOCK } from "./composer-additions";
 import { FileRefInline, useSessionFileOpener } from "./file-open";
 
@@ -30,7 +31,11 @@ function UserQuoteCard({ text }: { text: string }) {
   );
 }
 
-function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnnotation[] }) {
+export function SentDetailsPill({ annotations, pastes, onEdit }: {
+  annotations: readonly CliSentAnnotation[]; pastes?: never; onEdit?: never;
+} | {
+  pastes: string[]; annotations?: never; onEdit?(): void;
+}) {
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<"top" | "bottom">("top");
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -64,7 +69,7 @@ function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnn
     const el = wrapRef.current;
     if (el) {
       const rect = el.getBoundingClientRect();
-      const scrollHost = el.closest(".cli-transcript");
+      const scrollHost = el.closest(".cli-transcript, .transcript");
       const topLimit = scrollHost ? scrollHost.getBoundingClientRect().top : 0;
       setPlacement(rect.top - topLimit < 220 ? "bottom" : "top");
     }
@@ -78,10 +83,21 @@ function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnn
           className="na-sent-notes-popover"
           data-placement={placement}
           role="dialog"
-          aria-label="已发送注释"
+          aria-label={pastes ? "已发送粘贴文本" : "已发送注释"}
         >
           <div className="na-notes-list is-readonly" role="list">
-            {annotations.map((ann, index) => (
+            {pastes ? pastes.map((paste, index) => (
+              <div key={index} className="na-note-row" role="listitem">
+                <span className="na-note-index">{index + 1}.</span>
+                <div className="na-note-content">
+                  <div className="na-note-comment">{paste}</div>
+                  <div className="na-sent-actions">
+                    <CopyMessage text={paste}/>
+                    {index === 0 && onEdit && <EditMessageButton onEdit={onEdit}/>}
+                  </div>
+                </div>
+              </div>
+            )) : annotations.map((ann, index) => (
               <div key={`${index}-${ann.quote.slice(0, 24)}`} className="na-note-row" role="listitem">
                 <span className="na-note-index">{index + 1}.</span>
                 <div className="na-note-content">
@@ -101,8 +117,8 @@ function SentAnnotationsPill({ annotations }: { annotations: readonly CliSentAnn
         aria-expanded={open}
         onClick={toggle}
       >
-        <MessageSquareText size={14} aria-hidden="true"/>
-        <span>{annotations.length} 条注释</span>
+        {pastes ? <FileText size={14} aria-hidden="true"/> : <MessageSquareText size={14} aria-hidden="true"/>}
+        {pastes ? <span>{pastes.length} 段粘贴文本</span> : <span>{annotations.length} 条注释</span>}
       </button>
     </div>
   );
@@ -122,11 +138,12 @@ function userAttachmentLinks(text: string): ReactNode {
   return nodes.length ? [...nodes, text.slice(start)] : text;
 }
 
-export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, messageKey, toggle, expanded }: {
-  text: string; localImages?: readonly MessageImage[]; messageKey?: string; toggle?(): void; expanded?: boolean;
+export function UserMessageContent({ text: raw, pasteRanges, localImages = NO_LOCAL_IMAGES, messageKey, toggle, expanded, onEdit }: {
+  text: string; pasteRanges?: CliPasteRange[]; localImages?: readonly MessageImage[]; messageKey?: string; toggle?(): void; expanded?: boolean; onEdit?(): void;
 }) {
   const openFile = useSessionFileOpener();
-  const text = unwrapPastedContent(raw);
+  const { text: visible, pastes } = useMemo(() => splitCliPastes(raw, pasteRanges), [raw, pasteRanges]);
+  const text = stripLeadingMemoryContext(unwrapPastedContent(visible));
   const media = useMemo(() => parseMessageMedia(text, true), [text]);
   const caption = media.images.length ? media.text : text;
   const parsedAnn = useMemo(() => (caption ? parseSentAnnotations(caption) : { text: "", annotations: [] }), [caption]);
@@ -172,6 +189,9 @@ export function UserMessageContent({ text: raw, localImages = NO_LOCAL_IMAGES, m
       </div>
     ) : null}
     {hasMedia ? <MessageImages images={images} fitImage messageKey={messageKey}/> : null}
-    {parsedAnn.annotations.length ? <SentAnnotationsPill annotations={parsedAnn.annotations}/> : null}
+    {pastes.length || parsedAnn.annotations.length ? <div className="na-sent-pills">
+      {pastes.length ? <SentDetailsPill pastes={pastes} onEdit={bodyText ? undefined : onEdit}/> : null}
+      {parsedAnn.annotations.length ? <SentDetailsPill annotations={parsedAnn.annotations}/> : null}
+    </div> : null}
   </>;
 }

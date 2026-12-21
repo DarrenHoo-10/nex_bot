@@ -10,6 +10,7 @@ import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
 import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
 import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, defaultUserAppearance, parseAppearance, parseUserAppearance, storedUserAppearance, type UserAvatarPreference } from "../../shared/personal-appearance.ts";
+import { defaultNicknameFromIdentity, looksLikeEmail, NICKNAME_MONTHLY_LIMIT, NICKNAME_WINDOW_MS, nicknameLimitErrorMessage, parseNicknameInput, type UserNicknameQuota, type UserProfile } from "../../shared/user-profile.ts";
 import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
@@ -26,17 +27,33 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobArchiveSchema, jobSchema } from "./job-schema.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
-import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
+import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 
 export type Row = Record<string, string | number | null>;
+export class NicknameRateLimitError extends Error {
+  readonly status = 429;
+  readonly code = "nickname_rate_limited";
+  constructor(readonly quota: UserNicknameQuota) {
+    super(nicknameLimitErrorMessage(quota));
+  }
+}
+export interface TaskModelSelection {
+  connectionId: string;
+  provider: string;
+  endpoint: string;
+  model: string;
+  reasoning: ReasoningChoice;
+  /** Only explicit per-input overrides propagate to another Bot or a new retry. */
+  botDefault?: true;
+}
 export type ModelStatusReason = "no_provider" | "no_key" | "no_model";
 export interface ModelStatus {
   ready: boolean;
@@ -1102,6 +1119,129 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliNextStepUsageSchema);
       this.insert("schema_migrations", { version: 109, checksum: hash(cliNextStepUsageSchema), applied_at: now() });
     });
+    const activityTokenSchema = `ALTER TABLE apns_devices ADD COLUMN activity_token TEXT;
+        ALTER TABLE apns_devices ADD COLUMN activity_hash TEXT;`;
+    const activityBotSchema = "ALTER TABLE apns_devices ADD COLUMN activity_bot_enabled INTEGER NOT NULL DEFAULT 0;";
+    // Preview databases used 110/111 for APNs. Only move exact DDL matches, before checking main's migration IDs.
+    for (const [preview, version, schema] of [[110, 112, activityTokenSchema], [111, 113, activityBotSchema]] as const) {
+      const checksum = hash(schema);
+      if (this.get("SELECT 1 FROM schema_migrations WHERE version=? AND checksum=?", preview, checksum)) {
+        this.run("UPDATE schema_migrations SET version=? WHERE version=? AND checksum=?", version, preview, checksum);
+      }
+    }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=111")) this.transaction(() => {
+      const schema = `CREATE TABLE cli_agent_pastes (
+        op_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, sent_at INTEGER NOT NULL,
+        item_id TEXT, layout TEXT NOT NULL, UNIQUE(session_key, item_id)
+      ) STRICT;
+      CREATE INDEX cli_agent_pending_pastes ON cli_agent_pastes(session_key, sent_at) WHERE item_id IS NULL;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 111, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=112")) this.transaction(() => {
+      applyCliAdditions(activityTokenSchema);
+      this.insert("schema_migrations", { version: 112, checksum: hash(activityTokenSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=113")) this.transaction(() => {
+      applyCliAdditions(activityBotSchema);
+      this.insert("schema_migrations", { version: 113, checksum: hash(activityBotSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=114")) this.transaction(() => {
+      const schema = `
+        CREATE TABLE IF NOT EXISTS auto_approval_settings (
+          id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+          connection_id TEXT, model TEXT, script TEXT NOT NULL, version INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS auto_approval_log (
+          id INTEGER PRIMARY KEY, source TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+          body TEXT NOT NULL, UNIQUE(source,request_id)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS auto_approval_usage (
+          id TEXT PRIMARY KEY, purpose TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+          reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+          cache_read INTEGER, cache_write INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER
+        ) STRICT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 114, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=115")) this.transaction(() => {
+      // Allow reconciled-unknown device calls to coexist with conflict-free reads (S1.07)
+      // and multi-page unknown call reconciliation (S1.16) while enforcing at most one
+      // active delivered/running call per device.
+      const schema = `
+        DROP INDEX IF EXISTS device_calls_one_inflight;
+        CREATE UNIQUE INDEX device_calls_one_inflight ON device_calls(device_id) WHERE status IN ('delivered','running');
+      `;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 115, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=116")) this.transaction(() => {
+      this.db.exec(cliTeamCallReceiptsSchema);
+      this.insert("schema_migrations", { version: 116, checksum: hash(cliTeamCallReceiptsSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=117")) this.transaction(() => {
+      const schema = `ALTER TABLE users ADD COLUMN nickname TEXT;
+        ALTER TABLE users ADD COLUMN email TEXT;
+        CREATE TABLE IF NOT EXISTS user_nickname_changes (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          nickname TEXT NOT NULL,
+          changed_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS user_nickname_changes_user_time ON user_nickname_changes(user_id, changed_at);
+        CREATE TRIGGER IF NOT EXISTS sync_users_UPDATE AFTER UPDATE OF display_name, nickname ON users
+        BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`;
+      applyCliAdditions(schema);
+      for (const row of this.all("SELECT id, display_name, nickname, email FROM users")) {
+        if (typeof row.nickname === "string" && row.nickname.trim()) continue;
+        const rawDisplay = typeof row.display_name === "string" ? row.display_name.trim() : "";
+        const rawEmail = typeof row.email === "string" && looksLikeEmail(row.email) ? row.email.trim() : undefined;
+        const email = rawEmail ?? (looksLikeEmail(rawDisplay) ? rawDisplay : undefined);
+        if (looksLikeEmail(rawDisplay)) {
+          const derived = defaultNicknameFromIdentity({ displayName: rawDisplay, email });
+          this.run("UPDATE users SET display_name=?, email=COALESCE(email, ?), version=version+1 WHERE id=?", derived, email ?? null, row.id);
+        } else if (!rawDisplay) {
+          const derived = defaultNicknameFromIdentity({ displayName: rawDisplay, email });
+          this.run("UPDATE users SET display_name=?, version=version+1 WHERE id=?", derived, row.id);
+        }
+      }
+      this.insert("schema_migrations", { version: 117, checksum: hash(schema), applied_at: now() });
+    });
+    const apnsPreferenceSchema = `ALTER TABLE apns_devices ADD COLUMN alerts_enabled INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE apns_devices ADD COLUMN reply_all_bots INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE apns_devices ADD COLUMN muted_bot_ids TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE apns_devices ADD COLUMN activity_cli_enabled INTEGER NOT NULL DEFAULT 0;`;
+    const apnsPreferenceColumns = ["alerts_enabled", "reply_all_bots", "muted_bot_ids", "activity_cli_enabled"];
+    const apnsPreferencesReady = apnsPreferenceColumns.every(column =>
+      this.get("SELECT 1 FROM pragma_table_info(?) WHERE name=?", "apns_devices", column));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=118") || !apnsPreferencesReady) this.transaction(() => {
+      applyCliAdditions(apnsPreferenceSchema);
+      this.run("UPDATE apns_devices SET activity_cli_enabled = cli_enabled");
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=118")) {
+        this.insert("schema_migrations", { version: 118, checksum: hash(apnsPreferenceSchema), applied_at: now() });
+      }
+    });
+    const mobileSeenSchema = "ALTER TABLE cli_session_attention ADD COLUMN mobile_seen_at INTEGER NOT NULL DEFAULT 0;";
+    const mobileSeenReady = Boolean(this.get("SELECT 1 FROM pragma_table_info('cli_session_attention') WHERE name='mobile_seen_at'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=119") || !mobileSeenReady) this.transaction(() => {
+      if (!mobileSeenReady) {
+        applyCliAdditions(mobileSeenSchema);
+        // Existing seen sessions must not replay stale mobile notifications after upgrade.
+        this.run("UPDATE cli_session_attention SET mobile_seen_at = seen_at");
+      }
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=119")) {
+        this.insert("schema_migrations", { version: 119, checksum: hash(mobileSeenSchema), applied_at: now() });
+      }
+    });
+  }
+  // In-flight reviews must become visible to the owner again after a Core restart.
+  readonly reviewingApprovals = new Set<string>();
+  approvalHint(source: string, requestId: string): string | undefined {
+    const row = this.get("SELECT body FROM auto_approval_log WHERE source=? AND request_id=?", source, requestId);
+    if (!row) return;
+    const review = JSON.parse(this.decrypt(String(row.body)));
+    return review.decision === "ask" ? review.reason : undefined;
+
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
@@ -1408,28 +1548,120 @@ CREATE TABLE personal_connector_deliveries (
     const reasoning = resolveReasoning(savedReasoning == null || savedReasoning === "off" ? null : String(savedReasoning), offered);
     return { ...scope, contextWindow: limits.contextWindow, maxOutputTokens: limits.maxOutputTokens, contextBudget: limits.contextBudget, apiKey: this.decrypt(String(secret.ciphertext)), version: Number(usable.version), connectionId: String(usable.id), reasoning, imageInput };
   }
-  /** Resolve a turn override through the same owned provider/configuration entry points as normal chat. No secret is persisted. */
-  resolveInputModel(botId:string,value:unknown){
-    if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('单轮模型选择无效');
-    const input=value as Record<string,unknown>;
-    const connectionId=input.connectionId===undefined?this.botModelSelection(botId)?.selected_connection:text(input.connectionId,100);
-    if(!connectionId)throw new Error('请先配置模型连接');
-    const row=this.connection(connectionId);
-    if(!row||row.workspace_id!==this.workspace||row.owner_user_id!==this.owner||!row.enabled)throw new Error('单轮模型连接不可用');
-    const model=this.modelConfig(botId,{connectionId,...(input.model!==undefined&&input.model!==''?{model:text(input.model,200)}:{})});
-    const enabled=this.modelVisibility(connectionId).models;
-    if(enabled&&!enabled.includes(model.model))throw new Error('此模型未在本人连接中启用');
-    if(input.provider!==undefined&&input.provider!==model.provider||input.endpoint!==undefined&&input.endpoint!==model.endpoint)throw new Error('单轮模型连接已变化');
-    const reasoning=input.reasoning===undefined?model.reasoning:parseReasoningChoice(input.reasoning)!;
-    return {connectionId,model:model.model,reasoning,provider:model.provider,endpoint:model.endpoint};
+  botTaskModel(botId: string): TaskModelSelection {
+    const { connectionId, model, reasoning, provider, endpoint } = this.modelConfig(botId);
+    return { connectionId, model, reasoning, provider, endpoint, botDefault: true };
   }
-  taskModelConfig(taskId:string){
-    const task=this.get('SELECT bot_id FROM tasks WHERE id=?',taskId);
-    if(!task)throw new Error('任务不存在');
-    const saved=this.get('SELECT selection_json FROM task_model_selections WHERE task_id=?',taskId);
-    if(!saved)return this.modelConfig(String(task.bot_id));
-    const selection=this.resolveInputModel(String(task.bot_id),JSON.parse(String(saved.selection_json)));
-    return {...this.modelConfig(String(task.bot_id),{connectionId:selection.connectionId,model:selection.model}),reasoning:selection.reasoning};
+  resolveInputModel(botId: string, value: unknown): TaskModelSelection {
+    const { connectionId, model, reasoning, provider, endpoint } = this.selectionConfig(botId, value, true);
+    return { connectionId, model, reasoning, provider, endpoint };
+  }
+  private selectionConfig(botId: string, value: unknown, checkVisibility: boolean) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("单轮模型选择无效");
+    const input = value as Record<string, unknown>;
+    const connectionId = input.connectionId === undefined ? this.botModelSelection(botId)?.selected_connection : text(input.connectionId, 100);
+    if (!connectionId) throw new Error("请先配置模型连接");
+    const row = this.connection(connectionId);
+    if (!row || row.workspace_id !== this.workspace || row.owner_user_id !== this.owner || !row.enabled) throw new Error("单轮模型连接不可用");
+    const model = this.modelConfig(botId, { connectionId, model: input.model === undefined || input.model === "" ? undefined : text(input.model, 200) });
+    if (checkVisibility && this.modelVisibility(connectionId).models?.includes(model.model) === false) throw new Error("此模型未在本人连接中启用");
+    if ((input.provider !== undefined && input.provider !== model.provider) || (input.endpoint !== undefined && input.endpoint !== model.endpoint)) throw new Error("单轮模型连接已变化");
+    return { ...model, reasoning: parseReasoningChoice(input.reasoning) ?? model.reasoning };
+  }
+  private taskSelection(taskId: string): TaskModelSelection | undefined {
+    const saved = this.get("SELECT selection_json FROM task_model_selections WHERE task_id=?", taskId);
+    return saved ? JSON.parse(String(saved.selection_json)) : undefined;
+  }
+  taskModelOverride(taskId: string) {
+    const selection = this.taskSelection(taskId);
+    return selection?.botDefault ? undefined : selection;
+  }
+  taskModelConfig(taskId: string) {
+    const task = this.get("SELECT bot_id FROM tasks WHERE id=?", taskId);
+    if (!task) throw new Error("任务不存在");
+    const selection = this.taskSelection(taskId);
+    if (!selection) return this.modelConfig(String(task.bot_id));
+    return this.selectionConfig(String(task.bot_id), selection, !selection.botDefault);
+  }
+  userNicknameQuota(userId = this.owner, at = now()): UserNicknameQuota {
+    const cutoff = at - NICKNAME_WINDOW_MS;
+    const rows = this.all(
+      "SELECT changed_at FROM user_nickname_changes WHERE user_id=? AND changed_at>? ORDER BY changed_at ASC",
+      userId,
+      cutoff,
+    );
+    const used = rows.length;
+    const remaining = Math.max(0, NICKNAME_MONTHLY_LIMIT - used);
+    const resetAt = used >= NICKNAME_MONTHLY_LIMIT ? Number(rows[0].changed_at) + NICKNAME_WINDOW_MS : null;
+    return { used, limit: NICKNAME_MONTHLY_LIMIT, remaining, resetAt, window: "month" };
+  }
+  userProfile(userId = this.owner, at = now()): UserProfile {
+    const row = this.get("SELECT display_name, nickname, email, version FROM users WHERE id=?", userId);
+    const custom = typeof row?.nickname === "string" && row.nickname.trim() ? row.nickname.trim() : "";
+    const nickname = custom || defaultNicknameFromIdentity({
+      displayName: typeof row?.display_name === "string" ? row.display_name : undefined,
+      email: typeof row?.email === "string" ? row.email : undefined,
+    });
+    return {
+      nickname,
+      isCustom: Boolean(custom),
+      version: Number(row?.version ?? 1),
+      quota: this.userNicknameQuota(userId, at),
+    };
+  }
+  syncUpstreamUserIdentity(input: { displayName?: string; email?: string }, userId = this.owner) {
+    return this.transaction(() => {
+      const row = this.get("SELECT display_name, nickname, email FROM users WHERE id=?", userId);
+      if (!row) return;
+      const incomingEmail = looksLikeEmail(input.email)
+        ? input.email!.trim()
+        : looksLikeEmail(input.displayName)
+          ? input.displayName!.trim()
+          : undefined;
+      const existingEmail = typeof row.email === "string" && row.email.trim() ? row.email.trim() : undefined;
+      const effectiveEmail = incomingEmail ?? existingEmail;
+      if (incomingEmail && incomingEmail !== existingEmail) {
+        this.run("UPDATE users SET email=? WHERE id=?", incomingEmail, userId);
+      }
+      const hasCustom = typeof row.nickname === "string" && row.nickname.trim().length > 0;
+      if (hasCustom) return;
+      const currentDisplay = typeof row.display_name === "string" ? row.display_name : "";
+      const nextDisplay = defaultNicknameFromIdentity({
+        displayName: input.displayName !== undefined ? input.displayName : currentDisplay,
+        email: effectiveEmail,
+      });
+      if (nextDisplay !== currentDisplay) {
+        this.run("UPDATE users SET display_name=?, version=version+1 WHERE id=?", nextDisplay, userId);
+      }
+    });
+  }
+  updateUserNickname(data: Record<string, unknown>, userId = this.owner, at = now()): UserProfile {
+    const nickname = parseNicknameInput(data.nickname);
+    return this.transaction(() => {
+      const row = this.get("SELECT id, display_name, nickname, email, version FROM users WHERE id=?", userId);
+      if (!row) throw new Error("用户不存在");
+      const current = this.userProfile(userId, at);
+      if (nickname === current.nickname) {
+        return current;
+      }
+      if (current.quota.used >= NICKNAME_MONTHLY_LIMIT) {
+        throw new NicknameRateLimitError(current.quota);
+      }
+      this.insert("user_nickname_changes", {
+        id: id(),
+        user_id: userId,
+        nickname,
+        changed_at: at,
+      });
+      this.run("UPDATE users SET nickname=?, display_name=?, version=version+1 WHERE id=?", nickname, nickname, userId);
+      const updated = this.userProfile(userId, at);
+      this.audit("user.nickname.update", "user", userId, {
+        version: updated.version,
+        used: updated.quota.used,
+        limit: updated.quota.limit,
+      });
+      return updated;
+    });
   }
   userAvatar(): UserAvatarPreference {
     const row = this.get("SELECT version,value_json FROM user_preferences WHERE key='user.avatar'");
@@ -1561,22 +1793,23 @@ CREATE TABLE personal_connector_deliveries (
     });
     return conversationId;
   }
-  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?:{connectionId?:string;model?:string}, role: "user" | "system" = "user") {
+  accept(conversationId: string, content: string, clientId: string, sessionId = this.session, modelUse?: TaskModelSelection, role: "user" | "system" = "user") {
     content = text(content); clientId = text(clientId, 200);
     const requestHash = hash(content);
     const conv = this.get("SELECT * FROM conversations WHERE id=? AND status='open' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", conversationId);
     if (!conv) throw new Error("对话不存在");
     const old = this.get("SELECT * FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", conversationId, clientId);
     if (old) { if (old.request_hash !== requestHash) throw new Error("消息标识已用于不同内容"); return String(old.task_id); }
-    this.modelConfig(String(conv.bot_id),modelUse);
     return this.transaction(() => {
       let task = this.get("SELECT * FROM tasks WHERE conversation_id=? AND ended_at IS NULL", conversationId);
       let kind = "start";
       if (!task) {
         const taskId = id(), createdAt = now();
+        const { connectionId, provider, endpoint, model, reasoning, botDefault } = modelUse ?? this.botTaskModel(String(conv.bot_id));
         // Compatibility fields satisfy the frozen v1 checks only. No effective
         // task limit, deadline or large finite substitute for infinity exists.
         this.insert("tasks", { id: taskId, ...this.scope(), conversation_id: conversationId, bot_id: conv.bot_id, initiated_by_session_id: sessionId, authorized_session_id: sessionId, objective: content, status: "queued", legacy_max_model_calls: 1, legacy_max_tool_calls: 1, legacy_token_budget: 1, legacy_deadline_at: createdAt + 1, created_at: createdAt });
+        this.insert("task_model_selections", { task_id: taskId, selection_json: JSON.stringify({ connectionId, provider, endpoint, model, reasoning, botDefault }) });
         task = this.get("SELECT * FROM tasks WHERE id=?", taskId)!;
       } else {
         if (task.status === "needs_reconciliation" || task.status === "cancelling") throw new Error("该任务须先处理不确定结果或取消");
@@ -1617,10 +1850,10 @@ CREATE TABLE personal_connector_deliveries (
       imageModelSelection: this.imageModelSelection(),
       bots,
       conversations: this.all("SELECT c.id,c.bot_id,c.title,c.created_at,t.id task_id,t.status task_status FROM conversations c LEFT JOIN tasks t ON t.conversation_id=c.id AND t.ended_at IS NULL WHERE c.status='open' AND c.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM tasks g JOIN group_task_origins o ON o.task_id=g.id WHERE g.conversation_id=c.id AND o.execution=1) ORDER BY c.created_at DESC"),
-      approvals: this.all(`SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,COALESCE((SELECT p.bot_id FROM agent_topics p WHERE p.conversation_id=COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id)),t.bot_id) root_bot_id,t.task_id,t.id call_id,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at`),
+      approvals: this.all(`SELECT a.id,a.argument_hash,a.expires_at,t.tool_name,t.arguments_json,t.authorization_snapshot_json,t.bot_id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,COALESCE((SELECT p.bot_id FROM agent_topics p WHERE p.conversation_id=COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id)),t.bot_id) root_bot_id,t.task_id,t.id call_id,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE a.status='pending' AND t.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at`).filter(row => !this.reviewingApprovals.has(String(row.id))),
       delegations: this.all("SELECT * FROM a2a_messages WHERE sender_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND receiver_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100"),
       memories: this.all(`SELECT d.id,d.scope,d.bot_id,d.title,d.version,d.updated_at${includeMemoryBodies ? ",c.content" : ""} FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.status='active' AND (d.scope='workspace' OR d.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')) ORDER BY d.updated_at DESC`),
-      devices: this.all("SELECT id,name,status,capabilities_json FROM devices"),
+      devices: this.all("SELECT d.id,d.name,d.status,d.capabilities_json,(SELECT dc.id FROM device_credentials dc WHERE dc.device_id=d.id AND dc.status='active' LIMIT 1) AS credential_id FROM devices d"),
       tasks: this.all(`SELECT t.id,t.conversation_id,COALESCE((SELECT ch.root_conversation_id FROM agent_topic_children ch WHERE ch.conversation_id=t.conversation_id),t.conversation_id) root_conversation_id,t.bot_id,t.objective,t.status,t.result_summary,t.created_at,t.ended_at,(SELECT origin FROM agent_task_links WHERE task_id=t.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=t.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool,t.computer_device_id,d.name computer_device_name,d.platform computer_device_platform,CASE WHEN ${isExternalGroupConversationSql("t.conversation_id", "gp")} THEN 1 ELSE 0 END external_group FROM (SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,workspace_id,owner_user_id,(SELECT target_id FROM tool_calls WHERE task_id=tasks.id AND tool_name='device.computer' AND status!='rejected' ORDER BY created_at DESC,rowid DESC LIMIT 1) computer_device_id FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1) ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200) t LEFT JOIN devices d ON d.id=t.computer_device_id AND d.workspace_id=t.workspace_id AND d.owner_user_id=t.owner_user_id ORDER BY t.ended_at IS NULL DESC,t.created_at DESC`),
       usage: this.all("SELECT r.bot_id,COUNT(m.id) calls,COALESCE(SUM(m.input_tokens),0) input_tokens,COALESCE(SUM(m.output_tokens),0) output_tokens FROM model_invocations m JOIN task_runs r ON r.id=m.run_id WHERE m.status='succeeded' GROUP BY r.bot_id"),
     };

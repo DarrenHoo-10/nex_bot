@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { assertFixtureChildPathSafe } from "./fixture-isolation.mjs";
 
 /** Refresh the login when it has this long left, as the Apple and Android clients do. */
 export const REFRESH_LEAD_MS = 30 * 60_000;
@@ -21,8 +22,8 @@ export class ClientDevice {
   // `sessionRefreshed` opts in to refreshing the login here; it must save the
   // rotated token, because the old one stops working. Hosts that refresh the
   // login themselves leave it out so two refreshers never rotate each other out.
-  constructor({ directory, safeStorage, request, createNode, changed = () => {}, interval = 15_000, sessionRefreshed, machineId }) {
-    Object.assign(this, { directory, safeStorage, request, createNode, changed, interval, sessionRefreshed, machineId });
+  constructor({ directory, safeStorage, request, createNode, changed = () => {}, interval = 15_000, sessionRefreshed, machineId, getProtectedIdentities, computerOptions, fixtureMode, profileName, powerHelper, connectionOptions }) {
+    Object.assign(this, { directory, safeStorage, request, createNode, changed, interval, sessionRefreshed, machineId, getProtectedIdentities, computerOptions, fixtureMode, profileName, powerHelper, connectionOptions });
     this.generation = 0; this.queue = Promise.resolve(); this.status = "未连接"; this.refreshAfter = 0; this.refreshCeiling = 0;
   }
   enqueue(work) {
@@ -34,6 +35,7 @@ export class ClientDevice {
     const local = this.runtime?.node.publicState();
     return { available: true, name: this.session?.name ?? "此电脑", status: this.error || local?.status || this.status,
       connected: !!local?.connected, deviceId: local?.deviceId || this.record?.deviceId || "",
+      credentialId: this.record?.credentialId || "",
       authorized: !!this.consent?.allowed,
       root: this.record?.root || "", exec: !!this.record?.exec, computer: !!this.record?.computer,
       computerSupported: this.runtime?.node.computer.available() ?? ["win32", "darwin", "linux"].includes(process.platform),
@@ -41,8 +43,11 @@ export class ClientDevice {
         hc: local?.cliAgents?.hc ?? "starting", engines: local?.cliAgents?.engines ?? [] },
       unknownCalls: local?.unknownCalls ?? [] };
   }
-  read(file) { return JSON.parse(this.safeStorage.decryptString(readFileSync(file))); }
-  write(file, value) { writeFileSync(file, this.safeStorage.encryptString(JSON.stringify(value)), { mode: 0o600 }); }
+  assertSafeFile(file) {
+    if (this.fixtureMode) assertFixtureChildPathSafe(this.directory, file, { allowEqual: true });
+  }
+  read(file) { this.assertSafeFile(file); return JSON.parse(this.safeStorage.decryptString(readFileSync(file))); }
+  write(file, value) { this.assertSafeFile(file); writeFileSync(file, this.safeStorage.encryptString(JSON.stringify(value)), { mode: 0o600 }); }
   valid(epoch) { return epoch === this.generation && !!this.session; }
   async closeRuntime() { const runtime = this.runtime; this.runtime = undefined; if (runtime) await runtime.close(); }
   async verify(session) {
@@ -87,21 +92,85 @@ export class ClientDevice {
     // The authenticated snapshot has a persistent per-workspace Core ID.
     // Public service IDs and display names are shared and cannot scope consent.
     this.consentFile = path.join(this.directory, `consent-${consentScope({ ...session, workspaceId: state.sync?.coreId })}.bin`);
+    this.assertSafeFile(this.consentFile);
     this.consent = existsSync(this.consentFile) ? this.read(this.consentFile) : undefined;
     this.useFolder(session, state.sync?.coreId);
-    if (this.record && !state.devices.some(d => d.id === this.record.deviceId && d.status === "bound")) {
-      // Within one login, revocation must not be undone by silently
-      // registering a replacement. A new login may register this computer again.
-      if (!this.record.sessionId || this.record.sessionId === session.sessionId) { this.error = "此电脑已被撤销，请重新登录后连接"; return; }
-      this.record = undefined;
+    if (this.corruptBinding) {
+      this.error = "本机设备绑定文件已损坏，请重新授权";
+      return;
+    }
+    if (this.record) {
+      const remote = state.devices.find((d) => d.id === this.record.deviceId);
+      const remoteBound = Boolean(remote && remote.status === "bound");
+      const remoteCredId = remote && typeof remote.credential_id === "string" && remote.credential_id ? remote.credential_id : null;
+      const credentialMismatch = Boolean(this.record.credentialId && remoteCredId && this.record.credentialId !== remoteCredId);
+      if (!remoteBound || credentialMismatch) {
+        // Within one login, revocation or credential supersession must not be undone by silently
+        // registering a replacement. A new login may register this computer again (R06 / F02).
+        if (!this.record.sessionId || this.record.sessionId === session.sessionId) {
+          this.error = credentialMismatch ? "此电脑已在其他登录重新配对，当前连接已停止" : "此电脑已被撤销，请重新登录后连接";
+          return;
+        }
+        this.record = undefined;
+      } else if (!this.record.credentialId) {
+        // Legacy binding without `credentialId`: prove correspondence via `POST /api/devices/binding` (`deviceToken`)
+        // before backfilling `credentialId` or connecting (S2.15)!
+        let proof = null;
+        try {
+          proof = await this.request(
+            session.origin,
+            "/api/devices/binding",
+            { id: this.record.deviceId, deviceToken: this.record.token },
+            session.token,
+          );
+        } catch {
+          proof = null;
+        }
+        if (!this.valid(epoch)) return;
+        if (proof?.status && proof.status !== "bound") {
+          this.error = "此电脑已被撤销，请重新登录后连接";
+          return;
+        }
+        if (proof?.tokenMatchesActive === false) {
+          this.error = "此电脑已在其他登录重新配对，当前连接已停止";
+          return;
+        }
+        if (proof?.tokenMatchesActive === true && typeof proof.credentialId === "string" && proof.credentialId) {
+          this.record = { ...this.record, credentialId: proof.credentialId };
+          this.write(this.recordFile, this.record);
+        } else {
+          this.error = "无法核实旧版设备绑定凭据，请重新授权此电脑";
+          return;
+        }
+      }
     }
     if (!this.record) {
       const platform = process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : "windows";
       const pair = await this.request(session.origin, "/api/devices", { name: session.name, platform, ...(this.machineId ? { machineId: this.machineId } : {}) }, session.token);
       if (!this.valid(epoch)) {
-        await this.request(session.origin, "/api/devices/revoke", { id: pair.deviceId }, session.token).catch(() => {}); return;
+        if (pair?.deviceId && (pair?.credentialId || pair?.token)) {
+          await this.request(
+            session.origin,
+            "/api/devices/revoke",
+            {
+              id: pair.deviceId,
+              selfRevoke: true,
+              ...(pair.credentialId ? { expectedCredentialId: pair.credentialId } : { deviceToken: pair.token }),
+            },
+            session.token,
+          ).catch(() => {});
+        }
+        return;
       }
-      this.record = { deviceId: pair.deviceId, token: pair.token, sessionId: session.sessionId, root: "", exec: false, computer: false };
+      this.record = {
+        deviceId: pair.deviceId,
+        token: pair.token,
+        ...(typeof pair.credentialId === "string" && pair.credentialId ? { credentialId: pair.credentialId } : {}),
+        sessionId: session.sessionId,
+        root: "",
+        exec: false,
+        computer: false,
+      };
       this.write(this.recordFile, this.record);
     }
     // Login enables this device for as long as it stays signed in; there is no pause. Old declined
@@ -111,9 +180,22 @@ export class ClientDevice {
       this.write(this.consentFile, this.consent);
     }
     const keyFile = path.join(this.folder, "key.bin");
+    this.assertSafeFile(keyFile);
     const key = existsSync(keyFile) ? Buffer.from(this.read(keyFile), "base64") : randomBytes(32);
     if (!existsSync(keyFile)) this.write(keyFile, key.toString("base64"));
-    this.runtime = this.createNode(this.folder, key, this.changed, session.origin, { autoConnect: false, cliAgents: true });
+    const computer = this.computerOptions || this.getProtectedIdentities
+      ? { ...this.computerOptions, ...(this.getProtectedIdentities ? { getProtectedIdentities: this.getProtectedIdentities } : {}) }
+      : undefined;
+    this.runtime = this.createNode(this.folder, key, this.changed, session.origin, {
+      autoConnect: false,
+      cliAgents: { nativeOpen: true },
+      ...(computer ? { computer } : {}),
+      ...(this.fixtureMode ? { fixtureMode: true } : {}),
+      ...(this.profileName ? { profileName: this.profileName } : {}),
+      ...(this.machineId ? { machineId: this.machineId } : {}),
+      ...(this.powerHelper !== undefined ? { powerHelper: this.powerHelper } : {}),
+      ...(this.connectionOptions ? { connection: this.connectionOptions } : {}),
+    });
     const computerReady = this.runtime.node.computer.available();
     const computerAllowed = this.consent.allowed && computerReady && this.record.computerEnabled !== false;
     this.record = { ...this.record, sessionId: session.sessionId, root: this.consent.allowed ? os.homedir() : "", exec: this.consent.allowed, computer: computerAllowed };
@@ -130,11 +212,26 @@ export class ClientDevice {
     const scope = (parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
     const legacy = path.join(this.directory, scope([session.origin, session.coreId, session.sessionId]));
     this.folder = workspaceId ? path.join(this.directory, scope([session.origin, session.coreId, "workspace", workspaceId])) : legacy;
+    this.assertSafeFile(legacy);
+    this.assertSafeFile(this.folder);
+    const legacyBinding = path.join(legacy, "binding.bin");
+    this.assertSafeFile(legacyBinding);
     // Carry this login's existing device over once instead of registering a new one.
-    if (this.folder !== legacy && !existsSync(this.folder) && existsSync(path.join(legacy, "binding.bin"))) renameSync(legacy, this.folder);
+    if (this.folder !== legacy && !existsSync(this.folder) && existsSync(legacyBinding)) renameSync(legacy, this.folder);
     mkdirSync(this.folder, { recursive: true });
     this.recordFile = path.join(this.folder, "binding.bin");
-    this.record = existsSync(this.recordFile) ? this.read(this.recordFile) : undefined;
+    this.assertSafeFile(this.recordFile);
+    this.corruptBinding = false;
+    if (existsSync(this.recordFile)) {
+      try {
+        this.record = this.read(this.recordFile);
+      } catch {
+        this.record = undefined;
+        this.corruptBinding = true;
+      }
+    } else {
+      this.record = undefined;
+    }
   }
   schedule(epoch) {
     this.timer = setTimeout(() => {
@@ -194,6 +291,12 @@ export class ClientDevice {
     this.runtime.node.configure({ ...next, origin: this.session.origin });
     this.record = next; this.write(this.recordFile, next); this.changed(); return this.state();
   }
+  notifySystemWake(reason = "host_resume") {
+    this.runtime?.node?.notifySystemWake?.(reason);
+  }
+  notifyNetworkChange(online = true) {
+    this.runtime?.node?.notifyNetworkChange?.(online);
+  }
   reconcile(callId, version) {
     return this.enqueue(async () => {
       if (!this.runtime) throw new Error("此电脑未连接");
@@ -208,7 +311,18 @@ export class ClientDevice {
     const closing = this.closeRuntime();
     return this.enqueue(async () => {
       await closing;
-      if (revoke && session && this.record) await this.request(session.origin, "/api/devices/revoke", { id: this.record.deviceId }, session.token).catch(() => {});
+      if (revoke && session && this.record?.deviceId && (this.record.credentialId || this.record.token)) {
+        await this.request(
+          session.origin,
+          "/api/devices/revoke",
+          {
+            id: this.record.deviceId,
+            selfRevoke: true,
+            ...(this.record.credentialId ? { expectedCredentialId: this.record.credentialId } : { deviceToken: this.record.token }),
+          },
+          session.token,
+        ).catch(() => {});
+      }
       this.record = undefined; this.consent = undefined; this.status = "未连接"; this.error = ""; this.changed();
     });
   }

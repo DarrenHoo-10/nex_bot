@@ -91,6 +91,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var terminal: String?
     public var sendVia: String?
     public var model: String?
+    public var effort: String?
     public var cliVersion: String?
     /// The repository's main checkout this session's folder belongs to; absent outside Git.
     public var repoRoot: String?
@@ -100,6 +101,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var telemetry: CliSessionTelemetry?
     /// Native session ID of the parent when forked natively on the device.
     public var forkOf: String?
+    public var mobileNotify: Bool?
     /// Native session ID of the parent when this session is a native side-chat (`/btw`).
     public var sideOf: String?
     /// Last permission mode Core started or continued this session with, when known.
@@ -130,20 +132,20 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
 
     public init(key: CliSessionKey, deviceId: String, hidden: Bool = false, archived: Bool = false, online: Bool = true, engine: CliEngine = .claude, nativeId: String,
                 configDir: String = "", cwd: String, title: String = "", gitBranch: String? = nil, state: CliSessionState = .idle,
-                waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, cliVersion: String? = nil,
+                waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, effort: String? = nil, cliVersion: String? = nil,
                 lastActivityAt: Int = 0, createdAt: Int? = nil, sortOrder: Double? = nil, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
                 telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
                 forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
         self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
-        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt; self.sortOrder = sortOrder
+        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.effort = effort; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt; self.sortOrder = sortOrder
         self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
         self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions; self.accountId = accountId
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands, accountId
+        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model, effort
+        case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, mobileNotify, sideOf, permissions, commands, accountId
     }
 
     public init(from decoder: Decoder) throws {
@@ -165,6 +167,9 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         terminal = try c.decodeIfPresent(String.self, forKey: .terminal)
         sendVia = try? c.decodeIfPresent(String.self, forKey: .sendVia)
         model = try c.decodeIfPresent(String.self, forKey: .model)
+        if let level = try? c.decode(String.self, forKey: .effort), CliLaunches.efforts[engine]?.contains(level) == true {
+            effort = level
+        }
         cliVersion = try c.decodeIfPresent(String.self, forKey: .cliVersion)
         createdAt = try? c.decodeIfPresent(Int.self, forKey: .createdAt)
         sortOrder = try? c.decodeIfPresent(Double.self, forKey: .sortOrder)
@@ -174,6 +179,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         // a usage this side cannot read is left out rather than dropping the row
         context = try? c.decodeIfPresent(CliContextUsage.self, forKey: .context)
         telemetry = try? c.decodeIfPresent(CliSessionTelemetry.self, forKey: .telemetry)
+        mobileNotify = try? c.decodeIfPresent(Bool.self, forKey: .mobileNotify)
         forkOf = try? c.decodeIfPresent(String.self, forKey: .forkOf)
         sideOf = try? c.decodeIfPresent(String.self, forKey: .sideOf)
         permissions = try? c.decodeIfPresent(CliPermissionMode.self, forKey: .permissions)
@@ -274,6 +280,34 @@ public struct CliTaskEnd: Sendable, Hashable, Codable {
     public init(id: String, state: String) { self.id = id; self.state = state }
 }
 
+/// UTF-16 positions in the original message, before stripping annotations or media.
+public struct CliPasteRange: Codable, Hashable, Sendable {
+    public let start: Int
+    public let length: Int
+
+    public init(start: Int, length: Int) {
+        self.start = start
+        self.length = length
+    }
+
+    public static func split(_ text: String, ranges: [Self]?) -> (text: String, pastes: [String]) {
+        guard let ranges, !ranges.isEmpty else { return (text, []) }
+        var parts: [String] = [], pastes: [String] = []
+        var end = text.startIndex
+        let size = text.utf16.count
+        for range in ranges {
+            guard range.start >= 0, range.length > 0, range.start <= size - range.length,
+                  let span = Range(NSRange(location: range.start, length: range.length), in: text),
+                  span.lowerBound >= end else { return (text, []) }
+            parts.append(String(text[end..<span.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
+            pastes.append(String(text[span]))
+            end = span.upperBound
+        }
+        parts.append(String(text[end...]).trimmingCharacters(in: .whitespacesAndNewlines))
+        return (parts.filter { !$0.isEmpty }.joined(separator: "\n\n"), pastes)
+    }
+}
+
 /// One conversation item. Which fields are set depends on `kind`: `text` for user, assistant, thinking and notice;
 /// `name`, `input`, `status` and `output` for a tool; `level` for a notice; `phase` for a turn marker.
 public struct CliItem: Sendable, Hashable, Identifiable, Codable {
@@ -284,6 +318,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var text: String
     public var images: [String]
     public var queued: Bool
+    public var pasteRanges: [CliPasteRange]?
     public var queuedByUser: Bool?
     public var name: String
     public var input: String
@@ -297,16 +332,17 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var turnId: String?
     public var turnInfo: CliTurnInfo?
 
-    public init(id: String, ts: Int, kind: CliItemKind, text: String = "", images: [String] = [], queued: Bool = false, name: String = "",
+    public init(id: String, ts: Int, kind: CliItemKind, text: String = "", pasteRanges: [CliPasteRange]? = nil, images: [String] = [], queued: Bool = false, name: String = "",
                 input: String = "", status: CliToolStatus = .running, output: String? = nil, edits: [CliToolEdit]? = nil, level: CliNoticeLevel = .info, phase: CliTurnPhase = .started,
                 taskEnd: CliTaskEnd? = nil, seq: Int? = nil, turnId: String? = nil, turnInfo: CliTurnInfo? = nil) {
         self.id = id; self.ts = ts; self.seq = seq; self.kind = kind; self.text = text; self.images = images; self.queued = queued; self.name = name
         self.turnId = turnId; self.turnInfo = turnInfo
+        self.pasteRanges = pasteRanges
         self.queuedByUser = nil
         self.input = input; self.status = status; self.output = output; self.edits = edits; self.level = level; self.phase = phase; self.taskEnd = taskEnd
     }
 
-    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, edits, level, phase, replyPhase, taskEnd, turnId, turnInfo }
+    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, pasteRanges, images, queued, queuedByUser, name, input, status, output, edits, level, phase, replyPhase, taskEnd, turnId, turnInfo }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -322,6 +358,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
             text = try c.decode(String.self, forKey: .text)
             images = try c.decodeIfPresent([String].self, forKey: .images) ?? []
             queued = try c.decodeIfPresent(Bool.self, forKey: .queued) ?? false
+            pasteRanges = try? c.decodeIfPresent([CliPasteRange].self, forKey: .pasteRanges)
             queuedByUser = try c.decodeIfPresent(Bool.self, forKey: .queuedByUser)
             if queuedByUser != true, images.isEmpty, Self.isLegacyTaskNotification(text, queued: queued) {
                 taskEnd = Self.parseLegacyTaskEnd(text)
@@ -506,6 +543,10 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var kind: CliRequestKind
     public var tool: String
     public var summary: String
+    public var reviewReason: String?
+    public var mobileTitle: String?
+    public var mobileSubtitle: String?
+    public var mobilePreview: String?
     /// The tool's arguments in full, when the computer sent them.
     public var detail: String?
     public var options: [String]?
@@ -831,11 +872,22 @@ public struct CliForkResult: Sendable, Hashable, Decodable {
 
 public struct CliLaunchEcho: Sendable, Equatable {
     public let text: String
+    public var pasteRanges: [CliPasteRange]? = nil
     public var localImages: [CliImageUpload] = []
     public var nativeQueued = false
 }
 
 struct CliKeyResult: Decodable, Sendable { let key: String }
+public struct CliClaudeSettings: Encodable, Equatable, Sendable {
+    public let model: String?
+    public let effort: String?
+
+    public init(model: String?, effort: String?) {
+        self.model = model
+        self.effort = effort
+    }
+}
+
 public struct CliSendResult: Decodable, Sendable {
     public let messageId: String?
     let turn: Int?
@@ -863,6 +915,7 @@ public struct CliSendResult: Decodable, Sendable {
 struct CliOutcomeResult: Decodable, Sendable { let outcome: String? }
 
 public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
+    public var pasteRanges: [CliPasteRange]? = nil
     public let id: String
     public let version: Int
     public let text: String
@@ -894,7 +947,7 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
 
     /// A harness may wrap pasted text or record the signed URL used to deliver a private image.
     public static func echoText(_ text: String) -> String {
-        var body = CliTranscript.unwrapPastedContent(text)
+        var body = CliTranscript.stripLeadingMemoryContext(CliTranscript.unwrapPastedContent(text))
         if body.contains("?ticket=") {
             body = body.replacingOccurrences(of: #"https?://[^/\s()\"'<>]+(/api/cli-agents/images/[0-9a-fA-F-]{36})\?ticket=[0-9]+\.[0-9a-f]{64}"#,
                                              with: "$1", options: .regularExpression)
@@ -962,7 +1015,7 @@ public enum CliServerMessage: Sendable {
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
     case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
     case suggestion(key: CliSessionKey, suggestion: CliSuggestion)
-    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int)
+    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int, mobileCompletions: [CliAttentionView] = [])
     case pong
 
     private struct Envelope: Decodable { let type: String }
@@ -978,7 +1031,7 @@ public enum CliServerMessage: Sendable {
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
     private struct SuggestionBody: Decodable { let key: String; let text: String; let id: String?; let turnId: String?; let source: String? }
-    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
+    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int; let mobileCompletions: LossyList<CliAttentionView>? }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
     private struct AccountsBody: Decodable { let deviceId: String; let accounts: LossyList<CliAccountView> }
     private struct AuthBody: Decodable { let flow: CliAuthFlowView }
@@ -1034,7 +1087,12 @@ public enum CliServerMessage: Sendable {
         }
         case "attention":
             guard let b = body(AttentionBody.self), b.needsYou >= 0, b.unread >= 0 else { return nil }
-            return .attention(sessions: b.sessions.values, needsYou: b.needsYou, unread: b.unread)
+            return .attention(
+                sessions: b.sessions.values,
+                needsYou: b.needsYou,
+                unread: b.unread,
+                mobileCompletions: b.mobileCompletions?.values ?? []
+            )
         case "pong": return .pong
         default: return nil
         }

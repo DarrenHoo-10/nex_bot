@@ -1,6 +1,12 @@
 import SwiftUI
 import NexClientKit
 
+/// Persists queued inline annotations per assistant while switching chats on iOS.
+@MainActor
+private enum IOSChatNoteDrafts {
+    static var notes: [String: [CliNote]] = [:]
+}
+
 struct ChatView: View {
     let workspace: WorkspaceStore
     let botID: String
@@ -10,6 +16,7 @@ struct ChatView: View {
     @Environment(Navigation.self) private var nav
     @State private var errorText: String?
     @State private var quote: QuoteDraft?
+    @State private var notes: [CliNote] = []
     @State private var modelChooserOpen = false
     @State private var modelForm = ModelForm(config: nil)
     @State private var composerMenu: ComposerMenu?
@@ -28,6 +35,7 @@ struct ChatView: View {
     /// iPad: the file open beside the chat, as on Web; iPhone pushes the file page.
     @State private var reader: ChatFileTarget?
     @State private var messageSelection: Set<String>?
+    @State private var inlineCardInputFocused = false
 
     private var openTopicID: String? { nav.openTopics[botID] }
     @State private var imagePreview: ImagePreview?
@@ -72,7 +80,7 @@ struct ChatView: View {
     }
     private var isMainChatActive: Bool {
         isTopChat && scenePhase == .active && !showMemory && memoryDetail == nil && editingMemory == nil && jobSheet == nil && imagePreview == nil
-            && !switchingAssistant && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
+            && (isPhone || !switchingAssistant) && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
     }
     private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal && !$0.isExternalGroup } }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
@@ -337,6 +345,7 @@ struct ChatView: View {
             }
         }
         .onChange(of: isPhone) { _, compact in
+            switchingAssistant = false
             // A parked chat must never push its reader onto another tab's stack.
             if compact, let open = reader {
                 reader = nil
@@ -344,6 +353,7 @@ struct ChatView: View {
             }
         }
         .background(Theme.canvas.ignoresSafeArea())
+        .modifier(PhoneAssistantMenu(workspace: workspace, botID: botID, nav: isPhone ? nav : nil, isPresented: $switchingAssistant))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
         .toolbarBackground(Theme.canvas, for: .navigationBar)
@@ -366,46 +376,45 @@ struct ChatView: View {
         .onChange(of: modelBanner) { _, next in
             if next == nil { modelChooserOpen = false }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
-                Button { nav.openAgentDetail(botID) } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Theme.foreground)
-                        .frame(width: 34, height: 34)
-                        .overlay(alignment: .topTrailing) {
-                            if hasOpenJobs {
-                                Circle()
-                                    .fill(Theme.brand)
-                                    .frame(width: 7, height: 7)
-                                    .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
-                                    .offset(x: -4, y: 5)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
-                }
-                .chatPress(.icon)
-                .accessibilityLabel("助手详情")
-            }
-            ToolbarItem(placement: .principal) {
-                if isPhone {
-                    PhoneWorkspaceSwitch(
-                        active: .bot, agentWaiting: workspace.state?.cliAgents?.badge ?? 0,
-                        assistant: bot, selectAssistant: { switchingAssistant = true }
-                    ) { nav.selectTab($0) }
-                    .frame(maxWidth: 230)
-                    .sheet(isPresented: $switchingAssistant) {
-                        AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
-                            switchingAssistant = false
-                            if id != botID { nav.openChat(id) }
-                            else { nav.closeTopic(botID: id) }
-                        }
-                        .modifier(PhoneWorkspaceSheet())
-                    }
-                } else { titleView }
-            }
+        .toolbar { chatToolbarContent }
+    }
+
+    @ToolbarContentBuilder
+    private var chatToolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            detailToolbarButton
         }
+        ToolbarItem(placement: .principal) {
+            if isPhone {
+                PhoneWorkspaceSwitch(
+                    active: .bot, agentWaiting: workspace.state?.cliAgents?.badge ?? 0,
+                    assistant: bot, selectAssistant: { switchingAssistant = true }
+                ) { nav.selectTab($0) }
+                .frame(maxWidth: 230)
+            } else { titleView }
+        }
+    }
+
+    private var detailToolbarButton: some View {
+        let hasOpenJobs = !(workspace.state?.badgeOpenJobs(botID: botID).isEmpty ?? true)
+        return Button { nav.openAgentDetail(botID) } label: {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Theme.foreground)
+                .frame(width: 34, height: 34)
+                .overlay(alignment: .topTrailing) {
+                    if hasOpenJobs {
+                        Circle()
+                            .fill(Theme.brand)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
+                            .offset(x: -4, y: 5)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+        }
+        .chatPress(.icon)
+        .accessibilityLabel("助手详情")
     }
 
     @ViewBuilder
@@ -483,10 +492,10 @@ struct ChatView: View {
             }
             if messageSelection != nil {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
-            } else {
+            } else if !(isPhone && inlineCardInputFocused) {
                 let scrollPillVisible = (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent",
-                             quote: $quote, menu: $composerMenu, composerFocused: $composerFocused,
+                             quote: $quote, notes: $notes, menu: $composerMenu, composerFocused: $composerFocused,
                              hideCompanions: scrollPillVisible || !isTopChat || computerPreviewTarget != nil)
             }
         }
@@ -512,24 +521,36 @@ struct ChatView: View {
             }
             .id(target.id)
         }
-        .onChange(of: botID) {
+        .onAppear {
+            notes = IOSChatNoteDrafts.notes[botID] ?? []
+        }
+        .onChange(of: botID) { _, next in
             messageSelection = nil
+            inlineCardInputFocused = false
             quote = nil
+            notes = IOSChatNoteDrafts.notes[next] ?? []
             dismissedPromptIDs = []
             sheetError = nil
             closeChatOverlays()
+        }
+        .onChange(of: notes) { _, value in
+            IOSChatNoteDrafts.notes[botID] = value.isEmpty ? nil : value
         }
         .onChange(of: isTopChat) { _, visible in
             if !visible {
                 computerPreviewTarget = nil
                 switchingAssistant = false
+                inlineCardInputFocused = false
             }
         }
-        .onChange(of: workspace.contentCacheScope) { old, _ in
+        .onChange(of: workspace.agentWorkspaceScope) { old, _ in
             if old != nil { closeChatOverlays() }
         }
         .onChange(of: workspace.state == nil) { _, isNil in if isNil { closeChatOverlays() } }
-        .onChange(of: openTopicID) { messageSelection = nil }
+        .onChange(of: openTopicID) {
+            messageSelection = nil
+            inlineCardInputFocused = false
+        }
     }
 
     private func closeChatOverlays() {
@@ -692,10 +713,7 @@ struct ChatView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) { jumpToBottomButton(conv, proxy: proxy) }
-        .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil) { id, text in
-            guard let message = conv.messages.first(where: { $0.id == id }) else { return }
-            conv.replyJob = nil
-            quote = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
+        .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil, notes: $notes) {
             composerFocused = true
         })
     }
@@ -876,16 +894,24 @@ struct ChatView: View {
                            onOpenFile: { path in openFile(path) },
                            onOpenPeer: { nav.openChat($0) },
                            onOpenJob: { jobSheet = JobSheetItem(id: $0) },
-                           onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) })
-                row
+                           onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) },
+                           onOpenSecretVault: { nav.openSecretsVault($0) },
+                           onInlineInputFocusChange: { inlineCardInputFocused = $0 })
+                let decoratedRow = row
                     .overlay {
                         if message.id == focusedID {
                             RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous).strokeBorder(Theme.brand, lineWidth: 2)
                                 .padding(-6).allowsHitTesting(false)
                         }
                     }
-                    .chatSelectable(message.id, selection: $messageSelection) { row.messageActions }
-                    .padding(.top, MessageGrouping.joins(previousMsg, message) ? 4 : 14)
+                Group {
+                    if message.secretCard != nil {
+                        decoratedRow
+                    } else {
+                        decoratedRow.chatSelectable(message.id, selection: $messageSelection) { row.messageActions }
+                    }
+                }
+                .padding(.top, MessageGrouping.joins(previousMsg, message) ? 4 : 14)
             }
         case .topic(let topic):
             VStack(alignment: .leading, spacing: 0) {
@@ -927,7 +953,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil {
+        if !(isPhone && inlineCardInputFocused) && ((follow.showJump && !conv.timelineIsEmpty) || focusedID != nil) {
             let showBadge = focusedID == nil && follow.unseen > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }

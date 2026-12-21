@@ -1,13 +1,14 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { leaseResources, resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { parseCliAgentsCapability, type CliAgentsCapability, type CoreCliMessage } from "../../shared/cli-agents.ts";
-import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
+import { isCollectorErrorCode, type CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
 import { inferClientPlatform, parseDeviceTelemetry, type DeviceTelemetry, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
+import { resolveOwnerNexIdentity } from "./cli-agents/tokendance-client.ts";
 import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
 import { isDeviceRead } from "./computer.ts";
@@ -163,6 +164,24 @@ export function normalizeMachineId(value: unknown): string | undefined {
   return hash(trimmed.toLowerCase());
 }
 
+/** Maximum number of unknown device calls sent in one paginated `reconcile` frame (syncProtocol=2). */
+export const RECONCILE_PAGE_SIZE = 100;
+
+interface ConnectionSyncState {
+  syncRoundId: string;
+  dcpCursor: { createdAt: number; id: string } | null;
+  dcpBatchId: string | null;
+  dcpBatchCallIds: Set<string>;
+  dcpBatchAccountedIds: Set<string>;
+  /** Pending page/sync completion signal sent while an in-flight DCP call on the node has not yet delivered its receipt (R2.01). */
+  dcpPendingBatchSignal: { type: "page_done" | "sync_done"; batchId: string } | null;
+  dcpHasMore: boolean;
+  dcpDone: boolean;
+  expectCli: boolean;
+  cliDone: boolean;
+  synced: boolean;
+}
+
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
   readonly pending = new Map<string, { resolve: (result: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout; deviceId: string; taskId?: string; toolName?: string; args?: Record<string, unknown> }>();
@@ -187,10 +206,16 @@ export class DeviceGateway {
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
   /** Devices whose current live connection declared `computerPreview: true` in its `hello`. */
   private readonly computerPreviewCaps = new Set<string>();
+  /** Active credential ID bound to each live WebSocket connection (F02). */
+  private readonly socketCredentials = new Map<WebSocket, string>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
   private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
   /** HTTP Host header observed on each device's active DCP WebSocket upgrade. */
   private readonly connectionHosts = new Map<string, string>();
+  /** Active syncProtocol=2 coordination state per WebSocket until both DCP and CLI reconcile finish. */
+  private readonly syncStates = new Map<WebSocket, ConnectionSyncState>();
+  /** Unknown device call IDs explicitly reconciled by the current connection (fenced for writes, non-blocking for conflict-free reads, S1.07). */
+  private readonly reconciledUnknownCalls = new Map<string, Set<string>>();
   /** In-memory host load metrics reported periodically by connected dev machines. */
   private readonly telemetry = new Map<string, DeviceTelemetry>();
   private readonly cpuHistories = new Map<string, number[]>();
@@ -234,7 +259,7 @@ export class DeviceGateway {
   }
   rename(deviceId: string, rawName: unknown): string {
     const row = this.store.get(
-      "SELECT d.id,d.session_id,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
+      "SELECT d.id,d.session_id,d.machine_id,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
       deviceId,
       this.store.workspace,
       this.store.owner,
@@ -258,6 +283,18 @@ export class DeviceGateway {
       if (typeof row.session_id === "string" && row.session_id) {
         this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", next, row.session_id);
       }
+      if (typeof row.machine_id === "string" && row.machine_id) {
+        this.store.run(
+          `UPDATE client_sessions SET name=?
+           WHERE client_instance_hash=?
+             AND session_id IN (SELECT id FROM user_sessions WHERE workspace_id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?)`,
+          next,
+          row.machine_id,
+          this.store.workspace,
+          this.store.owner,
+          now(),
+        );
+      }
     });
     return next;
   }
@@ -265,15 +302,31 @@ export class DeviceGateway {
   onlineDeviceSessionIds(): ReadonlySet<string> {
     const out = new Set<string>();
     const rows = this.store.all(
-      "SELECT id,session_id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND session_id IS NOT NULL",
+      "SELECT id,session_id,machine_id,platform FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked'",
       this.store.workspace,
       this.store.owner,
     );
+    const activeMachineIds: string[] = [];
     for (const row of rows) {
       const socket = this.sockets.get(String(row.id));
-      if (socket?.readyState === WebSocket.OPEN && typeof row.session_id === "string" && row.session_id) {
-        out.add(row.session_id);
+      if (socket?.readyState !== WebSocket.OPEN) continue;
+      if (typeof row.session_id === "string" && row.session_id) out.add(row.session_id);
+      if (String(row.platform) !== "android" && typeof row.machine_id === "string" && row.machine_id) {
+        activeMachineIds.push(row.machine_id);
       }
+    }
+    if (activeMachineIds.length) {
+      const placeholders = activeMachineIds.map(() => "?").join(",");
+      const matched = this.store.all(
+        `SELECT c.session_id FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+         WHERE s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?
+           AND c.client_instance_hash IN (${placeholders})`,
+        this.store.workspace,
+        this.store.owner,
+        now(),
+        ...activeMachineIds,
+      );
+      for (const row of matched) out.add(String(row.session_id));
     }
     return out;
   }
@@ -284,12 +337,21 @@ export class DeviceGateway {
   ): ManagedDeviceView[] {
     const currentNow = now();
     const sessionById = new Map<string, Row>();
-    for (const row of sessions) sessionById.set(String(row.session_id), row);
+    const sessionsByInstanceHash = new Map<string, Row[]>();
+    for (const row of sessions) {
+      sessionById.set(String(row.session_id), row);
+      const instHash = typeof row.client_instance_hash === "string" && row.client_instance_hash ? row.client_instance_hash : undefined;
+      if (instHash) {
+        const bucket = sessionsByInstanceHash.get(instHash);
+        if (bucket) bucket.push(row);
+        else sessionsByInstanceHash.set(instHash, [row]);
+      }
+    }
     const claimedSessions = new Set<string>();
     const entries: Array<{ item: ManagedDeviceView; createdAt: number }> = [];
 
     const rows = this.store.all(
-      "SELECT d.id,d.name,d.platform,d.session_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at ASC,d.id ASC",
+      "SELECT d.id,d.name,d.platform,d.session_id,d.machine_id,d.last_seen_at,d.created_at,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at ASC,d.id ASC",
       this.store.workspace,
       this.store.owner,
     );
@@ -305,7 +367,8 @@ export class DeviceGateway {
     for (const row of rows) {
       const deviceId = String(row.id);
       const linkedSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : undefined;
-      const linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
+      let linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
+      let effectiveSessionId = linkedSession ? linkedSessionId : undefined;
       let scope: { identity?: Record<string, unknown> } = {};
       if (typeof row.scope_json === "string" && row.scope_json) {
         try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
@@ -317,7 +380,31 @@ export class DeviceGateway {
       const online = socket?.readyState === WebSocket.OPEN && (!phone || this.connectionSupported.get(socket)?.has("device.phone") === true);
       // A signed-in phone still counts as a client when access has been withdrawn locally.
       if (phone && (!online || !linkedSession)) continue;
-      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
+      const machineId = !phone && typeof row.machine_id === "string" && row.machine_id ? row.machine_id : undefined;
+      if (!phone && !linkedSession && machineId) {
+        const candidates = (sessionsByInstanceHash.get(machineId) ?? []).filter(
+          (candidate) => !claimedSessions.has(String(candidate.session_id)),
+        );
+        const preferred = candidates.find((candidate) => String(candidate.session_id) === currentSessionId) ?? candidates[0];
+        if (preferred) {
+          const candLastSeen = typeof preferred.last_seen_at === "number" ? preferred.last_seen_at : undefined;
+          const candOnline = candLastSeen !== undefined && currentNow - candLastSeen < 90_000;
+          // Only merge via machine_id when the computer is online or the session is also offline,
+          // so an offline computer daemon never hides a still-online GUI client.
+          if (online || !candOnline) {
+            linkedSession = preferred;
+            effectiveSessionId = String(preferred.session_id);
+          }
+        }
+      }
+      if (effectiveSessionId && linkedSession) {
+        claimedSessions.add(effectiveSessionId);
+        if (!phone && online && machineId) {
+          for (const candidate of sessionsByInstanceHash.get(machineId) ?? []) {
+            claimedSessions.add(String(candidate.session_id));
+          }
+        }
+      }
       const metrics = this.telemetry.get(deviceId);
       const workload = workloads.get(deviceId);
       const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
@@ -329,19 +416,20 @@ export class DeviceGateway {
       ].filter((v) => v > 0);
       const hostname = typeof scope.identity?.hostname === "string" && scope.identity.hostname ? scope.identity.hostname : undefined;
       const displayName = String(row.name || linkedSession?.name || hostname || "未命名设备");
+      const outputSessionId = effectiveSessionId ?? linkedSessionId;
       entries.push({
         createdAt,
         item: {
           id: deviceId,
           kind: phone ? "client" : "computer",
           deviceId,
-          ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
+          ...(outputSessionId ? { sessionId: outputSessionId } : {}),
           name: displayName,
           platform,
           osLabel: phone ? "Android" : formatOsLabel(platform, scope.identity),
           ...(hostname ? { hostname } : {}),
           online,
-          isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
+          isCurrent: Boolean(outputSessionId && outputSessionId === currentSessionId),
           ...(deviceId === this.hostDeviceId ? { isHost: true } : {}),
           ...(lastSeenCandidates.length ? { lastSeenAt: Math.max(...lastSeenCandidates) } : {}),
           activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
@@ -418,7 +506,10 @@ export class DeviceGateway {
       this.store.run("UPDATE device_credentials SET status='rotated' WHERE id=?", credential.id);
     }
     const host = typeof request.headers.host === "string" && request.headers.host.trim() ? request.headers.host.trim() : undefined;
-    this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws, host));
+    this.wss.handleUpgrade(request, socket, head, (ws) => {
+      this.socketCredentials.set(ws, String(credential.id));
+      this.connect(String(credential.device_id), ws, host);
+    });
   };
   /** The HTTP Host header used by the device's active DCP connection, if known. */
   deviceHost(deviceId: string): string | undefined {
@@ -456,6 +547,7 @@ export class DeviceGateway {
       ? machineId
       : normalizeMachineId(machineId);
     let deviceId: string = id();
+    const credentialId: string = id();
     let reused = false;
     this.store.transaction(() => {
       const existing = machineKey
@@ -501,11 +593,171 @@ export class DeviceGateway {
           created_at: now(),
         });
       }
-      this.store.insert("device_credentials", { id: id(), device_id: deviceId, family_id: id(), generation: 1, access_hash: hash(token), refresh_hash: hash(randomBytes(32).toString("hex")), status: "active", issued_at: now(), access_expires_at: now() + 365 * 86_400_000, refresh_idle_expires_at: now() + 365 * 86_400_000, family_expires_at: now() + 365 * 86_400_000 });
+      this.store.insert("device_credentials", { id: credentialId, device_id: deviceId, family_id: id(), generation: 1, access_hash: hash(token), refresh_hash: hash(randomBytes(32).toString("hex")), status: "active", issued_at: now(), access_expires_at: now() + 365 * 86_400_000, refresh_idle_expires_at: now() + 365 * 86_400_000, family_expires_at: now() + 365 * 86_400_000 });
       this.store.audit("device.pair", "device", deviceId, reused ? { name, reused: true } : { name });
     });
-    if (reused) this.sockets.get(deviceId)?.close();
-    this.changed(); return { deviceId, token };
+    if (reused) {
+      // Detach & isolate the superseded socket FIRST so no late `cli.*` frame from the old socket can
+      // create a new approval after `deviceCredentialSuperseded` clears old cards (S2.35).
+      const oldWs = this.sockets.get(deviceId);
+      if (oldWs) {
+        const oldCred = this.socketCredentials.get(oldWs);
+        if (!oldCred || oldCred !== credentialId) {
+          this.sockets.delete(deviceId);
+          this.socketCredentials.delete(oldWs);
+          this.cliCaps.delete(deviceId);
+          this.reconciledUnknownCalls.delete(deviceId);
+          this.alive.delete(oldWs);
+          this.connectionSupported.delete(oldWs);
+          this.syncStates.delete(oldWs);
+          for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
+            clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
+            this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
+            this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
+            pending.reject(new Error("设备已重新配对，旧连接已断开"));
+          }
+          try { oldWs.close(); } catch { /* ignore */ }
+        }
+      }
+      this.cli?.deviceOffline(deviceId);
+      // Close pending approval cards belonging to the superseded credential (S2.35).
+      this.cli?.deviceCredentialSuperseded(deviceId);
+    }
+    this.changed(); return { deviceId, token, credentialId };
+  }
+  /**
+   * Authenticated binding lookup returning current status and active non-secret credentialId (F02 / R06 / S2.15).
+   * When `deviceToken` is provided (for legacy bindings lacking `credentialId`), verifies the token against the
+   * active credential hash with constant-time equality and only exposes `credentialId` when it matches.
+   */
+  private tryRelinkDeviceSession(
+    row: Row,
+    callerSessionId: string | undefined,
+    verifiedOwnership: boolean,
+  ): string | null {
+    const existingSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : null;
+    const deviceId = String(row.id);
+    if (
+      !callerSessionId ||
+      String(row.status) !== "bound" ||
+      String(row.platform) === "android" ||
+      deviceId === this.hostDeviceId
+    ) {
+      return existingSessionId;
+    }
+    const caller = this.store.get(
+      `SELECT c.session_id, c.name, c.client_instance_hash
+       FROM client_sessions c
+       JOIN user_sessions s ON s.id = c.session_id
+       WHERE c.session_id=? AND s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?`,
+      callerSessionId,
+      this.store.workspace,
+      this.store.owner,
+      now(),
+    );
+    if (!caller) return existingSessionId;
+    const deviceMachineId = typeof row.machine_id === "string" && row.machine_id ? row.machine_id : null;
+    const callerHash = typeof caller.client_instance_hash === "string" && caller.client_instance_hash ? caller.client_instance_hash : null;
+    const alreadyLinked = existingSessionId === callerSessionId;
+    if (alreadyLinked && (deviceMachineId || !callerHash)) return existingSessionId;
+
+    let canRelink = verifiedOwnership || Boolean(deviceMachineId && callerHash && deviceMachineId === callerHash);
+    if (!canRelink && !deviceMachineId && callerHash) {
+      const existingActive = existingSessionId
+        ? Boolean(
+            this.store.get(
+              `SELECT 1 FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+               WHERE c.session_id=? AND s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?`,
+              existingSessionId,
+              this.store.workspace,
+              this.store.owner,
+              now(),
+            ),
+          )
+        : false;
+      const hashOwner = this.store.get(
+        "SELECT id FROM devices WHERE workspace_id=? AND owner_user_id=? AND status!='revoked' AND machine_id=? LIMIT 1",
+        this.store.workspace,
+        this.store.owner,
+        callerHash,
+      );
+      const callerPlatform = inferClientPlatform(String(caller.name || ""));
+      if (!existingActive && !hashOwner && callerPlatform === String(row.platform)) {
+        canRelink = true;
+      }
+    }
+    if (!canRelink) return existingSessionId;
+
+    const deviceName = typeof row.name === "string" && row.name.trim() ? row.name.trim().slice(0, 80) : "";
+    this.store.transaction(() => {
+      if (!alreadyLinked) {
+        this.store.run("UPDATE devices SET session_id=? WHERE id=?", callerSessionId, deviceId);
+      }
+      if (!deviceMachineId && callerHash) {
+        try {
+          this.store.run(
+            `UPDATE devices SET machine_id=?
+             WHERE id=? AND machine_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM devices WHERE workspace_id=? AND owner_user_id=? AND machine_id=?)`,
+            callerHash,
+            deviceId,
+            this.store.workspace,
+            this.store.owner,
+            callerHash,
+          );
+        } catch { /* another row claimed this machine_id concurrently */ }
+      }
+      if (deviceName) {
+        this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", deviceName, callerSessionId);
+      }
+    });
+    return callerSessionId;
+  }
+
+  bindingStatus(
+    deviceId: string,
+    options?: { deviceToken?: string; callerSessionId?: string },
+  ): { deviceId: string; status: string; credentialId: string | null; sessionId: string | null; tokenMatchesActive?: boolean } | null {
+    const row = this.store.get(
+      `SELECT d.id, d.name, d.platform, d.status, d.session_id, d.machine_id,
+              (SELECT dc.id FROM device_credentials dc WHERE dc.device_id=d.id AND dc.status='active' LIMIT 1) AS credential_id,
+              (SELECT dc.access_hash FROM device_credentials dc WHERE dc.device_id=d.id AND dc.status='active' LIMIT 1) AS access_hash
+       FROM devices d
+       WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=?`,
+      deviceId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!row) return null;
+    const activeCredId = typeof row.credential_id === "string" && row.credential_id ? row.credential_id : null;
+    const activeHash = typeof row.access_hash === "string" && row.access_hash ? row.access_hash : null;
+    if (options?.deviceToken !== undefined) {
+      const candidate = options.deviceToken.trim();
+      let matched = false;
+      if (candidate && activeHash) {
+        const givenBuf = Buffer.from(hash(candidate), "utf8");
+        const activeBuf = Buffer.from(activeHash, "utf8");
+        matched = givenBuf.length === activeBuf.length && timingSafeEqual(givenBuf, activeBuf);
+      }
+      const sessionId = matched
+        ? this.tryRelinkDeviceSession(row, options.callerSessionId, true)
+        : (typeof row.session_id === "string" && row.session_id ? row.session_id : null);
+      return {
+        deviceId: String(row.id),
+        status: String(row.status),
+        // Never leak or hand out a newer pairing's credentialId to a caller whose deviceToken was superseded (S2.15).
+        credentialId: matched ? activeCredId : null,
+        sessionId,
+        tokenMatchesActive: matched,
+      };
+    }
+    const sessionId = this.tryRelinkDeviceSession(row, options?.callerSessionId, false);
+    return {
+      deviceId: String(row.id),
+      status: String(row.status),
+      credentialId: activeCredId,
+      sessionId,
+    };
   }
   private phoneSessionActive(deviceId: string) {
     return !!this.store.get(`SELECT 1 FROM devices d JOIN user_sessions s ON s.id=d.session_id
@@ -541,11 +793,129 @@ export class DeviceGateway {
     });
     return { deviceId, token, coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id };
   }
+  /** True when the device has an open socket and has completed syncProtocol=2 reconciliation (or is a legacy v1 client). */
+  isDeviceSynced(deviceId: string): boolean {
+    const ws = this.sockets.get(deviceId);
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.connectionSupported.has(ws)) return false;
+    const state = this.syncStates.get(ws);
+    return state ? state.synced : true;
+  }
+
+  /** Read-only inspection of a held DCP batch completion signal waiting for in-flight receipts (R3.01). */
+  getPendingDcpBatchSignal(deviceId: string): { syncRoundId: string; batchId: string; type: "page_done" | "sync_done" } | null {
+    const ws = this.sockets.get(deviceId);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return null;
+    const state = this.syncStates.get(ws);
+    if (!state || !state.dcpPendingBatchSignal) return null;
+    return {
+      syncRoundId: state.syncRoundId,
+      batchId: state.dcpPendingBatchSignal.batchId,
+      type: state.dcpPendingBatchSignal.type,
+    };
+  }
+
+  private sendNextReconcilePage(deviceId: string, ws: WebSocket, state: ConnectionSyncState) {
+    if (this.sockets.get(deviceId) !== ws || ws.readyState !== WebSocket.OPEN || this.syncStates.get(ws) !== state || state.dcpDone) return;
+    const rows = state.dcpCursor
+      ? this.store.all(
+          `SELECT d.id,d.created_at,t.argument_hash,k.status task_status
+           FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id
+           WHERE d.device_id=? AND d.status='unknown'
+             AND (d.created_at>? OR (d.created_at=? AND d.id>?))
+           ORDER BY d.created_at ASC, d.id ASC
+           LIMIT ?`,
+          deviceId,
+          state.dcpCursor.createdAt,
+          state.dcpCursor.createdAt,
+          state.dcpCursor.id,
+          RECONCILE_PAGE_SIZE + 1,
+        )
+      : this.store.all(
+          `SELECT d.id,d.created_at,t.argument_hash,k.status task_status
+           FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id
+           WHERE d.device_id=? AND d.status='unknown'
+           ORDER BY d.created_at ASC, d.id ASC
+           LIMIT ?`,
+          deviceId,
+          RECONCILE_PAGE_SIZE + 1,
+        );
+    const hasMore = rows.length > RECONCILE_PAGE_SIZE;
+    const page = rows.slice(0, RECONCILE_PAGE_SIZE);
+    const last = page.at(-1);
+    if (last) {
+      state.dcpCursor = { createdAt: Number(last.created_at), id: String(last.id) };
+    }
+    for (const call of page) {
+      if (["cancelling", "cancelled"].includes(String(call.task_status))) {
+        ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
+      }
+    }
+    const batchId = id();
+    state.dcpBatchId = batchId;
+    state.dcpBatchCallIds = new Set(page.map((call) => String(call.id)));
+    state.dcpBatchAccountedIds = new Set();
+    state.dcpPendingBatchSignal = null;
+    state.dcpHasMore = hasMore;
+    ws.send(JSON.stringify({
+      type: "reconcile",
+      syncRoundId: state.syncRoundId,
+      batchId,
+      hasMore,
+      calls: page.map((call) => ({ id: call.id, argument_hash: call.argument_hash })),
+    }));
+  }
+
+  private isDcpBatchComplete(state: ConnectionSyncState): boolean {
+    for (const callId of state.dcpBatchCallIds) {
+      if (!state.dcpBatchAccountedIds.has(callId)) return false;
+    }
+    return true;
+  }
+
+  private tryAdvanceDcpBatch(deviceId: string, ws: WebSocket, state: ConnectionSyncState) {
+    if (this.sockets.get(deviceId) !== ws || ws.readyState !== WebSocket.OPEN || this.syncStates.get(ws) !== state || state.dcpDone) return;
+    const signal = state.dcpPendingBatchSignal;
+    if (!signal || signal.batchId !== state.dcpBatchId) return;
+    if (!this.isDcpBatchComplete(state)) return;
+    state.dcpPendingBatchSignal = null;
+    if (signal.type === "page_done") {
+      if (!state.dcpHasMore) return;
+      this.sendNextReconcilePage(deviceId, ws, state);
+      return;
+    }
+    if (state.dcpHasMore) return;
+    state.dcpBatchId = null;
+    state.dcpBatchCallIds.clear();
+    state.dcpBatchAccountedIds.clear();
+    state.dcpDone = true;
+    this.maybeFinishSync(deviceId, ws, state);
+  }
+
+  private markDcpCallAccounted(deviceId: string, ws: WebSocket, callId: string) {
+    const state = this.syncStates.get(ws);
+    if (!state || !state.dcpBatchCallIds.has(callId)) return;
+    state.dcpBatchAccountedIds.add(callId);
+    // Re-evaluate a pending page/sync completion signal once the last late receipt for this batch arrives (R2.01).
+    this.tryAdvanceDcpBatch(deviceId, ws, state);
+  }
+
+  private maybeFinishSync(deviceId: string, ws: WebSocket, state: ConnectionSyncState) {
+    if (this.sockets.get(deviceId) !== ws || ws.readyState !== WebSocket.OPEN || this.syncStates.get(ws) !== state || state.synced) return;
+    if (!state.dcpDone || (state.expectCli && !state.cliDone)) return;
+    state.synced = true;
+    ws.send(JSON.stringify({ type: "synced", syncRoundId: state.syncRoundId }));
+    if (state.expectCli) {
+      this.cli?.notifyDeviceSynced(deviceId, state.syncRoundId);
+    }
+    this.changed();
+  }
+
   connect(deviceId: string, ws: WebSocket, host?: string) {
     const phone = this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform === "android";
     const old = this.sockets.get(deviceId);
     if (old) {
       this.connectionSupported.delete(old);
+      this.syncStates.delete(old);
       old.close();
       for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
         clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
@@ -560,16 +930,19 @@ export class DeviceGateway {
     // The old connection's close handler skips cleanup once it is replaced, so connection-bound state is reset here.
     this.cliCaps.delete(deviceId);
     this.computerPreviewCaps.delete(deviceId);
+    this.reconciledUnknownCalls.delete(deviceId);
     this.cli?.deviceOffline(deviceId);
     this.computerPreview?.deviceOffline(deviceId);
     this.sockets.set(deviceId, ws);
     if (host) this.connectionHosts.set(deviceId, host);
     else this.connectionHosts.delete(deviceId);
     this.alive.add(ws);
+    ws.on("ping", () => this.alive.add(ws));
     ws.on("pong", () => this.alive.add(ws));
     ws.on("error", () => ws.terminate());
     ws.on("message", (raw, isBinary) => {
       if (this.sockets.get(deviceId) !== ws) return;
+      this.alive.add(ws);
       try {
         if (isBinary) {
           // Terminal bytes are only legal from a device that declared Agent mode.
@@ -619,8 +992,61 @@ export class DeviceGateway {
           return;
         }
         if (event.type === "revoke") {
-          // A node signing out (`nexbot-node logout`) can only remove its own pairing; the Core host never unpairs.
-          if (deviceId !== this.hostDeviceId) this.revoke(deviceId);
+          // A node signing out (`nexbot-node logout`) can only revoke its OWN active credential (S2.05 / F02);
+          // missing credential proof MUST NOT fall back to unconditional delete, and a stale socket cannot revoke a re-pair.
+          if (deviceId !== this.hostDeviceId) {
+            const wsCredId = this.socketCredentials.get(ws);
+            if (!wsCredId) return;
+            this.revoke(deviceId, { selfRevoke: true, expectedCredentialId: wsCredId });
+          }
+          return;
+        }
+        if (event.type === "collector.identity") {
+          if (phone || !this.connectionSupported.has(ws)) return;
+          const rawInstId = typeof event.tokendanceInstallationId === "string" ? event.tokendanceInstallationId.trim() : "";
+          const tokendanceInstallationId = /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
+          const rawOwner = event.collectorOwner;
+          const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
+          const collectorError = isCollectorErrorCode(event.collectorError) ? event.collectorError : undefined;
+          const grant = this.store.get("SELECT scope_json FROM device_local_grants WHERE device_id=? AND local_grant_id='shared'", deviceId);
+          if (grant && typeof grant.scope_json === "string") {
+            try {
+              const scope = JSON.parse(grant.scope_json) as { identity?: Record<string, unknown> };
+              const nextIdentity: Record<string, unknown> = { ...scope.identity };
+              if (tokendanceInstallationId) nextIdentity.tokendanceInstallationId = tokendanceInstallationId;
+              else delete nextIdentity.tokendanceInstallationId;
+              if (collectorOwner) nextIdentity.collectorOwner = collectorOwner;
+              else delete nextIdentity.collectorOwner;
+              if (collectorError) nextIdentity.collectorError = collectorError;
+              else delete nextIdentity.collectorError;
+              scope.identity = nextIdentity;
+              this.store.run(
+                "UPDATE device_local_grants SET scope_json=?,reported_at=? WHERE device_id=? AND local_grant_id='shared'",
+                JSON.stringify(scope),
+                now(),
+                deviceId,
+              );
+              this.changed();
+            } catch { /* ignore malformed existing scope */ }
+          }
+          return;
+        }
+        if (event.type === "reconcile.page.done") {
+          if (phone) return;
+          const state = this.syncStates.get(ws);
+          if (!state || state.dcpDone || !state.dcpHasMore || !state.dcpBatchId) return;
+          if (event.syncRoundId !== state.syncRoundId || event.batchId !== state.dcpBatchId) return;
+          state.dcpPendingBatchSignal = { type: "page_done", batchId: state.dcpBatchId };
+          this.tryAdvanceDcpBatch(deviceId, ws, state);
+          return;
+        }
+        if (event.type === "dcp.sync.done") {
+          if (phone) return;
+          const state = this.syncStates.get(ws);
+          if (!state || state.dcpDone || state.dcpHasMore || !state.dcpBatchId) return;
+          if (event.syncRoundId !== state.syncRoundId || event.batchId !== state.dcpBatchId) return;
+          state.dcpPendingBatchSignal = { type: "sync_done", batchId: state.dcpBatchId };
+          this.tryAdvanceDcpBatch(deviceId, ws, state);
           return;
         }
         if (event.type === "collector.bootstrap") {
@@ -653,7 +1079,8 @@ export class DeviceGateway {
           const tokendanceInstallationId = !phone && /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
           const rawOwner = phone ? undefined : supplied.collectorOwner;
           const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
-          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}) };
+          const collectorError = !phone && isCollectorErrorCode(supplied.collectorError) ? supplied.collectorError : undefined;
+          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}), ...(collectorError ? { collectorError } : {}) };
           const cliAgents = phone || event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
           // The pairing fixes the device class. An Android hello can never opt in
           // to filesystem, shell, CLI agents, collectors or vault material.
@@ -661,16 +1088,25 @@ export class DeviceGateway {
           const scope = { root: "shared", info: identity.supported.includes("device.info"), read: !phone, exec: !phone && event.exec !== false, computer: !phone && event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity, ...(phone ? { phone: true } : {}) };
           const capabilities = phone ? identity.supported : [...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])];
           this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify(capabilities), now(), phone ? "android" : ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
-          // Backfill machine_id onto pre-migration bound computers from their active client_instance_hash.
+          // Backfill machine_id onto pre-migration bound computers from hello.machineId or active client_instance_hash,
+          // and heal stale session_id links when a newer session exists for the same machine_id.
           // Phone grants expire with the login and must never be reused across sessions.
           if (!phone && deviceId !== this.hostDeviceId) {
-            const linked = this.store.get(
-              `SELECT c.client_instance_hash FROM devices d
-               JOIN client_sessions c ON c.session_id = d.session_id
-               WHERE d.id=? AND d.machine_id IS NULL AND c.client_instance_hash IS NOT NULL`,
-              deviceId,
-            );
-            const instanceHash = typeof linked?.client_instance_hash === "string" && linked.client_instance_hash ? linked.client_instance_hash : undefined;
+            const explicitHelloMachine =
+              typeof event.machineId === "string" && event.machineId.length === 64 && /^[a-f0-9]+$/.test(event.machineId)
+                ? event.machineId
+                : normalizeMachineId(event.machineId);
+            const linked = !explicitHelloMachine
+              ? this.store.get(
+                  `SELECT c.client_instance_hash FROM devices d
+                   JOIN client_sessions c ON c.session_id = d.session_id
+                   WHERE d.id=? AND d.machine_id IS NULL AND c.client_instance_hash IS NOT NULL`,
+                  deviceId,
+                )
+              : undefined;
+            const instanceHash =
+              explicitHelloMachine ??
+              (typeof linked?.client_instance_hash === "string" && linked.client_instance_hash ? linked.client_instance_hash : undefined);
             if (instanceHash) {
               try {
                 this.store.run(
@@ -685,17 +1121,104 @@ export class DeviceGateway {
                 );
               } catch { /* another row claimed this machine_id concurrently */ }
             }
+            const devRow = this.store.get(
+              "SELECT name,session_id,machine_id FROM devices WHERE id=?",
+              deviceId,
+            );
+            const resolvedMachineId = typeof devRow?.machine_id === "string" && devRow.machine_id ? devRow.machine_id : undefined;
+            if (resolvedMachineId) {
+              const currentSid = typeof devRow?.session_id === "string" && devRow.session_id ? devRow.session_id : undefined;
+              const currentActive = currentSid
+                ? Boolean(
+                    this.store.get(
+                      `SELECT 1 FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+                       WHERE c.session_id=? AND s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?`,
+                      currentSid,
+                      this.store.workspace,
+                      this.store.owner,
+                      now(),
+                    ),
+                  )
+                : false;
+              if (!currentActive) {
+                const activeMatch = this.store.get(
+                  `SELECT c.session_id FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id
+                   WHERE s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>?
+                     AND c.client_instance_hash=?
+                   ORDER BY s.created_at DESC LIMIT 1`,
+                  this.store.workspace,
+                  this.store.owner,
+                  now(),
+                  resolvedMachineId,
+                );
+                if (activeMatch && typeof activeMatch.session_id === "string") {
+                  const newSid = activeMatch.session_id;
+                  const devName = typeof devRow?.name === "string" && devRow.name.trim() ? devRow.name.trim().slice(0, 80) : "";
+                  this.store.transaction(() => {
+                    this.store.run("UPDATE devices SET session_id=? WHERE id=?", newSid, deviceId);
+                    if (devName) {
+                      this.store.run("UPDATE client_sessions SET name=? WHERE session_id=?", devName, newSid);
+                    }
+                  });
+                }
+              }
+            }
           }
           this.store.run("INSERT INTO device_local_grants(device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES(?,'shared',?,?,?,?, 'active',?) ON CONFLICT(device_id,local_grant_id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,status='active',reported_at=excluded.reported_at", deviceId, this.store.workspace, this.store.owner, version, JSON.stringify(scope), now());
           this.store.run("UPDATE device_grants SET status='stale' WHERE device_id=? AND local_policy_version!=?", deviceId, version);
           this.connectionSupported.set(ws, new Set(identity.supported.map(String)));
-          ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner, ...(phone ? { serverTime: now() } : {}) }));
-          const unresolved = this.store.all(`SELECT d.id,t.argument_hash,k.status task_status${phone ? ", CASE WHEN t.tool_name='device.info' THEN 'info' ELSE json_extract(t.arguments_json,'$.operation') END operation" : ""}
-            FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'`, deviceId);
-          if (!phone) for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
-          if (unresolved.length) ws.send(JSON.stringify({ type: "reconcile", calls: unresolved }));
-          if (cliAgents) this.cliCaps.set(deviceId, cliAgents); else this.cliCaps.delete(deviceId);
-          this.cli?.deviceOnline(deviceId, cliAgents);
+          this.syncStates.delete(ws);
+          this.reconciledUnknownCalls.delete(deviceId);
+          let nexUserId: string | undefined;
+          if (!phone) {
+            try { nexUserId = resolveOwnerNexIdentity(this.store)?.nexUserId; } catch { /* ignore on minimal store */ }
+          }
+          // Negotiate syncProtocol=2 only for CLI-capable nodes; old clients, Android, and non-CLI nodes keep legacy v1 handshake (S1.18).
+          const wantsSyncV2 = !phone && cliAgents !== null && Boolean(this.cli) && Number(event.syncProtocol) >= 2;
+          if (wantsSyncV2) {
+            const syncRoundId = id();
+            const syncState: ConnectionSyncState = {
+              syncRoundId,
+              dcpCursor: null,
+              dcpBatchId: null,
+              dcpBatchCallIds: new Set(),
+              dcpBatchAccountedIds: new Set(),
+              dcpPendingBatchSignal: null,
+              dcpHasMore: false,
+              dcpDone: false,
+              expectCli: true,
+              cliDone: false,
+              synced: false,
+            };
+            this.syncStates.set(ws, syncState);
+            ws.send(JSON.stringify({
+              type: "bound",
+              coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id,
+              deviceId,
+              ownerId: this.store.owner,
+              ...(nexUserId ? { nexUserId } : {}),
+              syncProtocol: 2,
+              syncRoundId,
+            }));
+            this.sendNextReconcilePage(deviceId, ws, syncState);
+            this.cliCaps.set(deviceId, cliAgents);
+            this.cli?.deviceOnline(deviceId, cliAgents, {
+              syncRoundId,
+              onCliDone: () => {
+                if (this.sockets.get(deviceId) !== ws || this.syncStates.get(ws) !== syncState) return;
+                syncState.cliDone = true;
+                this.maybeFinishSync(deviceId, ws, syncState);
+              },
+            });
+          } else {
+            ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner, ...(nexUserId ? { nexUserId } : {}), ...(phone ? { serverTime: now() } : {}) }));
+            const unresolved = this.store.all(`SELECT d.id,t.argument_hash,k.status task_status${phone ? ", CASE WHEN t.tool_name='device.info' THEN 'info' ELSE json_extract(t.arguments_json,'$.operation') END operation" : ""}
+              FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'`, deviceId);
+            if (!phone) for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
+            if (unresolved.length) ws.send(JSON.stringify({ type: "reconcile", calls: unresolved }));
+            if (cliAgents) this.cliCaps.set(deviceId, cliAgents); else this.cliCaps.delete(deviceId);
+            this.cli?.deviceOnline(deviceId, cliAgents);
+          }
           // Require explicit computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION so legacy
           // nodes that only report a boolean (and ignore versioned allowedCallIds) stay disabled.
           const computerPreview =
@@ -715,11 +1238,13 @@ export class DeviceGateway {
             const key = retentionKey("receipt",deviceId,callId,String(event.argumentHash),wireResultHash);
             if (!this.store.get("SELECT 1 FROM retired_call_keys WHERE digest=?",key)) throw new Error("Result source mismatch");
             ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            this.markDcpCallAccounted(deviceId, ws, callId);
             return;
           }
           if (event.argumentHash !== call.argument_hash) throw new Error("Result source mismatch");
           if (call.received_at && (call.wire_hash ?? call.result_hash) === wireResultHash) {
             ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            this.markDcpCallAccounted(deviceId, ws, callId);
             return;
           }
           let maskEntries = this.callMasks.get(callId)?.entries;
@@ -750,6 +1275,7 @@ export class DeviceGateway {
             if (call.wire_hash) throw new Error("Immutable wire result conflict");
             this.store.run("UPDATE device_calls SET wire_hash=? WHERE id=?",wireResultHash,callId);
             ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+            this.markDcpCallAccounted(deviceId, ws, callId);
             return;
           }
           this.store.transaction(() => {
@@ -766,6 +1292,8 @@ export class DeviceGateway {
             );
           });
           ws.send(JSON.stringify({ type: "ack", callId, resultHash: wireResultHash }));
+          this.markDcpCallAccounted(deviceId, ws, callId);
+          this.reconciledUnknownCalls.get(deviceId)?.delete(callId);
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.resolve(storedResult); }
           // A lease kept for a stopped round's in-flight call can go now that the device has reported.
@@ -789,8 +1317,12 @@ export class DeviceGateway {
           const callId = text(event.callId, 100);
           this.callMasks.delete(callId);
           const outstanding = this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=? AND received_at IS NULL", callId, deviceId);
+          this.markDcpCallAccounted(deviceId, ws, callId);
           if (!outstanding.changes) return;
           const toolCall = this.store.get("SELECT task_id,tool_name,arguments_json FROM tool_calls WHERE id=? AND target_id=?", callId, deviceId);
+          let reconciledSet = this.reconciledUnknownCalls.get(deviceId);
+          if (!reconciledSet) { reconciledSet = new Set(); this.reconciledUnknownCalls.set(deviceId, reconciledSet); }
+          reconciledSet.add(callId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=? AND result_json IS NULL", callId, deviceId);
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.reject(new Error("设备运行中断，执行结果未知；请在设备上核实")); }
@@ -810,12 +1342,15 @@ export class DeviceGateway {
     });
     ws.on("close", () => {
       this.alive.delete(ws);
+      this.socketCredentials.delete(ws);
       this.connectionSupported.delete(ws);
+      this.syncStates.delete(ws);
       if (this.sockets.get(deviceId) === ws) {
         this.sockets.delete(deviceId);
         this.connectionHosts.delete(deviceId);
         this.cliCaps.delete(deviceId);
         this.computerPreviewCaps.delete(deviceId);
+        this.reconciledUnknownCalls.delete(deviceId);
         this.cli?.deviceOffline(deviceId);
         for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
           clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
@@ -855,6 +1390,8 @@ export class DeviceGateway {
   private async executeNow(call: Row, args: Record<string, unknown>) {
     const deviceId = String(call.target_id), ws = this.sockets.get(deviceId), local = this.store.get("SELECT * FROM device_local_grants WHERE device_id=? AND local_grant_id='shared' AND status='active'", deviceId);
     if (!ws || ws.readyState !== WebSocket.OPEN || !local) throw new Error(!ws || ws.readyState !== WebSocket.OPEN ? "设备离线，请确认设备上的 NexBot 已登录并在线" : "设备没有本地授权，请在设备上开启本机控制");
+    // Closes BOTH the pre-hello window (not yet in connectionSupported) and the syncProtocol=2 bound-pre-synced window (S1.03).
+    if (!this.isDeviceSynced(deviceId)) throw new Error("设备正在同步状态，请稍后重试");
     if (local.policy_version !== JSON.parse(String(call.authorization_snapshot_json)).localPolicyVersion) throw new Error("设备本地权限版本已变化，旧批准无效");
     const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; phone?: boolean; identity?: { supported?: unknown } };
     if (scope.phone || call.tool_name === "device.phone") {
@@ -872,7 +1409,17 @@ export class DeviceGateway {
     const old = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", call.id);
     if (old?.result_json) return JSON.parse(String(old.result_json));
     if (old?.status === "unknown") { this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=?", call.id); throw new Error("设备执行结果未知，禁止重放"); }
-    if (this.store.get("SELECT id FROM device_calls WHERE device_id=? AND status='unknown' AND id!=?", deviceId, call.id)) throw new Error("设备上有一次结果未知的调用，需在设备上核实后才能继续执行");
+    const otherUnknowns = this.store.all("SELECT id FROM device_calls WHERE device_id=? AND status='unknown' AND id!=?", deviceId, call.id);
+    if (otherUnknowns.length > 0) {
+      const readOnly = isDeviceRead(String(call.tool_name), args);
+      const reconciledSet = this.reconciledUnknownCalls.get(deviceId);
+      const hasUnreconciled = otherUnknowns.some((row) => !reconciledSet?.has(String(row.id)));
+      // Keep the write fence for all writes AND keep blocking reads while any unknown call has not been reconciled;
+      // allow conflict-free reads once every unknown call on this device has been reconciled (S1.07).
+      if (!readOnly || hasUnreconciled) {
+        throw new Error("设备上有一次结果未知的调用，需在设备上核实后才能继续执行");
+      }
+    }
     // The original device journal fences retries on that computer. Changing the
     // target must not let an automatic continuation repeat an uncertain write.
     if (!isDeviceRead(String(call.tool_name), args)) {
@@ -1006,23 +1553,97 @@ export class DeviceGateway {
     }
     return stale;
   }
-  revoke(deviceId: string) {
+  revoke(
+    deviceId: string,
+    options?: { expectedCredentialId?: string; expectedDeviceToken?: string; selfRevoke?: boolean },
+  ): { revoked: boolean; reason?: "not_found" | "already_revoked" | "credential_mismatch" | "proof_required" } {
     if (deviceId === this.hostDeviceId) throw new Error("主设备无需撤销配对；可在 Agent 工具权限中限制能力");
+    const conditional = Boolean(
+      options &&
+      (options.selfRevoke === true ||
+        options.expectedCredentialId !== undefined ||
+        options.expectedDeviceToken !== undefined),
+    );
+    let outcome: { revoked: boolean; reason?: "not_found" | "already_revoked" | "credential_mismatch" | "proof_required" } = { revoked: true };
+    let matchedCredentialId: string | null = null;
     this.store.transaction(() => {
+      const device = this.store.get(
+        "SELECT id,status FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=?",
+        deviceId,
+        this.store.workspace,
+        this.store.owner,
+      );
+      if (conditional) {
+        if (!device) {
+          outcome = { revoked: false, reason: "not_found" };
+          return;
+        }
+        if (device.status === "revoked") {
+          outcome = { revoked: false, reason: "already_revoked" };
+          return;
+        }
+        const active = this.store.get(
+          "SELECT id,access_hash FROM device_credentials WHERE device_id=? AND status='active' LIMIT 1",
+          deviceId,
+        );
+        const expectedCred = options?.expectedCredentialId !== undefined ? options.expectedCredentialId.trim() : undefined;
+        const expectedTok = options?.expectedDeviceToken !== undefined ? options.expectedDeviceToken.trim() : undefined;
+        if (expectedCred === undefined && expectedTok === undefined) {
+          // Self-revoke without cryptographic or credentialId proof MUST NOT fall back to unconditional delete (F02).
+          outcome = { revoked: false, reason: "proof_required" };
+          return;
+        }
+        if (!active) {
+          outcome = { revoked: false, reason: "credential_mismatch" };
+          return;
+        }
+        if (expectedCred !== undefined) {
+          if (!expectedCred || String(active.id) !== expectedCred) {
+            outcome = { revoked: false, reason: "credential_mismatch" };
+            return;
+          }
+        }
+        if (expectedTok !== undefined) {
+          if (!expectedTok) {
+            outcome = { revoked: false, reason: "credential_mismatch" };
+            return;
+          }
+          const givenHash = Buffer.from(hash(expectedTok), "utf8");
+          const storedHash = Buffer.from(String(active.access_hash), "utf8");
+          if (givenHash.length !== storedHash.length || !timingSafeEqual(givenHash, storedHash)) {
+            outcome = { revoked: false, reason: "credential_mismatch" };
+            return;
+          }
+        }
+        matchedCredentialId = String(active.id);
+      } else if (!device) {
+        outcome = { revoked: false, reason: "not_found" };
+        return;
+      }
       this.store.run("UPDATE devices SET status='revoked',revoked_at=? WHERE id=?", now(), deviceId);
       this.store.run("UPDATE device_credentials SET status='revoked' WHERE device_id=?", deviceId);
       this.store.run("UPDATE device_grants SET status='revoked' WHERE device_id=?", deviceId);
       this.store.run("UPDATE device_local_grants SET status='revoked' WHERE device_id=?", deviceId);
+      outcome = { revoked: true };
     });
+    if (!outcome.revoked) return outcome;
     this.computerPreviewCaps.delete(deviceId);
     this.connectionHosts.delete(deviceId);
-    this.sockets.get(deviceId)?.close();
+    const liveSocket = this.sockets.get(deviceId);
+    if (liveSocket) {
+      const liveCred = this.socketCredentials.get(liveSocket);
+      if (!matchedCredentialId || !liveCred || liveCred === matchedCredentialId) {
+        liveSocket.close();
+      }
+    }
+    this.reconciledUnknownCalls.delete(deviceId);
     this.telemetry.delete(deviceId);
     this.cpuHistories.delete(deviceId);
     this.cli?.deviceRevoked(deviceId);
     this.onDeviceRevoked?.(deviceId);
     this.computerPreview?.deviceOffline(deviceId);
     this.changed();
+    return outcome;
   }
   isOnline(deviceId: string): boolean {
     return this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
@@ -1064,5 +1685,5 @@ export class DeviceGateway {
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.cliCaps.has(deviceId)) throw Object.assign(new Error("设备离线"), { code: "device_offline" });
     return ws;
   }
-  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); this.computerPreviewCaps.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
+  close() { clearInterval(this.heartbeatTimer); this.socketCredentials.clear(); this.connectionSupported.clear(); this.computerPreviewCaps.clear(); this.connectionHosts.clear(); this.syncStates.clear(); this.reconciledUnknownCalls.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
 }

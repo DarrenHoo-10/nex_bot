@@ -86,11 +86,50 @@ async function enter(options: KeyboardEventInit = {}) {
   return event;
 }
 
+it("keeps the chat mounted across a Core restart and call expiry, but drops it on a privacy change", async () => {
+  vi.useFakeTimers();
+  try {
+    const field = composer();
+    await type("未发送草稿");
+    field.focus();
+    const transcript = container.querySelector(".transcript");
+    let rows = [{ id: "reply", seq: 1, role: "assistant", kind: "message", content: "已保存的回答", task_id: "old", stream_progress: "历史调用详情" }];
+    fixture.api.mockImplementation(async (url: string) => {
+      if (url.startsWith("state?")) return state;
+      if (url.startsWith("agents/messages")) return { sync: state.sync, streaming: [], messages: rows, hasMore: false };
+      return {};
+    });
+    const change = async (next: State["sync"]) => {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+    };
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await change({ ...sync, bootId: "second", revision: 1 });
+    expect(composer()).toBe(field);
+    await settle();
+    expect(container.textContent).toContain("已保存的回答");
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    rows = [{ ...rows[0], stream_progress: "" }];
+    await change({ ...state.sync, privacyEpoch: 2, revision: 2, callRetention: { since: 1, tasks: ["old"] } });
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(container.textContent).toContain("已保存的回答");
+    await settle();
+    expect(composer()).toBe(field);
+    expect(composer().value).toBe("未发送草稿");
+    expect(document.activeElement).toBe(field);
+    expect(container.querySelector(".transcript")).toBe(transcript);
+    expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    await change({ ...sync, bootId: "second", privacyEpoch: 3 });
+    expect(container.textContent).not.toContain("已保存的回答");
+    expect(composer()).not.toBe(field);
+  } finally { vi.useRealTimers(); }
+});
+
 it("opens the shelf, document and verified sources on demand and keeps reading and book revisions separate", async () => {
   const fallback = fixture.api.getMockImplementation()!;
   const chapter = { id: "first", revision: "edition", title: "工程约定", saved: false, unread: false, contributors: ["伙伴"], updatedAt: 10 };
   const book = { id: "A/B", revision: "book", title: "新项目", cover: "tech", scope: "workspace", chapters: [chapter], updatedAt: 10 };
-  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true };
+  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true, remindersAvailable: true };
   const blocks = [
     { id: "heading", kind: "heading", text: "任务范围", sourceIds: [] },
     { id: "text", kind: "paragraph", text: "先看**预览**再`打包`。", sourceIds: ["one"] },
@@ -109,6 +148,9 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   await press('button[aria-label="知识库"]');
   expect(container.querySelector(".contact-sidebar")).toBeNull();
   expect(requests()).toEqual([["memory/library/shelf", undefined], ["memory/library/reading-state", { initialize: "shelf" }]]);
+  expect(container.querySelector(".lib-volume .lib-book-name")?.textContent).toBe("新项目");
+  expect(container.querySelector('.lib-volume .felt-reader[aria-hidden="true"] .plush-body > img')?.getAttribute("src")).toBe("/companions/plush/iris.webp");
+  expect(container.querySelector('.lib-reminders [data-avatar="apricot"]')).not.toBeNull();
   await press(".lib-volume");
   expect(container.querySelector(".lib-manuscript h3")?.textContent).toBe("任务范围");
   expect(container.querySelector(".lib-manuscript table")?.textContent).toContain("静态检查");
@@ -131,6 +173,7 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   await press(".lib-path button");
   await press('[aria-label="我的收藏"]');
   expect(container.querySelector(".lib-result")?.textContent).toContain("工程约定");
+  expect(container.querySelector('.lib-result .felt-reader [data-avatar="iris"]')).not.toBeNull();
   expect(requests().filter(([route]) => route === "memory/library/options" || route === "memory/library")).toHaveLength(0);
 });
 
@@ -144,6 +187,7 @@ it("opens the pending items only on request and keeps all memories accessible wi
   });
   await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
   expect(container.querySelector(".lib-volume")).toBeNull();
+  expect(container.querySelector(".lib-reminders")).toBeNull();
   expect(fixture.api.mock.calls.some(([route]) => route === "memory/library")).toBe(false);
   await act(async () => { container.querySelector<HTMLButtonElement>(".lib-memory-links button:last-child")!.click(); });
   expect(container.querySelector('.library-filters button[aria-pressed="true"]')?.textContent).toBe("待整理");
@@ -218,7 +262,7 @@ it("previews user portraits without changing the account until saved", async () 
   state.userAvatar = { appearance: { kind: "preset", id: "cap" }, animated: false, version: 4 };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "user-avatar" })); });
   const open = async () => {
-    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-avatar")!.click());
     const change = document.querySelector<HTMLButtonElement>('.acct-menu .acct-avatar-btn[aria-label="更换头像"]')!;
     await act(async () => change.click());
     const portraits = [...container.querySelectorAll(".user-avatar-picker [data-user-preset]")];
@@ -263,6 +307,98 @@ function mockPhoneWidth() {
   return originalMatchMedia;
 }
 
+it("restores the phone directory and its dock after opening a Bot or a search hit", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fallback = fixture.api.getMockImplementation()!;
+  const hit = { id: "m1", botId: "agent", botName: "Fixture", createdAt: 123, snippet: "导航" };
+  fixture.api.mockImplementation(async (route: string, ...args: unknown[]) => {
+    if (route.startsWith("agents/search?")) return { sync, results: [hit], nextBefore: null };
+    return fallback(route, ...args);
+  });
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-search" })); });
+    const tabs = container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    for (const withQuery of [false, true]) {
+      await press(".contact-sidebar .phone-dir-search-btn");
+      const input = container.querySelector<HTMLInputElement>(".contact-sidebar .phone-inline-search input")!;
+      if (withQuery) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "导航");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+        await press('.conversation-search-results [role="option"]');
+      } else {
+        await press('.contact-item[data-agent="agent"]');
+      }
+      expect(tabs.hidden).toBe(true);
+      await press('button[aria-label="返回助手列表"]');
+      expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+      expect(container.querySelector(".phone-inline-search")).toBeNull();
+      expect(tabs.hidden).toBe(false);
+      expect(tabs.querySelector('.workspace-bottom-dock [data-tab="agent"]')).toBeTruthy();
+    }
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("keeps the phone assistant picker non-modal and closes it before Android leaves the chat", async () => {
+  HTMLElement.prototype.showPopover ??= function () {};
+  HTMLElement.prototype.hidePopover ??= function () {};
+  const originalMatchMedia = mockPhoneWidth();
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const trigger = ".assistant-switch-trigger";
+  const menu = () => container.querySelector<HTMLElement>("main > header [popover]");
+  const title = () => container.querySelector(`${trigger} strong`)?.textContent;
+  try {
+    fixture.desktop = { platform: "android", minimize: vi.fn() };
+    state = { ...state, bots: [...state.bots, ...Array.from({ length: 6 }, (_, i) => ({ id: `bot${i}`, name: `助手${i}` }))] };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-assistants" })); });
+    await press('.contact-item[data-agent="agent"]');
+    await press(trigger);
+    expect(container.querySelector("dialog[open]")).toBeNull();
+    expect(container.querySelector(trigger)?.getAttribute("aria-expanded")).toBe("true");
+    expect(menu()?.querySelector('[aria-current="true"]')?.textContent).toBe("Fixture");
+    expect(menu()?.textContent).not.toContain("切换到 Agent");
+    const input = menu()!.querySelector("input")!;
+    await act(async () => {
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(menu()!.querySelector('[role="menuitemradio"]'));
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })); });
+    expect(menu()).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "助手5");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(menu()?.textContent).toContain("助手5");
+    expect(menu()?.textContent).not.toContain("助手4");
+    expect(title()).toBe("Fixture");
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeNull();
+    await press(trigger);
+    expect(menu()?.textContent).toContain("助手4");
+    const other = [...menu()!.querySelectorAll("button")].find(row => row.textContent === "助手5")!;
+    await act(async () => { other.click(); });
+    expect(title()).toBe("助手5");
+    expect(menu()).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
+    await press(trigger);
+    await press(trigger);
+    expect(menu()).toBeNull();
+    await press(trigger);
+    await press('button[aria-label="返回助手列表"]');
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
 it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
   const originalMatchMedia = mockPhoneWidth();
   try {
@@ -275,10 +411,13 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
     expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
     await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".me-sheet")).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".me-page")).toBeNull();
     expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-sheet .me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
+    expect(container.querySelector(".me-sheet")).toBeNull();
     expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
@@ -296,8 +435,30 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
 
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(false);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("opens only the bottom sheet when tapping the mobile avatar and closes it on Android back", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const minimize = vi.fn();
+  try {
+    fixture.desktop = { platform: "android", minimize };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-me-sheet" })); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
+    expect(container.querySelector(".me-sheet")).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".me-page")).toBeNull();
+
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(container.querySelector(".me-sheet")).toBeNull();
+    expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
+    expect(minimize).not.toHaveBeenCalled();
   } finally {
     window.matchMedia = originalMatchMedia;
   }
@@ -890,6 +1051,26 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     await act(async () => { for (let i = 0; i < 50 && !finish; i += 1) await new Promise((resolve) => setTimeout(resolve, 10)); finish({ id: "file-1", botId: "agent", name: "截图.png", size: 4, mime: "image/png" }); await new Promise((resolve) => setTimeout(resolve, 20)); });
     expect(container.querySelector(".attachment-image-draft.is-uploading")).toBeNull();
     expect(container.querySelector<HTMLImageElement>(".attachment-image-draft img.attachment-thumb-tile")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+  });
+
+  it("attaches pasted non-image files", async () => {
+    fixture.api.mockImplementation(async (route: string, body?: { name?: string }) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+      if (route === "attachments") return { id: "file-pdf", botId: "agent", name: body?.name, size: 4, mime: "application/pdf" };
+      return {};
+    });
+    const pdf = new File([Uint8Array.from([0x25, 0x50, 0x44, 0x46])], "report.pdf", { type: "application/pdf" });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: { items: [{ kind: "file", type: "application/pdf", getAsFile: () => pdf }], files: [pdf] },
+    });
+    await act(async () => { composer().dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(fixture.api).toHaveBeenCalledWith("attachments", expect.objectContaining({ botId: "agent", name: "report.pdf" }), expect.any(AbortSignal));
+    expect(container.querySelector(".attachment-file-draft")?.textContent).toContain("report.pdf");
+    expect(container.querySelector(".attachment-image-draft")).toBeNull();
   });
 });
 
@@ -2191,6 +2372,19 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);
 
+    const directory = container.querySelector(".contact-sidebar .agent-session-groups");
+    for (const next of [
+      { ...sync, bootId: "restarted" },
+      { ...sync, bootId: "restarted", privacyEpoch: 2, callRetention: { since: 1, tasks: ["historic"] } },
+    ]) {
+      state = { ...state, sync: next };
+      await act(async () => { sources.at(-1)!.emit("change", next); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 240)); });
+      expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBe(directory);
+      expect(directoryReads()).toBe(1);
+    }
+
     // Settings from the account row keeps the NexAgent session list beside it and returns cleanly to NexAgent.
     await openSettingsFromAccount();
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
@@ -2560,4 +2754,68 @@ it("hides composer companions via right-click menu with undo and syncs with Gene
   const accountNav = [...container.querySelectorAll<HTMLButtonElement>(".preferences-nav button")].find((el) => el.textContent === "账号与登录设备")!;
   await act(async () => { accountNav.click(); });
   expect(container.querySelector(".preferences-section-heading .preferences-status")?.textContent).toBe("2 / 10");
+});
+
+it("annotates selected bot message text, queues a composer notes chip, sends serialized notes, and renders sent notes pill", async () => {
+  const rows: Array<Record<string, unknown>> = [
+    { id: "m-reply", seq: 1, role: "assistant", kind: "message", content: "这是一段包含重点内容的回复", created_at: 1000 },
+  ];
+  const sentInputs: Array<Record<string, unknown>> = [];
+  fixture.api.mockImplementation(async (route: string, body?: unknown) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages: rows, streaming: [], hasMore: false };
+    if (route === "agents/input" && body && typeof body === "object") {
+      const payload = body as Record<string, unknown>;
+      sentInputs.push(payload);
+      rows.push({ id: "m-user", seq: 2, role: "user", kind: "message", content: String(payload.text ?? ""), created_at: 2000 });
+      return {};
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "bot-inline-annotations" })); });
+
+  const paragraph = container.querySelector('[data-message-id="m-reply"] .markdown p')!;
+  expect(paragraph).not.toBeNull();
+  const selection = window.getSelection()!;
+  try {
+    await act(async () => {
+      const range = document.createRange();
+      range.setStart(paragraph.firstChild!, 6);
+      range.setEnd(paragraph.firstChild!, 10);
+      range.getBoundingClientRect = () => new DOMRect(40, 80, 60, 18);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      paragraph.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    const menu = container.querySelector<HTMLElement>(".na-note-editor")!;
+    expect(menu).not.toBeNull();
+    expect(menu.textContent).toContain("添加注释");
+    expect(menu.textContent).not.toContain("引用");
+
+    const addBtn = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("添加注释"))!;
+    await act(async () => { addBtn.click(); });
+    const noteInput = container.querySelector<HTMLInputElement>(".na-note-input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(noteInput, "展开解释一下");
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { container.querySelector<HTMLButtonElement>(".na-save-note")!.click(); });
+
+    expect(container.querySelector(".na-notes-chip")?.textContent).toContain("1 条注释");
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".composer")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(sentInputs).toHaveLength(1);
+    expect(sentInputs[0]?.text).toBe("引用「重点内容」\n注释：展开解释一下");
+    expect(container.querySelector(".na-notes-chip")).toBeNull();
+
+    const sentPill = container.querySelector<HTMLButtonElement>('[data-message-id="m-user"] .na-sent-notes-pill')!;
+    expect(sentPill).not.toBeNull();
+    expect(sentPill.textContent).toContain("1 条注释");
+    await act(async () => { sentPill.click(); });
+    expect(container.querySelector(".na-sent-notes-popover")?.textContent).toContain("重点内容");
+    expect(container.querySelector(".na-sent-notes-popover")?.textContent).toContain("展开解释一下");
+  } finally {
+    selection.removeAllRanges();
+  }
 });

@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { createPortal } from "react-dom";
 import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
@@ -283,6 +283,7 @@ const SessionRow = memo(function SessionRow({
   const subline = !child && depth === 0
     ? (context && cleanSummary ? `${context} · ${cleanSummary}` : context || cleanSummary)
     : cleanSummary;
+  const hasBottomLine = !child && Boolean(subline || statusChip || attentionTag || hasChildren);
   return <>
     <div className={rowClass} data-session-key={sessionKey} data-level={depth}
       data-parent={hasChildren ? "1" : undefined} data-end={!guides?.length && (!hasChildren || !isOpen) ? "1" : undefined}
@@ -338,14 +339,12 @@ const SessionRow = memo(function SessionRow({
               {titleNode}
               {accountBadge}
               {timeText ? <time className="na-row-time">{timeText}</time> : null}
-              {!subline ? statusChip : null}
-              {!subline ? attentionTag : null}
             </span>
-            {subline ? (
+            {hasBottomLine ? (
               <span className="na-row-bottom">
-                <span className="na-row-sub">{subline}</span>
-                {statusChip}
                 {attentionTag}
+                {statusChip}
+                {subline ? <span className="na-row-sub">{subline}</span> : null}
               </span>
             ) : null}
           </span>
@@ -371,6 +370,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const narrow = usePhoneWidth();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
+  /** Parent sessions with children the user explicitly opened. Child branches start closed. */
+  const [openedChildren,setOpenedChildren]=useState<Set<CliSessionKey>>(()=>new Set());
   /** projects whose earlier history is expanded; collapsed by default */
   const [earlier,setEarlier]=useState<Set<string>>(()=>new Set());
   /** lead sessions whose historical collaboration workers are expanded */
@@ -389,11 +390,12 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const [recentRootLimit,setRecentRootLimit]=useState(RECENT_ROOT_PAGE_SIZE);
   const moreSentinelRef=useRef<HTMLDivElement>(null);
   const pendingScrollKeyRef=useRef<CliSessionKey|null>(null);
-  const prevSelectedKeyRef=useRef<CliSessionKey|null|undefined>(undefined);
+  const prevSelectedKeyRef=useRef<CliSessionKey|null>(selectedKey);
   if (prevSelectedKeyRef.current !== selectedKey) {
     prevSelectedKeyRef.current = selectedKey;
-    pendingScrollKeyRef.current = selectedKey ?? null;
+    pendingScrollKeyRef.current = narrow ? null : (selectedKey ?? null);
   }
+  if (narrow) pendingScrollKeyRef.current = null;
   const [deviceFilter,setDeviceFilter]=useState<string|null>(null);
   const deviceStripRef=useRef<HTMLDivElement>(null);
   const stripDragRef=useRef<{startX:number;startLeft:number;moved:boolean}|null>(null);
@@ -506,7 +508,14 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return Boolean(meta(s.key)?.archived);
   },[review,meta,deviceOf]);
   const ownRow=(key:CliSessionKey)=>{const own=meta(key);return own&&"id" in own&&own.id?own as WorkbenchMeta:undefined};
-  function toggle(id:string){setClosed(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
+  function toggle(id:string){
+    const childKey=id as CliSessionKey;
+    if(childParentKeys.has(childKey)){
+      setOpenedChildren(previous=>{const next=new Set(previous);if(next.has(childKey))next.delete(childKey);else next.add(childKey);return next});
+      return;
+    }
+    setClosed(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next});
+  }
   function toggleEarlier(id:string){setEarlier(previous=>{const next=new Set(previous);if(next.has(id))next.delete(id);else next.add(id);return next})}
   function toggleTeamHistory(leadKey:CliSessionKey){setTeamHistoryOpen(previous=>{const next=new Set(previous);if(next.has(leadKey))next.delete(leadKey);else next.add(leadKey);return next})}
   const query=searchText.trim();
@@ -556,6 +565,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const title=label(row)+"（fork）";
     const known=new Set(groups.flatMap(group=>group.agents.flatMap(agent=>agent.sessions.map(session=>session.key))));
     setForking({parent:row,title,known});
+    setOpenedChildren(current=>{const next=new Set(current);next.add(row.key);return next});
     setClosed(current=>{const next=new Set(current);next.delete(row.key);return next});
     onSelect(row.key);
     try {
@@ -673,7 +683,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           dragProject:orderCtx.projectKey,
           dragParent:parent,
         })}
-        {has&&(filter||!closed.has(s.key))&&depth<24?<div className="na-branch">
+        {has&&(filter||isChildBranchOpen(s.key))&&depth<24?<div className="na-branch">
           {creatingChild && <div className="na-node"><div className="cli-row" data-level={placeholderDepth} data-end={!kids.length && !rails.length ? "1" : undefined} role="status" aria-label="正在创建分支"
             style={{ "--tree-indent": String(treeIndent(placeholderDepth, narrow)) + "px" } as CSSProperties}>
             {placeholderGuides.map(level =>
@@ -819,7 +829,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         ? [counts.waiting && `${counts.waiting} 项待处理`, teamPaused ? "协作已暂停" : counts.working && `${counts.working} 个 Agent 工作中`].filter(Boolean).join(" · ")
         : undefined;
       const summary = waiting || view?.phase === "error" ? detail : progress || detail;
-      const isOpen = filter || !closed.has(s.key);
+      const isOpen = filter || isChildBranchOpen(s.key);
       const childCount = options?.childCount ?? 0;
       const childStatus = status || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
       const devAccounts = deviceById.get(s.deviceId)?.accounts;
@@ -976,25 +986,33 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     ()=>treeParents(allListedSessions,parentOf),
     [allListedSessions,parentOf],
   );
-  const childWaitingKeys=useMemo(()=>{
-    const out=new Set<CliSessionKey>();
-    for(const s of allListedSessions){
-      const asked=pending?.get(s.key)||0;
-      const shown=askedSession(s,asked);
-      const binding=workerBinding(s.key);
-      const view=attention?.byKey.get(s.key);
-      const activeRun=teams?.activeRunByLead.get(s.key);
-      const leadWaiting=Boolean(activeRun && isRunLive(activeRun.status) && activeWorkingWorkers(activeRun,listedByKey,pending).waiting > 0);
-      const needs=asked>0 || sessionTone(shown)==="waiting" || (binding?.isActiveRun && binding.worker.status==="waiting") || Boolean(view?.counted) || leadWaiting;
-      if(!needs)continue;
-      const seen=new Set<CliSessionKey>([s.key]);
-      for(let p=allParents.get(s.key);p&&!seen.has(p);p=allParents.get(p)){
+  const childParentKeys=useMemo(()=>new Set([...allParents.values()].filter((key):key is CliSessionKey=>Boolean(key))),[allParents]);
+  const isChildBranchOpen=useCallback((key:CliSessionKey)=>{
+    if(childParentKeys.has(key)||openedChildren.has(key))return openedChildren.has(key);
+    return !closed.has(key);
+  },[childParentKeys,openedChildren,closed]);
+  const { childWaitingKeys, branchWaitingKeys } = useMemo(() => {
+    const childWaiting = new Set<CliSessionKey>();
+    const branchWaiting = new Set<CliSessionKey>();
+    for (const s of allListedSessions) {
+      const asked = pending?.get(s.key) || 0;
+      const shown = askedSession(s, asked);
+      const binding = workerBinding(s.key);
+      const view = attention?.byKey.get(s.key);
+      const activeRun = teams?.activeRunByLead.get(s.key);
+      const leadWaiting = Boolean(activeRun && isRunLive(activeRun.status) && activeWorkingWorkers(activeRun, listedByKey, pending).waiting > 0);
+      const needs = asked > 0 || sessionTone(shown) === "waiting" || (binding?.isActiveRun && binding.worker.status === "waiting") || Boolean(view?.counted) || leadWaiting;
+      if (!needs) continue;
+      branchWaiting.add(s.key);
+      const seen = new Set<CliSessionKey>([s.key]);
+      for (let p = allParents.get(s.key); p && !seen.has(p); p = allParents.get(p)) {
         seen.add(p);
-        out.add(p);
+        childWaiting.add(p);
+        branchWaiting.add(p);
       }
     }
-    return out;
-  },[allListedSessions,allParents,pending,workerBinding,attention,teams,listedByKey]);
+    return { childWaitingKeys: childWaiting, branchWaitingKeys: branchWaiting };
+  }, [allListedSessions, allParents, pending, workerBinding, attention, teams, listedByKey]);
   const filterPills=useMemo(()=>(searchOpen && !archived && attention ? ATTENTION_FILTERS
     .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
     .filter(item => item.count || item.id === activeFilter?.id) : []),[searchOpen,archived,attention,allListedSessions,activeFilter?.id]);
@@ -1056,23 +1074,25 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       allListedSessions,
       flat,
       parentOf,
-      key=>!filter&&closed.has(key),
+      key=>!filter&&!isChildBranchOpen(key),
       siblings=>orderRecentChildren(siblings,pendingOrders),
     );
-  },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed,pendingOrders]);
+  },[byTime,emptyMessage,allListedSessions,flat,parentOf,filter,closed,pendingOrders,isChildBranchOpen]);
   const splitOutline=useMemo(()=>{
     if(!outline||filter||archived)return null;
-    const pinned:typeof outline=[], rest:typeof outline=[];
-    let pinnedRoots=0, restRoots=0;
+    const pinnedBranches: Array<{ root: CliSessionView; waiting: boolean; entries: typeof outline }> = [];
+    const unread:typeof outline=[], rest:typeof outline=[];
+    let unreadRoots=0, restRoots=0;
     const isLive=(s:CliSessionView)=>{
       if(attention?.byKey.get(s.key)?.counted || workerLiveNow(s,workerBinding(s.key)))return true;
       const activeRun=teams?.activeRunByLead.get(s.key);
       if(activeRun && isRunLive(activeRun.status)){
         const counts=activeWorkingWorkers(activeRun,listedByKey,pending);
-        if(counts.working>0 || counts.waiting>0 || activeRun.status==="paused")return true;
+        if(counts.working>0 || counts.waiting>0)return true;
       }
       return false;
     };
+    const isUnread=(s:CliSessionView)=>isUnreadResult(attention?.byKey.get(s.key)?.phase);
     const byParent=new Map<CliSessionKey,CliSessionView[]>();
     for(const session of allListedSessions){
       const parent=allParents.get(session.key);
@@ -1081,7 +1101,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       if(kids)kids.push(session);
       else byParent.set(parent,[session]);
     }
-    const hasLiveDescendant=(rootKey:CliSessionKey)=>{
+    const hasDescendant=(rootKey:CliSessionKey,predicate:(s:CliSessionView)=>boolean)=>{
       const stack=[rootKey];
       const seen=new Set<CliSessionKey>();
       while(stack.length){
@@ -1091,7 +1111,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         const kids=byParent.get(key);
         if(!kids)continue;
         for(const kid of kids){
-          if(isLive(kid))return true;
+          if(predicate(kid))return true;
           stack.push(kid.key);
         }
       }
@@ -1101,13 +1121,28 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       let end=i+1;
       while(end<outline.length&&outline[end]!.depth>0)end++;
       const branch=outline.slice(i,end);
-      if(branch.some(entry=>isLive(entry.session))||hasLiveDescendant(branch[0]!.session.key)){pinned.push(...branch);pinnedRoots++}
-      else{rest.push(...branch);restRoots++}
+      const root=branch[0]!.session;
+      if(branch.some(entry=>isLive(entry.session))||hasDescendant(root.key,isLive)){
+        pinnedBranches.push({ root, waiting: branchWaitingKeys.has(root.key), entries: branch });
+      } else if(branch.some(entry=>isUnread(entry.session))||hasDescendant(root.key,isUnread)){
+        unread.push(...branch);
+        unreadRoots++;
+      } else {
+        rest.push(...branch);
+        restRoots++;
+      }
       i=end;
     }
-    return pinnedRoots>0?{pinned,rest,pinnedRoots,restRoots}:null;
-  },[outline,filter,archived,allListedSessions,allParents,attention,workerLiveNow,workerBinding,teams,listedByKey,pending]);
-  sectionSigRef.current = `${byTime ? (splitOutline ? `split:${splitOutline.pinnedRoots}:${splitOutline.restRoots}` : "flat") : "dir"}:${Number(showDeviceBar)}:${Number(searchOpen)}:${filterPills.length}`;
+    if(pinnedBranches.length>1){
+      pinnedBranches.sort((a,b)=>
+        Number(b.waiting)-Number(a.waiting) || compareFixedSessionOrder(a.root,b.root,pendingOrders),
+      );
+    }
+    const pinned=pinnedBranches.flatMap(branch=>branch.entries);
+    const pinnedRoots=pinnedBranches.length;
+    return pinnedRoots>0||unreadRoots>0?{pinned,unread,rest,pinnedRoots,unreadRoots,restRoots}:null;
+  },[outline,filter,archived,allListedSessions,allParents,attention,workerLiveNow,workerBinding,teams,listedByKey,pending,branchWaitingKeys,pendingOrders]);
+  sectionSigRef.current = `${byTime ? (splitOutline ? `split:${splitOutline.pinnedRoots}:${splitOutline.unreadRoots}:${splitOutline.restRoots}` : "flat") : "dir"}:${Number(showDeviceBar)}:${Number(searchOpen)}:${filterPills.length}`;
   // Keep latest session lookup & callbacks fresh for memoized SessionRow handlers.
   const allSessionsByKey = useMemo(() => new Map(allListedSessions.map(s => [s.key, s] as const)), [allListedSessions]);
   sessionsByKeyRef.current = allSessionsByKey;
@@ -1116,11 +1151,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     toggle, edit, saveName, label, menu, setMenu, setProjectMenu, setEditing, setError,
     setSessionDrag, setSessionDrop, saving,
   };
-  const selectedKeyRef = useRef(selectedKey);
-  selectedKeyRef.current = selectedKey;
   useEffect(() => {
     setRecentRootLimit(RECENT_ROOT_PAGE_SIZE);
-    if (selectedKeyRef.current) pendingScrollKeyRef.current = selectedKeyRef.current;
   }, [byTime, activeDeviceId, archived, filter]);
 
   const outlineKeySet = useMemo(() => new Set(outline?.map(entry => entry.session.key) ?? []), [outline]);
@@ -1142,12 +1174,15 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const protectedOutlineKeys = useMemo(() => {
     if (!byTime || filter || !outline?.length) return [] as CliSessionKey[];
     const out: CliSessionKey[] = [];
-    for (const raw of [pendingScrollKeyRef.current, selectedKey, editing?.key, menu?.row.key]) {
+    const candidates = narrow
+      ? [editing?.key, menu?.row.key]
+      : [pendingScrollKeyRef.current, selectedKey, editing?.key, menu?.row.key];
+    for (const raw of candidates) {
       const resolved = resolveVisibleAnchor(raw);
       if (resolved && !out.includes(resolved)) out.push(resolved);
     }
     return out;
-  }, [byTime, filter, outline, selectedKey, editing?.key, menu?.row.key, resolveVisibleAnchor]);
+  }, [narrow, byTime, filter, outline, selectedKey, editing?.key, menu?.row.key, resolveVisibleAnchor]);
 
   const recentPagination = useMemo(() => {
     if (!byTime || !outline) return null;
@@ -1186,9 +1221,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return () => observer.disconnect();
   }, [active, byTime, filter, remainingRecentRoots, effectiveRecentLimit]);
 
-  // One-shot scroll-into-view when an external selection / keyboard step mounts its target or ancestor.
+  // One-shot scroll-into-view when an external selection / keyboard step mounts its target or ancestor on desktop.
   useEffect(() => {
-    if (!active) return;
+    if (!active || narrow) return;
     const pendingTarget = pendingScrollKeyRef.current;
     if (!pendingTarget) return;
     const anchor = byTime ? resolveVisibleAnchor(pendingTarget) : pendingTarget;
@@ -1203,7 +1238,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         break;
       }
     }
-  }, [active, byTime, selectedKey, effectiveRecentLimit, outline, resolveVisibleAnchor]);
+  }, [active, narrow, byTime, selectedKey, effectiveRecentLimit, outline, resolveVisibleAnchor]);
 
   // Pure data-driven keyboard order (full un-truncated outline in Recent mode, actual folded tree in Directory mode).
   const visibleOrder = useMemo<CliSessionKey[]>(() => {
@@ -1212,7 +1247,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const add = (key: CliSessionKey) => { if (!seen.has(key)) seen.add(key); };
     if (byTime) {
       if (!outline) return [];
-      const source = splitOutline ? [...splitOutline.pinned, ...splitOutline.rest] : outline;
+      const source = splitOutline ? [...splitOutline.pinned, ...splitOutline.unread, ...splitOutline.rest] : outline;
       for (const entry of source) add(entry.session.key);
       return [...seen];
     }
@@ -1256,7 +1291,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           const visit = (s: CliSessionView) => {
             add(s.key);
             const has = (childCounts.get(s.key) ?? 0) > 0;
-            if (has && (filter || !closed.has(s.key)) && depth < 24) {
+            if (has && (filter || isChildBranchOpen(s.key)) && depth < 24) {
               walk(s.key, depth + 1, new Set([...ancestors, s.key]));
             }
           };
@@ -1310,7 +1345,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
           {row(session, totalChildren > 0, depth === 0 ? sessionContext(session) : undefined, { childCount: totalChildren, depth, guides, historyStyle })}
         </div>,
       );
-      if (creatingChild && (filter || !closed.has(session.key))) {
+      if (creatingChild && (filter || isChildBranchOpen(session.key))) {
         const placeholderDepth = depth + 1;
         const placeholderGuides = childCount > 0 && placeholderDepth <= 4 ? [...guides, placeholderDepth] : guides;
         out.push(
@@ -1426,10 +1461,16 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{outline && recentPagination ? (() => {
       const flatNodes: ReactNode[] = [];
       if (splitOutline) {
-        flatNodes.push(<div key="__sec:live" className="na-section-label">进行中 · {splitOutline.pinnedRoots}</div>);
-        flatNodes.push(...renderOutlineNodes(splitOutline.pinned));
+        if (splitOutline.pinnedRoots > 0) {
+          flatNodes.push(<div key="__sec:live" className="na-section-label">进行中 · {splitOutline.pinnedRoots}</div>);
+          flatNodes.push(...renderOutlineNodes(splitOutline.pinned));
+        }
+        if (splitOutline.unreadRoots > 0) {
+          flatNodes.push(<div key="__sec:unread" className="na-section-label">未读 · {splitOutline.unreadRoots}</div>);
+          flatNodes.push(...renderOutlineNodes(splitOutline.unread));
+        }
         if (splitOutline.restRoots > 0) {
-          flatNodes.push(<div key="__sec:recent" className="na-section-label">最近 · {splitOutline.restRoots}</div>);
+          flatNodes.push(<div key="__sec:recent" className="na-section-label">已读 · {splitOutline.restRoots}</div>);
           flatNodes.push(...renderOutlineNodes(recentPagination.restItems));
         }
       } else {

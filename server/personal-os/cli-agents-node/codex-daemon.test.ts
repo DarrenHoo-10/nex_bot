@@ -380,6 +380,24 @@ describe("sending through the daemon", () => {
     open.push(daemons);
     await expect(daemons.send(HOME, THREAD, "x")).rejects.toMatchObject({ code: "stopped" });
   });
+
+  it("reports turn completion notifications with normalized reasons", async () => {
+    const completed: Array<{ ref: string; reason: string; endedAt: number }> = [];
+    const { daemons, server } = track(setup(undefined, {
+      now: () => 12_345,
+      onTurnCompleted: (ref, reason, endedAt) => completed.push({ ref, reason, endedAt }),
+    }));
+    await daemons.refresh(HOME);
+    server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "turn-1", status: "completed" } } });
+    server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "turn-2", status: "interrupted" } } });
+    server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "turn-3", status: "failed" } } });
+    await tick();
+    expect(completed).toEqual([
+      { ref: `codex:${THREAD}`, reason: "end", endedAt: 12_345 },
+      { ref: `codex:${THREAD}`, reason: "interrupted", endedAt: 12_345 },
+      { ref: `codex:${THREAD}`, reason: "error", endedAt: 12_345 },
+    ]);
+  });
 });
 
 describe("native compaction on the connected daemon", () => {
@@ -658,6 +676,7 @@ describe("approvals", () => {
     server.push({ id: "p2", method: "item/permissions/requestApproval", params: { threadId: THREAD, turnId: "t", itemId: "j", cwd: "/work", permissions } });
     const [first, second] = requests(emitted);
     expect(first.tool).toBe("permissions");
+    expect(JSON.parse(first.detail!)).toEqual({ scope: "turn", permissions, cwd: "/work", reason: "net" });
     expect(second.summary).toBe("/work");
     daemons.answer({ id: first.id, decision: "allow" });
     expect(server.received.at(-1)).toEqual({ id: "p1", result: { permissions, scope: "turn" } });

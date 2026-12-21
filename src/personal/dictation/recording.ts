@@ -61,6 +61,11 @@ function startupError(error: unknown) {
 const audioStartupTimeout = 8_000;
 const connectTimeout = 15_000;
 const maxQueuedBytes = DICTATION_SAMPLE_RATE * 2 * (connectTimeout / 1000);
+const maxConnectionAttempts = 3;
+const retryConnectionDelays = [150, 450];
+/** Tracks Android bridge ensureMicrophone instances that already confirmed RECORD_AUDIO so
+ * subsequent presses call getUserMedia synchronously inside the original touch gesture. */
+const grantedMicBridges = new WeakSet<object>();
 
 export class DictationRecording {
   private readonly pressedAt = performance.now();
@@ -81,6 +86,9 @@ export class DictationRecording {
   private flushed = false;
   private stopRequested = false;
   private stopSent = false;
+  private connectionAttempts = 0;
+  private connectionDeadline = 0;
+  private retryConnection?: ReturnType<typeof setTimeout>;
   private closed = false;
 
   constructor(private readonly events: Callbacks, private readonly audioCache: DictationAudioCache) {}
@@ -102,15 +110,33 @@ export class DictationRecording {
       }, audioStartupTimeout);
       this.permissionPending = true;
       const bridge = dictationBridge();
+      const ensureMic = bridge?.platform === "android" ? bridge.ensureMicrophone : undefined;
       const requestMedia = async () => {
-        if (bridge?.platform === "android" && bridge.ensureMicrophone) {
-          const permission = await bridge.ensureMicrophone();
+        if (ensureMic && !grantedMicBridges.has(ensureMic)) {
+          const permission = await ensureMic();
           if (this.closed) return undefined;
           if (permission === "settings") throw new Error("请在系统设置中允许 NexBot 使用麦克风");
           if (permission !== "granted" && permission !== true) throw new Error("请允许使用麦克风");
+          grantedMicBridges.add(ensureMic);
           this.permissionPending = false;
         }
-        return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+        try {
+          return await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+        } catch (err) {
+          if (ensureMic && grantedMicBridges.has(ensureMic) && err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+            grantedMicBridges.delete(ensureMic);
+            if (this.closed) return undefined;
+            this.permissionPending = true;
+            const permission = await ensureMic();
+            if (this.closed) return undefined;
+            if (permission === "settings") throw new Error("请在系统设置中允许 NexBot 使用麦克风");
+            if (permission !== "granted" && permission !== true) throw new Error("请允许使用麦克风");
+            grantedMicBridges.add(ensureMic);
+            this.permissionPending = false;
+            return await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+          }
+          throw err;
+        }
       };
       const microphone = requestMedia().then(stream => {
         this.permissionPending = false;
@@ -164,12 +190,28 @@ export class DictationRecording {
   }
 
   private connect() {
-    this.timer = setTimeout(() => this.finish("", "语音识别连接超时"), connectTimeout);
-    const socket = openSocket();
+    if (this.closed) return;
+    if (!this.connectionDeadline) this.connectionDeadline = performance.now() + connectTimeout;
+    const remaining = this.connectionDeadline - performance.now();
+    if (remaining <= 0 || this.connectionAttempts >= maxConnectionAttempts) {
+      this.finish("", remaining <= 0 ? "语音识别连接超时" : dictationErrors.failed);
+      return;
+    }
+    this.connectionAttempts++;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.finish("", "语音识别连接超时"), remaining);
+    let socket: SocketLike;
+    try {
+      socket = openSocket();
+    } catch {
+      this.retryConnectionAfterFailure(undefined);
+      return;
+    }
     this.socket = socket;
-    socket.onopen = () => this.startRecognition();
+    const current = () => !this.closed && this.socket === socket;
+    socket.onopen = () => { if (current()) this.startRecognition(); };
     socket.onmessage = ({ data }) => {
-      if (this.closed) return;
+      if (!current()) return;
       const event = typeof data === "string" ? parseDictationEvent(data) : undefined;
       if (!event) return this.finish("", dictationErrors.invalid);
       if (event.type === "error") return this.finish("", dictationErrors[event.code]);
@@ -189,8 +231,40 @@ export class DictationRecording {
         this.events.preview?.(event.text);
       }
     };
-    socket.onerror = () => this.finish("", dictationErrors.failed);
-    socket.onclose = ({ code }) => this.finish("", code === 4401 ? dictationErrors.unauthorized : dictationErrors.failed);
+    socket.onerror = () => { if (current()) this.retryConnectionAfterFailure(socket); };
+    socket.onclose = ({ code }) => {
+      if (!current()) return;
+      if (code === 4401) this.finish("", dictationErrors.unauthorized);
+      else this.retryConnectionAfterFailure(socket);
+    };
+  }
+
+  private retryConnectionAfterFailure(socket: SocketLike | undefined) {
+    if (this.closed) return;
+    if (socket && this.socket !== socket) return;
+    const wasReady = this.ready;
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+      try { socket.close(); } catch { /* already closed */ }
+    }
+    this.socket = undefined;
+    if (wasReady || this.stopRequested && this.connectionAttempts >= maxConnectionAttempts) {
+      this.finish("", dictationErrors.failed);
+      return;
+    }
+    // A new WebSocket needs its own protocol start frame. Audio packets stay
+    // queued and will be sent after the replacement socket reports ready.
+    this.startSent = false;
+    const delay = retryConnectionDelays[this.connectionAttempts - 1];
+    if (delay === undefined || this.connectionDeadline - performance.now() <= delay) {
+      this.finish("", dictationErrors.failed);
+      return;
+    }
+    clearTimeout(this.timer);
+    this.retryConnection = setTimeout(() => {
+      this.retryConnection = undefined;
+      this.connect();
+    }, delay);
   }
 
   private startRecognition() {
@@ -228,7 +302,7 @@ export class DictationRecording {
     try { this.node.port.postMessage("stop"); }
     catch { this.finish("", "麦克风录音中断，请重试"); return; }
     // A stuck audio render thread or a stalled transport must also release the microphone.
-    if (this.ready) this.waitForFinal();
+    if (this.ready || !this.timer) this.waitForFinal();
   }
 
   private waitForFinal() {
@@ -274,6 +348,7 @@ export class DictationRecording {
     clearTimeout(this.audioDeadline);
     clearTimeout(this.timer);
     clearTimeout(this.retryWrite);
+    clearTimeout(this.retryConnection);
     this.packets.length = 0;
     this.releaseAudio();
     if (this.socket) {

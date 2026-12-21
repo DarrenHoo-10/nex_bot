@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
-import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import type { CliDeviceView, CliSeenSource, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { desktop, getSessionAuthVersion, reportSuspectedAuthFailure } from "../api";
 import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, markSeen, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
@@ -11,17 +12,32 @@ import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from ".
 
 const BACKGROUND_GRACE_MS = 120_000;
 
+export function autoSeenSource(): CliSeenSource {
+  if (desktop?.platform === "android") return "mobile";
+  if (typeof navigator !== "undefined") {
+    const ua = navigator.userAgent ?? "";
+    const platform = navigator.platform ?? "";
+    if (/Android|iPhone|iPad|iPod/i.test(ua) || ((navigator.maxTouchPoints ?? 0) > 1 && /Mac/i.test(platform || ua))) {
+      return "mobile";
+    }
+  }
+  return "desktop-auto";
+}
+
 /** Main and floating windows acknowledge the same turn only while it is visible and focused. */
 export function useSeen(view: CliAttentionView | undefined) {
   const seen = useRef(new Set<string>());
-  const key = view?.key, since = view?.since, phase = view?.phase, pendingResult = view?.pendingResult;
+  const key = view?.key, since = view?.since, phase = view?.phase;
+  const pendingResult = view?.pendingResult, mobilePendingResult = view?.mobilePendingResult;
   useEffect(() => {
-    if (!key || since === undefined || (!pendingResult && !isUnreadResult(phase) && phase !== "error")) return;
-    const result = JSON.stringify([key, since]);
+    const source = autoSeenSource();
+    const pending = Boolean(pendingResult || (source === "mobile" && mobilePendingResult));
+    if (!key || since === undefined || (!pending && !isUnreadResult(phase) && phase !== "error")) return;
+    const result = JSON.stringify([key, since, source]);
     const read = () => {
       if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
       seen.current.add(result);
-      void markSeen({ key }).catch(() => { seen.current.delete(result); });
+      void markSeen({ key, source }).catch(() => { seen.current.delete(result); });
     };
     read();
     window.addEventListener("focus", read);
@@ -30,7 +46,7 @@ export function useSeen(view: CliAttentionView | undefined) {
       window.removeEventListener("focus", read);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [key, since, phase, pendingResult]);
+  }, [key, since, phase, pendingResult, mobilePendingResult]);
 }
 
 /** One directory per authenticated workspace. Only the visible pane watches a device transcript. */
@@ -238,11 +254,21 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
 
   useEffect(() => {
     setAttention(undefined);
+    let streamVersion = getSessionAuthVersion();
+    const onRotated = () => {
+      streamVersion = getSessionAuthVersion();
+      stream.reopenAfterAuthRefresh();
+      void reload();
+    };
+    window.addEventListener("nex-session-rotated", onRotated);
     const off = stream.on((event) => {
       if (event.type === "status") {
         if (event.status !== "open") setAttention(undefined);
+        if (event.status === "connecting" || event.status === "open") {
+          streamVersion = getSessionAuthVersion();
+        }
         setStatus(event.status === "closed" && event.code === undefined ? "idle" : event.status);
-        if (event.code === CLOSE_UNAUTHORIZED) window.dispatchEvent(new Event("nex-session-expired"));
+        if (event.code === CLOSE_UNAUTHORIZED) reportSuspectedAuthFailure(streamVersion);
         return;
       }
       if (event.type !== "message") return;
@@ -301,6 +327,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     return () => {
       changing.current = new Set();
       currentRead.current?.abort();
+      window.removeEventListener("nex-session-rotated", onRotated);
       off();
       release();
       stream.stop();

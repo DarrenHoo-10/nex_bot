@@ -1,5 +1,5 @@
 import {useCallback,useEffect,useRef,useState} from "react";
-import {isCliKey,type CliSessionKey,type CliSessionView} from "../../../shared/cli-agents";
+import {isCliKey,type CliPasteRange, type CliSessionKey,type CliSessionView} from "../../../shared/cli-agents";
 import {useReview} from "./WorkbenchReview";
 import {CliApiError,branchSession,deleteWorkbenchSession,sendMessage,startSession} from "./api";
 import {transferGoal} from "./composer-additions";
@@ -341,7 +341,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     if(id===active)setActive(tabs.filter(t=>t.id!==id).at(-1)?.id??null);
   }
   /** Production first send: the row, then the device session bound to it, then the quoted message. */
-  async function sendThroughCore(d:Draft,text:string):Promise<CliSessionKey> {
+  async function sendThroughCore(d:Draft,text:string,pasteRanges?:CliPasteRange[]):Promise<CliSessionKey> {
     const body=d.quote?quotedText(d.quote,text):text;
     let attempt=attempts.current.get(d.id);
     if(!attempt){
@@ -362,7 +362,8 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     }
     for(let tries=0;;tries++) {
       try {
-        await sendMessage(attempt.key,body,{delivery:"send",clientMessageId:attempt.clientMessageId,requestId:attempt.requestId});
+        await sendMessage(attempt.key,body,{delivery:"send",clientMessageId:attempt.clientMessageId,requestId:attempt.requestId,
+          pasteRanges:pasteRanges?.map(range=>({...range,start:range.start+body.length-text.length}))});
         break;
       } catch(cause) {
         // the device may not have listed the new session yet
@@ -373,12 +374,12 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     host?.refresh();
     return attempt.key;
   }
-  async function send(d:Draft,text:string) {
+  async function send(d:Draft,text:string,pasteRanges?:CliPasteRange[]) {
     if((!review && !host) || sending.current.has(d.id))throw Error("消息正在发送");
     sending.current.add(d.id);patch(d.id,{busy:true});
     try {
       let key:CliSessionKey;
-      if(!review)key=await sendThroughCore(d,text);
+      if(!review)key=await sendThroughCore(d,text,pasteRanges);
       else {
         let target=d.target;
         if(!target){

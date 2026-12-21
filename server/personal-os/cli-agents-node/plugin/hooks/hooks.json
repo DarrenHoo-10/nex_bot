@@ -12,7 +12,7 @@
         ]
       },
       {
-        "matcher": "Bash|PowerShell",
+        "matcher": "Bash|PowerShell|mcp__nexbot_cli__.*",
         "hooks": [
           {
             "type": "command",

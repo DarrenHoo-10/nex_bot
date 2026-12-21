@@ -11,11 +11,50 @@ extension RowBacked {
     public var id: String { row.string("id") ?? "" }
 }
 
+public enum BotNotificationKind: String, Sendable {
+    case approval, reply, report, urgentReply, knowledgeReminder
+
+    public var requiresReplyOptIn: Bool { self != .approval }
+    public var passive: Bool { self == .reply || self == .knowledgeReminder }
+    public var silentActive: Bool { self == .report }
+}
+
 /// An agent contact (`bots[]` of `/api/state`, merged with the contact summary).
 public struct Bot: RowBacked {
     public let row: Row
     public init(row: Row) { self.row = row }
     public var name: String { row.string("name") ?? id }
+    /// Unlike `name`, this is safe to put on the lock screen. Older Cores omit it.
+    var notificationTitle: String {
+        guard case .string(let value) = row["notification_title"] else { return "助手" }
+        let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "助手" : title
+    }
+    /// Safe lock-screen title for a job/routine completion report, falling back to `notificationTitle`.
+    var notificationReportTitle: String {
+        if case .string(let value) = row["notification_report_title"] {
+            let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+        }
+        return notificationTitle
+    }
+    /// Explicit null excludes internal receipts; missing preview means an older Core.
+    func mobileReply(after prior: Bot?) -> (title: String, body: String, kind: BotNotificationKind, seq: Int?)? {
+        let seq = row.int("notification_seq")
+        if let seq {
+            if seq <= 0 || seq <= (prior?.row.int("notification_seq") ?? 0) { return nil }
+        } else if unreadCount <= (prior?.unreadCount ?? 0) {
+            return nil
+        }
+        let preview = row["notification_preview"] ?? .string("")
+        guard case .string(let text) = preview else { return nil }
+        let urgent = row["notification_urgent"] == .bool(true)
+        let report = row["notification_report"] == .bool(true)
+        let kind: BotNotificationKind = urgent ? .urgentReply : report ? .report : .reply
+        let title = report ? notificationReportTitle : notificationTitle
+        let fallback = report ? "查看最新回复" : "发来新消息"
+        return (title, text.isEmpty ? fallback : text, kind, seq)
+    }
     public var instructions: String { row.string("instructions") ?? "" }
     /// Highest message seq the owner has read in the main conversation.
     public var readSeq: Int { row.int("read_seq") ?? 0 }
@@ -29,6 +68,10 @@ public struct Bot: RowBacked {
     public var lastMessage: String? {
         guard let text = row.string("last_message") else { return nil }
         return FailureText.preview(text, kind: row.string("last_message_kind"))
+    }
+    /// True when `last_message` is a proactive knowledge reminder digest (1/0 or Bool; false on older Cores).
+    public var lastMessageIsKnowledgeReminder: Bool {
+        row.int("last_message_is_knowledge_reminder") == 1 || row.bool("last_message_is_knowledge_reminder") == true
     }
     public var lastMessageAt: Date? { dateFromMilliseconds(row.double("last_message_at")) }
     /// Optimistic-concurrency version of the name and instructions (`bots/update`, `bots/archive`).
@@ -86,6 +129,7 @@ public struct Approval: RowBacked {
     }
     public var expiresAt: Date? { dateFromMilliseconds(row.double("expires_at")) }
     public var title: String { ToolLabels.approvalTitle(toolName) }
+    public var reviewReason: String? { row.string("review_reason") }
     /// Core supplies the scope only when it supports remembered approvals.
     public var rememberLabel: String? { row.string("remember_label").flatMap { $0.isEmpty ? nil : $0 } }
     /// True when Core disables "始终允许" (e.g. plan proposals or cross-origin secret usage).
@@ -173,6 +217,54 @@ public struct CliAgentsSummary: Codable, Sendable, Hashable {
     }
 }
 
+/// Core-sanitized Bot entry eligible for the unified iOS Live Activity (`activityItems[]` of `/api/state`).
+public struct LiveActivityItem: Codable, Sendable, Hashable {
+    public var key: String
+    public var phase: String
+    public var rank: Int
+    public var title: String
+    public var preview: String
+    public var since: Int
+    public var source: String
+    public var botId: String?
+
+    public init(
+        key: String,
+        phase: String,
+        rank: Int,
+        title: String,
+        preview: String,
+        since: Int,
+        source: String = "bot",
+        botId: String? = nil
+    ) {
+        self.key = key
+        self.phase = phase
+        self.rank = rank
+        self.title = title
+        self.preview = preview
+        self.since = since
+        self.source = source
+        self.botId = botId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, phase, rank, title, preview, since, source, botId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        phase = try c.decode(String.self, forKey: .phase)
+        rank = (try? c.decode(Int.self, forKey: .rank)) ?? 30
+        title = (try? c.decode(String.self, forKey: .title)) ?? "助手"
+        preview = (try? c.decode(String.self, forKey: .preview)) ?? ""
+        since = (try? c.decode(Int.self, forKey: .since)) ?? 0
+        source = (try? c.decode(String.self, forKey: .source)) ?? "bot"
+        botId = try? c.decodeIfPresent(String.self, forKey: .botId)
+    }
+}
+
 public enum OnboardingStep: CaseIterable, Hashable, Sendable {
     case model, firstMessage, computer, feishu
 }
@@ -206,11 +298,18 @@ public struct WorkspaceState: Codable, Sendable {
     public var todoSummary: TodoSummary?
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
+    /// Core-sanitized Bot items eligible for the unified iOS Live Activity; nil on older Cores.
+    public var activityItems: [LiveActivityItem]?
     /// Present only when this Core can send iOS alerts.
     public var apnsTopic: String?
+    /// Whether this login session currently has an active APNs device row on Core. Nil on older Cores.
+    public var apnsRegistered: Bool?
+    /// Whether Core recently recorded an APNs delivery error or backoff for this login session. Nil when healthy or on older Cores.
+    public var apnsDeliveryIssue: Bool?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
     public var userAvatar: UserAvatarPreference?
+    public var userProfile: UserProfile?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
     public var wecom: WecomState?
     public var feishu: FeishuState?
@@ -272,9 +371,13 @@ public struct WorkspaceState: Codable, Sendable {
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
         todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
+        activityItems = try? c.decodeIfPresent([LiveActivityItem].self, forKey: .init("activityItems"))
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
+        apnsRegistered = c.lenient(.init("apnsRegistered"))?.boolValue
+        apnsDeliveryIssue = c.lenient(.init("apnsDeliveryIssue"))?.boolValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
+        userProfile = try? c.decodeIfPresent(UserProfile.self, forKey: .init("userProfile"))
         wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)
@@ -430,6 +533,15 @@ public struct AgentMessage: RowBacked {
     }
     public var taskID: String? { row.string("task_id") }
     public var streamProgress: String { row.string("stream_progress") ?? "" }
+    public func removingExpiredCallDetails(from previous: SyncIdentity, to next: SyncIdentity) -> AgentMessage {
+        guard let batch = next.callRetention, next.isCallRetention(after: previous),
+              next.privacyEpoch - previous.privacyEpoch > 1 || batch.tasks.contains(taskID ?? "") else { return self }
+        var clean = row
+        for field in ["tool_steps", "asks", "references", "todo", "todos", "stream_progress"] where clean[field] != nil {
+            clean.removeValue(forKey: field)
+        }
+        return AgentMessage(row: clean)
+    }
     public var senderBotID: String? { row.string("sender_bot_id") }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     public var a2aDirection: String? { row.string("a2a_direction") }

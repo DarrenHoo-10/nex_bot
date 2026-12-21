@@ -2,6 +2,7 @@ import { MAX_SEND_TEXT, utf8ByteLength } from "../../shared/cli-agents";
 
 export const PASTE_CARD_THRESHOLD = 200;
 export const PASTE_CARD_LABEL = "粘贴文本";
+export const PASTE_CARD_PREVIEW_LIMIT = 36;
 
 export interface PastedTextCard {
   id: string;
@@ -42,6 +43,29 @@ export function hasClipboardFiles(
 
 export function createPastedTextCard(content: string): PastedTextCard {
   return { id: crypto.randomUUID(), content };
+}
+
+/** Keep the composer card cheap to lay out even when the first line is huge. */
+export function pastedTextPreview(content: string, limit = PASTE_CARD_PREVIEW_LIMIT): string {
+  let offset = 0;
+  while (offset <= content.length) {
+    const newline = content.indexOf("\n", offset);
+    const line = content.slice(offset, newline < 0 ? content.length : newline).trim();
+    if (line) {
+      if (limit < 2) return "…";
+      let end = 0;
+      let count = 0;
+      for (const character of line) {
+        if (count >= limit - 1) return `${line.slice(0, end)}…`;
+        end += character.length;
+        count += 1;
+      }
+      return line;
+    }
+    if (newline < 0) break;
+    offset = newline + 1;
+  }
+  return PASTE_CARD_LABEL;
 }
 
 /** Return trimmed `[start, end)` UTF-16 bounds without allocating a sliced copy. */

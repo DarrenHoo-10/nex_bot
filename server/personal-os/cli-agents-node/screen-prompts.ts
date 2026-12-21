@@ -67,6 +67,10 @@ const CURSOR_PREFIX_RE = /^\s*[❯›>▶►→]\s*/u;
 const UNNUMBERED_OPTION_RE = /^\s*(?:([❯›>▶►→])\s+)?(.+?)\s*$/u;
 const STARTUP_WARNING_RE = /\b(?:bypass permissions|trust this folder|accessing workspace|quick safety check|warning:)\b|信任此文件夹|跳过权限/iu;
 const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit|no,\s*quit|yes,\s*continue)\b|信任|退出/iu;
+const CLAUDE_THEME_HEADING_RE = /^choose the text style\b.*$/iu;
+const CLAUDE_THEME_FOOTER_RE = /(?:press\s+)?enter\s+to\s+continue\b/iu;
+const CLAUDE_THEME_OPTION_RE = /(?:auto\s*\(match terminal\)|\b(?:dark|light)\s+mode\b|colorblind|ansi colors)/iu;
+const CLAUDE_THEME_UNNUMBERED_OPTION_RE = /^\s*(?:[❯›>▶►→]\s*)?(?:[✓✔]\s*)?(.+?)\s*$/u;
 const TRUST_DIALOG_RE = /\b(?:trust|信任)\b.*(?:directory|folder|workspace|contents|files|目录|文件夹)|(?:directory|folder|workspace|目录|文件夹).*\b(?:trust|信任)\b/iu;
 const TRUST_OPTION_RE = /trust this folder|without trusting|信任/iu;
 const SETTING_CONFIRM_QUESTION_RE = /^(?:change effort level|switch model)\?$/iu;
@@ -97,12 +101,60 @@ function cursorKeys(cursorIndex: number, targetIndex: number): string[] {
   return ["enter"];
 }
 
+/** Claude's first-run theme picker is a numbered cursor menu without a
+ * question mark or a yes/no pair. It must be handled before the generic
+ * approval parser, which deliberately rejects ordinary numbered text. */
+function parseClaudeThemeScreen(lines: string[]): ScreenPrompt | null {
+  const headingIndex = lines.findIndex((line) => CLAUDE_THEME_HEADING_RE.test(line));
+  if (headingIndex < 0) return null;
+  const footerIndex = lines.findIndex((line, index) => index > headingIndex && CLAUDE_THEME_FOOTER_RE.test(line));
+  if (footerIndex < 0) return null;
+
+  const found: Array<{ number: string; label: string; selected: boolean }> = [];
+  let numbered = false;
+  for (let index = headingIndex + 1; index < footerIndex; index += 1) {
+    const match = OPTION_RE.exec(lines[index]!);
+    if (match && CLAUDE_THEME_OPTION_RE.test(match[2]!)) {
+      numbered = true;
+      found.push({ number: match[1]!, label: match[2]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[index]!) });
+      continue;
+    }
+    const unnumbered = CLAUDE_THEME_UNNUMBERED_OPTION_RE.exec(lines[index]!);
+    if (unnumbered && CLAUDE_THEME_OPTION_RE.test(unnumbered[1]!)) {
+      found.push({ number: String(found.length + 1), label: unnumbered[1]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[index]!) });
+    }
+  }
+  if (found.length < 2 || found[0]!.number !== "1") return null;
+  if (numbered) {
+    for (let index = 0; index < found.length; index += 1) {
+      if (Number(found[index]!.number) !== index + 1) return null;
+    }
+  }
+
+  const selected = found.findIndex((entry) => entry.selected);
+  const cursorIndex = selected >= 0 ? selected : 0;
+  const options = found.map((entry, index) => ({
+    number: entry.number,
+    label: entry.label,
+    key: entry.number,
+    keys: cursorKeys(cursorIndex, index),
+  }));
+  const question = lines[headingIndex]!.trim();
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify(["choice", question, options.map((option) => option.label)]))
+    .digest("hex")
+    .slice(0, 32);
+  return { mode: "choice", title: question, body: [], question, options, fingerprint };
+}
+
 /** The approval dialog at the bottom of a screen, or null when there is none. */
 export function parsePromptScreen(text: string): ScreenPrompt | null {
   if (typeof text !== "string" || !text) return null;
   const lines = text.split(/\r?\n/).map(clean);
   while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
   if (!lines.length) return null;
+  const theme = parseClaudeThemeScreen(lines);
+  if (theme) return theme;
   // the last numbered option near the bottom
   let last = -1;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - TAIL_LINES); i -= 1) {
@@ -168,7 +220,8 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
       if (!parsed) return null;
       found.push({ number: String(i - first + 1), label: parsed.label, selected: parsed.selected });
     }
-    if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label))) return null;
+    if (!found.some((entry) => STARTUP_OPTION_RE.test(entry.label)) &&
+        !lines.slice(Math.max(0, first - BODY_LINES), first).some(line => SETTING_CONFIRM_QUESTION_RE.test(line.trim()))) return null;
   }
   const below = lines.slice(last + 1).map((line) => line.trim()).filter(Boolean);
   // Numbered Yes/No text in the previous response must never capture the live composer.
@@ -265,11 +318,12 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   const body = after.length ? after : before.slice(1);
   const allText = [title, ...body, question].join("\n");
   const trust = !reviewHooks && (TRUST_DIALOG_RE.test(allText) || options.some((option) => TRUST_OPTION_RE.test(option.label)));
-  const contextLines = [title, ...body].filter(Boolean);
-  const settingConfirm = !reviewHooks && !trust && !always && Boolean(allow)
+  const settingConfirm = !reviewHooks && !trust && !always && hasYesNo && options.length === 2 && cursorIndex >= 0
+    && found.filter(entry => entry.selected).length === 1
+    && /^yes(?:$|, (?:switch|change|continue)\b)/iu.test(allow!.label) && /^no\b/iu.test(deny!.label)
     && SETTING_CONFIRM_QUESTION_RE.test(question.trim())
-    && !contextLines.some((line) => TOOL_OR_COMMAND_LINE_RE.test(line) || STARTUP_WARNING_RE.test(line) || TRUST_DIALOG_RE.test(line))
-    && SETTING_CONFIRM_DETAIL_RE.test(contextLines.join(" ").replace(/\s+/g, " "));
+    && !meaningful.some((line) => TOOL_OR_COMMAND_LINE_RE.test(line) || STARTUP_WARNING_RE.test(line) || TRUST_DIALOG_RE.test(line))
+    && SETTING_CONFIRM_DETAIL_RE.test(meaningful.join(" ").replace(/\s+/g, " "));
   const mode: ScreenPrompt["mode"] = !hasYesNo || trust || settingConfirm ? "choice" : "permission";
   const fingerprint = createHash("sha256")
     .update(JSON.stringify([mode, title, body, question, options.map((option) => option.label)]))
@@ -335,10 +389,21 @@ export interface ScreenTerminal {
   address: string;
   /** The terminal may restart at the same address with the same startup menu. */
   instance?: string;
+  /** Ownership binding captured at prompt discovery time so `press` never hits a reused terminal (P1.06). */
+  launchId?: string;
+  scopeKey?: string;
+  hcGeneration?: number;
 }
 
 function sameTerminal(a: ScreenTerminal, b: ScreenTerminal): boolean {
-  return a.ref === b.ref && a.address === b.address && a.instance === b.instance;
+  return (
+    a.ref === b.ref &&
+    a.address === b.address &&
+    a.instance === b.instance &&
+    a.launchId === b.launchId &&
+    a.scopeKey === b.scopeKey &&
+    a.hcGeneration === b.hcGeneration
+  );
 }
 
 export interface ScreenPromptsOptions {
@@ -349,7 +414,7 @@ export interface ScreenPromptsOptions {
   /** whether the session may be waiting on a dialog (herdr says blocked, or the CLI's status says waiting) */
   maybeWaiting: (terminal: ScreenTerminal) => Promise<boolean>;
   read: (terminal: ScreenTerminal) => Promise<string>;
-  press: (address: string, keys: string[]) => Promise<void>;
+  press: (address: string, keys: string[], terminal?: ScreenTerminal) => Promise<void>;
   emit: (message: DeviceCliMessage) => boolean;
   linked: () => boolean;
   now?: () => number;
@@ -375,7 +440,6 @@ export class ScreenPromptError extends Error {
 
 const SCREEN_TTL_MS = 30 * 60_000;
 const ANSWERED_COOLDOWN_MS = 2500;
-const SETTING_CONFIRM_WINDOW_MS = 15_000;
 
 export class ScreenPrompts {
   private readonly open = new Map<CliSessionRef, Open>();
@@ -385,11 +449,9 @@ export class ScreenPrompts {
   private readonly seen = new Map<CliSessionRef, { terminal: ScreenTerminal; fingerprint: string; at: number }>();
   /** cooldown after answering via hook/daemon so a stale terminal frame does not raise a duplicate card */
   private readonly cooldown = new Map<CliSessionRef, { until: number; fingerprint?: string }>();
-  /** short window after NexBot sent `/model` or `/effort` where Claude's cache-loss confirmation is auto-confirmed */
-  private readonly settingConfirmUntil = new Map<CliSessionRef, number>();
-  /** guards against concurrent scan + opSend key presses on the same session */
-  private readonly confirming = new Set<CliSessionRef>();
   private scanning = false;
+  /** Monotonic generation incremented on clear() so stale scans or failed presses cannot repopulate state across scopes (R4.04). */
+  private clearGeneration = 0;
 
   constructor(private readonly options: ScreenPromptsOptions) {}
 
@@ -403,52 +465,6 @@ export class ScreenPrompts {
     this.seen.delete(ref);
     const open = this.open.get(ref);
     if (open) this.close(open, "terminal");
-  }
-
-  /** Marks a short window after NexBot typed `/model` or `/effort` on `ref` so
-   * Claude's cache-loss confirmation is auto-confirmed instead of raising a card. */
-  expectSettingConfirm(ref: CliSessionRef, ms = SETTING_CONFIRM_WINDOW_MS): void {
-    this.settingConfirmUntil.set(ref, this.now() + ms);
-    const open = this.open.get(ref);
-    if (open?.prompt.settingConfirm) this.close(open, "terminal");
-  }
-
-  clearSettingConfirm(ref: CliSessionRef): void {
-    this.settingConfirmUntil.delete(ref);
-  }
-
-  hasExpectedSettingConfirm(ref: CliSessionRef): boolean {
-    const until = this.settingConfirmUntil.get(ref);
-    if (until === undefined) return false;
-    if (this.now() >= until) {
-      this.settingConfirmUntil.delete(ref);
-      return false;
-    }
-    return true;
-  }
-
-  /** Auto-confirms Claude's `/model` or `/effort` cache-loss dialog once, serialized per session. */
-  async confirmSettingPrompt(terminal: ScreenTerminal, prompt: ScreenPrompt): Promise<"confirmed" | "already_handled" | "failed"> {
-    if (terminal.engine !== "claude" || !prompt.settingConfirm || !prompt.allow) return "failed";
-    if (this.confirming.has(terminal.ref)) return "already_handled";
-    const now = this.now();
-    const cooldown = this.cooldown.get(terminal.ref);
-    if (cooldown && now < cooldown.until && (!cooldown.fingerprint || cooldown.fingerprint === prompt.fingerprint)) return "already_handled";
-    const open = this.open.get(terminal.ref);
-    if (open) this.close(open, "terminal");
-    this.seen.delete(terminal.ref);
-    this.confirming.add(terminal.ref);
-    this.cooldown.set(terminal.ref, { until: now + ANSWERED_COOLDOWN_MS, fingerprint: prompt.fingerprint });
-    try {
-      await this.options.press(terminal.address, prompt.allow.keys);
-      return "confirmed";
-    } catch (error) {
-      this.cooldown.delete(terminal.ref);
-      this.options.log?.(`auto-confirm setting prompt of ${terminal.ref}: ${String(error)}`);
-      return "failed";
-    } finally {
-      this.confirming.delete(terminal.ref);
-    }
   }
 
   hasPendingFor(ref: CliSessionRef): boolean {
@@ -468,16 +484,18 @@ export class ScreenPrompts {
   async scan(): Promise<void> {
     if (this.scanning) return;
     this.scanning = true;
+    const scanGen = this.clearGeneration;
     try {
       const terminals = this.options.terminals();
+      if (this.clearGeneration !== scanGen) return;
       const live = new Set(terminals.map((terminal) => terminal.ref));
       for (const [ref, open] of Array.from(this.open)) if (!live.has(ref)) this.close(open, "gone");
       for (const ref of Array.from(this.seen.keys())) if (!live.has(ref)) this.seen.delete(ref);
       for (const ref of this.cooldown.keys()) if (!live.has(ref)) this.cooldown.delete(ref);
-      for (const ref of this.settingConfirmUntil.keys()) if (!live.has(ref)) this.settingConfirmUntil.delete(ref);
       for (const terminal of terminals) {
+        if (this.clearGeneration !== scanGen) return;
         try {
-          await this.look(terminal);
+          await this.look(terminal, scanGen);
         } catch (error) {
           this.options.log?.(`screen prompt of ${terminal.ref}: ${String(error)}`);
         }
@@ -487,19 +505,21 @@ export class ScreenPrompts {
     }
   }
 
-  private async look(terminal: ScreenTerminal): Promise<void> {
+  private async look(terminal: ScreenTerminal, scanGen: number): Promise<void> {
+    if (this.clearGeneration !== scanGen) return;
     const open = this.open.get(terminal.ref);
-    if (open?.answering || this.confirming.has(terminal.ref)) return;
+    if (open?.answering) return;
     if (this.options.reported(terminal.ref)) {
       // the hook or daemon has the prompt: its card is the one to answer
       if (open) this.close(open, "terminal");
       this.seen.delete(terminal.ref);
       return;
     }
-    const expectConfirm = this.hasExpectedSettingConfirm(terminal.ref);
-    const waiting = expectConfirm || await this.options.maybeWaiting(terminal);
+    const waiting = await this.options.maybeWaiting(terminal);
+    if (this.clearGeneration !== scanGen) return;
     const prompt = waiting || open ? parsePromptScreen(await this.options.read(terminal)) : null;
-    if (open !== this.open.get(terminal.ref) || open?.answering || this.confirming.has(terminal.ref)) return;
+    if (this.clearGeneration !== scanGen) return;
+    if (open !== this.open.get(terminal.ref) || open?.answering) return;
     const cooldown = this.cooldown.get(terminal.ref);
     if (cooldown && (this.now() >= cooldown.until || (cooldown.fingerprint && cooldown.fingerprint !== prompt?.fingerprint))) {
       this.cooldown.delete(terminal.ref);
@@ -507,11 +527,6 @@ export class ScreenPrompts {
     if (this.cooldown.has(terminal.ref) || (prompt && this.options.reported(terminal.ref, prompt))) {
       if (open) this.close(open, "terminal");
       this.seen.delete(terminal.ref);
-      return;
-    }
-    if (terminal.engine === "claude" && prompt?.settingConfirm && prompt.allow && expectConfirm) {
-      const outcome = await this.confirmSettingPrompt(terminal, prompt);
-      if (outcome !== "failed") this.settingConfirmUntil.delete(terminal.ref);
       return;
     }
     if (open && !sameTerminal(terminal, open.terminal)) this.close(open, "gone");
@@ -548,6 +563,7 @@ export class ScreenPrompts {
           ...(prompt.always ? { always: true } : {}),
           expiresAt: now + (this.options.ttlMs ?? SCREEN_TTL_MS),
         };
+    if (this.clearGeneration !== scanGen) return;
     this.open.set(terminal.ref, { id: message.id, terminal, prompt, message });
     if (this.options.linked()) this.options.emit(message);
   }
@@ -571,11 +587,14 @@ export class ScreenPrompts {
 
   /** Presses the dialog's key(s), but only while the same dialog is on the screen. */
   async answer(args: { id: string; decision: "allow" | "deny"; always?: boolean; answers?: Record<string, string> }, deadline = Infinity): Promise<string> {
+    const answerGen = this.clearGeneration;
     const open = [...this.open.values()].find((entry) => entry.id === args.id);
     if (!open || open.answering) throw new ScreenPromptError("not_found", "request is closed");
     const { terminal } = open;
     const current = parsePromptScreen(await this.options.read(terminal));
-    if (this.open.get(terminal.ref) !== open || open.answering) throw new ScreenPromptError("not_found", "request is closed");
+    if (this.clearGeneration !== answerGen || this.open.get(terminal.ref) !== open || open.answering) {
+      throw new ScreenPromptError("not_found", "request is closed");
+    }
     if (!current || current.fingerprint !== open.prompt.fingerprint || this.options.reported(terminal.ref, current) ||
         !this.options.linked() || this.now() >= Math.min(open.message.expiresAt, deadline) ||
         !this.options.terminals().some((live) => sameTerminal(live, terminal))) {
@@ -603,25 +622,52 @@ export class ScreenPrompts {
     // The key RPC can take longer than a scan. Keep the card claimed until it settles.
     open.answering = true;
     try {
-      await this.options.press(terminal.address, keys);
-      if (this.open.get(terminal.ref) === open) {
+      await this.options.press(terminal.address, keys, terminal);
+      if (this.clearGeneration === answerGen && this.open.get(terminal.ref) === open) {
         this.open.delete(terminal.ref);
         this.seen.delete(terminal.ref);
         if (terminal.engine === "codex") {
           this.cooldown.set(terminal.ref, { until: this.now() + ANSWERED_COOLDOWN_MS, fingerprint: current.fingerprint });
         }
       }
+    } catch (error) {
+      // Only keep the card if clear() did not reset scope/generation AND the exact original launch is still live (R4.04).
+      if (this.open.get(terminal.ref) === open) {
+        const stillLive = this.clearGeneration === answerGen && this.options.terminals().some((t) => sameTerminal(t, terminal));
+        if (!stillLive) this.open.delete(terminal.ref);
+      }
+      throw error;
     } finally {
       open.answering = false;
     }
     return "ok";
   }
 
-  /** Forgets everything without telling Core (the bridge is going away). */
-  clear(): void {
+  /** Resolves all open screen-prompt approval cards as `gone` and returns closed request IDs (S2.35). */
+  resolveAllAsGoneIds(): string[] {
+    this.clearGeneration += 1;
+    const ids: string[] = [];
+    for (const open of Array.from(this.open.values())) {
+      this.close(open, "gone");
+      ids.push(open.id);
+    }
     this.open.clear();
     this.seen.clear();
     this.cooldown.clear();
-    this.settingConfirmUntil.clear();
+    return ids;
+  }
+
+  /** Resolves all open screen-prompt approval cards as `gone` and clears state (R06/F01). */
+  resolveAllAsGone(): number {
+    return this.resolveAllAsGoneIds().length;
+  }
+
+  /** Forgets everything without telling Core (the bridge is going away or switching scope). */
+  clear(): void {
+    this.clearGeneration += 1;
+    this.open.clear();
+    this.seen.clear();
+    this.unsent.length = 0;
+    this.cooldown.clear();
   }
 }

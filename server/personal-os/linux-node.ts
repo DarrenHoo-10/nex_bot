@@ -301,7 +301,7 @@ async function run(io: CommandIo) {
     if (state.status !== lastStatus) { lastStatus = state.status; io.err(`[nexbot-node] ${state.status}`); }
     try { const temporary = `${paths.stateFile}.${process.pid}.tmp`; writeFileSync(temporary, JSON.stringify({ ...snapshot, updatedAt: Date.now() }) + "\n", { mode: 0o600 }); renameSync(temporary, paths.stateFile); } catch { /* status only */ }
   };
-  runtime = createClientNode(paths.data, key, writeState, undefined, { autoConnect: false, cliAgents: { env: { ...process.env }, ...stableRuntime(paths) } });
+  runtime = createClientNode(paths.data, key, writeState, undefined, { autoConnect: false, cliAgents: { nativeOpen: true, env: { ...process.env }, ...stableRuntime(paths) } });
   const { node } = runtime;
   if (paired.kind === "pending") {
     node.configure({ origin: paired.pairing.origin, token: paired.pairing.token, root: os.homedir(), exec: true, computer: false, cliAgents: true });

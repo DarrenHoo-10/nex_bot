@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { SUMMARY_MAX, parseCliItems } from "../../../shared/cli-agents.ts";
 import { agyRecordItems, agyUserText, deleteAgyConversation, isAgyArchived, scanAgyHistory, setAgyArchived } from "./agy-native.ts";
+import { agyOptionValues, modelsFromOutput } from "./agy.ts";
 
 // What AGY 1.5.x records for a message sent after a model switch.
 const WRAPPED = `<USER_REQUEST>
@@ -172,5 +173,29 @@ describe("AGY user input", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("AGY model catalog parsing", () => {
+  it("matches settings.json display names whose generation number appears in the model id", () => {
+    const out = [
+      "gemini-4-neon-low\tGemini Neon (Low)",
+      "gemini-4-neon-medium\tGemini Neon (Medium)",
+      "gemini-4-neon-high\tGemini Neon (High)",
+      "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+    ].join("\n");
+    expect(modelsFromOutput(out, "Gemini 4 Neon (XHigh)", "")).toEqual({
+      models: [{ id: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] }],
+      current: "gemini-4-neon",
+      currentEffort: "xhigh",
+    });
+  });
+
+  it("flattens nested ACP config option groups when collecting thought_level values", () => {
+    expect(agyOptionValues([
+      { value: "low", name: "Low" },
+      { group: "deep", name: "Deep", options: [{ value: "high", name: "High" }, { value: "xhigh", name: "XHigh" }] },
+    ])).toEqual(["low", "high", "xhigh"]);
+    expect(agyOptionValues([])).toEqual([]);
   });
 });

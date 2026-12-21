@@ -53,6 +53,7 @@ struct SettingsDetailView: View {
     let workspace: WorkspaceStore
     let agents: CliAgentsModel
     let category: SettingsCategory
+    @Environment(Navigation.self) private var nav
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var confirmLogout = false
@@ -110,7 +111,7 @@ struct SettingsDetailView: View {
                     case .team: AgentTeamSettingsView(workspace: workspace)
                     case .stats: EmptyView() // Owns its scroll view and refresh action.
                     case .connectors: ConnectorsView(workspace: workspace)
-                    case .secrets: SecretsManagementView(workspace: workspace)
+                    case .secrets: SecretsManagementView(workspace: workspace, focusItemID: nav.secretFocusItemID, focusNonce: nav.secretFocusNonce)
                     case .devices: DevicesView(workspace: workspace)
                     case .about: AboutSettingsView(workspace: workspace)
                     }
@@ -206,22 +207,9 @@ struct SettingsDetailView: View {
                         Divider().overlay(Theme.hairline).padding(.leading, 16)
                     }
 
-                    Toggle(isOn: Binding(
-                        get: { agents.notificationsOn },
-                        set: { next in
-                            Task {
-                                if !next { agents.setNotifications(false) }
-                                else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
-                            }
-                        }
-                    )) {
-                        Text("会话通知")
-                            .font(.body)
-                            .foregroundStyle(Theme.foreground)
-                    }
-                    .tint(Theme.nexAgentAccent)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
+                    MessageNotificationsControl(showIcon: false)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
                 }
                 .cardStyle()
             }
@@ -235,9 +223,11 @@ struct SettingsDetailView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     EditUserAvatarButton(workspace: workspace)
-                    Text(workspace.account?.displayName ?? "NexorAI 用户")
-                        .font(.body.weight(.semibold))
-                        .lineLimit(1)
+                    EditableNicknameView(
+                        workspace: workspace,
+                        font: .body.weight(.semibold),
+                        showQuotaWhenIdle: true
+                    )
                     Spacer(minLength: 8)
                     Button { confirmLogout = true } label: {
                         Text("退出登录")

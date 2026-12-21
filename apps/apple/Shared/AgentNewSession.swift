@@ -420,7 +420,7 @@ struct AgentNewSessionPage: View {
         // Antigravity starts each new session form with full access, including after an old default was saved.
         for engine in CliEngine.allCases where engine != .agy {
             if let value = raw[engine.rawValue],
-               let mode = CliPermissionMode(rawValue: value),
+               let mode = CliPermissionMode(rawValue: engine == .claude && value == "auto" ? "ask" : value),
                CliPermissions.modes(engine: engine, features: ["permissions", "permissionModes"]).contains(mode) {
                 out[engine] = mode
             }
@@ -659,13 +659,14 @@ struct AgentNewSessionPage: View {
             effort = ""
         } else if engine == .agy || engine == .zcode {
             if !nextModel.isEmpty {
-                let preferred = effort.isEmpty ? (activeCatalog.currentEffort ?? "high") : effort
+                let catalogDefault = activeCatalog.currentEffort?.isEmpty == false ? activeCatalog.currentEffort : nil
+                let preferred = effort.isEmpty ? (catalogDefault ?? "high") : effort
                 effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first ?? ""
             } else if !effort.isEmpty && !nextOffered.contains(effort) {
                 effort = ""
             }
         } else if !effort.isEmpty && !nextOffered.contains(effort) {
-            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high") ?? ""
+            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: effort) ?? ""
         }
     }
     private var effortLevels: [String] {
@@ -2102,7 +2103,7 @@ struct AgentNewSessionPage: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        .minimal
+        .compact
     }
 
     private func box(canStart: Bool) -> some View {
@@ -2256,14 +2257,18 @@ struct AgentNewSessionPage: View {
                         .accessibilityValue(modelPickerNote)
                     }
                     #else
-                    // model beside the add button, as on Web, Windows and Android; phones show the name only
+                    // model and effort beside the add button, as on Web, Windows, Android and Mac
                     let regular = horizontalSizeClass == .regular
                     Button { picker = .model } label: {
                         HStack(spacing: 4) {
                             Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
                                 .foregroundStyle(canChoose ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.45))
-                            if canChoose && regular && !effortLevels.isEmpty && !selectedEffort.isEmpty {
-                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            if canChoose && !effortLevels.isEmpty && !selectedEffort.isEmpty {
+                                Text(CliLaunches.effortLabel(selectedEffort))
+                                    .font(Theme.font(12.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(1)
                             }
                             if canChoose {
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
@@ -2362,7 +2367,8 @@ struct AgentNewSessionPage: View {
                                                 switchDirty: targetSwitchDirty,
                                                 switchCreate: targetSwitchCreate,
                                                 files: files.map { CliLaunchFile(name: $0.name, data: $0.data) },
-                                                preserveWhitespace: !textCards.isEmpty))
+                                                preserveWhitespace: !textCards.isEmpty,
+                                                pasteRanges: PastedTextCard.ranges(after: PastedTextCard.hasNonWhitespace(message) ? [message] : [], cards: textCards)))
         AgentDrafts.recordLaunch(key: key, model: launchModel, effort: launchEffort)
         if let chosenPermissions {
             AgentDrafts.permissions[key] = (chosenPermissions, false)

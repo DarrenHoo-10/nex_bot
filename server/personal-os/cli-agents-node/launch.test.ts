@@ -55,7 +55,7 @@ describe("cliArgs", () => {
     expect(permissionFlags("claude", "ask")).toEqual(["--permission-mode", "default"]);
     expect(permissionFlags("claude", "edits")).toEqual(["--permission-mode", "acceptEdits"]);
     expect(permissionFlags("claude", "plan")).toEqual(["--permission-mode", "plan"]);
-    expect(permissionFlags("claude", "auto")).toEqual(["--permission-mode", "auto"]);
+    expect(permissionFlags("claude", "auto")).toEqual(["--permission-mode", "default"]);
     expect(permissionFlags("codex", "readonly")).toEqual(["-c", "sandbox_mode=read-only", "-c", "approval_policy=on-request"]);
     expect(permissionFlags("codex", "ask")).toEqual(["-c", "sandbox_mode=workspace-write", "-c", "approval_policy=on-request"]);
     // nothing chosen keeps the CLI's own settings; a mode the CLI does not have is refused
@@ -317,8 +317,9 @@ describe("resolveCli", () => {
     // A PATH hit still wins over the fallback folders.
     const first = touch(path.join(listed, "claude"), "#!/bin/sh\n");
     await expect(resolveCli("claude", { platform: "darwin", env, cache: false })).resolves.toBe(first);
-    // Other platforms never look there.
-    await expect(resolveCli("claude", { platform: "linux", env: { PATH: "/usr/bin", HOME: home }, cache: false })).resolves.toBeNull();
+    // Linux services also miss ~/.local/bin until a new login.
+    await expect(resolveCli("claude", { platform: "linux", env: { PATH: "/usr/bin", HOME: home }, cache: false })).resolves.toBe(local);
+    await expect(resolveCli("claude", { platform: "linux", env })).resolves.toBe(first);
   });
 
   it("caches per PATH until cleared", async () => {

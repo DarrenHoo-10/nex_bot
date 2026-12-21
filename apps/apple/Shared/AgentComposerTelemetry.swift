@@ -808,6 +808,7 @@ struct AgentTelemetryPopover: View {
     var contextTitle = "上下文窗口"
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
+    var compactLayout = false
     /// The card form (iOS) closes through this; `dismiss` there would pop the session page.
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
@@ -878,6 +879,7 @@ struct AgentTelemetryPopover: View {
             popoverContent.fixedSize(horizontal: false, vertical: true)
             // Short on room (keyboard up, a phone in landscape): scroll instead of shrinking the numbers.
             ScrollView { popoverContent.fixedSize(horizontal: false, vertical: true) }
+                .scrollBounceBehavior(.basedOnSize)
         }
         #if os(macOS)
         .frame(width: 448)
@@ -888,28 +890,24 @@ struct AgentTelemetryPopover: View {
     }
 
     private var popoverContent: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 16) {
-                liquidTubeColumn(stretches: true).frame(width: 112)
-                VStack(alignment: .leading, spacing: 10) {
-                    contextColumn
-                    quotaSection
-                }
-                .frame(minWidth: 238, maxWidth: .infinity)
-            }
-            .fixedSize(horizontal: false, vertical: true)
+        let tubeWidth: CGFloat = compactLayout ? 96 : 112
+        let columnSpacing: CGFloat = compactLayout ? 12 : 16
+        let tubeHorizontalPadding: CGFloat = compactLayout ? 6 : 9
+        let contentPadding: CGFloat = compactLayout ? 12 : 14
+        return HStack(alignment: .top, spacing: columnSpacing) {
+            liquidTubeColumn(stretches: true, horizontalPadding: tubeHorizontalPadding)
+                .frame(width: tubeWidth)
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 8) {
-                    liquidTubeColumn().frame(width: 94)
-                    contextColumn
-                }
+                contextColumn
                 quotaSection
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(14)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(contentPadding)
     }
 
-    private func liquidTubeColumn(stretches: Bool = false) -> some View {
+    private func liquidTubeColumn(stretches: Bool = false, horizontalPadding: CGFloat = 9) -> some View {
         let fillRatio = share.map { max(0.08, min(1.0, $0)) } ?? 0.06
         let speed = telemetry?.displayTps
         let dark = colorScheme == .dark
@@ -982,6 +980,7 @@ struct AgentTelemetryPopover: View {
                                 Text("—").opacity(0.55)
                                 Text(tick.1)
                             }
+                            .lineLimit(1)
                             .font(Theme.font(9.5).monospacedDigit())
                             .foregroundStyle(Theme.nexAgentMuted)
                             Spacer()
@@ -997,7 +996,7 @@ struct AgentTelemetryPopover: View {
                     .foregroundStyle(Theme.nexAgentMuted)
             }
         }
-        .padding(.top, 10).padding(.bottom, 9).padding(.horizontal, 9)
+        .padding(.top, 10).padding(.bottom, 9).padding(.horizontal, horizontalPadding)
         .frame(maxHeight: stretches ? .infinity : nil)
         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
@@ -1053,6 +1052,9 @@ struct AgentTelemetryPopover: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    #if os(iOS)
+                    .padding(.vertical, -10)
+                    #endif
                     .accessibilityLabel("压缩上下文")
                     .disabled(compactDisabled)
                 }
@@ -1146,7 +1148,9 @@ struct AgentTelemetryPopover: View {
                     .padding(.trailing, -3)
                     #else
                     .foregroundStyle(Theme.nexAgentMuted)
-                    .padding(.vertical, -6)
+                    .padding(.vertical, -10)
+                    .padding(.leading, -8)
+                    .padding(.trailing, -11)
                     #endif
                     .disabled(refreshingQuotas)
                     .accessibilityLabel(refreshingQuotas ? "正在刷新额度" : "刷新额度")
@@ -1288,13 +1292,8 @@ struct AgentTelemetryPopover: View {
     #endif
 
     private func quotaLabel(_ account: AgentQuotaAccountInfo, selectable: Bool, expanded: Bool = false, hovered: Bool = false) -> some View {
-        #if os(macOS)
         let iconSize: CGFloat = 26
         let minHeight: CGFloat = 52
-        #else
-        let iconSize: CGFloat = 20
-        let minHeight: CGFloat = 46
-        #endif
         let active = selectable && (expanded || hovered)
         return HStack(spacing: 8) {
             if let engine = account.engine { AgentEngineIcon(engine: engine, tone: .idle, size: iconSize, showStatusDot: false) }
@@ -1357,9 +1356,6 @@ struct AgentTelemetryPopover: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
-        #if os(iOS)
-        .frame(minHeight: hasReset ? 44 : nil)
-        #endif
         .background(
             (expanded || showReset) ? Theme.nexAgentInset.opacity(0.75) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)

@@ -705,6 +705,13 @@
   gap: 6px;
   min-width: 0;
   width: 100%;
+  min-height: 18px;
+}
+.na-stage .cli-app .cli-list .na-row-bottom > :not(.na-row-sub, .na-dot):has(~ .na-row-sub)::after {
+  content: "·";
+  margin-inline-start: 6px;
+  color: var(--na-muted);
+  font-weight: 400;
 }
 .na-stage .cli-app .cli-row-title { font-size: 14px; line-height: 1.35; font-weight: 550; }
 .na-stage .cli-app .cli-list .cli-row-title {
@@ -783,20 +790,29 @@
 }
 .na-stage .cli-app .cli-list .na-snippet { margin: 0 8px 4px 41px; font-size: 11.5px; }
 
-/* Right-side child session expand pill. */
-.na-stage .cli-app .cli-list .na-child-count {
+/* Bottom-right child session expand pill: keeps top-right time and bottom-left status vertically aligned across rows. */
+.na-stage .cli-app .cli-list .cli-row[data-parent] {
   position: relative;
-  z-index: 1;
+}
+.na-stage .cli-app .cli-list .cli-row[data-parent] :is(.na-row-bottom, .na-worker-line) {
+  padding-inline-end: 42px;
+}
+.na-stage .cli-app .cli-list .cli-row:has(.na-editing-name) .na-child-count {
+  display: none;
+}
+.na-stage .cli-app .cli-list .na-child-count {
+  position: absolute;
+  inset-inline-end: 6px;
+  bottom: 2px;
+  z-index: 2;
   display: inline-grid;
-  place-items: center;
+  place-items: end;
   min-width: 30px;
-  min-height: 24px;
-  flex: none;
+  min-height: 22px;
   background: transparent;
   border: 0;
-  padding: 0 2px;
+  padding: 0 0 2px 6px;
   color: var(--na-ink);
-  align-self: center;
 }
 .na-stage .cli-app .cli-list .na-child-count span {
   display: inline-flex;

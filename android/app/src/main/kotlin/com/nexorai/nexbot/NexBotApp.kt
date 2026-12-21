@@ -8,6 +8,7 @@ import android.webkit.CookieManager
 import android.webkit.WebStorage
 import com.nexorai.nexbot.data.KeystoreSecretBox
 import com.nexorai.nexbot.data.PrefsConnectionStore
+import com.nexorai.nexbot.notifications.CliNotificationMonitor
 import com.nexorai.nexbot.notifications.NotificationNotifier
 import com.nexorai.nexbot.sync.Repository
 import java.io.File
@@ -22,6 +23,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 class NexBotApp : Application() {
     internal val phoneAccess by lazy { com.nexorai.nexbot.phone.PhoneAccess(this, repository) }
+    private lateinit var cliNotificationMonitor: CliNotificationMonitor
     lateinit var repository: Repository
         private set
 
@@ -30,9 +32,10 @@ class NexBotApp : Application() {
         CrashLog.install(this)
         NotificationNotifier.createChannel(this)
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(this, "repository"))
+        val notifier = NotificationNotifier(this)
         repository = Repository(
             store = PrefsConnectionStore(this, KeystoreSecretBox()),
-            notifier = NotificationNotifier(this),
+            notifier = notifier,
             onSessionEnd = { phoneAccess.revoke() },
             onClearWorkspaceData = { namespaces, webOrigins ->
                 val dirsCleared = withContext(Dispatchers.IO) {
@@ -107,5 +110,10 @@ class NexBotApp : Application() {
                 }.isSuccess
             },
         )
+        cliNotificationMonitor = CliNotificationMonitor(
+            repository = repository,
+            notifier = notifier,
+            scope = appScope,
+        ).also { it.start() }
     }
 }

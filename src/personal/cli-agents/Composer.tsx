@@ -4,11 +4,11 @@ import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
-import { CLI_ERROR_TEXT, MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliErrorCode, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_ERROR_TEXT, MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliErrorCode, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendOutcome, type SendRetry } from "./api";
 import { userErrorText } from "../../lib/http-errors";
-import { localCacheScope } from "../local-content-cache";
+import { agentWorkspaceScope } from "../local-content-cache";
 import { isLaunchKey } from "./launch-key";
 import type { CliStream } from "./stream";
 import { desktop } from "../api";
@@ -26,7 +26,6 @@ import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
 import {
-  combineTextAndPasteCards,
   createPastedTextCard,
   exceedsPasteBodyLimit,
   hasClipboardFiles,
@@ -176,6 +175,7 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
 export const UNCONFIRMED_NOTE = "已发送，未确认";
+export const NATIVE_QUEUED_NOTE = "已排队";
 /** An idle Claude session on the computer did not take the message in: Claude holds it for approval there. */
 export const HELD_NOTE = "Claude 尚未收下，可能需在电脑上批准";
 export const WAITING_NOTE = "将在电脑上回答问题后读取";
@@ -191,7 +191,7 @@ export function deliveryNote(result: unknown): string {
       : standardError;
     return detail ? `发送失败：${detail}` : "消息未能投递，请查看队列";
   }
-  return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
+  return [sent.nativeQueued ? NATIVE_QUEUED_NOTE : sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
 import { readNotes, storeNotes, useReview, type Note } from "./WorkbenchReview";
@@ -212,7 +212,7 @@ export interface ComposerStarter {
   /** the folder, CLI and computer are set */
   ready: boolean;
   /** `text` already carries the goal, skill and notes; files go up once the session runs */
-  onStart(text: string, files: File[], preserveWhitespace?: boolean): void;
+  onStart(text: string, files: File[], preserveWhitespace?: boolean, pasteRanges?: CliPasteRange[]): void;
 }
 
 /** Biggest attachment the computer accepts. */
@@ -235,11 +235,12 @@ export interface ComposerProps {
   features?: readonly string[];
   /** the model and effort chosen for this session, and where the choice goes */
   launch?: LaunchChoice;
+  appliedEffort?: string;
   onLaunch?(next: LaunchChoice): void;
   notes?:Note[];
   onNotes?(notes:Note[]):void;
   session: CliSessionView;
-  onSend(text: string, delivery?: "send"|"queue"|"steer", retry?: SendRetry): Promise<unknown>;
+  onSend(text: string, delivery?: "send"|"queue"|"steer", retry?: SendRetry, pasteRanges?: CliPasteRange[]): Promise<unknown>;
   /** Present only in the Windows floating conversation. */
   onFloatSent?(): void;
   /** Only an existing session with native compaction support supplies this action. */
@@ -269,7 +270,6 @@ export interface ComposerProps {
   activeAccountId?: string;
   onSwitchAccount?(accountId: string): void;
   onManageAccounts?(): void;
-  modelMenuSignal?: number;
   /** Optional integrated top cap rendered inside the top of the composer card (used by desktop New Session). */
   header?: ReactNode;
   /** Auto-suggested next-step prompt shown as ghost text when the draft is empty. */
@@ -278,7 +278,7 @@ export interface ComposerProps {
   onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, header, suggestion, onDismissSuggestion }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, header, suggestion, onDismissSuggestion }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -289,9 +289,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const modelName = launch?.model || model || "";
   const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
-  useEffect(() => {
-    if (modelMenuSignal) setPanel("model");
-  }, [modelMenuSignal]);
   const compact = useCompactComposer();
   const modelTrigger = compact ? "na-model-button na-model-chip" : "na-model-button";
   const [slashSearch, setSlashSearch] = useState(false);
@@ -396,10 +393,14 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const hasDraftOption = Boolean(draft);
   const draftModel = draft?.model;
   const draftEffort = draft?.effort;
-  const choice: LaunchChoice = useMemo(
-    () => (hasDraftOption ? { model: draftModel ?? "", effort: draftEffort ?? "" } : launch ?? EMPTY_CHOICE),
-    [hasDraftOption, draftModel, draftEffort, launch],
-  );
+  const reportedEffort = starter ? undefined : session.effort;
+  const choice: LaunchChoice = useMemo(() => {
+    if (hasDraftOption) return { model: draftModel ?? "", effort: draftEffort ?? "" };
+    const local = launch ?? EMPTY_CHOICE;
+    // Reported settings are display-only unless the user explicitly edits the choice.
+    if (!reportedEffort || (local.effort && local.effort !== appliedEffort)) return local;
+    return { ...local, effort: reportedEffort };
+  }, [hasDraftOption, draftModel, draftEffort, launch, reportedEffort, appliedEffort]);
   const launchOptions=!!features?.includes("launchOptions");
   /** a Claude in a NexBot terminal switches at once (/model, /effort); anything else on its next start */
   const switchesNow=!draft && !starter && mode.kind==="send" && !mode.outside && session.engine==="claude";
@@ -592,8 +593,17 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   );
   const hasPastes = useMemo(() => extra.pastes.some((card) => card.content.length > 0), [extra.pastes]);
   const buildBody = () => {
-    const combinedText = combineTextAndPasteCards(text, extra.pastes);
-    return [invocation, goal ? "当前目标：" + goal : "", combinedText, ...notes.map((n) => "引用「" + n.quote + "」\n注释：" + n.body)].filter(Boolean).join("\n\n");
+    const parts = [invocation, goal ? "当前目标：" + goal : "", text.trim()].filter(Boolean);
+    let start = parts.reduce((length, part) => length + part.length + 2, 0);
+    const ranges: CliPasteRange[] = [];
+    for (const { content } of extra.pastes) {
+      if (!content) continue;
+      parts.push(content);
+      ranges.push({ start, length: content.length });
+      start += content.length + 2;
+    }
+    for (const note of notes) parts.push("引用「" + note.quote + "」\n注释：" + note.body);
+    return { body: parts.join("\n\n"), pasteRanges: ranges.length ? ranges : undefined };
   };
   // Only these transports already have a guarded native compaction operation.
   // A command advertised by another protocol (e.g. ACP) belongs to that protocol.
@@ -726,7 +736,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       }
       return;
     }
-    const body = buildBody();
+    const { body, pasteRanges } = buildBody();
     if (utf8ByteLength(body) > MAX_SEND_TEXT) {
       setError("内容太长");
       return;
@@ -735,7 +745,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       submitting.current = true;
       try {
         const pickedFiles = extra.files.map(entry=>entry.file);
-        if (hasPastes) starter.onStart(body, pickedFiles, true);
+        if (hasPastes) starter.onStart(body, pickedFiles, true, pasteRanges);
         else starter.onStart(body, pickedFiles);
         drafts.delete(key);saveExtras(key,{files:[],pastes:[],goal:null});
         if(mounted.current){skillRef.current="";setExtra(getExtras(key));change("");setSkill("");setPanel(null);onNotes?.([])}
@@ -762,7 +772,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     const uploads=kept.files.length>0;
     setSending(true);
     notifyListeners(sendKey);
-    if (uploads && !queuesWhileBusy) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
+    if (uploads && !queuesWhileBusy) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file), pasteRanges));
     let result:unknown;
     try {
       // Images use Core storage even when the executor cannot upload device files.
@@ -774,7 +784,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       // Retrying an unchanged draft keeps the original delivery even if the session is now busy.
       restoredRetries.delete(sendKey);
       result = active&&review ? await review.run("queue",targetSessionKey,{text:value})
-        : retry && retry.text === value && retry.scope === localCacheScope() ? await onSend(value, retry.options.delivery, retry)
+        : retry && retry.text === value && retry.scope === agentWorkspaceScope() ? await onSend(value, retry.options.delivery, retry)
+        : pasteRanges ? await onSend(value, queuesWhileBusy ? "queue" : undefined, undefined, pasteRanges)
         : queuesWhileBusy ? await onSend(value, "queue") : await onSend(value);
     } catch (cause) {
       floatFailures.set(sendKey, {
@@ -1240,7 +1251,7 @@ const ComposerToolbar = memo(function ComposerToolbar({
           <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
         </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={deviceId} engine={engine} live={liveModels}
           triggerClassName={modelTrigger} open={modelOpen} onOpenChange={onModelOpenChange}
-          choice={choice} onChange={onChoose} running={runningModel} disabled={pickerOff} note={pickerNote}
+          choice={choice} onChange={onChoose} running={runningModel} existingSession={showSessionMeta} disabled={pickerOff} note={pickerNote}
           accountId={accountId} accounts={accounts}
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}/>}

@@ -783,6 +783,23 @@
     font-size: 15px;
     font-weight: 650;
   }
+  .workspace-top-user {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 0 1 auto;
+    margin-inline-end: auto;
+    max-width: calc(100% - 56px);
+  }
+  .workspace-top-nickname .nickname-value {
+    font-size: 15.5px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    padding: 2px 4px;
+    color: inherit;
+  }
   .workspace-top-heading {
     font-size: 19px;
     font-weight: 700;

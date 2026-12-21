@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   CLI_LIMITS, CLI_MODEL_LIMITS, CLI_EFFORTS, SUMMARY_MAX, SKILL_LIMIT, skillCommandName, type SkillOption,
-  cliRef, isCliEffort, parseDeviceCliMessage, truncateUtf8,
+  cliRef, isCliEffort, parseDeviceCliMessage, resolveCliEffort, truncateUtf8,
   type CliErrorCode, type CliItem, type CliLaunchOptions, type CliModelCatalog,
   type CliOpArgs, type CliRequestResolvedBy, type CliRequestWire, type CliTeamDeviceConfig, type CliTeamStartMeta, type CliTurnReason, type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
@@ -69,12 +69,16 @@ interface AgyOptions {
   emit: (message: DeviceCliMessage) => void;
   ended: (id: string, turn: number, reason: CliTurnReason, error?: string) => void;
   teamConfig?: () => CliTeamDeviceConfig;
-  teamEnv?: (sessionId: string) => Promise<Record<string, string>>;
+  isWorker?: (sessionId: string) => boolean;
+  teamEnv?: (sessionId: string, isWorker?: boolean) => Promise<Record<string, string>>;
   onTeamBound?: (pendingId: string, realId: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
   onStreamDone?: (id: string, info: { model?: string }) => void;
   verifyIsolatedDir?: (dir: string, accountId?: string) => Promise<AgyVerifiedDirIdentity | void>;
   assertCanConnectDir?: (dir: string) => void;
+  /** Crash-recovery provenance hooks for owned AGY child processes (S2.07). */
+  onProcessSpawned?: (pid: number) => void;
+  onProcessExited?: (pid: number) => void;
 }
 
 interface Session {
@@ -142,10 +146,17 @@ function operationError(error: unknown): AgyError {
   return new AgyError("invalid", safeError(error));
 }
 
-function modelsFromOutput(output: string, configured: string, configuredEffort: string): CliModelCatalog {
+function agyModelSlug(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+export function modelsFromOutput(output: string, configured: string, configuredEffort: string): CliModelCatalog {
   const models = new Map<string, CliModelCatalog["models"][number]>();
+  const configuredTrimmed = configured.trim();
+  const configuredSlug = configuredTrimmed ? agyModelSlug(configuredTrimmed) : "";
   let current: string | undefined;
   let currentEffort: string | undefined;
+  let exactMatch = false;
   for (const line of output.split(/\r?\n/)) {
     const [raw, label] = line.trim().split(/\t+/);
     const id = agyModelId(raw);
@@ -155,13 +166,22 @@ function modelsFromOutput(output: string, configured: string, configuredEffort: 
     const model = models.get(base) ?? { id: base, label: clipUnits(label.replace(/\s+\([^)]*\)$/, ""), CLI_MODEL_LIMITS.label) || base, efforts: [] };
     if (variant && !model.efforts?.includes(variant)) model.efforts?.push(variant);
     models.set(base, model);
-    if (configured === id || configured === label) {
-      current = base;
-      currentEffort = variant;
+    if (configuredTrimmed) {
+      if (configuredTrimmed === id || configuredTrimmed === label || configuredSlug === id || configuredSlug === agyModelSlug(label)) {
+        current = base;
+        currentEffort = variant;
+        exactMatch = true;
+      } else if (!exactMatch && (configuredTrimmed === base || configuredSlug === base)) {
+        current = base;
+      }
     }
   }
   const rows = [...models.values()].slice(0, CLI_MODEL_LIMITS.models);
   for (const row of rows) row.efforts = CLI_EFFORTS.agy.filter((effort) => row.efforts?.includes(effort));
+  if (!currentEffort && configuredTrimmed) {
+    const paren = /\((low|medium|high|xhigh|max)\)\s*$/i.exec(configuredTrimmed)?.[1]?.toLowerCase();
+    if (paren && isCliEffort("agy", paren)) currentEffort = paren;
+  }
   if (isCliEffort("agy", configuredEffort)) currentEffort = configuredEffort;
   return { models: rows, ...(current ? { current } : {}), ...(currentEffort ? { currentEffort } : {}) };
 }
@@ -193,6 +213,24 @@ function parseCachedModelCatalog(raw: unknown): CliModelCatalog | null {
 
 function chosenConfig(response: AgyRecord, id: string, category: string): AgyRecord {
   return agyArray(response.configOptions).map(agyRecord).find((option) => option.id === id || option.category === category) ?? {};
+}
+
+export function agyOptionValues(options: unknown): string[] {
+  const out: string[] = [];
+  const visit = (entries: unknown) => {
+    for (const entry of agyArray(entries)) {
+      if (typeof entry === "string") {
+        if (entry) out.push(entry);
+        continue;
+      }
+      const record = agyRecord(entry);
+      const value = agyString(record.value);
+      if (value) out.push(value);
+      if (Array.isArray(record.options)) visit(record.options);
+    }
+  };
+  visit(options);
+  return out;
 }
 
 function nativeModel(response: AgyRecord): string | undefined {
@@ -670,11 +708,15 @@ export class AgyRuntime {
     if (!isAgyId(row.nativeId)) throw new AgyError("not_found", "找不到 Antigravity CLI 会话");
     const known = this.sessions.get(row.nativeId);
     if (known) {
+      if (!known.isWorker && this.options.isWorker?.(row.nativeId)) known.isWorker = true;
       if (!Object.keys(settings).length) return;
       if (known.active) throw new AgyError("busy", "等当前轮结束后再更改 Antigravity 设置");
       const acp = await this.connect(known, true);
       try {
-        await this.configure(known, acp, settings);
+        const effectiveSettings = settings.model && settings.effort === undefined && known.settings.effort
+          ? { ...settings, effort: known.settings.effort }
+          : settings;
+        await this.configure(known, acp, effectiveSettings);
       } catch (error) {
         throw operationError(error);
       } finally {
@@ -688,7 +730,7 @@ export class AgyRuntime {
       row.cwd,
       settings,
       target?.dir || row.configDir,
-      false,
+      Boolean(this.options.isWorker?.(row.nativeId)),
       target?.builtIn,
       target?.accountId,
     );
@@ -890,7 +932,7 @@ export class AgyRuntime {
       const [executable, proxy, teamEnv] = await Promise.all([
         this.options.executable(),
         this.proxyEnvironment(),
-        this.options.teamEnv ? this.options.teamEnv(pendingId).catch(() => ({})) : Promise.resolve({}),
+        this.options.teamEnv ? this.options.teamEnv(pendingId, session.isWorker).catch(() => ({})) : Promise.resolve({}),
       ]);
       if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
       let launchDir = session.dir;
@@ -919,12 +961,15 @@ export class AgyRuntime {
         throw operationError(error);
       }
       this.processes.add(acp);
+      if (acp.pid) this.options.onProcessSpawned?.(acp.pid);
       session.acp = acp;
       const abortIfDisposed = () => {
         if (!this.disposed) return;
         this.processes.delete(acp);
         if (session.acp === acp) session.acp = undefined;
-        void acp.close().catch(() => {});
+        void acp.close().finally(() => {
+          if (acp.pid) this.options.onProcessExited?.(acp.pid);
+        }).catch(() => {});
         throw new AgyError("paused", "本机控制已暂停");
       };
       try {
@@ -981,12 +1026,32 @@ export class AgyRuntime {
       const value = settings[kind];
       if (!value) continue;
       const option = chosenConfig(response, configId, configId);
-      if (option.currentValue !== value) {
-        const configured = await acp.request("session/set_config_option", { sessionId: session.id, configId: agyString(option.id) || configId, value });
+      let desired = value;
+      if (kind === "effort") {
+        if (Array.isArray(response.configOptions) && !agyString(option.id)) {
+          delete session.settings.effort;
+          continue;
+        }
+        if (Array.isArray(option.options)) {
+          const allowed = agyOptionValues(option.options).filter((level) => isCliEffort("agy", level));
+          if (!allowed.length) {
+            delete session.settings.effort;
+            continue;
+          }
+          const resolved = resolveCliEffort("agy", allowed, value);
+          if (!resolved) {
+            delete session.settings.effort;
+            continue;
+          }
+          desired = resolved;
+        }
+      }
+      if (option.currentValue !== desired) {
+        const configured = await acp.request("session/set_config_option", { sessionId: session.id, configId: agyString(option.id) || configId, value: desired });
         response = { ...response, ...configured };
       }
-      session.settings[kind] = value;
-      if (kind === "model") session.model = nativeModel(response) ?? value;
+      session.settings[kind] = desired;
+      if (kind === "model") session.model = nativeModel(response) ?? desired;
     }
     session.model = nativeModel(response) ?? session.model;
   }
@@ -1007,6 +1072,7 @@ export class AgyRuntime {
     void closing.then(
       () => {
         this.processes.delete(acp);
+        if (acp.pid) this.options.onProcessExited?.(acp.pid);
         if (session.closing === closing) session.closing = undefined;
       },
       () => { /* Retain the failure so this session cannot acquire a second writer. */ },

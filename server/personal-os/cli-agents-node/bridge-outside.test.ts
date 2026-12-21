@@ -1,7 +1,9 @@
 // Sessions that run outside nex_bot's terminals: a Claude inbox, a shared Codex daemon and
 // Codex App chats that live only in the App's database. Everything here is synthetic: an
 // in-process inbox server, a fake JSON-RPC daemon peer and a sqlite file made for the test.
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { promisify } from "node:util";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -136,6 +138,62 @@ function liveClaude(pid: number, id: string, status: string, extra: Rec = {}): s
 function writeKey(pid: number, socketPath: string): void {
   writeFileSync(path.join(claudeDir, "sessions", keyFileName(pid, socketPath)), JSON.stringify({ peerToken: TOKEN, procStartFt: "1", pidDomain: "x" }));
 }
+
+describe("native nex open", () => {
+  it("publishes only while linked and authorizes a live project without borrowing a managed identity", async () => {
+    const home = path.join(root, "home");
+    const bin = path.join(home, ".nexbot", "bin");
+    const endpoint = path.join(root, "data", "cli-agents-bin", "open.json");
+    const launcher = path.join(bin, process.platform === "win32" ? "nex.cmd" : "nex");
+    const skill = path.join(home, ".agents", "skills", "nex-open", "SKILL.md");
+    const existing = path.join(home, ".claude", "skills", "nex-open");
+    mkdirSync(existing, { recursive: true });
+    writeFileSync(path.join(existing, "SKILL.md"), "user skill");
+    const staleManaged = path.join(home, ".codex", "skills", "nex-open");
+    mkdirSync(staleManaged, { recursive: true });
+    writeFileSync(path.join(staleManaged, "SKILL.md"), "<!-- NexBot managed nex-open launcher -->\nstale skill\n");
+    workDir = realpathSync(workDir);
+    liveClaude(501, CID(1), "idle");
+    liveClaude(502, CID(2), "idle");
+    const t = setup({ nativeOpen: true });
+    expect(existsSync(launcher)).toBe(false);
+    await t.start();
+    await until(() => existsSync(endpoint));
+    const credentials = JSON.parse(readFileSync(endpoint, "utf8"));
+    if (process.platform !== "win32") expect(statSync(endpoint).mode & 0o077).toBe(0);
+    expect(readFileSync(launcher, "utf8")).not.toContain(credentials.token);
+    expect(readFileSync(skill, "utf8")).toContain("open --list");
+    expect(readFileSync(skill, "utf8")).toContain("nex start");
+    expect(readFileSync(path.join(staleManaged, "SKILL.md"), "utf8")).toContain("nex start");
+    expect(readFileSync(path.join(existing, "SKILL.md"), "utf8")).toBe("user skill");
+    const invoke = (cwd: string) => promisify(execFile)(
+      process.platform === "win32" ? process.execPath : launcher,
+      [...(process.platform === "win32" ? [path.join(root, "data", "cli-agents-bin", "nex.mjs")] : []),
+        "open", "codex", "--device", "Mac Air", "--cwd", "~/Remote project", "--text", "检查改动", "--json"],
+      { cwd, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } },
+    );
+    await expect(invoke(root)).rejects.toMatchObject({ code: 1 });
+    const result = invoke(workDir);
+    await until(() => t.messages.some((m) => m.type === "cli.team.call"));
+    const call = t.messages.find((m) => m.type === "cli.team.call")!;
+    expect(call).toMatchObject({ ref: null, command: "open", args: {
+      sourceCwd: workDir, device: "Mac Air", cwd: "~/Remote project", agent: "codex", text: "检查改动",
+    } });
+    expect(JSON.stringify(call)).not.toContain(credentials.token);
+    t.bridge.handle({ type: "cli.team.result", callId: call.callId, ok: true, data: { key: "device:codex:fresh" } });
+    expect(JSON.parse((await result).stdout).data.key).toBe("device:codex:fresh");
+    t.bridge.unlink();
+    expect(existsSync(endpoint)).toBe(false);
+    expect(existsSync(launcher)).toBe(false);
+    expect(existsSync(skill)).toBe(false);
+    expect(readFileSync(path.join(existing, "SKILL.md"), "utf8")).toBe("user skill");
+    await t.start();
+    await until(() => existsSync(endpoint));
+    expect(JSON.parse(readFileSync(endpoint, "utf8")).token).not.toBe(credentials.token);
+    await t.bridge.detach();
+    expect(existsSync(endpoint)).toBe(false);
+  });
+});
 
 describe("Claude inbox", () => {
   it("marks a live session in the user's terminal as sendable and keeps the socket off the wire", async () => {

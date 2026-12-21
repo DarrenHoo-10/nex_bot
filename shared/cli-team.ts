@@ -3,6 +3,7 @@
 // the same types, strict wire parsers, and pure-`nex` command validator.
 import type { CliContextUsage, CliGitCounts, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { formatCompactTokens } from "./token-count.ts";
+import { parseNexFindingsArg } from "./cli-findings-arg.mjs";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
@@ -170,6 +171,8 @@ export interface CliTeamDeviceConfig {
   networkProxy?: CliNetworkProxyMode;
   /** Lead session refs currently owning an active or paused collaboration run on this device. */
   activeLeadRefs?: CliSessionRef[];
+  /** Worker session refs currently participating in an active or paused collaboration run on this device. */
+  activeWorkerRefs?: CliSessionRef[];
   /** Collaboration runs on this device that are still active or paused. Absent from older Cores:
    * the device then keeps every worker terminal it launched instead of retiring finished ones. */
   activeTeamRuns?: string[];
@@ -834,6 +837,8 @@ export interface ParsedPureNexCommand {
   subcommand: string | null;
   tokens: string[];
   fileArgs: string[];
+  /** Explicit `--cwd` target passed to `nex start`, checked separately against workspace scope. */
+  cwdArg?: string;
 }
 
 /** Parses a strictly standalone `nex <subcommand> [args...]` invocation with
@@ -845,7 +850,9 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (SHELL_META_RE.test(trimmed) || ESCAPED_QUOTE_RE.test(trimmed)) return null;
 
   const tokens: string[] = [];
+  const rawTokens: string[] = [];
   const unquotedBackslash: boolean[] = [];
+  let tokenStart = 0;
   let current = "";
   let currentHasUnquotedBackslash = false;
   let quote: "'" | '"' | null = null;
@@ -863,10 +870,12 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
     if (/\s/.test(ch)) {
       if (current) {
         tokens.push(current);
+        rawTokens.push(trimmed.slice(tokenStart, i));
         unquotedBackslash.push(currentHasUnquotedBackslash);
         current = "";
         currentHasUnquotedBackslash = false;
       }
+      tokenStart = i + 1;
       continue;
     }
     if (ch === "\\") currentHasUnquotedBackslash = true;
@@ -875,22 +884,24 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (quote !== null) return null;
   if (current) {
     tokens.push(current);
+    rawTokens.push(trimmed.slice(tokenStart));
     unquotedBackslash.push(currentHasUnquotedBackslash);
   }
   if (tokens.length === 0) return null;
 
   // Reject unquoted backslashes conservatively (POSIX shells interpret them as escapes that could
   // hide a `--file` option outside `fileArgs`), permitting only unambiguous Windows paths already
-  // bound to `--file` / `--findings`.
+  // bound to `--file` / `--findings` / `--cwd`.
   const SAFE_WIN_PATH_RE = /^(?:[A-Za-z]:\\|\.\\|\.\.\\)[^\s]+$/;
   for (let i = 0; i < tokens.length; i++) {
     if (!unquotedBackslash[i]) continue;
     const tok = tokens[i]!;
     const prev = i > 0 ? tokens[i - 1] : undefined;
-    const isFileFlagVal = (prev === "--file" || prev === "--findings") && SAFE_WIN_PATH_RE.test(tok) && !tok.includes("\\-");
+    const isFileFlagVal = (prev === "--file" || prev === "--findings" || prev === "--cwd") && SAFE_WIN_PATH_RE.test(tok) && !tok.includes("\\-");
     const isEqFileFlagVal =
       (tok.startsWith("--file=") && SAFE_WIN_PATH_RE.test(tok.slice("--file=".length)) && !tok.includes("\\-")) ||
-      (tok.startsWith("--findings=") && SAFE_WIN_PATH_RE.test(tok.slice("--findings=".length)) && !tok.includes("\\-"));
+      (tok.startsWith("--findings=") && SAFE_WIN_PATH_RE.test(tok.slice("--findings=".length)) && !tok.includes("\\-")) ||
+      (tok.startsWith("--cwd=") && SAFE_WIN_PATH_RE.test(tok.slice("--cwd=".length)) && !tok.includes("\\-"));
     if (!isFileFlagVal && !isEqFileFlagVal) return null;
   }
 
@@ -943,29 +954,472 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   }
 
   const fileArgs: string[] = [];
+  let cwdArg: string | undefined;
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (tok === "--file" || tok === "--findings") {
-      const value = tokens[++i];
+    if (tok === "--file" || tok.startsWith("--file=")) {
+      const value = tok === "--file" ? tokens[++i] : tok.slice("--file=".length);
       if (!value) return null;
       fileArgs.push(value);
-    } else if (tok.startsWith("--file=")) {
-      const value = tok.slice("--file=".length);
+    } else if (tok === "--cwd" || tok.startsWith("--cwd=")) {
+      if (sub !== "start" || cwdArg !== undefined) return null;
+      const value = tok === "--cwd" ? tokens[++i] : tok.slice("--cwd=".length);
       if (!value) return null;
-      fileArgs.push(value);
-    } else if (tok.startsWith("--findings=")) {
-      const value = tok.slice("--findings=".length);
+      cwdArg = value;
+    } else if (tok === "--findings" || tok.startsWith("--findings=")) {
+      if (sub !== "report") return null;
+      const prefix = tok === "--findings" ? "" : "--findings=";
+      const value = prefix ? tok.slice(prefix.length) : tokens[++i];
       if (!value) return null;
-      fileArgs.push(value);
+      const parsed = parseNexFindingsArg(value);
+      if (parsed === null) return null;
+      if (typeof parsed === "string") {
+        fileArgs.push(parsed);
+      } else {
+        // Bare brackets can expand as a shell glob instead of reaching the CLI as an array.
+        const raw = rawTokens[i];
+        if (raw !== `${prefix}'${value}'` && raw !== `${prefix}"${value}"`) return null;
+      }
     }
   }
-  return { bin, subcommand: sub, tokens, fileArgs };
+  return { bin, subcommand: sub, tokens, fileArgs, ...(cwdArg !== undefined ? { cwdArg } : {}) };
 }
 
 /** Returns true ONLY for a single standalone `nex <subcommand> [args...]` invocation
  * with balanced quotes and zero shell metacharacters. Never approves chained commands. */
 export function isPureNexCommand(command: unknown): boolean {
   return parsePureNexCommand(command) !== null;
+}
+
+// ---------------------------------------------------------------------------
+// Direct agent-CLI bypass detector (shared by Claude PreToolUse & PATH guard shims)
+
+export type GuardedTeamEngine = "claude" | "codex" | "agy";
+export const GUARDED_TEAM_ENGINES: readonly GuardedTeamEngine[] = ["claude", "codex", "agy"];
+
+const SAFE_DIRECT_COMMON_FIRST = new Set(["--version", "-V", "--help", "-h", "help", "version"]);
+const SAFE_DIRECT_SUBCOMMANDS: Record<GuardedTeamEngine, ReadonlySet<string>> = {
+  claude: new Set(["-v", "mcp", "plugin", "plugins", "doctor", "config", "update", "install", "setup-token", "auth", "login", "logout", "migrate-installer"]),
+  codex: new Set(["login", "logout", "auth", "mcp", "mcp-server", "app-server", "completion", "features", "debug"]),
+  agy: new Set(["-v", "acp", "auth", "login", "logout", "account", "accounts", "models", "config", "doctor", "mcp", "update", "version"]),
+};
+
+/** Returns true ONLY when invoking a guarded agent CLI with non-delegation
+ * inspection/protocol/admin arguments (never a prompt, exec, resume, or piped run). */
+export function isSafeDirectAgentCliArgs(engine: GuardedTeamEngine, args: readonly string[]): boolean {
+  if (args.length === 0) return false;
+  const first = args[0]!;
+  if (SAFE_DIRECT_COMMON_FIRST.has(first)) return true;
+  if (SAFE_DIRECT_SUBCOMMANDS[engine].has(first.toLowerCase())) return true;
+  return false;
+}
+
+export function directAgentCliBypassError(engine: GuardedTeamEngine, isWorker = false): string {
+  if (isWorker) {
+    return `[NexBot] 当前会话是协作工人，禁止在终端直接调用 ${engine} CLI。请只完成分配给你的任务；如需主会话协助，请运行 \`nex ask\` 或 \`nex escalate\`。`;
+  }
+  return `[NexBot] 当前在 NexBot 托管会话中，禁止绕过协作模式直接调用 ${engine} CLI（直接调用不会建立父子关联，也不会自动回传结果）。请先运行 \`nex guide\`，再使用 \`nex start ${engine}\`（或 MCP 工具 \`nex_start\`）派发协作工人；跨仓库或已有工作树可用 \`--cwd <绝对路径>\`，多轮评审请用 \`nex send <工人名>\` 复用已有工人。`;
+}
+
+function splitCommandSegments(input: string): string[][] {
+  const segments: string[][] = [];
+  let tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  const pushToken = () => {
+    if (current) {
+      tokens.push(current);
+      current = "";
+    }
+  };
+  const pushSegment = () => {
+    pushToken();
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+  };
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+        const next = input[i + 1]!;
+        if (next === '"' || next === "\\") {
+          current += next;
+          i++;
+          continue;
+        }
+      }
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      pushSegment();
+      continue;
+    }
+    if (ch === "|") {
+      if (input[i + 1] === "|") i++;
+      pushSegment();
+      continue;
+    }
+    if (ch === "&") {
+      if (input[i + 1] === "&") {
+        i++;
+        pushSegment();
+        continue;
+      }
+      // Preserve shell redirections (`2>&1`, `<&0`, `&>file`), while splitting on Bash/cmd `&`
+      // command separators and PowerShell's call operator `&`.
+      const prev = i > 0 ? input[i - 1] : "";
+      const next = i + 1 < input.length ? input[i + 1] : "";
+      if (prev === ">" || prev === "<" || next === ">") {
+        current += ch;
+        continue;
+      }
+      pushSegment();
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === "(") {
+      pushSegment();
+      i++;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "`") {
+      pushSegment();
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    current += ch;
+  }
+  // Flush even if a long command was truncated mid-quote before reaching the hook.
+  pushSegment();
+  return segments;
+}
+
+/** Extracts `$(...)` and backtick command substitutions embedded inside double-quoted strings. */
+function extractDoubleQuotedSubstitutions(input: string): string[] {
+  const found: string[] = [];
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < input.length) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "$" && input[i + 1] === "(") {
+        const start = i + 2;
+        let depth = 1;
+        let j = start;
+        let innerQuote: "'" | '"' | null = null;
+        while (j < input.length && depth > 0) {
+          const c = input[j]!;
+          if (innerQuote) {
+            if (c === "\\" && innerQuote === '"' && j + 1 < input.length) {
+              j += 2;
+              continue;
+            }
+            if (c === innerQuote) innerQuote = null;
+          } else if (c === "'" || c === '"') {
+            innerQuote = c;
+          } else if (c === "(") {
+            depth++;
+          } else if (c === ")") {
+            depth--;
+          }
+          j++;
+        }
+        const inner = depth === 0 ? input.slice(start, j - 1) : input.slice(start);
+        if (inner.trim()) found.push(inner);
+        i = j - 1;
+        continue;
+      }
+      if (ch === "`") {
+        const start = i + 1;
+        let j = start;
+        while (j < input.length) {
+          if (input[j] === "\\" && j + 1 < input.length) {
+            j += 2;
+            continue;
+          }
+          if (input[j] === "`") break;
+          j++;
+        }
+        const inner = input.slice(start, j);
+        if (inner.trim()) found.push(inner);
+        i = j;
+        continue;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+  }
+  return found;
+}
+
+function commandBasename(token: string): string {
+  const normalized = token.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  const base = (idx >= 0 ? normalized.slice(idx + 1) : normalized).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
+}
+
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_WRAPPER_BINS = new Set(["bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"]);
+const SHELL_PREFIX_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{", "}"]);
+const SIMPLE_PREFIX_WRAPPERS = new Set(["&", ".", "command", "exec", "nohup", "call", "time"]);
+const STANDALONE_REDIR_RE = /^(?:\d?[<>]|>>|\d?>>|&>|&>>|>\| |<>)$/.source.replace(" ", "");
+const STANDALONE_REDIR_TOKEN_RE = new RegExp(STANDALONE_REDIR_RE);
+const ATTACHED_REDIR_TOKEN_RE = /^(?:\d?>[>&]?|\d?>>|&>>?|\d?<).+/;
+const SUDO_VALUE_FLAGS = new Set(["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-C", "--close-from", "-T", "--command-timeout"]);
+
+function detectShellWrapperBypass(bin: string, rest: readonly string[], depth: number): { engine: GuardedTeamEngine } | null {
+  if (depth >= 2 || !SHELL_WRAPPER_BINS.has(bin)) return null;
+  const joinsRemaining = bin === "cmd" || bin === "pwsh" || bin === "powershell";
+  for (let j = 0; j < rest.length - 1; j++) {
+    const flag = rest[j]!.toLowerCase();
+    if (flag === "-c" || flag === "/c" || flag === "/k" || flag === "-command" || flag === "-lc" || flag === "-ic") {
+      const innerText = joinsRemaining ? rest.slice(j + 1).join(" ") : rest[j + 1]!;
+      const inner = detectDirectAgentCliBypass(innerText, depth + 1);
+      if (inner) return inner;
+      break;
+    }
+  }
+  return null;
+}
+
+function detectStartProcessBypass(rest: readonly string[], depth: number): { engine: GuardedTeamEngine } | null {
+  let filePath: string | null = null;
+  const procArgs: string[] = [];
+  const startProcValueFlags = new Set([
+    "-workingdirectory",
+    "-verb",
+    "-windowstyle",
+    "-redirectstandardoutput",
+    "-redirectstandarderror",
+    "-redirectstandardinput",
+    "-credential",
+  ]);
+  const startProcBoolFlags = new Set(["-wait", "-nonewwindow", "-passthru", "-loaduserprofile", "-usenewwindow"]);
+  const stripArgCommas = (tok: string): string => tok.replace(/^,+|,+$/g, "");
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i]!;
+    const lower = tok.toLowerCase();
+    if ((lower === "-filepath" || lower === "-f") && i + 1 < rest.length) {
+      filePath = rest[++i]!;
+      continue;
+    }
+    if (lower === "-argumentlist" || lower === "-args") {
+      // PowerShell `-ArgumentList` accepts comma-separated string arrays like `'-Command', 'C:\path\agy.exe review'`.
+      while (i + 1 < rest.length) {
+        const next = rest[i + 1]!;
+        const nextLower = next.toLowerCase();
+        if (nextLower === "-filepath" || nextLower === "-f" || startProcValueFlags.has(nextLower) || startProcBoolFlags.has(nextLower)) {
+          break;
+        }
+        i++;
+        const cleaned = stripArgCommas(next).trim();
+        if (cleaned) procArgs.push(cleaned);
+      }
+      continue;
+    }
+    if (lower.startsWith("-")) {
+      if (startProcValueFlags.has(lower) && i + 1 < rest.length) i++;
+      continue;
+    }
+    const cleaned = stripArgCommas(tok).trim();
+    if (!cleaned) continue;
+    if (!filePath) filePath = cleaned;
+    else procArgs.push(cleaned);
+  }
+  if (!filePath) return null;
+  const bin = commandBasename(filePath);
+  if (bin === "claude" || bin === "codex" || bin === "agy") {
+    const flatArgs = procArgs.flatMap((entry) => entry.split(/\s+/).filter(Boolean));
+    return isSafeDirectAgentCliArgs(bin, flatArgs) ? null : { engine: bin };
+  }
+  if (depth < 2 && SHELL_WRAPPER_BINS.has(bin)) {
+    const wrapped = detectShellWrapperBypass(bin, procArgs, depth);
+    if (wrapped) return wrapped;
+    // Also inspect `-ArgumentList` passed as a single combined string (e.g. `"-Command C:\path\agy.exe review"`).
+    if (procArgs.length > 0) {
+      const reparsed = splitCommandSegments(procArgs.join(" "))[0] ?? [];
+      const fromCombined = detectShellWrapperBypass(bin, reparsed, depth);
+      if (fromCombined) return fromCombined;
+    }
+  }
+  return null;
+}
+
+function detectBypassInTokens(tokens: readonly string[], depth: number): { engine: GuardedTeamEngine } | null {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    const lower = tok.toLowerCase();
+    if (SIMPLE_PREFIX_WRAPPERS.has(lower) || SHELL_PREFIX_KEYWORDS.has(lower)) {
+      i++;
+      continue;
+    }
+    if (STANDALONE_REDIR_TOKEN_RE.test(tok)) {
+      i += 2;
+      continue;
+    }
+    if (ATTACHED_REDIR_TOKEN_RE.test(tok)) {
+      i++;
+      continue;
+    }
+    if (ENV_ASSIGN_RE.test(tok)) {
+      i++;
+      continue;
+    }
+    if (lower === "env") {
+      i++;
+      while (i < tokens.length) {
+        const next = tokens[i]!;
+        if (next === "-u" || next === "--unset" || next === "-C" || next === "--chdir") {
+          i += 2;
+          continue;
+        }
+        if (next.startsWith("-") || ENV_ASSIGN_RE.test(next)) {
+          i++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (lower === "sudo" || lower === "doas") {
+      i++;
+      while (i < tokens.length) {
+        const next = tokens[i]!;
+        if (next === "--") {
+          i++;
+          break;
+        }
+        if (SUDO_VALUE_FLAGS.has(next)) {
+          i += 2;
+          continue;
+        }
+        if (next.startsWith("-") || ENV_ASSIGN_RE.test(next)) {
+          i++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (lower === "nice") {
+      i++;
+      while (i < tokens.length) {
+        const next = tokens[i]!;
+        if (next === "-n" || next === "--adjustment") {
+          i += 2;
+          continue;
+        }
+        if (next.startsWith("-")) {
+          i++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (lower === "stdbuf") {
+      i++;
+      while (i < tokens.length) {
+        const next = tokens[i]!;
+        if (next === "-i" || next === "-o" || next === "-e") {
+          i += 2;
+          continue;
+        }
+        if (next.startsWith("-")) {
+          i++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (lower === "start") {
+      i++;
+      while (i < tokens.length && tokens[i]!.startsWith("/")) {
+        i++;
+      }
+      continue;
+    }
+    if (lower === "timeout") {
+      i++;
+      while (i < tokens.length) {
+        const next = tokens[i]!;
+        if (next === "-k" || next === "-s" || next === "--kill-after" || next === "--signal") {
+          i += 2;
+          continue;
+        }
+        if (next.startsWith("-")) {
+          i++;
+          continue;
+        }
+        if (/^\d+(?:\.\d+)?[smhd]?$/i.test(next)) {
+          i++;
+          break;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  if (i >= tokens.length) return null;
+  const bin = commandBasename(tokens[i]!);
+  const rest = tokens.slice(i + 1);
+  if (bin === "claude" || bin === "codex" || bin === "agy") {
+    return isSafeDirectAgentCliArgs(bin, rest) ? null : { engine: bin };
+  }
+  if (bin === "start-process" || bin === "saps") {
+    return detectStartProcessBypass(rest, depth);
+  }
+  if (depth < 2 && (bin === "eval" || bin === "iex" || bin === "invoke-expression") && rest.length > 0) {
+    return detectDirectAgentCliBypass(rest.join(" "), depth + 1);
+  }
+  if (depth < 2 && SHELL_WRAPPER_BINS.has(bin)) {
+    const inner = detectShellWrapperBypass(bin, rest, depth);
+    if (inner) return inner;
+  }
+  return null;
+}
+
+/** Detects a shell command attempting to directly invoke `claude`, `codex`, or `agy`
+ * for prompting/review/delegation instead of going through `nex start`. Safe for
+ * long or truncated commands. */
+export function detectDirectAgentCliBypass(command: unknown, depth = 0): { engine: GuardedTeamEngine } | null {
+  if (typeof command !== "string" || !command.trim() || depth > 2) return null;
+  for (const segment of splitCommandSegments(command)) {
+    const hit = detectBypassInTokens(segment, depth);
+    if (hit) return hit;
+  }
+  if (depth < 2) {
+    for (const sub of extractDoubleQuotedSubstitutions(command)) {
+      const hit = detectDirectAgentCliBypass(sub, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,7 +1610,7 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
   for (const engine of ENGINES) {
     const raw = permsInput?.[engine];
     if (raw === "default" || (typeof raw === "string" && (PERMISSION_MODES as readonly string[]).includes(raw))) {
-      defaultPermissions[engine] = raw as CliPermissionMode | "default";
+      defaultPermissions[engine] = raw === "auto" ? "ask" : raw as CliPermissionMode | "default";
     }
   }
   const script = typeof row.script === "string"
@@ -1209,6 +1663,9 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
   const activeLeadRefs = Array.isArray(row.activeLeadRefs)
     ? [...new Set(row.activeLeadRefs.slice(0, 100).filter(isRef))]
     : undefined;
+  const activeWorkerRefs = Array.isArray(row.activeWorkerRefs)
+    ? [...new Set(row.activeWorkerRefs.slice(0, 200).filter(isRef))]
+    : undefined;
   const activeTeamRuns = Array.isArray(row.activeTeamRuns)
     ? [...new Set(row.activeTeamRuns.slice(0, 200).filter((id): id is string => typeof id === "string" && RUN_ID_RE.test(id)))]
     : undefined;
@@ -1220,6 +1677,7 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
     allowNexInAsk: row.allowNexInAsk,
     ...(networkProxy ? { networkProxy } : {}),
     ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
+    ...(activeWorkerRefs !== undefined ? { activeWorkerRefs } : {}),
     ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
   };
 }

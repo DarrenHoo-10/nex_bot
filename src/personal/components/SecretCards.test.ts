@@ -145,6 +145,29 @@ describe("SecretFillCard", () => {
     });
     expect(mocks.submitSecretRequest).toHaveBeenCalledWith("req_fill_2", { api_key: "sk-rotated-999999" });
   });
+
+  it("opens the secrets vault with the saved itemId when clicking the collapsed saved card", async () => {
+    const onOpenVault = vi.fn();
+    mocks.submitSecretRequest.mockResolvedValueOnce({
+      ok: true,
+      requestId: fillCard.requestId,
+      itemId: "sec_abcdef234567",
+      scene: fillCard.scene,
+      version: 1,
+    });
+    await act(async () => {
+      root.render(createElement(SecretFillCard, { card: fillCard, onOpenVault }));
+    });
+    const apiKeyInput = container.querySelector<HTMLInputElement>('input[name="api_key"]')!;
+    await act(async () => { setInputValue(apiKeyInput, "sk-jump-vault"); });
+    await act(async () => {
+      container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    const savedBtn = container.querySelector<HTMLButtonElement>('button[data-secret-status="provided"]');
+    expect(savedBtn).not.toBeNull();
+    await act(async () => { savedBtn!.click(); });
+    expect(onOpenVault).toHaveBeenCalledWith("sec_abcdef234567");
+  });
 });
 
 describe("SecretRevealCard", () => {

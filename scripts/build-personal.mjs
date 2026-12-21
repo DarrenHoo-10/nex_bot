@@ -3,7 +3,7 @@ import { build } from "esbuild";
 import { build as viteBuild } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync, cpSync, realpathSync, existsSync, readdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync, cpSync, realpathSync, existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
@@ -16,11 +16,12 @@ import { themeBootPlugin } from "../shared/theme-boot.ts";
 import { stagePdfRuntime } from "./stage-pdf-runtime.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const config = parse(readFileSync(path.join(root, "electron-builder.client.yml"), "utf8"));
-const { shell: htmlPreviewShell } = await import('./build-html-preview.mjs');
-const output = path.join(root, "dist-personal");
 const coreOnly = process.argv.includes("--core");
 const shellOnly = process.argv.includes("--shell");
+const headlessCore = process.argv.includes("--headless-core");
 if (coreOnly && shellOnly) throw new Error("Choose either --core or --shell");
+if (headlessCore && !coreOnly) throw new Error("--headless-core requires --core");
+const output = path.join(root, headlessCore ? "dist-personal-headless" : "dist-personal");
 if (!coreOnly) {
 const platform = process.platform, arch = process.arch;
 if (!["win32", "darwin"].includes(platform)) throw new Error("Personal desktop packaging supports Windows and macOS");
@@ -39,6 +40,10 @@ if (!existsSync(electronExe) || spawnSync(electronExe, ["-p", "process.versions.
 if (!coreOnly) await import("./build-client-executor.mjs");
 if (shellOnly) { console.log("Desktop client runtime prepared"); process.exit(0); }
 const serverOutput = path.join(output, "server");
+const headlessForbidden = ["ui", "computer-runtime"];
+if (headlessCore) {
+  for (const dir of headlessForbidden) rmSync(path.join(serverOutput, dir), { recursive: true, force: true });
+}
 mkdirSync(path.join(serverOutput, "core"), { recursive: true });
 // These SDKs resolve package data relative to their CommonJS entry at runtime.
 const externalSdks = ["@larksuiteoapi/node-sdk", "@google-cloud/speech"];
@@ -68,25 +73,33 @@ async function stageExternalSdk(name) {
   }
   writeFileSync(markerPath, `${marker}\n`, "utf8");
 }
-const uiTask = (async () => {
-  await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss(), themeBootPlugin()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
-  await buildFeishuAvatars(root, path.join(serverOutput, "ui"));
-  const webVersion = config.extraMetadata.version;
-  if (typeof webVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(webVersion)) throw new Error("Invalid NexBot release version");
-  const indexHtml = path.join(serverOutput, "ui", "index.html");
-  const html = readFileSync(indexHtml, "utf8");
-  const revision = createHash("sha256").update(webVersion).update(html).digest("hex").slice(0, 16);
-  const versionedHtml = html.replace("</head>", `<meta name="nexbot-web-version" content="${webVersion}"><meta name="nexbot-web-revision" content="${revision}"></head>`);
-  writeFileSync(indexHtml, versionedHtml);
-  writeFileSync(path.join(serverOutput, "ui", "personal.html"), versionedHtml);
-  writeFileSync(path.join(serverOutput, "ui", "html-preview.html"), htmlPreviewShell);
-})();
+const uiTask = headlessCore
+  ? Promise.resolve()
+  : (async () => {
+      const { shell: htmlPreviewShell } = await import("./build-html-preview.mjs");
+      await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss(), themeBootPlugin()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
+      await buildFeishuAvatars(root, path.join(serverOutput, "ui"));
+      const webVersion = config.extraMetadata.version;
+      if (typeof webVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(webVersion)) throw new Error("Invalid NexBot release version");
+      const indexHtml = path.join(serverOutput, "ui", "index.html");
+      const html = readFileSync(indexHtml, "utf8");
+      const revision = createHash("sha256").update(webVersion).update(html).digest("hex").slice(0, 16);
+      const versionedHtml = html.replace("</head>", `<meta name="nexbot-web-version" content="${webVersion}"><meta name="nexbot-web-revision" content="${revision}"></head>`);
+      writeFileSync(indexHtml, versionedHtml);
+      writeFileSync(path.join(serverOutput, "ui", "personal.html"), versionedHtml);
+      writeFileSync(path.join(serverOutput, "ui", "html-preview.html"), htmlPreviewShell);
+    })();
+const computerRuntimeTask = headlessCore
+  ? Promise.resolve()
+  : ["win32", "darwin", "linux"].includes(process.platform)
+    ? stagePersonalComputerRuntime()
+    : Promise.resolve();
 // PDF.js keeps its fake-worker module adjacent and loads the canvas shim using
 // createRequire. Ship only its pruned legacy Node runtime plus the required native binary.
 const modules = path.join(serverOutput, "node_modules");
 const { pdfRequire } = stagePdfRuntime(root, modules);
 await Promise.all([
-  ["win32", "darwin", "linux"].includes(process.platform) ? stagePersonalComputerRuntime() : Promise.resolve(),
+  computerRuntimeTask,
   uiTask,
   ...externalSdks.map(stageExternalSdk),
   build({ entryPoints: ["server/personal-os/index.ts", "server/personal-os/workspaces.ts", "server/personal-os/worker.ts"].map((file) => path.join(root, file)), outdir: path.join(serverOutput, "core"), bundle: true, platform: "node", target: "node22", format: "esm", legalComments: "linked", define: { PI_BUNDLED_NODE: "true" }, external: ["pdfjs-dist/legacy/build/pdf.mjs", ...externalSdks], banner: { js: "import { createRequire as nexCreateRequire } from 'node:module'; const require = nexCreateRequire(import.meta.url);" } }),
@@ -109,4 +122,11 @@ copyFileSync(path.join(root, "deploy/core/README.md"), path.join(serverOutput, "
 const feishuSmoke = spawnSync(process.execPath, [path.join(root, "scripts/verify-packaged-feishu.mjs"), serverOutput], { stdio: "inherit" });
 if (feishuSmoke.error) throw feishuSmoke.error;
 if (feishuSmoke.status !== 0) throw new Error("Packaged Feishu registration check failed");
-console.log("Backend service build complete:", serverOutput);
+if (headlessCore) {
+  for (const dir of headlessForbidden) {
+    if (existsSync(path.join(serverOutput, dir))) {
+      throw new Error(`Headless Core build must not include ${dir}: ${path.join(serverOutput, dir)}`);
+    }
+  }
+}
+console.log(headlessCore ? "Headless backend service build complete:" : "Backend service build complete:", serverOutput);

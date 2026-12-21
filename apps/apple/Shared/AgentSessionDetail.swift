@@ -311,6 +311,7 @@ private enum AgentSidePaneMode: Hashable {
 struct AgentPendingSend: Identifiable, Equatable {
     let id: UUID
     var text: String
+    var pasteRanges: [CliPasteRange]?
     var localImages: [CliImageUpload]
     var uploading: Bool
     var queueSubmission: Bool
@@ -337,6 +338,7 @@ struct AgentPendingSend: Identifiable, Equatable {
     init(
         id: UUID = UUID(),
         text: String,
+        pasteRanges: [CliPasteRange]? = nil,
         localImages: [CliImageUpload] = [],
         uploading: Bool = false,
         queueSubmission: Bool = false,
@@ -354,6 +356,7 @@ struct AgentPendingSend: Identifiable, Equatable {
     ) {
         self.id = id
         self.text = text
+        self.pasteRanges = pasteRanges
         self.localImages = localImages
         self.uploading = uploading
         self.queueSubmission = queueSubmission
@@ -736,11 +739,12 @@ struct AgentSubmissionFingerprint: Equatable {
     let goal: String?
 }
 
-/// Request fingerprint sent to Core so retries reuse `requestId` only when `(key, queued, message)` match.
+/// Retries reuse a request ID only when the delivery, payload and settings still match.
 struct AgentSendRequestShape: Equatable {
     let key: CliSessionKey
     let queued: Bool
     let message: String
+    var claudeSettings: CliClaudeSettings? = nil
 }
 
 /// Immutable/self-contained snapshot of a failed send so retries preserve idempotency IDs, cached uploads,
@@ -761,6 +765,7 @@ struct AgentFailedSubmission: Equatable, Identifiable {
     let images: [CliImageUpload]
     let files: [CliFileUpload]
     let textCards: [PastedTextCard]
+    var pasteRanges: [CliPasteRange]? = nil
     let notes: [CliNote]
     let goal: String?
     let preserveWhitespace: Bool
@@ -1511,6 +1516,12 @@ private extension CliItem {
         let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !text.contains($0) }
         return ([text] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
     }
+
+    var cleanUserMessageText: String {
+        let cleanText = CliTranscript.stripLeadingMemoryContext(text)
+        let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !cleanText.contains($0) }
+        return ([cleanText] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 }
 
 /// Owned above the lazy rows so a queue reconciliation or a stream reset cannot lose the edit.
@@ -1528,7 +1539,7 @@ private extension CliItem {
         self.target = target
         self.original = original
         // Devices without file upload append inline text files after the prompt.
-        let text = original.userMessageText
+        let text = original.cleanUserMessageText
         let split = text.range(of: #"(?:^|\n\n)文件：[^\r\n]+\r?\n"#, options: .regularExpression)?.lowerBound ?? text.endIndex
         let inlineFiles = String(text[split...]).trimmingCharacters(in: .newlines)
         let (caption, images) = AgentImageMessage.contents(of: String(text[..<split]))
@@ -1543,7 +1554,7 @@ private extension CliItem {
     }
 
     var message: String {
-        if draft == initialDraft { return original.userMessageText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if draft == initialDraft { return original.cleanUserMessageText.trimmingCharacters(in: .whitespacesAndNewlines) }
         return [draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
@@ -1602,6 +1613,22 @@ private final class AgentDetailMountState {
 }
 
 /// The session chat, workspace inspector and persistent remote terminal.
+@MainActor
+private final class IOSContextAnchorCache {
+    #if os(iOS)
+    var composerTopY: CGFloat = 0
+    #endif
+}
+
+private struct AgentIOSContextOverlay {
+    #if os(iOS)
+    let open: Binding<Bool>
+    let anchorCache: IOSContextAnchorCache
+    let composerTopY: Binding<CGFloat>
+    let compactRequestNonce: Int
+    #endif
+}
+
 struct AgentSessionDetail: View {
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
@@ -1629,6 +1656,12 @@ struct AgentSessionDetail: View {
     @State private var pendingPhoneAction: (() -> Void)?
     @State private var projectSessionsOpen = false
     @State private var teamSwitcher = AgentTeamSwitchState()
+    @State private var contextPanelOpen = false
+    @State private var contextAccountID: String?
+    @State private var contextComposerTopY: CGFloat = 0
+    @State private var contextAnchorCache = IOSContextAnchorCache()
+    @State private var contextCompactRequestNonce = 0
+    @State private var phoneBottomSafeInset: CGFloat = AgentSessionLayout.initialBottomSafeInset
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var composerFocusBridge = IOSKeyboardDismissBridge()
@@ -1815,23 +1848,50 @@ struct AgentSessionDetail: View {
     @State private var minimizedRequestID: String?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var actionError = ""
+    #if os(iOS)
+    @State private var visibilityToken = UUID()
+    #endif
+
+    private var isVisiblyViewingSession: Bool {
+        guard detailVisible, scenePhase == .active, model.selectedKey == key,
+              !CliLaunches.isLaunchKey(key), session != nil else { return false }
+        #if os(macOS)
+        guard controlActiveState == .key else { return false }
+        #else
+        guard phoneNavigation == nil
+                || (!phoneNavigation!.showMenu
+                    && ((phoneNavigation!.rootTab == .agent && phoneNavigation!.path.isEmpty)
+                        || phoneNavigation!.path.last == .agentSessions)),
+              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
+              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return false }
+        #endif
+        return true
+    }
 
     private var visibleAttention: CliAttentionView? {
-        guard detailVisible, scenePhase == .active, model.selectedKey == key,
-              !CliLaunches.isLaunchKey(key), session != nil else { return nil }
-        #if os(macOS)
-        guard controlActiveState == .key else { return nil }
-        #else
-        guard phoneNavigation == nil || phoneNavigation?.rootTab == .agent || phoneNavigation?.path.last == .agentSessions,
-              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
-              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return nil }
-        #endif
+        guard isVisiblyViewingSession else { return nil }
         return model.attention(for: key)
     }
 
+    #if os(iOS)
+    private var visibleSessionKeysForNotifications: Set<CliSessionKey> {
+        guard isVisiblyViewingSession else { return [] }
+        var keys: Set<CliSessionKey> = [key]
+        if resolvedKey != key { keys.insert(resolvedKey) }
+        return keys
+    }
+    #endif
+
     /// A session being started shows as itself at once; the computer starts it in the background.
+    private var resolvedKey: CliSessionKey { model.resolvedRekeyTarget(for: key) }
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
-    private var session: CliSession? { model.session(for: key).flatMap { model.isDeleted($0) ? nil : $0 } ?? launch.map(CliLaunches.row) }
+    private var session: CliSession? {
+        if let direct = model.session(for: key), !model.isDeleted(direct) { return direct }
+        if resolvedKey != key, let rekeyed = model.session(for: resolvedKey), !model.isDeleted(rekeyed) {
+            return rekeyed
+        }
+        return launch.map(CliLaunches.row)
+    }
 
     /// Web's header chip: a starting session's launch status, else 运行中 / 离线 / 已停止.
     private static func headerStatus(_ session: CliSession, launch: CliLaunch?) -> (text: String, tone: CliTone)? {
@@ -2014,6 +2074,11 @@ struct AgentSessionDetail: View {
         .onDisappear {
             detailVisible = false
             mountState.mounted = false
+            #if os(iOS)
+            contextPanelOpen = false
+            composerFocusBridge.overlayOpen = false
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: [])
+            #endif
             if let session {
                 let t = model.transcript(key)
                 AgentSendStore.shared.pruneIfIdle(for: key, items: t.items, engine: session.engine, currentEpoch: t.epoch)
@@ -2021,8 +2086,19 @@ struct AgentSessionDetail: View {
             model.closeSession(key)
         }
         .onChange(of: visibleAttention, initial: true) { _, view in
-            if let view { model.markSeenIfNeeded(view) }
+            if let view {
+                #if os(macOS)
+                model.markSeenIfNeeded(view, source: .desktopAuto)
+                #else
+                model.markSeenIfNeeded(view, source: .mobile)
+                #endif
+            }
         }
+        #if os(iOS)
+        .onChange(of: visibleSessionKeysForNotifications, initial: true) { _, keys in
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: keys)
+        }
+        #endif
         .onChange(of: key, initial: true) { _, nextKey in
             mountState.activeKey = nextKey
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
@@ -2076,6 +2152,9 @@ struct AgentSessionDetail: View {
             }
             sessionInfoOpen = false
             teamPanelOpen = false
+            #if os(iOS)
+            contextPanelOpen = false
+            #endif
             confirmingCancelDispatch = nil
             actionError = ""
             sideChatQuote = nil
@@ -2120,7 +2199,7 @@ struct AgentSessionDetail: View {
         }
         #if os(iOS)
         .background {
-            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !teamSwitcher.coversDetail && confirmingCancelDispatch == nil {
+            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !contextPanelOpen && !teamSwitcher.coversDetail && confirmingCancelDispatch == nil {
                 Group {
                     Button("") { stepDetailSession(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
@@ -2156,7 +2235,7 @@ struct AgentSessionDetail: View {
             title: model.displayTitle(for: session),
             status: Self.headerStatus(session, launch: launch)?.text,
             terminalVisible: attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal,
-            terminalAvailable: attach || (session.online && canMaterializeTerminal(session)),
+            terminalAvailable: attach || canMaterializeTerminal(session),
             teamLabel: teamLabel, teamOpen: teamPanelOpen, workspaceOpen: sessionInfoOpen,
             openSessions: {
                 sessionInfoOpen = false
@@ -2263,7 +2342,7 @@ struct AgentSessionDetail: View {
     #endif
 
     private func canMaterializeTerminal(_ session: CliSession) -> Bool {
-        model.workbenchMeta(for: session.key)?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
+        session.online && model.workbenchMeta(for: session.key)?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
     }
 
     private func consumePendingTerminal() {
@@ -2454,10 +2533,14 @@ struct AgentSessionDetail: View {
         }
         let inlineCards = visibleCards.filter { $0.view.id != activeModalCard?.view.id }
         let modalMinimized = activeModalCard.map { minimizedRequestID == $0.view.id } ?? false
-        let keyboardDismissBlocked = sessionInfoOpen || teamPanelOpen
-            || (activeModalCard != nil && !modalMinimized)
-            || (!usesSidePane && (executionTarget != nil || (attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal)))
         #if os(iOS)
+        let contextPanelBlocked = sessionInfoOpen
+            || teamPanelOpen
+            || hideComposer
+            || phoneTerminalVisible
+            || phoneExecutionVisible
+            || (activeModalCard != nil && !modalMinimized)
+        let keyboardDismissBlocked = contextPanelOpen || contextPanelBlocked
         let companionsHidden = compact
             || !usesSidePane
             || hideComposer
@@ -2466,11 +2549,41 @@ struct AgentSessionDetail: View {
             || sidePaneOverlayVisible
             || modalMinimized
             || transcriptScrollPillVisible
+            || contextPanelOpen
         #else
+        let keyboardDismissBlocked = sessionInfoOpen || teamPanelOpen
+            || (activeModalCard != nil && !modalMinimized)
+            || (!usesSidePane && (executionTarget != nil || (attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal)))
         let companionsHidden = compact
             || sidePaneOverlayVisible
             || modalMinimized
             || transcriptScrollPillVisible
+        #endif
+        let sessionTelemetry = AgentComposerTelemetrySnapshot.build(
+            context: session.context,
+            quotas: statsQuotas,
+            quotaReadFailed: quotaReadFailed,
+            quotaDenied: workspace.client.statsCache.accessDenied,
+            isRunning: session.online && session.state == .running,
+            engine: session.engine,
+            deviceId: session.deviceId,
+            sessionTelemetry: model.telemetry(for: key) ?? session.telemetry
+        )
+
+        #if os(iOS)
+        let phoneExtendsBottomSafeArea = AgentSessionLayout.isPhone && !hideComposer
+        let overlayBottomSafeInset: CGFloat = (phoneExtendsBottomSafeArea && phoneBottomSafeInset > 0 && phoneBottomSafeInset <= 44) ? phoneBottomSafeInset : 0
+        let iosComposerBottomPadding: CGFloat = overlayBottomSafeInset > 0 ? 16 : 10
+        let contextOverlay = AgentIOSContextOverlay(
+            open: $contextPanelOpen,
+            anchorCache: contextAnchorCache,
+            composerTopY: $contextComposerTopY,
+            compactRequestNonce: contextCompactRequestNonce
+        )
+        #else
+        let overlayBottomSafeInset: CGFloat = 0
+        let iosComposerBottomPadding: CGFloat = 10
+        let contextOverlay = AgentIOSContextOverlay()
         #endif
 
         let conversationColumn = ZStack {
@@ -2576,7 +2689,7 @@ struct AgentSessionDetail: View {
                 iosKeyboardDismissBlocked: keyboardDismissBlocked
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(key)
+            .id(model.logicalSessionIdentity(for: key))
             .environment(\.agentSelectionCoordinator, selectionCoordinator)
             .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
                 if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, auto: settings.auto, version: settings.version) }
@@ -2639,16 +2752,7 @@ struct AgentSessionDetail: View {
                 client: workspace.client,
                 model: model,
                 session: session,
-                telemetry: AgentComposerTelemetrySnapshot.build(
-                    context: session.context,
-                    quotas: statsQuotas,
-                    quotaReadFailed: quotaReadFailed,
-                    quotaDenied: workspace.client.statsCache.accessDenied,
-                    isRunning: session.online && session.state == .running,
-                    engine: session.engine,
-                    deviceId: session.deviceId,
-                    sessionTelemetry: model.telemetry(for: key) ?? session.telemetry
-                ),
+                telemetry: sessionTelemetry,
                 refreshQuotas: { await refreshQuotas(force: true) },
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
@@ -2674,6 +2778,8 @@ struct AgentSessionDetail: View {
                             || AgentSendStore.shared.canonicalKey(for: mountState.activeKey) == fromKey)
                 },
                 focusBridge: composerFocusBridge,
+                contextOverlay: contextOverlay,
+                iosBottomPadding: iosComposerBottomPadding,
                 onKeyChange: { next in onKeyChange(next) }
             )
             .disabled(revision != nil)
@@ -2720,18 +2826,48 @@ struct AgentSessionDetail: View {
                 onOpenSide: canSideChat ? { quote in
                     sideChatQuote = quote
                     openInspector(.sideChats)
-                } : nil
+                } : nil,
+                bottomSafeInset: overlayBottomSafeInset
             )
 
             if !phoneTerminal {
-                sessionPanels(session, teamRuns: teamRuns, attach: attach)
+                sessionPanels(session, teamRuns: teamRuns, attach: attach, bottomSafeInset: overlayBottomSafeInset)
             }
+            #if os(iOS)
+            if !phoneTerminal && !hideComposer && contextPanelOpen {
+                floatingContextLayer(session: session, telemetry: sessionTelemetry)
+            }
+            #endif
             }
             // The iPhone file sheet must outlive the floating card that opened it.
             .agentFileLinks(model: model, key: key)
         }
+        #if os(iOS)
+        // Match Android's low bottom composer dock on iPhone by extending into the home-indicator
+        // container safe area while keeping the `.keyboard` safe area intact.
+        .ignoresSafeArea(phoneExtendsBottomSafeArea ? .container : [], edges: .bottom)
+        #endif
         .animation(.easeOut(duration: 0.16), value: sessionInfoOpen)
         .animation(.easeOut(duration: 0.16), value: teamPanelOpen)
+        #if os(iOS)
+        .animation(.easeOut(duration: 0.16), value: contextPanelOpen)
+        .onChange(of: contextPanelOpen) { _, open in
+            composerFocusBridge.overlayOpen = open
+            if open {
+                sessionInfoOpen = false
+                teamPanelOpen = false
+                selectionCoordinator.dismissAll(clearNativeSelection: false)
+                if contextComposerTopY != contextAnchorCache.composerTopY {
+                    contextComposerTopY = contextAnchorCache.composerTopY
+                }
+            }
+        }
+        .onChange(of: contextPanelBlocked) { _, blocked in
+            if blocked && contextPanelOpen {
+                contextPanelOpen = false
+            }
+        }
+        #endif
 
         if let activeModalCard, !modalMinimized {
             #if os(iOS)
@@ -2793,6 +2929,11 @@ struct AgentSessionDetail: View {
                         phoneHeader(session, teamRuns: teamRuns, attach: attach)
                     }
                     phoneLayout(conversationColumn, session: session, attach: attach, teamRuns: teamRuns)
+                        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
+                            guard AgentSessionLayout.isPhone else { return }
+                            let rounded = inset.rounded()
+                            if phoneBottomSafeInset != rounded { phoneBottomSafeInset = rounded }
+                        }
                 }
             }
         }
@@ -2960,9 +3101,9 @@ struct AgentSessionDetail: View {
     }
     #endif
 
-    @ViewBuilder private func sessionPanels(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool) -> some View {
+    @ViewBuilder private func sessionPanels(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool, bottomSafeInset: CGFloat = 0) -> some View {
         if sessionInfoOpen {
-            floatingWorkspaceLayer(compact: !usesSidePane) {
+            floatingWorkspaceLayer(compact: !usesSidePane, bottomSafeInset: bottomSafeInset) {
                 AgentSessionInfoCard(
                     model: model,
                     session: session,
@@ -2973,11 +3114,12 @@ struct AgentSessionDetail: View {
                     },
                     onAfterOpenFile: { sessionInfoOpen = false }
                 )
+                .id(session.key)
             }
         }
         #if os(iOS)
         if !usesSidePane && teamPanelOpen {
-            floatingWorkspaceLayer(compact: true) {
+            floatingWorkspaceLayer(compact: true, bottomSafeInset: bottomSafeInset) {
                 teamPanel(teamRuns, embedded: true)
             }
         }
@@ -2985,12 +3127,13 @@ struct AgentSessionDetail: View {
     }
 
     /// Top-right floating workspace/team overlay matching Android & Web `.na-workspace-layer`.
-    private func floatingWorkspaceLayer<Card: View>(compact: Bool, @ViewBuilder card: @escaping () -> Card) -> some View {
+    private func floatingWorkspaceLayer<Card: View>(compact: Bool, bottomSafeInset: CGFloat = 0, @ViewBuilder card: @escaping () -> Card) -> some View {
         let topInset: CGFloat = compact ? 8 : 12
         let trailingInset: CGFloat = compact ? 9 : 14
+        let bottomInset = max(topInset, bottomSafeInset)
         return GeometryReader { geo in
             let cardWidth = min(354, max(220, geo.size.width - trailingInset * 2))
-            let maxCardHeight = max(200, geo.size.height - topInset * 2)
+            let maxCardHeight = max(200, geo.size.height - topInset - bottomInset)
             ZStack(alignment: .topTrailing) {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
@@ -3028,6 +3171,81 @@ struct AgentSessionDetail: View {
     }
 
     #if os(iOS)
+    /// Bottom-right floating context window card rendered inside `conversationColumn`'s outer `ZStack`
+    /// (matching `floatingWorkspaceLayer` and Web/Android), so it stays above the transcript `UIScrollView`,
+    /// never overflows outside `composerCard`'s bounds, and scrolls cleanly when the keyboard is up.
+    private func floatingContextLayer(session: CliSession, telemetry: AgentComposerTelemetrySnapshot?) -> some View {
+        let horizontalInset: CGFloat = AgentSessionLayout.isPhone ? 9 : 16
+        let topInset: CGFloat = 10
+        let fallbackBottomInset: CGFloat = AgentSessionLayout.isPhone ? 120 : 108
+        let supportsCompact = model.supportsCompact(session)
+        let compactDisabled = sending || model.hasCompact(session.key)
+        let savedModel = AgentDrafts.savedModel(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? ""
+        let rawModel = savedModel.isEmpty ? (session.model ?? "") : savedModel
+        let modelName: String? = rawModel.isEmpty ? nil : rawModel
+        return GeometryReader { geo in
+            let _ = contextComposerTopY
+            let measuredTopY = contextAnchorCache.composerTopY
+            let rawBottom: CGFloat = (measuredTopY > 0 && measuredTopY < geo.size.height)
+                ? (geo.size.height - measuredTopY + 8)
+                : fallbackBottomInset
+            let bottomInset = min(max(rawBottom, 12), max(12, geo.size.height - topInset - 150))
+            let cardWidth = min(448, max(240, geo.size.width - horizontalInset * 2))
+            let maxCardHeight = max(140, geo.size.height - bottomInset - topInset)
+            ZStack(alignment: .bottomTrailing) {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
+                    }
+                    .accessibilityHidden(true)
+
+                AgentTelemetryPopover(
+                    usage: session.context,
+                    modelName: modelName,
+                    telemetry: telemetry,
+                    selectedAccountID: $contextAccountID,
+                    refreshQuotas: { await refreshQuotas(force: true) },
+                    contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
+                    onCompact: supportsCompact ? {
+                        contextPanelOpen = false
+                        contextCompactRequestNonce &+= 1
+                    } : nil,
+                    compactDisabled: compactDisabled,
+                    compactLayout: cardWidth < 400,
+                    onClose: {
+                        withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
+                    }
+                )
+                .frame(width: cardWidth)
+                // Decorate the measured card, not the available space above it.
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Theme.nexAgentBorderStrong)
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+                .frame(maxHeight: maxCardHeight, alignment: .bottom)
+                .padding(.bottom, bottomInset)
+                .padding(.trailing, horizontalInset)
+                .padding(.top, topInset)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        }
+        .background {
+            Button("") {
+                withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .bottomTrailing)))
+    }
+
     private func teamPanel(_ teamRuns: [CliTeamRunView], embedded: Bool = false) -> some View {
         let liveRuns = model.liveTeamRuns(forLead: key)
         return AgentTeamPanel(
@@ -3391,7 +3609,7 @@ private struct ProjectSessionPicker: View {
                 let active = item.key == current.key
                 Button { choose(item.key) } label: {
                     HStack(spacing: 12) {
-                        Circle().fill(item.online ? Theme.success : Theme.offline)
+                        Circle().fill(item.online ? Theme.deviceOnline : Theme.offline)
                             .frame(width: 7, height: 7)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(model.displayTitle(for: item)).font(Theme.font(15, weight: .medium)).lineLimit(1)
@@ -4095,7 +4313,7 @@ struct AgentGuide: Equatable {
             let echo = items.first { $0.kind == .user && !history.contains($0.id) && !guide.known.contains($0.id) && !echoes.contains($0.id)
                 && !$0.id.hasPrefix("pending:") && CliQueuedEntry.echoText($0.text) == text }
             if let echo { echoes.insert(echo.id) }
-            var row = echo ?? CliItem(id: "guide:" + guide.id, ts: guide.at, kind: .user, text: guide.text)
+            var row = echo ?? CliItem(id: "guide:" + guide.id, ts: guide.at, kind: .user, text: guide.text, pasteRanges: guide.entry.pasteRanges)
             row.id = "guide:" + guide.id
             row.ts = guide.at
             row.queued = false
@@ -4314,7 +4532,7 @@ struct AgentGuide: Equatable {
                 consumedInlineUsers.insert(matched)
             }
             if eval.showInline {
-                let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text)
+                let synthetic = CliItem(id: "pending:" + entry.id.uuidString, ts: entry.at, kind: .user, text: entry.text, pasteRanges: entry.pasteRanges)
                 timeline.insert(synthetic, at: entry.insertIndex(in: timeline, currentEpoch: t.epoch) ?? timeline.count)
             }
         }
@@ -4594,6 +4812,7 @@ private struct AgentTranscript: View {
     @State private var findFocusTick = 0
     @State private var findSelectedID: String?
     @State private var findNavTick = 0
+    @State private var macViewportWidth: CGFloat = 0
     #endif
     #if os(macOS)
     private static let turnSpacing: CGFloat = 18
@@ -4874,9 +5093,11 @@ private struct AgentTranscript: View {
             settleSubmissions(queue?.entries ?? [])
             AgentSendStore.shared.pruneIfIdle(for: key, items: t.items, engine: engine, currentEpoch: t.epoch)
         }
-        .onChange(of: key) { _, _ in
-            visibleTurns.ids.removeAll()
-            activeTurn.id = nil
+        .onChange(of: key) { previous, next in
+            if model.logicalSessionIdentity(for: previous) != model.logicalSessionIdentity(for: next) {
+                visibleTurns.ids.removeAll()
+                activeTurn.id = nil
+            }
             flashTurnID = nil
             flashTask?.cancel()
             #if os(macOS)
@@ -4902,6 +5123,7 @@ private struct AgentTranscript: View {
         let working: String?
         let livePreview: String?
         let lastItemCount: Int?
+        let lastSettled: Bool
     }
 
     @ViewBuilder
@@ -4944,12 +5166,9 @@ private struct AgentTranscript: View {
             proxy: proxy
         )
         .onChange(of: FollowChange(rowID: displayList.last?.id, messageID: messageID, working: working,
-                                   livePreview: livePreview, lastItemCount: lastItemCount)) {
-            #if os(macOS)
+                                   livePreview: livePreview, lastItemCount: lastItemCount,
+                                   lastSettled: lastAssistantItem.map { translatable.contains($0.id) } ?? false)) {
             follow.refreshIfNeeded(proxy)
-            #else
-            follow.refresh(proxy)
-            #endif
         }
         .onChange(of: messageID) { previous, _ in
             if let previous { follow.received(newReplies(after: previous, in: display.rows)) }
@@ -5014,8 +5233,11 @@ private struct AgentTranscript: View {
             // During a push, a short transcript can receive both the initial bottom
             // offset and bottom alignment. Give it one viewport to align within.
             GeometryReader { viewport in
+                let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
+                let columnWidth = floor(min(820, viewport.size.width - Self.padH - trailing))
                 ScrollView {
                     stack
+                        .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
                         .frame(minHeight: viewport.size.height, alignment: .bottom)
                         .contentShape(Rectangle())
                 }
@@ -5028,7 +5250,17 @@ private struct AgentTranscript: View {
                 )
             }
             #else
-            ScrollView { stack }
+            let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
+            let columnWidth = macViewportWidth > 0 ? floor(min(820, macViewportWidth - Self.padH - trailing)) : 0
+            ScrollView {
+                stack
+                    .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
+            }
+                .onGeometryChange(for: CGFloat.self) { floor($0.size.width) } action: { width in
+                    if width > 120, abs(width - macViewportWidth) >= 2 {
+                        macViewportWidth = width
+                    }
+                }
                 .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
                 .onTapGesture { selectedMessageID = nil }
                 .onKeyPress(.escape) {
@@ -5069,21 +5301,12 @@ private struct AgentTranscript: View {
         guard hasContent, !follow.reading, !followPaused else { return }
         let generation = follow.generation
         #if os(iOS)
-        // Rely on the system bottom anchor and actual layout geometry instead of fixed-delay sleeps.
-        if !follow.atBottom {
-            follow.refreshIfNeeded(proxy)
-        }
-        await follow.waitForFrame()
-        guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-        if !follow.atBottom {
-            follow.refreshIfNeeded(proxy)
-            await follow.waitForFrame()
-            guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-        }
-        if loaded && !initialScrollSettled { initialScrollSettled = true }
+        let attempts = 4
         #else
+        let attempts = 3
+        #endif
         // Rely on the bottom anchor and observed geometry instead of fixed-delay sleeps.
-        for _ in 0..<3 {
+        for _ in 0..<attempts {
             if !follow.atBottom {
                 follow.refreshIfNeeded(proxy)
             }
@@ -5093,7 +5316,6 @@ private struct AgentTranscript: View {
             if follow.hasMeasured && follow.atBottom { break }
         }
         if loaded && !initialScrollSettled { initialScrollSettled = true }
-        #endif
     }
 
     @ViewBuilder
@@ -5152,6 +5374,7 @@ private struct AgentTranscript: View {
                     if let message = entry.queuedMessage { queuedBubble(message) }
                     if entry.byline { AgentByline(engine: engine, ts: entry.ts) }
                     rendered(entry, conclusions: display.conclusions, translatable: translatable,
+                             loaded: t.loaded,
                              translate: t.loaded && t.translationEnabled && model.isSessionOpen(key),
                              autoTranslate: t.translationAuto, target: revisable)
                 }
@@ -5189,8 +5412,8 @@ private struct AgentTranscript: View {
                     }
                 }
             }
-            if let echo { AgentEchoBubble(text: echo.text, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
-            ForEach(sent) { AgentEchoBubble(text: $0.text, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+            if let echo { AgentEchoBubble(text: echo.text, pasteRanges: echo.pasteRanges, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
+            ForEach(sent) { AgentEchoBubble(text: $0.text, pasteRanges: $0.pasteRanges, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             if progressBefore == nil { progress }
             Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
         }
@@ -5441,7 +5664,7 @@ private struct AgentTranscript: View {
         let load = model.downloadImage
         let loadOriginal = model.downloadOriginalImage
 
-        func appendImages(messageID: String, text: String, localImages: [CliImageUpload] = []) {
+        func appendImages(messageID: String, text: String, pasteRanges: [CliPasteRange]? = nil, localImages: [CliImageUpload] = []) {
             for local in localImages where !local.isVideo {
                 let localPath = local.id.uuidString
                 let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && localPath == clickedPath
@@ -5456,7 +5679,7 @@ private struct AgentTranscript: View {
                     load: { _ in bytes }
                 ))
             }
-            let (_, images) = AgentImageMessage.contents(of: text)
+            let (_, images) = AgentImageMessage.contents(of: CliTranscript.stripLeadingMemoryContext(CliPasteRange.split(text, ranges: pasteRanges).text))
             for item in images where !ChatAttachment.isVideoFileName(item.name) {
                 let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && item.path == clickedPath
                 if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
@@ -5474,13 +5697,13 @@ private struct AgentTranscript: View {
 
         for row in displayList {
             if let queued = row.queuedMessage {
-                appendImages(messageID: "queue:\(queued.id)", text: queued.text, localImages: queued.localImages)
+                appendImages(messageID: "queue:\(queued.id)", text: queued.text, pasteRanges: queued.pasteRanges, localImages: queued.localImages)
             }
             if let block = row.block {
                 switch block {
                 case .user(let item):
                     if CliTeamCard.parse(item.text) == nil {
-                        appendImages(messageID: item.id, text: item.userMessageText)
+                        appendImages(messageID: item.id, text: item.userMessageText, pasteRanges: item.pasteRanges)
                     }
                 case .assistant(let item):
                     if CliTeamCard.parse(item.text) == nil {
@@ -5492,10 +5715,10 @@ private struct AgentTranscript: View {
             }
         }
         if let echo {
-            appendImages(messageID: "echo", text: echo.text, localImages: echo.localImages)
+            appendImages(messageID: "echo", text: echo.text, pasteRanges: echo.pasteRanges, localImages: echo.localImages)
         }
         for pendingItem in sent {
-            appendImages(messageID: "sent:\(pendingItem.id.uuidString)", text: pendingItem.text, localImages: pendingItem.localImages)
+            appendImages(messageID: "sent:\(pendingItem.id.uuidString)", text: pendingItem.text, pasteRanges: pendingItem.pasteRanges, localImages: pendingItem.localImages)
         }
 
         if galleryItems.isEmpty {
@@ -5521,7 +5744,8 @@ private struct AgentTranscript: View {
             guard let block = row.block else { return nil }
             let text: String
             switch block {
-            case .user(let item), .assistant(let item): text = item.text
+            case .user(let item): text = CliTranscript.stripLeadingMemoryContext(item.text)
+            case .assistant(let item): text = item.text
             case .notice(_, _, let notice): text = notice
             case .activity: return nil
             }
@@ -5531,8 +5755,8 @@ private struct AgentTranscript: View {
     #endif
 
     @ViewBuilder
-    private func rendered(_ row: DisplayRow, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
-                          autoTranslate: Bool, target: AgentRevisionTarget?) -> some View {
+    private func rendered(_ row: DisplayRow, conclusions: Set<String>, translatable: Set<String>, loaded: Bool,
+                          translate: Bool, autoTranslate: Bool, target: AgentRevisionTarget?) -> some View {
         let footer = row.footer.map { data in
             AgentTurnFooter(pages: data.pages, duration: data.duration, target: data.target, open: data.target.map { target in
                 { openExecution(target) }
@@ -5548,13 +5772,14 @@ private struct AgentTranscript: View {
                 onSelectSession: onSelectSession
             )
         } else if let block = row.block {
-            messageBlock(block, conclusions: conclusions, translatable: translatable, translate: translate, autoTranslate: autoTranslate, target: target, footer: footer)
+            messageBlock(block, conclusions: conclusions, translatable: translatable, loaded: loaded,
+                         translate: translate, autoTranslate: autoTranslate, target: target, footer: footer)
                 .id(block.id == row.id ? "content:" + block.id : block.id)
         } else if let footer { footer }
     }
 
-    private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, translate: Bool,
-                              autoTranslate: Bool, target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
+    private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, loaded: Bool,
+                              translate: Bool, autoTranslate: Bool, target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
         let guideStatus: String? = guide.map { guide in
             let state = model.queueState(for: key).queue?.entries.first { $0.id == guide.id }?.status
@@ -5589,6 +5814,7 @@ private struct AgentTranscript: View {
             translationVersion: model.translationVersion,
             autoTranslate: autoCore && settled,
             unsettledReply: autoCore && !settled && running,
+            streamingReply: loaded && !settled && running,
             actions: conclusions.contains(block.id),
             selectedMessageID: $selectedMessageID,
             isSelected: selectedMessageID == block.id,
@@ -5822,6 +6048,7 @@ private struct AgentBlockView: View, Equatable {
     let translationVersion: Int
     let autoTranslate: Bool
     let unsettledReply: Bool
+    let streamingReply: Bool
     let actions: Bool
     @Binding var selectedMessageID: String?
     let isSelected: Bool
@@ -5848,6 +6075,7 @@ private struct AgentBlockView: View, Equatable {
         translationVersion: Int = 0,
         autoTranslate: Bool = false,
         unsettledReply: Bool = false,
+        streamingReply: Bool = false,
         actions: Bool = true,
         selectedMessageID: Binding<String?>,
         isSelected: Bool,
@@ -5869,6 +6097,7 @@ private struct AgentBlockView: View, Equatable {
         self.translationVersion = translationVersion
         self.autoTranslate = autoTranslate
         self.unsettledReply = unsettledReply
+        self.streamingReply = streamingReply
         self.actions = actions
         self._selectedMessageID = selectedMessageID
         self.isSelected = isSelected
@@ -5892,6 +6121,7 @@ private struct AgentBlockView: View, Equatable {
             && lhs.translationVersion == rhs.translationVersion
             && lhs.autoTranslate == rhs.autoTranslate
             && lhs.unsettledReply == rhs.unsettledReply
+            && lhs.streamingReply == rhs.streamingReply
             && lhs.actions == rhs.actions
             && lhs.isSelected == rhs.isSelected
             && lhs.revisionTag == rhs.revisionTag
@@ -5905,22 +6135,32 @@ private struct AgentBlockView: View, Equatable {
     var body: some View {
         switch block {
         case .user(let item):
-            if let teamCard = CliTeamCard.parse(item.text) {
+            if item.pasteRanges == nil, let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
+            } else if item.id.hasPrefix("guide:") {
+                AgentGuideMessageCard(
+                    item: item,
+                    status: guideStatus,
+                    loadImage: loadImage,
+                    loadOriginalImage: loadOriginalImage,
+                    loadVideo: loadVideo
+                )
             } else {
                 let sent = !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:")
+                let recalledMemory = CliTranscript.parseLeadingMemoryContext(item.text).memory
                 let text = item.userMessageText
-                let bubble = AgentImageMessage(text: text, linkSentFiles: sent, messageID: item.id, load: loadImage,
+                let cleanText = item.cleanUserMessageText
+                let bubble = AgentImageMessage(text: text, pasteRanges: item.pasteRanges, linkSentFiles: sent, messageID: item.id, load: loadImage,
                                                loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                     .environment(\.agentAnnotationMessageID, item.id)
-                HStack {
+                let userRow = HStack {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 2) {
                         if sent {
                             #if os(iOS)
                             bubble.contentShape(Rectangle())
                                 .contextMenu {
-                                    AgentMessageActions(text: text, startRevision: startRevision)
+                                    AgentMessageActions(text: cleanText, startRevision: startRevision)
                                 }
                             #else
                             let selected = isSelected
@@ -5932,7 +6172,7 @@ private struct AgentBlockView: View, Equatable {
                                 .onKeyPress(.return) { toggle(); return .handled }
                                 .onKeyPress(.space) { toggle(); return .handled }
                             if selected {
-                                AgentMessageActions(text: text, startRevision: startRevision)
+                                AgentMessageActions(text: cleanText, startRevision: startRevision)
                             }
                             #endif
                         } else {
@@ -5941,6 +6181,14 @@ private struct AgentBlockView: View, Equatable {
                         if let guideStatus { Text(guideStatus).font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                         if item.queued { Text("排队中").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                     }
+                }
+                if let recalledMemory {
+                    VStack(alignment: .leading, spacing: 10) {
+                        userRow
+                        AgentRecalledMemoryStrip(memory: recalledMemory)
+                    }
+                } else {
+                    userRow
                 }
             }
         case .assistant(let item):
@@ -5951,8 +6199,8 @@ private struct AgentBlockView: View, Equatable {
                 AgentReplyText(
                     item: item, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo,
                     translate: translate, persistedVerdict: persistedVerdict, autoTranslate: autoTranslate,
-                    unsettledReply: unsettledReply, actions: actions, branching: branching, branch: branch,
-                    footer: footer
+                    unsettledReply: unsettledReply, streamingReply: streamingReply, actions: actions,
+                    branching: branching, branch: branch, footer: footer
                 )
                     .environment(\.agentAnnotationMessageID, item.id)
                     .id(translationVersion)
@@ -5968,6 +6216,306 @@ private struct AgentBlockView: View, Equatable {
     }
 }
 
+/// Compact, lightweight mid-turn guidance echo card (`guide:<id>`) matching the NexAgent surface language.
+private struct AgentGuideMessageCard: View {
+    let item: CliItem
+    let status: String?
+    let loadImage: (String) async throws -> Data
+    var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
+    var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
+
+    private var isFailed: Bool { status == "发送失败" }
+    private var isUncertain: Bool { status == "待确认" }
+
+    private var accentColor: Color {
+        if isFailed { return Theme.danger }
+        if isUncertain { return Theme.nexAgentWarn }
+        return Theme.nexAgentAccent
+    }
+
+    private var statusColor: Color {
+        if isFailed { return Theme.danger }
+        if isUncertain { return Theme.nexAgentWarn }
+        return Theme.nexAgentMuted
+    }
+
+    private var borderColor: Color {
+        if isFailed { return Theme.danger.opacity(0.32) }
+        if isUncertain { return Theme.nexAgentWarn.opacity(0.36) }
+        return Theme.nexAgentBorderStrong
+    }
+
+    private var symbol: String {
+        if isFailed { return "exclamationmark.triangle.fill" }
+        if isUncertain { return "exclamationmark.circle" }
+        return "arrow.turn.down.right"
+    }
+
+    var body: some View {
+        let text = item.userMessageText
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: 0) {
+            Spacer(minLength: 40)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("引导")
+                            .font(Theme.font(11, weight: .semibold))
+                    }
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accentColor.opacity(0.12), in: Capsule())
+
+                    if let status, !status.isEmpty {
+                        Text(status)
+                            .font(Theme.font(11, weight: .medium))
+                            .foregroundStyle(statusColor)
+                            .lineLimit(1)
+                    }
+                }
+
+                if !text.isEmpty {
+                    AgentImageMessage(
+                        text: text,
+                        pasteRanges: item.pasteRanges,
+                        linkSentFiles: false,
+                        messageID: item.id,
+                        embedded: true,
+                        load: loadImage,
+                        loadOriginal: loadOriginalImage,
+                        loadVideo: loadVideo
+                    )
+                    .environment(\.agentAnnotationMessageID, item.id)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Theme.nexAgentSurface, in: shape)
+            .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+            .contextMenu {
+                Button("复制", systemImage: "doc.on.doc") { copyAgentText(item.cleanUserMessageText) }
+            }
+            #if os(macOS)
+            .frame(maxWidth: 460, alignment: .trailing)
+            #endif
+        }
+    }
+}
+
+private struct AgentRecalledMemoryStrip: View {
+    let memory: CliRecalledMemoryContext
+    @State private var open = false
+    @State private var showRaw = false
+
+    private var triggerText: String {
+        let count = memory.items.count
+        let scope = memory.project.map { " · \($0)" } ?? ""
+        if memory.mode == .index {
+            return "项目记忆摘要 · \(count) 条\(scope)"
+        }
+        return "已召回 \(count) 条记忆\(scope)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { open.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12, weight: .medium))
+                    Text(triggerText)
+                        .font(Theme.font(12.5, weight: .medium))
+                        .lineLimit(1)
+                    #if os(macOS)
+                    if memory.items.count == 1, !open, let first = memory.items.first {
+                        Text("· \(first.title)")
+                            .font(Theme.font(12.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    #endif
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                        .opacity(0.7)
+                }
+                .foregroundStyle(open ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    open ? Theme.nexAgentInset.opacity(0.65) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if open {
+                VStack(alignment: .leading, spacing: 0) {
+                    headerBar
+                    Divider().overlay(Theme.nexAgentBorder)
+                    if showRaw {
+                        ScrollView(.vertical) {
+                            Text(memory.raw)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(12)
+                        }
+                        .frame(maxHeight: 240)
+                        .background(Theme.nexAgentInset.opacity(0.4))
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(memory.items.enumerated()), id: \.offset) { index, item in
+                                if index > 0 {
+                                    Divider().overlay(Theme.nexAgentBorder)
+                                }
+                                AgentRecalledMemoryRow(item: item)
+                            }
+                        }
+                    }
+                }
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Theme.nexAgentBorder, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.nexAgentMuted)
+            Text(memory.heading)
+                .font(Theme.font(12.5, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+            if let project = memory.project {
+                Text(project)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Theme.nexAgentInk.opacity(0.07), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button {
+                showRaw.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(showRaw ? "结构化" : "原文")
+                        .font(Theme.font(11.5, weight: .medium))
+                }
+                .foregroundStyle(showRaw ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    showRaw ? Theme.nexAgentInset : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Theme.nexAgentInset.opacity(0.42))
+    }
+}
+
+private struct AgentRecalledMemoryRow: View {
+    let item: CliRecalledMemoryItem
+    @State private var copied = false
+
+    private var badgeText: String {
+        if let slug = item.kbSlug, !slug.isEmpty {
+            return "知识库 · \(slug)"
+        }
+        return item.kindLabel
+    }
+
+    private var badgeForeground: Color {
+        switch item.kind {
+        case .decision: Theme.nexAgentCache
+        case .rule: Theme.nexAgentWarn
+        case .lesson: Theme.nexAgentDanger
+        case .kb: Theme.nexAgentTPS
+        case .fact, .observation: Theme.nexAgentMuted
+        }
+    }
+
+    private var badgeBackground: Color {
+        switch item.kind {
+        case .decision: Theme.nexAgentCache.opacity(0.13)
+        case .rule: Theme.nexAgentWarn.opacity(0.14)
+        case .lesson: Theme.nexAgentDanger.opacity(0.12)
+        case .kb: Theme.nexAgentTPS.opacity(0.13)
+        case .fact, .observation: Theme.nexAgentInk.opacity(0.07)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(badgeText)
+                    .font(Theme.font(11, weight: .semibold))
+                    .foregroundStyle(badgeForeground)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(badgeBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                Text(item.title)
+                    .font(Theme.font(13.5, weight: .medium))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if !item.snippet.isEmpty {
+                    Text(item.snippet)
+                        .font(Theme.font(12.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                let text = item.snippet.isEmpty ? item.title : "\(item.title)：\(item.snippet)"
+                copyAgentText(text)
+                copied = true
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(copied ? Theme.success : Theme.nexAgentMuted)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(copied ? "已复制" : "复制该条记忆")
+            .accessibilityLabel(copied ? "已复制" : "复制该条记忆")
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .milliseconds(1200))
+                if !Task.isCancelled { copied = false }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+}
+
 private struct AgentReplyText: View {
     let item: CliItem
     let load: (String) async throws -> Data
@@ -5977,6 +6525,7 @@ private struct AgentReplyText: View {
     var persistedVerdict: CliTranslationVerdict? = nil
     var autoTranslate = false
     var unsettledReply = false
+    var streamingReply = false
     var actions = true
     var branching = false
     var branch: ((String) -> Void)?
@@ -6087,7 +6636,7 @@ private struct AgentReplyText: View {
         let showTranslation = translation != nil || currentStatus != .idle || (translate != nil && resolvedOfferManual)
         VStack(alignment: .leading, spacing: 4) {
             AgentImageMessage(
-                text: displayedText, markdown: true, streaming: unsettledReply, messageID: item.id,
+                text: displayedText, markdown: true, streaming: streamingReply, messageID: item.id,
                 load: load, loadOriginal: loadOriginal, loadVideo: loadVideo
             )
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -7340,7 +7889,8 @@ struct AgentRequestCard: View {
 
     private var permissionIsland: some View {
         let diffs = CliToolEdits.permissionDiffs(tool: request.tool, detail: request.detail)
-        let showSummaryDetail = request.summary.count > 64
+        let summary = request.tool == "permissions" ? (request.detail ?? request.summary) : request.summary
+        let showSummaryDetail = summary.count > 64
         let bodyContent = VStack(alignment: .leading, spacing: 10) {
             if !isModal {
                 HStack(spacing: 4) {
@@ -7355,9 +7905,9 @@ struct AgentRequestCard: View {
                         DiffBlockView(file: file)
                     }
                 }
-            } else if !request.summary.isEmpty {
+            } else if !summary.isEmpty {
                 HStack(alignment: .center, spacing: 8) {
-                    Text(request.summary)
+                    Text(summary)
                         .font(.system(size: 12.5, design: .monospaced))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(3)
@@ -7372,7 +7922,7 @@ struct AgentRequestCard: View {
                                 requestID: request.id,
                                 questionIndex: nil,
                                 title: "\(request.tool) 完整内容",
-                                text: request.summary,
+                                text: summary,
                                 description: nil,
                                 mono: true,
                                 pickLabel: nil
@@ -7387,6 +7937,9 @@ struct AgentRequestCard: View {
                         .disabled(busy != nil)
                     }
                 }
+            }
+            if let reason = request.reviewReason {
+                Text("转人工：\(reason)").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
         }
@@ -8014,9 +8567,17 @@ private struct AgentComposer: View {
     var onWillSend: (() -> Void)? = nil
     let shouldFollowRekey: @MainActor (CliSessionKey) -> Bool
     let focusBridge: IOSKeyboardDismissBridge
+    let contextOverlay: AgentIOSContextOverlay
+    var iosBottomPadding: CGFloat = 10
     let onKeyChange: (CliSessionKey) -> Void
 
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
+    #if os(iOS)
+    private var contextOpen: Bool {
+        get { contextOverlay.open.wrappedValue }
+        nonmutating set { contextOverlay.open.wrappedValue = newValue }
+    }
+    #endif
     @State private var localCelebrate = 0
     @State private var composerWideEnough = false
     @State private var editedQueueText = ""
@@ -8045,19 +8606,6 @@ private struct AgentComposer: View {
     @State private var lastLocalPublishedFingerprint: AgentSubmissionFingerprint? = nil
     @State private var lastLocalPublishedDraftVersion: Int? = nil
     @State private var showingSkills = false
-    #if os(iOS)
-    @MainActor
-    private final class GeometryCache {
-        var roomAbove: CGFloat = 0
-    }
-
-    /// The context window card, drawn above the box like Web's (Android, Windows) instead of an arrowed popover.
-    @State private var contextOpen = false
-    @State private var contextAccountID: String?
-    /// How far the box's top is below the conversation's top: the card's room (only publishes while open).
-    @State private var roomAbove: CGFloat = 0
-    @State private var geometryCache = GeometryCache()
-    #endif
     /// The picked skill as a removable chip (`/name`, Codex `$name`), sent ahead of the message as on Web.
     @State private var skill = ""
     @State private var skillQuery = ""
@@ -8269,6 +8817,9 @@ private struct AgentComposer: View {
     }
     private var offered: [String] { offeredEfforts(for: effectiveChosenModel) }
     private func selectModel(_ nextModel: String) {
+        if let reported = session.effort, effectiveEffort == AgentDrafts.appliedEfforts[canonicalSessionKey], effectiveEffort != reported {
+            setEffort(reported)
+        }
         modelSelectionVersion &+= 1
         chosenModel = nextModel
         chosenModelFromUser = true
@@ -8279,8 +8830,10 @@ private struct AgentComposer: View {
             AgentDrafts.efforts[canonicalSessionKey] = nil
         } else if session.engine == .agy || session.engine == .zcode {
             if !nextModel.isEmpty {
-                let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
-                let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first
+                let current = (effectiveEffort?.isEmpty == false ? effectiveEffort : nil)
+                    ?? (session.effort?.isEmpty == false ? session.effort : nil)
+                    ?? (activeCatalog.currentEffort?.isEmpty == false ? activeCatalog.currentEffort : nil)
+                let calibrated = current.flatMap { CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: $0) }
                 effort = calibrated
                 AgentDrafts.efforts[canonicalSessionKey] = calibrated
             } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
@@ -8288,20 +8841,25 @@ private struct AgentComposer: View {
                 AgentDrafts.efforts[canonicalSessionKey] = nil
             }
         } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
-            let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high")
+            let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: current)
             effort = calibrated
             AgentDrafts.efforts[canonicalSessionKey] = calibrated
         }
     }
     private var effortLevels: [String] { session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
     private var selectedEffort: String {
-        let preferred = effectiveEffort ?? activeCatalog.currentEffort
-        if session.engine == .agy || session.engine == .zcode {
-            return CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: preferred ?? "high") ?? ""
+        if isDynamicCatalogEngine {
+            return CliLaunches.dynamicSessionEffort(
+                engine: session.engine,
+                offered: offered,
+                reported: session.effort,
+                chosen: effectiveEffort,
+                applied: AgentDrafts.appliedEfforts[canonicalSessionKey],
+                catalogDefault: activeCatalog.currentEffort
+            )
         }
-        return CliLaunches.reasoningChoice(preferred)
+        return CliLaunches.sessionEffort(reported: session.effort, chosen: effectiveEffort, applied: AgentDrafts.appliedEfforts[canonicalSessionKey])
     }
-    private var resolvedEffort: String? { CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: selectedEffort) }
 
     private var effectivePermission: CliPermissionMode? {
         if permission?.pending == true { return permission?.mode }
@@ -8344,7 +8902,7 @@ private struct AgentComposer: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        .minimal
+        .compact
     }
 
     private func skillPrefix() -> String? {
@@ -8420,7 +8978,7 @@ private struct AgentComposer: View {
         )
     }
 
-    private var composedText: String {
+    private var composedText: (String, [CliPasteRange]?) {
         let trimmedGoal = goal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var parts: [String] = []
         if let prefix = skillPrefix() {
@@ -8429,13 +8987,14 @@ private struct AgentComposer: View {
         if !trimmedGoal.isEmpty { parts.append("当前目标：" + trimmedGoal) }
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { parts.append(textCards.isEmpty ? trimmed : draft) }
+        let ranges = PastedTextCard.ranges(after: parts, cards: textCards)
         for card in textCards {
             parts.append(card.text)
         }
         for n in notes {
             parts.append("引用「\(n.quote)」\n注释：\(n.body)")
         }
-        return parts.joined(separator: "\n\n")
+        return (parts.joined(separator: "\n\n"), ranges)
     }
 
     private func markProgrammaticDraftInsert() {
@@ -8525,6 +9084,24 @@ private struct AgentComposer: View {
         guard !sending else { return }
         textCards.removeAll { $0.id == card.id }
         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+    }
+
+    @State private var pendingSettings: (key: CliSessionKey, id: String, change: CliClaudeSettings)?
+
+    private func recordSettings(_ change: CliClaudeSettings, for key: CliSessionKey) {
+        if let name = change.model {
+            AgentDrafts.appliedModels[key] = name
+            AgentDrafts.appliedEfforts[key] = nil
+        }
+        if let level = change.effort { AgentDrafts.appliedEfforts[key] = level }
+        pendingSettings = nil
+    }
+
+    private func settleSettings() {
+        guard let pendingSettings, pendingSettings.key == canonicalSessionKey,
+              let row = queueSnapshot?.entries.first(where: { $0.id == pendingSettings.id }),
+              row.status == "sent" || row.status == "confirmed" else { return }
+        recordSettings(pendingSettings.change, for: pendingSettings.key)
     }
 
     private var queueSnapshot: CliSessionQueue? { model.queueState(for: session.key).queue }
@@ -8740,7 +9317,11 @@ private struct AgentComposer: View {
                         }
                     )
                     .padding(.horizontal, 10)
+                    #if os(macOS)
+                    .padding(.bottom, -18)
+                    #else
                     .padding(.bottom, -14)
+                    #endif
                     .zIndex(1)
                 }
                 composerCard(running: canStop, stopped: session.state == .stopped, state: state)
@@ -8748,18 +9329,11 @@ private struct AgentComposer: View {
                     .iosKeyboardDismissScope(bridge: focusBridge)
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(AgentConversationSpace.name)).minY } action: { value in
                         let rounded = value.rounded()
-                        geometryCache.roomAbove = rounded
-                        if contextOpen, roomAbove != rounded {
-                            roomAbove = rounded
+                        contextOverlay.anchorCache.composerTopY = rounded
+                        if contextOpen, contextOverlay.composerTopY.wrappedValue != rounded {
+                            contextOverlay.composerTopY.wrappedValue = rounded
                         }
                     }
-                    .onChange(of: contextOpen) { _, open in
-                        focusBridge.overlayOpen = open
-                        if open, roomAbove != geometryCache.roomAbove {
-                            roomAbove = geometryCache.roomAbove
-                        }
-                    }
-                    .overlay(alignment: .topTrailing) { contextCard }
                     #endif
                     .zIndex(2)
             }
@@ -8808,7 +9382,8 @@ private struct AgentComposer: View {
         .padding(.horizontal, 18).padding(.top, showCompanions ? 24 : 4).padding(.bottom, 14)
         #else
         .padding(.horizontal, AgentSessionLayout.isPhone ? 9 : 16)
-        .padding(.top, showCompanions ? (AgentSessionLayout.isPhone ? 16 : 22) : 4).padding(.bottom, 10)
+        .padding(.top, showCompanions ? (AgentSessionLayout.isPhone ? 16 : 22) : 4)
+        .padding(.bottom, AgentSessionLayout.isPhone ? iosBottomPadding : 10)
         #endif
     }
 
@@ -9044,6 +9619,11 @@ private struct AgentComposer: View {
             if syncedKey == session.key && text == syncedDraft {
                 return
             }
+            #if os(iOS)
+            if composerFocused && contextOpen && text != previous {
+                contextOpen = false
+            }
+            #endif
             publishLocalDraftSnapshot(previousText: previous)
             if !composing && (canListSkills || !session.commands.isEmpty) && previous.isEmpty && text.hasPrefix("/") &&
                 text.prefix(130).count <= 129 && !text.contains(where: \.isWhitespace) && !showingSkills && composerFocused {
@@ -9145,6 +9725,7 @@ private struct AgentComposer: View {
         )
         composerWithSendSyncObservers
         .onChange(of: queueSnapshot?.entries.map { "\($0.id):\($0.status)" } ?? []) { _, _ in
+            settleSettings()
             guard let entries = queueSnapshot?.entries, !guides.isEmpty else { return }
             let dropped = Set(entries.filter { $0.status == "uncertain" || $0.status == "withdrawn" }.map(\.id))
             if !dropped.isEmpty {
@@ -9192,6 +9773,11 @@ private struct AgentComposer: View {
         .onChange(of: draftPresence, initial: true) { _, state in
             syncDraftPresence(state)
         }
+        #if os(iOS)
+        .onChange(of: contextOverlay.compactRequestNonce) { _, _ in
+            Task { await requestCompact() }
+        }
+        #endif
         .onDisappear {
             #if os(iOS)
             focusBridge.unregister(owner: composerInput)
@@ -9203,49 +9789,13 @@ private struct AgentComposer: View {
 
     private var contextPanel: Binding<Bool>? {
         #if os(iOS)
-        return $contextOpen
+        return contextOverlay.open
         #else
         return nil
         #endif
     }
 
     #if os(iOS)
-    /// Web's context card (Android, Windows): no arrow, right edge on the box's right edge, just above the box, as wide
-    /// as 448pt. Too tall for the room above the box (keyboard up), it scrolls. A touch anywhere above closes it, like a
-    /// click outside does on Web.
-    @ViewBuilder private var contextCard: some View {
-        if contextOpen {
-            let _ = roomAbove
-            let room = max(200, geometryCache.roomAbove - 10)
-            ZStack(alignment: .bottomTrailing) {
-                Color.black.opacity(0.001)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in contextOpen = false })
-                    .accessibilityHidden(true)
-                AgentTelemetryPopover(
-                    usage: session.context,
-                    modelName: effectiveChosenModel.isEmpty ? session.model : effectiveChosenModel,
-                    telemetry: telemetry,
-                    selectedAccountID: $contextAccountID,
-                    refreshQuotas: refreshQuotas,
-                    contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
-                    onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
-                    compactDisabled: compactDisabled,
-                    onClose: { contextOpen = false }
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
-                .padding(.bottom, 8)
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .bottomTrailing)))
-            }
-            .frame(height: room, alignment: .bottomTrailing)
-            .frame(maxWidth: .infinity, alignment: .bottomTrailing)
-            // the whole layer sits on top of the box: its bottom edge on the box's top edge
-            .alignmentGuide(.top) { $0[.bottom] }
-        }
-    }
-
     /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
     private var modelOptions: some View {
         let regular = horizontalSizeClass == .regular
@@ -9446,7 +9996,7 @@ private struct AgentComposer: View {
                         input: composerInput,
                         fontSize: AgentSessionLayout.isPhone ? 15 : 14,
                         lineLimitRange: (AgentSessionLayout.isPhone || activeSuggestion != nil) ? 2...6 : 1...6,
-                        minimumHeight: AgentSessionLayout.isPhone ? 54 : 24,
+                        minimumHeight: AgentSessionLayout.isPhone ? 48 : 24,
                         onSubmit: {
                             if !dictating && !composerInput.composing { triggerSend() }
                         },
@@ -9470,8 +10020,8 @@ private struct AgentComposer: View {
                         }
                     )
                         .padding(.horizontal, AgentSessionLayout.isPhone ? 18 : 14)
-                        .padding(.top, AgentSessionLayout.isPhone ? 16 : 10)
-                        .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 10)
+                        .padding(.top, AgentSessionLayout.isPhone ? 14 : 10)
+                        .padding(.bottom, AgentSessionLayout.isPhone ? 2 : 10)
                         .overlay(alignment: .topLeading) {
                             if composerFocused, let suggestion = activeSuggestion {
                                 HStack(alignment: .top, spacing: 8) {
@@ -9501,8 +10051,8 @@ private struct AgentComposer: View {
                                     .accessibilityLabel("填入下一步建议")
                                 }
                                 .padding(.horizontal, AgentSessionLayout.isPhone ? 18 : 14)
-                                .padding(.top, AgentSessionLayout.isPhone ? 16 : 10)
-                                .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 10)
+                                .padding(.top, AgentSessionLayout.isPhone ? 14 : 10)
+                                .padding(.bottom, AgentSessionLayout.isPhone ? 2 : 10)
                             }
                         }
                         .layoutPriority(1)
@@ -9650,7 +10200,7 @@ private struct AgentComposer: View {
                     }
                     #if os(iOS)
                     .padding(.horizontal, AgentSessionLayout.isPhone ? 10 : 5)
-                    .padding(.bottom, AgentSessionLayout.isPhone ? 6 : 3)
+                    .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 3)
                     #else
                     .padding(.horizontal, 10).padding(.bottom, 9)
                     #endif
@@ -9998,15 +10548,19 @@ private struct AgentComposer: View {
         HStack(spacing: 4) {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
-            // Web shows the effort beside the model on wide screens and only the name on phones.
-            if !modelPickerDisabled && interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
-                Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+            // Keep the selected effort visible on iPhone and iPad, matching Mac and Web.
+            if !modelPickerDisabled && interactive && canChangeEffort && !selectedEffort.isEmpty {
+                Text(CliLaunches.effortLabel(selectedEffort))
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
             if !AgentSessionLayout.isPhone && interactive && (canSetOnResume || canSetOnSend || sessionAccounts.count > 1) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
         }
-        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
+        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 180, alignment: .leading)
         .padding(.horizontal, 8)
         .frame(height: 34)
         .background(showingModels ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
@@ -10016,6 +10570,7 @@ private struct AgentComposer: View {
 
     private func setEffort(_ level: String) {
         modelSelectionVersion &+= 1
+        if let reported = session.effort { AgentDrafts.appliedEfforts[canonicalSessionKey] = reported }
         let value = level.isEmpty ? nil : level
         effort = value
         AgentDrafts.efforts[canonicalSessionKey] = value
@@ -10073,14 +10628,16 @@ private struct AgentComposer: View {
         text: String,
         clientMessageId: String? = nil,
         requestId: String? = nil,
-        preserveWhitespace: Bool = false
+        preserveWhitespace: Bool = false,
+        pasteRanges: [CliPasteRange]? = nil,
+        claudeSettings: CliClaudeSettings? = nil
     ) async throws -> CliSendResult? {
         let payload = preserveWhitespace ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !payload.isEmpty else { return nil }
         guard payload.utf8.count <= CoreClient.cliMaxSendBytes else {
             throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large")
         }
-        return try await client.cliSend(key: key, text: payload, clientMessageId: clientMessageId, requestId: requestId)
+        return try await client.cliSend(key: key, text: payload, clientMessageId: clientMessageId, requestId: requestId, claudeSettings: claudeSettings, pasteRanges: pasteRanges)
     }
 
     private static func storeDrafts(
@@ -10472,7 +11029,7 @@ private struct AgentComposer: View {
         let rawDraft = draft
         let originalEditedAt = AgentDrafts.editedAt[sourceKey] ?? (rawDraft.isEmpty ? nil : Date())
         let submittedSkill = skill
-        let submittedBody = composedText
+        let (submittedBody, pasteRanges) = composedText
         guard submittedBody.utf8.count <= CoreClient.cliMaxSendBytes else {
             setSessionError("内容和附件内容超过可发送长度", for: sourceKey)
             return
@@ -10499,7 +11056,7 @@ private struct AgentComposer: View {
             && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || hasActiveDirect)
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
-        let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages)]
+        let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages, preserveWhitespace: preserveWS)]
             + submittedFiles.map { "附件：" + $0.name })
             .filter { !$0.isEmpty }.joined(separator: "\n")
         let entryUUID = UUID()
@@ -10516,6 +11073,7 @@ private struct AgentComposer: View {
         let entry = AgentPendingSend(
             id: entryUUID,
             text: preview,
+            pasteRanges: pasteRanges,
             localImages: submittedImages.filter { !$0.isVideo },
             uploading: !submittedImages.isEmpty || !submittedFiles.isEmpty,
             queueSubmission: queued,
@@ -10578,7 +11136,6 @@ private struct AgentComposer: View {
                 lockToken: lockToken,
                 wasStopped: wasStopped,
                 canDispatchQueued: canDispatchQueued,
-                compactPending: compactPending,
                 queued: queued
             )
         }
@@ -10635,6 +11192,7 @@ private struct AgentComposer: View {
         let entry = AgentPendingSend(
             id: entryUUID,
             text: hasCachedUpload ? (resolvedMessage ?? failed.preview) : failed.preview,
+            pasteRanges: failed.pasteRanges,
             localImages: hasCachedUpload ? [] : failed.images.filter { !$0.isVideo },
             uploading: !hasCachedUpload && (!failed.images.isEmpty || !failed.files.isEmpty),
             queueSubmission: queued,
@@ -10700,7 +11258,6 @@ private struct AgentComposer: View {
                 lockToken: lockToken,
                 wasStopped: wasStopped,
                 canDispatchQueued: canDispatchQueued,
-                compactPending: compactPending,
                 queued: queued
             )
         }
@@ -10713,7 +11270,6 @@ private struct AgentComposer: View {
         lockToken: UUID,
         wasStopped: Bool,
         canDispatchQueued: Bool,
-        compactPending: Bool,
         queued: Bool
     ) async {
         var attempt = initialAttempt
@@ -11018,14 +11574,17 @@ private struct AgentComposer: View {
                     deferredUnavailableCleanup = (submittedKey, submittedSelectionVersion, submittedChosenModel, submittedEffort, level == nil)
                 }
             }
-            if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.compactBlocksMessages(targetKey) {
+            var claudeSettings: CliClaudeSettings?
+            if canDispatchQueued && !wasStopped && canSetOnSend {
                 guard isAttemptAlive() else { return }
                 let canonicalTarget = AgentSendStore.shared.canonicalKey(for: targetKey)
                 let applied = AgentDrafts.appliedModels[canonicalTarget]
                 let activeModel = effectiveChosenModel
                 let wanted = activeModel.isEmpty ? (applied == nil ? nil : activeCatalog.current) : activeModel
                 let needModel = wanted != nil && wanted != applied
-                let needEffort = effectiveEffort != nil && resolvedEffort != nil && AgentDrafts.appliedEfforts[canonicalTarget] != resolvedEffort
+                let appliedEffort = AgentDrafts.appliedEfforts[canonicalTarget]
+                let resolvedEffort = outboundEffort
+                let needEffort = resolvedEffort != nil && (needModel || (effectiveEffort != appliedEffort && resolvedEffort != appliedEffort))
                 if model.workbenchMeta[targetKey]?.hasPendingHandoff == true && (needModel || needEffort || pendingPermission != nil) {
                     guard isAttemptAlive() else { return }
                     let requestedKey = targetKey
@@ -11045,30 +11604,11 @@ private struct AgentComposer: View {
                         if let level = resolvedEffort, needEffort { AgentDrafts.appliedEfforts[updatedCanonical] = level }
                         if let mode = pendingPermission { tookPermission(updatedCanonical, mode) }
                     }
-                } else {
-                    if let wanted, needModel {
-                        let liveClient = try activeScopedClient()
-                        if queued {
-                            _ = try await liveClient.cliEnqueue(key: targetKey, text: "/model " + wanted, clientMessageId: UUID(), requestId: UUID().uuidString)
-                        } else {
-                            _ = try await Self.sendWithScopedClient(liveClient, key: targetKey, text: "/model " + wanted)
-                        }
-                        guard isAttemptAlive() else { return }
-                        let updatedCanonical = AgentSendStore.shared.canonicalKey(for: targetKey)
-                        AgentDrafts.appliedModels[updatedCanonical] = wanted
-                        AgentDrafts.appliedEfforts[updatedCanonical] = nil
+                } else if needModel || needEffort {
+                    guard features.contains("claudeSettings") else {
+                        throw CoreError(kind: .http, message: "电脑端版本过旧，升级后可用")
                     }
-                    if let level = resolvedEffort, needEffort {
-                        let liveClient = try activeScopedClient()
-                        if queued {
-                            _ = try await liveClient.cliEnqueue(key: targetKey, text: "/effort " + level, clientMessageId: UUID(), requestId: UUID().uuidString)
-                        } else {
-                            _ = try await Self.sendWithScopedClient(liveClient, key: targetKey, text: "/effort " + level)
-                        }
-                        guard isAttemptAlive() else { return }
-                        let updatedCanonical = AgentSendStore.shared.canonicalKey(for: targetKey)
-                        AgentDrafts.appliedEfforts[updatedCanonical] = level
-                    }
+                    claudeSettings = CliClaudeSettings(model: needModel ? wanted : nil, effort: needEffort ? resolvedEffort : nil)
                 }
             }
 
@@ -11131,10 +11671,13 @@ private struct AgentComposer: View {
                 liveState.pending[index].queueSubmission = useQueue
             }
 
+            if message.trimmingCharacters(in: .whitespacesAndNewlines).range(of: #"^/(?:model|effort)[ \t]+\S+\z"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                claudeSettings = nil
+            }
             let receipt: CliSendResult?
             switch strategy {
             case .workbenchQueue:
-                let shape = AgentSendRequestShape(key: targetKey, queued: true, message: message)
+                let shape = AgentSendRequestShape(key: targetKey, queued: true, message: message, claudeSettings: claudeSettings)
                 if attempt.lastSentShape != shape {
                     attempt.requestId = UUID().uuidString
                     attempt.lastSentShape = shape
@@ -11145,10 +11688,11 @@ private struct AgentComposer: View {
                     key: targetKey,
                     text: message,
                     clientMessageId: attempt.clientMessageId,
-                    requestId: attempt.requestId
+                    requestId: attempt.requestId,
+                    claudeSettings: claudeSettings, pasteRanges: entry.pasteRanges
                 )
             case .workbenchSend:
-                let shape = AgentSendRequestShape(key: targetKey, queued: false, message: message)
+                let shape = AgentSendRequestShape(key: targetKey, queued: false, message: message, claudeSettings: claudeSettings)
                 if attempt.lastSentShape != shape {
                     attempt.requestId = UUID().uuidString
                     attempt.lastSentShape = shape
@@ -11161,9 +11705,12 @@ private struct AgentComposer: View {
                     text: message,
                     clientMessageId: attempt.clientMessageId,
                     requestId: attempt.requestId,
-                    preserveWhitespace: attempt.preserveWhitespace
+                    preserveWhitespace: attempt.preserveWhitespace,
+                    pasteRanges: entry.pasteRanges,
+                    claudeSettings: claudeSettings
                 )
             case .direct:
+                claudeSettings = nil
                 usedDirectStrategy = true
                 dispatchedThisAttempt = true
                 attempt.sendAttempted = true
@@ -11173,10 +11720,22 @@ private struct AgentComposer: View {
                     text: message,
                     clientMessageId: nil,
                     requestId: nil,
-                    preserveWhitespace: attempt.preserveWhitespace
+                    preserveWhitespace: attempt.preserveWhitespace,
+                    pasteRanges: entry.pasteRanges
                 )
             }
             guard isAttemptAlive() else { return }
+            if let change = claudeSettings, let receipt {
+                let key = AgentSendStore.shared.canonicalKey(for: targetKey)
+                if receipt.dispatched {
+                    recordSettings(change, for: key)
+                } else if let id = receipt.messageId {
+                    if change.model != nil { AgentDrafts.appliedModels[key] = nil }
+                    AgentDrafts.appliedEfforts[key] = nil
+                    pendingSettings = (key, id, change)
+                    settleSettings()
+                }
+            }
             if let cleanup = deferredUnavailableCleanup {
                 let selectionUnchanged = session.key == cleanup.submittedKey
                     && modelSelectionVersion == cleanup.version
@@ -11309,6 +11868,7 @@ private struct AgentComposer: View {
                 images: attempt.images,
                 files: attempt.files,
                 textCards: attempt.textCards,
+                pasteRanges: entry.pasteRanges,
                 notes: attempt.notes,
                 goal: attempt.goal,
                 preserveWhitespace: attempt.preserveWhitespace,

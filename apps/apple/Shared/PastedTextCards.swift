@@ -12,10 +12,10 @@ enum PastedTextSurface {
     case chat
 }
 
-/// Visual layout for `PastedTextCardStrip`. `.minimal` matches the compact chip strip across platforms.
+/// Visual layout for `PastedTextCardStrip`. The compact chip layout is shared by NexBot and NexAgent.
 enum PastedTextCardStyle: Equatable, Sendable {
     case detailed
-    case minimal
+    case compact
 }
 
 /// A long plain-text paste (> 200 Unicode scalar values) held as a compact card above the composer.
@@ -118,13 +118,25 @@ struct PastedTextCard: Identifiable, Equatable, Hashable, Sendable {
     var previewLine: String {
         for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty { return trimmed }
+            if !trimmed.isEmpty {
+                return trimmed.count > 36 ? String(trimmed.prefix(35)) + "…" : trimmed
+            }
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var charCount: Int { text.count }
     var lineCount: Int { max(1, text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count) }
+
+    static func ranges(after prefix: [String], cards: [PastedTextCard]) -> [CliPasteRange]? {
+        guard !cards.isEmpty else { return nil }
+        var start = prefix.reduce(0) { $0 + $1.utf16.count + 2 }
+        return cards.map { card in
+            let length = card.text.utf16.count
+            defer { start += length + 2 }
+            return CliPasteRange(start: start, length: length)
+        }
+    }
 
     /// Combines typed draft text with the full original text of all pasted cards (preserving newlines and indentation).
     static func combine(draft: String, cards: [PastedTextCard]) -> String {
@@ -172,7 +184,7 @@ struct PastedTextCard: Identifiable, Equatable, Hashable, Sendable {
 struct PastedTextCardStrip: View {
     let cards: [PastedTextCard]
     var surface: PastedTextSurface = .nexAgent
-    var style: PastedTextCardStyle = .minimal
+    var style: PastedTextCardStyle = .compact
     var selectedID: UUID? = nil
     var disabled: Bool = false
     let onPreview: (PastedTextCard) -> Void
@@ -187,7 +199,7 @@ struct PastedTextCardStrip: View {
 
     var body: some View {
         if !cards.isEmpty {
-            if style == .minimal {
+            if style == .compact {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in

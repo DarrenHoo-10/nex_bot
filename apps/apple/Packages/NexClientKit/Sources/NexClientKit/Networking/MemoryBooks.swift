@@ -46,6 +46,7 @@ public struct MemoryShelf: Decodable, Sendable {
     public let revision: String
     public let pendingCount: Int
     public let needsBaseline: Bool?
+    public let remindersAvailable: Bool?
     public var books: [LibraryBookSummary]
 }
 
@@ -119,6 +120,254 @@ public struct LibraryReadingUpdate: Encodable, Sendable, Equatable {
     }
 }
 
+public struct KnowledgeReminderBot: Decodable, Sendable, Equatable, Identifiable {
+    public let id, name: String
+
+    public init(id: String, name: String) {
+        self.id = id; self.name = name
+    }
+}
+
+public struct KnowledgeReminderInsight: Decodable, Sendable, Equatable {
+    public enum Kind: String, Decodable, Sendable, Equatable {
+        case connection
+        case stale
+        case conflict
+    }
+
+    public struct Source: Decodable, Sendable, Equatable {
+        public let label: String
+        public let title: String
+        public let updatedAt: Double
+        public let excerpt: String
+
+        private enum CodingKeys: String, CodingKey {
+            case label, title, updatedAt, excerpt
+        }
+
+        public init(
+            label: String = "",
+            title: String = "",
+            updatedAt: Double = 0,
+            excerpt: String = ""
+        ) {
+            self.label = label
+            self.title = title
+            self.updatedAt = updatedAt
+            self.excerpt = excerpt
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+            title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+            updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+            excerpt = try container.decodeIfPresent(String.self, forKey: .excerpt) ?? ""
+        }
+    }
+
+    public let kind: Kind
+    public let advice: String
+    public let sources: [Source]
+
+    public var isAudit: Bool {
+        kind == .stale || kind == .conflict
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, advice, sources
+    }
+
+    public init(kind: Kind, advice: String = "", sources: [Source] = []) {
+        self.kind = kind
+        self.advice = advice
+        self.sources = sources
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try container.decode(Kind.self, forKey: .kind)
+        advice = try container.decodeIfPresent(String.self, forKey: .advice) ?? ""
+        sources = try container.decodeIfPresent([Source].self, forKey: .sources) ?? []
+    }
+}
+
+public struct KnowledgeReminderItem: Decodable, Sendable, Equatable, Identifiable {
+    public let key, title, reason: String
+    public let notified: Bool
+    /// `true` means push-eligible (priority met, not necessarily delivered yet);
+    /// `false` means review-only; `nil` when talking to an older Core server.
+    public let high: Bool?
+    public let muted: Bool
+    /// Optional proactive discovery or knowledge audit detail; `nil` for standard reminders or older Core servers.
+    public let insight: KnowledgeReminderInsight?
+    public var id: String { key }
+
+    private enum CodingKeys: String, CodingKey {
+        case key, title, reason, notified, high, muted, insight
+    }
+
+    private struct RawInsightKind: Decodable {
+        let kind: String
+    }
+
+    public init(
+        key: String,
+        title: String,
+        reason: String,
+        notified: Bool,
+        high: Bool? = nil,
+        muted: Bool = false,
+        insight: KnowledgeReminderInsight? = nil
+    ) {
+        self.key = key
+        self.title = title
+        self.reason = reason
+        self.notified = notified
+        self.high = high
+        self.muted = muted
+        self.insight = insight
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decode(String.self, forKey: .key)
+        title = try container.decode(String.self, forKey: .title)
+        reason = try container.decode(String.self, forKey: .reason)
+        notified = try container.decode(Bool.self, forKey: .notified)
+        high = try container.decodeIfPresent(Bool.self, forKey: .high)
+        muted = try container.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        if let rawKind = try? container.decodeIfPresent(RawInsightKind.self, forKey: .insight),
+           KnowledgeReminderInsight.Kind(rawValue: rawKind.kind) != nil {
+            insight = try container.decode(KnowledgeReminderInsight.self, forKey: .insight)
+        } else {
+            insight = nil
+        }
+    }
+}
+
+public struct KnowledgeRemindersView: Decodable, Sendable, Equatable {
+    public let version: Int
+    public let enabled: Bool
+    public let botId: String
+    public let bots: [KnowledgeReminderBot]
+    public let hour: Int
+    public let timeZone: String
+    public let days: Int
+    public let focus: String
+    public let muted: String
+    public let useTopics: Bool
+    /// `false` when talking to an older Core server that omits preference fields.
+    public let supportsPreferences: Bool
+    /// Independent optional toggles; `nil` when omitted by an older Core server.
+    public let discover: Bool?
+    public let audit: Bool?
+    public let items: [KnowledgeReminderItem]
+
+    private enum CodingKeys: String, CodingKey {
+        case version, enabled, botId, bots, hour, timeZone, days, focus, muted, useTopics, discover, audit, items
+    }
+
+    public init(
+        version: Int,
+        enabled: Bool,
+        botId: String,
+        bots: [KnowledgeReminderBot],
+        hour: Int,
+        timeZone: String,
+        days: Int,
+        focus: String = "",
+        muted: String = "",
+        useTopics: Bool = true,
+        supportsPreferences: Bool = true,
+        discover: Bool? = nil,
+        audit: Bool? = nil,
+        items: [KnowledgeReminderItem]
+    ) {
+        self.version = version
+        self.enabled = enabled
+        self.botId = botId
+        self.bots = bots
+        self.hour = hour
+        self.timeZone = timeZone
+        self.days = days
+        self.focus = focus
+        self.muted = muted
+        self.useTopics = useTopics
+        self.supportsPreferences = supportsPreferences
+        self.discover = discover
+        self.audit = audit
+        self.items = items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        enabled = try container.decode(Bool.self, forKey: .enabled)
+        botId = try container.decode(String.self, forKey: .botId)
+        bots = try container.decode([KnowledgeReminderBot].self, forKey: .bots)
+        hour = try container.decode(Int.self, forKey: .hour)
+        timeZone = try container.decode(String.self, forKey: .timeZone)
+        days = try container.decode(Int.self, forKey: .days)
+        let decodedFocus = try container.decodeIfPresent(String.self, forKey: .focus)
+        let decodedMuted = try container.decodeIfPresent(String.self, forKey: .muted)
+        let decodedUseTopics = try container.decodeIfPresent(Bool.self, forKey: .useTopics)
+        focus = decodedFocus ?? ""
+        muted = decodedMuted ?? ""
+        useTopics = decodedUseTopics ?? true
+        supportsPreferences = decodedFocus != nil && decodedMuted != nil && decodedUseTopics != nil
+        discover = try container.decodeIfPresent(Bool.self, forKey: .discover)
+        audit = try container.decodeIfPresent(Bool.self, forKey: .audit)
+        items = try container.decode([KnowledgeReminderItem].self, forKey: .items)
+    }
+}
+
+public struct KnowledgeReminderOptions: Encodable, Sendable, Equatable {
+    public let version: Int
+    public let enabled: Bool
+    public let botId: String
+    public let hour: Int
+    public let timeZone: String
+    public let days: Int
+    public let focus: String?
+    public let muted: String?
+    public let useTopics: Bool?
+    public let discover: Bool?
+    public let audit: Bool?
+
+    public init(
+        version: Int,
+        enabled: Bool,
+        botId: String,
+        hour: Int,
+        timeZone: String,
+        days: Int,
+        focus: String? = nil,
+        muted: String? = nil,
+        useTopics: Bool? = nil,
+        discover: Bool? = nil,
+        audit: Bool? = nil
+    ) {
+        self.version = version
+        self.enabled = enabled
+        self.botId = botId
+        self.hour = hour
+        self.timeZone = timeZone
+        self.days = days
+        self.focus = focus
+        self.muted = muted
+        self.useTopics = useTopics
+        self.discover = discover
+        self.audit = audit
+    }
+}
+
+public enum KnowledgeReminderAction: String, Encodable, Sendable {
+    case later
+    case dismiss
+    case reviewed
+}
+
 extension CoreClient {
     public func memoryShelf() async throws -> MemoryShelf {
         try await get("/api/memory/library/shelf")
@@ -147,6 +396,20 @@ extension CoreClient {
     public func setLibraryComposition(enabled: Bool) async throws {
         let receipt: LibraryReceipt = try await post("/api/memory/library/options", body: ["composeEnabled": enabled])
         guard receipt.ok else { throw CoreError(kind: .decoding, message: "整理设置未保存") }
+    }
+    public func knowledgeReminders() async throws -> KnowledgeRemindersView {
+        try await get("/api/memory/library/reminders")
+    }
+    public func saveKnowledgeReminders(_ options: KnowledgeReminderOptions) async throws -> KnowledgeRemindersView {
+        try await post("/api/memory/library/reminders", body: options)
+    }
+    public func actOnKnowledgeReminder(version: Int, key: String, action: KnowledgeReminderAction) async throws -> KnowledgeRemindersView {
+        struct Body: Encodable, Sendable {
+            let version: Int
+            let key: String
+            let action: KnowledgeReminderAction
+        }
+        return try await post("/api/memory/library/reminders", body: Body(version: version, key: key, action: action))
     }
     public struct LibraryCreateBookResult: Decodable, Sendable {
         public let ok: Bool

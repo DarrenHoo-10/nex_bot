@@ -13,6 +13,7 @@ export function parseNexMemoryArgs(rawArgv) {
     "add",
     "update",
     "delete",
+    "forget",
     "rm",
     "list",
     "show",

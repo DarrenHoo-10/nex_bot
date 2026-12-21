@@ -8,7 +8,7 @@ import { transferComposerDraft } from "./Composer";
 import type { FloatBridge, FloatEvent, FloatRect } from "./float-bridge";
 import { floatRows, requestPreview, type FloatRow } from "./float-sessions";
 import { SessionPane } from "./SessionPane";
-import { ENGINE_LABEL } from "./session-model";
+import { compareFixedSessionOrder, ENGINE_LABEL } from "./session-model";
 import { CliStream } from "./stream";
 import { useFloatNotices } from "./use-float-notices";
 import { useFloatWindow } from "./use-float-window";
@@ -25,32 +25,40 @@ function mainSelection() {
   } catch { return undefined; }
 }
 
-function SessionGroup({ title, rows, unread, select }: {
-  title: string; rows: FloatRow[]; unread: ReadonlyMap<CliSessionKey, { text: string }>; select: (key: CliSessionKey) => void;
+function SessionGroup({ id, title, rows, unread, select, collapsed, onToggle, scrollable = false }: {
+  id: string; title: string; rows: FloatRow[]; unread: ReadonlyMap<CliSessionKey, { text: string }>; select: (key: CliSessionKey) => void;
+  collapsed?: boolean; onToggle?(): void; scrollable?: boolean;
 }) {
   if (!rows.length) return null;
-  return <section className="float-group">
-    <h2>{title}<span>{rows.length}</span></h2>
-    {rows.map(row => <button type="button" className="float-row" key={row.key} data-tone={row.tone} onClick={() => select(row.key)}>
-      <span className="float-dot" data-unread={unread.has(row.key) || undefined}/>
+  return <section className="float-group" data-group={id} data-scrollable={scrollable || undefined} data-collapsed={collapsed || undefined}>
+    <h2>
+      <span className="float-group-title">{title}<span>{rows.length}</span></span>
+      {onToggle ? <button type="button" className="float-group-toggle" aria-label={`${collapsed ? "展开" : "收起"}${title}`} aria-expanded={!collapsed} onClick={onToggle}>
+        <ChevronDown size={14} aria-hidden="true"/>
+      </button> : null}
+    </h2>
+    {collapsed ? null : <div className="float-group-rows">{rows.map(row => <button type="button" className="float-row" key={row.key} data-tone={row.tone} onClick={() => select(row.key)}>
+      <span className="float-dot" data-unread={isUnreadResult(row.attention?.phase) || unread.has(row.key) || undefined}/>
       <span className="float-row-text"><strong title={row.title}>{row.title}</strong>
         <small>{row.request ? requestPreview(row.request) : unread.get(row.key)?.text || `${ENGINE_LABEL[row.session.engine]} · ${row.label}`}</small>
       </span>
       <ChevronRight size={14}/>
-    </button>)}
+    </button>)}</div>}
   </section>;
 }
 
 export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const [stream] = useState(() => new CliStream());
   const { sessions, tree, requests, devices, teams, loaded, status, error, reload, attention } = useWorkbench(stream, true);
-  const rows = useMemo(() => floatRows(sessions, tree, requests.store, requests.now, key => teams.index.workerBySession.get(key)?.worker.title, attention),
-    [sessions, tree, requests.store, requests.now, teams.index, attention]);
+  const childKeys = useMemo(() => new Set(teams.index.workerBySession.keys()), [teams.index.workerBySession]);
+  const rows = useMemo(() => floatRows(sessions, tree, requests.store, requests.now, key => teams.index.workerBySession.get(key)?.worker.title, attention, childKeys),
+    [sessions, tree, requests.store, requests.now, teams.index, attention, childKeys]);
   const [panel, setPanel] = useState<"compact" | "list" | "chat">("compact");
   const [selected, setSelected] = useState<CliSessionKey | undefined>(mainSelection);
   const [pinned, setPinned] = useState(false);
   const [keys, setKeys] = useState({ toggle: false, voice: false });
   const [voice, setVoice] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const pin = useRef(pinned);
   pin.current = pinned;
   const selectedRow = rows.find(row => row.key === selected);
@@ -59,17 +67,30 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const device = active && devices.find(entry => entry.id === active.session.deviceId);
   const { unread, peek, dismiss } = useFloatNotices(rows, loaded && !error, active?.key);
   const notification = peek && rows.find(row => row.key === peek.key);
-  const waiting = rows.filter(row => row.tone === "waiting");
-  const running = rows.filter(row => row.tone === "running");
-  const recent = rows.filter(row => row.tone !== "waiting" && row.tone !== "running");
-  const visibleList = [...waiting, ...running, ...recent].slice(0, MAX_FLOAT_LIST);
-  const listWaiting = visibleList.filter(row => row.tone === "waiting");
-  const listRunning = visibleList.filter(row => row.tone === "running");
-  const listRecent = visibleList.filter(row => row.tone !== "waiting" && row.tone !== "running");
-  const extra = rows.filter(row => row.tone !== "waiting" && (attention ? isUnreadResult(row.attention?.phase) : unread.has(row.key)));
+  const waiting = useMemo(
+    () => rows.filter(row => row.tone === "waiting").sort((a, b) => compareFixedSessionOrder(a.session, b.session)),
+    [rows],
+  );
+  const running = useMemo(
+    () => rows.filter(row => row.tone === "running").sort((a, b) => compareFixedSessionOrder(a.session, b.session)),
+    [rows],
+  );
+  const isUnreadRow = (row: FloatRow) => attention ? isUnreadResult(row.attention?.phase) : unread.has(row.key);
+  const unreadRows = rows.filter(row => row.tone !== "waiting" && row.tone !== "running" && isUnreadRow(row));
+  const recent = rows.filter(row => row.tone !== "waiting" && row.tone !== "running" && !isUnreadRow(row));
+  const listWaiting = waiting;
+  const listRunning = running;
+  const listUnread = unreadRows;
+  const listRecent = recent.slice(0, MAX_FLOAT_LIST);
+  const extra = unreadRows;
   const badge = waiting.length + extra.length;
   const disconnected = Boolean(error) || status === "reconnecting" || status === "closed";
   const barWidth = disconnected ? 178 : 164 + (waiting.length ? 84 : 0) + (extra.length ? 68 : 0);
+  const toggleGroup = (id: string) => setCollapsedGroups(previous => {
+    const next = new Set(previous);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
 
   function open(key?: CliSessionKey, dictate = false) {
     const target = key ?? notification?.key ?? waiting[0]?.key ?? extra[0]?.key ?? selectedRow?.key ?? running[0]?.key ?? rows[0]?.key;
@@ -115,7 +136,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
         else show("compact");
       } else if (event.altKey && !event.ctrlKey && (event.key === "ArrowDown" || event.key === "ArrowUp") && rows.length) {
         event.preventDefault();
-        const order = [...waiting, ...running, ...recent];
+        const order = [...waiting, ...running, ...unreadRows, ...recent];
         const index = order.findIndex(row => row.key === selected);
         const next = (index + (event.key === "ArrowDown" ? 1 : -1) + order.length) % order.length;
         open(order[next]!.key);
@@ -186,9 +207,13 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
       </div> : <div className="float-list">
         {!loaded && <div className="float-empty" role="status">正在读取会话…</div>}
         {loaded && !rows.length && !error && <div className="float-empty">暂无会话<button type="button" onClick={bridge.main}>打开 NexBot</button></div>}
-        <SessionGroup title="等你处理" rows={listWaiting} unread={unread} select={open}/>
-        <SessionGroup title="进行中" rows={listRunning} unread={unread} select={open}/>
-        <SessionGroup title="最近会话" rows={listRecent} unread={unread} select={open}/>
+        <SessionGroup id="waiting" title="等你处理" rows={listWaiting} unread={unread} select={open}/>
+        <SessionGroup id="running" title="进行中" rows={listRunning} unread={unread} select={open}
+          collapsed={collapsedGroups.has("running")} onToggle={() => toggleGroup("running")}/>
+        <SessionGroup id="unread" title="未读" rows={listUnread} unread={unread} select={open}
+          collapsed={collapsedGroups.has("unread")} onToggle={() => toggleGroup("unread")}/>
+        <SessionGroup id="recent" title="最近" rows={listRecent} unread={unread} select={open} scrollable
+          collapsed={collapsedGroups.has("recent")} onToggle={() => toggleGroup("recent")}/>
       </div>}
       {active && !wide && (["nw", "ne", "sw", "se"] as const).map(edge => <span key={edge} className="float-resize" data-float-drag={edge}/>)}
     </section>}

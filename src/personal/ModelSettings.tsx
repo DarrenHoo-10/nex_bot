@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState } from "react";
-import { Brain, ChevronLeft, ChevronRight, Cpu, Image, Server, Sparkles } from "lucide-react";
+import { Brain, ChevronLeft, ChevronRight, Image, Server, ShieldCheck, Sparkles } from "lucide-react";
 import { userErrorText } from "../lib/http-errors";
 import { api, modelName, str, type Connection, type State } from "./api";
 import { fetchNextStepSettings, saveNextStepSettings } from "./cli-agents/api";
-import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
+import { ModelMenu, SettingsModelRow, type ModelChoice } from "./components/ModelMenu";
+import { LibraryPreferences } from "./LibraryPreferences";
 import { ImageModelSettings } from "./ImageModelSettings";
+import { AutoApprovalSettings } from "./cli-agents/AutoApprovalSettings";
 import { GlobalDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { useMemorySettings, type MemorySettings } from "./MemoryDashboard";
 import { ProviderSettings } from "./ProviderSettings";
 import { RetrievalSettings } from "./RetrievalSettings";
 import { Fold } from "./ui/fold";
 
-type ModelRoute = "root" | "providers" | "memory" | "images";
+type ModelRoute = "root" | "providers" | "memory" | "images" | "approval";
 
 const ROUTE_TITLES: Record<Exclude<ModelRoute, "root">, string> = {
   providers: "供应商设置",
+  approval: "自动审批",
   memory: "记忆与压缩",
   images: "生图模型",
 };
@@ -142,9 +145,6 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
           ? { text: "模型不可用", cls: "is-error" }
           : { text: "已开启", cls: "" };
 
-  const defaultDisplay = defaultModelId
-    ? [modelName(defaultProvider, defaultModelId), defaultProvider?.name].filter(Boolean).join(" · ")
-    : "未设置";
   const imageStatus = !imageProviders.length
     ? { text: connections.length ? "无可用供应商" : "未启用", cls: "is-empty" }
     : imageTotal > 0
@@ -181,30 +181,16 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
             </span>
           </button>
 
-          <ModelMenu
-            connections={connections}
-            selectionOnly
-            disabled={savingDefault || !usable.length}
-            choice={{ connectionId: defaultProvider?.id ?? "", model: defaultModelId, reasoning: null }}
-            label="选择默认供应商与模型"
-            displayValue={defaultDisplay}
-            triggerClassName="ms-row has-icon"
-            triggerContent={<>
-              <span className="ms-row-left">
-                <span className="ms-row-ico" aria-hidden="true"><Cpu size={15}/></span>
-                <span className="ms-row-title">默认模型</span>
-              </span>
-              <span className="ms-row-right">
-                <span className={`ms-row-val${!defaultModelId ? " is-empty" : ""}`}>
-                  {defaultModelId ? <><strong>{modelName(defaultProvider, defaultModelId)}</strong>{defaultProvider?.name ? ` · ${defaultProvider.name}` : ""}</> : "未设置"}
-                </span>
-                <ChevronRight size={15} className="ms-row-chev" aria-hidden="true"/>
-              </span>
-            </>}
-            onChange={choice => void selectDefault(choice)}
-          />
+          <SettingsModelRow connections={connections} title="默认模型" label="选择默认供应商与模型"
+            connectionId={defaultProvider?.id} model={defaultModelId} disabled={savingDefault}
+            onChange={choice => void selectDefault(choice)}/>
 
           <GlobalDispatchDefaults active={active && route === "root"} variant="row"/>
+          <button type="button" className="ms-row has-icon" data-model-entry="approval" onClick={() => onRoute("approval")}>
+            <span className="ms-row-left"><span className="ms-row-ico" aria-hidden="true"><ShieldCheck size={15}/></span>
+              <span className="ms-row-title">自动审批</span></span>
+            <ChevronRight size={15} className="ms-row-chev"/>
+          </button>
         </div>
         {defaultError && <p role="alert" className="model-error">{defaultError}</p>}
       </div>
@@ -258,9 +244,12 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
       <ProviderSettings state={state} refresh={refresh} active={active && route === "providers"}/>
     </div>
 
+    {route === "approval" && <AutoApprovalSettings connections={connections}/>}
+
     {route === "memory" && <div className="ms-subpage">
       <MemoryModelSettings state={state} memory={memory}/>
       <RetrievalSettings active={active && route === "memory"} compact/>
+      <LibraryPreferences active={active}/>
     </div>}
 
     {route === "images" && <div className="ms-subpage">

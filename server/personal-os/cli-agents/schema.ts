@@ -438,6 +438,21 @@ CREATE INDEX cli_agent_conversation_turn ON cli_agent_conversation(session_key, 
 CREATE INDEX cli_agent_conversation_order ON cli_agent_conversation(session_key, seq, ts);
 `;
 
+/** End-to-end durable idempotency receipts for mutating `cli.team.call` writes keyed by stable `requestId` (R09, migration 116). */
+export const cliTeamCallReceiptsSchema = `
+CREATE TABLE IF NOT EXISTS cli_team_call_receipts (
+  caller_key TEXT NOT NULL,
+  command TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('in_progress','done','unknown')),
+  result_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (caller_key, command, request_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_team_call_receipts_updated ON cli_team_call_receipts(updated_at);
+`;
+
 /** Migration 101: per-device CLI account metadata cache, logical session segments
  * (for in-place cross-account switching / handoff), and synthetic switch events.
  * Account credentials stay strictly on the device node; never stored here. */

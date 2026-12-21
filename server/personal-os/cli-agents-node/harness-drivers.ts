@@ -383,7 +383,7 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     },
     async start(args, cwd, budget, accountTarget) {
       const target = accountTarget ?? host.resolveAccountTarget?.("agy", args.accountId) ?? host.resolveAccountDir?.("agy", args.accountId);
-      const id = await host.agy.start(cwd, launchOptionsOf(args, "ask"), args.team, target);
+      const id = await host.agy.start(cwd, launchOptionsOf(args, "full"), args.team, target);
       const ref = cliRef("agy", id);
       await host.awaitRow(ref, budget - 1000);
       return { ref, cwd };

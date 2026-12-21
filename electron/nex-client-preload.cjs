@@ -1,6 +1,9 @@
 const { contextBridge, ipcRenderer } = require("electron");
 if (process.platform === "win32" && process.isMainFrame) {
   ipcRenderer.on("nex:session-expired", () => window.dispatchEvent(new Event("nex-session-expired")));
+  ipcRenderer.on("nex:auth-check-needed", (_event, detail) =>
+    window.dispatchEvent(new CustomEvent("nex-auth-check-needed", { detail: detail && typeof detail === "object" ? detail : undefined })),
+  );
   window.addEventListener("DOMContentLoaded", () => {
     let previous;
     const syncTheme = () => {
@@ -25,6 +28,13 @@ contextBridge.exposeInMainWorld("nex", {
   listModels: (settings) => ipcRenderer.invoke("client:list-models", settings),
   rememberLogin: (session) => ipcRenderer.invoke("client:remember-login", session),
   forgetLogin: () => ipcRenderer.invoke("client:forget-login"),
+  checkSessionAuth: (context) => ipcRenderer.invoke("client:check-session-auth", context),
+  onSessionChanged: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const listener = (_event, snapshot) => { if (snapshot && typeof snapshot === "object") callback(snapshot); };
+    ipcRenderer.on("nex:session-changed", listener);
+    return () => ipcRenderer.removeListener("nex:session-changed", listener);
+  },
   connect: (settings) => ipcRenderer.invoke("client:connect", settings),
   loginMethods: (origin) => ipcRenderer.invoke("client:login-methods", origin),
   startLogin: (settings) => ipcRenderer.invoke("client:login-start", settings),

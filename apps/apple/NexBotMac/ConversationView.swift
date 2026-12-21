@@ -538,7 +538,7 @@ private struct MessageList: View {
                                                     .padding(-4).allowsHitTesting(false)
                                             }
                                         }
-                                        .chatSelectable(message.id, selection: $messageSelection)
+                                        .modifier(OptionalChatSelectable(enabled: message.secretCard == nil, id: message.id, selection: $messageSelection))
                                         .padding(.top, joined ? 4 : 14)
                                 }
                                 .id(item.id)
@@ -659,11 +659,15 @@ private struct MessageList: View {
                     welcome
                 }
             }
-            .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil) { id, text in
-                guard let message = conversation.messages.first(where: { $0.id == id }) else { return }
+            .modifier(ChatTextSelection(
+                scope: botID,
+                selectingMessages: messageSelection != nil,
+                notes: Binding(
+                    get: { AgentUI.shared.notes[botID] ?? [] },
+                    set: { AgentUI.shared.notes[botID] = $0.isEmpty ? nil : $0 }
+                )
+            ) {
                 actionMessageID = nil
-                conversation.replyJob = nil
-                AgentUI.shared.quotes[botID] = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
                 ui.composerFocusTick += 1
             })
             .overlay(alignment: .bottomTrailing) {
@@ -1168,9 +1172,12 @@ private struct MessageRow: View {
         } else if let secretCard = message.secretCard {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {
-                    SecretCardPanel(card: secretCard, client: workspace.client) {
-                        Task { await workspace.refresh() }
-                    }
+                    SecretCardPanel(
+                        card: secretCard,
+                        client: workspace.client,
+                        onChanged: { Task { await workspace.refresh() } },
+                        onOpenVault: { ui.openSecretsVault($0) }
+                    )
                     meta
                 }
             }
@@ -1182,6 +1189,9 @@ private struct MessageRow: View {
                 } else {
                     Text(message.content).font(Theme.font(12)).foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity).textSelection(.enabled)
+                    if message.sourceKey.hasPrefix("knowledge-reminder:"), message.content != "[已遗忘]" {
+                        KnowledgeReminderLink(workspace: workspace)
+                    }
                 }
             }
         } else if message.isFromUser {
@@ -1231,13 +1241,15 @@ private struct MessageRow: View {
 
     private var userRow: some View {
         let parsed = AttachmentLink.parse(message.content)
+        let parsedAnn = CliTranscript.parseSentAnnotations(parsed.body)
+        let bodyText = parsedAnn.annotations.isEmpty ? parsed.body : parsedAnn.text
         let media = parsed.links.filter(\.isMedia), files = parsed.links.filter { !$0.isMedia }
         return VStack(alignment: .trailing, spacing: 6) {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(Theme.font(11)).foregroundStyle(Theme.muted)
             }
-            if !parsed.body.isEmpty {
-                ChatMarkdown(source: parsed.body, hug: true)
+            if !bodyText.isEmpty {
+                ChatMarkdown(source: bodyText, hug: true)
                     .equatable()
                     .environment(\.agentAnnotationMessageID, message.id)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
@@ -1250,6 +1262,9 @@ private struct MessageRow: View {
             }
             ForEach(files) { link in
                 AttachmentCard(link: link, conversation: workspace.conversation(for: botID))
+            }
+            if !parsedAnn.annotations.isEmpty {
+                ChatSentAnnotationsPill(annotations: parsedAnn.annotations)
             }
             if actionsVisible { meta }
         }
@@ -1275,7 +1290,7 @@ private struct MessageRow: View {
                 MoreContent(durationMs: workDurationMs(steps: steps, endedAt: message.createdAt)) {
                     if !message.streamProgress.isEmpty {
                         let firstLine = message.streamProgress.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-                        NexBotThinkingSection(preview: firstLine) {
+                        NexBotThinkingSection(preview: firstLine, initiallyOpen: false) {
                             MarkdownText(source: message.streamProgress)
                         }
                     }

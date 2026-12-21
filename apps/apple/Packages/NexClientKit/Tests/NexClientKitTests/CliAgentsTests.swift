@@ -6,7 +6,7 @@ import Observation
 
 func cliSessionJSON(_ key: String = "d1:claude:s1", device: String = "d1", cwd: String = "/work/app", state: String = "idle", online: Bool = true,
                     hidden: Bool = false, archived: Bool = false, liveIn: String? = "nexbot", terminal: String? = "term-1", at: Int = 1000, title: String = "修复登录") -> [String: Any] {
-    var s: [String: Any] = ["key": key, "deviceId": device, "hidden": hidden, "online": online, "engine": "claude", "nativeId": "s1", "configDir": "",
+    var s: [String: Any] = ["mobileNotify": true, "key": key, "deviceId": device, "hidden": hidden, "online": online, "engine": "claude", "nativeId": "s1", "configDir": "",
                             "cwd": cwd, "title": title, "state": state, "lastActivityAt": at]
     if archived { s["archived"] = true }
     if let liveIn { s["liveIn"] = liveIn }
@@ -25,6 +25,38 @@ func cliRequest(_ id: String = "r1", key: String = "d1:claude:s1", kind: CliRequ
 }
 
 final class CliAgentsTests: XCTestCase {
+    func testHarnessInstallRequiresExplicitDeviceSupport() throws {
+        var row: [String: Any] = ["engine": "codex", "installed": false, "canUpgrade": true, "running": 0]
+        XCTAssertNil(try decode(CliHarnessStatus.self, row).canInstall)
+        XCTAssertNil(try decode(CliHarnessStatus.self, row).updateAvailable)
+        row["updateAvailable"] = false
+        XCTAssertEqual(try decode(CliHarnessStatus.self, row).updateAvailable, false)
+        row["canInstall"] = true
+        XCTAssertEqual(try decode(CliHarnessStatus.self, row).canInstall, true)
+    }
+
+    func testAutoApprovalUsesWorkspaceRulesAndProviderSelection() throws {
+        let defaults = try decode(AutoApprovalSettings.self, ["enabled": false, "selection": NSNull(), "available": true,
+                                                               "script": "", "defaultScript": "default", "version": 0] as [String: Any])
+        XCTAssertNil(defaults.selection)
+        XCTAssertEqual(defaults.rules, "default")
+        let custom = try decode(AutoApprovalSettings.self, ["enabled": true, "available": true, "version": 2,
+            "selection": ["connectionId": "primary", "model": "custom"], "script": "only read", "defaultScript": "default"] as [String: Any])
+        XCTAssertEqual(custom.selection?.model, "custom")
+        XCTAssertEqual(custom.rules, "only read")
+    }
+
+    func testSentPasteRangesRoundTripAndSplitBeforeAnnotations() throws {
+        let text = "🙂\n\n  粘贴\n\n引用「段落」\n注释：检查"
+        let item = try decode(CliItem.self, ["id": "user", "ts": 1, "kind": "user", "text": text,
+                                             "pasteRanges": [["start": 4, "length": 4]]])
+        let cached = try JSONDecoder().decode(CliItem.self, from: JSONEncoder().encode(item))
+        let result = CliPasteRange.split(cached.text, ranges: cached.pasteRanges)
+        XCTAssertEqual(result.pastes, ["  粘贴"])
+        XCTAssertEqual(CliTranscript.parseSentAnnotations(result.text).text, "🙂")
+        XCTAssertEqual(CliPasteRange.split(text, ranges: [.init(start: 1, length: 3)]).text, text)
+    }
+
     func testCommandCatalogKeepsCommandAndSkillInvocationSeparate() throws {
         let old = try JSONDecoder().decode(ChatSkillCatalog.self, from: Data(#"{"skills":[]}"#.utf8))
         XCTAssertNil(old.commands)
@@ -753,11 +785,12 @@ final class CliAgentsTests: XCTestCase {
             XCTAssertEqual(CliErrorText.text(for: err), "会话正在电脑其他窗口打开，关闭后可继续")
         }
 
-        let wb = try await client.cliSend(key: "d1:claude:s1", text: "工作台发送", clientMessageId: "c1", requestId: "r1")
+        let wb = try await client.cliSend(key: "d1:claude:s1", text: "工作台发送", clientMessageId: "c1", requestId: "r1", claudeSettings: CliClaudeSettings(model: "opus", effort: "high"))
         XCTAssertFalse(wb.dispatched)
         XCTAssertFalse(wb.enqueued)
         XCTAssertEqual(wb.messageId, "m-fail")
         let thirdBody = try XCTUnwrap(core.recorded("/api/cli-agents/send").last?.json)
+        XCTAssertEqual(thirdBody["claudeSettings"] as? [String: String], ["model": "opus", "effort": "high"])
         XCTAssertEqual(thirdBody["delivery"] as? String, "send")
         XCTAssertEqual(thirdBody["clientMessageId"] as? String, "c1")
         XCTAssertEqual(thirdBody["requestId"] as? String, "r1")
@@ -984,7 +1017,7 @@ final class CliAgentsTests: XCTestCase {
 
     func testEachCliOffersItsOwnPermissionModes() {
         let all = ["permissions", "permissionModes"]
-        XCTAssertEqual(CliPermissions.modes(engine: .claude, features: all), [.plan, .ask, .edits, .auto, .full])
+        XCTAssertEqual(CliPermissions.modes(engine: .claude, features: all), [.plan, .ask, .edits, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .codex, features: all), [.readonly, .ask, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .zcode, features: all), [.plan, .ask, .edits, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .agy, features: all), [.ask, .edits, .full])
@@ -1296,6 +1329,42 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(parsedMixed.text, "请按注释修改\n\n附件：a.txt\n/tmp/a.txt")
         XCTAssertEqual(parsedMixed.annotations, [CliSentAnnotation(quote: "第一行\n第二行", body: "改成简洁文案")])
         XCTAssertEqual(CliTranscript.summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar"), "请按注释修改 · 1 条注释")
+    }
+
+    func testParseLeadingMemoryContext() {
+        let raw = """
+        <nexbot-memory-context>
+        ## NexBot 自动召回记忆（nex_bot）
+        - [decision] 「进行中」状态应使用亮绿色。：「进行中」状态应使用亮绿色。
+        - [rule] 提交只做静态检查：严禁在此阶段构建。
+        - [知识库:cli-render] 渲染管线：先剥离记忆再渲染气泡
+        </nexbot-memory-context>
+
+        1、设备在线标识应该是亮绿色
+        """
+        let parsed = CliTranscript.parseLeadingMemoryContext(raw)
+        XCTAssertEqual(parsed.text, "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(parsed.memory?.mode, .recall)
+        XCTAssertEqual(parsed.memory?.heading, "自动召回记忆")
+        XCTAssertEqual(parsed.memory?.project, "nex_bot")
+        XCTAssertEqual(parsed.memory?.items, [
+            CliRecalledMemoryItem(kind: .decision, kindLabel: "决策", title: "「进行中」状态应使用亮绿色。", snippet: ""),
+            CliRecalledMemoryItem(kind: .rule, kindLabel: "规范", title: "提交只做静态检查", snippet: "严禁在此阶段构建。"),
+            CliRecalledMemoryItem(kind: .kb, kindLabel: "知识库", kbSlug: "cli-render", title: "渲染管线", snippet: "先剥离记忆再渲染气泡"),
+        ])
+        XCTAssertEqual(CliTranscript.summarizeUserMessage(raw), "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(CliTurnText.request(raw), "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(CliQueuedEntry.echoText(raw), "1、设备在线标识应该是亮绿色")
+
+        let wrapped = "<pasted_content id=\"1\"><nexbot-memory-context>\n## NexBot 项目记忆摘要（nex_bot）\n- [observation] 转义标签：内部含 <\\/nexbot-memory-context> 文本\n</nexbot-memory-context>\n\n真正的问题</pasted_content>"
+        let parsedWrapped = CliTranscript.parseLeadingMemoryContext(wrapped)
+        XCTAssertEqual(parsedWrapped.text, "真正的问题")
+        XCTAssertEqual(parsedWrapped.memory?.mode, .index)
+        XCTAssertEqual(parsedWrapped.memory?.items.first?.snippet, "内部含 </nexbot-memory-context> 文本")
+
+        let mid = "这里提到了 <nexbot-memory-context> 标签"
+        XCTAssertNil(CliTranscript.parseLeadingMemoryContext(mid).memory)
+        XCTAssertEqual(CliTranscript.stripLeadingMemoryContext(mid), mid)
     }
 
     func testAutomationPauseRoutesAndProtocolDecoding() async throws {

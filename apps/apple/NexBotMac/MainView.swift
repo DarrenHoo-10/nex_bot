@@ -25,12 +25,18 @@ struct MainView: View {
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope }))
         _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
     private var panelOpen: Bool {
         ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
+    }
+
+    private var railPeekAnimation: Animation {
+        reduceMotion
+            ? .linear(duration: 0.10)
+            : .timingCurve(0.20, 0.92, 0.25, 1.0, duration: 0.24)
     }
 
     private var totalBotUnread: Int {
@@ -97,6 +103,13 @@ struct MainView: View {
         }
     }
 
+    private func setRailPeeking(_ peeking: Bool) {
+        guard railPeeking != peeking else { return }
+        withAnimation(railPeekAnimation) {
+            railPeeking = peeking
+        }
+    }
+
     private func handleRailHover(_ inside: Bool) {
         railHoverInside = inside
         railHoverTask?.cancel()
@@ -106,7 +119,7 @@ struct MainView: View {
             railHoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(110))
                 guard !Task.isCancelled, railHoverInside, !ui.railOpen, !railSuppressHoverUntilLeave else { return }
-                railPeeking = true
+                setRailPeeking(true)
             }
         } else {
             railSuppressHoverUntilLeave = false
@@ -114,7 +127,7 @@ struct MainView: View {
             railHoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, !railHoverInside, !ui.railOpen, !ui.accountMenuOpen else { return }
-                railPeeking = false
+                setRailPeeking(false)
             }
         }
     }
@@ -381,7 +394,7 @@ struct MainView: View {
                     .onTapGesture {
                         railHoverTask?.cancel()
                         railHoverTask = nil
-                        railPeeking = false
+                        setRailPeeking(false)
                     }
                     .zIndex(15)
             }
@@ -404,7 +417,6 @@ struct MainView: View {
         .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
-        .animation(motion, value: railPeeking)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
         .onChange(of: ui.railOpen) { _, open in
@@ -417,7 +429,7 @@ struct MainView: View {
         }
         .onChange(of: ui.accountMenuOpen) { _, open in
             if !open && !ui.railOpen && railPeeking && !railHoverInside {
-                railPeeking = false
+                setRailPeeking(false)
             }
         }
         .onChange(of: pinnedScope, initial: true) { _, scope in
@@ -462,12 +474,18 @@ struct MainView: View {
             if !visible { ui.libraryItemID = nil }
         }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
-            FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
-            await device.stop(revoke: true)
+            let stopResult = await device.stop(revoke: true)
+            guard stopResult.verified else {
+                return stopResult.error ?? "部分后台任务未能确认停止，请重试退出登录"
+            }
+            guard stopResult.revoked != false else {
+                return stopResult.error ?? "本机后台已停止，但远端设备撤销尚未确认，请联网后重试或手动撤销"
+            }
+            FloatingPanelController.shared.close()
             ui.openTopics.removeAll()
             await model.logout()
-            return model.workspace == nil
+            return model.workspace == nil ? nil : "退出未完成，请重试"
         }
         #if DEBUG
         .task { await runDebugCommands(workspace: workspace, ui: ui) }
@@ -495,8 +513,8 @@ struct MainView: View {
             }
             agents.onUnauthorized = {
                 Task {
-                    await workspace.refresh()
-                    if workspace.connection == .connected { agents.reconnect(force: true) }
+                    let ok = await model.verifyOrRefreshAuth()
+                    if ok && workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
             AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
@@ -517,7 +535,9 @@ struct MainView: View {
             workspace.onNotify = { title, body, botID, kind in
                 AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
             }
-            AppUpdater.shared.start { workspace.client }
+            if AppUpdater.shared.handoffRecoveryCompleted && AppUpdater.shared.handoffBlockMessage == nil {
+                AppUpdater.shared.start { workspace.client }
+            }
         }
         .onDisappear {
             if model.workspace !== workspace {
@@ -546,13 +566,13 @@ struct MainView: View {
             AgentUI.shared.pastedTextPreview = nil
             if let next { preferences.selectedAgentID = next }
         }
-        .onChange(of: workspace.contentCacheScope) { old, new in
+        .onChange(of: workspace.agentWorkspaceScope) { old, new in
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
             if old != new { ui.openTopics.removeAll() }
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
-        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.contentCacheScope != nil { agents.start() } }
+        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.agentWorkspaceScope != nil { agents.start() } }
         .task(id: workspace.connection) {
             if workspace.connection == .connected, workspace.selectedBotID == nil {
                 let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }

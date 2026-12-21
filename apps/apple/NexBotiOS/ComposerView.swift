@@ -3,6 +3,24 @@ import PhotosUI
 import UniformTypeIdentifiers
 import NexClientKit
 
+fileprivate enum PastedFileLoad: Sendable {
+    case file(name: String, data: Data)
+    case tooLarge(name: String)
+    case directory
+    case skip
+}
+
+fileprivate func readBoundedPastedFile(at url: URL, fallbackName: String) -> PastedFileLoad {
+    let name = url.lastPathComponent.isEmpty ? fallbackName : url.lastPathComponent
+    if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return .directory }
+    let maxBytes = ChatAttachment.maxBytes(forFileName: name)
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return .skip }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: maxBytes + 1), !data.isEmpty else { return .skip }
+    if data.count > maxBytes { return .tooLarge(name: name) }
+    return .file(name: name, data: data)
+}
+
 /// Persists pasted text cards per assistant while switching conversations on iOS.
 @MainActor
 private enum IOSPastedTextDrafts {
@@ -18,6 +36,7 @@ struct ComposerView: View {
     @Bindable var conversation: ConversationStore
     let botName: String
     @Binding var quote: QuoteDraft?
+    @Binding var notes: [CliNote]
     @Binding var menu: ComposerMenu?
     @FocusState.Binding var composerFocused: Bool
     var hideCompanions: Bool = false
@@ -42,16 +61,14 @@ struct ComposerView: View {
     @State private var draftVideo: ChatVideoPreview?
     @State private var textCards: [PastedTextCard] = []
     @State private var previewingPastedCard: PastedTextCard?
-    @State private var suppressPasteDetect = false
     /// One send at a time: between a successful post and the draft clearing, the same text must not go out again.
     @State private var submitting = false
-    @State private var lastDraftBotID = ""
     @State private var revokingRule = false
     @State private var composerInput = ComposerInput()
 
     private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
-        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !textCards.isEmpty)
+        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && (!textCards.isEmpty || !notes.isEmpty))
         return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID)
     }
     private var bot: Bot? { workspace.bot(botID) }
@@ -60,7 +77,7 @@ struct ComposerView: View {
     private var mode: ApprovalMode { bot?.approvalMode ?? .full }
     private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
     private var showStop: Bool {
-        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && textCards.isEmpty
+        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && textCards.isEmpty && notes.isEmpty
     }
     private var allCancelling: Bool { !tasks.isEmpty && tasks.allSatisfy { $0.status == "cancelling" } }
     private enum SendState: Equatable { case idle, ready, sending, stop }
@@ -117,11 +134,11 @@ struct ComposerView: View {
                     PastedTextCardStrip(
                         cards: textCards,
                         surface: .chat,
+                        style: .compact,
                         selectedID: previewingPastedCard?.id,
                         disabled: conversation.isSending,
                         onPreview: { previewingPastedCard = $0 },
                         onShowInInput: { card in
-                            suppressPasteDetect = true
                             conversation.draft = PastedTextCard.appendToDraft(conversation.draft, cardText: card.text)
                             textCards.removeAll { $0.id == card.id }
                             if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
@@ -137,24 +154,43 @@ struct ComposerView: View {
                 if !conversation.attachments.isEmpty {
                     attachmentChips.padding(.horizontal, 4).padding(.top, 2)
                 }
+                if !notes.isEmpty {
+                    HStack(spacing: 6) {
+                        ChatComposerNotesChip(notes: $notes, disabled: conversation.isSending) { composerFocused = true }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10).padding(.top, 4)
+                }
                 DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                     VStack(spacing: 0) {
-                        ChatComposerField(
+                        IOSComposerTextView(
                             prompt: conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…",
-                            text: $conversation.draft, focus: $composerFocused, input: composerInput
+                            text: $conversation.draft,
+                            isFocused: Binding(get: { composerFocused }, set: { composerFocused = $0 }),
+                            input: composerInput,
+                            fontSize: 14,
+                            lineLimitRange: 1...6,
+                            minimumHeight: 24,
+                            onSubmit: {
+                                if !dictating && !composerInput.composing { Task { await send() } }
+                            },
+                            onPasteLongText: { longText in
+                                textCards.append(PastedTextCard(text: longText))
+                                return true
+                            },
+                            onPasteImage: { data, name in
+                                Task { await conversation.addAttachment(name: name, data: data) }
+                            },
+                            onPasteFiles: { providers in
+                                Task { await addPastedFiles(providers) }
+                            }
                         )
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .layoutPriority(1)
                             .accessibilityLabel("发送给 Agent 的消息")
-                            .onChange(of: conversation.draft) { oldText, newText in
+                            .onChange(of: conversation.draft) { _, _ in
                                 showMentionsDismissed = false
                                 menu = nil
-                                if suppressPasteDetect {
-                                    suppressPasteDetect = false
-                                } else if lastDraftBotID == botID, !dictating, !(composerFocused && composerInput.composing),
-                                          let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
-                                    suppressPasteDetect = true
-                                    conversation.draft = oldText
-                                    textCards.append(PastedTextCard(text: pasted))
-                                }
                             }
                             .dictationHoldField(
                                 controller: dictation,
@@ -164,7 +200,6 @@ struct ComposerView: View {
                                 disabled: workspace.connection != .connected || conversation.isSending,
                                 onTapToType: { composerFocused = true },
                                 onSend: { Task { await send() } },
-                                onInsert: { suppressPasteDetect = true },
                                 onError: { actionError = $0 }
                             )
                         HStack(spacing: 2) {
@@ -195,8 +230,7 @@ struct ComposerView: View {
                                 .fixedSize()
                             DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                             disabled: workspace.connection != .connected || conversation.isSending,
-                                            onSend: { Task { await send() } },
-                                            onInsert: { suppressPasteDetect = true }) { actionError = $0 }
+                                            onSend: { Task { await send() } }) { actionError = $0 }
                                 .id([botID, conversation.replyJob?.id ?? ""])
                                 .fixedSize()
 
@@ -224,7 +258,6 @@ struct ComposerView: View {
         }
         .sheet(isPresented: $showSkills) {
             ChatSkillPicker(load: { try await workspace.skills() }) {
-                suppressPasteDetect = true
                 conversation.draft = $0.adding(to: conversation.draft)
             }
         }
@@ -252,7 +285,6 @@ struct ComposerView: View {
                 card: card,
                 surface: .chat,
                 onShowInInput: {
-                    suppressPasteDetect = true
                     conversation.draft = PastedTextCard.appendToDraft(conversation.draft, cardText: card.text)
                     textCards.removeAll { $0.id == card.id }
                     previewingPastedCard = nil
@@ -275,11 +307,9 @@ struct ComposerView: View {
             }
         }
         .onAppear {
-            lastDraftBotID = botID
             textCards = IOSPastedTextDrafts.cards[botID] ?? []
         }
         .onChange(of: botID) { _, next in
-            lastDraftBotID = next
             textCards = IOSPastedTextDrafts.cards[next] ?? []
             previewingPastedCard = nil
         }
@@ -330,6 +360,14 @@ struct ComposerView: View {
                 .font(Theme.font(13, weight: .medium))
                 .lineLimit(1)
                 .truncationMode(.tail)
+            if !model.isEmpty {
+                Text(effort)
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
             Image(systemName: "chevron.down")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(Theme.muted)
@@ -497,6 +535,73 @@ struct ComposerView: View {
         .foregroundStyle(Theme.foreground)
         .padding(.horizontal, 12).padding(.vertical, 7)
         .accessibilityElement(children: .contain).accessibilityLabel("粘贴图片")
+    }
+
+    private func addPastedFiles(_ providers: [NSItemProvider]) async {
+        actionError = nil
+        for (index, provider) in providers.enumerated() {
+            switch await Self.loadPastedFile(provider, index: index) {
+            case .file(let name, let data):
+                await conversation.addAttachment(name: name, data: data)
+            case .tooLarge(let name):
+                actionError = ChatAttachment.tooLargeMessage(forFileName: name)
+            case .directory, .skip:
+                continue
+            }
+        }
+    }
+
+    private static func suggestedPastedName(_ provider: NSItemProvider, type: UTType, index: Int) -> String {
+        let base = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let ext = type.preferredFilenameExtension
+        if !base.isEmpty {
+            if let ext, !ext.isEmpty, URL(fileURLWithPath: base).pathExtension.isEmpty {
+                return "\(base).\(ext)"
+            }
+            return base
+        }
+        let stem = type.conforms(to: .image) ? "粘贴的图片" : (type.conforms(to: .movie) || type.conforms(to: .video)) ? "粘贴的视频" : "粘贴的文件"
+        let stamped = "\(stem)-\(Int(Date().timeIntervalSince1970))-\(index + 1)"
+        if let ext, !ext.isEmpty { return "\(stamped).\(ext)" }
+        return stamped
+    }
+
+    private static func loadPastedFile(_ provider: NSItemProvider, index: Int) async -> PastedFileLoad {
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+           let urlData = await load(provider, .fileURL),
+           let url = URL(dataRepresentation: urlData, relativeTo: nil),
+           url.isFileURL {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let loaded = readBoundedPastedFile(at: url, fallbackName: "粘贴的文件-\(Int(Date().timeIntervalSince1970))-\(index + 1)")
+            if case .skip = loaded {
+                // Fall through to the provider's file representation for sandboxed cross-app URLs.
+            } else {
+                return loaded
+            }
+        }
+        let candidateTypes = provider.registeredTypeIdentifiers
+            .compactMap { UTType($0) }
+            .filter { $0 != .fileURL && $0 != .item && $0 != .content && $0 != .data }
+        let chosenType = candidateTypes.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) || $0.conforms(to: .pdf) || $0.conforms(to: .archive) })
+            ?? candidateTypes.first(where: { $0.conforms(to: .image) })
+            ?? candidateTypes.first
+            ?? .data
+        if chosenType.conforms(to: .image), let picture = await pastedPicture(provider) {
+            let base = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = !base.isEmpty
+                ? (URL(fileURLWithPath: base).pathExtension.isEmpty ? "\(base).\(picture.ext)" : base)
+                : "粘贴的图片-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(picture.ext)"
+            let maxBytes = ChatAttachment.maxBytes(forFileName: name)
+            return picture.data.count > maxBytes ? .tooLarge(name: name) : .file(name: name, data: picture.data)
+        }
+        let fallbackName = suggestedPastedName(provider, type: chosenType, index: index)
+        return await withCheckedContinuation { done in
+            _ = provider.loadFileRepresentation(forTypeIdentifier: chosenType.identifier) { url, _ in
+                guard let url else { done.resume(returning: .skip); return }
+                done.resume(returning: readBoundedPastedFile(at: url, fallbackName: fallbackName))
+            }
+        }
     }
 
     private func addPasted(_ providers: [NSItemProvider]) async {
@@ -771,14 +876,15 @@ struct ComposerView: View {
         menu = nil; actionError = nil
         let submittedDraft = conversation.draft
         let submittedCards = textCards
+        let submittedNotes = notes
         let combined = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
-        let hasText = !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let withNotes = CliNote.formatForSend(submittedNotes, body: combined)
+        let hasText = !withNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let replying = conversation.replyJob != nil
-        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + combined : ""
+        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + withNotes : ""
         let preserveWS = !submittedCards.isEmpty
         if await conversation.send(text: text, preserveWhitespace: preserveWS) {
             if conversation.draft == submittedDraft {
-                suppressPasteDetect = true
                 conversation.draft = ""
             }
             if !submittedCards.isEmpty {
@@ -787,6 +893,11 @@ struct ComposerView: View {
                 if let previewId = previewingPastedCard?.id, sentIds.contains(previewId) {
                     previewingPastedCard = nil
                 }
+            }
+            if !submittedNotes.isEmpty {
+                let sentNoteIds = Set(submittedNotes.map(\.id))
+                notes.removeAll { sentNoteIds.contains($0.id) }
+                for id in sentNoteIds { AgentNoteAnchorCache.shared.remove(id) }
             }
             if !replying { quote = nil }
         }

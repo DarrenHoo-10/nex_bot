@@ -271,10 +271,13 @@ struct ContactsView: View {
             }
             Divider().overlay(Theme.hairline).padding(.horizontal, 12)
             Button { nav.push(.library) } label: {
-                Label("知识库", systemImage: "books.vertical")
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
-                    .contentShape(Rectangle())
+                HStack(spacing: 8) {
+                    FeltLibraryMark(size: 23)
+                    Text("知识库")
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                .contentShape(Rectangle())
             }
         }
         .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
@@ -437,7 +440,7 @@ struct ContactsView: View {
                 ) { next in
                     agents.select(next)
                 }
-                .id(agents.launchedFrom[key] ?? key)
+                .id(agents.logicalSessionIdentity(for: key))
             } else {
                 VStack(spacing: 12) {
                     BrandMark(size: 40, agent: true)
@@ -537,10 +540,14 @@ struct ContactsView: View {
             }
             .contextMenu {
                 pinButton(bot)
-                if RemoteNotifications.shared.enabled {
-                    let on = RemoteNotifications.shared.replyBotIDs.contains(bot.id)
-                    Button { RemoteNotifications.shared.toggleReply(bot.id) } label: {
-                        Label(on ? "关闭回复提醒" : "开启回复提醒", systemImage: on ? "bell.slash" : "bell")
+                if workspace.state != nil && RemoteNotifications.shared.masterEnabled {
+                    let on = RemoteNotifications.shared.isBotReplyEnabled(bot.id)
+                    let isAllMode = RemoteNotifications.shared.preference.replyScope == .all
+                    Button { RemoteNotifications.shared.toggleBotReply(bot.id) } label: {
+                        Label(
+                            on ? "静音回复提醒" : (isAllMode ? "恢复回复提醒" : "开启回复提醒"),
+                            systemImage: on ? "bell.slash" : "bell"
+                        )
                     }
                 }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
@@ -571,7 +578,7 @@ struct ContactsView: View {
     }
 
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             Button { nav.showMenu = true } label: {
                 UserAvatar(workspace: workspace, size: 36, connected: workspace.connection == .connected)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -582,6 +589,12 @@ struct ContactsView: View {
                 Text("我的")
                     .font(.system(size: 19, weight: .bold))
                     .padding(.leading, 2)
+            } else {
+                EditableNicknameView(
+                    workspace: workspace,
+                    font: .system(size: 16, weight: .semibold),
+                    compact: true
+                )
             }
             Spacer(minLength: 0)
             Group {
@@ -678,13 +691,13 @@ struct ContactsView: View {
 
                     Button { nav.push(.library) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "books.vertical").accessibilityHidden(true)
+                            FeltLibraryMark(size: 23)
                             Text("知识库").fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
                         .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
-                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .padding(.leading, 9).padding(.trailing, 12).padding(.vertical, 5)
                         .background(Theme.secondary, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }

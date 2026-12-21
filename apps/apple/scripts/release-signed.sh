@@ -64,6 +64,7 @@ _PRE_NEXBOT_DISTRIBUTION_CHANNEL="${NEXBOT_DISTRIBUTION_CHANNEL:-}"
 _PRE_APPLE_IOS_EXPORT_METHOD="${APPLE_IOS_EXPORT_METHOD:-}"
 _PRE_APPLE_IOS_UPLOAD="${APPLE_IOS_UPLOAD:-}"
 _PRE_APPLE_IOS_ARCHIVE_IDENTITY="${APPLE_IOS_ARCHIVE_IDENTITY:-}"
+_PRE_ACTIVITY_PROFILE="${APPLE_IOS_ACTIVITY_PROVISIONING_PROFILE:-}"
 _PRE_APPLE_IOS_PROVISIONING_PROFILE="${APPLE_IOS_PROVISIONING_PROFILE:-}"
 _PRE_BUILD_NUMBER="${BUILD_NUMBER:-}"
 _PRE_KEYCHAIN_PATH="${KEYCHAIN_PATH:-}"
@@ -112,6 +113,11 @@ IOS_EXPORT_METHOD="${APPLE_IOS_EXPORT_METHOD:-app-store-connect}"
 IOS_UPLOAD="${APPLE_IOS_UPLOAD:-true}"
 IOS_APP_STORE_URL="${NEXBOT_APP_STORE_URL:-}"
 IOS_PROVISIONING_PROFILE="${APPLE_IOS_PROVISIONING_PROFILE:-}"
+ACTIVITY_PROFILE="${_PRE_ACTIVITY_PROFILE:-${APPLE_IOS_ACTIVITY_PROVISIONING_PROFILE:-}}"
+if [ "$DO_IOS" = true ] && [ -n "$IOS_PROVISIONING_PROFILE" ] && [ -z "$ACTIVITY_PROFILE" ]; then
+  echo "Manual signing requires APPLE_IOS_ACTIVITY_PROVISIONING_PROFILE for $IOS_BUNDLE_ID.activity" >&2
+  exit 1
+fi
 if [ -n "$IOS_PROVISIONING_PROFILE" ]; then
   IOS_ARCHIVE_IDENTITY="${APPLE_IOS_ARCHIVE_IDENTITY:-Apple Distribution}"
 else
@@ -332,9 +338,18 @@ EOF
 
   MAC_APP="build/signed/mac-export/NexBot.app"
   [ -x "$MAC_APP/Contents/Resources/Executor/node" ] || fail "Bundled node executor missing from $MAC_APP"
+  # xcodebuild -exportArchive re-signs nested Mach-O binaries inside Resources/Executor,
+  # which invalidates the archive-time runtime-manifest.json. Regenerate the manifest from
+  # the final signed executor binaries and re-seal ONLY the outer .app bundle (never --deep,
+  # so nested Mach-O binaries and their manifest hashes stay untouched).
+  python3 Executor/runtime-manifest.py generate "$MAC_APP/Contents/Resources/Executor" "$VERSION" "$MAC_ARCH"
+  codesign --force --sign "$APPLE_MAC_SIGN_IDENTITY" --options runtime --timestamp --entitlements NexBotMac/NexBotMac.entitlements "$MAC_APP"
   codesign --verify --deep --strict --verbose=2 "$MAC_APP"
+  python3 Executor/runtime-manifest.py verify "$MAC_APP/Contents/Resources/Executor"
   verify_devid_binary "$MAC_APP"
   verify_devid_binary "$MAC_APP/Contents/Resources/Executor/node"
+  verify_devid_binary "$MAC_APP/Contents/Resources/Executor/client-executor/mac-helper/mac-activity.node"
+  verify_devid_binary "$MAC_APP/Contents/Resources/Executor/client-executor/mac-helper/nexbot-mac-helper"
   if codesign -d --entitlements :- "$MAC_APP" 2>/dev/null | grep -Fq "get-task-allow"; then
     fail "$MAC_APP still contains get-task-allow entitlement"
   fi
@@ -379,6 +394,7 @@ CODE_SIGN_STYLE = Manual
 DEVELOPMENT_TEAM = $APPLE_TEAM_ID
 CODE_SIGN_IDENTITY = $IOS_ARCHIVE_IDENTITY
 PROVISIONING_PROFILE_SPECIFIER = $IOS_PROVISIONING_PROFILE
+NEXBOT_ACTIVITY_PROFILE = $ACTIVITY_PROFILE
 NEXBOT_IOS_BUNDLE_ID = $IOS_BUNDLE_ID
 NEXBOT_DISTRIBUTION_CHANNEL = $IOS_CHANNEL
 NEXBOT_APP_STORE_URL = $IOS_APP_STORE_URL
@@ -417,7 +433,7 @@ EOF
   fi
 
   if [ -n "$IOS_PROVISIONING_PROFILE" ]; then
-    PROFILES_JSON=$(python3 -c 'import json,sys; print(json.dumps({sys.argv[1]: sys.argv[2]}))' "$IOS_BUNDLE_ID" "$IOS_PROVISIONING_PROFILE")
+    PROFILES_JSON=$(python3 -c 'import json,sys; print(json.dumps({sys.argv[1]: sys.argv[2], sys.argv[1]+".activity": sys.argv[3]}))' "$IOS_BUNDLE_ID" "$IOS_PROVISIONING_PROFILE" "$ACTIVITY_PROFILE")
     write_export_plist build/signed/ExportOptions-ios.plist \
       "method:str:$IOS_EXPORT_METHOD" \
       "destination:str:$IOS_DEST" \

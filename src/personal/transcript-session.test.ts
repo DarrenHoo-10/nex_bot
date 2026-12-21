@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { groupExternalTopics, externalGroupSummary, topicContextBarSubtitle, topicDisplayTitle, topicTimeline } from "./FinanceTopics";
 import {
   SCROLL_TO_BOTTOM_THRESHOLD,
+  filesFromClipboard,
   findUnreadJumpTarget,
   imageFilesFromClipboard,
   mediaFilesFromClipboard,
@@ -60,6 +61,48 @@ describe("transcript session", () => {
     const mp4 = new File([Uint8Array.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70])], "demo.mp4", { type: "" });
     const media = mediaFilesFromClipboard({ items: [], files: [mp4, new File(["hi"], "a.txt", { type: "text/plain" })] });
     expect(media.map((file) => [file.name, file.type, file.size])).toEqual([["demo.mp4", "video/mp4", 8]]);
+  });
+
+  it("extracts images, videos, and arbitrary files from clipboard while skipping directories and text-only pastes", () => {
+    const blankPng = new File([Uint8Array.from([1, 2, 3])], "", { type: "" });
+    const pdf = new File([Uint8Array.from([37, 80, 68, 70])], "report.pdf", { type: "application/pdf" });
+    const unnamedPdf = new File([Uint8Array.from([37, 80, 68, 70])], "", { type: "" });
+    const unknown = new File([Uint8Array.from([9, 8])], "", { type: "" });
+    const md = new File(["# hi"], "notes.md", { type: "" });
+    const mixed = filesFromClipboard({
+      items: [
+        { kind: "string", type: "text/plain", getAsFile: () => null },
+        { kind: "file", type: "image/png", getAsFile: () => blankPng },
+        { kind: "file", type: "application/pdf", getAsFile: () => pdf },
+        { kind: "file", type: "application/pdf", getAsFile: () => unnamedPdf },
+        { kind: "file", type: "", getAsFile: () => unknown },
+      ],
+      files: [pdf],
+    });
+    expect(mixed.map((file) => [file.name, file.type, file.size])).toEqual([
+      ["截图.png", "image/png", 3],
+      ["report.pdf", "application/pdf", 4],
+      ["粘贴的文件.pdf", "application/pdf", 4],
+      ["粘贴的文件", "", 2],
+    ]);
+
+    const fromFiles = filesFromClipboard({ items: [], files: [pdf, md] });
+    expect(fromFiles.map((file) => [file.name, file.type, file.size])).toEqual([
+      ["report.pdf", "application/pdf", 4],
+      ["notes.md", "", 4],
+    ]);
+
+    const dirOnly = filesFromClipboard({
+      items: [{ kind: "file", type: "", getAsFile: () => unknown, webkitGetAsEntry: () => ({ isDirectory: true }) }],
+      files: [unknown],
+    });
+    expect(dirOnly).toEqual([]);
+
+    const textOnly = filesFromClipboard({
+      items: [{ kind: "string", type: "text/plain", getAsFile: () => null }],
+      files: [],
+    });
+    expect(textOnly).toEqual([]);
   });
 
   it("finds the earliest unread main message or unread topic card in timeline order", () => {

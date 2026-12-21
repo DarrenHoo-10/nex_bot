@@ -1818,6 +1818,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.na-sync-dev-info .na-sync-dev-error {
+  color: var(--na-warn);
+}
 .na-sync-dev-time {
   font-size: var(--stats-caption);
   color: var(--na-muted);

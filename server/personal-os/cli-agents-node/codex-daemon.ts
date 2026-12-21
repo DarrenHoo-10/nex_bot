@@ -16,7 +16,7 @@ import { readdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import path from "node:path";
-import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type CliTurnReason, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
@@ -459,6 +459,8 @@ export interface CodexDaemonOptions {
   log?: (level: "debug" | "info" | "warn" | "error", message: string) => void;
   /** a connection ended: the set of loaded threads of that home changed */
   onLost?: (home: string) => void;
+  /** a thread loaded in the shared daemon finished a turn */
+  onTurnCompleted?: (ref: CliSessionRef, reason: CliTurnReason, endedAt: number) => void;
 }
 
 interface Submission {
@@ -882,12 +884,18 @@ export class CodexDaemons {
       const id = str(rec(params.turn)?.id);
       if (id) state.active.set(threadId, id);
     } else if (method === "turn/completed" && threadId) {
-      const finished = str(rec(params.turn)?.id);
+      const turn = rec(params.turn);
+      const finished = str(turn?.id);
       if (!finished || state.active.get(threadId) === finished) state.active.delete(threadId);
       if (finished) {
         for (const request of this.requests.values()) {
           if (request.home === home && request.threadId === threadId && request.params.turnId === finished) this.resolve(request, "terminal");
         }
+      }
+      if (isCliNativeId(threadId)) {
+        const status = str(turn?.status);
+        const reason: CliTurnReason = status === "interrupted" ? "interrupted" : status === "failed" ? "error" : "end";
+        this.options.onTurnCompleted?.(cliRef("codex", threadId), reason, this.now());
       }
     } else if (method === "serverRequest/resolved") {
       const rpcId = params.requestId;
@@ -1059,16 +1067,14 @@ function grantedOf(asked: Rec): Rec {
   return granted;
 }
 
-/** What the card shows below the summary: the command, folder and reason, one per line. */
-function detailOf(kind: ApprovalKind, params: Rec): { detail?: string } {
-  const command = Array.isArray(params.command) ? params.command.filter((part) => typeof part === "string").join(" ") : str(params.command);
-  const lines = [
-    kind === "shell" && command ? `命令：${command}` : undefined,
-    str(params.cwd) ? `目录：${str(params.cwd)}` : undefined,
-    kind === "apply_patch" && str(params.grantRoot) ? `写入范围：${str(params.grantRoot)}` : undefined,
-    str(params.reason) ? `原因：${str(params.reason)}` : undefined,
-  ].filter((line): line is string => line !== undefined);
-  return lines.length > 1 ? { detail: clipUnits(lines.join("\n"), CLI_LIMITS.requestDetail) } : {};
+/** Preserve argv boundaries and the actual once-only grant, not just the agent's stated reason. */
+function detailOf(kind: ApprovalKind, params: Rec): { detail: string } {
+  const action = kind === "permissions"
+    ? { scope: "turn", permissions: grantedOf(rec(params.permissions) ?? {}) }
+    : kind === "shell"
+      ? { command: params.command, additionalPermissions: params.additionalPermissions, networkApprovalContext: params.networkApprovalContext }
+      : { grantRoot: params.grantRoot, changes: params.changes };
+  return { detail: clipUnits(JSON.stringify({ ...action, cwd: params.cwd, reason: params.reason }), CLI_LIMITS.requestDetail) };
 }
 
 function summaryOf(kind: ApprovalKind, params: Rec): string {

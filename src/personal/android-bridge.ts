@@ -38,11 +38,9 @@ export function installAndroidBridge() {
   let port: MessagePort | undefined;
   let hadPort = false;
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
-  let reloadTriggered = false;
+  let recoveryPort: MessagePort | undefined;
   const notifiedErrorStreams = new Set<string>();
   const BRIDGE_RECOVERY_TIMEOUT_MS = 2000;
-  const BRIDGE_RELOAD_GUARD_KEY = "__nex_bridge_reload_at";
-  const BRIDGE_RELOAD_COOLDOWN_MS = 10_000;
   const clearRecoveryTimer = () => {
     if (recoveryTimer !== undefined) {
       clearTimeout(recoveryTimer);
@@ -106,18 +104,8 @@ export function installAndroidBridge() {
       try { stream.dispatchEvent(new Event("error")); } catch { /* ignore */ }
     }
   };
-  const triggerControlledReload = () => {
-    if (reloadTriggered || typeof location.reload !== "function") return;
-    try {
-      if (typeof sessionStorage !== "undefined") {
-        const last = Number(sessionStorage.getItem(BRIDGE_RELOAD_GUARD_KEY) ?? "0");
-        const now = Date.now();
-        if (last > 0 && now - last < BRIDGE_RELOAD_COOLDOWN_MS) return;
-        sessionStorage.setItem(BRIDGE_RELOAD_GUARD_KEY, String(now));
-      }
-    } catch { /* ignore storage restrictions */ }
-    reloadTriggered = true;
-    try { location.reload(); } catch { /* ignore */ }
+  const requestPort = () => {
+    try { recoveryPort?.postMessage("reattach"); } catch { /* Native also retries on a failed delivery. */ }
   };
   const scheduleRecoveryTimer = () => {
     if (!hadPort || port || recoveryTimer !== undefined) return;
@@ -127,12 +115,13 @@ export function installAndroidBridge() {
       failActiveSession();
       failQueuedSession();
       notifyLiveStreamsError();
-      triggerControlledReload();
+      requestPort();
     }, BRIDGE_RECOVERY_TIMEOUT_MS);
   };
   const detachPort = (target: MessagePort, allowRecovery = true) => {
     const wasActive = port === target;
     target.onmessage = null;
+    target.onmessageerror = null;
     try {
       if (typeof target.close === "function") target.close();
     } catch { /* ignore */ }
@@ -140,7 +129,7 @@ export function installAndroidBridge() {
       port = undefined;
       notifiedErrorStreams.clear();
       failActiveSession();
-      if (allowRecovery) scheduleRecoveryTimer();
+      if (allowRecovery) { requestPort(); scheduleRecoveryTimer(); }
     }
   };
   const send = (method: string, args: string[], meta?: SendMeta) => {
@@ -211,9 +200,11 @@ export function installAndroidBridge() {
     streamClose: (...args) => send('streamClose', args),
   };
   window.addEventListener('message', event => {
-    if (event.source !== null || event.data !== 'nex-workspace-port' || event.ports.length !== 1) return;
-    const next = event.ports[0];
+    if (event.source !== null || event.data !== 'nex-workspace-port' || (event.ports.length !== 1 && event.ports.length !== 2)) return;
+    const [next, control] = event.ports;
     if (!next || next === port) return;
+    recoveryPort?.close();
+    recoveryPort = control;
     const recovering = hadPort;
     clearRecoveryTimer();
     const alreadyNotified = new Set(notifiedErrorStreams);
@@ -224,6 +215,7 @@ export function installAndroidBridge() {
       : [];
     port = next;
     hadPort = true;
+    next.onmessageerror = () => { if (port === next) detachPort(next); };
     next.onmessage = (incoming) => {
       if (port === next) dispatchNative(incoming.data);
     };
@@ -377,6 +369,10 @@ export function installAndroidBridge() {
     copyImage: (payload: { url?: string; base64?: string; mime?: string; name?: string }) => action("copyImage", JSON.stringify(payload)),
     minimize: () => action("background"),
     workspaceReady: () => action("ready"),
+    setActiveView: (view: { kind: "bot"; id: string } | { kind: "cli"; key: string } | { kind: "none" }) => action("activeView", JSON.stringify(view)),
+    setCliNotifyPreference: (enabled: boolean) => action("cliNotifyPreference", enabled ? "1" : "0"),
+    notificationState: () => action("notificationState"),
+    openNotificationSettings: () => action("openNotificationSettings"),
     ensureMicrophone: () => action("ensureMicrophone") as Promise<string>,
     phoneState: () => action("phoneState"),
     phoneSettings: () => action("phoneSettings"),

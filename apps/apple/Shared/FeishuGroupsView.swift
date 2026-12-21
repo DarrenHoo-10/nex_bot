@@ -20,7 +20,11 @@ struct FeishuLogo: View {
         }
         .padding(size * 0.13)
         .frame(width: size, height: size)
-        .background(.white, in: RoundedRectangle(cornerRadius: size * 0.22))
+        .background(.white, in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                .strokeBorder(Theme.border)
+        }
         .accessibilityHidden(true)
     }
 }

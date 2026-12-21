@@ -2,7 +2,8 @@ import { messagePreviewText } from "../../../shared/public-errors";
 import { GroupContacts } from "../groups";
 import { AssistantActions } from "./AssistantActions";
 import { useCallback, useEffect, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
-import { BookOpen, ChevronRight, ListTodo, Plus, Search, X } from "lucide-react";
+import { FeltLibraryMark } from "./FeltLibraryMark";
+import { ChevronRight, ListTodo, Plus, Search, X } from "lucide-react";
 import { SidebarToggleIcon } from "./SidebarToggleIcon";
 import { BrandMark } from "./BrandMark";
 import { companionState } from "../avatars/appearance";
@@ -15,13 +16,13 @@ import { RollText, useHoverLens } from "../ui/motion";
 
 interface Props {
   onAction:(id:string,action:"delete"|"reset_memory")=>void;
-  state: State; selectedId: string; page: string; search: string; pinned: string[];
+  state: State; selectedId: string; page: string; search: string | null; pinned: string[];
   bottomBar?: ReactNode; userName: string; connected: boolean; open: boolean; collapsed: boolean;
   /** Desktop main navigation: Bot | Agent at the top and the account row at the bottom. */
   modeSwitch?(compact: boolean): ReactNode; accountBar?: ReactNode | ((compact: boolean) => ReactNode);
   /** Dot indicator on the collapsed expand button when hidden items need attention. */
   railBadge?: boolean; railBadgeTone?: "bot" | "agent";
-  onSearch(value: string): void; onSelect(id: string): void; onPage(page: string): void;
+  onSearch(value: string | null): void; onSelect(id: string): void; onPage(page: string): void;
   onSearchResult(match: ConversationMatch): void;
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateMenu?(): void;
   onCreate(): void; onClose(): void; onToggle(): void;
@@ -37,7 +38,7 @@ function time(value: string | number | null | undefined) {
   return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 }
 export function ContactSidebar(props: Props) {
-  const { state, selectedId, page, pinned, search, collapsed } = props;
+  const { state, selectedId, page, pinned, collapsed } = props;
   const [peeking, setPeeking] = useState(false);
   const suppressHover = useRef(false);
   const enterTimer = useRef<number | null>(null);
@@ -67,20 +68,14 @@ export function ContactSidebar(props: Props) {
   }, [collapsed, peeking, clearPeekTimers]);
   const railCollapsed = collapsed && !peeking;
   const unifiedToolbar = !railCollapsed;
-  const [searchOpen, setSearchOpen] = useState(false);
-  const searchInput = useRef<HTMLInputElement>(null), focusSearch = useRef(false);
+  const searchOpen = props.search !== null;
+  const search = props.search ?? "";
+  const searchInput = useRef<HTMLInputElement>(null);
   const searchKeys = useRef<SearchKeys>(null), [activeResult, setActiveResult] = useState<string>();
   const aside = useRef<HTMLElement>(null), lens = useRef<HTMLSpanElement>(null);
   useHoverLens(aside, lens, ".contact-item, .cli-row, .conversation-search-result");
-  useEffect(() => {
-    if (!railCollapsed && focusSearch.current) {
-      focusSearch.current = false;
-      setSearchOpen(true);
-      setTimeout(() => searchInput.current?.focus());
-    }
-  }, [railCollapsed]);
   useEffect(() => { if (unifiedToolbar && searchOpen) searchInput.current?.focus(); }, [unifiedToolbar, searchOpen]);
-  const closeSearch = () => { setSearchOpen(false); props.onSearch(""); };
+  const closeSearch = () => props.onSearch(null);
   const handleToggle = () => {
     clearPeekTimers();
     if (!collapsed) {
@@ -162,7 +157,7 @@ export function ContactSidebar(props: Props) {
       </> : <>
       {unifiedToolbar ? (
         <div className="phone-dir-toolbar">
-          {searchOpen || Boolean(search) ? <>
+          {searchOpen ? <>
             <label className="phone-inline-search">
               <Search size={14}/>
               <input ref={searchInput} aria-label="搜索会话记录" placeholder="搜索会话记录" maxLength={200} value={search} onChange={(event) => props.onSearch(event.target.value)}
@@ -176,17 +171,17 @@ export function ContactSidebar(props: Props) {
             </label>
             <button type="button" className="phone-inline-search-cancel" onClick={closeSearch}>取消</button>
           </> : <>
-            <button type="button" className={`phone-dir-pill ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
+            <button type="button" className={`phone-dir-pill todo-entry ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
               <ListTodo size={15}/><span>待办</span>
               {summary && summary.total > 0 && <span className={summary.attention ? "contact-unread todo-count" : "todo-count"}>{summary.total > 99 ? "99+" : summary.total}</span>}
               <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
             <button type="button" className="phone-dir-pill" aria-label="知识库" onClick={() => props.onPage("library")}>
-              <BookOpen size={15}/><span>知识库</span>
+              <FeltLibraryMark/><span>知识库</span>
               <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
             <span className="phone-dir-spacer"/>
-            <button type="button" className="phone-dir-search-btn" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => setSearchOpen(true)}><Search size={17}/></button>
+            <button type="button" className="phone-dir-search-btn" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => props.onSearch("")}><Search size={17}/></button>
           </>}
         </div>
       ) : null}

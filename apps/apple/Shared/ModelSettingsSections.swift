@@ -4,6 +4,7 @@ import NexClientKit
 private enum ModelSettingsRoute {
     case root
     case providers
+    case approval
     case memory
     case images
 
@@ -11,6 +12,7 @@ private enum ModelSettingsRoute {
         switch self {
         case .root: "模型"
         case .providers: "供应商设置"
+        case .approval: "自动审批"
         case .memory: "记忆与压缩"
         case .images: "生图模型"
         }
@@ -60,6 +62,7 @@ struct ModelSettingsSections<Providers: View>: View {
                 if route == .root { root }
                 // Keep provider drafts alive when navigating back and forth.
                 providers(active && route == .providers).modelPaneVisible(route == .providers)
+                if route == .approval { AutoApprovalPage(workspace: workspace, providers: usable) }
                 if route == .memory { memoryPage }
                 if route == .images { imagesPage }
             }
@@ -98,6 +101,8 @@ struct ModelSettingsSections<Providers: View>: View {
                 Divider().padding(.leading, 52)
                 GlobalDispatchDefaultsSection(workspace: workspace, active: active && route == .root)
                     .padding(.horizontal, 14).padding(.vertical, 10)
+                Divider().padding(.leading, 52)
+                entryRow(icon: "checkmark.shield", title: "自动审批", value: "") { route = .approval }
             }
             if !defaultError.isEmpty { Text(defaultError).font(.caption).foregroundStyle(Theme.danger) }
             groupSection("记忆与扩展") {
@@ -194,9 +199,11 @@ struct ModelSettingsSections<Providers: View>: View {
             #if os(macOS)
             MBCard(padding: 18) { MemorySettingsSection(workspace: workspace, active: active && route == .memory) }
             MBCard { RetrievalSection(workspace: workspace, active: active && route == .memory) }
+            MBCard { LibraryPreferencesSection(workspace: workspace, active: active && route == .memory) }
             #else
             MemorySettingsSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
             RetrievalSection(workspace: workspace, active: active && route == .memory)
+            LibraryPreferencesSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
             #endif
         }
     }
@@ -274,6 +281,147 @@ struct ModelSettingsSections<Providers: View>: View {
     }
 }
 
+private struct AutoApprovalPage: View {
+    let workspace: WorkspaceStore
+    let providers: [ModelConnection]
+    @State private var config: AutoApprovalSettings?
+    @State private var draft = ""
+    @State private var modelOpen = false
+    @State private var saving = false
+    @State private var reload = 0
+    @State private var errorText = ""
+    @State private var showHistory = false
+    @State private var history: [AutoApprovalRecord]?
+    @State private var historyError = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let config {
+                Toggle("自动审批", isOn: Binding(get: { config.enabled }, set: { enabled in
+                    save(config, enabled: enabled, selection: config.selection, rules: enabled ? draft : nil)
+                }))
+                .toggleStyle(.switch).tint(Theme.brand)
+                .disabled(saving || (!config.enabled && (!config.available || draft.utf16.count > 16_000)))
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("审批模型").font(.subheadline.weight(.medium))
+                    SettingsModelField(workspace: workspace, label: "选择审批模型", providers: providers,
+                                       selectedID: config.selection?.connectionId, value: config.selection?.model ?? "",
+                                       emptyLabel: "跟随默认模型", allowCustom: false, disabled: saving, isOpen: $modelOpen) { provider, model in
+                        let selection = model.isEmpty ? nil : CliTranslationSelection(connectionId: provider.id, model: model)
+                        guard selection != config.selection else { return }
+                        save(config, enabled: config.enabled, selection: selection)
+                    }
+                    if !config.available { Text("审批模型不可用").font(.caption).foregroundStyle(Theme.danger) }
+                }
+                Divider()
+                rulesEditor(config)
+                Divider()
+                historySection
+            } else if errorText.isEmpty { ProgressView() }
+            if !errorText.isEmpty {
+                Text(errorText).font(.caption).foregroundStyle(Theme.danger)
+                Button("重新加载") { reload += 1 }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .task(id: reload) {
+            errorText = ""
+            config = nil
+            do {
+                let loaded = try await workspace.client.autoApprovalSettings()
+                guard !Task.isCancelled else { return }
+                config = loaded
+                draft = loaded.rules
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorText = (error as? CoreError)?.message ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func rulesEditor(_ settings: AutoApprovalSettings) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("审批规则").font(.subheadline.weight(.medium))
+                Spacer()
+                Text("\(draft.utf16.count) / 16000").font(.caption).foregroundStyle(Theme.muted)
+            }
+            TextEditor(text: $draft)
+                .font(.body).scrollContentBackground(.hidden).autocorrectionDisabled()
+                .padding(8).frame(minHeight: 224)
+                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .accessibilityLabel("审批规则")
+            ViewThatFits(in: .horizontal) {
+                HStack { ruleActions(settings) }
+                VStack(alignment: .trailing) { ruleActions(settings) }
+            }
+        }.disabled(saving)
+    }
+
+    @ViewBuilder private func ruleActions(_ settings: AutoApprovalSettings) -> some View {
+        Button("恢复默认") { draft = settings.defaultScript }.disabled(draft == settings.defaultScript)
+        if draft != settings.rules { Button("撤销修改") { draft = settings.rules } }
+        Button("保存规则") { save(settings, enabled: settings.enabled, selection: settings.selection, rules: draft) }
+            .buttonStyle(.borderedProminent).disabled(draft == settings.rules || draft.utf16.count > 16_000)
+    }
+
+    private var historySection: some View {
+        DisclosureGroup("审批记录", isExpanded: $showHistory) {
+            if let history {
+                if history.isEmpty { Text("暂无记录").foregroundStyle(Theme.muted) }
+                ForEach(history) { row in
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(Date(timeIntervalSince1970: Double(row.createdAt) / 1000), format: .dateTime.month().day().hour().minute().second())
+                            Text(row.summary).textSelection(.enabled)
+                            Text(row.reason)
+                            Text("\(row.model) · v\(row.version) · \(row.elapsedMs) ms").foregroundStyle(Theme.muted)
+                        }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        HStack {
+                            Text("\(row.source) · \(row.tool)").lineLimit(1)
+                            Spacer()
+                            Text(row.decision == "allow" ? "自动允许" : row.decision == "deny" ? "自动拒绝" : "转人工")
+                                .font(.caption).foregroundStyle(Theme.muted)
+                        }
+                    }.padding(.vertical, 6)
+                }
+            } else if !historyError.isEmpty { Text(historyError).foregroundStyle(Theme.danger) }
+            else { ProgressView() }
+        }
+        .task(id: showHistory) {
+            guard showHistory else { return }
+            history = nil
+            historyError = ""
+            do {
+                let rows = try await workspace.client.autoApprovalHistory()
+                if !Task.isCancelled { history = rows }
+            } catch {
+                if !Task.isCancelled { historyError = (error as? CoreError)?.message ?? error.localizedDescription }
+            }
+        }
+    }
+
+    private func save(_ settings: AutoApprovalSettings, enabled: Bool, selection: CliTranslationSelection?, rules: String? = nil) {
+        guard !saving else { return }
+        saving = true
+        errorText = ""
+        Task {
+            defer { saving = false }
+            do {
+                let saved = try await workspace.client.saveAutoApproval(enabled: enabled, selection: selection, script: rules ?? settings.script, version: settings.version)
+                config = saved
+                if rules != nil { draft = saved.rules }
+            } catch {
+                errorText = (error as? CoreError)?.message ?? error.localizedDescription
+            }
+        }
+    }
+}
+
 /// Browsing a different provider never changes the saved pair until a model is picked.
 struct SettingsModelField: View {
     let workspace: WorkspaceStore
@@ -283,6 +431,7 @@ struct SettingsModelField: View {
     let selectedID: String?
     let value: String
     var emptyLabel: String? = nil
+    var allowCustom = true
     var disabled = false
     var identifier: String? = nil
     var showProvider = true
@@ -303,40 +452,34 @@ struct SettingsModelField: View {
                         if let title { Text(title).font(.caption.weight(.semibold)) }
                         Spacer(minLength: 4)
                         if providers.count > 1 {
-                            Menu {
-                                ForEach(providers) { item in
-                                    Button {
-                                        browsing = item.id
-                                        isOpen = true
-                                    } label: {
-                                        if item.id == selectedID { Label(item.name, systemImage: "checkmark") }
-                                        else { Text(item.name) }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(provider.name).lineLimit(1).truncationMode(.middle)
-                                    Image(systemName: "chevron.down").font(.caption2)
-                                }
-                            }
-                            .disabled(disabled).accessibilityLabel("切换供应商，当前" + provider.name)
+                            ToneSelectField(
+                                label: "切换供应商，当前：" + provider.name,
+                                selection: Binding(get: { provider.id }, set: { id in
+                                    browsing = id
+                                    isOpen = true
+                                }),
+                                options: providers.map { ToneSelectOption(value: $0.id, title: $0.name) },
+                                showsLabel: false, disabled: disabled, compact: true
+                            )
                         } else {
                             Text(provider.name).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                     }
                 }
-                let same = provider.id == selectedID
+                // nil means browsing another provider; an empty string selects the workspace default.
+                let visible = emptyLabel == nil || value.isEmpty || provider.models?.contains(value) != false
+                let selectedModel: String? = (provider.id == selectedID || selectedID == nil) && visible ? value : nil
                 let source = ModelSource(cacheKey: "\(ModelCatalogCache.key(workspace, provider: provider.provider, endpoint: provider.endpoint, secret: ""))|\(provider.id)",
                                          fetch: { try await workspace.listModels(connectionID: provider.id) })
                 #if os(macOS)
-                ModelPickerField(label: label, value: same ? value : "", emptyLabel: emptyLabel,
+                ModelPickerField(label: label, value: selectedModel, emptyLabel: emptyLabel,
                                  models: provider.models, source: source, disabled: disabled, identifier: identifier,
-                                 debugPrefix: identifier == "memory-fallback-model" ? "mf" : "mp", allowCustom: emptyLabel != nil && provider.models == nil,
+                                 debugPrefix: identifier == "memory-fallback-model" ? "mf" : "mp", allowCustom: allowCustom && emptyLabel != nil && provider.models == nil,
                                  names: provider.names, isOpen: $isOpen) { onChange(provider, $0) }
                     .id(provider.id)
                 #else
-                ModelPickerField(label: label, value: same ? value : "", emptyLabel: emptyLabel,
-                                 models: provider.models, source: source, disabled: disabled, allowCustom: emptyLabel != nil && provider.models == nil,
+                ModelPickerField(label: label, value: selectedModel, emptyLabel: emptyLabel,
+                                 models: provider.models, source: source, disabled: disabled, allowCustom: allowCustom && emptyLabel != nil && provider.models == nil,
                                  names: provider.names, isOpen: $isOpen) { onChange(provider, $0) }
                     .id(provider.id)
                 #endif

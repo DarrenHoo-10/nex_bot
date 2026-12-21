@@ -1,8 +1,8 @@
-import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, type CliEngine, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
+import {CLI_ENGINES, CLI_PERMISSION_MODES, MAX_SEND_TEXT, cliPermissionModes, type CliEngine, type CliPasteRange, type CliPermissionMode, type CliSessionKey} from "../../../shared/cli-agents";
 import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cli-images";
 import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
-import { localCacheScope } from "../local-content-cache";
+import { agentWorkspaceScope } from "../local-content-cache";
 import type { PastedTextCard } from "../paste-cards";
 
 export interface PickedFile {id:string; file:File}
@@ -20,13 +20,14 @@ export const isPickedVideo = (file: File) => file.type.startsWith("video/") || i
 export const isPickedImage = (file: File) => !isPickedVideo(file) && (file.type.startsWith("image/") || /\.(?:png|jpe?g|webp)$/i.test(file.name));
 export const isPickedMedia = (file: File) => isPickedImage(file) || isPickedVideo(file);
 export interface AttachmentPreview {
+  pasteRanges?: CliPasteRange[];
   text: string;
   images: readonly File[];
 }
 
-export function attachmentPreview(text: string, files: readonly File[]): AttachmentPreview {
+export function attachmentPreview(text: string, files: readonly File[], pasteRanges?: CliPasteRange[]): AttachmentPreview {
   const labels = files.filter(file => !isPickedImage(file)).map(file => (isPickedVideo(file) ? "视频：" : "附件：") + file.name);
-  return { text: [text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
+  return { pasteRanges, text: [pasteRanges ? text : text.trim(), ...labels].filter(Boolean).join("\n"), images: files.filter(isPickedImage) };
 }
 
 const goalKey=(key:string)=>"nexagent.goal."+key;
@@ -70,7 +71,7 @@ export interface PermissionChoice {mode:CliPermissionMode;pending:boolean}
 const permissionKey=(key:string)=>"nexagent.permission."+key;
 export function getPermission(key:string):PermissionChoice|null{
   try{const value=JSON.parse(localStorage.getItem(permissionKey(key))||"null") as {mode?:unknown;pending?:unknown}|null;
-    const mode=CLI_PERMISSION_MODES.find(entry=>entry===value?.mode);
+    const mode=value?.mode==="auto"?"ask":CLI_PERMISSION_MODES.find(entry=>entry===value?.mode);
     return mode?{mode,pending:value?.pending===true}:null;
   }catch{return null}
 }
@@ -86,7 +87,7 @@ export function getNewSessionPermissions():Partial<Record<CliEngine,CliPermissio
     for(const engine of CLI_ENGINES){
       // Antigravity starts each new session form with full access, including after an old default was saved.
       if(engine==="agy")continue;
-      const mode=CLI_PERMISSION_MODES.find(entry=>entry===raw[engine]);
+      const mode=engine==="claude"&&raw[engine]==="auto"?"ask":CLI_PERMISSION_MODES.find(entry=>entry===raw[engine]);
       if(mode&&cliPermissionModes(engine).includes(mode))out[engine]=mode;
     }
     return out;
@@ -110,7 +111,7 @@ export function transferGoal(from:string,to:string){
  * function that puts the file on the session's computer, or false where only small text files go inline. */
 export async function fileReference(entry:PickedFile,key:CliSessionKey,upload:boolean|((file:File)=>Promise<{path:string}>)):Promise<string>{
   const {file}=entry;
-  const scope = localCacheScope();
+  const scope = agentWorkspaceScope();
   const cached=deliveredFiles.get(file);
   if(cached?.key===key && cached.scope===scope)return cached.reference;
   if(typeof upload==="function" || (upload===false && isPickedMedia(file))){

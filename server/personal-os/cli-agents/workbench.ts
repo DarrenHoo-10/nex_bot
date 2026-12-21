@@ -9,11 +9,16 @@
 // or interrupt at a time, through the hub.
 import { createHash } from "node:crypto";
 import {
+  CLAUDE_SETTING_HINT,
   CLI_COMPACT_BUSY_HINTS,
   CLI_LIMITS,
   MAX_SEND_TEXT,
   cliQuestionToSteer,
   isHiddenQueueCommand,
+  parseClaudeSettings,
+  parseCliPasteRanges,
+  type CliPasteRange,
+  type ClaudeSessionSettings,
   parseCliOpArgs,
   type CliDelivery,
   type CliDeliveryAction,
@@ -35,7 +40,8 @@ import { isCodexInputHint } from "../codex-delivery.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { summarizeForTopic } from "./fork.ts";
-import { CliOpError, TrackedOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { CliOpError, TrackedOpError, isTeamAssignment, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { editedPastes, recordPastes } from "./pastes.ts";
 import type { CliImages } from "./images.ts";
 
 const CLAUDE_COMPACT_HINTS = new Set([
@@ -56,7 +62,7 @@ const ALLOWED_FAILED_SEND_HINTS = new Set([
 ]);
 
 function isAllowedReadOnlyHint(message: unknown): message is string {
-  return typeof message === "string" && (isCodexInputHint(message) || CLAUDE_COMPACT_HINTS.has(message));
+  return typeof message === "string" && (isCodexInputHint(message) || message === CLAUDE_SETTING_HINT || CLAUDE_COMPACT_HINTS.has(message));
 }
 
 function isAllowedFailedSendHint(message: unknown): message is string {
@@ -73,6 +79,8 @@ export interface WaitingSteer {
 }
 
 export interface WorkbenchSubmitInput extends WaitingSteer {
+  pasteRanges?: CliPasteRange[];
+  claudeSettings?: ClaudeSessionSettings;
   text: string;
   delivery: CliDeliveryAction;
   /** the composer's id for this message; unique per logical session */
@@ -217,10 +225,11 @@ const isManagedProtocol = (session: CliSessionView): boolean =>
 const isOutsideChannel = (session: CliSessionView): boolean =>
   OUTSIDE_VIA.has(session.sendVia ?? "") || (session.sendVia === "host" && session.liveIn !== "background");
 
-const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "revisesMessageId" | "regenerate" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
-  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
+const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "pasteRanges" | "claudeSettings" | "revisesMessageId" | "regenerate" | "questionId" | "interruptWaiting"> & { key: string; delivery: string }): string =>
+  JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, pasteRanges: input.pasteRanges, claudeSettings: input.claudeSettings, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
+const normalizeReconcileText = (text: string): string => text.replace(/\r\n/g, "\n").trim();
 
 export class CliAgentWorkbench {
   /** Single-flight per logical session: a re-entrant pump sets this and runs once more. */
@@ -234,11 +243,20 @@ export class CliAgentWorkbench {
   private readonly abandonRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly preSendRetries = new Map<string, { entryId: string; count: number }>();
   private readonly preSendRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly busyRetries = new Map<string, { entryId: string; count: number }>();
+  private readonly busyRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Existing user transcript IDs recorded before an op leaves Core, so uncertain entries
+   * can reconcile against newly arriving transcript items without matching older duplicates. */
+  private readonly dispatchBaselines = new Map<string, { dispatchAt: number; knownUserIds: Set<string> }>();
+  private readonly reconciledTranscriptItems = new Set<string>();
   private closed = false;
-  /** The last dispatch's device answer: did this message begin a turn? */
   /** Queues whose dispatched message started a turn: the next entry waits for
-   * that turn's end, whatever the session rows say in between. */
-  private readonly awaitingTurnEnd = new Map<string, number | null>();
+   * that turn's end, whatever stale idle session rows arrive before the turn starts. */
+  private readonly awaitingTurnEnd = new Map<string, { turn: number | null; sawActive: boolean }>();
+  /** Turn-end events received while a syncProtocol=2 device is still syncing; preserved across mid-sync disconnects
+   * until that device completes `synced`, bound to `(workbenchId, sessionKey, deviceId)` so switched/deleted
+   * sessions are never polluted (S1.04). */
+  private readonly deferredTurnEnds = new Map<string, Array<{ event: CliTurnEvent; workbenchId: string; sessionKey: string; deviceId: string }>>();
   private readonly accountLocks = new Map<string, Promise<unknown>>();
   private readonly detach = new Set<() => void>();
 
@@ -307,15 +325,23 @@ export class CliAgentWorkbench {
       const row = this.find(message.key);
       if (!row) return;
       const id = String(row.id);
-      if (parseCliKey(message.key)?.engine === "codex") {
+      if (parseCliKey(message.key)?.engine === "codex" || this.hasQueuedSettings(id)) {
         // A skip/discuss answer can synchronously start its own follow-up after this notification.
         setImmediate(() => { if (!this.closed && this.headEntry(id)) this.pump(id); });
-      } else if (this.compactEntry(id)?.status === "pending") this.pump(id);
+      } else if (this.compactEntry(id)?.status === "pending" || this.hasOpenPrompt(id)) this.pump(id);
+    }));
+    this.detach.add(hub.onAutomationPauseChange((paused) => {
+      if (paused) return;
+      for (const row of this.store.all("SELECT DISTINCT workbench_id FROM cli_agent_outbox WHERE status='pending' AND request_id LIKE 'nex-open:%'")) {
+        const id = String(row.workbench_id);
+        if (this.hasOpenPrompt(id)) this.pump(id);
+      }
     }));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
     this.detach.add(hub.onOpSettled((event) => this.onOpSettled(event)));
     this.detach.add(hub.onList((delta) => this.onListDelta(delta)));
+    this.detach.add(hub.onTranscriptItems((key, items) => this.reconcileUncertainFromTranscript(key, items)));
   }
 
   close(): void {
@@ -325,6 +351,12 @@ export class CliAgentWorkbench {
     for (const timer of this.preSendRetryTimers.values()) clearTimeout(timer);
     this.preSendRetryTimers.clear();
     this.preSendRetries.clear();
+    for (const timer of this.busyRetryTimers.values()) clearTimeout(timer);
+    this.busyRetryTimers.clear();
+    this.busyRetries.clear();
+    this.dispatchBaselines.clear();
+    this.reconciledTranscriptItems.clear();
+    this.deferredTurnEnds.clear();
     for (const off of this.detach) off();
     this.detach.clear();
     this.hub.workbench = null;
@@ -347,6 +379,7 @@ export class CliAgentWorkbench {
     if (existing) return existing;
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     const at = now();
     this.store.insert("cli_agent_workbench", {
       id: id(), session_key: key, device_id: session.deviceId, engine: session.engine, cwd: session.cwd,
@@ -1108,9 +1141,10 @@ export class CliAgentWorkbench {
     if (startedSession.state === "running" || startedSession.state === "waiting") {
       throw new CliOpError("busy", "新会话正在运行，请等待结束后再更改设置");
     }
+    const supportsLaunchOptions = this.hub.hasFeature(startedSession.deviceId, "launchOptions");
     const effectiveLaunch: CliLaunchOptions = {
-      ...(updated.model ? { model: updated.model } : {}),
-      ...(updated.effort ? { effort: updated.effort } : {}),
+      ...(updated.model && (supportsLaunchOptions || launch.model !== undefined) ? { model: updated.model } : {}),
+      ...(updated.effort && (supportsLaunchOptions || launch.effort !== undefined) ? { effort: updated.effort } : {}),
       ...(updated.permissions ? { permissions: updated.permissions } : { permissions: "ask" }),
     };
     if (effectiveLaunch.permissions && !this.hub.supportsPermission(startedSession.deviceId, effectiveLaunch.permissions)) {
@@ -1233,6 +1267,7 @@ export class CliAgentWorkbench {
         }
       }
       if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
       if (!this.hub.isDeviceOnline(session.deviceId)) throw new CliOpError("device_offline");
       this.hub.requireFeature(session.deviceId, "accounts");
       const accounts = this.hub.accounts(session.deviceId);
@@ -1467,6 +1502,7 @@ export class CliAgentWorkbench {
           return { mode: "native", session: this.workbenchView(this.rowOf(wbId) as Row) };
         }
 
+        const supportsLaunchOptions = this.hub.hasFeature(effectiveSession.deviceId, "launchOptions");
         const payload: PendingHandoffPayload = {
           handoffGen: id(),
           ...(effectiveBaseAccountId ? { sourceAccountId: effectiveBaseAccountId } : {}),
@@ -1476,8 +1512,8 @@ export class CliAgentWorkbench {
           handoffContext,
           cwd: effectiveSession.cwd,
           engine: effectiveSession.engine,
-          model: existingPending?.model ?? effectiveSession.model ?? undefined,
-          effort: existingPending?.effort,
+          model: existingPending?.model ?? (supportsLaunchOptions ? effectiveSession.model : undefined) ?? undefined,
+          effort: existingPending?.effort ?? (supportsLaunchOptions ? effectiveSession.effort : undefined),
           // Default to safe "ask" when the current session's permission mode is unknown.
           permissions: existingPending?.permissions ?? effectiveSession.permissions ?? "ask",
         };
@@ -1630,6 +1666,10 @@ export class CliAgentWorkbench {
       }
       const wb = this.rowOf(workbenchId);
       if (!wb || typeof wb.pending_handoff_json !== "string" || !wb.pending_handoff_json) return null;
+      const handoffDeviceId = typeof wb.device_id === "string" ? wb.device_id : "";
+      if (handoffDeviceId && this.hub.isDeviceSyncing(handoffDeviceId)) {
+        throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
+      }
       let parsed = this.decodePendingHandoff(wb.pending_handoff_json);
       if (!parsed) return null;
       let launchChanged = false;
@@ -1646,9 +1686,11 @@ export class CliAgentWorkbench {
           this.savePendingPayload(workbenchId, parsed);
         }
       }
+      const deviceSupportsLaunchOptions = !handoffDeviceId || this.hub.hasFeature(handoffDeviceId, "launchOptions");
+      const allowInheritedLaunch = deviceSupportsLaunchOptions || parsed.launchDirty === true;
       const launch: CliLaunchOptions = {
-        ...(parsed.model ? { model: parsed.model } : {}),
-        ...(parsed.effort ? { effort: parsed.effort } : {}),
+        ...(parsed.model && (allowInheritedLaunch || overrideLaunch?.model !== undefined) ? { model: parsed.model } : {}),
+        ...(parsed.effort && (allowInheritedLaunch || overrideLaunch?.effort !== undefined) ? { effort: parsed.effort } : {}),
         ...(parsed.permissions ? { permissions: parsed.permissions } : { permissions: "ask" }),
       };
 
@@ -2002,8 +2044,9 @@ export class CliAgentWorkbench {
       workbenchId, input.clientMessageId,
     );
     if (duplicate) {
+      const body = this.entryBody(duplicate);
+      if (JSON.stringify(body.claudeSettings) !== JSON.stringify(input.claudeSettings)) throw new CliOpError("conflict");
       if (input.regenerate) {
-        const body = this.entryBody(duplicate);
         if (!body.regenerate || body.text !== input.text || duplicate.revises_message_id !== input.revisesMessageId) throw new CliOpError("conflict");
       }
       return this.submitResult(duplicate, null);
@@ -2015,9 +2058,17 @@ export class CliAgentWorkbench {
     const pendingHandoff = typeof row.pending_handoff_json === "string" && row.pending_handoff_json.length > 0;
     const session = this.hub.session(activeKey) ?? (pendingHandoff ? this.syntheticStoppedSession(row, activeKey) : null);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     this.clearStaleStoppedPause(workbenchId);
     const queueState = this.queueState(workbenchId);
     const outside = isOutsideChannel(session);
+    if (input.claudeSettings) {
+      if (pendingHandoff || session.engine !== "claude" || session.liveIn !== "nexbot" || !session.terminal || outside ||
+          !isHumanSendActor(actor) || input.delivery === "steer" || input.revisesMessageId || input.regenerate) throw new CliOpError("invalid");
+      this.hub.requireFeature(session.deviceId, "claudeSettings");
+    }
+    const waitForSettings = input.claudeSettings && (session.state === "running" || session.state === "waiting" ||
+      queueState.paused || pendingCount > 0 || this.hub.busy(activeKey) || this.pendingRequests(activeKey).length > 0);
     const compact = outside ? undefined : this.compactEntry(workbenchId);
     const afterCompact = compact?.status === "failed" ? undefined : compact;
     if (input.delivery === "steer" && afterCompact?.status === "claimed") throw new CliOpError("busy");
@@ -2044,7 +2095,7 @@ export class CliAgentWorkbench {
     } else if (input.delivery === "send" && !outside && !afterCompact) {
       if (this.replacingTurn.has(activeKey)) throw new CliOpError("busy");
       if (session.state === "stopped" && !pendingHandoff) throw new CliOpError("stopped");
-      if (session.state === "running" || session.state === "waiting") throw new CliOpError("busy", "当前轮次还在运行");
+      if (!waitForSettings && (session.state === "running" || session.state === "waiting")) throw new CliOpError("busy", "当前轮次还在运行");
     }
     // Never accept recovery authority from the request body, or grant it to
     // automation, revisions, terminal commands or an account handoff.
@@ -2058,10 +2109,13 @@ export class CliAgentWorkbench {
       this.images?.publish(input.text, session.deviceId);
       return this.insertEntry(workbenchId, activeKey, input, { status: input.regenerate ? "claimed" : "pending", actor, fingerprintKey: key, recoverTerminal });
     });
-    if (input.delivery === "queue" || endedGuide || (input.delivery === "send" && afterCompact)) {
+    if (input.delivery === "queue" || waitForSettings || endedGuide || (input.delivery === "send" && afterCompact) || (input.delivery !== "steer" && this.hub.isDeviceSyncing(session.deviceId))) {
       this.pushQueue(workbenchId);
-      this.pump(workbenchId);
+      if (!this.hub.isDeviceSyncing(session.deviceId)) this.pump(workbenchId);
       return this.submitResult(this.entryRow(entryId), null);
+    }
+    if (this.hub.isDeviceSyncing(session.deviceId)) {
+      throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     }
     const op = input.delivery === "steer" ? ("steer" as const) : ("send" as const);
     if (!input.regenerate && (input.delivery === "steer" || !outside)) {
@@ -2082,18 +2136,25 @@ export class CliAgentWorkbench {
       // A steer that already ended unknown only pauses the queue when later pending messages are waiting behind it.
       if (ch > 0 && (input.delivery !== "steer" || this.headEntry(workbenchId))) this.pause(workbenchId, "uncertain");
       this.pushQueue(workbenchId);
+      if (ch > 0) this.reconcileUncertainFromTranscript(activeKey, this.hub.recentItems(activeKey, 30));
     } else if (input.regenerate) {
       // A rejected revision is not a queued message. Never retry it on another turn.
+      this.dispatchBaselines.delete(entryId);
       this.store.run("UPDATE cli_agent_outbox SET status='withdrawn',error_code=?,op_id=?,version=version+1,updated_at=? WHERE id=?", failure.code, failure.opId, now(), entryId);
       this.pushQueue(workbenchId);
       this.pump(workbenchId);
       throw new CliOpError(failure.code);
-    } else if (!input.questionId && !input.interruptWaiting && (failure.code === "device_offline" || failure.code === "busy" || failure.code === "paused")) {
+    } else if (!input.questionId && !input.interruptWaiting && (
+      failure.code === "device_offline" || failure.code === "busy" || failure.code === "paused" ||
+      (input.delivery === "steer" && failure.code === "turn_changed")
+    )) {
       // nothing left Core: clear any stale op_id and return to pending, the consumer decides when it may go
+      this.dispatchBaselines.delete(entryId);
       const ch = Number(this.store.run("UPDATE cli_agent_outbox SET status='pending',op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status='claimed'", now(), entryId).changes);
       this.pushQueue(workbenchId);
       if (ch > 0 && !this.preSendRetryTimers.has(workbenchId)) this.pump(workbenchId);
     } else {
+      this.dispatchBaselines.delete(entryId);
       this.failEntry(workbenchId, entryId, failure);
       this.pushQueue(workbenchId);
     }
@@ -2180,6 +2241,9 @@ export class CliAgentWorkbench {
       compact = isCompact(entry);
       const body = this.entryBody(entry);
       const message = typeof body.text === "string" ? body.text : "";
+      const claudeSettings = body.claudeSettings === undefined ? undefined : parseClaudeSettings(body.claudeSettings);
+      if (claudeSettings === null || (claudeSettings && (op !== "send" || key !== entry.session_key || !ref.startsWith("claude:") ||
+          this.hasPendingHandoff(key)))) throw new CliOpError("invalid");
       if (compact) {
         const session = this.hub.session(key);
         if (!session || !this.hub.canCompact(session)) throw new CliOpError("not_in_terminal");
@@ -2198,6 +2262,7 @@ export class CliAgentWorkbench {
         return null;
       }
       let text = this.images?.delivery(message, deviceId) ?? message;
+      let handoffPrefix = "";
       let targetKey = key;
       let targetRef = ref;
       let didMaterialize = false;
@@ -2217,7 +2282,8 @@ export class CliAgentWorkbench {
               throw new CliOpError("too_large", "消息过长，无法附带跨账号上下文交接摘要，请先缩短首条消息");
             }
             const trimmed = truncateUtf8(materialized.handoffContext, budget);
-            text = `${trimmed}${sep}${text}`;
+            handoffPrefix = trimmed + sep;
+            text = handoffPrefix + text;
           }
         } else {
           const latestWb = this.rowOf(String(entry.workbench_id));
@@ -2241,9 +2307,19 @@ export class CliAgentWorkbench {
       }
       const before = regenerate ? this.hub.lastTurn(targetKey) : undefined;
       const recordOpId = (id: string) => {
+        if (!compact && !regenerate) {
+          const knownUserIds = new Set<string>();
+          for (const item of this.hub.recentItems(targetKey, 50)) {
+            if (item.kind === "user") knownUserIds.add(item.id);
+          }
+          this.dispatchBaselines.set(entryId, { dispatchAt: now(), knownUserIds });
+        }
         this.store.transaction(() => {
           const ch = Number(this.store.run("UPDATE cli_agent_outbox SET op_id=? WHERE id=? AND status IN ('claimed','pending')", id, entryId).changes);
           if (ch === 0) throw new CliOpError("conflict", "entry_aborted");
+          const ranges = parseCliPasteRanges(message, body.pasteRanges);
+          if (ranges) recordPastes(this.store, targetKey, id, handoffPrefix + message,
+            ranges.map(range => ({ ...range, start: range.start + handoffPrefix.length })));
           if (didMaterialize) this.recordHandoffSendOpInTx(String(entry.workbench_id), entryId, id);
         });
       };
@@ -2251,8 +2327,12 @@ export class CliAgentWorkbench {
         isHumanSendActor(actor) && typeof body.recoverTerminal === "string" && this.hub.hasFeature(deviceId, "terminalRecovery")
         ? body.recoverTerminal : undefined;
       const { result, opId } = regenerate
-        ? await this.hub.opTracked(actor, deviceId, targetKey, "send", { ref: targetRef, text, regenerateFrom: revisesMessageId }, recordOpId)
-        : await this.hub.opTracked(actor, deviceId, targetKey, interruptWaiting ? "send" : op, { ref: targetRef, text, ...(recoverTerminal ? { recoverTerminal } : {}) }, recordOpId);
+        ? await this.hub.opTracked(actor, deviceId, targetKey, "send", {
+          ref: targetRef, text, clientMessageId: String(entry.client_message_id), regenerateFrom: revisesMessageId,
+        }, recordOpId)
+        : await this.hub.opTracked(actor, deviceId, targetKey, interruptWaiting ? "send" : op, {
+          ref: targetRef, text, clientMessageId: String(entry.client_message_id), ...(claudeSettings ? { claudeSettings } : {}), ...(recoverTerminal ? { recoverTerminal } : {}),
+        }, recordOpId);
       const { started, turn } = result as { started?: boolean; turn?: number };
       if (outcome) {
         outcome.started = started === true;
@@ -2263,7 +2343,7 @@ export class CliAgentWorkbench {
         const session = regenerate && this.hub.session(targetKey);
         const expected = session && isManagedProtocol(session) ? turn ?? null : null;
         const ended = regenerate && this.hub.lastTurn(targetKey);
-        if (!ended || ended === before || expected === null || ended.turn !== expected) this.awaitingTurnEnd.set(String(entry.workbench_id), expected);
+        if (!ended || ended === before || expected === null || ended.turn !== expected) this.markAwaitingTurnEnd(String(entry.workbench_id), expected);
       }
       const receipt = result as DispatchOutcome;
       const acknowledgedBody = op === "send" ? this.receiptBody(body, receipt) : null;
@@ -2284,13 +2364,14 @@ export class CliAgentWorkbench {
           });
         }
       });
+      this.dispatchBaselines.delete(entryId);
       if (committedHandoff) this.pushWorkbench();
       return null;
     } catch (error) {
       if (error instanceof TrackedOpError) {
         const { code, message } = error.error;
         const allowed = (code === "read_only" && ((ref.startsWith("codex:") && isCodexInputHint(message)) ||
-          (compact && isAllowedReadOnlyHint(message))))
+          (ref.startsWith("claude:") && message === CLAUDE_SETTING_HINT) || (compact && isAllowedReadOnlyHint(message))))
           || (compact && code === "busy" && isCompactBusyHint(message))
           || (!compact && isAllowedFailedSendHint(message));
         return new DispatchFailure(error.opId, code, allowed ? message : undefined);
@@ -2333,6 +2414,9 @@ export class CliAgentWorkbench {
         client_message_id: input.clientMessageId, request_id: input.requestId,
         body: this.store.encrypt(JSON.stringify({
           text: input.text,
+          pasteRanges: input.pasteRanges ?? (input.regenerate && input.revisesMessageId
+            ? this.hub.revisedPastes(key, input.revisesMessageId, input.text) : undefined),
+          claudeSettings: input.claudeSettings,
           ...(extra.actor ? { actor: extra.actor } : {}),
           ...(extra.recoverTerminal ? { recoverTerminal: extra.recoverTerminal } : {}),
           ...(input.regenerate ? { regenerate: true } : {}),
@@ -2376,6 +2460,7 @@ export class CliAgentWorkbench {
   compact(key: string, requestId: string, instructions?: string, retry?: WorkbenchEntryInput): CliQueueView {
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     if (!session.online) throw new CliOpError("device_offline");
     this.hub.requireFeature(session.deviceId, "compact");
     if (!this.hub.canCompact(session)) throw new CliOpError("not_in_terminal");
@@ -2417,10 +2502,13 @@ export class CliAgentWorkbench {
     const row = this.entryRow(input.entryId);
     if (isCompact(row)) throw new CliOpError("invalid");
     if (row.status !== "pending" && row.status !== "failed") throw new CliOpError("conflict", "条目已投递，可编辑后重发");
+    const body = this.entryBody(row);
+    const pasteRanges = typeof body.text === "string"
+      ? editedPastes(body.text, parseCliPasteRanges(body.text, body.pasteRanges), text) : undefined;
     this.store.transaction(() => {
       const changes = Number(this.store.run(
         "UPDATE cli_agent_outbox SET body=?,status='pending',error_code=NULL,op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status IN ('pending','failed') AND version=?",
-        this.store.encrypt(JSON.stringify({ text })), now(), input.entryId, input.expectedVersion,
+        this.store.encrypt(JSON.stringify({ text, pasteRanges, claudeSettings: body.claudeSettings })), now(), input.entryId, input.expectedVersion,
       ).changes);
       if (!changes) throw this.staleEntry(input.entryId);
       const deviceId = parseCliKey(String(row.session_key))?.deviceId;
@@ -2440,8 +2528,11 @@ export class CliAgentWorkbench {
     ).changes);
     if (!changes) throw this.staleEntry(input.entryId);
     const workbenchId = String(row.workbench_id);
+    this.dispatchBaselines.delete(input.entryId);
     const wasRetryingThis = this.preSendRetries.get(workbenchId)?.entryId === input.entryId;
     if (wasRetryingThis) this.clearPreSendRetry(workbenchId);
+    const wasBusyRetryingThis = this.busyRetries.get(workbenchId)?.entryId === input.entryId;
+    if (wasBusyRetryingThis) this.clearBusyRetry(workbenchId);
     const wbRow = this.rowOf(workbenchId);
     if (wbRow && typeof wbRow.pending_handoff_json === "string" && wbRow.pending_handoff_json) {
       try {
@@ -2458,7 +2549,7 @@ export class CliAgentWorkbench {
     this.clearStaleStoppedPause(workbenchId);
     if (row.status !== "pending") this.clearResolvedPause(workbenchId);
     this.pushQueue(workbenchId);
-    if ((isCompact(row) || row.status !== "pending" || wasRetryingThis) && !this.queueState(workbenchId).paused) this.pump(workbenchId);
+    if ((isCompact(row) || row.status !== "pending" || wasRetryingThis || wasBusyRetryingThis) && !this.queueState(workbenchId).paused) this.pump(workbenchId);
     return this.entryView(this.entryRow(input.entryId));
   }
 
@@ -2477,6 +2568,7 @@ export class CliAgentWorkbench {
     const key = String(wb?.session_key ?? row.session_key);
     const session = this.hub.session(key);
     if (!session) throw new CliOpError("not_found");
+    if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     if (this.compactEntry(workbenchId)?.status === "claimed") throw new CliOpError("busy");
     const queue = this.queueState(workbenchId);
     if (queue.paused && queue.pauseReason === "stopped") throw new CliOpError("busy", "停止受理中，引导已拒绝");
@@ -2484,6 +2576,7 @@ export class CliAgentWorkbench {
       this.pump(workbenchId);
       return this.entryView(this.entryRow(input.entryId));
     }
+    if (this.entryBody(row).claudeSettings) throw new CliOpError("busy", "切换设置需等待当前轮次结束");
     this.requireSteering(session, waitingSteer, this.entryText(row));
     const claimed = Number(this.store.run(
       "UPDATE cli_agent_outbox SET status='claimed',delivery='steer',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
@@ -2492,7 +2585,7 @@ export class CliAgentWorkbench {
     if (!claimed) throw this.staleEntry(input.entryId);
     const outcome: DispatchOutcome = {};
     const failure = await this.dispatch("workbench", key, session.deviceId, "steer", input.entryId, outcome, waitingSteer);
-    if (outcome.started) this.awaitingTurnEnd.set(workbenchId, null);
+    if (outcome.started) this.markAwaitingTurnEnd(workbenchId, null);
     if (!failure) {
       this.pushQueue(workbenchId);
       return this.entryView(this.entryRow(input.entryId));
@@ -2502,10 +2595,13 @@ export class CliAgentWorkbench {
       if (ch > 0 && this.headEntry(workbenchId)) this.pause(workbenchId, "uncertain");
     } else {
       // steering did not happen: clear any stale op_id and put the text back where it was
+      this.dispatchBaselines.delete(input.entryId);
       this.store.run("UPDATE cli_agent_outbox SET status='pending',op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status='claimed'", now(), input.entryId);
     }
     this.pushQueue(workbenchId);
-    if (failure.code !== "unknown") {
+    if (failure.code === "unknown") {
+      this.reconcileUncertainFromTranscript(key, this.hub.recentItems(key, 30));
+    } else {
       // A waiting session was stopped for this message, or the turn already ended: it is the next message either way,
       // and the queue sends it as soon as the session takes input.
       if (waitingSteer.interruptWaiting || (failure.code === "turn_changed" && !waitingSteer.questionId)) this.pump(workbenchId);
@@ -2546,6 +2642,7 @@ export class CliAgentWorkbench {
       throw new CliOpError("busy", "正在切换账号，请稍候");
     }
     this.store.run("UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=? WHERE workbench_id=?", now(), workbenchId);
+    this.clearBusyRetry(workbenchId);
     this.awaitingTurnEnd.delete(workbenchId);
     this.reconcileUncertain(workbenchId);
     this.pushQueue(workbenchId);
@@ -2627,6 +2724,7 @@ export class CliAgentWorkbench {
   }
 
   private pause(workbenchId: string, reason: "stopped" | "switching" | "uncertain" | "failed" | "device_offline" | "not_found") {
+    this.clearBusyRetry(workbenchId);
     const wb = this.rowOf(workbenchId);
     const key = !wb || wb.session_key === null ? "" : String(wb.session_key);
     this.store.run(
@@ -2646,6 +2744,11 @@ export class CliAgentWorkbench {
     return this.store.get("SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND status='pending' ORDER BY seq LIMIT 1", workbenchId);
   }
 
+  private hasOpenPrompt(workbenchId: string): boolean {
+    const head = this.headEntry(workbenchId);
+    return !!head && this.entryActor(head) === "team:open";
+  }
+
   private entryBody(row: Row): Record<string, unknown> {
     try { return JSON.parse(this.store.decrypt(String(row.body))) ?? {}; }
     catch { return {}; }
@@ -2654,6 +2757,11 @@ export class CliAgentWorkbench {
   private entryActor(row: Row): string {
     const { actor } = this.entryBody(row);
     return typeof actor === "string" && actor ? actor : "workbench";
+  }
+
+  private hasQueuedSettings(workbenchId: string): boolean {
+    const head = this.headEntry(workbenchId);
+    return !!head && !!this.entryBody(head).claudeSettings;
   }
 
   private entryText(row: Row): string {
@@ -2679,6 +2787,7 @@ export class CliAgentWorkbench {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
+    if (body.pasteRanges) view.pasteRanges = parseCliPasteRanges(view.text, body.pasteRanges);
     if (row.revises_message_id !== null) view.revisesMessageId = String(row.revises_message_id);
     if (row.error_code !== null) view.errorCode = String(row.error_code) as CliErrorCode;
     if (view.command === "compact" && view.status === "failed" && !view.errorMessage) {
@@ -2693,6 +2802,45 @@ export class CliAgentWorkbench {
     const wb = this.rowOf(workbenchId);
     if (!wb || wb.session_key === null) return;
     this.hub.notifyQueue(this.queueForWorkbench(workbenchId));
+  }
+
+  private markAwaitingTurnEnd(workbenchId: string, turn: number | null): void {
+    this.awaitingTurnEnd.set(workbenchId, { turn, sawActive: false });
+  }
+
+  private clearBusyRetry(workbenchId: string): void {
+    this.busyRetries.delete(workbenchId);
+    const timer = this.busyRetryTimers.get(workbenchId);
+    if (timer) {
+      clearTimeout(timer);
+      this.busyRetryTimers.delete(workbenchId);
+    }
+  }
+
+  private waitForInputRelease(workbenchId: string, key: string): boolean {
+    if (this.waitingForInput.has(workbenchId)) return true;
+    const registered = this.hub.afterInput(key, () => setImmediate(() => {
+      this.waitingForInput.delete(workbenchId);
+      if (!this.closed) this.pump(workbenchId);
+    }));
+    if (registered) this.waitingForInput.add(workbenchId);
+    return registered;
+  }
+
+  private scheduleBusyRetry(workbenchId: string, entryId: string): void {
+    if (this.closed) return;
+    const prev = this.busyRetries.get(workbenchId);
+    const count = prev && prev.entryId === entryId ? prev.count + 1 : 1;
+    if (count > 5) return;
+    this.busyRetries.set(workbenchId, { entryId, count });
+    const existing = this.busyRetryTimers.get(workbenchId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.busyRetryTimers.delete(workbenchId);
+      if (!this.closed) this.pump(workbenchId);
+    }, Math.min(5000, 1000 * count));
+    timer.unref?.();
+    this.busyRetryTimers.set(workbenchId, timer);
   }
 
   // -------------------------------------------------------------------------
@@ -2731,6 +2879,9 @@ export class CliAgentWorkbench {
     if (this.awaitingTurnEnd.has(workbenchId) && this.hub.session(key)?.state !== "stopped") return;
     const head = this.headEntry(workbenchId);
     if (!head) return;
+    const wbDeviceId = typeof wb.device_id === "string" && wb.device_id ? wb.device_id : (parseCliKey(key)?.deviceId ?? "");
+    // Gate all queue claims, pauses, and handoff materialization while the device is still completing syncProtocol=2 (S1.04).
+    if (wbDeviceId && this.hub.isDeviceSyncing(wbDeviceId)) return;
     const hasHandoff = typeof wb.pending_handoff_json === "string" && wb.pending_handoff_json.length > 0;
     const session = this.hub.session(key) ?? (hasHandoff ? this.syntheticStoppedSession(wb, key) : null);
     if (!session) {
@@ -2761,20 +2912,18 @@ export class CliAgentWorkbench {
     }
     if (session.state === "running" || session.state === "waiting" || this.replacingTurn.has(key)) return;
     if (this.hub.busy(key)) {
-      if (session.engine === "codex" && !this.waitingForInput.has(workbenchId)) {
-        const registered = this.hub.afterInput(key, () => setImmediate(() => {
-          this.waitingForInput.delete(workbenchId);
-          if (!this.closed) this.pump(workbenchId);
-        }));
-        if (registered) this.waitingForInput.add(workbenchId);
+      if (!this.waitForInputRelease(workbenchId, key)) {
+        this.scheduleBusyRetry(workbenchId, String(head.id));
       }
       return;
     }
     // A team submission may already be queued when the owner pauses automation.
-    if (this.hub.automationPaused() && /^team:.*:worker$/.test(this.entryActor(head))) return;
+    const actor = this.entryActor(head);
+    if (this.hub.automationPaused() && isTeamAssignment(actor)) return;
     // A Codex approval can be on screen while its terminal still reports idle. An automatic
     // follow-up must not answer a dialog or implicitly dismiss an outstanding question.
-    if ((session.engine === "codex" || isCompact(head) || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
+    if (this.pendingRequests(key).length && (session.engine === "codex" || isCompact(head) || actor === "team:open" ||
+        String(head.request_id).startsWith("team-mail:") || this.entryBody(head).claudeSettings)) return;
     // Preserve `queue` and `send` (expected by workbench tests and client queue bubbles);
     // only convert a non-compact `steer` returned to the queue into `queue` so `claimed + steer`
     // strictly denotes an in-flight steer/answer operation.
@@ -2787,8 +2936,9 @@ export class CliAgentWorkbench {
     this.pushQueue(workbenchId);
     const outcome: DispatchOutcome = {};
     const before = this.hub.lastTurn(key);
-    const failure = await this.dispatch(this.entryActor(head), key, session.deviceId, "send", String(head.id), outcome);
+    const failure = await this.dispatch(actor, key, session.deviceId, "send", String(head.id), outcome);
     if (!failure) {
+      this.clearBusyRetry(workbenchId);
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
       // Internal `/model` and `/effort` switches never open an LLM turn.
@@ -2798,38 +2948,78 @@ export class CliAgentWorkbench {
       const turn = isManagedProtocol(actualSession) ? outcome.turn ?? null : null;
       const ended = this.hub.lastTurn(actualKey);
       const alreadyEnded = turn !== null && ended !== (actualKey === key ? before : undefined) && ended?.turn === turn;
-      if (!hiddenCommand && outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
+      if (!hiddenCommand && outcome.started && !alreadyEnded) this.markAwaitingTurnEnd(workbenchId, turn);
       else this.pump(workbenchId);
       this.pushQueue(workbenchId);
       return;
     }
     if (failure.code === "unknown") {
+      this.clearBusyRetry(workbenchId);
       const ch = Number(this.store.run("UPDATE cli_agent_outbox SET status='uncertain',op_id=?,version=version+1,updated_at=? WHERE id=? AND status='claimed'", failure.opId, now(), head.id).changes);
       if (ch > 0 && (!isCompact(head) || !this.queueState(workbenchId).paused)) this.pause(workbenchId, "uncertain");
+      if (ch > 0) this.reconcileUncertainFromTranscript(key, this.hub.recentItems(key, 30));
     } else if (failure.code === "device_offline" || failure.code === "paused" || (failure.code === "busy" && !isCompact(head))) {
       // nothing left Core: clear any stale op_id and return to pending
+      this.dispatchBaselines.delete(String(head.id));
       this.store.run("UPDATE cli_agent_outbox SET status='pending',op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status='claimed'", now(), head.id);
+      if (failure.code === "busy") {
+        if (this.hub.busy(key)) {
+          if (!this.waitForInputRelease(workbenchId, key)) this.scheduleBusyRetry(workbenchId, String(head.id));
+        } else if (this.hub.session(key)?.state === "idle") {
+          this.scheduleBusyRetry(workbenchId, String(head.id));
+        }
+      }
     } else {
+      this.clearBusyRetry(workbenchId);
+      this.dispatchBaselines.delete(String(head.id));
       this.failEntry(workbenchId, String(head.id), failure, isCompact(head));
     }
     this.pushQueue(workbenchId);
   }
 
-  /** A turn ended on the device: the next queued message may go. */
-  private onTurnEnd(event: CliTurnEvent) {
+  private applyTurnEnd(event: CliTurnEvent, shouldPump: boolean) {
     const row = this.store.get("SELECT id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", event.key);
     if (!row) return;
     const id = String(row.id);
     const expected = this.awaitingTurnEnd.get(id);
-    if (typeof expected === "number" && expected !== event.turn) return;
+    if (typeof expected?.turn === "number" && expected.turn !== event.turn) return;
     this.awaitingTurnEnd.delete(id);
-    const engine = this.hub.session(event.key)?.engine;
+    this.clearBusyRetry(id);
+    const engine = this.hub.session(event.key)?.engine ?? parseCliKey(event.key)?.engine;
     if (event.reason === "error" && (engine === "agy" || engine === "zcode") && this.headEntry(id)) {
       this.pause(id, "failed");
       this.pushQueue(id);
       return;
     }
-    this.pump(id);
+    if (shouldPump) this.pump(id);
+  }
+
+  /** A turn ended on the device: the next queued message may go. */
+  private onTurnEnd(event: CliTurnEvent) {
+    if (this.hub.isDeviceSyncing(event.deviceId)) {
+      // Defer turn-end handling (including AGY/ZCode error pause) until sync completes, bound strictly to the
+      // current `(workbenchId, sessionKey, deviceId)` so mid-sync disconnects preserve failures without polluting
+      // switched or deleted sessions (S1.04).
+      const row = this.store.get("SELECT id, device_id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", event.key);
+      if (!row || String(row.device_id ?? "") !== event.deviceId) return;
+      const workbenchId = String(row.id);
+      let bucket = this.deferredTurnEnds.get(event.deviceId);
+      if (!bucket) {
+        bucket = [];
+        this.deferredTurnEnds.set(event.deviceId, bucket);
+      }
+      if (bucket.some((item) =>
+        item.workbenchId === workbenchId &&
+        item.sessionKey === event.key &&
+        item.event.turn === event.turn &&
+        item.event.endedAt === event.endedAt,
+      )) {
+        return;
+      }
+      bucket.push({ event, workbenchId, sessionKey: event.key, deviceId: event.deviceId });
+      return;
+    }
+    this.applyTurnEnd(event, true);
   }
 
   /** A device came back: uncertain outcomes reconcile against the op rows the
@@ -2940,7 +3130,10 @@ export class CliAgentWorkbench {
   }
 
   private onDeviceOnline(deviceId: string) {
+    if (this.hub.isDeviceSyncing(deviceId)) return;
     this.reconcileAllPendingStarts(deviceId);
+    const deferred = this.deferredTurnEnds.get(deviceId);
+    this.deferredTurnEnds.delete(deviceId);
     for (const row of this.store.all("SELECT id FROM cli_agent_workbench WHERE device_id=? AND deleted_at IS NULL", deviceId)) {
       const workbenchId = String(row.id);
       // a restart lost the turn the last dispatch opened: reconnect ends the wait
@@ -2951,7 +3144,37 @@ export class CliAgentWorkbench {
         this.store.run("UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=? WHERE workbench_id=?", now(), workbenchId);
       }
       if (reconciled) this.pushQueue(workbenchId);
-      this.pump(workbenchId);
+    }
+    // Replay ALL preserved deferred turn-end events without intermediate pumping so multi-event sequences
+    // and mid-sync disconnects (even when the node does not re-emit `cli.turn` on reconnect) pause cleanly
+    // before any dispatch, while verifying `(workbenchId, deviceId, sessionKey)` still matches (S1.04).
+    if (deferred) {
+      for (const item of deferred) {
+        const current = this.store.get(
+          "SELECT id, device_id, session_key FROM cli_agent_workbench WHERE id=? AND deleted_at IS NULL",
+          item.workbenchId,
+        );
+        if (!current || String(current.device_id ?? "") !== item.deviceId || String(current.session_key ?? "") !== item.sessionKey) {
+          continue;
+        }
+        if (
+          item.event.reason === "error" &&
+          deferred.some(
+            (other) =>
+              other !== item &&
+              other.workbenchId === item.workbenchId &&
+              other.sessionKey === item.sessionKey &&
+              other.event.reason !== "error" &&
+              (other.event.turn > item.event.turn || other.event.endedAt > item.event.endedAt),
+          )
+        ) {
+          continue;
+        }
+        this.applyTurnEnd(item.event, false);
+      }
+    }
+    for (const row of this.store.all("SELECT id FROM cli_agent_workbench WHERE device_id=? AND deleted_at IS NULL", deviceId)) {
+      this.pump(String(row.id));
     }
   }
 
@@ -3067,7 +3290,10 @@ export class CliAgentWorkbench {
           });
         }
       });
-      if (updated) changed = true;
+      if (updated) {
+        this.dispatchBaselines.delete(String(row.id));
+        changed = true;
+      }
       if (committedHandoff) this.pushWorkbench();
       if (settled === "failed" && !isCompact(row)) this.pause(workbenchId, "failed");
       // A resolved empty queue has no Resume control. Keep any later messages
@@ -3079,15 +3305,92 @@ export class CliAgentWorkbench {
     return changed;
   }
 
+  /** Confirms uncertain outbox entries once a newly written matching user item
+   * appears in the session transcript, clearing any resulting uncertain pause. */
+  private reconcileUncertainFromTranscript(key: string, items: readonly CliItem[]): void {
+    const userItems = items
+      .filter((item): item is Extract<CliItem, { kind: "user" }> =>
+        item.kind === "user" && !item.queued && !this.reconciledTranscriptItems.has(`${key}\0${item.id}`),
+      )
+      .sort((a, b) => a.ts - b.ts);
+    if (!userItems.length) return;
+    const wb = this.findBySessionKey(key);
+    if (!wb || (typeof wb.pending_handoff_json === "string" && wb.pending_handoff_json.length > 0)) return;
+    const workbenchId = String(wb.id);
+    const uncertainRows = this.store.all(
+      `SELECT * FROM cli_agent_outbox
+       WHERE workbench_id=? AND status='uncertain' AND op_id IS NOT NULL
+         AND seq<>? AND revises_message_id IS NULL
+       ORDER BY seq ASC`,
+      workbenchId, COMPACT_SEQ,
+    );
+    if (!uncertainRows.length) return;
+    let changed = false;
+    const usedIds = new Set<string>();
+    for (const row of uncertainRows) {
+      const body = this.entryBody(row);
+      if (body.regenerate === true || typeof body.text !== "string") continue;
+      const expected = normalizeReconcileText(body.text);
+      if (!expected || isHiddenQueueCommand(expected)) continue;
+      const entryId = String(row.id);
+      const baseline = this.dispatchBaselines.get(entryId);
+      const opRow = this.store.get("SELECT created_at FROM cli_agent_ops WHERE id=?", String(row.op_id));
+      const dispatchAt = baseline?.dispatchAt ?? Number(opRow?.created_at ?? row.created_at);
+      const minTs = dispatchAt - 15_000;
+      const matched = userItems.find((item) =>
+        !usedIds.has(item.id) &&
+        !baseline?.knownUserIds.has(item.id) &&
+        item.ts >= minTs &&
+        normalizeReconcileText(item.text) === expected,
+      );
+      if (!matched) continue;
+      const updated = Number(this.store.run(
+        "UPDATE cli_agent_outbox SET status='confirmed',error_code=NULL,version=version+1,updated_at=? WHERE id=? AND status='uncertain'",
+        now(), entryId,
+      ).changes);
+      if (!updated) continue;
+      usedIds.add(matched.id);
+      this.reconciledTranscriptItems.add(`${key}\0${matched.id}`);
+      if (this.reconciledTranscriptItems.size > 500) {
+        const oldest = this.reconciledTranscriptItems.values().next().value;
+        if (oldest !== undefined) this.reconciledTranscriptItems.delete(oldest);
+      }
+      this.dispatchBaselines.delete(entryId);
+      changed = true;
+    }
+    if (!changed) return;
+    this.clearResolvedPause(workbenchId);
+    this.pushQueue(workbenchId);
+    if (!this.queueState(workbenchId).paused) this.pump(workbenchId);
+  }
+
   /** Harnesses without turn events still end turns: their session row flips to
    * idle, which is a list delta. Also mirrors native archive state back into
    * existing workbench rows when the device supports `sessionManage`. */
-  private onListDelta(delta: { upserts: { key: string; deviceId: string; state: string; archived?: boolean }[] }) {
+  private onListDelta(delta: { upserts: { key: string; deviceId: string; state: string; archived?: boolean }[]; removes?: readonly string[]; devices?: { id: string; online: boolean }[] }) {
+    // Preserve unconsumed deferred turn-end events across transient mid-sync disconnects (AGY/ZCode do not re-emit
+    // `cli.turn` on reconnect), pruning only sessions explicitly removed or revoked (S1.04).
+    if (delta.removes?.length && this.deferredTurnEnds.size > 0) {
+      const removed = new Set(delta.removes);
+      for (const [devId, bucket] of this.deferredTurnEnds.entries()) {
+        const kept = bucket.filter((item) => !removed.has(item.sessionKey));
+        if (kept.length === 0) this.deferredTurnEnds.delete(devId);
+        else if (kept.length !== bucket.length) this.deferredTurnEnds.set(devId, kept);
+      }
+    }
     let workbenchChanged = false;
     for (const upsert of delta.upserts) {
       const row = this.store.get("SELECT id,archived FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", upsert.key);
       if (row) {
         const workbenchId = String(row.id);
+        const awaiting = this.awaitingTurnEnd.get(workbenchId);
+        if (awaiting && !this.hub.isDeviceSyncing(upsert.deviceId)) {
+          if (upsert.state === "running" || upsert.state === "waiting") {
+            awaiting.sawActive = true;
+          } else if (upsert.state === "idle" && awaiting.turn === null && awaiting.sawActive) {
+            this.awaitingTurnEnd.delete(workbenchId);
+          }
+        }
         if (this.hub.hasFeature(upsert.deviceId, "sessionManage")) {
           const want = upsert.archived === true ? 1 : 0;
           if (Number(row.archived) !== want) {
@@ -3095,7 +3398,7 @@ export class CliAgentWorkbench {
             workbenchChanged = true;
           }
         }
-        if (upsert.state === "idle" || (upsert.state === "stopped" && this.headEntry(workbenchId))) this.pump(workbenchId);
+        if ((upsert.state === "idle" || (upsert.state === "stopped" && this.headEntry(workbenchId))) && !this.hub.isDeviceSyncing(upsert.deviceId)) this.pump(workbenchId);
       }
     }
     if (workbenchChanged) this.pushWorkbench();
