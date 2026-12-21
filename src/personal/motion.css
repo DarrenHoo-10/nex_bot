@@ -200,7 +200,7 @@
 .acct-menu .acct-mode .seg > button { height: 26px; padding: 0 9px; font-size: 12px; }
 .acct-menu .acct-confirm { display: flex; align-items: center; gap: 6px; min-height: 40px; padding: 2px 4px 2px 10px; font-size: 13px; color: var(--muted-foreground); }
 .acct-menu .acct-confirm span { flex: 1; }
-.acct-menu .acct-confirm .danger { height: 30px; padding: 0 12px; border: 0; border-radius: 9px; background: var(--destructive, #ce2d32); color: #fff; font-weight: 500; }
+.acct-menu .acct-confirm .danger { height: 30px; padding: 0 12px; border: 0; border-radius: 9px; background: var(--destructive, #ce2d32); color: var(--destructive-foreground, #fff); font-weight: 500; }
 .rk-workspace .me-menu-appearance { cursor: default; }
 .rk-workspace .me-menu-appearance .seg > button { height: 26px; padding: 0 9px; font-size: 12px; }
 

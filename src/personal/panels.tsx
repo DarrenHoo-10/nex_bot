@@ -194,7 +194,7 @@ function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State
                 <div className="pref-copy">
                   <strong>今日待办</strong>
                 </div>
-                <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh}/>
+                <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh} asSwitch/>
               </div>
             ) : null}
             {!isAndroid ? (

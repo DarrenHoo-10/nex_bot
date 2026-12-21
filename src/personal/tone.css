@@ -525,7 +525,7 @@
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-  transition: transform 220ms var(--ease-tactile);
+  transition: transform 220ms var(--ease-tactile), background-color 180ms var(--ease-out);
 }
 .rk-workspace .preferences-page .todo-preference input:checked {
   background: var(--primary);
@@ -543,6 +543,42 @@
   padding: 0 0 10px;
   font-size: 12px;
   color: var(--destructive);
+}
+.rk-workspace .preferences-panel-general .pref-row-todo .todo-preference {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.rk-workspace .preferences-panel-general .pref-row-todo .todo-preference label {
+  display: inline-flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  width: auto;
+  min-height: 0;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.rk-workspace .preferences-panel-general .pref-row-todo .todo-preference input {
+  width: 38px;
+  height: 22px;
+  flex: 0 0 38px;
+}
+.rk-workspace .preferences-panel-general .pref-row-todo .todo-preference input::after {
+  width: 16px;
+  height: 16px;
+}
+.rk-workspace .preferences-panel-general .pref-row-todo .todo-preference input:checked::after {
+  transform: translateX(16px);
+}
+.rk-workspace .preferences-panel-general .pref-row-todo .todo-preference [role="alert"] {
+  padding: 6px 0 0;
+  text-align: right;
 }
 .rk-workspace .preferences-page .ds-session-list {
   border: 0;
