@@ -148,7 +148,8 @@ final class LocalDeviceController {
         profile = (try? options.validatedProfile()) ?? options.effectiveProfile
         pendingAutoRelaunch = options.autoRelaunch
         signal(SIGPIPE, SIG_IGN)
-        if !isFixture && !options.daemonAgent, let dir = try? profileDirectory(createDevicesDir: false) {
+        if !isFixture && !options.daemonAgent && !MacInstallCoordinator.defersNormalLaunch,
+           let dir = try? profileDirectory(createDevicesDir: false) {
             try? InstallProfileRegistry.register(profileDir: dir)
         }
         refreshLaunchAgentStatus()
@@ -2834,18 +2835,6 @@ private enum InstallProfileRegistry {
         }
     }
 
-    private static func pruneStaleInstallKeys(_ reg: inout RegistryFile) -> Bool {
-        let before = reg.installs.count
-        reg.installs = reg.installs.filter { key, _ in
-            let app = URL(fileURLWithPath: key)
-            guard isDirectory(app),
-                  let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
-                  info["CFBundleIdentifier"] as? String == "cn.nexorai.nexbot.mac" else { return false }
-            return true
-        }
-        return reg.installs.count != before
-    }
-
     /// Repairs known legacy state while holding the same lock used by registration writes.
     /// Returns false for a fresh unused install or a state that cannot be enumerated completely.
     @discardableResult
@@ -2905,7 +2894,6 @@ private enum InstallProfileRegistry {
                     }
                 }
                 reg = decoded
-                if pruneStaleInstallKeys(&reg) { needsWrite = true }
                 if repairLegacyIncompleteRegistry(&reg, baseDir: baseDir, fallback: profileDir) { needsWrite = true }
             } else if errno == ENOENT {
                 needsWrite = true
