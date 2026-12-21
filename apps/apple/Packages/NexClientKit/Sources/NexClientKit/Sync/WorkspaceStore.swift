@@ -1453,4 +1453,24 @@ public final class WorkspaceStore {
         try await loadSessions()
         return removed
     }
+
+    /// Wakes a sleeping cloud machine. Core answers `ok: false` with a `detail` when the wake failed.
+    public func wakeDevice(_ device: ManagedDevice) async throws {
+        guard let deviceID = device.deviceId, !deviceID.isEmpty else { return }
+        let result: CoreClient.ExternalBotWakeResult
+        do { result = try await client.wakeExternalDevice(deviceID: deviceID) } catch { throw report(error) }
+        guard result.ok else {
+            // Show the failed wake state before surfacing Core's reason.
+            try? await loadSessions()
+            let detail = result.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw CoreError(kind: .http, message: detail.isEmpty ? "唤醒失败" : detail)
+        }
+        try await loadSessions()
+    }
+
+    public func sleepDevice(_ device: ManagedDevice) async throws {
+        guard let deviceID = device.deviceId, !deviceID.isEmpty else { return }
+        do { try await client.sleepExternalDevice(deviceID: deviceID) } catch { throw report(error) }
+        try await loadSessions()
+    }
 }

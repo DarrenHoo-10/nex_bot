@@ -2511,7 +2511,7 @@ public final class CliAgentsModel {
     /// The sub-folders of a folder on a computer ("" for its drives and home folder). An executor without `dirs` lists nothing and
     /// takes a typed path as it is.
     public func dirs(deviceId: String, path: String) async throws -> CliDirListing {
-        guard device(deviceId)?.cliAgents?.features.contains("dirs") == true else {
+        guard let host = device(deviceId), host.wakeable || host.cliAgents?.features.contains("dirs") == true else {
             return CliDirListing(path: path, parent: path.isEmpty ? nil : CliPaths.parent(path), exists: true, entries: [])
         }
         return try await clientProvider().cliDirs(deviceId: deviceId, path: path)

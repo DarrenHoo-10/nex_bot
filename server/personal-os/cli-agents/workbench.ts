@@ -2028,6 +2028,10 @@ export class CliAgentWorkbench {
   // Submitting: send, queue, steer, edit-and-resend
 
   async submit(actor: string, key: string, input: WorkbenchSubmitInput): Promise<WorkbenchSubmitResult> {
+    return this.submitEntry(actor, key, input, false);
+  }
+
+  private async submitEntry(actor: string, key: string, input: WorkbenchSubmitInput, woke: boolean): Promise<WorkbenchSubmitResult> {
     const shape = fingerprintOf({ key, ...input });
     // Check requestId dedup BEFORE ensureSession so retries on a folded old key return the original receipt.
     const request = this.store.get("SELECT * FROM cli_agent_send_requests WHERE request_id=?", input.requestId);
@@ -2050,6 +2054,12 @@ export class CliAgentWorkbench {
         if (!body.regenerate || body.text !== input.text || duplicate.revises_message_id !== input.revisesMessageId) throw new CliOpError("conflict");
       }
       return this.submitResult(duplicate, null);
+    }
+    const deviceId = parseCliKey(activeKey)?.deviceId;
+    if (!woke && deviceId && this.hub.onWakeDevice && !this.hub.isDeviceOnline(deviceId) && this.hub.wakeableDevicesProvider?.().has(deviceId)) {
+      await this.hub.ensureAwake(deviceId, "send");
+      // Another submit may have claimed this request or changed the active key during wake.
+      return this.submitEntry(actor, key, input, true);
     }
     const pendingCount = Number(this.store.get(
       "SELECT COUNT(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='pending'", workbenchId,

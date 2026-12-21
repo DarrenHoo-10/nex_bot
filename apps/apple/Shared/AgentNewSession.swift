@@ -488,7 +488,11 @@ struct AgentNewSessionPage: View {
     private var supportsAccounts: Bool {
         device?.cliAgents?.features.contains("accounts") == true
     }
-    private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
+    private var engines: [CliEngine] {
+        let known = startable.filter { device?.cliAgents?.engines.contains($0) == true }
+        if device?.online == false && device?.wakeable == true { return known.isEmpty ? startable : known }
+        return known.filter { CliSessions.deviceBlocker(device, engine: $0) == nil }
+    }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
     private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
     private func isReprobable(status: String?) -> Bool {
@@ -1096,8 +1100,11 @@ struct AgentNewSessionPage: View {
 
     private func setUp() {
         guard deviceId.isEmpty else { return }
-        let preferred = target.deviceId.flatMap { model.device($0) }
-            ?? model.devices.first { CliSessions.deviceBlocker($0) == nil }
+        let initial = target.deviceId.flatMap { model.device($0) }
+        let usable = model.devices.filter { $0.online && CliSessions.deviceBlocker($0) == nil }
+        let preferred = usable.first { $0.id == target.deviceId } ?? usable.first
+            ?? initial.flatMap { $0.wakeable ? $0 : nil }
+            ?? model.devices.first { $0.wakeable }
             ?? model.devices.first { $0.online }
             ?? model.devices.first
         guard let preferred else { return }
@@ -1126,7 +1133,7 @@ struct AgentNewSessionPage: View {
         selectedBranch = ""
         baseBranch = ""
         dirtyAction = nil
-        guard let dir, !dir.create else { return }
+        guard deviceOnline, let dir, !dir.create else { return }
         let listing = try? await model.dirs(deviceId: deviceId, path: dir.path)
         guard !Task.isCancelled else { return }
         if listing?.git == true { git = true }
@@ -1282,7 +1289,7 @@ struct AgentNewSessionPage: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(device?.online != true || device?.cliAgents == nil)
+                .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
                 .accessibilityLabel("运行工具")
                 .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
                     harnessPickerPopover(width: 296)
@@ -1462,7 +1469,7 @@ struct AgentNewSessionPage: View {
                 AgentEngineIcon(engine: engine, tone: .idle, size: 28, showStatusDot: false)
             }
             .buttonStyle(.plain)
-            .disabled(device?.online != true || device?.cliAgents == nil)
+            .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
             .accessibilityLabel("切换运行工具")
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1477,7 +1484,7 @@ struct AgentNewSessionPage: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(device?.online != true || device?.cliAgents == nil)
+                    .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
                     .layoutPriority(2)
                     .accessibilityLabel("运行工具")
                     .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
@@ -3661,13 +3668,13 @@ struct AgentDirectoryBrowser: View {
                 HStack(spacing: 6) {
                     ForEach(model.devices) { d in
                         Button { deviceId = d.id; go("") } label: {
-                            Label(d.name + (d.online ? "" : "（离线）"), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
+                            Label(d.name + (d.online ? "" : (d.wakeable ? "（休眠）" : "（离线）")), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
                                 .foregroundStyle(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                 .padding(.horizontal, 10).padding(.vertical, 5)
                                 .background(d.id == deviceId ? Theme.nexAgentSoft : .clear, in: Capsule())
                                 .overlay(Capsule().strokeBorder(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentBorder))
                         }
-                        .buttonStyle(.plain).disabled(!d.online)
+                        .buttonStyle(.plain).disabled(!d.online && !d.wakeable)
                     }
                 }
             }

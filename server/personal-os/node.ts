@@ -1245,7 +1245,7 @@ export class DeviceNode {
     }, this.idleProbeMs);
     this.idleProbeTimer.unref?.();
   }
-  private triggerActiveProbe(ws: WebSocket, gen: number): boolean {
+  private triggerActiveProbe(ws: WebSocket, gen: number, timeoutMs = this.probeTimeoutMs): boolean {
     if (this.socket !== ws || gen !== this.connectionGeneration || ws.readyState !== WebSocket.OPEN || this.stopping) return false;
     // Deduplicate concurrent idle/wake probes on the same connection generation (F04).
     if (this.activeProbe && this.activeProbe.generation === gen) return false;
@@ -1256,7 +1256,7 @@ export class DeviceNode {
       if (this.activeProbe?.generation === gen && this.activeProbe.probeId === probeId && this.socket === ws) {
         this.dropSocketAndReconnect(ws, 0);
       }
-    }, this.probeTimeoutMs);
+    }, timeoutMs);
     timer.unref?.();
     this.activeProbe = { generation: gen, probeId, timer, sentAt: this.clock() };
     try {
@@ -1779,6 +1779,18 @@ export class DeviceNode {
     this.store.run("INSERT INTO secrets VALUES('node-config',?) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext", this.store.encrypt(JSON.stringify(this.config)));
     if (this.canAcceptNewWork?.() !== false || this.canContinueActiveTurn?.() === true) this.connect();
     return this.publicState();
+  }
+  /** Forces an immediate reconnect (e.g., after a cloud microVM unfreezes with a stale TCP socket). */
+  reconnectNow() {
+    if (this.stopping || !this.config) return;
+    const ws = this.socket;
+    if (ws?.readyState === WebSocket.OPEN && this.status === "已连接") {
+      // Reuse the generation-bound ping/pong nonce and close/stop cleanup. A pending
+      // idle probe may have frozen with the VM; replace it with the wake deadline.
+      this.clearProbeState();
+      this.triggerActiveProbe(ws, this.connectionGeneration, 4_000);
+    } else if (ws) this.dropSocketAndReconnect(ws, 0);
+    else this.scheduleReconnect(0);
   }
   connect() {
     if (this.stopping || !this.config || (this.canAcceptNewWork?.() === false && this.canContinueActiveTurn?.() !== true)) return;

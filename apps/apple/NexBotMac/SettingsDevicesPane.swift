@@ -17,6 +17,7 @@ struct SettingsDevicesPane: View {
     @State private var localPending = false
     @State private var computerPending = false
     @State private var pendingDeleteID: String?
+    @State private var pendingWakeID: String?
     @State private var nodeError: String?
     @State private var listError = false
     @State private var actionError: String?
@@ -25,7 +26,8 @@ struct SettingsDevicesPane: View {
     private var state: WorkspaceState? { workspace.state }
     private var local: LocalDeviceState { device.state }
     private var devices: [ManagedDevice] { displayedDevices }
-    private var onlineCount: Int { devices.count }
+    private var onlineCount: Int { devices.filter(\.online).count }
+    private var sleepingCount: Int { devices.filter { !$0.online && $0.wakeable }.count }
     private var activeAgentCount: Int {
         devices.filter(\.isComputer).reduce(0) { $0 + $1.activeSessions }
     }
@@ -48,6 +50,7 @@ struct SettingsDevicesPane: View {
                         if loaded && !listError && !devices.isEmpty {
                             DeviceSummaryBar(
                                 onlineCount: onlineCount,
+                                sleepingCount: sleepingCount,
                                 activeAgentCount: activeAgentCount
                             )
                         }
@@ -67,13 +70,16 @@ struct SettingsDevicesPane: View {
                             localDeviceID: local.deviceID,
                             hostDeviceID: state?.hostDeviceID,
                             pendingDeleteID: pendingDeleteID,
+                            pendingWakeID: pendingWakeID,
                             onDelete: { deleteTarget = $0 },
                             onManageHarnesses: { manageTarget = DeviceManageTarget(device: $0, tab: .harnesses) },
                             onManageAccounts: { manageTarget = DeviceManageTarget(device: $0, tab: .accounts) },
                             onRename: { target in
                                 renameDraft = target.name
                                 renameTarget = target
-                            }
+                            },
+                            onWake: { performWake($0) },
+                            onSleep: { performSleep($0) }
                         )
                     }
 
@@ -319,6 +325,35 @@ struct SettingsDevicesPane: View {
         Task {
             do {
                 try await workspace.renameDevice(target, name: trimmed)
+                syncDevices()
+            } catch {
+                actionError = mbFallbackMessage(error)
+            }
+        }
+    }
+
+    private func performWake(_ target: ManagedDevice) {
+        pendingWakeID = target.id
+        actionError = nil
+        Task {
+            defer { pendingWakeID = nil }
+            do {
+                try await workspace.wakeDevice(target)
+                syncDevices()
+            } catch {
+                syncDevices()
+                actionError = mbFallbackMessage(error)
+            }
+        }
+    }
+
+    private func performSleep(_ target: ManagedDevice) {
+        pendingWakeID = target.id
+        actionError = nil
+        Task {
+            defer { pendingWakeID = nil }
+            do {
+                try await workspace.sleepDevice(target)
                 syncDevices()
             } catch {
                 actionError = mbFallbackMessage(error)

@@ -425,7 +425,7 @@ export function recentCwds(sessions: readonly CliSessionView[], deviceId: string
 /** Why a new session cannot start on this computer, or null when it can. */
 export function deviceBlocker(device: CliDeviceView | undefined, engine?: CliEngine): string | null {
   if (!device) return "电脑离线";
-  if (!device.online) return "电脑离线";
+  if (!device.online) return device.wakeable ? null : "电脑离线";
   if (!device.cliAgents) return "未开启 Agent 会话";
   const { agyNeedsUpdate, engines, terminal } = device.cliAgents;
   if (engine === "agy") return engines.includes("agy") ? null : agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI";

@@ -78,7 +78,7 @@ export class NexAgentMemory {
     const state = this.store.get('SELECT * FROM cli_memory_state WHERE id=1') ?? { covered_until: 0, covered_turn: '', failures: 0, next_at: 0 };
     if (Number(state.next_at) > at) return 0;
     // The calls are paid by the workspace's first assistant, as session summaries are.
-    const bot = this.store.get("SELECT id FROM bots WHERE status='active' AND workspace_id=? AND owner_user_id=? ORDER BY created_at,id LIMIT 1", this.store.workspace, this.store.owner)?.id;
+    const bot = this.store.get("SELECT id FROM bots WHERE status='active' AND id NOT IN (SELECT bot_id FROM external_bots) AND workspace_id=? AND owner_user_id=? ORDER BY created_at,id LIMIT 1", this.store.workspace, this.store.owner)?.id;
     if (!bot) return 0;
     const rows = this.store.all(`SELECT t.session_key,t.turn_id,t.ended_at,t.digest_json,s.cwd,s.title FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key
       WHERE t.ended_at IS NOT NULL AND s.hidden=0 AND (t.ended_at,t.turn_id)>(?,?) ORDER BY t.ended_at,t.turn_id LIMIT ?`, Number(state.covered_until), String(state.covered_turn), NEXAGENT_TURNS_PER_CALL);

@@ -139,6 +139,8 @@ export class AgentModule {
     runtime.agentHistory = (botId, taskId) => this.context(botId, taskId);
     runtime.historySearch = (botId, query, page, audience) => this.search(botId, query, page, audience);
   }
+  sendExternal?: (botId: string, content: string, clientId: string) => { taskId: null; conversationId: string; messageId: string };
+  requireLocalBot(botId: string) { this.store.requireLocalBot(botId); }
   ensure(botId: string) {
     const bot = this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='deleted'", botId, this.store.workspace, this.store.owner);
     if (!bot) throw new IdentityError(404,"Agent 不存在");
@@ -161,6 +163,7 @@ export class AgentModule {
     this.runtime.changed();
   }
   updateModel(data: Record<string, unknown>) {
+    this.requireLocalBot(text(data.id, 100));
     const botId = text(data.id, 100), model = data.model === "" ? "" : text(data.model, 200);
     const selection = this.store.transaction(() => {
       this.ensure(botId);
@@ -177,6 +180,7 @@ export class AgentModule {
   }
   updateAppearance(data: Record<string, unknown>) {
     const botId = text(data.id, 100), appearance = parseAppearance(data.appearance), version = Number(data.version);
+    if (appearance.kind === "external" && this.store.get("SELECT platform FROM external_bots WHERE bot_id=?", botId)?.platform !== appearance.id) throw new Error("请选择有效的头像");
     this.store.transaction(() => {
       this.ensure(botId);
       if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("Agent 已归档");
@@ -201,6 +205,7 @@ export class AgentModule {
     this.runtime.changed();
   }
   updatePolicy(data: Record<string, unknown>) {
+    this.requireLocalBot(text(data.id, 100));
     const botId = text(data.id, 100), version = Number(data.version);
     if (!Array.isArray(data.tools) || data.tools.some((tool) => !actions.includes(tool))) throw new Error("工具清单无效");
     const tools = [...new Set([...data.tools, ...universalActions])];
@@ -213,9 +218,11 @@ export class AgentModule {
   }
   policyView(botId: string) {
     const policy = this.store.get('SELECT version policy_version,policy_json FROM bot_policies WHERE bot_id=?', botId);
+    if (this.store.isExternalBot(botId)) return policy;
     return policy && { ...policy, policy_json: JSON.stringify({ ...JSON.parse(String(policy.policy_json)), tools: policyTools(policy) }) };
   }
   updateApprovalMode(data: Record<string, unknown>) {
+    this.requireLocalBot(text(data.id, 100));
     const botId = text(data.id, 100), mode = data.mode;
     if (mode !== "standard" && mode !== "full") throw new Error("权限模式无效");
     this.ensure(botId);
@@ -270,6 +277,7 @@ export class AgentModule {
   /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card).
    * `display` is what the chat shows when the model needs more than the user should read; pass `null` to wake silently without adding a chat bubble. */
   systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string | null): { taskId: string; conversationId: string } | null {
+    this.requireLocalBot(botId);
     content = text(content);
     sourceKey = text(sourceKey, 200);
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, this.store.workspace, this.store.owner)) {
@@ -320,6 +328,7 @@ export class AgentModule {
   }
   /** Unlike a pending tool, an ask is already complete. Its first user reply settles the card. */
   answerAsk(botId: string, askId: string, action: CardAction, clientId: string, sessionId: string) {
+    this.requireLocalBot(botId);
     return this.store.transaction(() => {
       const question = this.store.get(`SELECT m.seq FROM visible_agent_messages m
         JOIN tool_calls c ON c.task_id=m.task_id AND c.bot_id=m.bot_id
@@ -338,9 +347,17 @@ export class AgentModule {
       return sent;
     });
   }
+  // The legacy overload requires a local task. Owner input supplies options (even for DMs) and accepts a null taskId.
   send(botId: string, content: string, clientId: string, sessionId?: string): {taskId:string;conversationId:string;messageId:string};
   send(botId: string, content: string, clientId: string, sessionId: string | undefined, options: TopicInputOptions): {taskId:string|null;conversationId:string;messageId:string;queued?:boolean};
-  send(botId: string, content: string, clientId: string, sessionId = this.store.session, options: TopicInputOptions = {}) {
+  send(botId: string, content: string, clientId: string, sessionId = this.store.session, options?: TopicInputOptions) {
+    if (this.store.isExternalBot(botId)) {
+      if (!options || !this.sendExternal || options.newConversation || options.conversationId || options.sourceContext || options.audience === "public" || options.modelSelection) {
+        throw new IdentityError(409, "外部 Bot 仅支持连续私聊");
+      }
+      return this.sendExternal(botId, content, clientId);
+    }
+    options ??= {};
     if (options.newConversation || options.conversationId) return this.sendTopic(botId, content, clientId, sessionId, options);
     if(this.store.get('SELECT position FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId)) throw new Error('消息 ID 已用于话题');
     content = text(content); clientId = text(clientId, 200);
@@ -377,6 +394,7 @@ export class AgentModule {
     });
   }
   createTopic(botId: string, options: {title:string;audience:'private'|'public';sourceContext?:Record<string,unknown>;branchContext?:string}) {
+    this.requireLocalBot(botId);
     this.ensure(botId);
     if(!['private','public'].includes(options.audience)) throw new Error('受众无效');
     const topic = this.store.transaction(() => {
@@ -456,6 +474,7 @@ export class AgentModule {
     return { usedTokens: usage?.used_tokens == null ? null : Number(usage.used_tokens), contextWindow };
   }
   private sendTopic(botId: string, content: string, clientId: string, sessionId: string, options: TopicInputOptions, queuedModel?: TaskModelSelection) {
+    this.requireLocalBot(botId);
     this.ensure(botId); content=text(content); clientId=text(clientId,200);
     if (options.newConversation && options.conversationId) throw new Error('新话题与已有话题不能同时指定');
     if (options.audience && !['private','public'].includes(options.audience)) throw new Error('受众无效');
@@ -500,6 +519,7 @@ export class AgentModule {
     return this.store.all('SELECT id,bot_id,conversation_id,objective,status,result_summary,created_at,ended_at FROM tasks WHERE conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?) ORDER BY created_at,rowid',conversationId,conversationId).map(publicTask).map(task=>({...task,effects:this.store.all('SELECT id,tool_name,status FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid',task.id)}));
   }
   retryTopic(botId: string, conversationId: string, taskId: string, clientId: string, sessionId = this.store.session) {
+    this.requireLocalBot(botId);
     this.topic(botId,conversationId);
     const task=this.store.get('SELECT * FROM tasks WHERE id=? AND conversation_id=?',taskId,conversationId);
     if(!task||task.ended_at===null||!['failed','cancelled'].includes(String(task.status))) throw new Error('本任务不可重试');
@@ -512,6 +532,7 @@ export class AgentModule {
     return this.send(botId, String(task.objective), text(clientId, 200), sessionId, { conversationId, ...(modelSelection ? { modelSelection } : {}) });
   }
   editTopic(botId: string, conversationId: string, messageId: string, content: string, clientId: string, sessionId=this.store.session) {
+    this.requireLocalBot(botId);
     this.topic(botId,conversationId); content=text(content);clientId=text(clientId,200);
     const digest=hash(canonical({conversationId,messageId,content}));
     return this.store.transaction(()=>{
@@ -555,6 +576,7 @@ export class AgentModule {
   }
   /** The user starts a new topic: the assistant's next input opens a new episode (the previous one is archived and folded). */
   newTopic(botId: string) {
+    this.requireLocalBot(botId);
     this.ensure(botId);
     const bound = this.store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", botId);
     // A message sent while the conversation is working steers that task; it cannot open an episode.
@@ -587,6 +609,7 @@ export class AgentModule {
     }
     if (action === "agent.update") {
       const targetId = text(args.botId, 100);
+      this.requireLocalBot(targetId);
       return this.store.transaction(() => {
         this.ensure(targetId);
         const current = this.store.get("SELECT * FROM bots WHERE id=? AND status='active'", targetId);
@@ -607,6 +630,7 @@ export class AgentModule {
     throw new Error("不支持的同伴管理操作");
   }
   startRoutine(botId: string, prompt: string, name: string, source: string) {
+    this.requireLocalBot(botId);
     return this.store.transaction(() => {
       this.ensure(botId);
       const previous = this.store.get("SELECT task_id FROM agent_task_links WHERE source_key=?", source);
