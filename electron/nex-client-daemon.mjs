@@ -671,6 +671,26 @@ function discoverSiblingProfileDirsWithState(profileDir) {
   return discovered;
 }
 
+const MISSING_INSTALL_REGISTRY = "registry_missing_on_used_install";
+
+// Registry keys and profile de-duplication already ignore Windows path casing.
+function sameRegistryPath(recorded, expected) {
+  return typeof recorded === "string" && recorded.toLowerCase() === expected.toLowerCase();
+}
+
+function writeInstallRegistryAtomic(file, bytes) {
+  const tmp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, bytes, { mode: 0o600, flag: "wx" });
+    renameSync(tmp, file);
+  } catch (error) {
+    if (error?.code !== "EEXIST") {
+      try { unlinkSync(tmp); } catch { /* ignore */ }
+    }
+    throw error;
+  }
+}
+
 export function registerInstallProfile({ installDir, profileDir, localAppData, lockTimeoutMs = 2_000 }) {
   if (!installDir || !profileDir) return;
   const regFile = installRegistryPath({ installDir, localAppData });
@@ -701,15 +721,19 @@ export function registerInstallProfile({ installDir, profileDir, localAppData, l
       if (parsed.incomplete === true) {
         incomplete = true;
         incompleteReason = typeof parsed.incompleteReason === "string" ? parsed.incompleteReason : "registry_incomplete";
+        // Re-registering the current GUI must not turn a malformed record into a repairable one.
+        if (incompleteReason === MISSING_INSTALL_REGISTRY && (!profiles.length || !sameRegistryPath(parsed.installDir, path.resolve(installDir)))) {
+          incompleteReason = "registry_incomplete";
+        }
       }
     } else if (
       existsSync(initMarker) ||
       hasUsedInstallStateWithoutRegistry({ fallbackProfileDir: normalized, localAppData, installDir })
     ) {
-      // Registry was deleted on an already-used installation: NEVER silently rebuild a clean partial registry
-      // that would mask other running custom profiles from `listInstallProfilesStrict` (S2.24)!
+      // Legacy devices/ and a lost registry look alike. Sibling discovery cannot rule out
+      // custom --profile paths elsewhere, so never silently declare this list complete (S2.24).
       incomplete = true;
-      incompleteReason = "registry_missing_on_used_install";
+      incompleteReason = MISSING_INSTALL_REGISTRY;
       for (const sib of discoverSiblingProfileDirsWithState(normalized)) {
         profiles.push(sib);
       }
@@ -718,32 +742,64 @@ export function registerInstallProfile({ installDir, profileDir, localAppData, l
     if (!lowerSet.has(normalized.toLowerCase())) {
       profiles.push(normalized);
     }
-    const tmp = `${regFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    try {
-      // NEVER truncate registered profiles (S2.24).
-      writeFileSync(
-        tmp,
-        `${JSON.stringify(
-          {
-            version: 1,
-            installDir: path.resolve(installDir),
-            profiles,
-            ...(incomplete ? { incomplete: true, incompleteReason } : {}),
-            updatedAt: Date.now(),
-          },
-          null,
-          2,
-        )}\n`,
-        { mode: 0o600 },
-      );
-      renameSync(tmp, regFile);
-      if (!existsSync(initMarker)) {
-        try { writeFileSync(initMarker, "1\n", { mode: 0o600 }); } catch { /* ignore */ }
-      }
-    } catch (error) {
-      try { unlinkSync(tmp); } catch { /* ignore */ }
-      throw error;
+    // NEVER truncate registered profiles (S2.24).
+    const registry = {
+      version: 1,
+      installDir: path.resolve(installDir),
+      profiles,
+      ...(incomplete ? { incomplete: true, incompleteReason } : {}),
+      updatedAt: Date.now(),
+    };
+    writeInstallRegistryAtomic(regFile, `${JSON.stringify(registry, null, 2)}\n`);
+    if (!existsSync(initMarker)) {
+      try { writeFileSync(initMarker, "1\n", { mode: 0o600 }); } catch { /* ignore */ }
     }
+  } finally {
+    release();
+  }
+}
+
+// Invoked only by an interactive update of the production default profile. Never
+// recover on startup, uninstall, or an unattended retry (arbitrary --profile paths).
+export async function repairDefaultInstallProfile({ installDir, profileDir, localAppData, confirm }) {
+  if (!path.isAbsolute(installDir) || !path.isAbsolute(profileDir) || path.basename(profileDir) !== "NexBotClient") return false;
+  const regFile = installRegistryPath({ installDir, localAppData });
+  function readCandidate() {
+    try {
+      if (!lstatSync(path.dirname(regFile)).isDirectory() || !lstatSync(regFile).isFile()) return null;
+      const bytes = readFileSync(regFile);
+      const reg = JSON.parse(bytes.toString("utf8"));
+      if (reg?.version !== 1 || reg.incomplete !== true || reg.incompleteReason !== MISSING_INSTALL_REGISTRY) return null;
+      if (!sameRegistryPath(reg.installDir, installDir) || !lstatSync(installDir).isDirectory() || !lstatSync(`${regFile}.initialized`).isFile()) return null;
+      if (!Array.isArray(reg.profiles) || reg.profiles.length !== 1 || !sameRegistryPath(reg.profiles[0], profileDir)) return null;
+      if (!lstatSync(profileDir).isDirectory()) return null;
+      for (const name of ["daemon", "devices"]) {
+        const state = lstatSync(path.join(profileDir, name), { throwIfNoEntry: false });
+        if (state && !state.isDirectory()) return null;
+      }
+      // Even an unreadable sibling may own a running daemon. Fail closed on enumeration errors.
+      const siblings = readdirSync(path.dirname(profileDir), { withFileTypes: true });
+      if (siblings.some((entry) => !entry.isFile() && entry.name.toLowerCase().startsWith("nexbotclient-"))) return null;
+      return { reg, bytes };
+    } catch {
+      return null;
+    }
+  }
+
+  const before = readCandidate();
+  if (!before || (await confirm()) !== true) return false;
+  // No lock across a dialog. Recheck both the original bytes and the directory
+  // inventory under the same lock as registerInstallProfile before replacing anything.
+  const release = acquireRegistryLockSync(`${regFile}.lock`, 2_000);
+  try {
+    const current = readCandidate();
+    if (!current || !current.bytes.equals(before.bytes)) return false;
+    writeInstallRegistryAtomic(`${regFile}.${randomBytes(8).toString("hex")}.bak`, current.bytes);
+    delete current.reg.incomplete;
+    delete current.reg.incompleteReason;
+    current.reg.updatedAt = Date.now();
+    writeInstallRegistryAtomic(regFile, `${JSON.stringify(current.reg, null, 2)}\n`);
+    return true;
   } finally {
     release();
   }
@@ -1111,10 +1167,7 @@ export function verifyPackagedRuntimeBeforeImport({
         requiredFiles,
       });
       return {
-        runtimeDir: staged.stagedDir,
-        nodePath: path.join(staged.stagedDir, "node.exe"),
-        daemonScript: path.join(staged.stagedDir, "client-node", "desktop-daemon.js"),
-        winIpcHelper: path.join(staged.stagedDir, "win-helper", "nexbot-win-ipc.exe"),
+        ...windowsDaemonPaths(staged.stagedDir),
         rootDigest: staged.manifest.rootDigest,
         manifestSigned: anchor.signed === true,
       };
@@ -1150,6 +1203,51 @@ export function verifyPackagedRuntimeBeforeImport({
     rootDigest: null,
     manifestSigned: false,
   };
+}
+
+// Packaged launches, update candidates and rollback snapshots have the same executor layout.
+export function windowsDaemonPaths(runtimeDir) {
+  return {
+    runtimeDir,
+    nodePath: path.join(runtimeDir, "node.exe"),
+    daemonScript: path.join(runtimeDir, "client-node", "desktop-daemon.js"),
+    winIpcHelper: path.join(runtimeDir, "win-helper", "nexbot-win-ipc.exe"),
+  };
+}
+
+// Keep the daemon's identity, signature policy and working directory identical across restarts.
+export function spawnClientDaemon({
+  runtime, profileDir, profileName, endpoint, machineId, appVersion, guiExecutable,
+  uninstallerExecutable, fixtureMode, requireCodeSignature, spawnImpl = spawn,
+}, { autoRelaunch = false, cleanupOnly = false } = {}) {
+  const args = [
+    runtime.daemonScript,
+    `--profile-dir=${profileDir}`,
+    `--profile=${profileName}`,
+    ...(endpoint ? [`--ipc-endpoint=${endpoint}`] : []),
+    ...(runtime.winIpcHelper ? [`--win-ipc-helper=${runtime.winIpcHelper}`] : []),
+    ...(machineId ? [`--machine-id=${machineId}`] : []),
+    ...(appVersion ? [`--app-version=${appVersion}`] : []),
+    ...(guiExecutable ? [`--gui-exe=${guiExecutable}`] : []),
+    ...(uninstallerExecutable ? [`--uninstaller-exe=${uninstallerExecutable}`] : []),
+    ...(fixtureMode ? ["--fixture"] : []),
+    ...(cleanupOnly ? ["--cleanup-only"] : autoRelaunch ? ["--auto-relaunch"] : []),
+    ...(requireCodeSignature ? ["--require-signature"] : []),
+  ];
+  // Spawn with cwd strictly OUTSIDE `$INSTDIR` (use os.tmpdir()) so NSIS updates never hit directory locks (§4.1).
+  const child = spawnImpl(runtime.nodePath, args, {
+    cwd: os.tmpdir(),
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      ...(runtime.nodePath === process.execPath ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+      ...(fixtureMode ? { NEXBOT_FIXTURE: "1" } : {}),
+    },
+  });
+  child.unref?.();
+  return child;
 }
 
 /** Backwards-compatible alias delegating to the trusted main-bundle verifier (S2.25). */
@@ -1327,34 +1425,7 @@ export class ClientDaemonController {
   }
 
   spawnDaemonDetached({ autoRelaunch = this.autoRelaunch, cleanupOnly = false } = {}) {
-    const args = [
-      this.runtime.daemonScript,
-      `--profile-dir=${this.profileDir}`,
-      `--profile=${this.profileName}`,
-      `--ipc-endpoint=${this.endpoint}`,
-      ...(this.runtime.winIpcHelper ? [`--win-ipc-helper=${this.runtime.winIpcHelper}`] : []),
-      ...(this.machineId ? [`--machine-id=${this.machineId}`] : []),
-      ...(this.appVersion ? [`--app-version=${this.appVersion}`] : []),
-      ...(this.guiExecutable ? [`--gui-exe=${this.guiExecutable}`] : []),
-      ...(this.uninstallerExecutable ? [`--uninstaller-exe=${this.uninstallerExecutable}`] : []),
-      ...(this.fixtureMode ? ["--fixture"] : []),
-      ...(cleanupOnly ? ["--cleanup-only"] : autoRelaunch ? ["--auto-relaunch"] : []),
-      ...(this.requireCodeSignature ? ["--require-signature"] : []),
-    ];
-    // Spawn with cwd strictly OUTSIDE `$INSTDIR` (use os.tmpdir()) so NSIS updates never hit directory locks (§4.1).
-    const child = this.spawnImpl(this.runtime.nodePath, args, {
-      cwd: os.tmpdir(),
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      env: {
-        ...process.env,
-        ...(this.runtime.nodePath === process.execPath ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-        ...(this.fixtureMode ? { NEXBOT_FIXTURE: "1" } : {}),
-      },
-    });
-    child.unref?.();
-    return child;
+    return spawnClientDaemon(this, { autoRelaunch, cleanupOnly });
   }
 
   /**

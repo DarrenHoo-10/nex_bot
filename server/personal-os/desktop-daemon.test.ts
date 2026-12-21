@@ -73,6 +73,7 @@ import {
   probeSelfCodeSignature,
   promptWindowsQuitChoice,
   registerInstallProfile,
+  repairDefaultInstallProfile,
   resolveClientInstallEntry,
   resolveRequireCodeSignature,
   runUninstallStopHeadless,
@@ -3990,6 +3991,90 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     if (createdSym) {
       expect(badBindingLogout.failedRevokeReasons?.["ws-symlink"]).toBe("symlink_workspace_dir");
     }
+  });
+
+  function legacyDefaultInstall() {
+    const base = makeTempDir("nex-legacy-default-");
+    const installDir = path.join(base, "install");
+    const profileDir = path.join(base, "roaming", "NexBotClient");
+    const localAppData = path.join(base, "local");
+    const opts = { installDir, profileDir, localAppData };
+    mkdirSync(installDir);
+    // Legacy Windows clients persisted devices before the install registry existed.
+    mkdirSync(path.join(profileDir, "devices"), { recursive: true });
+    registerInstallProfile(opts);
+    const dir = path.join(localAppData, "NexBotClient", "install-profiles");
+    const file = path.join(dir, readdirSync(dir).find((entry) => entry.endsWith(".json"))!);
+    const list = () => listInstallProfilesStrict({ installDir, localAppData, fallbackProfileDir: profileDir });
+    return { opts, file, dir, list };
+  }
+
+  it("repairs only a confirmed default installation and preserves its original registry (S2.24)", async () => {
+    const { opts, file, dir, list } = legacyDefaultInstall();
+    const original = readFileSync(file);
+    expect(list()).toMatchObject({ ok: false, error: "registry_missing_on_used_install" });
+    expect(await repairDefaultInstallProfile({ ...opts, confirm: () => false })).toBe(false);
+    expect(readFileSync(file)).toEqual(original);
+    expect(await repairDefaultInstallProfile({ ...opts, confirm: async () => true })).toBe(true);
+    expect(list()).toEqual({ ok: true, profiles: [opts.profileDir] });
+    const backups = readdirSync(dir).filter((entry) => entry.endsWith(".bak"));
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(path.join(dir, backups[0]!))).toEqual(original);
+    registerInstallProfile(opts);
+    expect(list().ok).toBe(true);
+  });
+
+  it("does not repair ambiguous, corrupt or concurrently changed install records (S2.24)", async () => {
+    const { opts, file, dir, list } = legacyDefaultInstall();
+    const original = readFileSync(file, "utf8");
+    const reg = JSON.parse(original);
+    const custom = path.join(opts.localAppData, "custom");
+    const unexpected = () => { throw new Error("Unexpected confirmation"); };
+    for (const bytes of [
+      "{broken",
+      JSON.stringify({ ...reg, installDir: custom }),
+      JSON.stringify({ ...reg, incompleteReason: "unknown" }),
+      JSON.stringify({ ...reg, profiles: [] }),
+      JSON.stringify({ ...reg, profiles: [custom] }),
+      JSON.stringify({ ...reg, profiles: [opts.profileDir, custom] }),
+    ]) {
+      writeFileSync(file, bytes);
+      expect(await repairDefaultInstallProfile({ ...opts, confirm: unexpected })).toBe(false);
+      expect(readFileSync(file, "utf8")).toBe(bytes);
+    }
+    writeFileSync(file, original);
+    // Another GUI can register an unrelated --profile path while the dialog is open.
+    const confirm = () => {
+      registerInstallProfile({ ...opts, profileDir: custom });
+      return true;
+    };
+    expect(await repairDefaultInstallProfile({ ...opts, confirm })).toBe(false);
+    expect(list()).toMatchObject({ ok: false, profiles: [opts.profileDir, custom] });
+    expect(readdirSync(dir).some((entry) => entry.endsWith(".bak"))).toBe(false);
+  });
+
+  it("rechecks sibling profiles after confirmation even when the registry bytes did not change", async () => {
+    const { opts, file, list } = legacyDefaultInstall();
+    const original = readFileSync(file);
+    const confirm = () => {
+      mkdirSync(path.join(`${opts.profileDir}-work`, "daemon"), { recursive: true });
+      return true;
+    };
+    expect(await repairDefaultInstallProfile({ ...opts, confirm })).toBe(false);
+    expect(readFileSync(file)).toEqual(original);
+    expect(list().ok).toBe(false);
+  });
+
+  it("accepts Windows casing but never turns a mismatched install into a repairable record (S2.24)", async () => {
+    const { opts, file, list } = legacyDefaultInstall();
+    const original = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...original, installDir: opts.installDir.toUpperCase() }));
+    registerInstallProfile(opts);
+    expect(await repairDefaultInstallProfile({ ...opts, confirm: () => true })).toBe(true);
+    writeFileSync(file, JSON.stringify({ ...original, installDir: path.join(opts.installDir, "other") }));
+    registerInstallProfile(opts);
+    expect(await repairDefaultInstallProfile({ ...opts, confirm: () => true })).toBe(false);
+    expect(list().ok).toBe(false);
   });
 
   it("keeps >64 install profiles lossless, fails closed on corrupt registry / crashed active profile, and enforces production signature policy (S2.24 / S2.28)", async () => {
