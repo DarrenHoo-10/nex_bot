@@ -3894,13 +3894,13 @@ final class AuthTests: XCTestCase {
         // Invalid PIDs (`2147483648` overflow, `0`, `-1`, `1`) MUST fail closed specifically on PID validation in EVERY PID field (`S3.29` / `S3.41`)!
         for badPid in ["2147483648", "0", "-1", "1"] {
             XCTAssertThrowsError(try UpdateHandoffJournal.decodeStrict(from: makeRawJson(coordinatorPid: badPid, prevPid: nil, candPid: nil))) { err in
-                XCTAssertTrue(CoreError.wrap(err).message.contains("协调者进程号无效"), "Unexpected error for coordinatorPid=\(badPid): \(err)")
+                XCTAssertEqual(CoreError.wrap(err).message, "更新交接日志协调者进程号不是严格有效整数", "coordinatorPid=\(badPid)")
             }
             XCTAssertThrowsError(try UpdateHandoffJournal.decodeStrict(from: makeRawJson(coordinatorPid: nil, prevPid: badPid, candPid: nil))) { err in
-                XCTAssertTrue(CoreError.wrap(err).message.contains("旧后台进程号无效"), "Unexpected error for previousDaemonPid=\(badPid): \(err)")
+                XCTAssertEqual(CoreError.wrap(err).message, "更新交接日志配置字段 previousDaemonPid 不是严格有效整数进程号", "previousDaemonPid=\(badPid)")
             }
             XCTAssertThrowsError(try UpdateHandoffJournal.decodeStrict(from: makeRawJson(coordinatorPid: nil, prevPid: nil, candPid: badPid))) { err in
-                XCTAssertTrue(CoreError.wrap(err).message.contains("候选进程号无效"), "Unexpected error for candidateDaemonPid=\(badPid): \(err)")
+                XCTAssertEqual(CoreError.wrap(err).message, "更新交接日志配置字段 candidateDaemonPid 不是严格有效整数进程号", "candidateDaemonPid=\(badPid)")
             }
         }
         // Valid PIDs (`> 1` and `<= Int32.max`) decode cleanly with valid profile phase `"launching_candidate"`.
