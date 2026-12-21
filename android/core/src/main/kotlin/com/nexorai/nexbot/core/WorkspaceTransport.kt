@@ -147,6 +147,7 @@ class WorkspaceTransport(
         }
         val client = when (route) {
             "/api/cli-agents/uploads/complete" -> longHttp.newBuilder().callTimeout(210, TimeUnit.SECONDS).readTimeout(210, TimeUnit.SECONDS).build()
+            "/api/cli-agents/harnesses/install",
             "/api/cli-agents/harnesses/upgrade" -> longHttp.newBuilder().callTimeout(325, TimeUnit.SECONDS).readTimeout(325, TimeUnit.SECONDS).build()
             "/api/cli-agents/send", "/api/cli-agents/sessions/switch-account" -> longHttp.newBuilder().callTimeout(180, TimeUnit.SECONDS).readTimeout(180, TimeUnit.SECONDS).build()
             else -> if (usesLongTimeout(route, query.ifEmpty { null }, method)) longHttp else http
@@ -351,6 +352,7 @@ class WorkspaceTransport(
         private val ossObject = Regex("""https://[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com/nexbot/attachments/v1/[a-f0-9]{64}/[a-f0-9-]+\.enc""")
         private val longCliRoutes = setOf(
             "/api/cli-agents/uploads/complete",
+            "/api/cli-agents/harnesses/install",
             "/api/cli-agents/harnesses/upgrade",
             "/api/cli-agents/sessions/switch-account",
             "/api/cli-agents/sessions/delete",

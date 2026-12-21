@@ -15,6 +15,7 @@ import {
   parseCliAccountView,
   parseCliAccountViews,
   parseCliAuthFlowView,
+  parseCliHarnessStatus,
   parseCliHarnessStatuses,
   parseCliHarnessUpgradeResult,
   parseCliKey,
@@ -556,7 +557,16 @@ export async function probeAccounts(deviceId: string, id?: string, includeQuota 
 
 export async function fetchHarnessStatus(deviceId: string, refresh = false): Promise<CliHarnessStatus[]> {
   const data = await call<{ harnesses?: unknown }>("/harnesses/status", { deviceId, ...(refresh ? { refresh: true } : {}) });
+  if (refresh) forgetModels(deviceId);
   return parseCliHarnessStatuses(data.harnesses) ?? [];
+}
+
+export async function installHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessStatus> {
+  const data = await call<unknown>("/harnesses/install", { deviceId, engine });
+  const harness = parseCliHarnessStatus(data);
+  if (!harness?.installed || harness.engine !== engine) throw new CliApiError("安装结果格式不对");
+  forgetModels(deviceId);
+  return harness;
 }
 
 export async function upgradeHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessUpgradeResult> {

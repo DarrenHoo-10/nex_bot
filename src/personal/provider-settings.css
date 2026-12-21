@@ -14,10 +14,10 @@
 .provider-heading h3 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; }
 .provider-switch { position: relative; display: inline-flex; flex: none; cursor: pointer; }
 .provider-switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
-.provider-switch span { position: relative; pointer-events: none; width: 38px; height: 22px; border-radius: 999px; background: var(--input, #d5dce5); transition: background .15s; }
-.provider-switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(15, 23, 42, .25); transition: transform .15s; }
-.provider-switch input:checked + span { background: var(--foreground, #202b3c); }
-.provider-switch input:checked + span::after { transform: translateX(16px); }
+.provider-switch span { position: relative; pointer-events: none; width: 38px; height: 22px; border-radius: 999px; background: var(--switch-track, #d5dce5); transition: background-color .15s; }
+.provider-switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(15, 23, 42, .25); transition: transform .15s, background-color .15s; }
+.provider-switch input:checked + span { background: var(--primary, #202b3c); }
+.provider-switch input:checked + span::after { background: var(--primary-foreground, #fff); transform: translateX(16px); }
 .provider-switch input:disabled + span { opacity: .55; }
 .provider-switch input:focus-visible + span { outline: 2px solid var(--identity-accent, #3569e8); outline-offset: 2px; }
 .provider-switch.small span { width: 32px; height: 18px; }
@@ -36,7 +36,6 @@
 .provider-models-heading h4 { margin: 0; font-size: 14px; }
 .provider-models-actions { display: flex; gap: 6px; }
 .rk-workspace .provider-models-actions button, .rk-workspace .provider-model-add button, .rk-workspace .provider-model-editor-actions button { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 6px 11px; border: 1px solid var(--input, #dfe6ee); border-radius: 9px; background: var(--card, #fff); font-size: 12.5px; cursor: pointer; }
-.rk-workspace .provider-model-editor-actions button.primary { background: #3569e8; border-color: #3569e8; color: #fff; }
 .provider-model-add { display: flex; gap: 6px; margin-bottom: 10px; }
 .rk-workspace .provider-model-add input { flex: 1; min-width: 0; height: 34px; padding: 6px 10px; border: 1px solid var(--input, #dfe6ee); border-radius: 9px; }
 .provider-models-bar { display: flex; align-items: center; gap: 10px; padding: 6px 2px; font-size: 11.5px; color: var(--muted-foreground, #647287); }

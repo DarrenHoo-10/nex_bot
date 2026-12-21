@@ -2814,9 +2814,13 @@ describe("new session", () => {
     const online = choices.find((choice) => choice.textContent?.includes(notReady.name))!;
     const disconnected = choices.find((choice) => choice.textContent?.includes(offline.name))!;
     expect(online.disabled).toBe(false);
+    expect(online.dataset.offline).toBeUndefined();
     expect(online.textContent).toBe(notReady.name);
-    expect(disconnected.disabled).toBe(true);
+    expect(disconnected.disabled).toBe(false);
+    expect(disconnected.dataset.offline).toBe("true");
     expect(disconnected.textContent).toContain("离线");
+    await click(disconnected);
+    expect(page.querySelector(".na-new-path")?.textContent).toBe("电脑离线");
     await click(online);
     expect(page.querySelector(".na-new-path")?.textContent).toBe("终端组件不可用");
   });

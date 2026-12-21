@@ -427,6 +427,7 @@ export class CliAgentHub {
   private readonly requestListeners = new Set<(message: ServerMessage) => void>();
   private readonly turnListeners = new Set<(event: CliTurnEvent) => void>();
   private readonly transcriptListeners = new Set<(key: string) => void>();
+  private readonly transcriptItemsListeners = new Set<(key: string, items: readonly CliItem[]) => void>();
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
@@ -1659,6 +1660,7 @@ export class CliAgentHub {
       }
     });
     if (epoch > prevEpoch) this.itemEpochs.set(key, epoch);
+    if (items.length > 0) this.emitTranscriptItems(key, items);
     if (!message.continues) this.emitTranscriptChange(key);
     this.notify(key, {
       type: "items",
@@ -2374,9 +2376,21 @@ export class CliAgentHub {
     return () => { this.transcriptListeners.delete(listener); };
   }
 
+  /** Fires when a batch of transcript items arrives for a session (after caching). */
+  onTranscriptItems(listener: (key: string, items: readonly CliItem[]) => void): () => void {
+    this.transcriptItemsListeners.add(listener);
+    return () => { this.transcriptItemsListeners.delete(listener); };
+  }
+
   private emitTranscriptChange(key: string) {
     for (const listener of [...this.transcriptListeners]) {
       try { listener(key); } catch { /* a broken listener must not stop the others */ }
+    }
+  }
+
+  private emitTranscriptItems(key: string, items: readonly CliItem[]) {
+    for (const listener of [...this.transcriptItemsListeners]) {
+      try { listener(key, items); } catch { /* a broken listener must not stop the others */ }
     }
   }
 
@@ -2969,12 +2983,16 @@ export class CliAgentHub {
     if (!this.caps.has(deviceId)) throw new CliOpError("device_offline");
     this.requireFeature(deviceId, "probe");
     const { capability } = await this.op(actor, deviceId, null, "probe", {});
-    if (!this.caps.has(deviceId)) return null;
+    this.updateCapability(deviceId, capability);
+    return this.caps.has(deviceId) ? this.listDevices().find((device) => device.id === deviceId) ?? null : null;
+  }
+
+  private updateCapability(deviceId: string, capability: CliAgentsCapability): void {
+    if (!this.caps.has(deviceId)) return;
     this.caps.set(deviceId, capability);
     this.lastCaps.set(deviceId, capability);
     this.emitDeviceDelta(deviceId);
     this.refreshSummary();
-    return this.listDevices().find((device) => device.id === deviceId) ?? null;
   }
 
   async branches(actor: string, deviceId: string, cwd: string): Promise<CliGitBranches> {
@@ -3093,7 +3111,19 @@ export class CliAgentHub {
 
   async harnessStatus(actor: string, deviceId: string, refresh?: boolean): Promise<CliOpResult["harness_status"]> {
     this.requireFeature(deviceId, "harnesses");
-    return this.op(actor, deviceId, null, "harness_status", refresh ? { refresh: true } : {});
+    const { harnesses, capability } = await this.op(actor, deviceId, null, "harness_status", refresh ? { refresh: true } : {});
+    if (refresh && capability) this.updateCapability(deviceId, capability);
+    return { harnesses };
+  }
+
+  async installHarness(actor: string, deviceId: string, engine: CliEngine) {
+    this.requireFeature(deviceId, "harnessInstall");
+    const { harness, capability } = await this.op(actor, deviceId, null, "harness_install", { engine });
+    if (harness.engine !== engine || !harness.installed || !capability.engines.includes(engine)) {
+      throw new CliOpError("cli_missing", "未检测到所选工具，请刷新后重试");
+    }
+    this.updateCapability(deviceId, capability);
+    return harness;
   }
 
   async upgradeHarness(actor: string, deviceId: string, engine: CliEngine): Promise<CliOpResult["harness_upgrade"]> {

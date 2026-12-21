@@ -1057,6 +1057,61 @@ describe("time view", () => {
     expect(container.querySelector(`[data-session-key="${oldest.key}"]`)).not.toBeNull();
   });
 
+  it("does not auto-scroll or expand past page 1 for a persisted selection on phone viewports", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    vi.stubGlobal("IntersectionObserver", undefined);
+    try {
+      const rows: Row[] = [];
+      for (let i = 0; i < 65; i++) {
+        rows.push(session({ nativeId: `m${i}`, title: `手机会话 ${i}`, cwd: String.raw`D:\work\alpha`, createdAt: recent(100 - i), lastActivityAt: recent(100 - i) }));
+      }
+      const oldest = rows[0]!;
+      await mount(rows, { selectedKey: oldest.key });
+      expect(titles()).toHaveLength(60);
+      expect(container.querySelector(`[data-session-key="${oldest.key}"]`)).toBeNull();
+      expect(scroll).not.toHaveBeenCalled();
+
+      // Switching between 最近 and 目录 or changing selection on narrow viewports still never yanks scroll.
+      const modeButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".na-mode-seg button")];
+      await click(modeButtons()[1]);
+      await click(modeButtons()[0]);
+      await mount(rows, { selectedKey: rows[1]!.key });
+      expect(titles()).toHaveLength(60);
+      expect(scroll).not.toHaveBeenCalled();
+    } finally {
+      scroll.mockRestore();
+      match.mockRestore();
+    }
+  });
+
+  it("does not auto-scroll on initial desktop mount with a persisted selection, but scrolls when selection changes afterward", async () => {
+    localStorage.setItem("nexagent.timeSort", "1");
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    vi.stubGlobal("IntersectionObserver", undefined);
+    try {
+      const rows: Row[] = [];
+      for (let i = 0; i < 65; i++) {
+        rows.push(session({ nativeId: `d${i}`, title: `桌面会话 ${i}`, cwd: String.raw`D:\work\alpha`, createdAt: recent(100 - i), lastActivityAt: recent(100 - i) }));
+      }
+      const oldest = rows[0]!;
+      const secondOldest = rows[1]!;
+
+      // Initial mount with a persisted selection must not scroll the sidebar away from the top.
+      await mount(rows, { selectedKey: oldest.key });
+      expect(scroll).not.toHaveBeenCalled();
+
+      // A subsequent external selection change (e.g. keyboard stepping) scrolls the target into view once.
+      await mount(rows, { selectedKey: secondOldest.key });
+      expect(scroll).toHaveBeenCalledTimes(1);
+      expect(scroll.mock.contexts[0]).toBe(container.querySelector(`[data-session-key="${secondOldest.key}"]`));
+    } finally {
+      scroll.mockRestore();
+    }
+  });
+
   it("strips volatile live team stats in pane projection while preserving alerts, permissions, and empty-worker active runs", () => {
     const baseRun: CliTeamRunView = {
       id: "run-1",

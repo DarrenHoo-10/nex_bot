@@ -3183,6 +3183,7 @@ struct AgentSessionList: View {
         let history: Bool
         let depth: Int
         let selected: Bool
+        let hasChildren: Bool
         private struct SnapshotItemStamp {
             let id: String
             let kind: CliItemKind
@@ -3359,19 +3360,28 @@ struct AgentSessionList: View {
                                 .lineLimit(1).minimumScaleFactor(0.85)
                         }
                     }
+                    let showStatus = tone != .idle || status.marked || (line == nil && metadata.isEmpty)
+                    let showMeta = !metadata.isEmpty
                     top {
-                        if tone != .idle || status.marked || (line == nil && metadata.isEmpty) {
+                        if showStatus {
                             Text(status.text).font(.footnote.weight(.medium)).foregroundStyle(status.color)
                                 .lineLimit(large ? 2 : 1).layoutPriority(1)
                         }
-                        if !metadata.isEmpty {
+                        if showStatus && showMeta && !large {
+                            Text("·").font(.footnote).foregroundStyle(Theme.muted)
+                        }
+                        if showMeta {
                             Text(metadata).font(.footnote).foregroundStyle(Theme.muted)
                                 .lineLimit(large ? 2 : 1)
                         } else if inline, let line {
                             previewLine(line)
                         }
                     }
-                    if !inline, let line, !child || tone == .waiting || snippet != nil || large { previewLine(line) }
+                    .padding(.trailing, hasChildren && (inline || line == nil) ? 48 : 0)
+                    if !inline, let line, !child || tone == .waiting || snippet != nil || large {
+                        previewLine(line)
+                            .padding(.trailing, hasChildren ? 48 : 0)
+                    }
                 }
             }
             .multilineTextAlignment(.leading)
@@ -3586,39 +3596,41 @@ struct AgentSessionList: View {
         let lines = PhoneBranchLines(depth: depth, guides: guides, gap: byTime ? WorkspaceDirectory.gap : 2,
                                      highlight: highlight, compact: typeSize.isAccessibilitySize)
         let indent = lines.indent(depth)
-        let styled = HStack(spacing: 6) {
-            Button {
-                draggingSession = nil
-                sessionDropTarget = nil
-                onSelect(session.key)
-            } label: {
-                PhoneSessionLabel(
-                    model: model, session: session, title: title, status: status, workerName: workerName, tone: effectiveTone,
-                    metadata: metadata, snippet: query.isEmpty ? nil : snippet, asked: asked,
-                    history: historyStyle, depth: depth, selected: isSelected
-                )
-                .id(PhoneSessionLabel.Identity(owner: ObjectIdentifier(model), key: session.key,
-                                               account: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId))
-            }
-            .chatPress(.row)
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
+        let styled = Button {
+            draggingSession = nil
+            sessionDropTarget = nil
+            onSelect(session.key)
+        } label: {
+            PhoneSessionLabel(
+                model: model, session: session, title: title, status: status, workerName: workerName, tone: effectiveTone,
+                metadata: metadata, snippet: query.isEmpty ? nil : snippet, asked: asked,
+                history: historyStyle, depth: depth, selected: isSelected, hasChildren: hasChildren
+            )
+            .id(PhoneSessionLabel.Identity(owner: ObjectIdentifier(model), key: session.key,
+                                           account: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId))
+        }
+        .chatPress(.row)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .padding(.trailing, 12)
+        .padding(.leading, indent)
+        .overlay(alignment: .bottomTrailing) {
             if hasChildren {
                 Button { toggleNode(branchNodeId) } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Text("\(childCount)").monospacedDigit()
                         Image(systemName: folded ? "chevron.right" : "chevron.down").font(.caption2.bold())
                     }
-                    .font(.footnote.weight(.semibold)).foregroundStyle(Theme.ink)
-                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .font(.caption.weight(.semibold)).foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Theme.ink.opacity(0.055), in: Capsule())
-                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    .padding(.trailing, 12).padding(.bottom, 8)
+                    .frame(minWidth: 44, minHeight: 36, alignment: .bottomTrailing)
+                    .contentShape(Rectangle())
                 }
                 .chatPress(.icon).disabled(autoOpen)
                 .accessibilityLabel(autoOpen ? "\(childCount) 个子会话已展开" : folded ? "展开 \(childCount) 个子会话" : "收起 \(childCount) 个子会话")
             }
         }
-        .padding(.trailing, hasChildren ? 6 : 12)
-        .padding(.leading, indent)
         .background {
             if hasChildren || depth > 0 {
                 let start: CGFloat = depth == 0 ? 16 : 0
@@ -3833,14 +3845,14 @@ struct AgentSessionList: View {
                     }
                     .font(Theme.font(11.5, weight: .semibold))
                     .foregroundStyle(waiting ? Theme.nexAgentWarn : Theme.nexAgentInk)
-                    .padding(.horizontal, 6).padding(.vertical, 2.5)
+                    .padding(.horizontal, 6).padding(.vertical, 1.5)
                     .background(
                         waiting
                             ? Theme.nexAgentWarn.opacity(pillHovered ? 0.20 : 0.13)
                             : Theme.nexAgentInk.opacity(pillHovered ? 0.12 : 0.065),
                         in: Capsule()
                     )
-                    .frame(minWidth: 30, minHeight: 24)
+                    .frame(minWidth: 28, minHeight: 18)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -3857,7 +3869,8 @@ struct AgentSessionList: View {
             detail: String?,
             timeText: String,
             status: MacStatusInfo?,
-            childFallbackStatus: String
+            childFallbackStatus: String,
+            hasChildWaiting: Bool
         ) -> some View {
             if isWorker {
                 VStack(alignment: .leading, spacing: 2) {
@@ -3866,27 +3879,37 @@ struct AgentSessionList: View {
                         .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     HStack(spacing: 5) {
-                        if let status {
-                            statusView(status)
-                        } else if !childFallbackStatus.isEmpty {
-                            Text(childFallbackStatus)
-                                .font(Theme.font(11.5, weight: .medium))
+                        HStack(spacing: 5) {
+                            if let status {
+                                statusView(status)
+                            } else if !childFallbackStatus.isEmpty {
+                                Text(childFallbackStatus)
+                                    .font(Theme.font(11.5, weight: .medium))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            Text("\(agentName(session.engine))\(role.isEmpty || role == "协作" ? "" : " · \(role)")")
+                                .font(Theme.font(11.5))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .lineLimit(1)
-                                .fixedSize()
+                            if let accountName {
+                                Text(accountName)
+                                    .font(Theme.font(10.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    .lineLimit(1)
+                            }
                         }
-                        Text("\(agentName(session.engine))\(role.isEmpty || role == "协作" ? "" : " · \(role)")")
-                            .font(Theme.font(11.5))
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            .lineLimit(1)
-                        if let accountName {
-                            Text(accountName)
-                                .font(Theme.font(10.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        if hasChildren {
+                            expandPill(waiting: hasChildWaiting)
                         }
                     }
                     if let detail, waiting || isError {
@@ -3894,6 +3917,8 @@ struct AgentSessionList: View {
                             .font(Theme.font(11.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(2)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
                 .multilineTextAlignment(.leading)
@@ -3921,18 +3946,33 @@ struct AgentSessionList: View {
                                 .lineLimit(1)
                                 .fixedSize()
                         }
-                        if subline == nil {
-                            statusView(status)
-                        }
                     }
-                    if let subline {
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    if subline != nil || status != nil || hasChildren {
                         HStack(spacing: 6) {
-                            Text(subline)
-                                .font(Theme.font(isRoot ? 12 : 11.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            statusView(status)
+                            HStack(spacing: 6) {
+                                if let status {
+                                    statusView(status)
+                                    if subline != nil && !status.dotOnly {
+                                        Text("·")
+                                            .font(Theme.font(isRoot ? 12 : 11.5))
+                                            .foregroundStyle(Theme.nexAgentMuted)
+                                    }
+                                }
+                                if let subline {
+                                    Text(subline)
+                                        .font(Theme.font(isRoot ? 12 : 11.5))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            if hasChildren {
+                                expandPill(waiting: hasChildWaiting)
+                            }
                         }
                     }
                 }
@@ -4000,16 +4040,11 @@ struct AgentSessionList: View {
                             detail: detail,
                             timeText: timeText,
                             status: status,
-                            childFallbackStatus: childFallbackStatus
+                            childFallbackStatus: childFallbackStatus,
+                            hasChildWaiting: hasChildWaiting
                         )
                         .padding(.vertical, 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-
-                        if hasChildren {
-                            expandPill(waiting: hasChildWaiting)
-                        }
                     }
                     if let snippet, !snippet.isEmpty {
                         Text(snippet)
