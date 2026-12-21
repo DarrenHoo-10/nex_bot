@@ -22,6 +22,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { CoreStore } from "./store.ts";
+import { matchesMacHandoffProbe } from "./mac-handoff-probe.ts";
 import { DeviceGateway } from "./devices.ts";
 import {
   DaemonLockError,
@@ -796,6 +797,91 @@ describe("Stage 2: Running revocation monitor, Daemon token authority & 4-tier I
     expect(isSessionVersionNewerOrEqual({ loginGeneration: 1, tokenVersion: 2 }, { loginGeneration: 1, tokenVersion: 1 })).toBe(true);
     expect(isSessionVersionNewerOrEqual({ loginGeneration: 1, tokenVersion: 1 }, { loginGeneration: 1, tokenVersion: 2 })).toBe(false);
     expect(isSessionVersionNewerOrEqual({ loginGeneration: 2, tokenVersion: 1 }, { loginGeneration: 1, tokenVersion: 9 })).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")("accepts only the 0.2.99 swapped parent for read-only candidate readiness", async () => {
+    const root = makeTempDir("nb-mac-");
+    const handoffId = "c1000000-0000-4000-8000-000000000001";
+    const installDir = path.join(root, "NexBot.app");
+    const previousVersionPath = path.join(root, `.NexBot-update-${handoffId}.app`);
+    const installedGui = path.join(installDir, "Contents/MacOS/NexBot");
+    const candidate = {
+      profileDir: path.join(root, "default"),
+      appVersion: "0.2.101",
+      nodePath: path.join(installDir, "Contents/Resources/Executor/node"),
+      pid: 50068,
+      createTime: "Mon Dec 21 14:51:50 2026",
+      parentPid: 21388,
+      parentCreateTime: "Mon Dec 21 09:45:15 2026",
+    };
+    const peer: PeerIdentity = {
+      pid: candidate.parentPid, uid: process.getuid!(), signed: true, teamId: "TEAM",
+      bundleId: "cn.nexorai.nexbot.mac", executablePath: path.join(previousVersionPath, "Contents/MacOS/NexBot"),
+    };
+    // The released GUI can send just the original install path for both roles.
+    const policy: PeerAuthPolicy = {
+      platform: "darwin", expectedUid: peer.uid, requireCodeSignature: true, expectedMacTeamId: "TEAM",
+      allowedMacBundleIds: [peer.bundleId!], allowedGuiExecutables: [installedGui], allowedUpdaterExecutables: [installedGui],
+      verifyMacHandoffProbe: (p) => matchesMacHandoffProbe(p, candidate),
+    };
+    const profile = {
+      profileDir: candidate.profileDir, phase: "launching_candidate", wasActiveBeforeHandoff: true,
+      candidateDaemonLaunchPending: false, candidateDaemonPid: candidate.pid, candidateDaemonCreateTime: candidate.createTime,
+    };
+    const journal = {
+      version: 1, kind: "update_handoff", handoffId, phase: "verifying_candidates", stopIntent: false,
+      installDir, previousVersionPath, authorizedCandidatePath: installDir, targetVersion: candidate.appVersion,
+      coordinatorPid: peer.pid, coordinatorCreateTime: candidate.parentCreateTime, profiles: [profile],
+    };
+    const journalPath = path.join(root, "handoff", "handoff-journal.json");
+    mkdirSync(path.dirname(journalPath), { mode: 0o700 });
+    const publish = (patch: Record<string, unknown>) =>
+      writeFileSync(journalPath, JSON.stringify({ ...journal, ...patch }), { mode: 0o600 });
+    expect(authorizePeer(peer, policy).allowed).toBe(false);
+    for (const patch of [
+      { phase: "rolled_back" }, { kind: "headless_boot_reservation" }, { handoffId: "../other" },
+      { coordinatorPid: 400 }, { coordinatorCreateTime: candidate.createTime }, { targetVersion: "0.2.99" },
+      { previousVersionPath: installDir }, { installDir: "/other.app" }, { authorizedCandidatePath: previousVersionPath },
+      ...[
+        { candidateDaemonLaunchPending: true }, { candidateDaemonPid: 400 }, { candidateDaemonCreateTime: "stale" },
+        { phase: "stop_preempted" }, { profileDir: path.join(root, "other") },
+      ].map((change) => ({ profiles: [{ ...profile, ...change }] })),
+    ]) {
+      publish(patch);
+      expect(authorizePeer(peer, policy).allowed).toBe(false);
+    }
+    publish({});
+    for (const patch of [
+      { uid: peer.uid! + 1 }, { pid: 400 }, { signed: false }, { teamId: "OTHER" }, { bundleId: "other" },
+      { executablePath: path.join(root, ".NexBot-update-other.app/Contents/MacOS/NexBot") },
+    ]) {
+      expect(authorizePeer({ ...peer, ...patch }, policy).allowed).toBe(false);
+    }
+    expect(authorizePeer(peer, policy)).toMatchObject({ tier: "update_coordinator", probeOnly: true });
+    expect(authorizePeer({ ...peer, executablePath: installedGui }, policy).tier).toBe("gui_trusted");
+
+    const endpoint = makeTestIpcEndpoint(root, "p");
+    const server = new DaemonIpcServer({
+      endpoint, policy, inspectSocketPeer: () => peer,
+      onRequest: (_conn, op) => op === "ping" ? { ok: true } : { localReady: true },
+    });
+    cleanups.push(() => server.close());
+    await server.start();
+    const client = new DaemonIpcClient({ endpoint, platform: "darwin", narrowRole: "update_coordinator" });
+    cleanups.push(() => client.close());
+    await client.connect();
+    await expect(client.call("ping")).resolves.toEqual({ ok: true });
+    await expect(client.call("handoff_status")).resolves.toEqual({ localReady: true });
+    for (const op of ["get_session_snapshot", "enter_draining", "cancel_draining", "prepare_handoff"] as const) {
+      await expect(client.call(op)).rejects.toThrow(/not authorized/i);
+    }
+    await expect(client.call("narrow_role", { role: "gui_trusted" })).rejects.toThrow(/cannot narrow/i);
+    publish({ phase: "committed" });
+    await expect(client.call("handoff_status")).rejects.toThrow(/not authorized/i);
+    publish({});
+    renameSync(journalPath, journalPath + ".old");
+    symlinkSync(journalPath + ".old", journalPath);
+    expect(authorizePeer(peer, policy).allowed).toBe(false);
   });
 
   it("enforces 4-tier OS peer authorization, downward-only role narrowing, and <=100-byte Unix socket safety (R11)", async () => {

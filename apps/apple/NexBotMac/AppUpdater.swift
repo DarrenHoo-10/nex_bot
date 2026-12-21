@@ -1475,6 +1475,8 @@ final class AppUpdater {
                     let readyDeadline = Date().addingTimeInterval(30)
                     var ready = false
                     var preempted = false
+                    // Keep only a stage code in the rollback journal, never raw IPC payloads.
+                    var waitingFor = "runtime_lock"
                     while Date() < readyDeadline {
                         // S3.23: Strict ledger check (ZERO `try?`!) during candidate readiness wait!
                         do {
@@ -1495,6 +1497,7 @@ final class AppUpdater {
                             try await executeRollback(failureReason: "candidate_crashed", failureMessage: "新版后台启动异常，已回退旧版本")
                         }
                         // S3.25: Require STRICT `(ownerPid, ownerCreateTime)` identity match before probing candidate health!
+                        waitingFor = "runtime_lock"
                         if let lockInfo = try? LocalDeviceController.inspectRuntimeLockRecord(profileDir: dir),
                            UpdateHandoffLiveGate.matchesRecordedIdentity(
                                lock: RecoveryLockInspection(active: lockInfo.active, ownerPid: lockInfo.ownerPid, ownerCreateTime: lockInfo.ownerCreateTime),
@@ -1502,8 +1505,15 @@ final class AppUpdater {
                                createTime: launched.processCreateTime
                            )
                         {
-                            if let probe = try? await LocalDeviceController.shared.connectCoordinatorIpc(profileDir: dir, appBundleURL: target) {
+                            waitingFor = "coordinator_ipc"
+                            if let probe = try? await LocalDeviceController.shared.connectCoordinatorIpc(
+                                profileDir: dir,
+                                appBundleURL: target,
+                                expectedPeerPid: launched.pid,
+                                expectedPeerCreateTime: launched.processCreateTime
+                            ) {
                                 defer { probe.close() }
+                                waitingFor = "health_reply"
                                 // S3.94 / S3.99: Use shared production IPC health mapper and explicitly reject `health.isDraining == true`!
                                 if let health = await UpdateHandoffLiveGate.probeDaemonHealthOverIpc(
                                     fetchPing: { try await probe.ping() },
@@ -1519,8 +1529,10 @@ final class AppUpdater {
                                         journalStore.persistTerminalBestEffort(phase: "verifying_candidates", error: localErr)
                                         try await executeRollback(failureReason: "candidate_local_error", failureMessage: "新版后台本地初始化失败，已回退旧版本")
                                     }
+                                    waitingFor = "local_ready"
                                     if health.localReady && health.runtimeLockHeld && health.dbReady && !health.isDraining {
                                         if health.hasLiveHerdrTerminals && !health.endpointsReclaimed {
+                                            waitingFor = "endpoints"
                                             if health.endpointReclaimFailedDefinitively {
                                                 journalStore.journal.profiles[idx].phase = "failed"
                                                 journalStore.journal.profiles[idx].error = "候选后台未能回收原有固定端点"
@@ -1564,7 +1576,7 @@ final class AppUpdater {
                         journalStore.journal.profiles[idx].phase = "failed"
                         journalStore.journal.profiles[idx].error = "新版后台未在 30 秒内完成本地就绪"
                         journalStore.persistTerminalBestEffort(phase: "verifying_candidates", error: journalStore.journal.profiles[idx].error)
-                        try await executeRollback(failureReason: "candidate_ready_timeout", failureMessage: "新版后台启动超时，已回退旧版本")
+                        try await executeRollback(failureReason: "candidate_ready_timeout, stage=\(waitingFor)", failureMessage: "新版后台启动超时，已回退旧版本")
                     }
                 }
 
