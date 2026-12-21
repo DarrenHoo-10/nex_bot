@@ -754,6 +754,7 @@ struct AgentNewSessionPage: View {
                     card: card,
                     surface: .nexAgent,
                     onShowInInput: { expandPastedCardToInput(card) },
+                    onRemove: { removePastedCard(card) },
                     onClose: { previewingPastedCard = nil }
                 )
                 .frame(width: 360)
@@ -2691,25 +2692,19 @@ struct AgentMacModelPopover: View {
             }
 
             if pickingAccount && showAccountSwitcher {
-                let accountStack = VStack(alignment: .leading, spacing: 2) {
-                    ForEach(accounts) { acc in
-                        CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
-                            pickingAccount = false
-                            onDismiss()
-                            onSwitchAccount?(acc)
+                PopoverAdaptiveScroll(maxHeight: 280) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(accounts) { acc in
+                            CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
+                                pickingAccount = false
+                                onDismiss()
+                                onSwitchAccount?(acc)
+                            }
                         }
                     }
+                    .padding(.horizontal, 2)
+                    .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
                 }
-                .padding(.horizontal, 2)
-                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-                ViewThatFits(in: .vertical) {
-                    accountStack.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { accountStack }
-                        .scrollBounceBehavior(.basedOnSize)
-                        .frame(height: 280)
-                }
-                .frame(maxHeight: 280)
 
                 if let onManageAccounts {
                     Divider()
@@ -3306,16 +3301,11 @@ struct AgentComposerModelOptions: View {
     }
 
     @ViewBuilder private func adaptiveList<Content: View>(_ content: Content) -> some View {
-        let eagerStack = VStack(alignment: .leading, spacing: 2) { content }
-            .padding(.horizontal, 6)
         if isPopover {
-            ViewThatFits(in: .vertical) {
-                eagerStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { eagerStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 320)
+            PopoverAdaptiveScroll(maxHeight: 320) {
+                VStack(alignment: .leading, spacing: 2) { content }
+                    .padding(.horizontal, 6)
             }
-            .frame(maxHeight: 320)
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) { content }

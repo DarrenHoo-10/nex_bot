@@ -1,8 +1,8 @@
 import { userErrorText } from "../../lib/http-errors";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ComponentProps } from "react";
-import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
-import { parseSentAnnotations, splitCliPastes, stripLeadingMemoryContext, unwrapPastedContent } from "../../../shared/cli-agents";
+import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, RotateCcw, Trash2, X, type LucideIcon } from "lucide-react";
+import { CLI_ERROR_TEXT, isCliErrorCode, parseSentAnnotations, splitCliPastes, stripLeadingMemoryContext, unwrapPastedContent } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { extractRestoredAttachments, type RestoredAttachment } from "./composer-additions";
 import { UserMessageContent } from "./UserMessageContent";
@@ -12,8 +12,10 @@ import "./QueuedMessage.css";
 export interface QueuedMessageProps {
   entry: CliQueueEntry;
   engine: string;
+  online?: boolean;
   steerLabel?: string;
   onSteer?(id: string, version: number): Promise<unknown>;
+  onRetry?(id: string, version: number, text: string): Promise<unknown>;
   onEdit?(id: string, version: number, text: string): Promise<unknown>;
   onWithdraw?(id: string, version: number): Promise<unknown>;
   onOpenInSide?(entry: CliQueueEntry): Promise<unknown>;
@@ -31,6 +33,7 @@ export interface QueueTrayProps {
   onDismissError?(): void;
   onResume?(): Promise<unknown>;
   onSteer?(id: string, version: number): Promise<unknown>;
+  onRetry?(id: string, version: number, text: string): Promise<unknown>;
   onEdit?(id: string, version: number, text: string): Promise<unknown>;
   onWithdraw?(id: string, version: number): Promise<unknown>;
   onOpenInSide?(entry: CliQueueEntry): Promise<unknown>;
@@ -111,6 +114,7 @@ export function QueueTray({
   onDismissError,
   onResume,
   onSteer,
+  onRetry,
   onEdit,
   onWithdraw,
   onOpenInSide,
@@ -137,8 +141,10 @@ export function QueueTray({
               key={entry.clientMessageId ?? entry.id}
               entry={entry}
               engine={engine}
+              online={online}
               steerLabel={steerLabel}
               onSteer={onSteer}
+              onRetry={onRetry}
               onEdit={onEdit}
               onWithdraw={onWithdraw}
               onOpenInSide={onOpenInSide}
@@ -168,8 +174,10 @@ function composeDraftText(draft: QueueDraft): string {
 function QueueTrayRow({
   entry,
   engine,
+  online = true,
   steerLabel,
   onSteer,
+  onRetry,
   onEdit,
   onWithdraw,
   onOpenInSide,
@@ -204,12 +212,17 @@ function QueueTrayRow({
   const withdrawable = mutable || (entry.version > 0 && conflictVersion !== entry.version && entry.status === "uncertain");
   const stale = !busy && draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
-  const statusDetail = entry.status === "failed" && entry.errorCode === "read_only" && (engine === "codex" || entry.errorMessage)
-    ? userErrorText(entry.errorMessage, engine === "codex" ? "Codex 未就绪，请检查终端" : statusLabel)
+  const standardError = isCliErrorCode(entry.errorCode) ? CLI_ERROR_TEXT[entry.errorCode] : undefined;
+  const statusDetail = entry.status === "failed"
+    ? (engine === "codex" && entry.errorCode === "read_only"
+      ? userErrorText(entry.errorMessage, "Codex 未就绪，请检查终端")
+      : entry.errorMessage
+        ? userErrorText(entry.errorMessage, standardError ?? "发送失败")
+        : standardError)
     : undefined;
   const terminal = entry.status === "sent" || entry.status === "confirmed" || entry.status === "withdrawn";
   const optimistic = entry.version === 0 && entry.status === "pending";
-  const showMenu = (mutable || optimistic) && Boolean(onEdit || onOpenInSide || onWithdraw);
+  const showMenu = (mutable || optimistic) && Boolean(onRetry || onEdit || onOpenInSide || onWithdraw);
   const showActions = !terminal && (mutable || optimistic || (withdrawable && Boolean(onWithdraw)));
 
   useEffect(() => {
@@ -362,6 +375,19 @@ function QueueTrayRow({
           ) : null}
           {showActions ? (
             <div className="na-queue-row-actions" data-pending={optimistic ? "1" : undefined}>
+              {entry.status === "failed" && onRetry ? (
+                <button
+                  type="button"
+                  className="na-queue-retry"
+                  disabled={busy || !mutable || !online}
+                  title="重试发送"
+                  aria-label="重试发送"
+                  onClick={() => void run(() => onRetry(entry.id, entry.version, entry.text))}
+                >
+                  <RotateCcw size={13.5} strokeWidth={1.85} aria-hidden="true" />
+                  <span>重试</span>
+                </button>
+              ) : null}
               {entry.status === "pending" && steerLabel && onSteer ? (
                 <button
                   type="button"
@@ -416,6 +442,20 @@ function QueueTrayRow({
           aria-label="排队消息操作"
           style={menuStyle}
         >
+          {entry.status === "failed" && onRetry ? (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!online}
+              onClick={() => {
+                setMenuOpen(false);
+                void run(() => onRetry(entry.id, entry.version, entry.text));
+              }}
+            >
+              <RotateCcw size={14.5} strokeWidth={1.8} aria-hidden="true" />
+              <span>重试发送</span>
+            </button>
+          ) : null}
           {onEdit ? (
             <button
               type="button"
