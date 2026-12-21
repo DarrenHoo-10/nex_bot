@@ -46,6 +46,7 @@ import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialo
 import { appearanceOf, firstCreatedBotId } from "./avatars/appearance";
 import { AgentAvatar as Avatar, ThinkingAvatar } from "./components/AgentAvatar";
 import { OnboardingChecklist } from "./components/OnboardingChecklist";
+import { ExternalBotDialog } from "./components/ExternalBotDialog";
 import type { TodoItem } from "../../shared/personal-todos";
 import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
 import { todoListRevision, useTodoCache, type TodoVersion } from "./todo/todo-api";
@@ -2942,13 +2943,17 @@ export function AgentDesktop() {
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
-    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onBotCreated={preview => {
+    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onConnectExternal={() => setDialog("external-bot")} onBotCreated={preview => {
     setCreatedBot({ scope: workspaceScope, preview });
     closeDialog();
     select(preview.id);
   }} onGroupCreated={id => {
     closeDialog();
     openGroup(id);
+  }}/> : dialog === "external-bot" ? <ExternalBotDialog onClose={closeDialog} onConnected={id => {
+    closeDialog();
+    void reload();
+    select(id);
   }}/> : dialog === "user-avatar" ? (state.userAvatar && <UserAvatarPicker current={state.userAvatar} onChange={reload} close={closeDialog}/>)
     : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
@@ -3179,7 +3184,7 @@ export function AgentDesktop() {
                 onFocusComposer={() => composerRef.current?.focus({ preventScroll: true })}
               />
             </>}
-            afterField={<ComposerControls onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
+            afterField={<ComposerControls external={!!bot?.external_platform} onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
                 modelKey: JSON.stringify([botConnection?.id, botConnection?.version, chosenModel]),
                 activityKey: JSON.stringify([rawMessages.at(-1)?.id, tasks.map(task => [task.id, task.status])]) }}>

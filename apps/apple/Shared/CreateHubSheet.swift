@@ -22,6 +22,8 @@ struct CreateHubSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var mode: CreateHubMode
+    @State private var showExternal = false
+    @State private var connectedBotID: String?
     // Bot draft
     @State private var appearance: AgentAppearance = .plush(.blue)
     @State private var uploadedCustomID: String?
@@ -74,6 +76,7 @@ struct CreateHubSheet: View {
         switch appearance {
         case .plush(let avatar): return avatar.name
         case .custom: return "自定义头像"
+        case .external: return "官方头像"
         }
     }
 
@@ -108,6 +111,20 @@ struct CreateHubSheet: View {
                 switch mode {
                 case .menu:
                     entryBody
+                    Button { showExternal = true } label: {
+                        HStack(spacing: 8) {
+                            AgentAvatar(appearance: .external("grok"), size: 24)
+                            AgentAvatar(appearance: .external("muse"), size: 24)
+                            Text("外部 Bot").font(Theme.font(14, weight: .medium))
+                            Spacer()
+                            Text("Grok Bot · Muse").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                        }
+                        .padding(12)
+                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
                 case .bot:
                     botBody
                     footer(submitTitle: saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
@@ -121,11 +138,18 @@ struct CreateHubSheet: View {
                 }
             }
         }
+        .sheet(isPresented: $showExternal, onDismiss: {
+            guard let id = connectedBotID else { return }
+            onBotCreated(id)
+            dismiss()
+        }) {
+            ExternalBotSheet(workspace: workspace) { connectedBotID = $0 }
+        }
         .environment(workspace)
         .interactiveDismissDisabled(busy)
         #if os(macOS)
         .frame(width: mode == .menu ? 424 : 444)
-        .frame(minHeight: mode == .menu ? 250 : 480, maxHeight: 640)
+        .frame(minHeight: mode == .menu ? 318 : 480, maxHeight: 640)
         #else
         .presentationDetents(initialMode == .menu ? [.medium, .large] : [.large], selection: $detent)
         .presentationDragIndicator(.hidden)
@@ -331,7 +355,7 @@ struct CreateHubSheet: View {
                                     onKey: true
                                 )
                                 .id(jumpTick)
-                            case .custom:
+                            case .external, .custom:
                                 AgentAvatar(appearance: appearance, size: 88)
                             }
                         }

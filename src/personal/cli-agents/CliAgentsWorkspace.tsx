@@ -884,7 +884,10 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
-  const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
+  const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => {
+    const device = devicesRef.current.find((entry) => entry.id === deviceId);
+    return device?.wakeable ? ["dirs"] : device?.cliAgents?.features;
+  }), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
   const [pastePreview, setPastePreview] = useState<{ card: PastedTextCard; onExpand: () => void; onRemove: () => void } | null>(null);
   const inspectPaste = useCallback((card: PastedTextCard, onExpand: () => void, onRemove: () => void) => {

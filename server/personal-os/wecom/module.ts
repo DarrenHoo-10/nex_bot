@@ -88,7 +88,7 @@ export class WecomModule {
   save(data: Data) {
     const app = data.id ? this.checked(data) : undefined;
     const botId = text(data.botId ?? app?.bot_id, 100);
-    if (!this.store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", botId, this.store.workspace, this.store.owner)) throw new Error("助手不存在");
+    if (!this.store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", botId, this.store.workspace, this.store.owner)) throw new Error("助手不存在");
     const name = optionalText(data.name ?? app?.name, 80) || null;
     const secret = optionalText(data.secret, 512);
     const wecomBotId = text(data.wecomBotId ?? app?.wecom_bot_id, 128);

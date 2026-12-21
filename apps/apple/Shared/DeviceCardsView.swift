@@ -89,13 +89,15 @@ enum DevicePresentation {
         }
         let os = (device.osLabel?.isEmpty == false ? device.osLabel! : platformTag(for: device.platform))
         parts.append(os)
-        if let model = device.telemetry?.cpuModel, !model.isEmpty {
+        // A sleeping machine's last samples are stale.
+        let telemetry = device.online ? device.telemetry : nil
+        if let model = telemetry?.cpuModel, !model.isEmpty {
             parts.append(model)
         }
-        if let cores = device.telemetry?.cpuCores, cores > 0 {
+        if let cores = telemetry?.cpuCores, cores > 0 {
             parts.append("\(cores) 核")
         }
-        if let uptime = device.telemetry?.uptimeSec {
+        if let uptime = telemetry?.uptimeSec {
             parts.append(formatUptime(uptime))
         }
         return parts.joined(separator: " · ")
@@ -108,21 +110,21 @@ enum DevicePresentation {
     }
 
     static func deletePrompt(for device: ManagedDevice) -> (title: String, detail: String) {
-        let title = device.isComputer ? "断开并删除设备？" : "删除设备？"
-        let detail = device.isComputer
-            ? "「\(device.name)」当前在线，删除后将断开连接并撤销其登录与设备凭据。"
-            : "删除后「\(device.name)」需要重新登录。"
-        return (title, detail)
+        guard device.isComputer else { return ("删除设备？", "删除后「\(device.name)」需要重新登录。") }
+        if device.online {
+            return ("断开并删除设备？", "「\(device.name)」当前在线，删除后将断开连接并撤销其登录与设备凭据。")
+        }
+        return ("删除设备？", "「\(device.name)」正在休眠，删除后将撤销其设备凭据，需要重新配对。")
     }
 
-    /// Keeps only online devices and preserves the order of already-visible devices across polls,
-    /// so cards never jump positions while online (and disappear immediately when offline).
+    /// Keeps online devices and sleeping wakeable ones, preserving the order of already-visible devices
+    /// across polls so cards never jump; newcomers list computers, then online, then the current device first.
     static func stabilizeOnlineDevices(
         _ incoming: [ManagedDevice],
         previousIDs: [String],
         localDeviceID: String? = nil
     ) -> [ManagedDevice] {
-        let online = incoming.filter(\.online)
+        let online = incoming.filter { $0.online || $0.wakeable }
         let byID = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var ordered: [ManagedDevice] = []
         var seen = Set<String>()
@@ -142,6 +144,7 @@ enum DevicePresentation {
             let a = lhs.element
             let b = rhs.element
             if a.isComputer != b.isComputer { return a.isComputer }
+            if a.online != b.online { return a.online }
             let aCur = isEffectiveCurrent(a)
             let bCur = isEffectiveCurrent(b)
             if aCur != bCur { return aCur }
@@ -149,38 +152,44 @@ enum DevicePresentation {
         }.map(\.element)
 
         ordered.append(contentsOf: sortedNewcomers)
-        return ordered
+        return ordered.filter(\.online) + ordered.filter { !$0.online }
     }
 }
 
 struct DeviceSummaryBar: View {
     let onlineCount: Int
+    var sleepingCount: Int = 0
     let activeAgentCount: Int
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            if onlineCount > 0 {
+            if onlineCount > 0 || sleepingCount > 0 {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(Theme.deviceOnline)
-                        .frame(width: 7, height: 7)
-                    Text("\(onlineCount) 台在线")
-                        .font(Theme.font(12))
-                        .foregroundStyle(Theme.muted)
-                        .monospacedDigit()
+                    if onlineCount > 0 {
+                        Circle()
+                            .fill(Theme.deviceOnline)
+                            .frame(width: 7, height: 7)
+                        summaryText("\(onlineCount) 台在线")
+                    }
+                    if sleepingCount > 0 {
+                        if onlineCount > 0 { summaryText("·") }
+                        summaryText("\(sleepingCount) 台休眠")
+                    }
                     if activeAgentCount > 0 {
-                        Text("·")
-                            .font(Theme.font(12))
-                            .foregroundStyle(Theme.muted)
-                        Text("运行中 Agent \(activeAgentCount)")
-                            .font(Theme.font(12))
-                            .foregroundStyle(Theme.muted)
-                            .monospacedDigit()
+                        summaryText("·")
+                        summaryText("运行中 Agent \(activeAgentCount)")
                     }
                 }
             }
             Spacer(minLength: 0)
         }
+    }
+
+    private func summaryText(_ text: String) -> some View {
+        Text(text)
+            .font(Theme.font(12))
+            .foregroundStyle(Theme.muted)
+            .monospacedDigit()
     }
 }
 
@@ -271,10 +280,13 @@ struct DeviceComputerCard: View {
     let isCurrent: Bool
     let isHost: Bool
     let busy: Bool
+    var waking: Bool = false
     let onDelete: () -> Void
     var onManageHarnesses: (() -> Void)? = nil
     var onManageAccounts: (() -> Void)? = nil
     var onRename: (() -> Void)? = nil
+    var onWake: (() -> Void)? = nil
+    var onSleep: (() -> Void)? = nil
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -288,12 +300,38 @@ struct DeviceComputerCard: View {
     }
     private var canDelete: Bool { !isCurrent && !isHost }
     private var subtitle: String { DevicePresentation.hardwareSubtitle(device) }
+    private var isWaking: Bool { waking || device.wakeState == "waking" }
+    /// A running task keeps the machine awake.
+    private var canSleep: Bool { device.online && device.wakeable && device.activeSessions == 0 }
+
+    private var statusBadge: (label: String, dot: Color, ink: Color, background: Color) {
+        if device.online {
+            return ("在线", Theme.deviceOnline, Theme.success, Theme.deviceOnline.opacity(0.14))
+        }
+        if isWaking {
+            return ("唤醒中…", Theme.approval, Theme.approval, Theme.approvalSoft)
+        }
+        if device.wakeState == "failed" {
+            return ("唤醒失效", Theme.danger, Theme.danger, Theme.danger.opacity(0.12))
+        }
+        return (device.wakeable ? "休眠" : "离线", Theme.offline, Theme.muted, Theme.wash)
+    }
+
+    private var offlineLabel: String {
+        if device.wakeState == "failed" {
+            return device.wakeError?.isEmpty == false ? device.wakeError! : "唤醒失效"
+        }
+        if isWaking { return "唤醒中…" }
+        return device.wakeable ? "休眠" : "离线"
+    }
 
     var body: some View {
-        let telemetry = device.telemetry
+        // Only an online machine reports load: no stale bars, uptime or 高负载 while it sleeps.
+        let telemetry = device.online ? device.telemetry : nil
         let cpuPct = telemetry?.cpuPercent ?? 0
         let memPct = telemetry?.memPercent ?? 0
         let highLoad = telemetry != nil && (cpuPct >= 85 || memPct >= 88)
+        let badge = statusBadge
 
         return VStack(alignment: .leading, spacing: isCompact ? 11 : 13) {
             HStack(alignment: .center, spacing: isCompact ? 10 : 12) {
@@ -322,14 +360,10 @@ struct DeviceComputerCard: View {
                             .accessibilityLabel("重命名 \(device.name)")
                         }
                         if isCurrent {
-                            Text("本机")
-                                .font(Theme.font(10.5, weight: .medium))
-                                .foregroundStyle(Theme.brandInk)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                .fixedSize()
-                                .layoutPriority(1)
+                            brandTag("本机")
+                        }
+                        if let botName = device.externalBotName, !botName.isEmpty {
+                            brandTag(botName)
                         }
                         if highLoad {
                             Text("高负载")
@@ -353,18 +387,24 @@ struct DeviceComputerCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 6) {
+                    if canSleep, let onSleep {
+                        pillButton("休眠", ink: Theme.muted, background: Theme.wash, disabled: busy || waking, action: onSleep)
+                    } else if !device.online && device.wakeable, let onWake {
+                        pillButton("唤醒", ink: Theme.brandInk, background: Theme.brandSoft, disabled: busy || isWaking, action: onWake)
+                    }
+
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(Theme.deviceOnline)
+                            .fill(badge.dot)
                             .frame(width: 6, height: 6)
-                        Text("在线")
+                        Text(badge.label)
                             .font(Theme.font(isCompact ? 11 : 11.5, weight: .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(Theme.success)
+                    .foregroundStyle(badge.ink)
                     .padding(.horizontal, 8)
                     .padding(.vertical, isCompact ? 3.5 : 4)
-                    .background(Theme.deviceOnline.opacity(0.14), in: Capsule())
+                    .background(badge.background, in: Capsule())
                     .fixedSize(horizontal: true, vertical: false)
 
                     if canDelete {
@@ -378,14 +418,23 @@ struct DeviceComputerCard: View {
                         .buttonStyle(.plain)
                         .disabled(busy)
                         .opacity(busy ? 0.5 : 1)
-                        .help("断开并删除设备")
+                        .help(device.online ? "断开并删除设备" : "删除设备")
                         .accessibilityLabel("删除 \(device.name)")
                     }
                 }
                 .layoutPriority(1)
             }
 
-            if let t = telemetry {
+            if !device.online {
+                Text(offlineLabel)
+                    .font(Theme.font(12))
+                    .foregroundStyle(device.wakeState == "failed" ? Theme.danger : Theme.muted)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let t = telemetry {
                 telemetryBlock(t)
             } else {
                 Text("等待负载上报…")
@@ -406,7 +455,7 @@ struct DeviceComputerCard: View {
                             .padding(.vertical, 2.5)
                             .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .fixedSize(horizontal: true, vertical: false)
-                    } else {
+                    } else if device.online {
                         Text("空闲")
                             .font(Theme.font(11.5))
                             .foregroundStyle(Theme.muted)
@@ -453,6 +502,33 @@ struct DeviceComputerCard: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(highLoad ? Theme.danger.opacity(0.45) : Theme.borderStrong, lineWidth: 1)
         )
+    }
+
+    private func brandTag(_ text: String) -> some View {
+        Text(text)
+            .font(Theme.font(10.5, weight: .medium))
+            .foregroundStyle(Theme.brandInk)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .fixedSize()
+            .layoutPriority(1)
+    }
+
+    private func pillButton(_ title: String, ink: Color, background: Color, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(Theme.font(isCompact ? 11 : 11.5, weight: .medium))
+                .foregroundStyle(ink)
+                .padding(.horizontal, 9)
+                .padding(.vertical, isCompact ? 3.5 : 4)
+                .background(background, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func telemetryBlock(_ t: DeviceTelemetry) -> some View {
@@ -660,13 +736,16 @@ struct DevicesUnifiedList: View {
     let localDeviceID: String?
     let hostDeviceID: String?
     let pendingDeleteID: String?
+    var pendingWakeID: String? = nil
     let onDelete: (ManagedDevice) -> Void
     var onManageHarnesses: ((ManagedDevice) -> Void)? = nil
     var onManageAccounts: ((ManagedDevice) -> Void)? = nil
     var onRename: ((ManagedDevice) -> Void)? = nil
+    var onWake: ((ManagedDevice) -> Void)? = nil
+    var onSleep: ((ManagedDevice) -> Void)? = nil
 
     private var computers: [ManagedDevice] {
-        devices.filter { $0.online && $0.isComputer }
+        devices.filter { ($0.online || $0.wakeable) && $0.isComputer }
     }
 
     private var clients: [ManagedDevice] {
@@ -685,10 +764,13 @@ struct DevicesUnifiedList: View {
                             isCurrent: isCurrent,
                             isHost: isHost,
                             busy: pendingDeleteID != nil,
+                            waking: pendingWakeID == device.id,
                             onDelete: { onDelete(device) },
                             onManageHarnesses: onManageHarnesses.map { cb in { cb(device) } },
                             onManageAccounts: onManageAccounts.map { cb in { cb(device) } },
-                            onRename: onRename.map { cb in { cb(device) } }
+                            onRename: onRename.map { cb in { cb(device) } },
+                            onWake: onWake.map { cb in { cb(device) } },
+                            onSleep: onSleep.map { cb in { cb(device) } }
                         )
                     }
                 }

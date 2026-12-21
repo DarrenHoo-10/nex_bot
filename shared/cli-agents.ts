@@ -1177,6 +1177,7 @@ export interface CliDeviceView {
   id: string;
   name: string;
   online: boolean;
+  wakeable?: boolean;
   cliAgents: CliAgentsCapability | null;
   accounts?: CliAccountView[];
 }
@@ -2188,6 +2189,7 @@ function deviceView(value: unknown): CliDeviceView {
     id: deviceIdOf(o.id),
     name: str(o.name, CLI_LIMITS.deviceName),
     online: bool(o.online),
+    ...(present(o, "wakeable") ? { wakeable: bool(o.wakeable) } : {}),
     cliAgents: o.cliAgents === null ? null : capability(o.cliAgents),
     accounts,
   });

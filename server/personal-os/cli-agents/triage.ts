@@ -278,7 +278,7 @@ export function assistantModelCaller(
 ): ModelCaller {
   return {
     async complete(request) {
-      const bot = store.get("SELECT id FROM bots WHERE status='active' ORDER BY created_at,id LIMIT 1");
+      const bot = store.get("SELECT id FROM bots WHERE status='active' AND id NOT IN (SELECT bot_id FROM external_bots) ORDER BY created_at,id LIMIT 1");
       if (!bot) throw new Error("没有可用的助手");
       if (triageUsage(store) >= TRIAGE_DAILY_TOKENS) throw new Error("今日 Agent 监督的模型用量已用完");
       const botId = String(bot.id);

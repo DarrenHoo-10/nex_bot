@@ -320,7 +320,7 @@ struct RoleAvatarPreview: View {
                     do { try await Task.sleep(for: .milliseconds(920)); jumping = false }
                     catch { /* A new interaction took over. */ }
                 }
-            case .custom:
+            case .external, .custom:
                 AgentAvatar(appearance: choice, state: state, size: 104, animated: animated)
             }
             Text(name).font(.headline).lineLimit(1)

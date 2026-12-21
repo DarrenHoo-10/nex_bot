@@ -34,6 +34,7 @@
 @import "./components/create-hub.css" layer(components);
 @import "./components/workspace-tabs.css" layer(components);
 @import "./cli-agents/request-modal.css" layer(components);
+@import "./components/external-bot-dialog.css" layer(components);
 @import "./finance-topics.css" layer(legacy);
 @import "./todo/todo.css" layer(legacy);
 @import "./memory-library.css" layer(components);

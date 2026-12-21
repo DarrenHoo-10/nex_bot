@@ -141,7 +141,7 @@ export function AvatarPicker({ bot, firstId, onChange, close }: { bot: RecordRow
     <div className="modal-heading"><div><h2>属于 {bot.name} 的形象</h2></div><button autoFocus className="icon-button" aria-label="关闭头像选择" disabled={busy} onClick={close}><X size={18}/></button></div>
     <div className="identity-editor-body" inert={saving}>
       <section className="identity-preview">
-        {selected.kind === "custom" ? <AgentAvatar appearance={selected} state={previewState} size={104}/> :
+        {selected.kind !== "plush" ? <AgentAvatar appearance={selected} state={previewState} size={104}/> :
           <button type="button" className="plush-preview" aria-label="让角色跳一下" onClick={() => { setJumping(true); setPlayback(n => n + 1); }}
             onPointerMove={event => {
               if (event.pointerType === "touch" || previewState !== "idle") return;
@@ -153,7 +153,7 @@ export function AvatarPicker({ bot, firstId, onChange, close }: { bot: RecordRow
             <AgentAvatar key={`${selected.id}-${previewState}-${playback}`} appearance={selected} size={208}
               state={jumping ? "done" : previewState} animate podium/>
           </button>}
-        <strong>{selected.kind === "custom" ? "自定义头像" : plushArt[selected.id].name}</strong>
+        <strong>{selected.kind === "plush" ? plushArt[selected.id].name : selected.kind === "custom" ? "自定义头像" : "官方头像"}</strong>
         <span aria-live="polite">{companionLabels[previewState]}</span>
         <div className="identity-state-picker" role="group" aria-label="预览状态">
           {previewStates.map(([state, label]) => <button type="button" key={state} aria-pressed={previewState === state}
