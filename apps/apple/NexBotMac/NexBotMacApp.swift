@@ -157,6 +157,23 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     private var powerOffObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !LaunchOptions.current.daemonAgent {
+            switch MacInstallCoordinator.adoptReadOnlyInstallIfNeeded() {
+            case .continueRunning:
+                break
+            case .relaunch(let target):
+                guard NSWorkspace.shared.open(target) else { return }
+                TerminationCoordinator.shared.requestQuit(reason: .appUpdateInstall)
+                return
+            case .failed(let message):
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "无法完成 NexBot 安装"
+                alert.informativeText = message
+                alert.addButton(withTitle: "确定")
+                alert.runModal()
+            }
+        }
         // S3.57: Pin running GUI bundle identity at startup before any update swap can occur.
         AppUpdater.pinRunningIdentityAtLaunch()
         if LaunchOptions.current.daemonAgent {
@@ -282,8 +299,6 @@ struct NexBotMacApp: App {
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
 
     init() {
-        // S3.57: Capture running GUI bundle identity ONCE at process startup so retries NEVER re-read a swapped on-disk `.app`.
-        AppUpdater.pinRunningIdentityAtLaunch()
         AppAppearance.migrateLegacyIfNeeded()
         AppFonts.register()
     }

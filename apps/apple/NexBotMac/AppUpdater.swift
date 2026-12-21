@@ -362,6 +362,9 @@ final class AppUpdater {
 
     func install() async throws {
         guard case .ready(let version) = status, let file, !installing, inFlightRecoveryTask == nil else { return }
+        guard MacInstallCoordinator.isCanonicalInstall(Bundle.main.bundleURL) else {
+            throw CoreError(kind: .unsupported, message: "请先将 NexBot 安装到应用程序目录，再执行自动更新")
+        }
         installing = true
         var handedOff = false
         defer {
