@@ -79,10 +79,12 @@
     "control-plane:check": "pnpm --filter @openmausbot/control-plane check",
     "control-plane:dry-run": "pnpm --filter @openmausbot/control-plane dry-run",
     "build:core": "node scripts/build-personal.mjs --core",
+    "build:core:headless": "node scripts/build-personal.mjs --core --headless-core",
     "build:client": "node scripts/build-personal.mjs --shell",
     "core:start": "node dist-personal/server/core/service.js start",
     "core:init": "node dist-personal/server/core/service.js init",
     "package:core": "pnpm build:core && node scripts/package-core.mjs",
+    "package:core:headless": "pnpm build:core:headless && node scripts/package-core.mjs --headless",
     "package:client:win": "node scripts/build-personal.mjs --shell --release && node scripts/package-personal.mjs --client",
     "smoke:client:login": "node scripts/smoke-shell-login.mjs",
     "smoke:client:sync": "node scripts/smoke-personal-clients.mjs"

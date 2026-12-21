@@ -1088,7 +1088,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       const activeRun=teams?.activeRunByLead.get(s.key);
       if(activeRun && isRunLive(activeRun.status)){
         const counts=activeWorkingWorkers(activeRun,listedByKey,pending);
-        if(counts.working>0 || counts.waiting>0 || activeRun.status==="paused")return true;
+        if(counts.working>0 || counts.waiting>0)return true;
       }
       return false;
     };

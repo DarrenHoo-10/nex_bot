@@ -8,6 +8,20 @@ import { ScreenPromptError, ScreenPrompts, TERMINAL_PROMPT_TOOL, parsePromptScre
 const RULE = "─".repeat(120);
 const DOTS = "╌".repeat(120);
 
+const CLAUDE_THEME = [
+  "Welcome to Claude Code",
+  "Choose the text style that looks best with your terminal:",
+  "To change this later, run /theme",
+  "❯ 1. Auto (match terminal)",
+  "  2. Dark mode",
+  "  3. Light mode",
+  "  4. Dark mode (colorblind-friendly)",
+  "  5. Light mode (colorblind-friendly)",
+  "  6. Dark mode (ANSI colors only)",
+  "  7. Light mode (ANSI colors only)",
+  "Press Enter to continue…",
+].join("\n");
+
 const CLAUDE_READ = [
   "● I'll read the file.",
   RULE,
@@ -82,6 +96,26 @@ const CODEX_QUESTION_LAST = [
 ].join("\n");
 
 describe("parsePromptScreen", () => {
+  it("recognizes Claude's first-run theme picker as an answerable choice", () => {
+    const prompt = parsePromptScreen(CLAUDE_THEME)!;
+    expect(prompt).toMatchObject({
+      mode: "choice",
+      question: "Choose the text style that looks best with your terminal:",
+    });
+    expect(prompt.options.map((option) => option.label)).toEqual([
+      "Auto (match terminal)",
+      "Dark mode",
+      "Light mode",
+      "Dark mode (colorblind-friendly)",
+      "Light mode (colorblind-friendly)",
+      "Dark mode (ANSI colors only)",
+      "Light mode (ANSI colors only)",
+    ]);
+    expect(prompt.options[0]!.keys).toEqual(["enter"]);
+    expect(prompt.options[1]!.keys).toEqual(["down", "enter"]);
+    expect(promptQuestionCard(prompt, "claude").questions[0]?.options.map((option) => option.label)).toEqual(prompt.options.map((option) => option.label));
+  });
+
   it("reads Claude's Read dialog: the call, its argument and the session option", () => {
     const prompt = parsePromptScreen(CLAUDE_READ)!;
     expect(prompt).toMatchObject({ title: "Read file", question: "Do you want to proceed?" });

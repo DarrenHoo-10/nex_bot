@@ -25,6 +25,35 @@ claim an uninitialized Core. Subsequent clients sign into the same linked
 account by default. Enable account workspaces below to accept other accounts
 without granting access to the original workspace.
 
+## Headless Linux Core
+
+For headless servers (such as Linux hosts without DISPLAY/Wayland), Core can be
+built, packaged and started without the bundled Web UI or local screen-control
+runtime:
+
+```sh
+pnpm build:core:headless
+pnpm package:core:headless
+node core/service.js start --headless --data-dir=/your/private/nexbot-data
+```
+
+`pnpm build:core:headless` writes into an isolated `dist-personal-headless/server`
+directory (leaving `dist-personal/` untouched) and omits both `ui/` and
+`computer-runtime/`. `pnpm package:core:headless` produces
+`release/core/NexBot-Core-Headless-0.9.0-<platform>-<arch>.tar.gz` and
+`SHA256SUMS.headless.txt`, asserting that neither `ui` nor `computer-runtime` is
+present.
+
+You can also enable headless runtime mode with `NEX_CORE_HEADLESS=1`.
+
+Capability boundary in headless mode:
+
+- **Disabled**: static Web UI hosting (no `uiDir`; UI asset routes return 404)
+  and local host screen control / CUA (`hostComputer: false`).
+- **Preserved**: Core HTTP/WebSocket API, tasks, memory, connectors, NexAgent,
+  Agent CLI (`cli.*`), team collaboration, TokenDance, and the built-in host
+  `DeviceNode` with local command execution (`exec: true`).
+
 ## Independent account workspaces
 
 Set `NEX_CORE_ACCOUNT_WORKSPACES=1` (or pass `--account-workspaces` to `start`).
@@ -84,6 +113,7 @@ Google verification requirements, development setup and isolated test evidence.
 | `NEX_CORE_DATA_DIR` | Private data directory; default `~/.nexbot/core` |
 | `NEX_CORE_HOST` | `127.0.0.1` by default; `0.0.0.0` or `::1` also supported |
 | `NEX_CORE_PORT` | HTTP port, default `8799` |
+| `NEX_CORE_HEADLESS` | Set to `1` (or pass `--headless`) to disable static Web UI hosting and local screen control (CUA) while preserving Core API, Agent CLI and host command execution |
 | `NEX_CORE_PUBLIC_ORIGIN` | Exact external HTTPS root origin behind a reverse proxy |
 | `NEX_CORE_VAULT_KEY` | Optional Base64 encoding of a 32-byte vault key |
 | `NEX_CORE_MAX_WORKSPACES` | Optional upper bound on additional account workspaces; unset means no limit. New accounts beyond it are refused with 503 |
@@ -96,8 +126,8 @@ Google verification requirements, development setup and isolated test evidence.
 The retrieval variables are defaults: a user's own settings (Settings → Model → 记忆检索) win, and
 with neither, memory recall uses keyword search alone.
 
-The corresponding command options are `--data-dir=`, `--host=`, `--port=` and
-`--public-origin=`. Otherwise Core creates a private `vault-key.bin` in the data
+The corresponding command options are `--data-dir=`, `--host=`, `--port=`,
+`--public-origin=` and `--headless`. Otherwise Core creates a private `vault-key.bin` in the data
 directory. Back up the data and the key together. Windows deployments should
 limit the directory ACL to the service account. An environment-provided key
 must remain unchanged across restarts. Neither the key nor the data directory
