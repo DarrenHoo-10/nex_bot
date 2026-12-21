@@ -12,51 +12,51 @@
 :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="0"] {
   color-scheme: light;
 
-  --brand: #0d0d0d;
-  --brand-hover: #2a2a2a;
-  --brand-active: #000000;
-  --brand-ink: #0d0d0d;
-  --brand-soft: #ece8de;
-  --brand-ring: rgba(13, 13, 13, 0.25);
+  --brand: #3569e8;
+  --brand-hover: #2a5bd7;
+  --brand-active: #2150c4;
+  --brand-ink: #2a5bd7;
+  --brand-soft: #edf2fe;
+  --brand-ring: rgba(53, 105, 232, 0.35);
   --identity-accent: var(--brand);
   --accent-blue: var(--brand);
 
-  --stage: #ebe7dd;
-  --atmosphere-base: #f5f2eb;
-  --atmosphere-blue: #f5f2eb;
-  --atmosphere-blush: #f5f2eb;
-  --atmosphere-light: #f5f2eb;
+  --stage: #eceef2;
+  --atmosphere-base: #ffffff;
+  --atmosphere-blue: #ffffff;
+  --atmosphere-blush: #ffffff;
+  --atmosphere-light: #ffffff;
   --swirl: transparent;
 
-  --background: #f5f2eb;
+  --background: #ffffff;
   --card: #ffffff;
-  --card-foreground: #0d0d0d;
+  --card-foreground: #131417;
   --popover: #ffffff;
-  --popover-foreground: #0d0d0d;
-  --sidebar: #f5f2eb;
-  --sidebar-foreground: #0d0d0d;
+  --popover-foreground: #131417;
+  --sidebar: #f5f6f8;
+  --sidebar-foreground: #131417;
   --sidebar-border: rgba(0, 0, 0, 0.06);
-  --sidebar-accent: #e6e1d5;
-  --sidebar-accent-foreground: #0d0d0d;
-  --drawer-surface: #f5f2eb;
+  --sidebar-accent: #e9ebef;
+  --sidebar-accent-foreground: #131417;
+  --drawer-surface: #f5f6f8;
 
-  --glass: #f5f2eb;
+  --glass: #ffffff;
   --glass-strong: #ffffff;
   --glass-edge: rgba(0, 0, 0, 0.08);
   --surface-highlight: #ffffff;
 
-  --foreground: #0d0d0d;
-  --secondary: #ece8de;
-  --secondary-foreground: #2e2e2c;
-  --muted: #ece8de;
-  --muted-foreground: #6b6b67;
-  --accent: #e6e1d5;
-  --accent-foreground: #0d0d0d;
-  --primary: #0d0d0d;
+  --foreground: #131417;
+  --secondary: #f2f3f5;
+  --secondary-foreground: #3b3f47;
+  --muted: #f2f3f5;
+  --muted-foreground: #656a74;
+  --accent: #ebedf1;
+  --accent-foreground: #131417;
+  --primary: #3569e8;
   --primary-foreground: #ffffff;
   --on-solid: #ffffff;
-  --link: #0d0d0d;
-  --ring: #0d0d0d;
+  --link: #2a5bd7;
+  --ring: #3569e8;
 
   --border: rgba(0, 0, 0, 0.08);
   --border-strong: rgba(0, 0, 0, 0.13);
@@ -64,7 +64,7 @@
   --input: rgba(0, 0, 0, 0.13);
   --hair: rgba(0, 0, 0, 0.06);
   --wash: rgba(0, 0, 0, 0.04);
-  --switch-track: #d6d6d2;
+  --switch-track: #d5d8de;
   --overlay: rgba(0, 0, 0, 0.28);
 
   --success: #12805c;
@@ -73,23 +73,23 @@
   --warning-ink: #8f5a00;
   --destructive: #d1293d;
   --destructive-foreground: #ffffff;
-  --status-working: #3e3e3b;
+  --status-working: #3b3f47;
 
-  --me-a: #0d0d0d;
-  --me-b: #0d0d0d;
-  --chat-user: #0d0d0d;
-  --chat-user-foreground: #ffffff;
-  --chat-assistant: #ece8de;
+  --me-a: #edf2fe;
+  --me-b: #edf2fe;
+  --chat-user: #edf2fe;
+  --chat-user-foreground: #131417;
+  --chat-assistant: #f2f3f5;
 
   /* Depth: a 1px line for anything resting on the page, a soft shadow only for what floats. */
   --ring-hair: 0 0 0 1px rgba(0, 0, 0, 0.08);
   --shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.07);
-  --shadow-float: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 14px 34px -14px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.06);
+  --shadow-float: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 12px 28px -12px rgba(0, 0, 0, 0.18), 0 2px 4px rgba(0, 0, 0, 0.04);
   --surface-shadow: none;
   --floating-shadow: var(--shadow-float);
   --shadow-raised: 0 0 0 1px rgba(0, 0, 0, 0.09), 0 1px 2px rgba(0, 0, 0, 0.05);
   --recessed: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
-  --trough: #ece8de;
+  --trough: #eef0f3;
   --scrollbar: rgba(0, 0, 0, 0.16);
   --scrollbar-hover: rgba(0, 0, 0, 0.3);
 
@@ -99,8 +99,8 @@
   --radius-xl: 22px;
 
   /* Character stage: the page around a companion picks up a trace of its fur. */
-  --stage-top: #f5f2eb;
-  --stage-sky: #f5f2eb;
+  --stage-top: #ffffff;
+  --stage-sky: #ffffff;
   --stage-glow: rgba(255, 255, 255, 0.7);
   --tint: #4579ff;
 }
@@ -109,51 +109,51 @@
 :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="1"] {
   color-scheme: dark;
 
-  --brand: #f2f2ef;
-  --brand-hover: #ffffff;
-  --brand-active: #dcdcd8;
-  --brand-ink: #f2f2ef;
-  --brand-soft: #262626;
-  --brand-ring: rgba(242, 242, 239, 0.3);
+  --brand: #5b8cff;
+  --brand-hover: #7aa2ff;
+  --brand-active: #4a7cf5;
+  --brand-ink: #8fb0ff;
+  --brand-soft: #1f2a45;
+  --brand-ring: rgba(91, 140, 255, 0.45);
   --identity-accent: var(--brand);
   --accent-blue: var(--brand);
 
-  --stage: #0b0b0b;
-  --atmosphere-base: #161616;
-  --atmosphere-blue: #161616;
-  --atmosphere-blush: #161616;
-  --atmosphere-light: #161616;
+  --stage: #0b0b0c;
+  --atmosphere-base: #161618;
+  --atmosphere-blue: #161618;
+  --atmosphere-blush: #161618;
+  --atmosphere-light: #161618;
   --swirl: transparent;
 
-  --background: #161616;
-  --card: #1c1c1c;
-  --card-foreground: #f2f2ef;
-  --popover: #222222;
-  --popover-foreground: #f2f2ef;
-  --sidebar: #0f0f0f;
-  --sidebar-foreground: #f2f2ef;
+  --background: #161618;
+  --card: #1c1c1f;
+  --card-foreground: #ededf0;
+  --popover: #212124;
+  --popover-foreground: #ededf0;
+  --sidebar: #111113;
+  --sidebar-foreground: #ededf0;
   --sidebar-border: rgba(255, 255, 255, 0.06);
-  --sidebar-accent: #222222;
-  --sidebar-accent-foreground: #f2f2ef;
-  --drawer-surface: #161616;
+  --sidebar-accent: #222226;
+  --sidebar-accent-foreground: #ededf0;
+  --drawer-surface: #161618;
 
-  --glass: #161616;
-  --glass-strong: #222222;
+  --glass: #161618;
+  --glass-strong: #212124;
   --glass-edge: rgba(255, 255, 255, 0.1);
   --surface-highlight: rgba(255, 255, 255, 0.04);
 
-  --foreground: #f2f2ef;
-  --secondary: #222222;
-  --secondary-foreground: #d4d4d0;
-  --muted: #222222;
-  --muted-foreground: #9b9b96;
-  --accent: #262626;
-  --accent-foreground: #f2f2ef;
-  --primary: #f2f2ef;
-  --primary-foreground: #0d0d0d;
-  --on-solid: #0d0d0d;
-  --link: #f2f2ef;
-  --ring: #f2f2ef;
+  --foreground: #ededf0;
+  --secondary: #222226;
+  --secondary-foreground: #d2d3d8;
+  --muted: #222226;
+  --muted-foreground: #9a9ca4;
+  --accent: #26262a;
+  --accent-foreground: #ededf0;
+  --primary: #3a6cf0;
+  --primary-foreground: #ffffff;
+  --on-solid: #ffffff;
+  --link: #8fb0ff;
+  --ring: #5b8cff;
 
   --border: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
@@ -161,7 +161,7 @@
   --input: rgba(255, 255, 255, 0.14);
   --hair: rgba(255, 255, 255, 0.06);
   --wash: rgba(255, 255, 255, 0.05);
-  --switch-track: #3a3a38;
+  --switch-track: #3a3a3f;
   --overlay: rgba(0, 0, 0, 0.6);
 
   --success: #3ccf91;
@@ -170,13 +170,13 @@
   --warning-ink: #f5c56b;
   --destructive: #ff6b78;
   --destructive-foreground: #1c0509;
-  --status-working: #c4c4bf;
+  --status-working: #c4c5cb;
 
-  --me-a: #f2f2ef;
-  --me-b: #f2f2ef;
-  --chat-user: #f2f2ef;
-  --chat-user-foreground: #0d0d0d;
-  --chat-assistant: #222222;
+  --me-a: #1f2a45;
+  --me-b: #1f2a45;
+  --chat-user: #1f2a45;
+  --chat-user-foreground: #ededf0;
+  --chat-assistant: #222226;
 
   --ring-hair: 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.07);
@@ -185,12 +185,12 @@
   --floating-shadow: var(--shadow-float);
   --shadow-raised: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.4);
   --recessed: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
-  --trough: #0f0f0f;
+  --trough: #0f0f11;
   --scrollbar: rgba(255, 255, 255, 0.16);
   --scrollbar-hover: rgba(255, 255, 255, 0.3);
 
-  --stage-top: #1a1a1a;
-  --stage-sky: #151515;
+  --stage-top: #1a1a1d;
+  --stage-sky: #161618;
   --stage-glow: rgba(255, 255, 255, 0.05);
   --tint: #4579ff;
 }
@@ -201,38 +201,38 @@
 .workspace-stage.na-stage[data-dark="0"],
 .na-stage .app.rk-workspace.cli-app,
 .na-stage .app.rk-workspace.cli-app[data-dark="0"] {
-  --na-accent: #0d0d0d;
-  --na-accent-hover: #2a2a2a;
-  --na-accent-active: #000000;
-  --na-accent-solid: #0d0d0d;
-  --na-accent-solid-hover: #2a2a2a;
-  --na-accent-solid-active: #000000;
+  --na-accent: #3569e8;
+  --na-accent-hover: #2a5bd7;
+  --na-accent-active: #2150c4;
+  --na-accent-solid: #3569e8;
+  --na-accent-solid-hover: #2a5bd7;
+  --na-accent-solid-active: #2150c4;
   --na-accent-2: #4d7cf0;
   --na-tps: #12805c;
   --na-cache: #2f6bff;
   --na-warn: #a96a00;
   --na-danger: #d1293d;
-  --na-soft: #ece8de;
-  --na-ink: #0d0d0d;
-  --na-nav: #f5f2eb;
-  --na-canvas: #f5f2eb;
+  --na-soft: #edf2fe;
+  --na-ink: #131417;
+  --na-nav: #f5f6f8;
+  --na-canvas: #ffffff;
   --na-paper: #ffffff;
-  --na-muted: #6b6b67;
+  --na-muted: #656a74;
   --na-line: rgba(0, 0, 0, 0.08);
   --na-line-strong: rgba(0, 0, 0, 0.13);
-  --na-inset: #ece8de;
-  --na-selected: #e6e1d5;
+  --na-inset: #f2f3f5;
+  --na-selected: #e9ebef;
   --na-hover: rgba(0, 0, 0, 0.04);
-  --na-control: #e6e1d5;
-  --na-user-bubble: #ece8de;
-  --na-user-bubble-ink: #0d0d0d;
+  --na-control: #eceef2;
+  --na-user-bubble: #edf2fe;
+  --na-user-bubble-ink: #131417;
   --na-user-bubble-border: transparent;
-  --na-send-bg: #0d0d0d;
+  --na-send-bg: #3569e8;
   --na-send-fg: #ffffff;
-  --na-send-hover: #2a2a2a;
-  --na-bubble-a: #ece8de;
-  --na-bubble-b: #ece8de;
-  --na-shadow-float: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 14px 34px -14px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.06);
+  --na-send-hover: #2a5bd7;
+  --na-bubble-a: #edf2fe;
+  --na-bubble-b: #edf2fe;
+  --na-shadow-float: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 12px 28px -12px rgba(0, 0, 0, 0.18), 0 2px 4px rgba(0, 0, 0, 0.04);
   --na-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.07);
   --na-card-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08);
 }
@@ -242,37 +242,37 @@
 .workspace-stage.na-stage[data-dark="1"],
 :root[data-dark="1"] .na-stage .app.rk-workspace.cli-app,
 .na-stage .app.rk-workspace.cli-app[data-dark="1"] {
-  --na-accent: #f2f2ef;
-  --na-accent-hover: #ffffff;
-  --na-accent-active: #dcdcd8;
-  --na-accent-solid: #f2f2ef;
-  --na-accent-solid-hover: #ffffff;
-  --na-accent-solid-active: #dcdcd8;
+  --na-accent: #5b8cff;
+  --na-accent-hover: #7aa2ff;
+  --na-accent-active: #4a7cf5;
+  --na-accent-solid: #3a6cf0;
+  --na-accent-solid-hover: #4a7cf5;
+  --na-accent-solid-active: #2f60e0;
   --na-accent-2: #8fb0ff;
   --na-tps: #5bd6a0;
   --na-cache: #8fb0ff;
   --na-warn: #f2b54a;
   --na-danger: #ff6b78;
-  --na-soft: #262626;
-  --na-ink: #f2f2ef;
-  --na-nav: #0f0f0f;
-  --na-canvas: #161616;
-  --na-paper: #1c1c1c;
-  --na-muted: #9b9b96;
+  --na-soft: #1f2a45;
+  --na-ink: #ededf0;
+  --na-nav: #111113;
+  --na-canvas: #161618;
+  --na-paper: #1c1c1f;
+  --na-muted: #9a9ca4;
   --na-line: rgba(255, 255, 255, 0.08);
   --na-line-strong: rgba(255, 255, 255, 0.14);
-  --na-inset: #222222;
-  --na-selected: #262626;
+  --na-inset: #222226;
+  --na-selected: #26262a;
   --na-hover: rgba(255, 255, 255, 0.05);
-  --na-control: #262626;
-  --na-user-bubble: #262626;
-  --na-user-bubble-ink: #f2f2ef;
+  --na-control: #26262a;
+  --na-user-bubble: #1f2a45;
+  --na-user-bubble-ink: #ededf0;
   --na-user-bubble-border: transparent;
-  --na-send-bg: #f2f2ef;
-  --na-send-fg: #0d0d0d;
-  --na-send-hover: #ffffff;
-  --na-bubble-a: #262626;
-  --na-bubble-b: #262626;
+  --na-send-bg: #3a6cf0;
+  --na-send-fg: #ffffff;
+  --na-send-hover: #4a7cf5;
+  --na-bubble-a: #1f2a45;
+  --na-bubble-b: #1f2a45;
   --na-shadow-float: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 18px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.35);
   --na-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.07);
   --na-card-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
@@ -282,15 +282,15 @@
 .workspace-stage.na-stage[data-dark="0"],
 .na-stage .app.rk-workspace.cli-app,
 .na-stage .app.rk-workspace.cli-app[data-dark="0"] {
-  --brand-ink: #0d0d0d;
-  --link: #0d0d0d;
+  --brand-ink: #2a5bd7;
+  --link: #2a5bd7;
 }
 :root[data-dark="1"] .workspace-stage.na-stage,
 .workspace-stage.na-stage[data-dark="1"],
 :root[data-dark="1"] .na-stage .app.rk-workspace.cli-app,
 .na-stage .app.rk-workspace.cli-app[data-dark="1"] {
-  --brand-ink: #f2f2ef;
-  --link: #f2f2ef;
+  --brand-ink: #8fb0ff;
+  --link: #8fb0ff;
 }
 
 /* ---------- 3. Character tints (plush-art.ts), scoped to the places that stage a companion ---------- */
@@ -438,42 +438,42 @@
 [data-dark="1"] .task-row { background: var(--card); }
 
 /* ---------- 8. Leftover warm-sand literals from the tone layer ---------- */
-.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222222; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06); }
+.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222226; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06); }
 .rk-workspace .contact-item.is-selected { box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.05); }
 .rk-workspace .contact-item:hover { background: color-mix(in srgb, var(--card) 60%, transparent); }
 
 .nex-app-shell,
 .nex-app-shell[data-dark="0"],
 .nex-app-shell[data-mode="agent"][data-dark="0"] {
-  --rail-bg: #f5f2eb;
-  --rail-fg: #0d0d0d;
-  --rail-muted: #6b6b67;
+  --rail-bg: #f5f6f8;
+  --rail-fg: #131417;
+  --rail-muted: #656a74;
   --rail-hover: rgba(0, 0, 0, 0.045);
   --rail-active-bg: #ffffff;
-  --rail-active-fg: #0d0d0d;
+  --rail-active-fg: #131417;
 }
 .nex-app-shell[data-dark="1"],
 .nex-app-shell[data-mode="agent"][data-dark="1"] {
-  --rail-bg: #0f0f0f;
-  --rail-fg: #f2f2ef;
-  --rail-muted: #9b9b96;
+  --rail-bg: #111113;
+  --rail-fg: #ededf0;
+  --rail-muted: #9a9ca4;
   --rail-hover: rgba(255, 255, 255, 0.06);
-  --rail-active-bg: #222222;
-  --rail-active-fg: #f2f2ef;
+  --rail-active-bg: #222226;
+  --rail-active-fg: #ededf0;
 }
 
-.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a2a; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4); }
-[data-dark="1"] .seg > .seg-thumb { background: #2a2a2a; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.45); }
-:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #0d0d0d; --on-done: #ffffff; }
-:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #3ccf91; --on-done: #0d0d0d; }
+.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a2e; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4); }
+[data-dark="1"] .seg > .seg-thumb { background: #2a2a2e; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.45); }
+:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #3569e8; --on-done: #ffffff; }
+:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #5b8cff; --on-done: #0b0b0c; }
 [data-dark="1"] .mode-badge { color: var(--on-solid); }
 
-.ctx-badge[data-tone="ink"] { background: #0d0d0d; }
+.ctx-badge[data-tone="ink"] { background: #131417; }
 [data-dark="1"] .ctx-badge[data-tone="ink"] { background: #f2f2ef; color: #0d0d0d; }
 .rt-tag[data-tone="ink"] { --rt-tone: #0d0d0d; }
 [data-dark="1"] .rt-tag { color: color-mix(in srgb, var(--rt-tone) 55%, #f2f2ef); }
 
-.na-tcal { --na-tcal-0-bg: #ece8de; --na-tcal-0-bd: rgba(0, 0, 0, 0.04); }
+.na-tcal { --na-tcal-0-bg: #eef0f3; --na-tcal-0-bd: rgba(0, 0, 0, 0.04); }
 :root[data-dark="1"] .na-tcal,
 [data-dark="1"] .na-tcal { --na-tcal-0-bg: rgba(255, 255, 255, 0.05); --na-tcal-0-bd: rgba(255, 255, 255, 0.05); }
 .na-stage .cli-app .na-byline .harness-mark { width: 24px; height: 24px; border-radius: 7px; }

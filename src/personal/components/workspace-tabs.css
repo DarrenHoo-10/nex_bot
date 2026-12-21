@@ -749,12 +749,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    background: var(--glass, var(--card, #f5f2eb));
+    background: var(--glass, var(--card, #f5f6f8));
     color: var(--foreground);
     user-select: none;
   }
   .nex-app-shell[data-mode="agent"] > .workspace-tabs-top {
-    background: var(--na-nav, var(--glass, #f5f2eb));
+    background: var(--na-nav, var(--glass, #f5f6f8));
     color: var(--na-ink, var(--foreground));
   }
   .workspace-top-avatar,

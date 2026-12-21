@@ -95,38 +95,38 @@
     --accent-blue: var(--brand);
 
     /* Flat warm-paper stage: the atmosphere layers resolve to the canvas */
-    --stage: #ebe7dd;
-    --atmosphere-base: #f5f2eb;
-    --atmosphere-blue: #f5f2eb;
-    --atmosphere-blush: #f5f2eb;
-    --atmosphere-light: #f5f2eb;
+    --stage: #eceef2;
+    --atmosphere-base: #f5f6f8;
+    --atmosphere-blue: #f5f6f8;
+    --atmosphere-blush: #f5f6f8;
+    --atmosphere-light: #f5f6f8;
     --swirl: transparent;
 
-    --background: #f5f2eb;
+    --background: #f5f6f8;
     --card: #ffffff;
     --card-foreground: #1a1a17;
     --popover: rgba(255, 255, 255, 0.94);
     --popover-foreground: #1a1a17;
-    --sidebar: #f5f2eb;
+    --sidebar: #f5f6f8;
     --sidebar-foreground: #1a1a17;
     --sidebar-border: rgba(26, 26, 23, 0.07);
     --sidebar-accent: rgba(26, 26, 23, 0.06);
     --sidebar-accent-foreground: #1a1a17;
-    --drawer-surface: #f5f2eb;
+    --drawer-surface: #f5f6f8;
 
     /* Glass is for floating overlays only; panels that used it become opaque */
-    --glass: #f5f2eb;
+    --glass: #f5f6f8;
     --glass-strong: #ffffff;
     --glass-edge: rgba(26, 26, 23, 0.08);
     --surface-highlight: #ffffff;
 
     /* Ink & Controls */
     --foreground: #1a1a17;
-    --secondary: #ece8de;
-    --secondary-foreground: #383733;
-    --muted: #ece8de;
-    --muted-foreground: #6b6a63;
-    --accent: #e6e1d5;
+    --secondary: #f2f3f5;
+    --secondary-foreground: #3b3f47;
+    --muted: #f2f3f5;
+    --muted-foreground: #656a74;
+    --accent: #e9ebef;
     --accent-foreground: #1a1a17;
     --primary: #1a1a17;
     --primary-foreground: #fdfdfc;
@@ -158,8 +158,8 @@
     --me-a: #1a1a17;
     --me-b: #1a1a17;
     --chat-user: #1a1a17;
-    --chat-user-foreground: #f5f2eb;
-    --chat-assistant: #ece8de;
+    --chat-user-foreground: #f5f6f8;
+    --chat-assistant: #f2f3f5;
 
     /* Elevation: hairline ring plus layered soft shadow, tinted with ink */
     --ring-hair: 0 0 0 0.5px rgba(26, 26, 23, 0.16);
@@ -2923,17 +2923,17 @@
     --na-danger: #ce2d32;
     --na-soft: rgba(53, 105, 232, 0.10);
     --na-ink: #1a1a17;
-    --na-nav: #f5f2eb;
-    --na-canvas: #f5f2eb;
+    --na-nav: #f5f6f8;
+    --na-canvas: #f5f6f8;
     --na-paper: #ffffff;
-    --na-muted: #6b6a63;
+    --na-muted: #656a74;
     --na-line: rgba(26, 26, 23, 0.08);
     --na-line-strong: rgba(26, 26, 23, 0.14);
-    --na-inset: #ece8de;
-    --na-selected: #e6e1d5;
+    --na-inset: #f2f3f5;
+    --na-selected: #e9ebef;
     --na-hover: rgba(26, 26, 23, 0.045);
-    --na-control: #e6e1d5;
-    --na-user-bubble: #ece8de;
+    --na-control: #e9ebef;
+    --na-user-bubble: #f2f3f5;
     --na-user-bubble-ink: #1a1a17;
     --na-user-bubble-border: transparent;
     --na-send-bg: #1a1a17;
@@ -4991,7 +4991,7 @@
     padding: 4px 9px 5px;
     font-size: 11px;
     font-weight: 600;
-    color: var(--muted-foreground, var(--na-muted, #6b6a63));
+    color: var(--muted-foreground, var(--na-muted, #656a74));
   }
   .na-pet-ctx-item {
     width: 100%;
@@ -5015,7 +5015,7 @@
   }
   .na-pet-ctx-item > svg {
     flex: none;
-    color: var(--muted-foreground, var(--na-muted, #6b6a63));
+    color: var(--muted-foreground, var(--na-muted, #656a74));
   }
   .na-pet-ctx-item:hover {
     background: var(--secondary, var(--na-inset, rgba(26, 26, 23, 0.06)));
