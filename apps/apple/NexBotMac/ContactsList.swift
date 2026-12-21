@@ -57,7 +57,9 @@ struct ContactsList: View {
             if ui.agentsVisible {
                 if collapsed {
                     agentDockList
+                        .transition(.opacity.combined(with: .offset(x: -8)))
                     dockAgentAdd
+                        .transition(.opacity.combined(with: .offset(x: -8)))
                 } else {
                     let canViewTimeline = false
                     AgentSessionList(
@@ -73,12 +75,13 @@ struct ContactsList: View {
                         shortcutsEnabled: ui.agentComposing == nil,
                         directoryCache: agentDirectory
                     )
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .offset(x: -8)))
                 }
             } else {
                 if !collapsed {
                     macBotToolbar
                         .disabled(workspace.state == nil)
+                        .transition(.opacity.combined(with: .offset(x: -8)))
                 }
 
                 if workspace.state == nil {
@@ -113,8 +116,11 @@ struct ContactsList: View {
                     }
                     .scrollIndicators(.never)
                     .padding(.horizontal, collapsed ? -8 : 0)
-                    .transition(.opacity)
-                    if collapsed { dockAdd }
+                    .transition(.opacity.combined(with: .offset(x: -8)))
+                    if collapsed {
+                        dockAdd
+                            .transition(.opacity.combined(with: .offset(x: -8)))
+                    }
                 }
             }
             if !(ui.agentsVisible && collapsed) {
@@ -179,6 +185,7 @@ struct ContactsList: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 10)
             .padding(.bottom, 4)
+            .transition(.opacity.combined(with: .offset(x: -6)))
         } else {
             HStack(spacing: 4) {
                 RailToggleButton(
@@ -211,6 +218,7 @@ struct ContactsList: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 56)
+            .transition(.opacity.combined(with: .offset(x: -8)))
         }
     }
 
@@ -258,10 +266,14 @@ struct ContactsList: View {
                 .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                 .buttonStyle(.plain)
             } else {
-                macBotPill(title: "待办", symbol: "checklist", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                macBotPill(title: "待办", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                    Image(systemName: "checklist").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                } action: {
                     ui.page = .todos
                 }
-                macBotPill(title: "知识库", symbol: "books.vertical", count: 0, attention: false, active: ui.page == .library) {
+                macBotPill(title: "知识库", count: 0, attention: false, active: ui.page == .library) {
+                    FeltLibraryMark(size: 23)
+                } action: {
                     ui.page = .library
                 }
                 Spacer(minLength: 4)
@@ -279,10 +291,17 @@ struct ContactsList: View {
         .padding(.vertical, 2)
     }
 
-    private func macBotPill(title: String, symbol: String, count: Int, attention: Bool, active: Bool, action: @escaping () -> Void) -> some View {
+    private func macBotPill<Icon: View>(
+        title: String,
+        count: Int,
+        attention: Bool,
+        active: Bool,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                icon()
                 Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
                 if count > 0 {
                     Text(count > 99 ? "99+" : "\(count)")

@@ -271,10 +271,13 @@ struct ContactsView: View {
             }
             Divider().overlay(Theme.hairline).padding(.horizontal, 12)
             Button { nav.push(.library) } label: {
-                Label("知识库", systemImage: "books.vertical")
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
-                    .contentShape(Rectangle())
+                HStack(spacing: 8) {
+                    FeltLibraryMark(size: 23)
+                    Text("知识库")
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                .contentShape(Rectangle())
             }
         }
         .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
@@ -688,13 +691,13 @@ struct ContactsView: View {
 
                     Button { nav.push(.library) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "books.vertical").accessibilityHidden(true)
+                            FeltLibraryMark(size: 23)
                             Text("知识库").fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
                         .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
-                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .padding(.leading, 9).padding(.trailing, 12).padding(.vertical, 5)
                         .background(Theme.secondary, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }

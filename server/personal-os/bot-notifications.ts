@@ -23,6 +23,7 @@ export function unreadBotMessage(store: CoreStore, target: { messageId: string }
        AND NOT EXISTS (SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id = m.task_id)
        AND NOT ${isExternalGroupConversationSql("m.conversation_id", "gp")}
        AND (
+         (m.source_key LIKE 'knowledge-reminder:%' AND m.role='system' AND m.task_id IS NULL AND m.conversation_id IS NULL) OR
          (m.source_key LIKE 'answer:%' AND m.role = 'assistant') OR
          ((m.source_key LIKE 'job-report:%' OR (m.source_key LIKE 'routine-report:%' AND COALESCE(t.status, '') <> 'cancelled'))
           AND (m.role = 'assistant' OR (m.role = 'system' AND m.kind = 'error')))
@@ -41,6 +42,9 @@ export function botMessagePreview(vault: Pick<Vault, "allMaskEntries">, row: Row
   const headingName = routine ? /^定时任务「([^」\n]+)」/.exec(content)?.[1] : undefined;
   const subject = job ? row.job_title : routine ? (row.routine_name ?? headingName) : undefined;
   const title = formatBotTitle(clean, row.name, report ? subject : undefined);
+  if (String(row.source_key).startsWith("knowledge-reminder:")) {
+    return { report: false, urgent: false, title, body: "有新的主动提醒，打开 NexBot 查看" };
+  }
   const summary = report ? String(row.job_summary ?? stripReportHeading(content)) : content;
   if (report && (row.kind === "error" || row.job_state === "failed" || row.job_state === "blocked" || (routine && row.task_status === "failed"))) {
     const reason = row.job_state === "failed" ? publicModelFailure(summary) : summary;

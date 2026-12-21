@@ -1189,6 +1189,9 @@ private struct MessageRow: View {
                 } else {
                     Text(message.content).font(Theme.font(12)).foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity).textSelection(.enabled)
+                    if message.sourceKey.hasPrefix("knowledge-reminder:"), message.content != "[已遗忘]" {
+                        KnowledgeReminderLink(workspace: workspace)
+                    }
                 }
             }
         } else if message.isFromUser {

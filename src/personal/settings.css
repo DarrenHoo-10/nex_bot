@@ -183,3 +183,837 @@
 .rk-workspace .markdown a:not(.file-chip) { color: var(--foreground); text-decoration: underline; }
 .core-memory textarea { width: 100%; min-height: 110px; padding: 10px 12px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font-size: 13px; font-weight: 400; line-height: 1.7; resize: vertical; box-shadow: none; }
 .core-memory form + form { margin-top: 26px; }
+
+.knowledge-reminders {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 20px;
+  min-width: 0;
+  color: var(--foreground);
+}
+.knowledge-reminders .kr-card {
+  border-radius: var(--radius-lg, 14px);
+  border: 1px solid var(--border, var(--input));
+  background: var(--card);
+  overflow: hidden;
+  min-width: 0;
+}
+.knowledge-reminders .kr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 13px 16px;
+  margin: 0;
+  min-width: 0;
+}
+.knowledge-reminders .kr-row-main {
+  min-height: 60px;
+}
+.knowledge-reminders .kr-row + .kr-row,
+.knowledge-reminders .kr-row + .kr-more,
+.knowledge-reminders .kr-row + .kr-interests,
+.knowledge-reminders .kr-row + .kr-kw-section,
+.knowledge-reminders .kr-rules + .kr-row,
+.knowledge-reminders .kr-rules + .kr-interests {
+  border-top: 1px solid var(--border, var(--input));
+}
+.knowledge-reminders .kr-row-toggle { cursor: pointer; }
+.knowledge-reminders .kr-row-warn {
+  background: color-mix(in srgb, var(--warning, #b77d0c) 10%, transparent);
+}
+.knowledge-reminders .kr-row-note {
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 8px;
+  padding-block: 11px;
+}
+.knowledge-reminders .kr-warn-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warning-ink, var(--destructive));
+}
+.knowledge-reminders .kr-warn-note {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--warning-ink, var(--destructive));
+}
+.knowledge-reminders .kr-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.knowledge-reminders .kr-copy strong {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--foreground);
+}
+.knowledge-reminders .kr-copy strong.kr-title-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--warning-ink, var(--destructive));
+}
+.knowledge-reminders .kr-copy small {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.knowledge-reminders .kr-copy small.kr-text-warn {
+  color: var(--warning-ink, var(--destructive));
+}
+.knowledge-reminders .kr-tz-line {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+/* Collapsible "more settings" inside main card */
+.knowledge-reminders .kr-more {
+  min-width: 0;
+}
+.knowledge-reminders .kr-more-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 11px 16px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  word-break: keep-all;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.knowledge-reminders .kr-more-toggle::-webkit-details-marker {
+  display: none;
+}
+.knowledge-reminders .kr-more-toggle:hover,
+.knowledge-reminders .kr-more[open] > .kr-more-toggle {
+  background: var(--wash, var(--secondary));
+  color: var(--foreground);
+}
+.knowledge-reminders .kr-more-chevron {
+  flex: none;
+  transition: transform 0.16s ease;
+}
+.knowledge-reminders .kr-more[open] > .kr-more-toggle .kr-more-chevron {
+  transform: rotate(90deg);
+}
+.knowledge-reminders .kr-more-body {
+  border-top: 1px solid var(--border, var(--input));
+  min-width: 0;
+}
+.knowledge-reminders .kr-rules {
+  padding: 11px 16px;
+  background: var(--trough, var(--secondary));
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+.knowledge-reminders .kr-interests {
+  min-width: 0;
+}
+
+/* Switch */
+.knowledge-reminders input.kr-switch {
+  appearance: none;
+  width: 38px;
+  height: 22px;
+  flex: 0 0 38px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--switch-track, #82858d);
+  position: relative;
+  cursor: pointer;
+  transition: background-color 0.16s ease;
+}
+.knowledge-reminders input.kr-switch::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
+  transition: transform 0.16s ease;
+}
+.knowledge-reminders input.kr-switch:checked { background: var(--brand, #3569e8); }
+.knowledge-reminders input.kr-switch:checked::after { transform: translateX(16px); }
+.knowledge-reminders input.kr-switch:disabled { opacity: 0.48; cursor: default; }
+.knowledge-reminders input.kr-switch:focus-visible {
+  outline: 2px solid var(--brand, #3569e8);
+  outline-offset: 2px;
+}
+
+/* Select & segmented controls */
+.knowledge-reminders .kr-select {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--input);
+  border-radius: 8px;
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.knowledge-reminders .kr-select:hover:not(:disabled) { border-color: var(--border-hover, var(--input)); }
+.knowledge-reminders .kr-select:disabled { opacity: 0.5; cursor: default; }
+.knowledge-reminders :is(button, summary, select):focus-visible {
+  outline: 2px solid var(--brand, #3569e8);
+  outline-offset: 2px;
+}
+
+.knowledge-reminders .kr-seg {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  flex: none;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--trough, var(--secondary));
+  box-shadow: var(--recessed, inset 0 0 0 1px var(--border));
+}
+.knowledge-reminders .kr-seg button {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  word-break: keep-all;
+  writing-mode: horizontal-tb;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.knowledge-reminders .kr-seg button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--foreground); }
+.knowledge-reminders .kr-seg button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--shadow-raised, 0 1px 2px rgba(26, 26, 23, 0.1));
+}
+.knowledge-reminders .kr-seg button:disabled { opacity: 0.5; cursor: default; }
+
+/* Section groups */
+.knowledge-reminders .kr-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.knowledge-reminders .kr-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+.knowledge-reminders .kr-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.knowledge-reminders .kr-group-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  opacity: 0.8;
+}
+.knowledge-reminders .kr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+/* Keyword preferences */
+.knowledge-reminders .kr-kw-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+}
+.knowledge-reminders .kr-kw-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.knowledge-reminders .kr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+.knowledge-reminders .kr-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.knowledge-reminders .kr-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--foreground);
+}
+.knowledge-reminders .kr-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.knowledge-reminders .kr-count[data-over="true"] {
+  color: var(--destructive);
+  font-weight: 600;
+}
+.knowledge-reminders .kr-textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 58px;
+  padding: 8px 10px;
+  border: 1px solid var(--input);
+  border-radius: 8px;
+  background: var(--trough, var(--background));
+  color: var(--foreground);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.knowledge-reminders .kr-textarea::placeholder {
+  color: var(--muted-foreground);
+  opacity: 0.78;
+}
+.knowledge-reminders .kr-textarea:focus {
+  outline: none;
+  background: var(--card);
+  border-color: var(--brand, #3569e8);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand, #3569e8) 16%, transparent);
+}
+.knowledge-reminders .kr-textarea:disabled { opacity: 0.55; }
+.knowledge-reminders .kr-kw-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+.knowledge-reminders .kr-hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+.knowledge-reminders .kr-kw-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Buttons */
+.knowledge-reminders button.kr-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 5px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  word-break: keep-all;
+  writing-mode: horizontal-tb;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+.knowledge-reminders button.kr-btn:disabled { opacity: 0.45; cursor: default; }
+.knowledge-reminders button.kr-btn-primary {
+  background: var(--primary, #1a1a17);
+  color: var(--primary-foreground, #fdfdfc);
+}
+.knowledge-reminders button.kr-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary, #1a1a17) 86%, var(--background));
+}
+.knowledge-reminders button.kr-btn-secondary {
+  border-color: var(--border-strong, var(--input));
+  background: var(--card);
+  color: var(--foreground);
+}
+.knowledge-reminders button.kr-btn-secondary:hover:not(:disabled) {
+  background: var(--wash, var(--secondary));
+  border-color: var(--border-hover, var(--input));
+}
+.knowledge-reminders button.kr-btn-ghost {
+  color: var(--muted-foreground);
+  padding-inline: 10px;
+}
+.knowledge-reminders button.kr-btn-ghost:hover:not(:disabled) {
+  background: var(--wash, var(--secondary));
+  color: var(--foreground);
+}
+.knowledge-reminders button.kr-btn-link {
+  min-height: 28px;
+  padding: 2px 4px;
+  border: 0;
+  color: var(--link, var(--brand));
+  font-size: 12px;
+}
+.knowledge-reminders button.kr-btn-link:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.knowledge-reminders button.kr-refresh {
+  min-height: 30px;
+  padding: 4px 9px;
+}
+
+/* Pending review list & status badges */
+.knowledge-reminders .kr-empty {
+  padding: 20px 16px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.knowledge-reminders .kr-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 13px 16px;
+  min-width: 0;
+}
+.knowledge-reminders .kr-item[data-has-insight="true"] {
+  align-items: start;
+}
+.knowledge-reminders .kr-item + .kr-item {
+  border-top: 1px solid var(--border, var(--input));
+}
+.knowledge-reminders .kr-item-main {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.knowledge-reminders .kr-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  min-width: 0;
+}
+.knowledge-reminders .kr-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex: none;
+}
+.knowledge-reminders .kr-kind-connection {
+  color: var(--link, var(--brand-ink));
+  background: color-mix(in srgb, var(--link, #3569e8) 9%, transparent);
+}
+.knowledge-reminders .kr-kind-stale {
+  color: var(--warning-ink, #9a6a0a);
+  background: color-mix(in srgb, var(--warning, #b77d0c) 14%, transparent);
+}
+.knowledge-reminders .kr-kind-conflict {
+  color: var(--destructive, #ce2d32);
+  background: color-mix(in srgb, var(--destructive, #ce2d32) 11%, transparent);
+}
+.knowledge-reminders .kr-item-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.knowledge-reminders .kr-item[data-muted="true"] .kr-item-title {
+  color: var(--muted-foreground);
+}
+.knowledge-reminders .kr-item-reason {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.knowledge-reminders .kr-insight-advice {
+  margin: 3px 0 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--secondary) 65%, var(--card));
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--foreground);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.knowledge-reminders .kr-evidence {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  min-width: 0;
+}
+.knowledge-reminders .kr-evidence-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 5px 8px;
+  margin-left: -8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  list-style: none;
+  user-select: none;
+  white-space: nowrap;
+  word-break: keep-all;
+}
+.knowledge-reminders .kr-evidence-toggle::-webkit-details-marker {
+  display: none;
+}
+.knowledge-reminders .kr-evidence-toggle:hover {
+  background: var(--wash, var(--secondary));
+  color: var(--foreground);
+}
+.knowledge-reminders .kr-evidence-chevron {
+  flex: none;
+  transition: transform 0.14s ease;
+}
+.knowledge-reminders .kr-evidence[open] > .kr-evidence-toggle .kr-evidence-chevron {
+  transform: rotate(90deg);
+}
+.knowledge-reminders .kr-evidence-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+.knowledge-reminders .kr-evidence-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.knowledge-reminders .kr-source {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border, var(--input));
+  background: var(--trough, var(--secondary));
+  min-width: 0;
+}
+.knowledge-reminders .kr-source-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.knowledge-reminders .kr-source-label {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border, var(--input));
+  background: var(--card);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.knowledge-reminders .kr-source-title {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.45;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.knowledge-reminders .kr-source-date {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.knowledge-reminders .kr-source-excerpt {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.knowledge-reminders .kr-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.knowledge-reminders .kr-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.knowledge-reminders .kr-badge-eligible {
+  color: var(--brand-ink, var(--brand));
+  background: color-mix(in srgb, var(--brand, #3569e8) 11%, transparent);
+}
+.knowledge-reminders .kr-badge-review {
+  color: var(--muted-foreground);
+  background: var(--secondary);
+}
+.knowledge-reminders .kr-badge-muted {
+  color: var(--muted-foreground);
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--border-strong, var(--input));
+}
+.knowledge-reminders .kr-badge-notified {
+  color: var(--success-ink, #17785e);
+  background: color-mix(in srgb, var(--success, #1a7e64) 11%, transparent);
+  border-color: color-mix(in srgb, var(--success, #1a7e64) 22%, transparent);
+}
+.knowledge-reminders .kr-item-actions {
+  grid-column: 2;
+  grid-row: 1;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.knowledge-reminders button.kr-list-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 0;
+  border-top: 1px solid var(--border, var(--input));
+  background: transparent;
+  color: var(--link, var(--brand));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  word-break: keep-all;
+  writing-mode: horizontal-tb;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.knowledge-reminders button.kr-list-toggle:hover {
+  background: var(--wash, var(--secondary));
+}
+.knowledge-reminders .kr-list-toggle-icon {
+  flex: none;
+  transition: transform 0.16s ease;
+}
+.knowledge-reminders .kr-list-toggle-icon.is-open {
+  transform: rotate(180deg);
+}
+.knowledge-reminders .kr-footnote {
+  margin: 0;
+  padding: 0 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+.knowledge-reminders .kr-status {
+  display: block;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.knowledge-reminders .kr-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--destructive) 25%, transparent);
+  background: color-mix(in srgb, var(--destructive) 8%, transparent);
+  color: var(--destructive);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.knowledge-reminders .kr-alert > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.knowledge-reminders .kr-spin { animation: kr-spin 0.9s linear infinite; }
+@keyframes kr-spin { to { transform: rotate(360deg); } }
+
+@container (max-width: 520px) {
+  .knowledge-reminders .kr-row { flex-wrap: wrap; padding: 13px 14px; }
+  .knowledge-reminders .kr-row-toggle,
+  .knowledge-reminders .kr-row-note { flex-wrap: nowrap; }
+  .knowledge-reminders .kr-more-toggle,
+  .knowledge-reminders .kr-rules,
+  .knowledge-reminders .kr-kw-section,
+  .knowledge-reminders .kr-item { padding-inline: 14px; }
+  .knowledge-reminders .kr-select { width: 100%; min-height: 40px; }
+  .knowledge-reminders .kr-seg { width: 100%; }
+  .knowledge-reminders .kr-seg button { min-height: 36px; padding: 0 8px; }
+  .knowledge-reminders .kr-kw-grid { grid-template-columns: 1fr; }
+  .knowledge-reminders .kr-kw-footer { align-items: flex-start; }
+  .knowledge-reminders .kr-kw-actions { width: 100%; justify-content: flex-end; }
+  .knowledge-reminders button.kr-btn { min-height: 36px; padding: 7px 12px; }
+  .knowledge-reminders button.kr-btn-link { min-height: 30px; padding: 3px 4px; }
+  .knowledge-reminders button.kr-refresh { min-height: 34px; padding: 5px 10px; }
+  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
+  .knowledge-reminders .kr-item { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .knowledge-reminders .kr-item[data-has-insight="true"] { align-items: stretch; }
+  .knowledge-reminders .kr-item-main,
+  .knowledge-reminders .kr-item-actions,
+  .knowledge-reminders .kr-evidence { grid-column: 1; grid-row: auto; }
+  .knowledge-reminders .kr-item-actions { flex-wrap: wrap; justify-content: flex-end; padding-top: 2px; }
+}
+@media (max-width: 560px) {
+  .knowledge-reminders .kr-row { flex-wrap: wrap; }
+  .knowledge-reminders .kr-row-toggle,
+  .knowledge-reminders .kr-row-note { flex-wrap: nowrap; }
+  .knowledge-reminders .kr-select { width: 100%; min-height: 40px; }
+  .knowledge-reminders .kr-seg { width: 100%; }
+  .knowledge-reminders .kr-seg button { min-height: 36px; }
+  .knowledge-reminders .kr-kw-grid { grid-template-columns: 1fr; }
+  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
+  .knowledge-reminders .kr-item { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .knowledge-reminders .kr-item-main,
+  .knowledge-reminders .kr-item-actions,
+  .knowledge-reminders .kr-evidence { grid-column: 1; grid-row: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .knowledge-reminders input.kr-switch,
+  .knowledge-reminders input.kr-switch::after,
+  .knowledge-reminders .kr-seg button,
+  .knowledge-reminders button.kr-btn,
+  .knowledge-reminders button.kr-list-toggle,
+  .knowledge-reminders .kr-list-toggle-icon,
+  .knowledge-reminders .kr-more-toggle,
+  .knowledge-reminders .kr-more-chevron,
+  .knowledge-reminders .kr-textarea,
+  .knowledge-reminders .kr-evidence-chevron { transition: none; }
+  .knowledge-reminders .kr-spin { animation: none; }
+}
+
+.rk-workspace .reminder-review {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 12px;
+  color: var(--brand);
+  font-size: 13px;
+  white-space: nowrap;
+  word-break: keep-all;
+  writing-mode: horizontal-tb;
+}
+.rk-workspace dialog.kr-sheet {
+  margin: auto;
+  padding: 16px 20px 20px;
+  width: min(460px, 100vw - 32px);
+  max-width: none;
+  max-height: calc(92 * var(--nex-vh, 1dvh));
+  background: var(--card);
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  box-shadow: var(--shadow-float);
+  text-align: left;
+}
+.rk-workspace dialog.kr-sheet[open] { display: flex; flex-direction: column; gap: 12px; }
+.rk-workspace dialog.kr-sheet::backdrop { background: var(--overlay, #12151f55); backdrop-filter: blur(3px); }
+.rk-workspace .reminder-dialog {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  text-align: left;
+}
+@media (max-width: 540px) {
+  .rk-workspace dialog.kr-sheet {
+    width: 100%;
+    margin: auto 0 0;
+    padding: 10px 16px max(16px, env(safe-area-inset-bottom));
+    border-radius: 22px 22px 0 0;
+    border: 0;
+  }
+  .rk-workspace dialog.kr-sheet > :first-child button { min-height: 44px; min-width: 44px; }
+}
+.reminder-dialog .knowledge-reminders {
+  margin-top: 0;
+}

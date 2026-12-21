@@ -92,7 +92,7 @@ import type {
 
 import { httpErrorText, readJson, userErrorText } from "../../lib/http-errors";
 
-export function markSeen(target: { key: CliSessionKey } | { all: true }) {
+export function markSeen(target: { key: CliSessionKey; source?: import("../../../shared/cli-agents").CliSeenSource } | { all: true }) {
   return call<{ ok: true }>("/seen", target);
 }
 

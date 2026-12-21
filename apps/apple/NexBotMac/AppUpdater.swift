@@ -1165,6 +1165,8 @@ final class AppUpdater {
                 let drainDeadline = Date().addingTimeInterval(30)
                 while true {
                     var allDrained = true
+                    var hadStatusFailure = false
+                    var observedActiveTotal = 0
                     for i in journalStore.journal.profiles.indices where journalStore.journal.profiles[i].wasActiveBeforeHandoff {
                         let profileURL = URL(fileURLWithPath: journalStore.journal.profiles[i].profileDir)
                         let stopPreempted: Bool
@@ -1178,10 +1180,17 @@ final class AppUpdater {
                             journalStore.journal.stopIntent = true
                             try await abortPreSwap(requestedPhase: "stop_preempted", reason: "排空期间检测到停止后台指令，更新已取消")
                         }
-                        guard let handle = ipcByProfile[profileURL.path],
-                              let st = try? await handle.handoffStatus()
-                        else {
+                        guard let handle = ipcByProfile[profileURL.path] else {
                             allDrained = false
+                            hadStatusFailure = true
+                            continue
+                        }
+                        let st: JSONValue
+                        do {
+                            st = try await handle.handoffStatus()
+                        } catch {
+                            allDrained = false
+                            hadStatusFailure = true
                             continue
                         }
                         let desired = st["desiredState"]?.stringValue ?? ""
@@ -1191,11 +1200,17 @@ final class AppUpdater {
                             try await abortPreSwap(requestedPhase: "stop_preempted", reason: "排空期间检测到停止后台指令，更新已取消")
                         }
                         let activeTotal = st["workload"]?["activeTotal"]?.intValue ?? 0
-                        if activeTotal > 0 { allDrained = false }
+                        if activeTotal > 0 {
+                            allDrained = false
+                            observedActiveTotal += activeTotal
+                        }
                     }
                     if allDrained { break }
                     if Date() >= drainDeadline {
-                        try await abortPreSwap(requestedPhase: "deferred", reason: "后台任务正在执行，更新已延后")
+                        let reason = (hadStatusFailure && observedActiveTotal == 0)
+                            ? "无法查询后台排空状态，更新已延后"
+                            : "后台任务正在执行，更新已延后"
+                        try await abortPreSwap(requestedPhase: "deferred", reason: reason)
                     }
                     try? await Task.sleep(for: .milliseconds(150))
                 }
@@ -1883,6 +1898,9 @@ struct UpdateBanner: View {
             .padding(.horizontal, 14).padding(.vertical, 8)
             .background(Theme.card)
             .overlay(alignment: .bottom) { Hairline(vertical: false) }
+            .onChange(of: updater.installing) { _, installing in
+                if installing { error = nil }
+            }
         }
     }
 }

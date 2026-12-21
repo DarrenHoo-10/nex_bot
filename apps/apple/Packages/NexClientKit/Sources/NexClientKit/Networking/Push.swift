@@ -218,38 +218,80 @@ public struct MobilePushSyncState<Target: Equatable & Sendable>: Sendable {
         }
     }
 
+    public enum SyncDecision: Equatable, Sendable {
+        /// Idle and the server has already acknowledged this exact target (`desired` updated).
+        case alreadyAcknowledged
+        /// Idle automatic retry deferred until the failure cooldown expires.
+        case deferredByCooldown
+        /// Another upload is in flight; `desired` has been updated so completion converges to it.
+        case coalescedInFlight
+        /// Idle and ready to upload immediately (`desired` and `inFlight` set to `target`).
+        case start(Job)
+    }
+
     public private(set) var generation: UInt64 = 0
     public private(set) var desired: Target?
     public private(set) var inFlight: Target?
     public private(set) var acknowledged: Target?
+    public private(set) var lastAcknowledgedAt: Date?
+    public private(set) var lastFailureAt: Date?
+    public private(set) var lastServerMismatchInvalidatedAt: Date?
 
     public init() {}
+
+    /// Unified sync entry decision used by `RemoteNotifications.sync`.
+    /// When a request is already in flight, always updates `desired` (even if `acknowledged == target`,
+    /// e.g. A confirmed -> B in flight -> A selected again) so completion converges to the latest target.
+    public mutating func planSync(
+        _ target: Target,
+        automatic: Bool,
+        now: Date = Date(),
+        failureCooldown: TimeInterval = 10
+    ) -> SyncDecision {
+        if inFlight != nil {
+            desired = target
+            return .coalescedInFlight
+        }
+        if acknowledged == target {
+            desired = target
+            return .alreadyAcknowledged
+        }
+        if automatic && desired == target && !canAttemptAutomaticSync(now: now, failureCooldown: failureCooldown) {
+            return .deferredByCooldown
+        }
+        desired = target
+        inFlight = target
+        return .start(Job(generation: generation, target: target))
+    }
 
     /// Records the newest target. Returns a job to run immediately when idle and not already
     /// acknowledged; while a request is in flight, merely updates `desired` so duplicates coalesce
     /// and completion converges to the newest target.
     public mutating func enqueue(_ target: Target) -> Job? {
-        desired = target
-        guard inFlight == nil else { return nil }
-        if acknowledged == target { return nil }
-        inFlight = target
-        return Job(generation: generation, target: target)
+        switch planSync(target, automatic: false) {
+        case .start(let job): return job
+        case .alreadyAcknowledged, .deferredByCooldown, .coalescedInFlight: return nil
+        }
     }
 
     /// Processes the outcome of `job`. Returns `accepted == false` for stale jobs from a previous
     /// generation. Never returns the same failed target to avoid busy retry loops; if `desired`
     /// moved while `job` was in flight (e.g. A -> B -> A), immediately schedules `desired`.
-    public mutating func complete(_ job: Job, registered: Bool?) -> Completion {
+    public mutating func complete(_ job: Job, registered: Bool?, now: Date = Date()) -> Completion {
         guard job.generation == generation, inFlight == job.target else {
             return Completion(accepted: false, next: nil)
         }
         inFlight = nil
         if registered == true {
             acknowledged = job.target
+            lastAcknowledgedAt = now
+            lastFailureAt = nil
         } else {
             // An uncertain/failed or disabled attempt invalidates any earlier acknowledgement so
             // a future sync will retry rather than assuming the server still holds an older target.
             acknowledged = nil
+            lastAcknowledgedAt = nil
+            lastFailureAt = now
         }
         guard let latest = desired, latest != job.target else {
             return Completion(accepted: true, next: nil)
@@ -261,12 +303,48 @@ public struct MobilePushSyncState<Target: Equatable & Sendable>: Sendable {
         return Completion(accepted: true, next: Job(generation: generation, target: latest))
     }
 
+    /// Rate-limits automatic retries after a recent failure so reconnects or scene changes never busy-loop.
+    public func canAttemptAutomaticSync(now: Date = Date(), failureCooldown: TimeInterval = 10) -> Bool {
+        guard let lastFailureAt else { return true }
+        return now.timeIntervalSince(lastFailureAt) >= failureCooldown
+    }
+
+    /// Invalidates an older acknowledgement on foreground return or reconnect (for Cores that do not
+    /// report `apnsRegistered`) without disturbing an in-flight upload.
+    @discardableResult
+    public mutating func invalidateAcknowledgedIfStale(now: Date = Date(), maxAge: TimeInterval = 60) -> Bool {
+        guard inFlight == nil, acknowledged != nil,
+              let lastAcknowledgedAt, now.timeIntervalSince(lastAcknowledgedAt) >= maxAge else {
+            return false
+        }
+        acknowledged = nil
+        self.lastAcknowledgedAt = nil
+        return true
+    }
+
+    /// Invalidates a local acknowledgement when Core reports the session is no longer registered,
+    /// rate-limited so a server misconfiguration cannot cause an infinite re-register loop.
+    @discardableResult
+    public mutating func invalidateAcknowledgedForServerMismatch(now: Date = Date(), cooldown: TimeInterval = 15) -> Bool {
+        guard inFlight == nil, acknowledged != nil else { return false }
+        if let prev = lastServerMismatchInvalidatedAt, now.timeIntervalSince(prev) < cooldown {
+            return false
+        }
+        acknowledged = nil
+        lastAcknowledgedAt = nil
+        lastServerMismatchInvalidatedAt = now
+        return true
+    }
+
     /// Drops all pending, in-flight, and acknowledged state (logout, workspace switch, revoked auth).
     public mutating func reset() {
         generation &+= 1
         desired = nil
         inFlight = nil
         acknowledged = nil
+        lastAcknowledgedAt = nil
+        lastFailureAt = nil
+        lastServerMismatchInvalidatedAt = nil
     }
 
     /// Clears acknowledgement and invalidates in-flight jobs (e.g. Core rebooted or token rotated)
@@ -275,6 +353,317 @@ public struct MobilePushSyncState<Target: Equatable & Sendable>: Sendable {
         generation &+= 1
         inFlight = nil
         acknowledged = nil
+        lastAcknowledgedAt = nil
+        lastFailureAt = nil
+    }
+}
+
+/// Platform-independent snapshot of iOS system notification permissions and display surfaces.
+public struct MobileNotificationSystemSettings: Equatable, Sendable {
+    public enum Authorization: Equatable, Sendable {
+        case notDetermined
+        case denied
+        case authorized
+        case provisional
+        case ephemeral
+
+        public var isAllowed: Bool {
+            switch self {
+            case .authorized, .provisional, .ephemeral: true
+            case .notDetermined, .denied: false
+            }
+        }
+    }
+
+    public enum DisplaySetting: Equatable, Sendable {
+        case notSupported
+        case disabled
+        case enabled
+    }
+
+    public var authorization: Authorization
+    public var lockScreen: DisplaySetting
+    public var alert: DisplaySetting
+    public var notificationCenter: DisplaySetting
+
+    public init(
+        authorization: Authorization = .notDetermined,
+        lockScreen: DisplaySetting = .notSupported,
+        alert: DisplaySetting = .notSupported,
+        notificationCenter: DisplaySetting = .notSupported
+    ) {
+        self.authorization = authorization
+        self.lockScreen = lockScreen
+        self.alert = alert
+        self.notificationCenter = notificationCenter
+    }
+
+    public var isLockScreenDisabled: Bool {
+        authorization.isAllowed && lockScreen == .disabled
+    }
+
+    public var isNotificationCenterDisabled: Bool {
+        authorization.isAllowed && notificationCenter == .disabled
+    }
+
+    public var areAllDisplaysDisabled: Bool {
+        authorization.isAllowed
+            && lockScreen == .disabled
+            && alert == .disabled
+            && notificationCenter == .disabled
+    }
+}
+
+/// Truthful push delivery readiness resolved from local permissions, device token, and server confirmation.
+/// Never displays an unconfirmed or failed push registration as ready, and never includes raw errors or secrets.
+public enum MobilePushReadiness: Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case none
+        case openSettings
+        case requestPermission
+        case retry
+    }
+
+    case disabled
+    case permissionDenied
+    case permissionNotDetermined
+    case serverUnconfigured
+    case bundleMismatch
+    case environmentMissing
+    case deviceTokenFailed
+    case uploadFailed
+    case disconnected
+    case confirming
+    case deliveryIssue
+    case alertsDisabled
+    case lockScreenAndNotificationCenterDisabled
+    case notificationCenterDisabled
+    case lockScreenDisabled
+    case ready
+
+    public struct Input: Equatable, Sendable {
+        public var masterEnabled: Bool
+        public var system: MobileNotificationSystemSettings
+        public var hasWorkspaceState: Bool
+        public var isConnected: Bool
+        public var serverApnsTopic: String?
+        public var appBundleID: String?
+        public var hasValidApnsEnvironment: Bool
+        public var serverRejectedDisabled: Bool
+        public var deviceTokenFailed: Bool
+        public var uploadFailed: Bool
+        public var hasDeviceToken: Bool
+        public var isSyncing: Bool
+        public var registrationConfirmed: Bool
+        public var serverRegistered: Bool?
+        public var serverDeliveryIssue: Bool
+
+        public init(
+            masterEnabled: Bool,
+            system: MobileNotificationSystemSettings,
+            hasWorkspaceState: Bool,
+            isConnected: Bool,
+            serverApnsTopic: String?,
+            appBundleID: String?,
+            hasValidApnsEnvironment: Bool,
+            serverRejectedDisabled: Bool,
+            deviceTokenFailed: Bool,
+            uploadFailed: Bool,
+            hasDeviceToken: Bool,
+            isSyncing: Bool,
+            registrationConfirmed: Bool,
+            serverRegistered: Bool?,
+            serverDeliveryIssue: Bool
+        ) {
+            self.masterEnabled = masterEnabled
+            self.system = system
+            self.hasWorkspaceState = hasWorkspaceState
+            self.isConnected = isConnected
+            self.serverApnsTopic = serverApnsTopic
+            self.appBundleID = appBundleID
+            self.hasValidApnsEnvironment = hasValidApnsEnvironment
+            self.serverRejectedDisabled = serverRejectedDisabled
+            self.deviceTokenFailed = deviceTokenFailed
+            self.uploadFailed = uploadFailed
+            self.hasDeviceToken = hasDeviceToken
+            self.isSyncing = isSyncing
+            self.registrationConfirmed = registrationConfirmed
+            self.serverRegistered = serverRegistered
+            self.serverDeliveryIssue = serverDeliveryIssue
+        }
+    }
+
+    public static func resolve(_ input: Input) -> MobilePushReadiness {
+        guard input.masterEnabled else { return .disabled }
+        switch input.system.authorization {
+        case .denied:
+            return .permissionDenied
+        case .notDetermined:
+            return .permissionNotDetermined
+        case .authorized, .provisional, .ephemeral:
+            break
+        }
+        guard input.hasWorkspaceState else {
+            return input.isConnected ? .confirming : .disconnected
+        }
+        if input.serverRejectedDisabled || input.serverApnsTopic == nil {
+            return .serverUnconfigured
+        }
+        if let topic = input.serverApnsTopic, topic != input.appBundleID {
+            return .bundleMismatch
+        }
+        if !input.hasValidApnsEnvironment {
+            return .environmentMissing
+        }
+        if input.deviceTokenFailed {
+            return .deviceTokenFailed
+        }
+        if input.uploadFailed {
+            return .uploadFailed
+        }
+        if !input.isConnected {
+            return .disconnected
+        }
+        if input.isSyncing || !input.hasDeviceToken || !input.registrationConfirmed || input.serverRegistered == false {
+            return .confirming
+        }
+        if input.system.areAllDisplaysDisabled {
+            return .alertsDisabled
+        }
+        if input.system.isLockScreenDisabled && input.system.isNotificationCenterDisabled {
+            return .lockScreenAndNotificationCenterDisabled
+        }
+        if input.system.isNotificationCenterDisabled {
+            return .notificationCenterDisabled
+        }
+        if input.system.isLockScreenDisabled {
+            return .lockScreenDisabled
+        }
+        if input.serverDeliveryIssue {
+            return .deliveryIssue
+        }
+        return .ready
+    }
+
+    /// True while Core already holds an active alert push registration for this session, so a
+    /// transient re-upload failure (such as updating a Live Activity token) must not simultaneously
+    /// turn on local fallback notifications and double-deliver.
+    public static func hasActiveServerRegistration(
+        enabled: Bool,
+        authorized: Bool,
+        serverRejectedDisabled: Bool,
+        deviceTokenFailed: Bool,
+        registrationConfirmed: Bool,
+        serverRegistered: Bool?,
+        lastConfirmedAlertsEnabled: Bool?
+    ) -> Bool {
+        guard enabled, authorized, !serverRejectedDisabled, !deviceTokenFailed else { return false }
+        if registrationConfirmed { return true }
+        guard serverRegistered == true else { return false }
+        return lastConfirmedAlertsEnabled ?? true
+    }
+
+    public var statusText: String? {
+        switch self {
+        case .disabled, .ready: nil
+        case .permissionDenied: "系统通知已关闭，请在系统设置中开启"
+        case .permissionNotDetermined: "未获取系统通知权限，请先允许通知"
+        case .serverUnconfigured: "服务端未配置推送，锁屏或后台无法接收"
+        case .bundleMismatch: "服务端推送配置与当前应用不匹配"
+        case .environmentMissing: "当前安装包未配置推送环境"
+        case .deviceTokenFailed: "设备推送注册失败，锁屏或后台暂时无法接收"
+        case .uploadFailed: "推送注册失败，锁屏或后台暂时无法接收"
+        case .disconnected: "当前未连接服务端，恢复后重新确认推送"
+        case .confirming: "正在确认推送连接…"
+        case .deliveryIssue: "近期服务端推送投递异常，后台可能收不到提醒"
+        case .alertsDisabled: "系统已关闭锁屏、通知中心与横幅显示，请在系统设置中开启"
+        case .lockScreenAndNotificationCenterDisabled: "系统未开启锁屏与通知中心显示，仅横幅不会保留卡片"
+        case .notificationCenterDisabled: "系统未开启通知中心显示，通知中心不会保留卡片"
+        case .lockScreenDisabled: "系统未开启锁屏显示，锁屏时收不到提醒卡片"
+        }
+    }
+
+    public var isWarning: Bool {
+        switch self {
+        case .disabled, .ready, .confirming, .disconnected: false
+        case .permissionDenied, .permissionNotDetermined, .serverUnconfigured, .bundleMismatch,
+             .environmentMissing, .deviceTokenFailed, .uploadFailed, .deliveryIssue,
+             .alertsDisabled, .lockScreenAndNotificationCenterDisabled,
+             .notificationCenterDisabled, .lockScreenDisabled: true
+        }
+    }
+
+    public var action: Action {
+        switch self {
+        case .permissionDenied, .alertsDisabled, .lockScreenAndNotificationCenterDisabled,
+             .notificationCenterDisabled, .lockScreenDisabled: .openSettings
+        case .permissionNotDetermined: .requestPermission
+        case .deviceTokenFailed, .uploadFailed, .deliveryIssue: .retry
+        case .disabled, .serverUnconfigured, .bundleMismatch, .environmentMissing,
+             .disconnected, .confirming, .ready: .none
+        }
+    }
+}
+
+/// Platform-independent interruption level mirroring `UNNotificationInterruptionLevel`.
+public enum MobileNotificationInterruptionLevel: Equatable, Sendable {
+    case passive
+    case active
+    case timeSensitive
+    case critical
+}
+
+/// Foreground presentation decision for iOS notifications (remote APNs and local fallback).
+public enum MobileForegroundNotificationDecision: Equatable, Sendable {
+    case suppress
+    case present(banner: Bool, list: Bool, sound: Bool)
+}
+
+public enum MobileForegroundNotificationPolicy {
+    public static func decide(
+        activeSessionID: String?,
+        payloadSessionID: String?,
+        cliSessionKey: String?,
+        botID: String?,
+        botKind: String?,
+        interruptionLevel: MobileNotificationInterruptionLevel = .active,
+        hasSound: Bool,
+        isViewingCliSession: (String) -> Bool,
+        activeBotID: String?,
+        preference: MobileNotificationPreference?
+    ) -> MobileForegroundNotificationDecision {
+        // Fail closed on account/workspace mismatch or logged-out state.
+        guard let activeSessionID, !activeSessionID.isEmpty,
+              let payloadSessionID, payloadSessionID == activeSessionID else {
+            return .suppress
+        }
+        let presentation: MobileForegroundNotificationDecision = switch interruptionLevel {
+        case .passive:
+            // Passive ordinary replies and throttled items stay quietly in Notification Center without a banner.
+            .present(banner: false, list: true, sound: false)
+        case .active, .timeSensitive, .critical:
+            .present(banner: true, list: true, sound: hasSound)
+        }
+        if let cliSessionKey, !cliSessionKey.isEmpty {
+            if let preference, !preference.effectiveCliEnabled {
+                return .suppress
+            }
+            if isViewingCliSession(cliSessionKey) {
+                return .suppress
+            }
+            return presentation
+        }
+        if let botID, !botID.isEmpty {
+            let resolvedKind = BotNotificationKind(rawValue: botKind ?? "") ?? .reply
+            if let preference, !preference.allowsBotNotification(botID: botID, kind: resolvedKind) {
+                return .suppress
+            }
+            if activeBotID == botID && resolvedKind != .approval {
+                return .suppress
+            }
+            return presentation
+        }
+        return .suppress
     }
 }
 

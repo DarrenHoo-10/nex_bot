@@ -12,10 +12,10 @@ extension RowBacked {
 }
 
 public enum BotNotificationKind: String, Sendable {
-    case approval, reply, report, urgentReply
+    case approval, reply, report, urgentReply, knowledgeReminder
 
     public var requiresReplyOptIn: Bool { self != .approval }
-    public var passive: Bool { self == .reply }
+    public var passive: Bool { self == .reply || self == .knowledgeReminder }
     public var silentActive: Bool { self == .report }
 }
 
@@ -68,6 +68,10 @@ public struct Bot: RowBacked {
     public var lastMessage: String? {
         guard let text = row.string("last_message") else { return nil }
         return FailureText.preview(text, kind: row.string("last_message_kind"))
+    }
+    /// True when `last_message` is a proactive knowledge reminder digest (1/0 or Bool; false on older Cores).
+    public var lastMessageIsKnowledgeReminder: Bool {
+        row.int("last_message_is_knowledge_reminder") == 1 || row.bool("last_message_is_knowledge_reminder") == true
     }
     public var lastMessageAt: Date? { dateFromMilliseconds(row.double("last_message_at")) }
     /// Optimistic-concurrency version of the name and instructions (`bots/update`, `bots/archive`).
@@ -298,6 +302,10 @@ public struct WorkspaceState: Codable, Sendable {
     public var activityItems: [LiveActivityItem]?
     /// Present only when this Core can send iOS alerts.
     public var apnsTopic: String?
+    /// Whether this login session currently has an active APNs device row on Core. Nil on older Cores.
+    public var apnsRegistered: Bool?
+    /// Whether Core recently recorded an APNs delivery error or backoff for this login session. Nil when healthy or on older Cores.
+    public var apnsDeliveryIssue: Bool?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
     public var userAvatar: UserAvatarPreference?
@@ -365,6 +373,8 @@ public struct WorkspaceState: Codable, Sendable {
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
         activityItems = try? c.decodeIfPresent([LiveActivityItem].self, forKey: .init("activityItems"))
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
+        apnsRegistered = c.lenient(.init("apnsRegistered"))?.boolValue
+        apnsDeliveryIssue = c.lenient(.init("apnsDeliveryIssue"))?.boolValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
         userProfile = try? c.decodeIfPresent(UserProfile.self, forKey: .init("userProfile"))

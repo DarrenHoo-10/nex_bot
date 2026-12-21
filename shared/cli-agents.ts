@@ -716,6 +716,7 @@ export interface CliRequestWire {
 export interface CliRequestView {
   reviewReason?: string;
   mobileTitle?: string;
+  mobileSubtitle?: string;
   mobilePreview?: string;
   id: string;
   key: CliSessionKey;
@@ -769,9 +770,13 @@ export interface CliAttentionDispatch {
   question?: string;
   doneWhen: string[];
 }
+export type CliSeenSource = "explicit" | "desktop-auto" | "mobile";
+export const CLI_SEEN_SOURCES: readonly CliSeenSource[] = ["explicit", "desktop-auto", "mobile"];
+
 export interface CliAttentionView {
   /** Pre-redacted by Core for lock screens. Never use raw error or tool details here. */
   mobileTitle?: string;
+  mobileSubtitle?: string;
   mobilePreview?: string;
   key: CliSessionKey;
   phase: CliAttentionPhase;
@@ -783,6 +788,8 @@ export interface CliAttentionView {
   since: number;
   /** Silent read receipt opportunity for a focused pane before a result surfaces. */
   pendingResult?: boolean;
+  /** Mobile-only read receipt opportunity during the 20s grace after desktop auto-seen cleared desktop unread. */
+  mobilePendingResult?: boolean;
   dispatch?: CliAttentionDispatch;
   /** the last turn's error text, only with phase "error" */
   error?: string;
@@ -1745,7 +1752,7 @@ export type ServerMessage =
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
   /** session-scoped next-step prompt suggestion (empty text clears it) */
   | { type: "suggestion"; key: CliSessionKey; text: string; id?: string; turnId?: string; source?: CliSuggestionSource }
-  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
+  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number; mobileCompletions?: CliAttentionView[] }
   | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView }
   | { type: "pong" };
@@ -2343,6 +2350,7 @@ function requestView(value: unknown): CliRequestView {
     summary: fields.summary,
     reviewReason: optStr(o, "reviewReason", 500),
     mobileTitle: optStr(o, "mobileTitle", 120),
+    mobileSubtitle: optStr(o, "mobileSubtitle", 64),
     mobilePreview: optStr(o, "mobilePreview", 280),
     detail: fields.detail,
     options: fields.options,
@@ -2383,7 +2391,9 @@ function attentionView(value: unknown): CliAttentionView {
     counted: bool(o.counted),
     since: int(o.since, 0, COUNTER_MAX),
     pendingResult: optBool(o, "pendingResult"),
+    mobilePendingResult: optBool(o, "mobilePendingResult"),
     mobileTitle: optStr(o, "mobileTitle", 120),
+    mobileSubtitle: optStr(o, "mobileSubtitle", 64),
     mobilePreview: optStr(o, "mobilePreview", 280),
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,
@@ -3438,6 +3448,9 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           sessions: arr(o.sessions, CLI_LIMITS.listSessions).map(attentionView),
           needsYou: int(o.needsYou, 0, 1_000_000),
           unread: int(o.unread, 0, 1_000_000),
+          ...(present(o, "mobileCompletions")
+            ? { mobileCompletions: arr(o.mobileCompletions, CLI_LIMITS.listSessions).map(attentionView) }
+            : {}),
         };
       case "cli.accounts":
         return { type: "cli.accounts", deviceId: deviceIdOf(o.deviceId), accounts: parseCliAccountViews(o.accounts) ?? fail() };

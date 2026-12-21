@@ -151,7 +151,8 @@ struct ModelListView: View {
             .padding(.horizontal, 12).frame(height: 38)
             Hairline()
             HStack {
-                Text("\(listedCount) 个模型" + (selected.map { " · 已选 \($0.count)" } ?? "")).font(Theme.font(11)).foregroundStyle(Theme.muted)
+                let displayCount = rows.isEmpty && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? models.count : listedCount
+                Text("\(displayCount) 个模型" + (selected.map { " · 已选 \($0.count)" } ?? "")).font(Theme.font(11)).foregroundStyle(Theme.muted)
                 Spacer()
             }
             .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
@@ -213,7 +214,17 @@ struct ModelListView: View {
         #endif
     }
 
-    private var listHeight: CGFloat { min(maxHeight, max(Self.rowHeight + 10, CGFloat(rows.count) * Self.rowHeight + 8)) }
+    private var listHeight: CGFloat {
+        // Reserve the real list height before `.onAppear` populates `rows` so macOS NSPopover
+        // positions above the bottom composer instead of growing downward after presentation.
+        let count: Int
+        if rows.isEmpty && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            count = models.count + (emptyLabel != nil ? 1 : 0)
+        } else {
+            count = rows.count
+        }
+        return min(maxHeight, max(Self.rowHeight + 10, CGFloat(count) * Self.rowHeight + 8))
+    }
 
     private func rowView(_ row: ModelRowItem) -> some View {
         let checked = selected.map { $0.contains(row.model) } ?? (!row.custom && row.model == value)

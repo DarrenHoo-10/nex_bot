@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.2.98"
-    CURRENT_PROJECT_VERSION: "102"
+    MARKETING_VERSION: "0.2.99"
+    CURRENT_PROJECT_VERSION: "103"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
@@ -170,10 +170,6 @@ targets:
         excludes:
           - Fonts
           - "Fonts/**"
-      - path: NexActivityWidget/Fonts
-        includes:
-          - "*.ttf"
-        buildPhase: resources
       - path: ../../public/companions/plush/blue.webp
         buildPhase: resources
       - path: ../../public/companions/plush/blue-eyes.webp
@@ -184,9 +180,6 @@ targets:
         CFBundleDisplayName: NexBot
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        UIAppFonts:
-          - NexPlushWorking.ttf
-          - NexPlushWaiting.ttf
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:

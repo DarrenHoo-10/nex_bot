@@ -129,7 +129,7 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   const fallback = fixture.api.getMockImplementation()!;
   const chapter = { id: "first", revision: "edition", title: "工程约定", saved: false, unread: false, contributors: ["伙伴"], updatedAt: 10 };
   const book = { id: "A/B", revision: "book", title: "新项目", cover: "tech", scope: "workspace", chapters: [chapter], updatedAt: 10 };
-  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true };
+  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true, remindersAvailable: true };
   const blocks = [
     { id: "heading", kind: "heading", text: "任务范围", sourceIds: [] },
     { id: "text", kind: "paragraph", text: "先看**预览**再`打包`。", sourceIds: ["one"] },
@@ -148,6 +148,9 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   await press('button[aria-label="知识库"]');
   expect(container.querySelector(".contact-sidebar")).toBeNull();
   expect(requests()).toEqual([["memory/library/shelf", undefined], ["memory/library/reading-state", { initialize: "shelf" }]]);
+  expect(container.querySelector(".lib-volume .lib-book-name")?.textContent).toBe("新项目");
+  expect(container.querySelector('.lib-volume .felt-reader[aria-hidden="true"] .plush-body > img')?.getAttribute("src")).toBe("/companions/plush/iris.webp");
+  expect(container.querySelector('.lib-reminders [data-avatar="apricot"]')).not.toBeNull();
   await press(".lib-volume");
   expect(container.querySelector(".lib-manuscript h3")?.textContent).toBe("任务范围");
   expect(container.querySelector(".lib-manuscript table")?.textContent).toContain("静态检查");
@@ -170,6 +173,7 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   await press(".lib-path button");
   await press('[aria-label="我的收藏"]');
   expect(container.querySelector(".lib-result")?.textContent).toContain("工程约定");
+  expect(container.querySelector('.lib-result .felt-reader [data-avatar="iris"]')).not.toBeNull();
   expect(requests().filter(([route]) => route === "memory/library/options" || route === "memory/library")).toHaveLength(0);
 });
 
@@ -183,6 +187,7 @@ it("opens the pending items only on request and keeps all memories accessible wi
   });
   await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
   expect(container.querySelector(".lib-volume")).toBeNull();
+  expect(container.querySelector(".lib-reminders")).toBeNull();
   expect(fixture.api.mock.calls.some(([route]) => route === "memory/library")).toBe(false);
   await act(async () => { container.querySelector<HTMLButtonElement>(".lib-memory-links button:last-child")!.click(); });
   expect(container.querySelector('.library-filters button[aria-pressed="true"]')?.textContent).toBe("待整理");

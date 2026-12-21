@@ -184,7 +184,7 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
   useEffect(() => {
     if (blocked) return;
     const keyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey) return;
+      if (event.defaultPrevented || event.isComposing || event.altKey || document.querySelector("dialog[open]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         if (!back()) onExit();

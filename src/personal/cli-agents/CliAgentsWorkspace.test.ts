@@ -287,13 +287,20 @@ describe("Agent attention snapshots", () => {
     await act(async () => { window.dispatchEvent(new Event("focus")); });
     await click(button("返回会话列表"));
     await click(container.querySelector(".cli-device .cli-row-main"));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "desktop-auto" }]);
     await push(view(s, "needs_you", { since: 200 }));
     await push(view(s, "error", { since: 300 }));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+    ]);
     await push(view(s, "asked", { since: 400 }));
     await push(view(s, "asked", { since: 400 }));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }, { key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+    ]);
   });
 
   it("acknowledges a silent pending result only in a focused pane and shares its seen token", async () => {
@@ -304,10 +311,27 @@ describe("Agent attention snapshots", () => {
     expect(bodies("cli-agents/seen")).toEqual([]);
     vi.mocked(document.hasFocus).mockReturnValue(true);
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "desktop-auto" }]);
     await push(view(s, "error"));
     await push(view(s, "idle", { since: 200 }));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "desktop-auto" }]);
+  });
+
+  it("ignores mobilePendingResult on desktop while acknowledging it with source=mobile on mobile surfaces", async () => {
+    const s = row("跨端竞态");
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await push(view(s, "idle", { since: 500, mobilePendingResult: true }));
+    expect(bodies("cli-agents/seen")).toEqual([]);
+
+    const uaSpy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)");
+    try {
+      await push(view(s, "idle", { since: 600, mobilePendingResult: true }));
+      expect(bodies("cli-agents/seen")).toEqual([{ key: s.key, source: "mobile" }]);
+    } finally {
+      uaSpy.mockRestore();
+    }
   });
 
   it("retries a failed seen on the next focus without an error banner", async () => {
@@ -319,7 +343,10 @@ describe("Agent attention snapshots", () => {
     await push(view(s, "done"));
     expect(container.querySelector(".cli-banner")).toBeNull();
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([
+      { key: s.key, source: "desktop-auto" },
+      { key: s.key, source: "desktop-auto" },
+    ]);
   });
 
   it("starts reporting the main draft only when the connected Core supports attention", async () => {

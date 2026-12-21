@@ -1,5 +1,4 @@
 import ActivityKit
-import CoreText
 import ImageIO
 import SwiftUI
 import WidgetKit
@@ -41,23 +40,6 @@ private final class WidgetBundleToken {}
 private enum PlushActivityArtwork {
     enum EyeHalf: String { case left, right }
     private static var cache: [String: CGImage] = [:]
-    private static var fontAvailable: [String: Bool] = [:]
-
-    static func isSpriteFontAvailable(_ name: String) -> Bool {
-        if let cached = fontAvailable[name] { return cached }
-        let bundle = Bundle(for: WidgetBundleToken.self)
-        if let url = bundle.url(forResource: name, withExtension: "ttf")
-            ?? bundle.url(forResource: name, withExtension: "ttf", subdirectory: "Fonts") {
-            // Safeguard registration in extension process alongside UIAppFonts in Info.plist.
-            var error: Unmanaged<CFError>?
-            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
-            error?.release()
-        }
-        let font = CTFontCreateWithName(name as CFString, 24, nil)
-        let ok = (CTFontCopyPostScriptName(font) as String) == name
-        fontAvailable[name] = ok
-        return ok
-    }
 
     static func image(_ name: String, maxPoints: CGFloat) -> CGImage? {
         // Cap decoded pixels to @3x of the presentation size so ActivityKit never rejects oversized bitmaps.
@@ -121,6 +103,7 @@ private struct PlushActivityFace: View {
 
     var size: CGFloat
     var mood: Mood = .idle
+    var islandUpdate: Status.IslandUpdate? = nil
 
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -134,22 +117,30 @@ private struct PlushActivityFace: View {
 
     private var allowMotion: Bool { !isLuminanceReduced && !reduceMotion }
 
-    private var spriteFontName: String? {
-        switch mood {
-        case .working: "NexPlushWorking"
-        case .waiting: "NexPlushWaiting"
-        default: nil
-        }
+    private var reaction: Status.IslandUpdate? {
+        allowMotion && mood != .stale ? islandUpdate : nil
     }
 
-    private var bodyPose: (tilt: Double, scale: CGFloat, saturation: Double, opacity: Double) {
+    // WidgetKit animates snapshot changes. Remove the old layer immediately to avoid double eyes.
+    private func arrival(_ effect: AnyTransition, _ animation: Animation) -> AnyTransition {
+        guard reaction != nil else { return .identity }
+        return .asymmetric(insertion: effect.animation(animation), removal: .identity)
+    }
+
+    private var hop: AnyTransition {
+        // The overshoot lifts the coat about 6% of its height before it settles.
+        arrival(.offset(y: size * 0.045).combined(with: .scale(scale: 0.98)),
+                .timingCurve(0.22, 0.3, 0.43, 4.55, duration: 0.56))
+    }
+
+    private var bodyPose: (tilt: Double, saturation: Double, opacity: Double) {
         switch mood {
-        case .idle: (0, 1.0, 1.0, 1.0)
-        case .working: (-2.5, 1.0, 1.0, 1.0)
-        case .waiting: (-7.5, 1.04, 1.0, 1.0)
-        case .result: (4.5, 1.04, 1.0, 1.0)
-        case .error: (6.5, 0.98, 1.0, 1.0)
-        case .stale: (0, 0.95, 0.22, 0.72)
+        case .idle: (0, 1.0, 1.0)
+        case .working: (-2.5, 1.0, 1.0)
+        case .waiting: (-7.5, 1.0, 1.0)
+        case .result: (4.0, 1.0, 1.0)
+        case .error: (6.5, 1.0, 1.0)
+        case .stale: (0, 0.22, 0.72)
         }
     }
 
@@ -157,37 +148,25 @@ private struct PlushActivityFace: View {
         let p = bodyPose
         let eyeW = size * Self.eyeWidth
         let eyeH = eyeW * Self.eyeAspect
-        let activeSpriteFont: String? = if allowMotion,
-                                           let name = spriteFontName,
-                                           PlushActivityArtwork.isSpriteFontAvailable(name) {
-            name
-        } else {
-            nil
-        }
         Group {
-            if let fontName = activeSpriteFont {
-                animatedSprite(fontName: fontName)
-                    .id(fontName)
-                    .transition(.opacity.combined(with: .scale(scale: 0.90)))
-            } else if let bodyImage = PlushActivityArtwork.image("blue", maxPoints: size) {
+            if let bodyImage = PlushActivityArtwork.image("blue", maxPoints: size) {
                 ZStack {
                     Image(decorative: bodyImage, scale: 3)
                         .resizable()
                         .scaledToFit()
                         .frame(width: size, height: size)
+                        .id(reaction)
+                        .transition(hop)
                     eyesLayer(eyeW: eyeW, eyeH: eyeH)
                 }
                 .frame(width: size, height: size)
                 .rotationEffect(.degrees(p.tilt))
-                .scaleEffect(p.scale)
                 .saturation(p.saturation)
                 .opacity(p.opacity)
-                .transition(.opacity.combined(with: .scale(scale: 0.90)))
             } else {
                 Circle()
                     .fill(ActivityPalette.brand)
                     .frame(width: size * 0.86, height: size * 0.86)
-                    .scaleEffect(p.scale)
                     .saturation(p.saturation)
                     .opacity(p.opacity)
             }
@@ -198,25 +177,30 @@ private struct PlushActivityFace: View {
         .accessibilityLabel("NexBot")
     }
 
-    /// 1 FPS autonomous head-tilt & blink loop driven by WidgetKit's native `Text(timerInterval:)`
-    /// paired with our bundled Apple `sbix` color sprite font (OpenType `calt` collapses leading digits
-    /// to zero width; trailing clip guarantees only the ones-place second frame is ever shown).
-    private func animatedSprite(fontName: String) -> some View {
-        let minuteStart = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60)
-        let range = minuteStart...minuteStart.addingTimeInterval(12 * 3600)
-        return Color.clear
-            .frame(width: size, height: size)
-            .overlay(alignment: .trailing) {
-                Text(timerInterval: range, countsDown: false, showsHours: true)
-                    .font(.custom(fontName, size: size))
-                    .environment(\.locale, Locale(identifier: "en_US_POSIX"))
-                    .environment(\.layoutDirection, .leftToRight)
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: true)
-                    .accessibilityHidden(true)
-            }
-            .clipped()
+    @ViewBuilder
+    private func openEyes(_ image: CGImage, width: CGFloat, height: CGFloat) -> some View {
+        let eyes = Image(decorative: image, scale: 3).resizable().scaledToFit().frame(width: width)
+        if let reaction {
+            // Match the launch glance: eyes lead the hop, blink on the way left, then settle.
+            eyes.id(reaction)
+                .transition(arrival(
+                    .offset(x: width * 0.115, y: -height * 0.14),
+                    .timingCurve(0.30, -4, 0.64, 4.9, duration: 1.32)
+                ))
+                .frame(width: size, height: size)
+                .mask {
+                    // At minimum scale (0.075), the mask still spans both eyes.
+                    Rectangle()
+                        .frame(width: width * 16, height: height * 1.8)
+                        .id(reaction)
+                        .transition(arrival(
+                            .scale(scale: 0.75),
+                            .timingCurve(0.3, -3.75, 0.7, -3.75, duration: 0.26).delay(0.60)
+                        ))
+                }
+        } else {
+            eyes
+        }
     }
 
     @ViewBuilder
@@ -228,10 +212,7 @@ private struct PlushActivityFace: View {
                 let scaleY: CGFloat = mood == .waiting ? 1.12 : (mood == .working ? 0.86 : 1.0)
                 let gazeX: CGFloat = mood == .working ? -0.012 : 0
                 let gazeY: CGFloat = mood == .working ? 0.056 : (mood == .waiting ? -0.032 : 0)
-                Image(decorative: eyesImage, scale: 3)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: eyeW)
+                openEyes(eyesImage, width: eyeW, height: eyeH)
                     .scaleEffect(x: scaleX, y: scaleY)
                     .rotationEffect(.degrees(Self.eyeTilt))
                     .position(x: size * (Self.eyeX + gazeX), y: size * (Self.eyeY + gazeY))
@@ -246,6 +227,8 @@ private struct PlushActivityFace: View {
                 .frame(width: eyeW, height: eyeH)
                 .rotationEffect(.degrees(Self.eyeTilt))
                 .position(x: size * Self.eyeX, y: size * (Self.eyeY - 0.01))
+                .id(reaction)
+                .transition(hop)
         case .error:
             if let leftEye = PlushActivityArtwork.eyeHalf(.left, maxPoints: eyeW),
                let rightEye = PlushActivityArtwork.eyeHalf(.right, maxPoints: eyeW) {
@@ -790,7 +773,8 @@ struct NexActivityWidget: Widget {
             let metrics = state.metrics
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    PlushActivityFace(size: ActivityMetrics.headerFace, mood: state.mood(stale: stale))
+                    PlushActivityFace(size: ActivityMetrics.headerFace, mood: state.mood(stale: stale),
+                                      islandUpdate: state.islandUpdate)
                         .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing, priority: 1) {
@@ -821,7 +805,8 @@ struct NexActivityWidget: Widget {
                     if limited {
                         MinimalBadge(state: state, stale: stale, limited: true)
                     } else {
-                        PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale))
+                        PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale),
+                                          islandUpdate: state.islandUpdate)
                             .padding(.leading, 2)
                     }
                 }

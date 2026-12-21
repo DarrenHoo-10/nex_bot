@@ -2006,6 +2006,12 @@ public enum CliNotify {
         return title
     }
 
+    /// Lock-screen device subtitle must come from Core's sanitized projection; omit when unavailable.
+    public static func mobileSubtitle(_ value: String?) -> String? {
+        guard let subtitle = value?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty else { return nil }
+        return subtitle
+    }
+
     /// Sessions waiting now that were not before. Nothing on the first list (`previous` nil).
     public static func newlyWaiting(previous: [CliSessionKey: CliSessionState]?, sessions: [CliSession]) -> [CliSession] {
         guard let previous else { return [] }

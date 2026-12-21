@@ -2,6 +2,11 @@ import type {
   LibraryBlock, LibraryBook, LibraryBookSummary, LibraryChapter, LibraryChapterSummary,
   LibraryCover, LibrarySearchHit, LibrarySource, LibraryWikiLink, MemoryLibrarySnapshot, MemoryShelf,
 } from "../../shared/memory-library.ts";
+import { residentCandidates } from "./topic-access.ts";
+import { looksSecret } from "../../shared/secrets.ts";
+import { sensitivityOf } from "./memory-scope.ts";
+import type { InsightSource } from "./knowledge-insights.ts";
+import { safeResidentTitle } from "./reminder-priority.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { libraryMaterials, libraryQuote, type LibraryMaterial } from "./memory-library.ts";
 import { anchor, arrangeLibrary, type BookInput, type ChapterInput, type Passage } from "./memory-library-content.ts";
@@ -25,6 +30,10 @@ function identify(chapter: string, paragraphs: Passage[]): LibraryBlock[] {
   });
 }
 
+function chapterRevision(input: ChapterInput) {
+  return anchor(input.id, input.material.item.scope, input.paragraphs.map(block => semantic(block)));
+}
+
 function renderChapter(
   store: CoreStore,
   input: ChapterInput,
@@ -35,7 +44,7 @@ function renderChapter(
   const { id, title, material, sources } = input;
   const blocks = identify(id, composeEnabled ? libraryPassages(store, input) : input.paragraphs);
   // An editorial rewrite, a changed footnote or a different font must not light a new ribbon.
-  const revision = anchor(id, material.item.scope, input.paragraphs.map(block => semantic(block)));
+  const revision = chapterRevision(input);
   const unread = initialized && reading?.seen_revision !== revision;
   const previous = new Set<string>(unread ? JSON.parse(String(reading?.seen_blocks ?? "[]")) : []);
   const changed = unread ? blocks.filter(block => block.kind !== "heading" && !previous.has(block.id)) : [];
@@ -268,6 +277,83 @@ export class MemoryBookshelf {
   private cached?: { changes: number; version: Row["data_version"]; data: WeakRef<ReturnType<typeof inventory>> };
   constructor(readonly memory: MemoryModule) { this.composer = new LibraryComposer(memory); }
 
+  /** Only topics explicitly pinned by the user and still visible to both the shelf and the selected assistant.
+   * No profile text, generated summaries or private topic titles are used as preferences. */
+  private pinnedMaterials(botId: string): LibraryMaterial[] {
+    const { store, personal } = this.memory;
+    if (!botId || !personal.globalSettings().enabled ||
+        !store.get("SELECT 1 FROM assistant_topics WHERE owner='user' AND resident=1 AND special IS NULL AND sensitivity='normal'") ||
+        !store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", botId, store.workspace, store.owner) ||
+        !personal.enabled(botId)) return [];
+    const readable = new Set(residentCandidates(store, botId).map(topic => "memory:" + topic.id));
+    if (!readable.size) return [];
+    return this.inventory().materials.filter(({ item }) =>
+      item.kind === "topic" && item.scope === "workspace" && readable.has(item.id) && safeResidentTitle(item.title));
+  }
+
+  reminderTopics(botId: string): string[] {
+    return this.pinnedMaterials(botId).map(m => m.item.title);
+  }
+
+  /** Resolve source excerpts from the live shelf. Never retrieve raw messages, generated reading drafts or other workspaces. */
+  insightSources(botId: string, useTopics: boolean): InsightSource[] {
+    const { store, personal } = this.memory;
+    if (!personal.globalSettings().enabled || !librarySettings(store).initialized ||
+        !store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?",
+          botId, store.workspace, store.owner) || !personal.enabled(botId)) return [];
+    const safe = (value: string) => !looksSecret(value) && !value.includes("{{secret:") && sensitivityOf(null, value) === "normal";
+    const sources: InsightSource[] = [];
+    if (useTopics) {
+      for (const { item, version, profile } of this.pinnedMaterials(botId)) {
+        if (profile || !safe(item.content)) continue;
+        sources.push({ id: item.id, title: item.title, text: item.content, updatedAt: item.updatedAt,
+          revision: String(version), topic: true, seen: true, saved: false });
+      }
+    }
+    const reading = new Map(store.all("SELECT chapter_id, saved, seen_revision FROM library_reading")
+      .map(row => [String(row.chapter_id), row]));
+    const links = new Map<string, Set<string>>();
+    for (const link of store.all("SELECT from_document_id, to_document_id FROM kb_links WHERE kind='ref'")) {
+      const from = String(link.from_document_id);
+      const targets = links.get(from) ?? new Set<string>();
+      targets.add(String(link.to_document_id));
+      links.set(from, targets);
+    }
+    for (const book of this.inventory().books) {
+      if (book.scope !== "workspace" || !safe(book.title)) continue;
+      for (const chapter of book.chapters) {
+        const { item, documentId, projectDecision } = chapter.material;
+        if (item.kind !== "document" || item.scope !== "workspace" || !documentId || projectDecision || chapter.isIndex ||
+            !safe(chapter.title) || !safe(item.title)) continue;
+        const text = chapter.sources[0]?.content;
+        if (!text || !safe(text)) continue;
+        const state = reading.get(chapter.id);
+        const revision = chapterRevision(chapter);
+        sources.push({ id: chapter.id, bookId: book.id, documentId, revision, text, updatedAt: item.updatedAt,
+          title: book.title === chapter.title ? book.title : book.title + " · " + chapter.title,
+          saved: !!state?.saved && !!state.seen_revision, seen: state?.seen_revision === revision,
+          links: links.get(documentId) });
+      }
+    }
+    return sources;
+  }
+
+  /** Reuse the reader's visibility, baseline and semantic revision. Never read generated drafts for notifications. */
+  savedChanges() {
+    const { store, personal } = this.memory;
+    if (!personal.globalSettings().enabled || !librarySettings(store).initialized) return [];
+    const saved = new Map(store.all("SELECT chapter_id,seen_revision FROM library_reading WHERE saved=1 AND seen_revision IS NOT NULL")
+      .map(row => [String(row.chapter_id), String(row.seen_revision)]));
+    if (!saved.size) return [];
+    return this.inventory().books.flatMap(book => book.chapters.flatMap(chapter => {
+      const item = chapter.material.item;
+      if (!saved.has(chapter.id) || item.scope !== "workspace" || chapter.material.projectDecision) return [];
+      const revision = chapterRevision(chapter);
+      if (saved.get(chapter.id) === revision) return [];
+      return [{ id: chapter.id, revision, title: book.title + " · " + chapter.title, updatedAt: item.updatedAt }];
+    }));
+  }
+
   private inventory() {
     // Type-ahead can reuse a verified inventory only while neither this connection nor another one has written.
     const { store } = this.memory;
@@ -396,7 +482,7 @@ export class MemoryBookshelf {
     if (path === "search") return search(text(body.query, 200), views, loose);
     const summaries = views.map(v => summary(v.book));
     const revision = anchor(enabled, settings.composeEnabled, summaries, loose.map(m => [m.item.id, m.version, m.item.updatedAt]));
-    const shelf: MemoryShelf = { enabled, composeEnabled: settings.composeEnabled, books: summaries, pendingCount: pending.size,
+    const shelf: MemoryShelf = { enabled, remindersAvailable: true, composeEnabled: settings.composeEnabled, books: summaries, pendingCount: pending.size,
       revision, ...(!settings.initialized && books.length ? { needsBaseline: true } : {}) };
     if (path === "shelf") return shelf;
     store.transaction(() => initializeReading(store, shelf, views, body.initialize));
