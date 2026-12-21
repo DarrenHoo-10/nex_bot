@@ -96,6 +96,7 @@ import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
 import { canInstallHarness, HarnessInstallError, installHarness } from "./harness-install.ts";
+import { harnessUpdateAvailable, latestHarnessVersion, verifyHarnessUpdate } from "./harness-versions.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { replacementGuidance } from "./regeneration.ts";
 import { AccountConfigError, CLAUDE_STRIP_ENV_VARS, CliAccountManager, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars, type ResolvedAccount } from "./accounts.ts";
@@ -240,6 +241,8 @@ export interface CliAgentBridgeOptions {
   cliVersion?: (file: string) => Promise<string | null>;
   /** Isolated executors with custom CLI discovery must supply their own installer. */
   installHarness?: typeof installHarness;
+  latestHarnessVersion?: typeof latestHarnessVersion;
+  updateHarness?: typeof runCliUpdate;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homedir?: string;
@@ -1169,7 +1172,20 @@ export class CliAgentBridge {
       const probed = await (probe ? probe() : this.probeCli(engine)).catch(() => ({ available: false, version: null }));
       return this.harnessStatus(engine, probed, rows);
     }));
+    const installed = harnesses.filter((item) => item.installed && item.canUpgrade && item.version);
+    if (installed.length) {
+      const env = await this.harnessEnv();
+      await Promise.all(installed.map(async (item) => {
+        const latest = await this.latestVersion(item.engine, env);
+        item.updateAvailable = harnessUpdateAvailable(item.version, latest);
+      }));
+    }
     return { harnesses, ...(capability ? { capability } : {}) };
+  }
+
+  private async latestVersion(engine: CliEngine, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+    if (this.options.resolveCli && !this.options.latestHarnessVersion) return undefined;
+    return (this.options.latestHarnessVersion ?? latestHarnessVersion)(engine, env);
   }
 
   private async harnessEnv(): Promise<NodeJS.ProcessEnv> {
@@ -1225,13 +1241,19 @@ export class CliAgentBridge {
     }
     this.upgradingHarnesses.add(engine);
     try {
+      clearCliCache();
       const file = await this.findCli(engine);
       if (!file) throw new OpFailure("cli_missing", "未检测到该工具");
       const before = await this.probeCli(engine).catch(() => ({ available: true, version: null }));
       const previousVersion = before.version ? normalizeHarnessVersion(before.version) : undefined;
       const env = await this.harnessEnv();
-      const timeoutMs = Math.max(10_000, Math.min(CLI_OP_TIMEOUT_MS.harness_upgrade - 5000, deadline - Date.now() - 2000));
-      const run = await runCliUpdate(file, env, timeoutMs);
+      const latest = await this.latestVersion(engine, env);
+      if (harnessUpdateAvailable(previousVersion, latest) === false) {
+        return { engine, ok: true, upgraded: false, current: true, previousVersion, version: previousVersion };
+      }
+      const timeoutMs = deadline - Date.now() - 8000;
+      if (timeoutMs <= 0) throw new OpFailure("busy", "检查版本超时，请稍后重试");
+      const run = await (this.options.updateHarness ?? runCliUpdate)(file, env, timeoutMs);
       if (!run.ok) {
         return {
           engine,
@@ -1242,16 +1264,14 @@ export class CliAgentBridge {
           ...(run.output ? { output: run.output } : {}),
         };
       }
+      // A concurrent refresh might have seen the old executable. Verify the active path afresh.
+      await this.reprobing;
       await this.reprobe();
-      const after = await this.probeCli(engine).catch(() => ({ available: true, version: null }));
-      const version = after.version ? normalizeHarnessVersion(after.version) : previousVersion;
+      const after = this.engines.find((entry) => entry.engine === engine);
+      const version = after?.version ? normalizeHarnessVersion(after.version) : undefined;
       this.scheduleRefresh();
       return {
-        engine,
-        ok: true,
-        upgraded: Boolean(version && previousVersion ? version !== previousVersion : version && !previousVersion),
-        ...(previousVersion ? { previousVersion } : {}),
-        ...(version ? { version } : {}),
+        ...verifyHarnessUpdate(engine, previousVersion, version, latest),
         ...(run.output ? { output: run.output } : {}),
       };
     } finally {

@@ -1206,7 +1206,7 @@ struct DeviceManageSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private enum HarnessNotice: Equatable {
-        case latest
+        case unchanged
         case installed
         case upgraded(version: String?)
         case error(message: String, output: String?)
@@ -1417,18 +1417,20 @@ struct DeviceManageSheet: View {
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
                     }
-                } else if case .latest = notice {
-                    Label("已是最新", systemImage: "checkmark")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.success)
+                } else if case .unchanged = notice {
+                    Text("版本未变").font(.caption).foregroundStyle(Theme.muted)
                 } else if case .upgraded(let v) = notice {
                     let label = v.flatMap { $0.isEmpty ? nil : ($0.lowercased().hasPrefix("v") ? $0 : "v\($0)") }
                     Label(label.map { "已升级至 \($0)" } ?? "已升级", systemImage: "checkmark")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.success)
+                } else if item.updateAvailable == false {
+                    Label("已是最新", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.success)
                 } else {
                     let isRetry: Bool = if case .error = notice { true } else { false }
-                    Button(isRetry ? "重试" : "升级") {
+                    Button(isRetry ? "重试" : (item.updateAvailable == true ? "升级" : "检查并升级")) {
                         Task { await performUpgrade(item.engine) }
                     }
                     .disabled(installing != nil || harnessLoading)
@@ -1508,20 +1510,26 @@ struct DeviceManageSheet: View {
         defer { upgrading.remove(engine) }
         do {
             let res = try await client.cliUpgradeHarness(deviceId: deviceId, engine: engine)
-            if res.ok {
+            if let version = res.version {
                 harnesses = harnesses.map { item in
                     guard item.engine == engine else { return item }
                     return CliHarnessStatus(
                         engine: item.engine,
                         installed: true,
-                        version: res.version ?? item.version,
+                        version: version,
+                        canInstall: item.canInstall,
                         canUpgrade: item.canUpgrade,
+                        updateAvailable: res.current == true ? false : nil,
                         running: item.running
                     )
                 }
-                notices[engine] = res.upgraded ? .upgraded(version: res.version) : .latest
-            } else {
+            }
+            if !res.ok {
                 notices[engine] = .error(message: res.error ?? "升级失败", output: res.output)
+            } else if res.upgraded, let previous = res.previousVersion, let version = res.version, previous != version {
+                notices[engine] = .upgraded(version: version)
+            } else if res.current != true {
+                notices[engine] = .unchanged
             }
         } catch let err as CoreError {
             notices[engine] = .error(message: err.message, output: nil)

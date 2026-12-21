@@ -149,6 +149,44 @@ function claudeWritesTranscript(): void {
   };
 }
 
+describe("Harness upgrades", () => {
+  it("refreshes the actual release status and skips the updater when already current", async () => {
+    let version = "2.1.99";
+    let calls = 0;
+    const t = setup({
+      resolveCli: async (engine) => engine === "claude" ? "/fixture/claude" : null,
+      cliVersion: async () => `${version} (Claude Code)`,
+      latestHarnessVersion: async () => "2.1.100",
+      updateHarness: async () => { calls++; version = "2.1.100"; return { ok: true }; },
+    });
+    await t.start();
+    const status = async (refresh: boolean) => (await t.call("harness_status", { refresh })).result;
+    expect(await status(false)).toMatchObject({ harnesses: expect.arrayContaining([
+      expect.objectContaining({ engine: "claude", version: "2.1.99", updateAvailable: true }),
+    ]) });
+    expect(await t.call("harness_upgrade", { engine: "claude" })).toMatchObject({
+      result: { ok: true, upgraded: true, current: true, previousVersion: "2.1.99", version: "2.1.100" },
+    });
+    expect(await status(true)).toMatchObject({ harnesses: expect.arrayContaining([
+      expect.objectContaining({ engine: "claude", version: "2.1.100", updateAvailable: false }),
+    ]) });
+    expect(await t.call("harness_upgrade", { engine: "claude" })).toMatchObject({ result: { ok: true, upgraded: false, current: true } });
+    expect(calls).toBe(1);
+  });
+
+  it.each(["1.2.4", undefined])("does not claim an unchanged version is current after exit 0 (channel: %s)", async (latest) => {
+    const t = setup({
+      cliVersion: async () => "codex-cli 1.2.3",
+      latestHarnessVersion: async () => latest,
+      updateHarness: async () => ({ ok: true }),
+    });
+    await t.start();
+    expect(await t.call("harness_upgrade", { engine: "codex" })).toMatchObject({
+      result: { ok: false, upgraded: false, previousVersion: "1.2.3", version: "1.2.3", error: expect.any(String) },
+    });
+  });
+});
+
 describe("Harness installation", () => {
   it("installs only a missing tool, verifies its version and reports the new capability", async () => {
     let calls = 0;

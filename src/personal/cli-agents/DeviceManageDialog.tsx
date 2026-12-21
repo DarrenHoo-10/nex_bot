@@ -34,7 +34,7 @@ const HARNESS_META: Record<CliEngine, { label: string }> = {
 type HarnessNotice =
   | { kind: "installed" }
   | { kind: "upgraded"; previousVersion?: string; version?: string; output?: string }
-  | { kind: "latest"; version?: string; output?: string }
+  | { kind: "unchanged" }
   | { kind: "error"; error: string; output?: string };
 
 function devicePlatformIcon(platform: ManagedDevicePlatform) {
@@ -142,22 +142,17 @@ export function DeviceManageDialog({
     });
     try {
       const res = await upgradeHarness(deviceId, engine);
-      if (res.ok) {
-        setHarnesses((prev) =>
-          prev.map((item) => (item.engine === engine ? { ...item, installed: true, ...(res.version ? { version: res.version } : {}) } : item)),
-        );
-        setNotices((prev) => ({
-          ...prev,
-          [engine]: res.upgraded
-            ? { kind: "upgraded", previousVersion: res.previousVersion, version: res.version, output: res.output }
-            : { kind: "latest", version: res.version, output: res.output },
-        }));
-      } else {
-        setNotices((prev) => ({
-          ...prev,
-          [engine]: { kind: "error", error: res.error || "升级失败", output: res.output },
-        }));
+      if (res.version) {
+        setHarnesses((prev) => prev.map((item) => item.engine === engine
+          ? { ...item, version: res.version, updateAvailable: res.current ? false : undefined }
+          : item));
       }
+      const notice: HarnessNotice | undefined = !res.ok
+        ? { kind: "error", error: res.error || "升级失败", output: res.output }
+        : res.upgraded && res.version && res.previousVersion && res.version !== res.previousVersion
+          ? { kind: "upgraded", previousVersion: res.previousVersion, version: res.version, output: res.output }
+          : res.current ? undefined : { kind: "unchanged" };
+      setNotices((prev) => ({ ...prev, [engine]: notice }));
     } catch (err) {
       setNotices((prev) => ({
         ...prev,
@@ -311,15 +306,15 @@ export function DeviceManageDialog({
                                 <LoaderCircle size={13} className="na-busy-icon" />
                                 <span>升级中…</span>
                               </button>
-                            ) : notice?.kind === "latest" ? (
-                              <span className="na-dm-state-ok">
-                                <Check size={13} />已是最新
-                              </span>
+                            ) : notice?.kind === "unchanged" ? (
+                              <span className="na-dm-state-text">版本未变</span>
                             ) : notice?.kind === "upgraded" ? (
                               <span className="na-dm-state-ok">
                                 <Check size={13} />
                                 {notice.version ? `已升级至 v${notice.version.replace(/^v/i, "")}` : "已升级"}
                               </span>
+                            ) : item.updateAvailable === false ? (
+                              <span className="na-dm-state-ok"><Check size={13} />已是最新</span>
                             ) : (
                               <button
                                 type="button"
@@ -328,7 +323,7 @@ export function DeviceManageDialog({
                                 onClick={() => void handleUpgrade(item.engine)}
                               >
                                 <ArrowUpCircle size={13} />
-                                <span>{notice?.kind === "error" ? "重试" : "升级"}</span>
+                                <span>{notice?.kind === "error" ? "重试" : item.updateAvailable ? "升级" : "检查并升级"}</span>
                               </button>
                             )}
                           </div>

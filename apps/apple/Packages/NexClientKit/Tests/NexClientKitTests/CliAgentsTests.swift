@@ -28,6 +28,9 @@ final class CliAgentsTests: XCTestCase {
     func testHarnessInstallRequiresExplicitDeviceSupport() throws {
         var row: [String: Any] = ["engine": "codex", "installed": false, "canUpgrade": true, "running": 0]
         XCTAssertNil(try decode(CliHarnessStatus.self, row).canInstall)
+        XCTAssertNil(try decode(CliHarnessStatus.self, row).updateAvailable)
+        row["updateAvailable"] = false
+        XCTAssertEqual(try decode(CliHarnessStatus.self, row).updateAvailable, false)
         row["canInstall"] = true
         XCTAssertEqual(try decode(CliHarnessStatus.self, row).canInstall, true)
     }

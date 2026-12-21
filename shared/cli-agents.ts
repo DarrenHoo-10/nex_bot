@@ -1341,6 +1341,8 @@ export interface CliHarnessStatus {
   version?: string;
   canInstall?: boolean;
   canUpgrade: boolean;
+  /** Absent when the device could not compare its version with the vendor channel. */
+  updateAvailable?: boolean;
   running: number;
 }
 
@@ -1348,6 +1350,8 @@ export interface CliHarnessUpgradeResult {
   engine: CliEngine;
   ok: boolean;
   upgraded: boolean;
+  /** Only true when the installed version was checked against the release channel. */
+  current?: boolean;
   previousVersion?: string;
   version?: string;
   error?: string;
@@ -2755,6 +2759,7 @@ function harnessStatusRow(value: unknown): CliHarnessStatus {
     version: optStr(row, "version", 128),
     canInstall: optBool(row, "canInstall"),
     canUpgrade: bool(row.canUpgrade),
+    updateAvailable: optBool(row, "updateAvailable"),
     running: int(row.running, 0, MAX_SESSIONS),
   });
 }
@@ -2768,6 +2773,7 @@ function harnessUpgradeResult(o: Rec): CliHarnessUpgradeResult {
     engine: oneOf(o.engine, CLI_ENGINES),
     ok: bool(o.ok),
     upgraded: bool(o.upgraded),
+    current: optBool(o, "current"),
     previousVersion: optStr(o, "previousVersion", 128),
     version: optStr(o, "version", 128),
     error: optStr(o, "error", 512),
