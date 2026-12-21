@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
-import { indexTeams, type CliTeamRunView, type TeamIndex } from "./team";
+import { indexTeams, isRunLive, type CliTeamRunView, type TeamIndex } from "./team";
 import type { AttentionSnapshot, CliAttentionView } from "./attention";
 import { SessionList, type WorkbenchActions, type WorkbenchMeta } from "./SessionList";
 import { SessionPeek } from "./SessionPeek";
@@ -708,6 +708,167 @@ describe("time view", () => {
     await mount([unreadA, read], { attention });
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["未读 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["未读新结果", "已读旧会话"]);
+  });
+
+  it("keeps idle paused collaboration runs out of 进行中 unless visible work or pending items remain", async () => {
+    localStorage.removeItem("nexagent.timeSort");
+    expect(isRunLive("paused")).toBe(true);
+
+    const pausedIdleLead = session({ nativeId: "p-idle", title: "已暂停空闲主任务", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(1) });
+    const pausedDoneWorker = session({ nativeId: "pw-done", title: "已汇报工人", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(2) });
+    const pausedWaitingLead = session({ nativeId: "p-wait", title: "已暂停待处理主任务", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(5) });
+    const pausedWaitingWorker = session({ nativeId: "pw-wait", title: "待处理工人", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(4) });
+    const pausedWorkingLead = session({ nativeId: "p-work", title: "已暂停仍运行主任务", cwd: String.raw`D:\work\gamma`, state: "idle", lastActivityAt: recent(6) });
+    const normalIdle = session({ nativeId: "idle-other", title: "普通空闲会话", cwd: String.raw`D:\work\delta`, state: "idle", lastActivityAt: recent(3) });
+
+    const pausedIdleRun: CliTeamRunView = {
+      id: "run-paused-idle",
+      leadKey: pausedIdleLead.key,
+      title: "空闲暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(20),
+      updatedAt: recent(1),
+      workers: [
+        {
+          id: "w-done",
+          runId: "run-paused-idle",
+          name: "codex-1",
+          engine: "codex",
+          sessionKey: pausedDoneWorker.key,
+          cwd: String.raw`D:\work\alpha`,
+          role: "实现",
+          title: "已汇报工人",
+          permissions: "full",
+          status: "reported",
+          createdAt: recent(20),
+          updatedAt: recent(2),
+        },
+        {
+          id: "w-fail-hidden",
+          runId: "run-paused-idle",
+          name: "agy-1",
+          engine: "agy",
+          sessionKey: null,
+          cwd: String.raw`D:\work\alpha`,
+          role: "审查",
+          title: "失败工人",
+          permissions: "readonly",
+          status: "failed",
+          createdAt: recent(20),
+          updatedAt: recent(2),
+        },
+      ],
+    };
+    const pausedWaitingRun: CliTeamRunView = {
+      id: "run-paused-waiting",
+      leadKey: pausedWaitingLead.key,
+      title: "待处理暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(15),
+      updatedAt: recent(4),
+      workers: [{
+        id: "w-wait",
+        runId: "run-paused-waiting",
+        name: "codex-2",
+        engine: "codex",
+        sessionKey: pausedWaitingWorker.key,
+        cwd: String.raw`D:\work\beta`,
+        role: "审查",
+        title: "待处理工人",
+        permissions: "readonly",
+        status: "waiting",
+        createdAt: recent(15),
+        updatedAt: recent(4),
+      }],
+    };
+    const pausedWorkingRun: CliTeamRunView = {
+      id: "run-paused-working",
+      leadKey: pausedWorkingLead.key,
+      title: "仍运行暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(12),
+      updatedAt: recent(6),
+      workers: [{
+        id: "w-work",
+        runId: "run-paused-working",
+        name: "agy-2",
+        engine: "agy",
+        sessionKey: null,
+        cwd: String.raw`D:\work\gamma`,
+        role: "实现",
+        title: "仍在运行工人",
+        permissions: "full",
+        status: "running",
+        createdAt: recent(12),
+        updatedAt: recent(6),
+      }],
+    };
+
+    const teams = indexTeams([pausedIdleRun, pausedWaitingRun, pausedWorkingRun]);
+    expect(teams.activeRunByLead.get(pausedIdleLead.key)?.status).toBe("paused");
+
+    await mount(
+      [pausedIdleLead, pausedDoneWorker, pausedWaitingLead, pausedWaitingWorker, pausedWorkingLead, normalIdle],
+      { teams },
+    );
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 2"]);
+    expect(titles()).toEqual(["已暂停待处理主任务", "已暂停仍运行主任务", "已暂停空闲主任务", "普通空闲会话"]);
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停空闲主任务"] .na-row-sub')?.textContent).toContain("协作已暂停");
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待处理主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
+
+    // When no paused run has active work or pending items, no 进行中 section is shown at all.
+    await mount([pausedIdleLead, pausedDoneWorker, normalIdle], { teams: indexTeams([pausedIdleRun]) });
+    expect(container.querySelector(".na-section-label")).toBeNull();
+    expect(titles()).toEqual(["已暂停空闲主任务", "普通空闲会话"]);
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停空闲主任务"] .na-row-sub')?.textContent).toContain("协作已暂停");
+
+    // If the lead session itself is running while collaboration is paused, it stays in 进行中.
+    await mount([{ ...pausedIdleLead, state: "running" }, pausedDoneWorker, normalIdle], { teams: indexTeams([pausedIdleRun]) });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect(titles()).toEqual(["已暂停空闲主任务", "普通空闲会话"]);
+
+    // Covers activeWorkingWorkers's pending map branch: an idle lead with only a reported, unlisted worker
+    // (no live lead/worker state and no listed descendant) enters 进行中 solely via pending[workerKey] > 0.
+    const pausedPendingLead = session({ nativeId: "p-pending", title: "已暂停待审批主任务", cwd: String.raw`D:\work\epsilon`, state: "idle", lastActivityAt: recent(7) });
+    const unlistedPendingWorkerKey: CliSessionKey = "dev1:codex:pw-pending-unlisted";
+    const pausedPendingRun: CliTeamRunView = {
+      id: "run-paused-pending",
+      leadKey: pausedPendingLead.key,
+      title: "待审批暂停协作",
+      status: "paused",
+      limit: 5,
+      createdAt: recent(10),
+      updatedAt: recent(7),
+      workers: [{
+        id: "w-pending",
+        runId: "run-paused-pending",
+        name: "codex-3",
+        engine: "codex",
+        sessionKey: unlistedPendingWorkerKey,
+        cwd: String.raw`D:\work\epsilon`,
+        role: "审查",
+        title: "已汇报待审批工人",
+        permissions: "readonly",
+        status: "reported",
+        createdAt: recent(10),
+        updatedAt: recent(7),
+      }],
+    };
+    const pendingTeams = indexTeams([pausedPendingRun]);
+    await mount([pausedPendingLead, normalIdle], { teams: pendingTeams });
+    expect(container.querySelector(".na-section-label")).toBeNull();
+    expect(titles()).toEqual(["普通空闲会话", "已暂停待审批主任务"]);
+
+    await mount([pausedPendingLead, normalIdle], {
+      teams: pendingTeams,
+      pending: new Map([[unlistedPendingWorkerKey, 1]]),
+    });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect(titles()).toEqual(["已暂停待审批主任务", "普通空闲会话"]);
+    expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待审批主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
   });
 
   it("reuses DOM nodes, preserves focus, and repositions an open SessionPeek when a session moves from 进行中 to 最近", async () => {

@@ -1287,7 +1287,7 @@ struct AgentSessionList: View {
             }
             if let run = model.teamIndex.activeRunByLead[key], run.status.isLive {
                 let counts = model.teamIndex.activeWorkingWorkers(for: key, sessionsByKey: sessions, pending: pending)
-                if counts.working > 0 || counts.waiting > 0 || run.status == .paused { return true }
+                if counts.working > 0 || counts.waiting > 0 { return true }
             }
             return false
         }
@@ -1782,7 +1782,7 @@ struct AgentSessionList: View {
                 if shown.online && (shown.state == .running || shown.state == .waiting) { return true }
                 if let activeRun = model.teamIndex.activeRunByLead[s.key], activeRun.status.isLive {
                     let counts = model.teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
-                    return counts.working > 0 || activeRun.status == .paused
+                    return counts.working > 0 || counts.waiting > 0
                 }
                 return false
             }
