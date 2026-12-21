@@ -427,6 +427,7 @@ export class CliAgentHub {
   private readonly requestListeners = new Set<(message: ServerMessage) => void>();
   private readonly turnListeners = new Set<(event: CliTurnEvent) => void>();
   private readonly transcriptListeners = new Set<(key: string) => void>();
+  private readonly transcriptItemsListeners = new Set<(key: string, items: readonly CliItem[]) => void>();
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
@@ -1659,6 +1660,7 @@ export class CliAgentHub {
       }
     });
     if (epoch > prevEpoch) this.itemEpochs.set(key, epoch);
+    if (items.length > 0) this.emitTranscriptItems(key, items);
     if (!message.continues) this.emitTranscriptChange(key);
     this.notify(key, {
       type: "items",
@@ -2374,9 +2376,21 @@ export class CliAgentHub {
     return () => { this.transcriptListeners.delete(listener); };
   }
 
+  /** Fires when a batch of transcript items arrives for a session (after caching). */
+  onTranscriptItems(listener: (key: string, items: readonly CliItem[]) => void): () => void {
+    this.transcriptItemsListeners.add(listener);
+    return () => { this.transcriptItemsListeners.delete(listener); };
+  }
+
   private emitTranscriptChange(key: string) {
     for (const listener of [...this.transcriptListeners]) {
       try { listener(key); } catch { /* a broken listener must not stop the others */ }
+    }
+  }
+
+  private emitTranscriptItems(key: string, items: readonly CliItem[]) {
+    for (const listener of [...this.transcriptItemsListeners]) {
+      try { listener(key, items); } catch { /* a broken listener must not stop the others */ }
     }
   }
 

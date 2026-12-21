@@ -833,6 +833,7 @@ export class CliAgentBridge {
       connect: proxyConnector({ codexPath: () => this.findCli("codex"), ...(options.env ? { env: options.env } : {}), platform: this.platform }),
       emit: (message) => this.sendJson(message),
       onLost: () => this.discovery.reapply({ flush: true }),
+      onTurnCompleted: (ref, reason, endedAt) => { this.turns.report(ref, reason, "codex", { endedAt }); },
       log: (level, message) => this.log(level, `codex daemon: ${message}`),
       ...options.codexDaemon,
     });
@@ -7054,7 +7055,9 @@ export class CliAgentBridge {
     // let a long steer deadline outlive herdr's 60 s local-draft protection.
     const giveUpMs = Math.max(1, Math.min(DRAFT_GIVE_UP_MS, Math.floor((deadline - now) / 2)));
     const readyBy = Math.min(deadline - giveUpMs - 350, now + (this.options.codexInputReadyMs ?? Math.max(2500, startup)));
-    const confirmMs = this.options.codexReceiptMs ?? 4000;
+    // Codex buffers mid-turn steers in the TUI until the active reasoning or tool step finishes,
+    // so steering needs a wider rollout receipt window than an idle send.
+    const confirmMs = this.options.codexReceiptMs ?? (steer ? 25_000 : 4000);
     const link = this.link_;
     const recoverySignal = this.codexRecovery.signal;
     const operationSignal = this.sessionSignal(args.ref);

@@ -212,6 +212,7 @@ const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "pasteRanges" 
   JSON.stringify({ key: input.key, delivery: input.delivery, text: input.text, pasteRanges: input.pasteRanges, claudeSettings: input.claudeSettings, ...(input.regenerate ? { regenerate: true } : {}), ...(input.revisesMessageId ? { revises: input.revisesMessageId } : {}), ...(input.questionId ? { questionId: input.questionId } : {}), ...(input.interruptWaiting ? { interruptWaiting: true } : {}) });
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
+const normalizeReconcileText = (text: string): string => text.replace(/\r\n/g, "\n").trim();
 
 export class CliAgentWorkbench {
   /** Single-flight per logical session: a re-entrant pump sets this and runs once more. */
@@ -225,11 +226,16 @@ export class CliAgentWorkbench {
   private readonly abandonRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly preSendRetries = new Map<string, { entryId: string; count: number }>();
   private readonly preSendRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly busyRetries = new Map<string, { entryId: string; count: number }>();
+  private readonly busyRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Existing user transcript IDs recorded before an op leaves Core, so uncertain entries
+   * can reconcile against newly arriving transcript items without matching older duplicates. */
+  private readonly dispatchBaselines = new Map<string, { dispatchAt: number; knownUserIds: Set<string> }>();
+  private readonly reconciledTranscriptItems = new Set<string>();
   private closed = false;
-  /** The last dispatch's device answer: did this message begin a turn? */
   /** Queues whose dispatched message started a turn: the next entry waits for
-   * that turn's end, whatever the session rows say in between. */
-  private readonly awaitingTurnEnd = new Map<string, number | null>();
+   * that turn's end, whatever stale idle session rows arrive before the turn starts. */
+  private readonly awaitingTurnEnd = new Map<string, { turn: number | null; sawActive: boolean }>();
   /** Turn-end events received while a syncProtocol=2 device is still syncing; preserved across mid-sync disconnects
    * until that device completes `synced`, bound to `(workbenchId, sessionKey, deviceId)` so switched/deleted
    * sessions are never polluted (S1.04). */
@@ -318,6 +324,7 @@ export class CliAgentWorkbench {
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
     this.detach.add(hub.onOpSettled((event) => this.onOpSettled(event)));
     this.detach.add(hub.onList((delta) => this.onListDelta(delta)));
+    this.detach.add(hub.onTranscriptItems((key, items) => this.reconcileUncertainFromTranscript(key, items)));
   }
 
   close(): void {
@@ -327,6 +334,11 @@ export class CliAgentWorkbench {
     for (const timer of this.preSendRetryTimers.values()) clearTimeout(timer);
     this.preSendRetryTimers.clear();
     this.preSendRetries.clear();
+    for (const timer of this.busyRetryTimers.values()) clearTimeout(timer);
+    this.busyRetryTimers.clear();
+    this.busyRetries.clear();
+    this.dispatchBaselines.clear();
+    this.reconciledTranscriptItems.clear();
     this.deferredTurnEnds.clear();
     for (const off of this.detach) off();
     this.detach.clear();
@@ -2107,18 +2119,25 @@ export class CliAgentWorkbench {
       // A steer that already ended unknown only pauses the queue when later pending messages are waiting behind it.
       if (ch > 0 && (input.delivery !== "steer" || this.headEntry(workbenchId))) this.pause(workbenchId, "uncertain");
       this.pushQueue(workbenchId);
+      if (ch > 0) this.reconcileUncertainFromTranscript(activeKey, this.hub.recentItems(activeKey, 30));
     } else if (input.regenerate) {
       // A rejected revision is not a queued message. Never retry it on another turn.
+      this.dispatchBaselines.delete(entryId);
       this.store.run("UPDATE cli_agent_outbox SET status='withdrawn',error_code=?,op_id=?,version=version+1,updated_at=? WHERE id=?", failure.code, failure.opId, now(), entryId);
       this.pushQueue(workbenchId);
       this.pump(workbenchId);
       throw new CliOpError(failure.code);
-    } else if (!input.questionId && !input.interruptWaiting && (failure.code === "device_offline" || failure.code === "busy" || failure.code === "paused")) {
+    } else if (!input.questionId && !input.interruptWaiting && (
+      failure.code === "device_offline" || failure.code === "busy" || failure.code === "paused" ||
+      (input.delivery === "steer" && failure.code === "turn_changed")
+    )) {
       // nothing left Core: clear any stale op_id and return to pending, the consumer decides when it may go
+      this.dispatchBaselines.delete(entryId);
       const ch = Number(this.store.run("UPDATE cli_agent_outbox SET status='pending',op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status='claimed'", now(), entryId).changes);
       this.pushQueue(workbenchId);
       if (ch > 0 && !this.preSendRetryTimers.has(workbenchId)) this.pump(workbenchId);
     } else {
+      this.dispatchBaselines.delete(entryId);
       this.failEntry(workbenchId, entryId, failure);
       this.pushQueue(workbenchId);
     }
@@ -2268,6 +2287,13 @@ export class CliAgentWorkbench {
       }
       const before = regenerate ? this.hub.lastTurn(targetKey) : undefined;
       const recordOpId = (id: string) => {
+        if (!compact && !regenerate) {
+          const knownUserIds = new Set<string>();
+          for (const item of this.hub.recentItems(targetKey, 50)) {
+            if (item.kind === "user") knownUserIds.add(item.id);
+          }
+          this.dispatchBaselines.set(entryId, { dispatchAt: now(), knownUserIds });
+        }
         this.store.transaction(() => {
           const ch = Number(this.store.run("UPDATE cli_agent_outbox SET op_id=? WHERE id=? AND status IN ('claimed','pending')", id, entryId).changes);
           if (ch === 0) throw new CliOpError("conflict", "entry_aborted");
@@ -2297,7 +2323,7 @@ export class CliAgentWorkbench {
         const session = regenerate && this.hub.session(targetKey);
         const expected = session && isManagedProtocol(session) ? turn ?? null : null;
         const ended = regenerate && this.hub.lastTurn(targetKey);
-        if (!ended || ended === before || expected === null || ended.turn !== expected) this.awaitingTurnEnd.set(String(entry.workbench_id), expected);
+        if (!ended || ended === before || expected === null || ended.turn !== expected) this.markAwaitingTurnEnd(String(entry.workbench_id), expected);
       }
       const receipt = result as DispatchOutcome;
       const acknowledgedBody = op === "send" ? this.receiptBody(body, receipt) : null;
@@ -2318,6 +2344,7 @@ export class CliAgentWorkbench {
           });
         }
       });
+      this.dispatchBaselines.delete(entryId);
       if (committedHandoff) this.pushWorkbench();
       return null;
     } catch (error) {
@@ -2477,8 +2504,11 @@ export class CliAgentWorkbench {
     ).changes);
     if (!changes) throw this.staleEntry(input.entryId);
     const workbenchId = String(row.workbench_id);
+    this.dispatchBaselines.delete(input.entryId);
     const wasRetryingThis = this.preSendRetries.get(workbenchId)?.entryId === input.entryId;
     if (wasRetryingThis) this.clearPreSendRetry(workbenchId);
+    const wasBusyRetryingThis = this.busyRetries.get(workbenchId)?.entryId === input.entryId;
+    if (wasBusyRetryingThis) this.clearBusyRetry(workbenchId);
     const wbRow = this.rowOf(workbenchId);
     if (wbRow && typeof wbRow.pending_handoff_json === "string" && wbRow.pending_handoff_json) {
       try {
@@ -2495,7 +2525,7 @@ export class CliAgentWorkbench {
     this.clearStaleStoppedPause(workbenchId);
     if (row.status !== "pending") this.clearResolvedPause(workbenchId);
     this.pushQueue(workbenchId);
-    if ((isCompact(row) || row.status !== "pending" || wasRetryingThis) && !this.queueState(workbenchId).paused) this.pump(workbenchId);
+    if ((isCompact(row) || row.status !== "pending" || wasRetryingThis || wasBusyRetryingThis) && !this.queueState(workbenchId).paused) this.pump(workbenchId);
     return this.entryView(this.entryRow(input.entryId));
   }
 
@@ -2531,7 +2561,7 @@ export class CliAgentWorkbench {
     if (!claimed) throw this.staleEntry(input.entryId);
     const outcome: DispatchOutcome = {};
     const failure = await this.dispatch("workbench", key, session.deviceId, "steer", input.entryId, outcome, waitingSteer);
-    if (outcome.started) this.awaitingTurnEnd.set(workbenchId, null);
+    if (outcome.started) this.markAwaitingTurnEnd(workbenchId, null);
     if (!failure) {
       this.pushQueue(workbenchId);
       return this.entryView(this.entryRow(input.entryId));
@@ -2541,10 +2571,13 @@ export class CliAgentWorkbench {
       if (ch > 0 && this.headEntry(workbenchId)) this.pause(workbenchId, "uncertain");
     } else {
       // steering did not happen: clear any stale op_id and put the text back where it was
+      this.dispatchBaselines.delete(input.entryId);
       this.store.run("UPDATE cli_agent_outbox SET status='pending',op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status='claimed'", now(), input.entryId);
     }
     this.pushQueue(workbenchId);
-    if (failure.code !== "unknown") {
+    if (failure.code === "unknown") {
+      this.reconcileUncertainFromTranscript(key, this.hub.recentItems(key, 30));
+    } else {
       // A waiting session was stopped for this message, or the turn already ended: it is the next message either way,
       // and the queue sends it as soon as the session takes input.
       if (waitingSteer.interruptWaiting || (failure.code === "turn_changed" && !waitingSteer.questionId)) this.pump(workbenchId);
@@ -2585,6 +2618,7 @@ export class CliAgentWorkbench {
       throw new CliOpError("busy", "正在切换账号，请稍候");
     }
     this.store.run("UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=? WHERE workbench_id=?", now(), workbenchId);
+    this.clearBusyRetry(workbenchId);
     this.awaitingTurnEnd.delete(workbenchId);
     this.reconcileUncertain(workbenchId);
     this.pushQueue(workbenchId);
@@ -2666,6 +2700,7 @@ export class CliAgentWorkbench {
   }
 
   private pause(workbenchId: string, reason: "stopped" | "switching" | "uncertain" | "failed" | "device_offline" | "not_found") {
+    this.clearBusyRetry(workbenchId);
     const wb = this.rowOf(workbenchId);
     const key = !wb || wb.session_key === null ? "" : String(wb.session_key);
     this.store.run(
@@ -2742,6 +2777,45 @@ export class CliAgentWorkbench {
     this.hub.notifyQueue(this.queueForWorkbench(workbenchId));
   }
 
+  private markAwaitingTurnEnd(workbenchId: string, turn: number | null): void {
+    this.awaitingTurnEnd.set(workbenchId, { turn, sawActive: false });
+  }
+
+  private clearBusyRetry(workbenchId: string): void {
+    this.busyRetries.delete(workbenchId);
+    const timer = this.busyRetryTimers.get(workbenchId);
+    if (timer) {
+      clearTimeout(timer);
+      this.busyRetryTimers.delete(workbenchId);
+    }
+  }
+
+  private waitForInputRelease(workbenchId: string, key: string): boolean {
+    if (this.waitingForInput.has(workbenchId)) return true;
+    const registered = this.hub.afterInput(key, () => setImmediate(() => {
+      this.waitingForInput.delete(workbenchId);
+      if (!this.closed) this.pump(workbenchId);
+    }));
+    if (registered) this.waitingForInput.add(workbenchId);
+    return registered;
+  }
+
+  private scheduleBusyRetry(workbenchId: string, entryId: string): void {
+    if (this.closed) return;
+    const prev = this.busyRetries.get(workbenchId);
+    const count = prev && prev.entryId === entryId ? prev.count + 1 : 1;
+    if (count > 5) return;
+    this.busyRetries.set(workbenchId, { entryId, count });
+    const existing = this.busyRetryTimers.get(workbenchId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.busyRetryTimers.delete(workbenchId);
+      if (!this.closed) this.pump(workbenchId);
+    }, Math.min(5000, 1000 * count));
+    timer.unref?.();
+    this.busyRetryTimers.set(workbenchId, timer);
+  }
+
   // -------------------------------------------------------------------------
   // The consumer
 
@@ -2811,12 +2885,8 @@ export class CliAgentWorkbench {
     }
     if (session.state === "running" || session.state === "waiting" || this.replacingTurn.has(key)) return;
     if (this.hub.busy(key)) {
-      if ((session.engine === "codex" || this.entryBody(head).claudeSettings) && !this.waitingForInput.has(workbenchId)) {
-        const registered = this.hub.afterInput(key, () => setImmediate(() => {
-          this.waitingForInput.delete(workbenchId);
-          if (!this.closed) this.pump(workbenchId);
-        }));
-        if (registered) this.waitingForInput.add(workbenchId);
+      if (!this.waitForInputRelease(workbenchId, key)) {
+        this.scheduleBusyRetry(workbenchId, String(head.id));
       }
       return;
     }
@@ -2841,6 +2911,7 @@ export class CliAgentWorkbench {
     const before = this.hub.lastTurn(key);
     const failure = await this.dispatch(actor, key, session.deviceId, "send", String(head.id), outcome);
     if (!failure) {
+      this.clearBusyRetry(workbenchId);
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
       // Internal `/model` and `/effort` switches never open an LLM turn.
@@ -2850,18 +2921,30 @@ export class CliAgentWorkbench {
       const turn = isManagedProtocol(actualSession) ? outcome.turn ?? null : null;
       const ended = this.hub.lastTurn(actualKey);
       const alreadyEnded = turn !== null && ended !== (actualKey === key ? before : undefined) && ended?.turn === turn;
-      if (!hiddenCommand && outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
+      if (!hiddenCommand && outcome.started && !alreadyEnded) this.markAwaitingTurnEnd(workbenchId, turn);
       else this.pump(workbenchId);
       this.pushQueue(workbenchId);
       return;
     }
     if (failure.code === "unknown") {
+      this.clearBusyRetry(workbenchId);
       const ch = Number(this.store.run("UPDATE cli_agent_outbox SET status='uncertain',op_id=?,version=version+1,updated_at=? WHERE id=? AND status='claimed'", failure.opId, now(), head.id).changes);
       if (ch > 0 && (!isCompact(head) || !this.queueState(workbenchId).paused)) this.pause(workbenchId, "uncertain");
+      if (ch > 0) this.reconcileUncertainFromTranscript(key, this.hub.recentItems(key, 30));
     } else if (failure.code === "device_offline" || failure.code === "paused" || (failure.code === "busy" && !isCompact(head))) {
       // nothing left Core: clear any stale op_id and return to pending
+      this.dispatchBaselines.delete(String(head.id));
       this.store.run("UPDATE cli_agent_outbox SET status='pending',op_id=NULL,version=version+1,updated_at=? WHERE id=? AND status='claimed'", now(), head.id);
+      if (failure.code === "busy") {
+        if (this.hub.busy(key)) {
+          if (!this.waitForInputRelease(workbenchId, key)) this.scheduleBusyRetry(workbenchId, String(head.id));
+        } else if (this.hub.session(key)?.state === "idle") {
+          this.scheduleBusyRetry(workbenchId, String(head.id));
+        }
+      }
     } else {
+      this.clearBusyRetry(workbenchId);
+      this.dispatchBaselines.delete(String(head.id));
       this.failEntry(workbenchId, String(head.id), failure, isCompact(head));
     }
     this.pushQueue(workbenchId);
@@ -2872,8 +2955,9 @@ export class CliAgentWorkbench {
     if (!row) return;
     const id = String(row.id);
     const expected = this.awaitingTurnEnd.get(id);
-    if (typeof expected === "number" && expected !== event.turn) return;
+    if (typeof expected?.turn === "number" && expected.turn !== event.turn) return;
     this.awaitingTurnEnd.delete(id);
+    this.clearBusyRetry(id);
     const engine = this.hub.session(event.key)?.engine ?? parseCliKey(event.key)?.engine;
     if (event.reason === "error" && (engine === "agy" || engine === "zcode") && this.headEntry(id)) {
       this.pause(id, "failed");
@@ -3179,7 +3263,10 @@ export class CliAgentWorkbench {
           });
         }
       });
-      if (updated) changed = true;
+      if (updated) {
+        this.dispatchBaselines.delete(String(row.id));
+        changed = true;
+      }
       if (committedHandoff) this.pushWorkbench();
       if (settled === "failed" && !isCompact(row)) this.pause(workbenchId, "failed");
       // A resolved empty queue has no Resume control. Keep any later messages
@@ -3189,6 +3276,65 @@ export class CliAgentWorkbench {
       }
     }
     return changed;
+  }
+
+  /** Confirms uncertain outbox entries once a newly written matching user item
+   * appears in the session transcript, clearing any resulting uncertain pause. */
+  private reconcileUncertainFromTranscript(key: string, items: readonly CliItem[]): void {
+    const userItems = items
+      .filter((item): item is Extract<CliItem, { kind: "user" }> =>
+        item.kind === "user" && !item.queued && !this.reconciledTranscriptItems.has(`${key}\0${item.id}`),
+      )
+      .sort((a, b) => a.ts - b.ts);
+    if (!userItems.length) return;
+    const wb = this.findBySessionKey(key);
+    if (!wb || (typeof wb.pending_handoff_json === "string" && wb.pending_handoff_json.length > 0)) return;
+    const workbenchId = String(wb.id);
+    const uncertainRows = this.store.all(
+      `SELECT * FROM cli_agent_outbox
+       WHERE workbench_id=? AND status='uncertain' AND op_id IS NOT NULL
+         AND seq<>? AND revises_message_id IS NULL
+       ORDER BY seq ASC`,
+      workbenchId, COMPACT_SEQ,
+    );
+    if (!uncertainRows.length) return;
+    let changed = false;
+    const usedIds = new Set<string>();
+    for (const row of uncertainRows) {
+      const body = this.entryBody(row);
+      if (body.regenerate === true || typeof body.text !== "string") continue;
+      const expected = normalizeReconcileText(body.text);
+      if (!expected || isHiddenQueueCommand(expected)) continue;
+      const entryId = String(row.id);
+      const baseline = this.dispatchBaselines.get(entryId);
+      const opRow = this.store.get("SELECT created_at FROM cli_agent_ops WHERE id=?", String(row.op_id));
+      const dispatchAt = baseline?.dispatchAt ?? Number(opRow?.created_at ?? row.created_at);
+      const minTs = dispatchAt - 15_000;
+      const matched = userItems.find((item) =>
+        !usedIds.has(item.id) &&
+        !baseline?.knownUserIds.has(item.id) &&
+        item.ts >= minTs &&
+        normalizeReconcileText(item.text) === expected,
+      );
+      if (!matched) continue;
+      const updated = Number(this.store.run(
+        "UPDATE cli_agent_outbox SET status='confirmed',error_code=NULL,version=version+1,updated_at=? WHERE id=? AND status='uncertain'",
+        now(), entryId,
+      ).changes);
+      if (!updated) continue;
+      usedIds.add(matched.id);
+      this.reconciledTranscriptItems.add(`${key}\0${matched.id}`);
+      if (this.reconciledTranscriptItems.size > 500) {
+        const oldest = this.reconciledTranscriptItems.values().next().value;
+        if (oldest !== undefined) this.reconciledTranscriptItems.delete(oldest);
+      }
+      this.dispatchBaselines.delete(entryId);
+      changed = true;
+    }
+    if (!changed) return;
+    this.clearResolvedPause(workbenchId);
+    this.pushQueue(workbenchId);
+    if (!this.queueState(workbenchId).paused) this.pump(workbenchId);
   }
 
   /** Harnesses without turn events still end turns: their session row flips to
@@ -3210,6 +3356,14 @@ export class CliAgentWorkbench {
       const row = this.store.get("SELECT id,archived FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", upsert.key);
       if (row) {
         const workbenchId = String(row.id);
+        const awaiting = this.awaitingTurnEnd.get(workbenchId);
+        if (awaiting && !this.hub.isDeviceSyncing(upsert.deviceId)) {
+          if (upsert.state === "running" || upsert.state === "waiting") {
+            awaiting.sawActive = true;
+          } else if (upsert.state === "idle" && awaiting.turn === null && awaiting.sawActive) {
+            this.awaitingTurnEnd.delete(workbenchId);
+          }
+        }
         if (this.hub.hasFeature(upsert.deviceId, "sessionManage")) {
           const want = upsert.archived === true ? 1 : 0;
           if (Number(row.archived) !== want) {

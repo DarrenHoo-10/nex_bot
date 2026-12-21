@@ -16,7 +16,7 @@ import { readdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import path from "node:path";
-import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type CliTurnReason, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
@@ -459,6 +459,8 @@ export interface CodexDaemonOptions {
   log?: (level: "debug" | "info" | "warn" | "error", message: string) => void;
   /** a connection ended: the set of loaded threads of that home changed */
   onLost?: (home: string) => void;
+  /** a thread loaded in the shared daemon finished a turn */
+  onTurnCompleted?: (ref: CliSessionRef, reason: CliTurnReason, endedAt: number) => void;
 }
 
 interface Submission {
@@ -882,12 +884,18 @@ export class CodexDaemons {
       const id = str(rec(params.turn)?.id);
       if (id) state.active.set(threadId, id);
     } else if (method === "turn/completed" && threadId) {
-      const finished = str(rec(params.turn)?.id);
+      const turn = rec(params.turn);
+      const finished = str(turn?.id);
       if (!finished || state.active.get(threadId) === finished) state.active.delete(threadId);
       if (finished) {
         for (const request of this.requests.values()) {
           if (request.home === home && request.threadId === threadId && request.params.turnId === finished) this.resolve(request, "terminal");
         }
+      }
+      if (isCliNativeId(threadId)) {
+        const status = str(turn?.status);
+        const reason: CliTurnReason = status === "interrupted" ? "interrupted" : status === "failed" ? "error" : "end";
+        this.options.onTurnCompleted?.(cliRef("codex", threadId), reason, this.now());
       }
     } else if (method === "serverRequest/resolved") {
       const rpcId = params.requestId;

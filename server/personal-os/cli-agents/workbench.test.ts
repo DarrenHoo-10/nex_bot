@@ -1043,6 +1043,69 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries).toEqual([]);
     expect(device.ops("steer")).toHaveLength(1);
   });
+
+  it("reconciles an uncertain steer from a newly arrived user transcript item, clears the pause, and pumps pending messages", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "steer-transcript-reconcile");
+    const key = keyOf(device, "sr2", "codex");
+    const ref = "codex:sr2" as const;
+    device.sessions([runningWire("sr2", { engine: "codex", state: "running", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    // Older duplicate message already present in transcript before steer must never reconcile the steer.
+    device.send({ type: "cli.items", ref, items: [{ kind: "user", id: "u-old", ts: Date.now() - 1000, text: "为啥需要单独标签表?" }] });
+    device.onOp = (message) => message.op === "steer" ? { ok: false, error: { code: "unknown" } } : { ok: true, result: { turn: 1, started: false } };
+    const next = await f.call("cli-agents/send", { key, text: "下一条排队", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(next.data.status).toBe("pending");
+    const steered = await f.call("cli-agents/send", { key, text: "为啥需要单独标签表?", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(steered.data.status).toBe("uncertain");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+
+    // Replaying the pre-existing duplicate must keep the steer uncertain and paused.
+    device.send({ type: "cli.items", ref, reset: true, items: [{ kind: "user", id: "u-old", ts: Date.now() - 1000, text: "为啥需要单独标签表?" }] });
+    await wait(30);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+
+    // Once Codex flushes the steered message into the rollout, Core confirms it and unpauses the queue.
+    device.send({ type: "cli.items", ref, items: [{ kind: "user", id: "u-new", ts: Date.now(), text: "为啥需要单独标签表?" }] });
+    await until(() => f.app.cliWorkbench.queueForSessionKey(key)?.paused === false, "uncertain steer reconciled from transcript");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.map((e) => [e.text, e.status])).toEqual([["下一条排队", "pending"]]);
+
+    // When the turn finishes, the pending entry auto-dispatches.
+    device.sessions([runningWire("sr2", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => device.ops("send").length === 1, "queued message dispatched after idle");
+    expect(device.ops("send")[0].args.text).toBe("下一条排队");
+  });
+
+  it("releases unnumbered awaitingTurnEnd on running -> idle transition even when cli.turn is missed, and retries idle busy dispatches", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "auto-pump-recovery");
+    const key = await sessionOn(f, device, "q-recover", "running");
+    let sendCalls = 0;
+    device.onOp = (message) => {
+      if (message.op !== "send") return { ok: true, result: {} };
+      sendCalls += 1;
+      if (sendCalls === 2) return { ok: false, error: { code: "busy" } };
+      return { ok: true, result: { turn: sendCalls, started: true } };
+    };
+    await f.call("cli-agents/send", { key, text: "第一条", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    await f.call("cli-agents/send", { key, text: "第二条", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+
+    // Turn 1 ends -> 第一条 dispatches (started=true, awaitingTurnEnd set).
+    device.sessions([runningWire("q-recover", { state: "idle" })]);
+    await until(() => device.ops("send").length === 1, "first queued entry dispatched");
+
+    // Stale idle before running must NOT release 第二条.
+    device.sessions([runningWire("q-recover", { state: "idle" })]);
+    await wait(50);
+    expect(device.ops("send")).toHaveLength(1);
+
+    // Session runs then flips back to idle WITHOUT cli.turn -> 第二条 tries, hits busy, then auto-retries while idle.
+    device.sessions([runningWire("q-recover", { state: "running" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "running");
+    device.sessions([runningWire("q-recover", { state: "idle" })]);
+    await until(() => device.ops("send").length === 3, "second queued entry retried and dispatched after busy");
+    expect(device.ops("send").map((op) => op.args.text)).toEqual(["第一条", "第二条", "第二条"]);
+  });
 });
 
 describe("workbench tree", () => {
