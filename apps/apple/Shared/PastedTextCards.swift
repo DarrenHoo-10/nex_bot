@@ -12,7 +12,7 @@ enum PastedTextSurface {
     case chat
 }
 
-/// Visual layout for `PastedTextCardStrip`. The compact layout is shared by NexBot and NexAgent.
+/// Visual layout for `PastedTextCardStrip`. The compact chip layout is shared by NexBot and NexAgent.
 enum PastedTextCardStyle: Equatable, Sendable {
     case detailed
     case compact
@@ -221,55 +221,62 @@ struct PastedTextCardStrip: View {
 
     private func minimalCard(_ card: PastedTextCard, index: Int, total: Int) -> some View {
         let active = selectedID == card.id
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        #if os(macOS)
+        let cornerRadius: CGFloat = 9
+        let chipHeight: CGFloat = 28
+        let removeWidth: CGFloat = 22
+        let leadingPad: CGFloat = 9
+        let trailingPad: CGFloat = 2
+        #else
+        let cornerRadius: CGFloat = 10
+        let chipHeight: CGFloat = 34
+        let removeWidth: CGFloat = 28
+        let leadingPad: CGFloat = 10
+        let trailingPad: CGFloat = 4
+        #endif
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let previewLabel = total > 1 ? "查看第 \(index + 1) 段\(PastedTextCard.minimalLabel)" : "查看\(PastedTextCard.minimalLabel)"
         let removeLabel = total > 1 ? "移除第 \(index + 1) 段\(PastedTextCard.minimalLabel)" : "移除\(PastedTextCard.minimalLabel)"
-        return HStack(spacing: 10) {
+        return HStack(spacing: 2) {
             Button { onPreview(card) } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 5) {
                     Image(systemName: "doc.text")
-                        .font(.system(size: 23, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(accent)
-                        .frame(width: 56, height: 56)
-                        .background(fill.opacity(0.72), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(card.previewLine)
-                            .font(Theme.font(14, weight: .medium))
-                            .foregroundStyle(ink)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Text(PastedTextCard.minimalLabel)
-                            .font(Theme.font(13))
-                            .foregroundStyle(muted)
-                            .lineLimit(1)
-                    }
+                    Text(PastedTextCard.minimalLabel)
+                        .font(Theme.font(12.5, weight: .medium))
+                        .foregroundStyle(ink)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                .frame(minWidth: 260, idealWidth: 360, maxWidth: 448, alignment: .leading)
+                .padding(.leading, leadingPad)
+                .padding(.trailing, trailingPad)
+                .frame(minHeight: chipHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(TonePressStyle(.button))
+            .help("点击查看全文")
             .accessibilityLabel(previewLabel)
 
             Button { onRemove(card) } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(muted)
-                    .frame(width: 28, height: 28)
+                    .frame(width: removeWidth, height: chipHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(TonePressStyle(.icon))
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)
+            .help("移除")
             .accessibilityLabel(removeLabel)
         }
-        .padding(.vertical, 8)
-        .padding(.leading, 8)
-        .padding(.trailing, 6)
+        .padding(.trailing, 2)
         .background(fill, in: shape)
         .overlay(
             shape.strokeBorder(active ? accent : border, lineWidth: active ? 1.5 : 1)
         )
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize()
     }
 
     private func detailedCard(_ card: PastedTextCard) -> some View {
