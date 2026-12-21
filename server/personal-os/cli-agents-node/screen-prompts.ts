@@ -67,6 +67,9 @@ const CURSOR_PREFIX_RE = /^\s*[❯›>▶►→]\s*/u;
 const UNNUMBERED_OPTION_RE = /^\s*(?:([❯›>▶►→])\s+)?(.+?)\s*$/u;
 const STARTUP_WARNING_RE = /\b(?:bypass permissions|trust this folder|accessing workspace|quick safety check|warning:)\b|信任此文件夹|跳过权限/iu;
 const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit|no,\s*quit|yes,\s*continue)\b|信任|退出/iu;
+const CLAUDE_THEME_HEADING_RE = /^choose the text style\b.*$/iu;
+const CLAUDE_THEME_FOOTER_RE = /(?:press\s+)?enter\s+to\s+continue(?:\s*[.…])?$/iu;
+const CLAUDE_THEME_OPTION_RE = /(?:auto\s*\(match terminal\)|\b(?:dark|light)\s+mode\b|colorblind|ansi colors)/iu;
 const TRUST_DIALOG_RE = /\b(?:trust|信任)\b.*(?:directory|folder|workspace|contents|files|目录|文件夹)|(?:directory|folder|workspace|目录|文件夹).*\b(?:trust|信任)\b/iu;
 const TRUST_OPTION_RE = /trust this folder|without trusting|信任/iu;
 const SETTING_CONFIRM_QUESTION_RE = /^(?:change effort level|switch model)\?$/iu;
@@ -97,12 +100,50 @@ function cursorKeys(cursorIndex: number, targetIndex: number): string[] {
   return ["enter"];
 }
 
+/** Claude's first-run theme picker is a numbered cursor menu without a
+ * question mark or a yes/no pair. It must be handled before the generic
+ * approval parser, which deliberately rejects ordinary numbered text. */
+function parseClaudeThemeScreen(lines: string[]): ScreenPrompt | null {
+  const headingIndex = lines.findIndex((line) => CLAUDE_THEME_HEADING_RE.test(line));
+  if (headingIndex < 0) return null;
+  const footerIndex = lines.findIndex((line, index) => index > headingIndex && CLAUDE_THEME_FOOTER_RE.test(line));
+  if (footerIndex < 0) return null;
+
+  const found: Array<{ number: string; label: string; selected: boolean }> = [];
+  for (let index = headingIndex + 1; index < footerIndex; index += 1) {
+    const match = OPTION_RE.exec(lines[index]!);
+    if (!match || !CLAUDE_THEME_OPTION_RE.test(match[2]!)) continue;
+    found.push({ number: match[1]!, label: match[2]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[index]!) });
+  }
+  if (found.length < 2 || found[0]!.number !== "1") return null;
+  for (let index = 0; index < found.length; index += 1) {
+    if (Number(found[index]!.number) !== index + 1) return null;
+  }
+
+  const selected = found.findIndex((entry) => entry.selected);
+  const cursorIndex = selected >= 0 ? selected : 0;
+  const options = found.map((entry, index) => ({
+    number: entry.number,
+    label: entry.label,
+    key: entry.number,
+    keys: cursorKeys(cursorIndex, index),
+  }));
+  const question = lines[headingIndex]!.trim();
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify(["choice", question, options.map((option) => option.label)]))
+    .digest("hex")
+    .slice(0, 32);
+  return { mode: "choice", title: question, body: [], question, options, fingerprint };
+}
+
 /** The approval dialog at the bottom of a screen, or null when there is none. */
 export function parsePromptScreen(text: string): ScreenPrompt | null {
   if (typeof text !== "string" || !text) return null;
   const lines = text.split(/\r?\n/).map(clean);
   while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
   if (!lines.length) return null;
+  const theme = parseClaudeThemeScreen(lines);
+  if (theme) return theme;
   // the last numbered option near the bottom
   let last = -1;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - TAIL_LINES); i -= 1) {

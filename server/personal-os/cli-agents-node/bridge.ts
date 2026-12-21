@@ -336,6 +336,10 @@ const HIBERNATE_IDLE_MS = 2 * 3_600_000;
 const HIBERNATE_MAX_LIVE = 20;
 const HIBERNATE_MIN_IDLE_MS = 10 * 60_000;
 const HIBERNATE_SWEEP_MS = 5 * 60_000;
+/** A newly launched Claude can spend several minutes in its first-run theme,
+ * login, or security screens. Scan its terminal during that window even when
+ * herdr-core still reports it as idle, so startup menus become answerable cards. */
+const CLAUDE_STARTUP_SCREEN_SCAN_MS = 30 * 60_000;
 
 /**
  * Process-scoped registry of endpoint lock tokens abandoned by ALREADY-DETACHED bridges whose final
@@ -2854,9 +2858,13 @@ export class CliAgentBridge {
 
   private async maybeWaiting(terminal: ScreenTerminal): Promise<boolean> {
     // A live Codex terminal can be at a startup menu even when the last turn
-    // is idle or done. Only Claude has a separate waiting signal we can use.
+    // is idle or done. A newly launched Claude can do the same before its
+    // first-run configuration has been saved.
     const row = this.discovery.get(terminal.ref);
-    if (terminal.engine === "codex" || !row || row.state === "waiting") return true;
+    const info = this.terminals.get(terminal.address);
+    const recentClaudeLaunch = terminal.engine === "claude" && info?.originSource === "launched" &&
+      info.registeredAt > 0 && Date.now() - info.registeredAt < CLAUDE_STARTUP_SCREEN_SCAN_MS;
+    if (terminal.engine === "codex" || !row || row.state === "waiting" || recentClaudeLaunch) return true;
     const status = (await this.hc?.get(terminal.address))?.status;
     return (status && typeof status === "object" && "state" in status ? status.state : status) === "blocked";
   }
