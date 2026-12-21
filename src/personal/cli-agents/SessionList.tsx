@@ -283,6 +283,7 @@ const SessionRow = memo(function SessionRow({
   const subline = !child && depth === 0
     ? (context && cleanSummary ? `${context} · ${cleanSummary}` : context || cleanSummary)
     : cleanSummary;
+  const hasBottomLine = !child && Boolean(subline || statusChip || attentionTag || hasChildren);
   return <>
     <div className={rowClass} data-session-key={sessionKey} data-level={depth}
       data-parent={hasChildren ? "1" : undefined} data-end={!guides?.length && (!hasChildren || !isOpen) ? "1" : undefined}
@@ -338,14 +339,12 @@ const SessionRow = memo(function SessionRow({
               {titleNode}
               {accountBadge}
               {timeText ? <time className="na-row-time">{timeText}</time> : null}
-              {!subline ? statusChip : null}
-              {!subline ? attentionTag : null}
             </span>
-            {subline ? (
+            {hasBottomLine ? (
               <span className="na-row-bottom">
-                <span className="na-row-sub">{subline}</span>
-                {statusChip}
                 {attentionTag}
+                {statusChip}
+                {subline ? <span className="na-row-sub">{subline}</span> : null}
               </span>
             ) : null}
           </span>
