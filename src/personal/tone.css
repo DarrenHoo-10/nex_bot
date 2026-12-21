@@ -112,7 +112,7 @@
 .rk-workspace .contact-item.todo-entry.is-selected svg { color: var(--foreground); }
 .rk-workspace .contact-item-heading strong { font-size: 14px; font-weight: 500; }
 .rk-workspace .contact-item-heading time { font-size: 12px; }
-.rk-workspace .contact-item-preview { font-size: 13px; }
+.rk-workspace .contact-item-preview { font-size: 12.5px; }
 .rk-workspace .contact-item-preview .is-working { color: var(--foreground); }
 .rk-workspace .contact-unread { font-size: 12px; box-shadow: none; }
 

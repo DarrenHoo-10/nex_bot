@@ -273,7 +273,7 @@ struct ContactsView: View {
             Divider().overlay(Theme.hairline).padding(.horizontal, 12)
             Button { nav.push(.library) } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "books.vertical").font(.system(size: 16)).accessibilityHidden(true)
+                    FeltLibraryMark(size: 23)
                     Text("知识库")
                 }
                 .padding(.horizontal, 12)
@@ -700,7 +700,7 @@ struct ContactsView: View {
 
                     Button { nav.push(.library) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "books.vertical").font(.system(size: 16)).accessibilityHidden(true)
+                            FeltLibraryMark(size: 23)
                             Text("知识库").fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)

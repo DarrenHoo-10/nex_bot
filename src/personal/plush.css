@@ -301,7 +301,7 @@
 :is(.welcome, .profile-top):has(.plush-avatar[data-avatar="petal"]) { --tint: var(--tint-petal); }
 :is(.welcome, .profile-top):has(.plush-avatar[data-avatar="slate"]) { --tint: var(--tint-slate); }
 
-/* ---------- 4. Companion ring: thin rim, soft fur-coloured glow, the character as the only colour ---------- */
+/* ---------- 4. Companion header in right inspector: 96px mascot, no outer circle rim ---------- */
 .rk-workspace .profile-top { gap: 4px; padding: 6px 0 16px; }
 .rk-workspace .profile-avatar-button {
   position: relative;
@@ -311,41 +311,21 @@
   transition: transform 220ms var(--ease-out, ease-out);
 }
 .rk-workspace .profile-avatar-button:active { transform: scale(0.97); }
-.rk-workspace .hero-halo { isolation: isolate; width: 136px; height: 136px; }
-.rk-workspace .hero-halo::before {
-  inset: 14px;
-  z-index: -2;
-  filter: blur(14px);
-  background: radial-gradient(circle, color-mix(in srgb, var(--tint) 34%, transparent), transparent 70%);
-}
-.rk-workspace .hero-halo::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: 50%;
-  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--tint) 7%, transparent), transparent 72%);
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.09);
-  transition: box-shadow 200ms var(--ease-out, ease-out), transform 260ms var(--ease-out, ease-out);
-}
-:root[data-dark="1"] .rk-workspace .hero-halo::after,
-.rk-workspace[data-dark="1"] .hero-halo::after {
-  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--tint) 14%, transparent), transparent 72%);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.13);
-}
+.rk-workspace .hero-halo { isolation: isolate; width: 96px; height: 96px; }
+.rk-workspace .hero-halo::before,
+.rk-workspace .hero-halo::after { display: none; }
 .rk-workspace .hero-halo > .agent-glyph { z-index: 0; }
-.rk-workspace .profile-avatar-button:is(:hover, :focus-visible) .hero-halo::after { transform: scale(1.03); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--tint) 55%, transparent); }
-/* Pencil on the rim: shown on hover/focus, always on touch screens. */
+/* Pencil on the edge: shown on hover/focus, always on touch screens. */
 .rk-workspace .profile-avatar-button::after {
   content: "";
   position: absolute;
-  right: 10px;
-  bottom: 10px;
-  width: 28px;
-  height: 28px;
+  right: -2px;
+  bottom: -2px;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
   background:
-    center / 14px 14px no-repeat
+    center / 13px 13px no-repeat
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230d0d0d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20h9'/%3E%3Cpath d='M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z'/%3E%3C/svg%3E"),
     var(--card);
   box-shadow: var(--shadow-raised);
@@ -356,13 +336,13 @@
 :root[data-dark="1"] .rk-workspace .profile-avatar-button::after,
 .rk-workspace[data-dark="1"] .profile-avatar-button::after {
   background:
-    center / 14px 14px no-repeat
+    center / 13px 13px no-repeat
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f2f2ef' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20h9'/%3E%3Cpath d='M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z'/%3E%3C/svg%3E"),
     #2a2a2a;
 }
 .rk-workspace .profile-avatar-button:is(:hover, :focus-visible)::after { opacity: 1; transform: none; }
 @media (hover: none) { .rk-workspace .profile-avatar-button::after { opacity: 1; transform: none; } }
-.rk-workspace .profile-name-button { margin-top: 8px; padding: 2px 10px; border-radius: 999px; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; color: var(--foreground); }
+.rk-workspace .profile-name-button { margin-top: 8px; padding: 2px 10px; border-radius: 8px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; color: var(--foreground); }
 .rk-workspace .profile-name-button:hover { background: var(--wash); }
 .rk-workspace .hero-state { font-size: 13px; color: var(--muted-foreground); }
 
@@ -407,40 +387,62 @@
 .rk-workspace .welcome-chips button:hover { background: var(--secondary); box-shadow: 0 0 0 1px var(--border-hover); }
 .rk-workspace .welcome-chips button:active { transform: scale(0.97); }
 
-/* ---------- 6. Composer: paper card, blue focus, blue send ---------- */
+/* ---------- 6. Composer: paper card, 1px hairline, blue focus halo, blue send ---------- */
 .rk-workspace .composer,
-.rk-workspace .composer.conversation-input {
-  border-radius: 22px;
-  box-shadow: 0 0 0 1px var(--border-strong), 0 6px 20px -14px rgba(0, 0, 0, 0.18);
+.rk-workspace .composer.conversation-input,
+.na-stage .cli-app .na-message-box {
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  box-shadow: none;
+  transition: border-color 150ms var(--ease-out, ease-out), box-shadow 150ms var(--ease-out, ease-out);
 }
-.rk-workspace .composer .send:not(:disabled):not(.stop) {
+.rk-workspace .composer:has(textarea:focus),
+.rk-workspace .composer.conversation-input:has(textarea:focus),
+.na-stage .cli-app .na-message-box:has(textarea:focus) {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 22%, transparent);
+}
+.rk-workspace .composer .send:not(:disabled):not(.stop),
+.na-stage .cli-app .na-message-box button.primary:not(:disabled) {
   background: var(--primary);
   color: var(--primary-foreground);
   box-shadow: none;
 }
-.rk-workspace .composer .send:not(:disabled):not(.stop):hover { background: var(--brand-hover); }
-:root[data-dark="1"] .rk-workspace .composer,
-.rk-workspace[data-dark="1"] .composer { box-shadow: 0 0 0 1px var(--border-strong), 0 10px 26px -16px rgba(0, 0, 0, 0.8); }
+.rk-workspace .composer .send:not(:disabled):not(.stop):hover,
+.na-stage .cli-app .na-message-box button.primary:not(:disabled):hover {
+  background: var(--na-send-hover, var(--brand-hover));
+}
+.rk-workspace .composer .send:disabled,
+.na-stage .cli-app .na-message-box button.primary:disabled {
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  box-shadow: none;
+  opacity: 1;
+}
 
-/* ---------- 7. Cards: paper, hairline, quiet lift ---------- */
+/* ---------- 7. Cards: paper, 1px hairline, no drop shadow ---------- */
 .rk-workspace .ask-card,
 .plan-card {
-  border-radius: 16px;
+  border-radius: 12px;
   background: var(--card);
-  box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 26px -18px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 0 0 1px var(--border);
 }
 [data-dark="1"] .plan-card,
 :root[data-dark="1"] .rk-workspace .ask-card,
 .rk-workspace[data-dark="1"] .ask-card {
   background: var(--card);
-  box-shadow: 0 0 0 1px var(--border-strong), 0 14px 30px -16px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 0 0 1px var(--border);
 }
 [data-dark="1"] .task-row { background: var(--card); }
 
 /* ---------- 8. Leftover warm-sand literals from the tone layer ---------- */
-.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222226; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06); }
-.rk-workspace .contact-item.is-selected { box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.05); }
-.rk-workspace .contact-item:hover { background: color-mix(in srgb, var(--card) 60%, transparent); }
+.rk-workspace .contact-item { border-radius: 10px; }
+.rk-workspace .contact-item:hover { background: var(--wash); }
+.rk-workspace .contact-item.is-selected { background: #ffffff; box-shadow: inset 0 0 0 1px var(--border); }
+.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222226; box-shadow: inset 0 0 0 1px var(--border); }
+.rk-workspace .contact-item-heading strong { font-size: 14px; font-weight: 500; }
+.rk-workspace .contact-item-preview { font-size: 12.5px; }
 
 .nex-app-shell,
 .nex-app-shell[data-dark="0"],
@@ -510,15 +512,17 @@
 .na-stage .cli-app .na-new-session:hover { background: var(--na-hover); border-color: transparent; }
 .na-stage .cli-app :is(.na-timeline-entry, .na-tasks-entry) { min-height: 34px; padding: 0 10px; border-radius: 8px; gap: 9px; font-size: 13.5px; }
 
-/* Directory header: compact pill toolbar (任务 / 最近·目录 / 搜索). */
+/* Directory header: compact ghost toolbar (任务 / 最近·目录 / 搜索). */
 .na-stage .cli-app .na-nav-tools { min-width: 0; min-height: 36px; margin-top: 0; padding: 2px 0 4px; gap: 5px; flex-wrap: nowrap; }
 .na-stage .cli-app .na-nav-tools strong { font-size: 12px; font-weight: 500; color: var(--na-muted); }
-.na-stage .cli-app .na-nav-tools .na-tasks-entry { display: inline-flex; align-items: center; gap: 5px; width: auto; min-width: 0; min-height: 28px; padding: 0 9px; border-radius: 999px; background: color-mix(in srgb, var(--na-ink) 6.5%, transparent); color: var(--na-ink); font-size: 12px; font-weight: 580; line-height: 1.2; white-space: nowrap; flex: 0 1 auto; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry { display: inline-flex; align-items: center; gap: 5px; width: auto; min-width: 0; min-height: 28px; padding: 0 8px; border-radius: 8px; background: transparent; color: var(--na-ink); font-size: 13px; font-weight: 500; line-height: 1.2; white-space: nowrap; flex: 0 1 auto; }
 .na-stage .cli-app .na-nav-tools .na-tasks-entry:hover { background: var(--na-hover); }
-.na-stage .cli-app .na-nav-tools .na-tasks-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
-.na-stage .cli-app .na-nav-tools .na-tasks-entry svg { width: auto; flex: none; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry[aria-pressed="true"] { background: var(--na-selected); color: var(--na-ink); font-weight: 500; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry svg { width: auto; flex: none; color: var(--na-muted); }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry:hover svg,
+.na-stage .cli-app .na-nav-tools .na-tasks-entry[aria-pressed="true"] svg { color: var(--na-ink); }
 .na-stage .cli-app .na-nav-tools .na-tasks-entry > span { overflow: hidden; text-overflow: ellipsis; }
-.na-stage .cli-app .na-nav-tools .na-tasks-entry .na-tasks-count { margin-inline-start: 0; min-width: 0; font-size: 11px; }
+.na-stage .cli-app .na-nav-tools .na-tasks-entry .na-tasks-count { margin-inline-start: 0; min-width: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
 .na-stage .cli-app .na-nav-icons { opacity: 1; margin-inline-start: auto; flex: none; gap: 3px; }
 .na-stage .cli-app .na-nav-icon { width: 26px; height: 26px; border-radius: 6px; }
 .na-stage .cli-app .na-nav-icon[aria-pressed="true"] { color: var(--na-ink); background: var(--na-selected); }
@@ -553,38 +557,20 @@
   overflow: visible;
 }
 .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent] {
-  margin-top: 4px;
-  border-radius: 10px 10px 0 0;
+  margin-top: 2px;
+  border-radius: 10px;
 }
 .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent][data-end] {
   border-radius: 10px;
 }
-.na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent]:not(.is-selected, :hover) {
-  background: color-mix(in srgb, var(--na-ink) 4.2%, transparent);
-}
 .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"]) {
   margin-block: 0;
-  border-radius: 0;
+  border-radius: 8px;
   min-height: 38px;
   align-items: flex-start;
   --guide: color-mix(in srgb, var(--na-muted) 48%, transparent);
 }
-.na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"], .is-selected, :hover) {
-  background: color-mix(in srgb, var(--na-ink) 2.5%, transparent);
-}
-.na-stage .cli-app .cli-list .cli-row[data-level][data-end] {
-  border-bottom-left-radius: 10px;
-  border-bottom-right-radius: 10px;
-}
 .na-stage .cli-app .cli-list .cli-row[data-level][data-waiting] { --guide: var(--na-warn); }
-.na-stage .cli-app .cli-list .cli-row[data-waiting]:not([data-level="0"])::after {
-  content: "";
-  position: absolute;
-  inset: 2px 4px 2px calc(var(--tree-indent) - 2px);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--na-warn) 10%, transparent);
-  pointer-events: none;
-}
 .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"])::before {
   content: "";
   position: absolute;
@@ -608,8 +594,17 @@
 .na-stage .cli-app .cli-row[aria-current="true"],
 .na-stage .cli-app .cli-row.is-selected,
 .na-stage .cli-app .cli-row[aria-selected="true"] {
-  background: var(--na-selected);
-  box-shadow: none;
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px var(--na-line);
+}
+:root[data-dark="1"] .na-stage .cli-app .cli-row[aria-current="true"],
+:root[data-dark="1"] .na-stage .cli-app .cli-row.is-selected,
+:root[data-dark="1"] .na-stage .cli-app .cli-row[aria-selected="true"],
+.na-stage .cli-app[data-dark="1"] .cli-row[aria-current="true"],
+.na-stage .cli-app[data-dark="1"] .cli-row.is-selected,
+.na-stage .cli-app[data-dark="1"] .cli-row[aria-selected="true"] {
+  background: #222226;
+  box-shadow: inset 0 0 0 1px var(--na-line);
 }
 
 /* Clickable left Harness icon opens session actions menu. */
@@ -648,7 +643,9 @@
   margin-top: 2px;
 }
 .na-stage .cli-app .cli-list .na-engine[data-tone]::before { display: none; }
-.na-stage .cli-app .cli-list .cli-row.is-selected .na-engine[data-tone]::after { box-shadow: 0 0 0 2px var(--na-selected); }
+.na-stage .cli-app .cli-list .cli-row.is-selected .na-engine[data-tone]::after { box-shadow: 0 0 0 2px #ffffff; }
+:root[data-dark="1"] .na-stage .cli-app .cli-list .cli-row.is-selected .na-engine[data-tone]::after,
+.na-stage .cli-app[data-dark="1"] .cli-list .cli-row.is-selected .na-engine[data-tone]::after { box-shadow: 0 0 0 2px #222226; }
 .na-stage .cli-app .cli-list .cli-row .na-more .na-engine,
 .na-stage .cli-app .cli-list .cli-row .na-more .na-engine .harness-mark {
   width: 20px;
@@ -713,35 +710,35 @@
   color: var(--na-muted);
   font-weight: 400;
 }
-.na-stage .cli-app .cli-row-title { font-size: 14px; line-height: 1.35; font-weight: 550; }
+.na-stage .cli-app .cli-row-title { font-size: 14px; line-height: 1.35; font-weight: 500; }
 .na-stage .cli-app .cli-list .cli-row-title {
   display: block;
   flex: 1 1 0;
   min-width: 0;
   font-size: 14px;
   line-height: 1.35;
-  font-weight: 550;
+  font-weight: 500;
 }
-.na-stage .cli-app .cli-row.is-selected .cli-row-title { font-weight: 620; }
+.na-stage .cli-app .cli-row.is-selected .cli-row-title { font-weight: 500; }
 .na-stage .cli-app .cli-list .cli-row.is-worker .cli-row-title { opacity: 1; }
 .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"]) .cli-row-title {
   font-size: 13px;
-  font-weight: 520;
+  font-weight: 500;
   white-space: normal;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow-wrap: anywhere;
 }
-.na-stage .cli-app .cli-list .cli-row.is-selected[data-level]:not([data-level="0"]) .cli-row-title { font-weight: 610; }
+.na-stage .cli-app .cli-list .cli-row.is-selected[data-level]:not([data-level="0"]) .cli-row-title { font-weight: 500; }
 .na-stage .cli-app .cli-list .na-row-sub {
   display: block;
   flex: 1;
   min-width: 0;
   margin: 0;
   color: var(--na-muted);
-  font-size: 12px;
-  line-height: 1.32;
+  font-size: 12.5px;
+  line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -790,7 +787,7 @@
 }
 .na-stage .cli-app .cli-list .na-snippet { margin: 0 8px 4px 41px; font-size: 11.5px; }
 
-/* Bottom-right child session expand pill: keeps top-right time and bottom-left status vertically aligned across rows. */
+/* Bottom-right child session expand count (18px neutral badge, amber text without fill when waiting). */
 .na-stage .cli-app .cli-list .cli-row[data-parent] {
   position: relative;
 }
@@ -812,30 +809,37 @@
   background: transparent;
   border: 0;
   padding: 0 0 2px 6px;
-  color: var(--na-ink);
+  color: var(--na-muted);
+  cursor: pointer;
 }
 .na-stage .cli-app .cli-list .na-child-count span {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px 6px;
-  background: color-mix(in srgb, var(--na-ink) 6.5%, transparent);
-  border-radius: 999px;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  background: var(--na-inset);
+  border-radius: 6px;
   font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.2;
+  font-weight: 500;
+  line-height: 18px;
   font-variant-numeric: tabular-nums;
-  transition: background-color 120ms ease;
+  color: var(--na-muted);
+  transition: background-color 120ms ease, color 120ms ease;
 }
 .na-stage .cli-app .cli-list .na-child-count:hover:enabled span {
-  background: color-mix(in srgb, var(--na-ink) 12%, transparent);
+  background: var(--na-selected);
+  color: var(--na-ink);
 }
 .na-stage .cli-app .cli-list .cli-row[data-child-waiting] .na-child-count span {
   color: var(--na-warn);
-  background: color-mix(in srgb, var(--na-warn) 13%, transparent);
+  background: transparent;
+  font-weight: 600;
 }
 .na-stage .cli-app .cli-list .cli-row[data-child-waiting] .na-child-count:hover:enabled span {
-  background: color-mix(in srgb, var(--na-warn) 20%, transparent);
+  background: var(--na-hover);
+  color: var(--na-warn);
 }
 
 /* Directory mode on desktop: keep project sessions on the warm-paper sidebar surface (same rows/selection as Recent mode, no white card slab). */

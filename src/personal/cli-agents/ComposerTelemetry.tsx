@@ -1,6 +1,6 @@
 // Inline composer telemetry pills (quota, TPS with hover TTFT card, cache hit rate)
-// and the Context & Telemetry popover with the 3D liquid test tube.
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+// and the single-column Context & Telemetry popover.
+import { useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown, RefreshCw } from "lucide-react";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { formatQuotaTime, quotaAlias } from "./quota-display";
@@ -121,14 +121,6 @@ export interface ContextTelemetryPopoverProps {
   telemetry?: ComposerTelemetryData;
   onCompact?(): void;
   compactOutstanding?: boolean;
-}
-
-function formatTick(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
-  }
-  return `${Math.round(tokens / 1000)}k`;
 }
 
 function contextLevel(usage: CliContextUsage | undefined): "none" | "low" | "high" | "full" {
@@ -298,21 +290,6 @@ export function ContextTelemetryPopover({ usage, heading = "上下文窗口", mo
   const percentText = `${Math.round(pct)}%`;
   const level = contextLevel(usage);
 
-  const ticks = useMemo(() => {
-    if (usage?.window && usage.window >= 8000) {
-      return [
-        { pct: 75, label: formatTick(usage.window * 0.75) },
-        { pct: 50, label: formatTick(usage.window * 0.5) },
-        { pct: 25, label: formatTick(usage.window * 0.25) },
-      ];
-    }
-    return [
-      { pct: 75, label: "75%" },
-      { pct: 50, label: "50%" },
-      { pct: 25, label: "25%" },
-    ];
-  }, [usage?.window]);
-
   const displayTps = telemetry?.liveTps ?? null;
   const hasTelemetryDetails = Boolean(
     modelName ||
@@ -324,54 +301,36 @@ export function ContextTelemetryPopover({ usage, heading = "上下文窗口", mo
   // Preserve exact `.na-context-detail` first `strong` (`78%`) and first `small` (`已用 ... tokens` / `暂无记录`) contracts.
   return (
     <div className="na-context-detail na-ctx-card" data-level={level}>
-      <div className="na-tube-col" aria-hidden="true">
-        <div className="na-tube-head">
-          <span className="na-tube-tag">CTX</span>
-          <span className="na-tube-pct">{share === null ? "--" : percentText}</span>
-        </div>
-        <div className="na-tube-stage">
-          <div className="na-tube-glass">
-            <div className="na-tube-liquid" style={{ height: `${share === null ? 6 : Math.max(8, fillPct)}%` }}>
-              <span className="na-tube-meniscus" />
-              <span className="na-tube-bubble na-tb-1" />
-              <span className="na-tube-bubble na-tb-2" />
-              <span className="na-tube-bubble na-tb-3" />
-            </div>
-            <span className="na-tube-glare" />
-          </div>
-          <div className="na-tube-ticks">
-            {ticks.map((tick) => (
-              <span key={tick.pct} className="na-tube-tick" style={{ bottom: `${tick.pct}%` }}>
-                <i>—</i>
-                {tick.label}
-              </span>
-            ))}
-          </div>
-        </div>
-        {displayTps !== null && <span className="na-tube-foot">{formatTpsNumber(displayTps)} tok/s</span>}
-      </div>
-
       <div className="na-ctx-main">
         <div className="na-ctx-top">
           <b>{heading}</b>
-          {usage ? (
-            <strong>{share !== null ? percentText : formatCompactTokens(usage.used)}</strong>
-          ) : null}
+          {onCompact && (
+            <button type="button" className="na-ctx-compact" aria-label="压缩上下文" disabled={compactOutstanding} onClick={onCompact}>
+              压缩
+            </button>
+          )}
         </div>
 
-        {share !== null && <div className="na-context-bar na-ctx-bar">
-          <span style={{ width: `${Math.max(2, fillPct)}%` }} />
-        </div>}
         <div className="na-ctx-usage">
           {usage ? (
-            <small className="na-ctx-sub">
-              {share === null
-                ? `已用 ${formatCompactTokens(usage.used)} tokens`
-                : `已用 ${formatCompactTokens(usage.used)} / ${formatCompactTokens(usage.window!)} tokens`}
-            </small>
-          ) : <small role="status" className="na-ctx-empty">暂无记录</small>}
-          {onCompact && <button type="button" className="na-ctx-compact" aria-label="压缩上下文" disabled={compactOutstanding} onClick={onCompact}>压缩</button>}
+            <>
+              <strong>{share !== null ? percentText : formatCompactTokens(usage.used)}</strong>
+              <small className="na-ctx-sub">
+                {share === null
+                  ? `已用 ${formatCompactTokens(usage.used)} tokens`
+                  : `已用 ${formatCompactTokens(usage.used)} / ${formatCompactTokens(usage.window!)} tokens`}
+              </small>
+            </>
+          ) : (
+            <small role="status" className="na-ctx-empty">暂无记录</small>
+          )}
         </div>
+
+        {share !== null && (
+          <div className="na-context-bar na-ctx-bar">
+            <span style={{ width: `${Math.max(2, fillPct)}%` }} />
+          </div>
+        )}
 
         {hasTelemetryDetails ? (
           <div className="na-ctx-rows">
@@ -379,12 +338,6 @@ export function ContextTelemetryPopover({ usage, heading = "上下文窗口", mo
               <div className="na-ctx-row">
                 <span>当前模型</span>
                 <span className="na-ctx-val">{modelName}</span>
-              </div>
-            ) : null}
-            {displayTps !== null ? (
-              <div className="na-ctx-row">
-                <span>TPS</span>
-                <span className="na-ctx-val">{formatTpsNumber(displayTps)} tok/s</span>
               </div>
             ) : null}
             {telemetry && telemetry.ttftMs !== null ? (
@@ -399,11 +352,16 @@ export function ContextTelemetryPopover({ usage, heading = "上下文窗口", mo
                 <span className="na-ctx-val">{telemetry.cacheHitRate.toFixed(1)}%</span>
               </div>
             ) : null}
+            {displayTps !== null ? (
+              <div className="na-ctx-row">
+                <span>TPS</span>
+                <span className="na-ctx-val">{formatTpsNumber(displayTps)} tok/s</span>
+              </div>
+            ) : null}
           </div>
         ) : null}
-
       </div>
-      <QuotaDetails account={account} telemetry={telemetry} choose={onSelectQuota ?? setSelection}/>
+      <QuotaDetails account={account} telemetry={telemetry} choose={onSelectQuota ?? setSelection} />
     </div>
   );
 }

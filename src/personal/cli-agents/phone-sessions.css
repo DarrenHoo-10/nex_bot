@@ -19,9 +19,9 @@
   .na-stage .cli-app .cli-list .cli-row:active { scale: 1; }
   .na-stage .cli-app .cli-list .cli-row-main:active { opacity: .65; }
   .na-stage .cli-app .cli-list .cli-row-main { min-height: 44px; gap: 9px; padding-block: 8px; }
-  .na-stage .cli-app .cli-list .cli-row-title { display: block; font-size: .9375rem; line-height: 1.4; font-weight: 550; }
+  .na-stage .cli-app .cli-list .cli-row-title { display: block; font-size: 14px; line-height: 1.35; font-weight: 500; }
   .na-stage .cli-app .cli-list .na-row-copy { flex: 1; min-width: 4em; overflow: hidden; }
-  .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: .8125rem; line-height: 1.45; color: var(--na-muted); }
+  .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 12.5px; line-height: 1.4; color: var(--na-muted); }
   .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: .8125rem; height: auto; }
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
     position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 0; overflow: visible; flex: none; font-size: .8125rem;
@@ -38,43 +38,25 @@
   .na-stage .cli-app .cli-list .cli-row[data-level] {
     position: relative;
     --tree-joint: 25px;
-    min-height: 60px;
-    padding-inline: var(--tree-indent, 2px) 8px;
-    border-radius: 15px 15px 0 0;
-    margin-block: 6px 0;
+    min-height: 54px;
+    padding-inline: var(--tree-indent, 4px) 8px;
+    border-radius: 10px;
+    margin-block: 2px 0;
   }
   .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent] {
-    margin-top: 6px;
-    border-radius: 15px 15px 0 0;
+    margin-top: 2px;
+    border-radius: 10px;
   }
   .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent][data-end] {
-    border-radius: 15px;
-  }
-  .na-stage .cli-app .cli-list .cli-row[data-level="0"][data-parent]:not(.is-selected) {
-    background: color-mix(in srgb, var(--na-ink) 5%, transparent);
+    border-radius: 10px;
   }
   .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"]) {
     margin-block: 0;
-    border-radius: 0;
-    min-height: 48px;
+    border-radius: 8px;
+    min-height: 46px;
     --guide: color-mix(in srgb, var(--na-muted) 52%, transparent);
   }
-  .na-stage .cli-app .cli-list .cli-row[data-level][data-end] {
-    border-bottom-left-radius: 15px;
-    border-bottom-right-radius: 15px;
-  }
-  .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"], .is-selected) {
-    background: color-mix(in srgb, var(--na-ink) 3%, transparent);
-  }
   .na-stage .cli-app .cli-list .cli-row[data-level][data-waiting] { --guide: var(--na-warn); }
-  .na-stage .cli-app .cli-list .cli-row[data-waiting]:not([data-level="0"])::after {
-    content: "";
-    position: absolute;
-    inset: 2px 6px 2px var(--tree-indent);
-    border-radius: 11px;
-    background: color-mix(in srgb, var(--na-warn) 10%, transparent);
-    pointer-events: none;
-  }
   .na-stage .cli-app .cli-list .na-worker-line {
     display: flex;
     gap: 8px;
@@ -101,7 +83,8 @@
   }
   .na-stage .cli-app .cli-list .cli-row[data-child-waiting] .na-child-count span {
     color: var(--na-warn);
-    background: color-mix(in srgb, var(--na-warn) 11%, transparent);
+    background: transparent;
+    font-weight: 600;
   }
   .na-stage .cli-app .cli-list .cli-row[data-worker] .na-row-sub {
     white-space: normal;
@@ -182,19 +165,22 @@
     background: transparent;
     border: 0;
     padding: 0 4px 6px 8px;
-    color: var(--na-ink);
+    color: var(--na-muted);
   }
   .na-stage .cli-app .cli-list .na-child-count span {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 3px;
-    padding: 2px 7px;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 6px;
     background: color-mix(in srgb, var(--na-ink) 6%, transparent);
-    border-radius: 18px;
-    font-size: .78125rem;
-    font-weight: 600;
-    line-height: 1.25;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 18px;
     font-variant-numeric: tabular-nums;
+    color: var(--na-muted);
   }
   .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }
@@ -341,8 +327,8 @@
     border-radius: 0;
   }
   .na-stage .cli-app .cli-list .na-flat .cli-row[data-level="0"] {
-    min-height: 58px;
-    border-radius: 14px;
+    min-height: 54px;
+    border-radius: 10px;
     padding-inline: 4px 10px;
     margin-block: 2px 0;
   }
@@ -355,16 +341,16 @@
   .na-stage .cli-app .cli-list .na-tasks-entry {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     width: auto;
     min-height: 36px;
-    padding: 6px 12px;
+    padding: 6px 8px;
     border: 0;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--na-ink) 6.5%, transparent);
+    border-radius: 8px;
+    background: transparent;
     color: var(--na-ink);
-    font-size: 13.5px;
-    font-weight: 600;
+    font-size: 13px;
+    font-weight: 500;
     white-space: nowrap;
     flex: none;
   }
@@ -404,9 +390,9 @@
   .na-stage .cli-app .na-worker-banner { padding: 0; border: 0; }
   .na-stage .cli-app .na-team-card[data-assignment] {
     border: 1px solid var(--na-line);
-    border-radius: 14px;
+    border-radius: 12px;
     box-shadow: none;
-    background: var(--na-inset);
+    background: var(--na-paper);
   }
   .na-stage .cli-app .na-team-card[data-assignment] .na-team-card-content {
     padding: 0 14px 12px;
@@ -458,22 +444,11 @@
   .na-stage .cli-app .na-worker-banner-meta { font-size: .75rem; gap: 2px 5px; }
   .na-stage .cli-app .na-worker-banner-meta code { font: inherit; }
   .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status {
-    color: var(--na-muted);
-    background: color-mix(in srgb, var(--na-ink) 6%, transparent);
-    border-radius: 16px;
-    padding: 3px 8px;
-    font-size: .75rem;
+    background: transparent;
+    border-radius: 0;
+    padding: 0;
+    font-size: 12px;
   }
-  .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status::before { display: none; }
-  .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status[data-tone="running"] {
-    color: var(--success, #16a34a);
-    background: color-mix(in srgb, var(--success, #16a34a) 12%, transparent);
-  }
-  .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status[data-tone="waiting"] {
-    color: var(--na-warn);
-    background: color-mix(in srgb, var(--na-warn) 11%, transparent);
-  }
-  .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status[data-tone="failed"] { color: var(--na-danger); }
   .na-stage .cli-app .na-team-worker-open { min-height: 54px; }
   .na-stage .cli-app .na-team-worker-slot { height: auto; }
   .na-stage .cli-app :is(.na-team-worker-action, .na-team-worker-stop, .na-team-trigger) {

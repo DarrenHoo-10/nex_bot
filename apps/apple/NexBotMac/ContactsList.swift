@@ -272,7 +272,7 @@ struct ContactsList: View {
                     ui.page = .todos
                 }
                 macBotShortcut(title: "知识库", count: 0, attention: false, active: ui.page == .library) {
-                    Image(systemName: "books.vertical")
+                    FeltLibraryMark(size: 23)
                 } action: {
                     ui.page = .library
                 }
