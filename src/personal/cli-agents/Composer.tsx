@@ -4,9 +4,10 @@ import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
-import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_ERROR_TEXT, MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliErrorCode, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
-import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendResult, type SendRetry } from "./api";
+import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendOutcome, type SendRetry } from "./api";
+import { userErrorText } from "../../lib/http-errors";
 import { localCacheScope } from "../local-content-cache";
 import { isLaunchKey } from "./launch-key";
 import type { CliStream } from "./stream";
@@ -181,8 +182,15 @@ export const WAITING_NOTE = "将在电脑上回答问题后读取";
 
 /** What a send to a session outside nex_bot's terminals adds to the status line; a confirmed one says nothing more. */
 export function deliveryNote(result: unknown): string {
-  const sent = (result && typeof result === "object" ? result : {}) as Partial<SendResult>;
+  const sent = (result && typeof result === "object" ? result : {}) as Partial<SendOutcome>;
   if (sent.held) return HELD_NOTE;
+  if (sent.status === "failed") {
+    const standardError = isCliErrorCode(sent.errorCode) ? CLI_ERROR_TEXT[sent.errorCode] : undefined;
+    const detail = sent.errorMessage
+      ? userErrorText(sent.errorMessage, standardError ?? "消息未能投递，请查看队列")
+      : standardError;
+    return detail ? `发送失败：${detail}` : "消息未能投递，请查看队列";
+  }
   return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
@@ -789,7 +797,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (!mounted.current || keyRef.current !== sendKey) return;
     if(!active)setSentAt(Date.now());
     const delivery = deliveryNote(result);
-    if (session.engine !== "codex" || onFloatSent) setNote(delivery);
+    const failedDelivery = (result as Partial<SendOutcome> | undefined)?.status === "failed";
+    if (session.engine !== "codex" || onFloatSent || failedDelivery) setNote(delivery);
     if (onFloatSent && !delivery && editVersion.current === version && !drafts.has(sendKey)) {
       const current = getExtras(sendKey);
       if (!current.files.length && !current.restored.length && !current.pastes.length && current.goal === kept.goal) onFloatSent();

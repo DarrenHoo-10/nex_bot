@@ -258,6 +258,10 @@ struct ComposerView: View {
                     previewingPastedCard = nil
                     composerFocused = true
                 },
+                onRemove: {
+                    textCards.removeAll { $0.id == card.id }
+                    previewingPastedCard = nil
+                },
                 onClose: { previewingPastedCard = nil }
             )
             .presentationDetents([.medium, .large])

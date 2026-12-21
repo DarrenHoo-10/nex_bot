@@ -700,7 +700,15 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
 /** `delivery` and `waiting` come only from a session outside nex_bot's terminals; the
  * workbench contract answers with the outbox entry instead. */
 export interface SendResult { turn: number; started?: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean }
-export interface WorkbenchSendResult { messageId: string; operationId?: string; status: string; version: number; queued: boolean }
+export interface WorkbenchSendResult {
+  messageId: string;
+  operationId?: string;
+  status: string;
+  version: number;
+  queued: boolean;
+  errorCode?: CliErrorCode;
+  errorMessage?: string;
+}
 export type SendOutcome = SendResult & Partial<WorkbenchSendResult>;
 
 export interface SendOptions {
@@ -762,6 +770,8 @@ export async function sendMessage(key: CliSessionKey, text: string, options: Sen
     ...(typeof data.version === "number" ? { version: data.version } : {}),
     ...(data.queued === true ? { queued: true } : {}),
     ...(typeof data.operationId === "string" ? { operationId: data.operationId } : {}),
+    ...(isCliErrorCode(data.errorCode) ? { errorCode: data.errorCode } : {}),
+    ...(typeof data.errorMessage === "string" && data.errorMessage.trim() ? { errorMessage: data.errorMessage } : {}),
   };
 }
 

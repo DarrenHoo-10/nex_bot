@@ -103,12 +103,14 @@ struct AgentQueueTray: View {
     @Binding var queueError: String
     let steerLabel: String?
     let onSteer: (CliQueuedEntry) -> Void
+    let onRetry: (CliQueuedEntry) -> Void
     let onSaveEdit: () -> Void
     let onWithdraw: (CliQueuedEntry) -> Void
     let onOpenInSide: ((CliQueuedEntry) -> Void)?
     let onResume: () -> Void
 
     @FocusState private var editFocused: Bool
+    @State private var listHeight: CGFloat = 0
 
     private var pauseLabel: String {
         switch queue?.pauseReason {
@@ -156,14 +158,25 @@ struct AgentQueueTray: View {
             }
 
             if !messages.isEmpty {
+                let maxListHeight: CGFloat = 168
+                let resolvedHeight = listHeight > 0
+                    ? min(listHeight, maxListHeight)
+                    : min(maxListHeight, CGFloat(messages.count) * 38)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(messages) { message in
                             trayRow(message)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { next in
+                        guard next > 0 else { return }
+                        if abs(listHeight - next) > 0.5 { listHeight = next }
+                    }
                 }
-                .frame(maxHeight: 156)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: resolvedHeight)
+                .onDisappear { listHeight = 0 }
             }
         }
         .padding(.horizontal, 8)
@@ -307,10 +320,31 @@ struct AgentQueueTray: View {
                             Capsule().fill(badge.warning ? Theme.approval.opacity(0.14) : Theme.nexAgentInset)
                         )
                         .lineLimit(1)
+                        .help(badge.text)
                 }
 
                 if (writable || withdrawable) && !revisionActive, let current {
                     HStack(spacing: 2) {
+                        if writable && current.status == "failed" {
+                            Button {
+                                onRetry(current)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Text("重试")
+                                        .font(Theme.font(12.5, weight: .medium))
+                                }
+                                .foregroundStyle(Theme.nexAgentAccent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .contentShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sending || !online)
+                            .help("重试发送")
+                        }
+
                         if writable && current.status == "pending", let steerLabel {
                             Button {
                                 onSteer(current)
@@ -347,6 +381,14 @@ struct AgentQueueTray: View {
 
                         if writable {
                             Menu {
+                                if current.status == "failed" {
+                                    Button {
+                                        onRetry(current)
+                                    } label: {
+                                        Label("重试发送", systemImage: "arrow.clockwise")
+                                    }
+                                    .disabled(!online)
+                                }
                                 Button {
                                     editing = current
                                     editedText = AgentQueuedMessage.splitAttachments(message.text).body
@@ -395,10 +437,7 @@ struct AgentQueueTray: View {
         case "uncertain":
             return ("待确认", true)
         case "failed":
-            if codex && entry?.errorCode == "read_only" {
-                return (FailureText.message(entry?.errorMessage ?? "", fallback: "Codex 未就绪"), true)
-            }
-            return ("发送失败", true)
+            return (entry?.failureBadgeText(codex: codex) ?? "发送失败", true)
         default:
             return nil
         }

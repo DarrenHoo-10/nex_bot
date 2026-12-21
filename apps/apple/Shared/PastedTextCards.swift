@@ -12,7 +12,7 @@ enum PastedTextSurface {
     case chat
 }
 
-/// Visual layout for `PastedTextCardStrip`. `.detailed` keeps the legacy Bot/desktop rows.
+/// Visual layout for `PastedTextCardStrip`. `.minimal` matches the compact chip strip across platforms.
 enum PastedTextCardStyle: Equatable, Sendable {
     case detailed
     case minimal
@@ -172,7 +172,7 @@ struct PastedTextCard: Identifiable, Equatable, Hashable, Sendable {
 struct PastedTextCardStrip: View {
     let cards: [PastedTextCard]
     var surface: PastedTextSurface = .nexAgent
-    var style: PastedTextCardStyle = .detailed
+    var style: PastedTextCardStyle = .minimal
     var selectedID: UUID? = nil
     var disabled: Bool = false
     let onPreview: (PastedTextCard) -> Void
@@ -209,12 +209,25 @@ struct PastedTextCardStrip: View {
 
     private func minimalCard(_ card: PastedTextCard, index: Int, total: Int) -> some View {
         let active = selectedID == card.id
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        #if os(macOS)
+        let cornerRadius: CGFloat = 9
+        let chipHeight: CGFloat = 28
+        let removeWidth: CGFloat = 22
+        let leadingPad: CGFloat = 9
+        let trailingPad: CGFloat = 2
+        #else
+        let cornerRadius: CGFloat = 10
+        let chipHeight: CGFloat = 34
+        let removeWidth: CGFloat = 28
+        let leadingPad: CGFloat = 10
+        let trailingPad: CGFloat = 4
+        #endif
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let previewLabel = total > 1 ? "查看第 \(index + 1) 段\(PastedTextCard.minimalLabel)" : "查看\(PastedTextCard.minimalLabel)"
         let removeLabel = total > 1 ? "移除第 \(index + 1) 段\(PastedTextCard.minimalLabel)" : "移除\(PastedTextCard.minimalLabel)"
         return HStack(spacing: 2) {
             Button { onPreview(card) } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "doc.text")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(accent)
@@ -224,24 +237,26 @@ struct PastedTextCardStrip: View {
                         .lineLimit(1)
                         .fixedSize()
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 4)
-                .frame(minHeight: 34)
+                .padding(.leading, leadingPad)
+                .padding(.trailing, trailingPad)
+                .frame(minHeight: chipHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(TonePressStyle(.button))
+            .help("点击查看全文")
             .accessibilityLabel(previewLabel)
 
             Button { onRemove(card) } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(muted)
-                    .frame(width: 28, height: 34)
+                    .frame(width: removeWidth, height: chipHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(TonePressStyle(.icon))
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)
+            .help("移除")
             .accessibilityLabel(removeLabel)
         }
         .padding(.trailing, 2)

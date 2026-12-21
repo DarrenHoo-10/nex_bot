@@ -329,6 +329,10 @@ struct MainView: View {
                         AgentUI.shared.pastedTextPreview = nil
                         ui.composerFocusTick += 1
                     },
+                    onRemove: {
+                        AgentUI.shared.pastedTextCards[botID]?.removeAll { $0.id == previewingCard.id }
+                        AgentUI.shared.pastedTextPreview = nil
+                    },
                     onClose: { AgentUI.shared.pastedTextPreview = nil }
                 )
                 .id(previewingCard.id)

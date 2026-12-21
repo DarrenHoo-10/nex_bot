@@ -401,8 +401,11 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       return { ref: args.ref };
     },
     async sendOutside(args, row) {
-      if (row.sendVia !== "acp") {
-        if (!row.writerUnknown && !row.liveIn) throw host.fail("stopped");
+      const managed = typeof host.agy.hasManagedSession === "function"
+        ? host.agy.hasManagedSession(row.nativeId)
+        : row.sendVia === "acp";
+      if (row.sendVia !== "acp" || !managed) {
+        if (row.sendVia !== "acp" && !row.writerUnknown && !row.liveIn) throw host.fail("stopped");
         await validateCwd(row.cwd, { platform: host.platform, env: host.env });
         if (host.prepareAgyResume) {
           await host.prepareAgyResume(args.ref, row.configDir, undefined, row.accountId, (target) => host.agy.resume(row, {}, target));

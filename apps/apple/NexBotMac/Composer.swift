@@ -243,7 +243,7 @@ struct Composer: View {
             if !rules.isEmpty {
                 Divider()
                 Text("始终允许").font(Theme.font(11)).foregroundStyle(Theme.muted).padding(12)
-                ScrollView {
+                PopoverAdaptiveScroll(maxHeight: 180) {
                     VStack(spacing: 10) {
                         ForEach(rules) { rule in
                             HStack(spacing: 8) {
@@ -254,7 +254,7 @@ struct Composer: View {
                             }
                         }
                     }.padding(.horizontal, 12).padding(.bottom, 12)
-                }.frame(maxHeight: 180)
+                }
             }
         }.frame(width: 300)
     }

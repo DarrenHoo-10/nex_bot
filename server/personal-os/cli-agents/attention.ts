@@ -408,6 +408,30 @@ export class CliAttention {
     return existingRows;
   }
 
+  private failedQueueBySession(keys: readonly string[]): Map<string, number> {
+    const failed = new Map<string, number>();
+    if (!keys.length) return failed;
+    for (let offset = 0; offset < keys.length; offset += SQL_IN_CHUNK) {
+      const chunk = keys.slice(offset, offset + SQL_IN_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      for (const row of this.store.all(
+        `SELECT w.session_key, MAX(o.updated_at) AS failed_at
+           FROM cli_agent_outbox o
+           JOIN cli_agent_workbench w ON w.id=o.workbench_id
+          WHERE o.status='failed' AND o.seq<>0
+            AND w.deleted_at IS NULL
+            AND w.session_key IN (${placeholders})
+          GROUP BY w.session_key`,
+        ...chunk,
+      )) {
+        const key = String(row.session_key);
+        const failedAt = Number(row.failed_at);
+        if (key && Number.isFinite(failedAt)) failed.set(key, failedAt);
+      }
+    }
+    return failed;
+  }
+
   /** Only unread turns need routing. Keep historical worker identity separate
    * from a live lead, and never let a retry for an older turn hide a new error. */
   private turnRouting(keys: string[]): Map<string, Row> {
@@ -488,7 +512,9 @@ export class CliAttention {
     const { dispatches } = this.botLinks.attentionData();
     const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 
-    const existingRows = this.loadRows(visible.map((session) => session.key));
+    const visibleKeysList = visible.map((session) => session.key);
+    const existingRows = this.loadRows(visibleKeysList);
+    const failedQueue = this.failedQueueBySession(visibleKeysList);
     const unseenKeys: string[] = [];
     for (const [key, row] of existingRows) {
       if (typeof row.turn_ended_at === "number" && row.turn_ended_at > Number(row.seen_at)) {
@@ -528,12 +554,16 @@ export class CliAttention {
       const draining = session.online && session.state !== "stopped" && autoSending?.has(session.key);
       const asked = hasResult && row && turnReason !== "error" && !draining && session.state !== "running"
         && this.turnAsked(session.key, row);
+      const failedQueueAt = failedQueue.get(session.key);
+      const queueFailed = failedQueueAt !== undefined && session.state !== "running";
 
       let phase: CliAttentionPhase;
       if (session.online && (pendingRequests.has(session.key) || (session.state === "waiting" && !held.has(session.key)))) {
         phase = "needs_you";
       } else if (dispatch?.status === "needs_user" && session.state !== "running") {
         phase = "decide";
+      } else if (queueFailed) {
+        phase = "error";
       } else if (asked) {
         // Migration 99 stores asked as done. The question is actionable even
         // when the worker's ordinary result would go only to its coordinator.
@@ -554,9 +584,10 @@ export class CliAttention {
         phase = "idle";
       }
 
+      const isQueueFailedError = queueFailed && phase === "error";
       let displayPhase: CliAttentionPhase = phase === "done" && asked ? "asked" : phase;
       let pendingResult = false;
-      if (displayPhase === "done" || displayPhase === "error") {
+      if ((displayPhase === "done" || displayPhase === "error") && !isQueueFailedError) {
         const due = Number(row?.turn_ended_at) + ATTENTION_GRACE_MS;
         if (at < due) {
           nextGraceAt = Math.min(nextGraceAt ?? due, due);
@@ -572,7 +603,11 @@ export class CliAttention {
       const prevPhase = typeof row?.phase === "string" ? row.phase : null;
       const prevSince = typeof row?.phase_since === "number" ? row.phase_since : null;
       let since: number;
-      if (phase === "done" || phase === "error") {
+      if (isQueueFailedError) {
+        since = failedQueueAt;
+        if (prevPhase !== phase || prevSince !== since) updates.push({ key: session.key, phase, since });
+        this.idleSince.delete(session.key);
+      } else if (phase === "done" || phase === "error") {
         // A second turn can finish with the same phase before the timer fires.
         since = Number(row?.turn_ended_at);
         if (prevPhase !== phase || prevSince !== since) updates.push({ key: session.key, phase, since });
@@ -599,6 +634,7 @@ export class CliAttention {
       const counted = COUNTED_PHASES.has(displayPhase);
       if (counted) needsYou++;
       if (displayPhase === "done" || displayPhase === "asked") unread++;
+      const errorText = isQueueFailedError ? "消息发送失败" : turnError;
       views.push({
         key: session.key,
         phase: displayPhase,
@@ -607,7 +643,7 @@ export class CliAttention {
         since,
         ...(dispatch ? { dispatch } : {}),
         ...(pendingResult ? { pendingResult: true } : {}),
-        ...(displayPhase === "error" && turnError !== undefined ? { error: turnError } : {}),
+        ...(displayPhase === "error" && errorText !== undefined ? { error: errorText } : {}),
       });
     }
 

@@ -840,13 +840,23 @@ public struct CliSendResult: Decodable, Sendable {
     public let messageId: String?
     let turn: Int?
     let started: Bool?
-    let status: String?
+    public let status: String?
     let delivery: String?
     public let nativeQueued: Bool?
     /// An idle Claude session on the computer did not take the message in: Claude holds it for approval there.
     public let held: Bool?
+    public let errorCode: String?
+    public let errorMessage: String?
     public var dispatched: Bool { status == nil || status == "sent" || status == "confirmed" }
     public var enqueued: Bool { status == "pending" || status == "claimed" }
+    public var failureMessage: String? {
+        let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let code = errorCode, let standard = CliErrorText.byCode[code] {
+            return FailureText.message(detail, fallback: standard)
+        }
+        guard !detail.isEmpty else { return nil }
+        return FailureText.message(detail, fallback: "发送失败")
+    }
     /// What the composer says after a send that Claude is holding.
     public static let heldNote = "Claude 尚未收下，可能需在电脑上批准"
 }
@@ -872,6 +882,15 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public var revisesMessageId: String? = nil
     public var errorCode: String? = nil
     public var errorMessage: String? = nil
+
+    public func failureBadgeText(codex: Bool) -> String {
+        let fallback = (codex && errorCode == "read_only")
+            ? "Codex 未就绪"
+            : (errorCode.flatMap { CliErrorText.byCode[$0] } ?? "发送失败")
+        let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !detail.isEmpty else { return fallback }
+        return FailureText.message(detail, fallback: fallback)
+    }
 
     /// A harness may wrap pasted text or record the signed URL used to deliver a private image.
     public static func echoText(_ text: String) -> String {
