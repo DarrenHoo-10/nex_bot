@@ -391,11 +391,12 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const [recentRootLimit,setRecentRootLimit]=useState(RECENT_ROOT_PAGE_SIZE);
   const moreSentinelRef=useRef<HTMLDivElement>(null);
   const pendingScrollKeyRef=useRef<CliSessionKey|null>(null);
-  const prevSelectedKeyRef=useRef<CliSessionKey|null|undefined>(undefined);
+  const prevSelectedKeyRef=useRef<CliSessionKey|null>(selectedKey);
   if (prevSelectedKeyRef.current !== selectedKey) {
     prevSelectedKeyRef.current = selectedKey;
-    pendingScrollKeyRef.current = selectedKey ?? null;
+    pendingScrollKeyRef.current = narrow ? null : (selectedKey ?? null);
   }
+  if (narrow) pendingScrollKeyRef.current = null;
   const [deviceFilter,setDeviceFilter]=useState<string|null>(null);
   const deviceStripRef=useRef<HTMLDivElement>(null);
   const stripDragRef=useRef<{startX:number;startLeft:number;moved:boolean}|null>(null);
@@ -1151,11 +1152,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     toggle, edit, saveName, label, menu, setMenu, setProjectMenu, setEditing, setError,
     setSessionDrag, setSessionDrop, saving,
   };
-  const selectedKeyRef = useRef(selectedKey);
-  selectedKeyRef.current = selectedKey;
   useEffect(() => {
     setRecentRootLimit(RECENT_ROOT_PAGE_SIZE);
-    if (selectedKeyRef.current) pendingScrollKeyRef.current = selectedKeyRef.current;
   }, [byTime, activeDeviceId, archived, filter]);
 
   const outlineKeySet = useMemo(() => new Set(outline?.map(entry => entry.session.key) ?? []), [outline]);
@@ -1177,12 +1175,15 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const protectedOutlineKeys = useMemo(() => {
     if (!byTime || filter || !outline?.length) return [] as CliSessionKey[];
     const out: CliSessionKey[] = [];
-    for (const raw of [pendingScrollKeyRef.current, selectedKey, editing?.key, menu?.row.key]) {
+    const candidates = narrow
+      ? [editing?.key, menu?.row.key]
+      : [pendingScrollKeyRef.current, selectedKey, editing?.key, menu?.row.key];
+    for (const raw of candidates) {
       const resolved = resolveVisibleAnchor(raw);
       if (resolved && !out.includes(resolved)) out.push(resolved);
     }
     return out;
-  }, [byTime, filter, outline, selectedKey, editing?.key, menu?.row.key, resolveVisibleAnchor]);
+  }, [narrow, byTime, filter, outline, selectedKey, editing?.key, menu?.row.key, resolveVisibleAnchor]);
 
   const recentPagination = useMemo(() => {
     if (!byTime || !outline) return null;
@@ -1221,9 +1222,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return () => observer.disconnect();
   }, [active, byTime, filter, remainingRecentRoots, effectiveRecentLimit]);
 
-  // One-shot scroll-into-view when an external selection / keyboard step mounts its target or ancestor.
+  // One-shot scroll-into-view when an external selection / keyboard step mounts its target or ancestor on desktop.
   useEffect(() => {
-    if (!active) return;
+    if (!active || narrow) return;
     const pendingTarget = pendingScrollKeyRef.current;
     if (!pendingTarget) return;
     const anchor = byTime ? resolveVisibleAnchor(pendingTarget) : pendingTarget;
@@ -1238,7 +1239,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         break;
       }
     }
-  }, [active, byTime, selectedKey, effectiveRecentLimit, outline, resolveVisibleAnchor]);
+  }, [active, narrow, byTime, selectedKey, effectiveRecentLimit, outline, resolveVisibleAnchor]);
 
   // Pure data-driven keyboard order (full un-truncated outline in Recent mode, actual folded tree in Directory mode).
   const visibleOrder = useMemo<CliSessionKey[]>(() => {
