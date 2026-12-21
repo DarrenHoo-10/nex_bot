@@ -4,11 +4,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as previewEncoder from "./image-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, readLocalCache, sentPreview } from "../local-content-cache";
 import { CLI_ERROR_TEXT, CLI_OP_TIMEOUT_MS, CLI_TRANSLATION_POLICY_VERSION } from "../../../shared/cli-agents";
-import { CliApiError, cliErrorText, cliRequestTimeoutMs, continueSession, fetchBranches, fetchItems, fetchTranslationPolicy, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, translateReply, uploadAttachment } from "./api";
+import { CliApiError, cliErrorText, cliRequestTimeoutMs, continueSession, fetchBranches, fetchItems, fetchTranslationPolicy, fetchTurnDetails, fetchSupervision, installHarness, saveSupervision, searchSessions, sendMessage, startSession, translateReply, uploadAttachment } from "./api";
 
 const reply = (status: number, body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+it("installs on the selected device and rejects a mismatched result", async () => {
+  const harness = { engine: "codex", installed: true, version: "1.2.3", canUpgrade: true, running: 0 };
+  reply(200, harness);
+  expect(await installHarness("vm", "codex")).toEqual(harness);
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/cli-agents/harnesses/install", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ deviceId: "vm", engine: "codex" }),
+  }));
+  await expect(installHarness("vm", "agy")).rejects.toThrow("安装结果格式不对");
+});
 
 describe("send result", () => {
   const key = "dev:claude:abc";
@@ -292,6 +302,7 @@ describe("request timeouts", () => {
   const key = "dev:claude:abc";
 
   it("assigns route-appropriate timeout ceilings matching Core op budgets", () => {
+    expect(cliRequestTimeoutMs("/harnesses/install")).toBeGreaterThan(CLI_OP_TIMEOUT_MS.harness_install + 1000);
     expect(cliRequestTimeoutMs("/harnesses/upgrade")).toBe(330_000);
     expect(cliRequestTimeoutMs("/harnesses/upgrade")).toBeGreaterThan(CLI_OP_TIMEOUT_MS.harness_upgrade + 1000);
     expect(cliRequestTimeoutMs("/send")).toBeGreaterThan(CLI_OP_TIMEOUT_MS.start + CLI_OP_TIMEOUT_MS.send + CLI_OP_TIMEOUT_MS.stop_session + 3000);

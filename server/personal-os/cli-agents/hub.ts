@@ -2969,12 +2969,16 @@ export class CliAgentHub {
     if (!this.caps.has(deviceId)) throw new CliOpError("device_offline");
     this.requireFeature(deviceId, "probe");
     const { capability } = await this.op(actor, deviceId, null, "probe", {});
-    if (!this.caps.has(deviceId)) return null;
+    this.updateCapability(deviceId, capability);
+    return this.caps.has(deviceId) ? this.listDevices().find((device) => device.id === deviceId) ?? null : null;
+  }
+
+  private updateCapability(deviceId: string, capability: CliAgentsCapability): void {
+    if (!this.caps.has(deviceId)) return;
     this.caps.set(deviceId, capability);
     this.lastCaps.set(deviceId, capability);
     this.emitDeviceDelta(deviceId);
     this.refreshSummary();
-    return this.listDevices().find((device) => device.id === deviceId) ?? null;
   }
 
   async branches(actor: string, deviceId: string, cwd: string): Promise<CliGitBranches> {
@@ -3093,7 +3097,19 @@ export class CliAgentHub {
 
   async harnessStatus(actor: string, deviceId: string, refresh?: boolean): Promise<CliOpResult["harness_status"]> {
     this.requireFeature(deviceId, "harnesses");
-    return this.op(actor, deviceId, null, "harness_status", refresh ? { refresh: true } : {});
+    const { harnesses, capability } = await this.op(actor, deviceId, null, "harness_status", refresh ? { refresh: true } : {});
+    if (refresh && capability) this.updateCapability(deviceId, capability);
+    return { harnesses };
+  }
+
+  async installHarness(actor: string, deviceId: string, engine: CliEngine) {
+    this.requireFeature(deviceId, "harnessInstall");
+    const { harness, capability } = await this.op(actor, deviceId, null, "harness_install", { engine });
+    if (harness.engine !== engine || !harness.installed || !capability.engines.includes(engine)) {
+      throw new CliOpError("cli_missing", "未检测到所选工具，请刷新后重试");
+    }
+    this.updateCapability(deviceId, capability);
+    return harness;
   }
 
   async upgradeHarness(actor: string, deviceId: string, engine: CliEngine): Promise<CliOpResult["harness_upgrade"]> {

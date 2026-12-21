@@ -882,10 +882,10 @@ export interface CliError {
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1217,6 +1217,7 @@ export const CLI_OPS = [
   "auth_cancel",
   "stop_session",
   "harness_status",
+  "harness_install",
   "harness_upgrade",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
@@ -1330,6 +1331,7 @@ export interface CliOpArgs {
   auth_cancel: { flowId: string };
   stop_session: { ref: CliSessionRef; force?: boolean };
   harness_status: { refresh?: boolean };
+  harness_install: { engine: CliEngine };
   harness_upgrade: { engine: CliEngine };
 }
 
@@ -1337,7 +1339,10 @@ export interface CliHarnessStatus {
   engine: CliEngine;
   installed: boolean;
   version?: string;
+  canInstall?: boolean;
   canUpgrade: boolean;
+  /** Absent when the device could not compare its version with the vendor channel. */
+  updateAvailable?: boolean;
   running: number;
 }
 
@@ -1345,6 +1350,8 @@ export interface CliHarnessUpgradeResult {
   engine: CliEngine;
   ok: boolean;
   upgraded: boolean;
+  /** Only true when the installed version was checked against the release channel. */
+  current?: boolean;
   previousVersion?: string;
   version?: string;
   error?: string;
@@ -1518,7 +1525,8 @@ export interface CliOpResult {
   auth_submit: { flow: CliAuthFlowView };
   auth_cancel: { ok: true };
   stop_session: { stopped: boolean };
-  harness_status: { harnesses: CliHarnessStatus[] };
+  harness_status: { harnesses: CliHarnessStatus[]; capability?: CliAgentsCapability };
+  harness_install: { harness: CliHarnessStatus; capability: CliAgentsCapability };
   harness_upgrade: CliHarnessUpgradeResult;
 }
 
@@ -1568,6 +1576,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   auth_cancel: 10_000,
   stop_session: 15_000,
   harness_status: 20_000,
+  harness_install: 300_000,
   harness_upgrade: 300_000,
 };
 
@@ -1592,6 +1601,7 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "auth_submit",
   "auth_cancel",
   "stop_session",
+  "harness_install",
   "harness_upgrade",
 ]);
 
@@ -2556,6 +2566,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
   stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
   harness_status: (o) => pick({ refresh: optBool(o, "refresh") }),
+  harness_install: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   harness_upgrade: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   history_image: (o) => {
     const locator = str(o.locator, 90);
@@ -2735,7 +2746,8 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_cancel: () => ({ ok: true as const }),
   stop_session: (o) => ({ stopped: bool(o.stopped) }),
-  harness_status: (o) => ({ harnesses: harnessStatusList(o.harnesses) }),
+  harness_status: (o) => pick({ harnesses: harnessStatusList(o.harnesses), capability: present(o, "capability") ? capability(o.capability) : undefined }),
+  harness_install: (o) => ({ harness: harnessStatusRow(o.harness), capability: capability(o.capability) }),
   harness_upgrade: (o) => harnessUpgradeResult(o),
 };
 
@@ -2745,7 +2757,9 @@ function harnessStatusRow(value: unknown): CliHarnessStatus {
     engine: oneOf(row.engine, CLI_ENGINES),
     installed: bool(row.installed),
     version: optStr(row, "version", 128),
+    canInstall: optBool(row, "canInstall"),
     canUpgrade: bool(row.canUpgrade),
+    updateAvailable: optBool(row, "updateAvailable"),
     running: int(row.running, 0, MAX_SESSIONS),
   });
 }
@@ -2759,11 +2773,16 @@ function harnessUpgradeResult(o: Rec): CliHarnessUpgradeResult {
     engine: oneOf(o.engine, CLI_ENGINES),
     ok: bool(o.ok),
     upgraded: bool(o.upgraded),
+    current: optBool(o, "current"),
     previousVersion: optStr(o, "previousVersion", 128),
     version: optStr(o, "version", 128),
     error: optStr(o, "error", 512),
     output: optStr(o, "output", 8192),
   });
+}
+
+export function parseCliHarnessStatus(value: unknown): CliHarnessStatus | null {
+  return guard(() => harnessStatusRow(value));
 }
 
 export function parseCliHarnessStatuses(value: unknown): CliHarnessStatus[] | null {

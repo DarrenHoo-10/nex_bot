@@ -127,7 +127,7 @@ export async function resolveCli(engine: CliEngine, options: PlatformOptions & {
   const env = options.env ?? process.env;
   const pathValue = envValue(env, "PATH", platform) ?? "";
   const pathExt = isWindows(platform) ? (envValue(env, "PATHEXT", platform) ?? ".COM;.EXE;.BAT;.CMD") : "";
-  const home = platform === "darwin" ? (envValue(env, "HOME", platform) || os.homedir()) : "";
+  const home = platform === "darwin" || platform === "linux" ? (envValue(env, "HOME", platform) || os.homedir()) : "";
   const key = `${platform}\n${engine}\n${pathValue}\n${pathExt}\n${home}`;
   const useCache = options.cache !== false;
   if (useCache && resolveCache.has(key)) return resolveCache.get(key) ?? null;
@@ -144,6 +144,9 @@ export async function resolveCli(engine: CliEngine, options: PlatformOptions & {
   // the CLIs install into. They are tried after the PATH entries, never before.
   if (platform === "darwin") {
     for (const directory of macFallbackDirectories(home)) if (!directories.includes(directory)) directories.push(directory);
+  } else if (platform === "linux" && path.posix.isAbsolute(home)) {
+    // A running headless service won't inherit the installer's shell profile changes.
+    directories.push(path.posix.join(home, ".local", "bin"));
   }
   const strategy = launchStrategyFor(engine);
   if (isWindows(platform) && strategy) {

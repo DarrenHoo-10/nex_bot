@@ -865,6 +865,24 @@ describe("transcript cache", () => {
 });
 
 describe("operations", () => {
+  it("dispatches only the selected engine, publishes the verified capability and refuses legacy executors", async () => {
+    const f = await fixture();
+    const cap = { ...CAP, engines: ["claude"], features: ["harnesses", "harnessInstall"] };
+    const device = await connectDevice(f, "install", { cap });
+    const old = await connectDevice(f, "install-old", { cap: { ...cap, features: ["harnesses"] } });
+    const harness = { engine: "codex", installed: true, version: "1.2.3", canUpgrade: true, running: 0 };
+    device.onOp = (message) => message.op === "harness_install"
+      ? { ok: true, result: { harness, capability: { ...cap, engines: ["claude", "codex"] } } }
+      : defaultOp(message);
+    const route = "cli-agents/harnesses/install";
+    expect((await f.call(route, { deviceId: old.id, engine: "codex" })).status).toBe(400);
+    expect(old.ops("harness_install")).toHaveLength(0);
+    expect((await f.call(route, { deviceId: device.id, engine: "zcode" })).status).toBe(400);
+    expect(await f.call(route, { deviceId: device.id, engine: "codex", url: "https://invalid.example" })).toEqual({ status: 200, data: harness });
+    expect(device.ops("harness_install").map(({ args }) => args)).toEqual([{ engine: "codex" }]);
+    expect(f.app.cliHub.list().devices.find((d) => d.id === device.id)?.cliAgents?.engines).toContain("codex");
+  });
+
   it.each([
     { engine: "claude", features: ["harnesses"], deadlineMs: 120_000 },
     { engine: "agy", features: ["harnesses", "harnessUpgrade5m"], deadlineMs: 300_000 },
@@ -1383,7 +1401,7 @@ describe("summary", () => {
       const routes = new CliAgentRoutes(restarted,hub.store);
       const request = { method:"GET",pathname:"/api/cli-agents/timeline",owner:false,sessionId:"fixture",search:new URLSearchParams({from:"1",to:"2"}) };
       expect((await routes.handle(request))?.status).toBe(403);
-      for (const [method,path] of [["GET","summary-settings"],["PUT","summary-settings"],["GET","session-summary"]])
+      for (const [method,path] of [["GET","summary-settings"],["PUT","summary-settings"],["GET","session-summary"],["POST","harnesses/install"]])
         expect((await routes.handle({...request,method,pathname:"/api/cli-agents/"+path}))?.status).toBe(403);
       expect((await routes.handle({...request,owner:true}))?.status).toBe(200);
       expect((await routes.handle({...request,owner:true,search:new URLSearchParams()}))?.status).toBe(400);
