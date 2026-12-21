@@ -533,7 +533,7 @@ struct AgentSessionList: View {
     @State private var renameText = ""
     @State private var confirmingArchive: CliSession?
     @State private var confirmingDelete: (session: CliSession, id: String?, version: Int?)?
-    @State private var showingID: CliSession?
+    @State private var copyNotice: (id: UUID, text: String)?
     @State private var pendingFork: (parentKey: CliSessionKey, title: String)?
     @State private var pendingForkRequestId: [CliSessionKey: String] = [:]
     @State private var actionBusy = false
@@ -653,13 +653,27 @@ struct AgentSessionList: View {
         if closedNodes.contains(id) { closedNodes.remove(id) } else { closedNodes.insert(id) }
     }
 
-    private func copyToPasteboard(_ text: String) {
+    private func copySessionID(_ session: CliSession) {
+        let id = session.nativeId
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !CliLaunches.isLaunchKey(session.key),
+              let current = model.displaySession(for: session.key),
+              current.nativeId == id, model.isArchived(current) == archivedMode else {
+            copyNotice = (UUID(), "会话 ID 不可用")
+            return
+        }
         #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let copied = pasteboard.setString(id, forType: .string)
         #else
-        UIPasteboard.general.string = text
+        // The iOS setter has no result. Check the change counter without reading clipboard contents.
+        let pasteboard = UIPasteboard.general
+        let before = pasteboard.changeCount
+        pasteboard.string = id
+        let copied = pasteboard.changeCount != before
         #endif
+        copyNotice = (UUID(), copied ? "已复制会话 ID" : "复制会话 ID 失败")
     }
 
     private func canFork(_ session: CliSession) -> (allowed: Bool, reason: String?) {
@@ -2035,6 +2049,7 @@ struct AgentSessionList: View {
             sessionDropTarget = nil
         }
         .onChange(of: archivedMode) { _, isArchived in
+            copyNotice = nil
             if isArchived { attentionFilter = nil }
             draggingSession = nil
             sessionDropTarget = nil
@@ -2044,6 +2059,7 @@ struct AgentSessionList: View {
             sessionDropTarget = nil
         }
         .onDisappear {
+            copyNotice = nil
             draggingSession = nil
             sessionDropTarget = nil
         }
@@ -2132,9 +2148,25 @@ struct AgentSessionList: View {
             }
         }
         return withDirectoryDialogs(keyed)
+            .onChange(of: selected) { _, _ in copyNotice = nil }
+            .onChange(of: list.activeDeviceID) { _, _ in copyNotice = nil }
+            .overlay(alignment: .bottom) {
+                if let notice = copyNotice {
+                    Text(notice.text)
+                        .font(.footnote).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.72), in: Capsule())
+                        .padding(.bottom, 40)
+                        .allowsHitTesting(false)
+                        .task(id: notice.id) {
+                            try? await Task.sleep(for: .seconds(1.8))
+                            if !Task.isCancelled, copyNotice?.id == notice.id { copyNotice = nil }
+                        }
+                }
+            }
     }
 
-    /// The rename, archive, delete, ID and dispatch dialogs and the project and peek sheets of the directory.
+    /// The rename, archive, delete and dispatch dialogs and the project and peek sheets of the directory.
     private func withDirectoryDialogs<Content: View>(_ content: Content) -> some View {
         content
             .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -2180,15 +2212,6 @@ struct AgentSessionList: View {
                 }
             } message: { target in
                 Text("将永久删除「\(model.displayTitle(for: target.session))」和它通过协作创建的子会话，无法恢复。其他分支和侧聊会保留。")
-            }
-            .alert("会话 ID", isPresented: Binding(get: { showingID != nil }, set: { if !$0 { showingID = nil } })) {
-                Button("复制 ID") {
-                    if let id = showingID?.nativeId { copyToPasteboard(id) }
-                    showingID = nil
-                }
-                Button("关闭", role: .cancel) { showingID = nil }
-            } message: {
-                Text(showingID?.nativeId ?? "")
             }
             .sheet(isPresented: Binding(get: { managingDevice != nil }, set: { if !$0 { managingDevice = nil } })) {
                 if let deviceId = managingDevice {
@@ -2239,7 +2262,7 @@ struct AgentSessionList: View {
 
     private var hasModalOpen: Bool {
         let base = renaming != nil || confirmingArchive != nil || confirmingDelete != nil
-            || showingID != nil || managingDevice != nil
+            || managingDevice != nil
             || confirmingCancelDispatch != nil
         #if os(macOS)
         return base || fallbackPeek != nil
@@ -3051,8 +3074,8 @@ struct AgentSessionList: View {
         Divider()
 
         Button {
-            showingID = session
-        } label: { Label("查看会话 ID", systemImage: "number") }
+            copySessionID(session)
+        } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
     }
 
     #if os(iOS)

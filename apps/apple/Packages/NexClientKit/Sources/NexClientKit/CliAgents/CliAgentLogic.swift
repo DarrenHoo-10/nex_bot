@@ -1745,6 +1745,7 @@ public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     public var closed: Bool
     /// What this app answered, when it was this app.
     public var decision: CliDecision?
+    public var outcome: String?
     /// Allowed for the rest of the session.
     public var always: Bool
     public var by: CliResolvedBy?
@@ -1758,7 +1759,7 @@ public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     }
 }
 
-public enum CliCardState: String, Sendable { case pending, allowed, always, denied, answered, terminal, gone, expired
+public enum CliCardState: String, Sendable { case pending, allowed, always, denied, answered, delivered, queued, unconfirmed, terminal, gone, expired
     public var text: String {
         switch self {
         case .pending: "等你处理"
@@ -1766,6 +1767,9 @@ public enum CliCardState: String, Sendable { case pending, allowed, always, deni
         case .always: "本会话已允许"
         case .denied: "已拒绝"
         case .answered: "已处理"
+        case .delivered: "回答已送达"
+        case .queued: "回答已入队，待送达"
+        case .unconfirmed: "回答送达待确认"
         case .terminal: "已在终端处理"
         case .gone: "会话已结束"
         case .expired: "已过期"
@@ -1798,9 +1802,18 @@ public struct CliRequestStore: Sendable, Equatable {
         if records[key] != finalList { records[key] = finalList }
     }
 
-    /// `requests` of a session is its whole pending list: it replaces the open cards. A card this app closed stays closed.
+    // Core reissues a refused answer with the same ID and expiry but a newer creation time.
+    private func reissued(_ record: CliRequestRecord, _ view: CliRequest) -> Bool {
+        record.by == .nexbot && (record.decision == nil || record.outcome == "unknown") &&
+            view.tool == "request_user_input_async" && record.view.tool == view.tool &&
+            record.id == view.id && record.view.key == view.key && view.createdAt > record.view.createdAt
+    }
+
+    /// Replace the open cards. A previously closed card requires an explicit reissue.
     public mutating func setPending(_ key: CliSessionKey, _ views: [CliRequest]) {
-        let closed = (records[key] ?? []).filter(\.closed)
+        let closed = (records[key] ?? []).filter { record in
+            record.closed && !views.contains { reissued(record, $0) }
+        }
         let seen = Set(closed.map(\.id))
         let open = views.filter { !seen.contains($0.id) && $0.key == key }.map { CliRequestRecord(view: $0) }
         put(key, closed + open)
@@ -1809,7 +1822,7 @@ public struct CliRequestStore: Sendable, Equatable {
     /// Adds the pending requests of an HTTP answer. Never removes: a push may have arrived on the way.
     public mutating func mergePending(_ views: [CliRequest]) {
         for view in views {
-            let current = records[view.key] ?? []
+            let current = (records[view.key] ?? []).filter { !reissued($0, view) }
             if current.contains(where: { $0.id == view.id }) { continue }
             put(view.key, current + [CliRequestRecord(view: view)])
         }
@@ -1822,9 +1835,13 @@ public struct CliRequestStore: Sendable, Equatable {
         if next != records { records = next }
     }
 
-    private mutating func close(_ key: CliSessionKey, _ id: String, by: CliResolvedBy?, decision: CliDecision?, always: Bool = false) {
-        guard let list = records[key], let at = list.firstIndex(where: { $0.id == id && !$0.closed }) else { return }
+    private mutating func close(_ key: CliSessionKey, _ id: String, by: CliResolvedBy?, decision: CliDecision?, always: Bool = false, outcome: String? = nil) {
+        // The HTTP receipt may follow the socket close. Preserve terminal and timeout resolutions.
+        guard let list = records[key], let at = list.firstIndex(where: {
+            $0.id == id && (!$0.closed || (outcome != nil && $0.by == .nexbot && $0.decision == nil))
+        }) else { return }
         var record = list[at]
+        record.outcome = outcome
         record.closed = true; record.by = by; record.decision = decision; record.always = always && decision == .allow
         record.closedAt = Int(Date().timeIntervalSince1970 * 1000)
         var rest = list; rest.remove(at: at)
@@ -1836,8 +1853,8 @@ public struct CliRequestStore: Sendable, Equatable {
         close(key, id, by: by, decision: nil)
     }
 
-    public mutating func markAnswered(_ key: CliSessionKey, _ id: String, _ decision: CliDecision, always: Bool = false) {
-        close(key, id, by: .nexbot, decision: decision, always: always)
+    public mutating func markAnswered(_ key: CliSessionKey, _ id: String, _ decision: CliDecision, always: Bool = false, outcome: String? = nil) {
+        close(key, id, by: .nexbot, decision: decision, always: always, outcome: outcome)
     }
 
     /// Hides lapsed cards once the user retries, dismisses them, or sends another message.
@@ -1875,6 +1892,9 @@ public struct CliRequestStore: Sendable, Equatable {
         case .gone?: return .gone
         case .timeout?: return .expired
         default:
+            if record.view.tool == "request_user_input_async", record.decision == .allow {
+                return record.outcome == "ok" ? .delivered : record.outcome == "queued" ? .queued : .unconfirmed
+            }
             if record.decision == .deny { return .denied }
             if record.decision == .allow { return record.view.kind == .question ? .answered : record.always ? .always : .allowed }
             return .answered

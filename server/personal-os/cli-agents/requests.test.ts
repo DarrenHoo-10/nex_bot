@@ -57,11 +57,12 @@ interface Device {
   sessions(upserts: unknown[], extra?: { full?: boolean; removes?: string[] }): void;
   ops(op?: string): Array<Record<string, any>>;
   kill(): void;
+  reconnect(): Promise<Device>;
 }
 let seq = 0;
 
-async function connectDevice(f: Fixture, name: string): Promise<Device> {
-  const pair = (await f.call("devices", { name })).data as { deviceId: string; token: string };
+async function connectDevice(f: Fixture, name: string, existing?: { deviceId: string; token: string }): Promise<Device> {
+  const pair = existing ?? (await f.call("devices", { name })).data as { deviceId: string; token: string };
   const ws = new WebSocket(f.app.origin.replace("http:", "ws:") + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
   cleanups.push(() => { ws.terminate(); });
   const device: Device = {
@@ -71,6 +72,7 @@ async function connectDevice(f: Fixture, name: string): Promise<Device> {
     sessions: (upserts, extra = {}) => device.send({ type: "cli.sessions", full: extra.full ?? false, upserts, removes: extra.removes ?? [], seq: ++seq }),
     ops: (op) => device.msgs.filter((m) => m.type === "cli.op" && (!op || m.op === op)),
     kill: () => ws.terminate(),
+    reconnect: () => connectDevice(f, name, pair),
   };
   ws.on("message", (raw, isBinary) => {
     if (isBinary) return;
@@ -394,7 +396,138 @@ describe("answering", () => {
     expect(ops[2].args).toEqual(ops[1].args);
   });
 
-  it("queues skipped async Codex guidance only after a definite pre-write layout refusal", async () => {
+  it.each(["ok", "queued", "unknown", "missing"])("answers a Codex card once and recovers its exact receipt after a repeat: %s", async outcome => {
+    const { f, device } = await ready();
+    const id = "codex-ask:async:call_1", ref = "codex:async";
+    device.sessions([wire("async", { engine: "codex", state: "waiting" })]);
+    const card = { ...question(id), ref, tool: "request_user_input_async" };
+    device.send(card);
+    await until(() => f.app.cliHub.requests().some(r => r.id === id));
+    const payload = { id, decision: "allow", answers: { "Which color?": "blue" } };
+    device.onOp = () => ({ ok: false, error: { code: "read_only", message: "Codex 输入框可能有草稿" } });
+    expect((await f.call("cli-agents/answer", payload)).data).toMatchObject({
+      code: "read_only", error: "回答未发送。请先保存草稿，确认 Codex 输入框为空后重试。",
+    });
+    expect(f.app.cliHub.requests().some(r => r.id === id)).toBe(true);
+    device.onOp = () => outcome === "unknown" ? { ok: false, error: { code: "unknown" } } : { ok: true, result: outcome === "missing" ? {} : { outcome } };
+    const first = await f.call("cli-agents/answer", payload);
+    device.send(card);
+    const repeat = await f.call("cli-agents/answer", payload);
+    const uncertain = outcome === "unknown" || outcome === "missing";
+    expect(repeat.data).toMatchObject(uncertain ? { code: "unknown" } : { outcome });
+    expect(repeat.status).toBe(first.status);
+    expect((await f.call("cli-agents/answer", { ...payload, answers: { "Which color?": "red" } })).data.code).toBe("conflict");
+    if (uncertain) {
+      device.send({ type: "cli.reply", opId: device.ops("answer")[1].opId, ok: true, result: { outcome: "queued" } });
+      await until(() => f.app.store.get("SELECT status FROM cli_agent_ops WHERE id=?", device.ops("answer")[1].opId)?.status === "succeeded");
+      expect((await f.call("cli-agents/answer", payload)).data.outcome).toBe("queued");
+    }
+    expect(device.ops("answer")).toHaveLength(2);
+    expect(device.ops("send")).toHaveLength(0);
+    expect(device.ops("steer")).toHaveLength(0);
+    expect(f.app.cliHub.requests().some(r => r.id === id)).toBe(false);
+  });
+
+  it.each(["draft", "cancelled", "expired", "not_found", "turn_changed", "unknown", "cancel-before-drop"])("reconciles a disconnected Codex answer without a second write: %s", async mode => {
+    const { f, device, heard } = await ready();
+    const id = "codex-ask:async:lost", ref = "codex:async";
+    const session = wire("async", { engine: "codex", state: "waiting" });
+    const request = { ...question(id), ref, tool: "request_user_input_async" };
+    device.sessions([session]);
+    device.send(request);
+    const original = await until(() => f.app.cliHub.requests().find(r => r.id === id));
+    device.onOp = () => undefined;
+    const payload = { id, decision: "allow", answers: { "Which color?": "blue" }, message: "" };
+    const pending = f.call("cli-agents/answer", payload);
+    const op = await until(() => device.ops("answer")[0]);
+    if (mode === "cancel-before-drop") {
+      device.send({ type: "cli.request.resolved", id, by: "terminal" });
+      device.send(permission("cancel-barrier"));
+      await until(() => f.app.cliHub.requests().some(r => r.id === "cancel-barrier"));
+    }
+    device.kill();
+    expect((await pending).data.code).toBe("unknown");
+    const next = await device.reconnect();
+    next.sessions([session], { full: true });
+    next.send(request);
+    if (mode === "cancelled") next.send({ type: "cli.request.resolved", id, by: "terminal" });
+    if (mode === "expired") f.app.store.run("UPDATE cli_agent_requests SET expires_at=? WHERE id=?", Date.now() - 1, id);
+    const rejection = { type: "cli.reply", opId: op.opId, ok: false, error: {
+      code: ["not_found", "turn_changed", "unknown"].includes(mode) ? mode : "read_only",
+    } };
+    next.send(rejection);
+    // A following request on the same socket fences the replay without sleeping.
+    next.send(permission("barrier"));
+    await until(() => f.app.cliHub.requests().some(r => r.id === "barrier"));
+    const again = f.app.cliHub.requests().find(r => r.id === id);
+    expect(next.ops("answer")).toHaveLength(0);
+    if (mode === "draft") {
+      expect(again?.createdAt).toBeGreaterThan(original.createdAt);
+      expect(again?.expiresAt).toBe(original.expiresAt);
+      expect(heard.some(m => m.type === "requests" && m.requests.some(r => r.id === id && r.createdAt > original.createdAt))).toBe(true);
+      next.onOp = () => ({ ok: true, result: { outcome: "ok" } });
+      expect((await f.call("cli-agents/answer", payload)).data.outcome).toBe("ok");
+      next.send(rejection);
+      expect((await f.call("cli-agents/answer", payload)).data.outcome).toBe("ok");
+      expect(next.ops("answer")).toHaveLength(1);
+    } else {
+      expect(again).toBeUndefined();
+      expect((await f.call("cli-agents/answer", payload)).data.code).toBe(mode === "unknown" ? "unknown" : "not_found");
+      expect(next.ops("answer")).toHaveLength(0);
+    }
+  });
+
+  it("normalizes optional Codex answers and keeps denied questions closed", async () => {
+    const { f, device } = await ready();
+    device.sessions([wire("async", { engine: "codex", state: "waiting" })]);
+    device.onOp = () => ({ ok: true, result: { outcome: "ok" } });
+    for (const decision of ["allow", "deny"]) {
+      const id = "codex-ask:async:" + decision;
+      device.send({ ...question(id), ref: "codex:async", tool: "request_user_input_async", questions: [{ question: "Optional", options: [], optional: true }] });
+      await until(() => f.app.cliHub.requests().some(r => r.id === id));
+      expect((await f.call("cli-agents/answer", { id, decision, message: "" })).data.outcome).toBe("ok");
+      const retry = await f.call("cli-agents/answer", { id, decision: "allow" });
+      expect(retry.data).toMatchObject(decision === "allow" ? { outcome: "ok" } : { code: "not_found" });
+    }
+    expect(device.ops("answer")).toHaveLength(2);
+  });
+
+  it("does not treat an in-flight repeat as a terminal failure or dispatch it twice", async () => {
+    const { f, device } = await ready();
+    const id = "codex-ask:async:in-flight";
+    device.sessions([wire("async", { engine: "codex", state: "waiting" })]);
+    device.send({ ...question(id), ref: "codex:async", tool: "request_user_input_async" });
+    await until(() => f.app.cliHub.requests().some(r => r.id === id));
+    device.onOp = () => undefined;
+    const answer = () => f.app.cliHub.answer("owner", id, "allow", { "Which color?": "blue" });
+    const pending = answer();
+    const op = await until(() => device.ops("answer")[0]);
+    await expect(answer()).rejects.toMatchObject({ code: "busy" });
+    device.send({ type: "cli.reply", opId: op.opId, ok: true, result: { outcome: "ok" } });
+    await expect(pending).resolves.toMatchObject({ outcome: "ok" });
+    await expect(answer()).resolves.toMatchObject({ outcome: "ok" });
+    expect(device.ops("answer")).toHaveLength(1);
+  });
+
+  it("does not reopen an async card cancelled while its input check was pending", async () => {
+    const { f, device } = await ready();
+    const id = "codex-ask:async:cancel";
+    device.sessions([wire("async", { engine: "codex", state: "waiting" })]);
+    device.send({ ...question(id), ref: "codex:async", tool: "request_user_input_async" });
+    await until(() => f.app.cliHub.requests().some(r => r.id === id));
+    device.onOp = () => {
+      device.send({ type: "cli.request.resolved", id, by: "terminal" });
+      return { ok: false, error: { code: "read_only", message: "Codex 输入框可能有草稿" } };
+    };
+    const payload = { id, decision: "allow", answers: { "Which color?": "blue" } };
+    const refused = await f.call("cli-agents/answer", payload);
+    expect(refused.data.code).toBe("read_only");
+    expect(refused.data.error).not.toContain("重试");
+    expect((await f.call("cli-agents/answer", payload)).data.code).toBe("not_found");
+    expect(device.ops("answer")).toHaveLength(1);
+  });
+
+  it("does not send skipped async guidance into another turn after a layout refusal", async () => {
     const { f, device } = await ready();
     device.sessions([wire("async", { engine: "codex", state: "running" })]);
     device.send({ ...question("async-q"), ref: "codex:async", tool: "request_user_input_async" });
@@ -405,8 +538,9 @@ describe("answering", () => {
       return { ok: true, result: { outcome: "ok" } };
     };
     const response = await f.call("cli-agents/answer", { id: "async-q", decision: "skip" });
-    expect(response.status).toBe(200);
-    expect(device.ops("send").map(m => m.args)).toEqual([device.ops("steer")[0].args]);
+    expect(response.data.code).toBe("unknown");
+    expect(device.ops("steer")).toHaveLength(1);
+    expect(device.ops("send")).toHaveLength(0);
   });
 
   it("does not reopen a Codex approval that expired on the terminal during submission", async () => {

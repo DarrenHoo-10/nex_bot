@@ -267,9 +267,8 @@ final class DictationController: ObservableObject {
                                 if !editTouched {
                                     if hasWords { editText = words }
                                     else if editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        let report = onError
                                         cancel(rollback: false)
-                                        report?(Self.noSpeechMessage)
+                                        onError(Self.noSpeechMessage)
                                     }
                                 }
                             } else if hasWords {
@@ -898,7 +897,7 @@ struct DictationButton: View {
             release: { controller.endHold(translation: $0, location: $1, heldDuration: $2) },
             escape: { if controller.isActive && controller.inputMode == .hold { controller.cancel() } },
             interruptHold: { controller.interruptHold() },
-            onDisabledPress: disabled && !controller.isActive ? { onError("当前无法听写，请稍后重试") } : nil
+            onDisabledPress: disabled && !controller.isActive ? { @MainActor in onError("当前无法听写，请稍后重试") } : nil
         )
         #else
         TouchHoldToTalk(gesture: DragGesture(minimumDistance: 0, coordinateSpace: .global)

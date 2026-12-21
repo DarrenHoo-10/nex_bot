@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { AppWindow, ChevronDown, ChevronLeft, ChevronRight, Maximize2, Minimize2, Minus, Pin, X } from "lucide-react";
 import { isCliKey, type CliSessionKey } from "../../../shared/cli-agents";
 import { BrandMark } from "../components/BrandMark";
-import { answerRequest } from "./api";
 import { isUnreadResult } from "./attention";
 import { transferComposerDraft } from "./Composer";
 import type { FloatBridge, FloatEvent, FloatRect } from "./float-bridge";
@@ -192,10 +191,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
       {active ? <div className="app rk-workspace cli-app float-conversation" data-dark={theme} data-theme="studio" data-page="cli" data-mobile="pane">
         <SessionPane key={active.key} session={active.session} title={active.title} stream={stream} compact autoFocusComposer hideCompanions
           device={device} features={device?.cliAgents?.features} requests={requests.store.get(active.key)} now={requests.now}
-          onAnswer={async (id, decision, answers, always) => {
-            await answerRequest(id, decision, answers, always);
-            requests.answered(active.key, id, decision, always);
-          }}
+          onAnswer={(id, decision, answers, always) => requests.answer(active.key, id, decision, answers, always)}
           onDismissRequests={(ids) => requests.dismiss(active.key, ids)}
           onBack={() => show("list")}
           onKeyChange={next => {

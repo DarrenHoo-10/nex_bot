@@ -171,7 +171,7 @@ describe("regenerate a live prompt", () => {
     expect((await f.call("cli-agents/regenerate", input)).data.messageId).toBe(reply.data.messageId);
     const otherClient = { ...input, clientMessageId: ids.client(), requestId: ids.request() };
     expect((await f.call("cli-agents/regenerate", otherClient)).data.code).toBe("turn_changed");
-    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:live", text: input.text, regenerateFrom: "u1" }]);
+    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:live", text: input.text, regenerateFrom: "u1", clientMessageId: input.clientMessageId }]);
     expect(device.ops("interrupt")).toHaveLength(0);
   });
 
@@ -1016,6 +1016,32 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
   });
 
+  it("does not silently send a protected Codex steer at idle; keeps the same queue entry for manual retry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "steer-draft");
+    const key = keyOf(device, "draft", "codex");
+    device.sessions([runningWire("draft", { engine: "codex", state: "running", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    const send = { key, text: "same", clientMessageId: ids.client(), requestId: ids.request(), delivery: "queue" };
+    const { data } = await f.call("cli-agents/send", send);
+    const action = { entryId: data.messageId, expectedVersion: data.version };
+    expect((await f.call("cli-agents/queue/steer", { ...action, expectedTurnId: "stale" })).data.code).toBe("turn_changed");
+    const message = "Codex 输入框可能有草稿";
+    device.onOp = () => ({ ok: false, error: { code: "read_only", message } });
+    const failed = (await f.call("cli-agents/queue/steer", action)).data.entry;
+    expect(failed).toMatchObject({ id: data.messageId, status: "failed", errorMessage: message });
+    device.sessions([runningWire("draft", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    expect((await f.call("cli-agents/send", send)).data.status).toBe("failed");
+    expect(device.ops("send")).toHaveLength(0);
+    expect(device.ops("steer")).toHaveLength(1);
+    device.onOp = () => ({ ok: true, result: { turn: 2, started: true, delivery: "confirmed" } });
+    await f.call("cli-agents/queue/edit", { entryId: failed.id, expectedVersion: failed.version, text: "same" });
+    await f.call("cli-agents/queue/resume", { key });
+    await until(() => device.ops("send").length === 1);
+    expect(device.ops("send")[0].args.clientMessageId).toBe(send.clientMessageId);
+  });
+
   it("keeps an uncertain steer withdrawable across turns without pausing an empty queue", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "steer-unknown");
@@ -1044,7 +1070,7 @@ describe("uncertain outcomes", () => {
     expect(device.ops("steer")).toHaveLength(1);
   });
 
-  it("reconciles an uncertain steer from a newly arrived user transcript item, clears the pause, and pumps pending messages", async () => {
+  it("keeps same-text Codex items separate until the matching steer operation confirms delivery", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "steer-transcript-reconcile");
     const key = keyOf(device, "sr2", "codex");
@@ -1065,9 +1091,14 @@ describe("uncertain outcomes", () => {
     await wait(30);
     expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
 
-    // Once Codex flushes the steered message into the rollout, Core confirms it and unpauses the queue.
+    // A fresh same-text item can be a different question reply. The device's
+    // original operation must confirm delivery before releasing the queue.
     device.send({ type: "cli.items", ref, items: [{ kind: "user", id: "u-new", ts: Date.now(), text: "为啥需要单独标签表?" }] });
-    await until(() => f.app.cliWorkbench.queueForSessionKey(key)?.paused === false, "uncertain steer reconciled from transcript");
+    await until(() => f.app.cliHub.recentItems(key, 30).some(item => item.id === "u-new"));
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    expect(device.ops("steer")).toHaveLength(1);
+    device.send({ type: "cli.reply", opId: steered.data.operationId, ok: true, result: { accepted: true, delivery: "confirmed" } });
+    await until(() => f.app.cliWorkbench.queueForSessionKey(key)?.paused === false, "steer op receipt");
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.map((e) => [e.text, e.status])).toEqual([["下一条排队", "pending"]]);
 
     // When the turn finishes, the pending entry auto-dispatches.

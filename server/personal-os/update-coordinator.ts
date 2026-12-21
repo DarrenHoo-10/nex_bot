@@ -87,6 +87,8 @@ export interface HandoffJournal {
   phase: HandoffOverallPhase;
   startedAt: number;
   updatedAt: number;
+  /** Original stage code survives a subsequent rollback failure. */
+  rollbackReason?: string;
   error: string | null;
 }
 
@@ -214,6 +216,8 @@ export interface UpdateCoordinatorOptions {
 export interface CompleteSwappedHandoffOptions {
   journalPath: string;
   journal: HandoffJournal;
+  /** Version of the GUI actually relaunched by the Windows installer. */
+  installedVersion?: string;
   authorizedCandidatePath?: string;
   candidateManifestPath?: string;
   candidateAnchorRootDigest?: string;
@@ -313,6 +317,7 @@ export function parseHandoffJournal(raw: unknown): HandoffJournal | null {
   if (typeof r.phase !== "string" || !VALID_OVERALL_PHASES.has(r.phase as HandoffOverallPhase)) return null;
   if (typeof r.startedAt !== "number" || !Number.isFinite(r.startedAt)) return null;
   if (typeof r.updatedAt !== "number" || !Number.isFinite(r.updatedAt)) return null;
+  if (r.rollbackReason !== undefined && (typeof r.rollbackReason !== "string" || !/^[a-z_]{1,64}$/.test(r.rollbackReason))) return null;
   if (!Array.isArray(r.profiles)) return null;
 
   const profiles: HandoffProfileRecord[] = [];
@@ -359,6 +364,7 @@ export function parseHandoffJournal(raw: unknown): HandoffJournal | null {
     phase: r.phase as HandoffOverallPhase,
     startedAt: r.startedAt,
     updatedAt: r.updatedAt,
+    ...(r.rollbackReason !== undefined ? { rollbackReason: r.rollbackReason } : {}),
     error: typeof r.error === "string" ? r.error : null,
   };
 }
@@ -1011,6 +1017,21 @@ export async function completeSwappedUpdateHandoff(
   const makeLocks = (profileDir: string) =>
     new ProfileLockManager(profileDir, { platform, now: nowFn, ...options.lockEnv });
 
+  const finish = async (directSwap: boolean): Promise<UpdateCoordinatorResult> => {
+    // Setup also relaunches on failure. Restore active profiles first, but never
+    // certify a different GUI version or discard the verified backup for it.
+    if (options.installedVersion !== undefined && options.installedVersion !== journal.targetVersion) {
+      journal.phase = "failed";
+      journal.error = "installed_version_mismatch";
+      persist();
+      return { ok: false, status: "failed", reason: journal.error, error: journal.error, journal };
+    }
+    journal.phase = "committed";
+    journal.error = null;
+    persist();
+    try { await options.onCommitCleanupPrevious?.(journal); } catch { /* best-effort post-commit cleanup */ }
+    return { ok: true, status: "committed", directSwap, journal };
+  };
   const preparedRecords = journal.profiles.filter(
     (r) => r.phase === "prepared" || r.phase === "launching_candidate" || r.phase === "candidate_ready",
   );
@@ -1021,11 +1042,7 @@ export async function completeSwappedUpdateHandoff(
       persist();
       return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journal };
     }
-    journal.phase = "committed";
-    journal.error = null;
-    persist();
-    try { await options.onCommitCleanupPrevious?.(journal); } catch { /* best-effort post-commit cleanup */ }
-    return { ok: true, status: "committed", directSwap: true, journal };
+    return finish(true);
   }
 
   try {
@@ -1212,11 +1229,7 @@ export async function completeSwappedUpdateHandoff(
       return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journal };
     }
 
-    journal.phase = "committed";
-    journal.error = null;
-    persist();
-    try { await options.onCommitCleanupPrevious?.(journal); } catch { /* best-effort post-commit cleanup */ }
-    return { ok: true, status: "committed", directSwap: false, journal };
+    return await finish(false);
   } catch (error) {
     journal.phase = "failed";
     journal.error = error instanceof Error ? error.message : String(error);
@@ -1267,6 +1280,7 @@ async function rollbackSwappedHandoff(
     new ProfileLockManager(profileDir, { platform, now: nowFn, ...options.lockEnv });
 
   journal.phase = "rolling_back";
+  journal.rollbackReason = failureReason;
   journal.error = failureError;
   persist();
 

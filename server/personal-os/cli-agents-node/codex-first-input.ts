@@ -86,10 +86,15 @@ export function inspectCodexComposer(screen: string, cols: number, mode: "idle" 
   if (DIALOG.test(bottom) || (box >= 0 && lines.slice(box + 1).some(line => /^\s*\d+[.)]\s/.test(line)))) return { frame: null, reason: "dialog" };
   if (mode === "idle" && /esc to interrupt/i.test(bottom)) return { frame: null, reason: "working" };
   if (box < 0) return { frame: null, reason: "unrecognized" };
-  if (!EMPTY_COMPOSER.test(lines[box])) return { frame: null, reason: "draft" };
-
-  // A multiline draft can itself start with the placeholder or contain a status line.
+  // A chevron in scrollback without a live footer is not evidence of a draft.
   const status = lines.slice(box + 1);
+  if (!EMPTY_COMPOSER.test(lines[box])) {
+    // Wrapped draft lines precede the footer. Only use its suffix to classify a refusal.
+    for (let i = Math.max(0, status.length - (target ? 22 : 6)); i < status.length; i++) {
+      if (composerFooter(status.slice(i), cols, target)) return { frame: null, reason: "draft" };
+    }
+    return { frame: null, reason: "footer" };
+  }
   if (!composerFooter(status, cols, target)) return { frame: null, reason: "footer" };
   // Hint visibility and the warning count can change while the input stays untouched.
   return { frame: [lines[box], ...status].join("\n") };
@@ -145,7 +150,7 @@ export function codexComposerContainsDraft(screen: string, cols: number, text: s
 /** A read-only receipt on the exact rollout discovered for the native id. Hold
  * the same file open across submission: old records, a replacement file, an
  * assistant echo and a terminal draft are not evidence of this send. */
-export async function codexReceipt(file: string | null | undefined, expectedThread?: string) {
+export async function codexReceipt(file: string | null | undefined, expectedThread?: string, expectedTurn?: string) {
   if (!file) return null;
   let handle: FileHandle | undefined;
   try {
@@ -178,7 +183,7 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
         const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
         const end = data.lastIndexOf(10);
         if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
-          const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
+          const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread, expectedTurn);
           if (match === "malformed") {
             malformed = true;
             continue;
@@ -188,6 +193,12 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
             return "turn_changed";
           }
           if (match) {
+            // Ignore replacement files, truncation and gaps that could hide another turn.
+            const current = statSync(file, { throwIfNoEntry: false });
+            if (malformed || !current || current.dev !== dev || current.ino !== ino || current.size < pos) {
+              settled = "turn_changed";
+              return "turn_changed";
+            }
             settled = "confirmed";
             return "confirmed";
           }
@@ -222,7 +233,7 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
   }
 }
 
-function matchesCodexInput(line: string, text: string, thread: string | undefined, steer: boolean): boolean | "turn_changed" | "malformed" {
+function matchesCodexInput(line: string, text: string, thread: string | undefined, steer: boolean, expectedTurn?: string): boolean | "turn_changed" | "malformed" {
   try {
     const { type, payload } = JSON.parse(line);
     if (type !== "event_msg") return false;
@@ -234,6 +245,7 @@ function matchesCodexInput(line: string, text: string, thread: string | undefine
     const item = payload?.item;
     const completed = payload?.type === "item_completed" && item?.type === "UserMessage";
     if (!completed && payload?.type !== "user_message") return false;
+    if (steer && expectedTurn && payload.turn_id && payload.turn_id !== expectedTurn) return "turn_changed";
     let content = completed ? item.content : payload.message;
     if (completed && Array.isArray(content)) {
       const parts: string[] = [];
@@ -246,6 +258,8 @@ function matchesCodexInput(line: string, text: string, thread: string | undefine
     if (typeof content !== "string") return "turn_changed";
     const received = content.replace(/\r\n/g, "\n");
     const expected = text.replace(/\r\n/g, "\n");
+    // The TUI may consume the final line break of a structured answer.
+    if (expected.startsWith("<send_user_message_question_reply>\n") && received + "\n" === expected) return true;
     return received === expected || received === `${expected}\n` ? true : "turn_changed";
   } catch {
     return "malformed";

@@ -12,7 +12,7 @@ import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { PlushTabMark } from "../components/WorkspaceTabs";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
-import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
+import { CliApiError, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
 import type { CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
@@ -1104,10 +1104,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const permissionDetail = useCallback((key: CliSessionKey, id: string) => requests.store.get(key)
     ?.find(record => record.view.id === id && record.view.kind === "permission" && cardState(record, requests.now) === "pending")
     ?.view.detail?.trim(), [requests.store, requests.now]);
-  const answer = useCallback(async (key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
-    await answerRequest(id, decision, answers, always);
-    requests.answered(key, id, decision, always);
-  }, [requests.answered]);
+  const answer = requests.answer;
 
   const hide = async (session: CliSessionView, hidden: boolean) => {
     setSessions((current) => current.map((entry) => (entry.key === session.key ? { ...entry, hidden } : entry)));

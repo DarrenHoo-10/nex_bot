@@ -2,12 +2,12 @@ import { usePhoneWidth } from "./use-phone-width";
 import { userErrorText } from "../../lib/http-errors";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
+import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
-import { copyText } from "../../lib/copy-text";
+import { COPY_FEEDBACK_MS, copyText, type CopyResult } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
 import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 import { useReview } from "./WorkbenchReview";
@@ -100,14 +100,14 @@ const HARNESS_SAMPLES = {
 /** Which copy of a row is being renamed (every session is listed once, in its project). */
 type RowSlot = "tree";
 type Selection = {row:CliSessionView;x:number;y:number;slot:RowSlot};
-const actionIcons={id:Fingerprint,rename:Pencil,fork:GitFork,archive:Archive,delete:Trash2};
+const actionIcons={rename:Pencil,fork:GitFork,archive:Archive,delete:Trash2};
 interface PendingFork {
   parent: CliSessionView;
   title: string;
   known: Set<CliSessionKey>;
   key?: CliSessionKey;
 }
-type Action = "id"|"rename"|"fork"|"archive"|"delete";
+type Action = "rename"|"fork"|"archive"|"delete";
 type AttentionFilter = "error" | "needs_you" | "decide" | "done" | "dispatched";
 const ATTENTION_FILTERS: readonly { id: AttentionFilter; label: string; matches: (phase: CliAttentionPhase | undefined) => boolean }[] = [
   { id: "error", label: "出错", matches: (p) => p === "error" },
@@ -424,11 +424,24 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const forkPending=useRef(false);
   const saving=useRef(false);
   const [error,setError]=useState("");
+  const [copyResult, setCopyResult] = useState<CopyResult | null>(null);
+  const [copyPending, setCopyPending] = useState(false);
+  const copyTarget = useRef<CliSessionView | null>(null);
   const menuRef=useRef<HTMLDivElement>(null);
   const trigger=useRef<HTMLElement|null>(null);
   const menuDismissGuard=useRef(0);
   function dismissDialog(){setDialog(null);trigger.current?.focus()}
-  closeMenusRef.current=()=>{setMenu(current=>current===null?current:null);setProjectMenu(current=>current===null?current:null)};
+  function clearCopyNotice() {
+    copyTarget.current = null;
+    setCopyResult(null);
+  }
+  closeMenusRef.current=()=>{setMenu(current=>current===null?current:null);setProjectMenu(current=>current===null?current:null);clearCopyNotice()};
+  useLayoutEffect(() => { if (menu || projectMenu) clearCopyNotice(); }, [menu, projectMenu]);
+  useEffect(() => {
+    if (!copyResult) return;
+    const timer = setTimeout(() => setCopyResult(null), COPY_FEEDBACK_MS);
+    return () => clearTimeout(timer);
+  }, [copyResult]);
   const onForkPendingChangeRef=useRef(onForkPendingChange);
   onForkPendingChangeRef.current=onForkPendingChange;
   useEffect(()=>()=>{if(forkPending.current)onForkPendingChangeRef.current?.(false)},[]);
@@ -552,6 +565,24 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     if(selectedKey===forking.parent.key)onSelect(forkKey);
   },[forkReady,forkKey,forking,selectedKey,onSelect]);
 
+  async function copySessionId(row: CliSessionView) {
+    setMenu(null);
+    trigger.current?.focus({ preventScroll: true });
+    const { key, nativeId } = row;
+    if (!nativeId?.trim() || isLaunchKey(key) || sessionsByKeyRef.current.get(key)?.nativeId !== nativeId) {
+      setCopyResult("empty");
+      return;
+    }
+    // Serialize clipboard fallbacks and discard feedback after a context switch.
+    copyTarget.current = row;
+    setCopyPending(true);
+    const result = await copyText(nativeId).catch(() => "failed" as const);
+    setCopyPending(false);
+    if (copyTarget.current === row && activeRef.current && sessionsByKeyRef.current.get(key)?.nativeId === nativeId) {
+      setCopyResult(result);
+    }
+    copyTarget.current = null;
+  }
   async function choose(row:CliSessionView,action:Action,slot:RowSlot) {
     setMenu(null);
     setError("");
@@ -601,7 +632,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     finally{saving.current=false}
   }
   function submit(){
-    if(!dialog || dialog.action==="id" || (!review && !wbActions))return;
+    if(!dialog || (!review && !wbActions))return;
     const {row,action}=dialog;
     setError("");
     dismissDialog();
@@ -891,7 +922,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     const view = attention?.byKey.get(s.key);
     return s.key === selectedKey || Boolean(view?.counted) || isUnreadResult(view?.phase) || (shown.online && (shown.state === "running" || shown.state === "waiting")) || nowMs - s.lastActivityAt <= RECENT_MS;
   }, [pending, attention, selectedKey]);
-  const actions:Record<Action,string>={rename:"重命名",fork:"创建分支",archive:"归档会话",delete:"删除会话",id:"查看会话 ID"};
+  const actions:Record<Action,string>={rename:"重命名",fork:"创建分支",archive:"归档会话",delete:"删除会话"};
   /** What a search looks at without asking the computers: names, folders, harness, role and branch. */
   const haystack=useCallback((s:CliSessionView,project:{label:string;root:string})=>{
     const binding=workerBinding(s.key);
@@ -952,6 +983,10 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   // one computer that is online needs no computer row: its projects are the list
   const single=groups.length===1&&groups[0].device.online;
   const activeDeviceId=!single&&deviceFilter&&deviceById.has(deviceFilter)?deviceFilter:null;
+  useLayoutEffect(() => {
+    clearCopyNotice();
+    return () => { copyTarget.current = null; };
+  }, [selectedKey, archived, activeDeviceId, active]);
   const listedByDevice=useMemo(()=>{
     const map=new Map<string,CliSessionView[]>();
     let total=0;
@@ -1364,6 +1399,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     return out;
   }
   const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - (onPeek || onPin ? 320 : 265))) : 0;
+  const menuActions: Action[] = !menu || (!review && !wbActions) ? []
+    : archived ? ["delete"] : isWorker(menu.row) ? ["rename", "archive", "delete"] : ["rename", "fork", "archive", "delete"];
   const updateDeviceStripMask=()=>{
     const strip=deviceStripRef.current;
     if(!strip)return;
@@ -1554,7 +1591,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         const manageHint=!dev?.online?"电脑离线":"电脑端版本过旧，升级后可用";
         return <button role="menuitem" disabled={manageBlocked} title={manageBlocked?manageHint:undefined} onClick={()=>{const run=review?review.run("restore",menu.row.key):wbActions!.archive(menu.row,ownRow(menu.row.key),false);void run.then(()=>setArchived(false)).catch(e=>setError(e.message));setMenu(null)}}><ArchiveRestore size={14}/>恢复会话</button>;
       })():null}
-      {(["id",...((review||wbActions)?(archived?["delete"]:isWorker(menu.row)?["rename","archive","delete"]:["rename","fork","archive","delete"]):[])] as Action[]).map(action=>{
+      <button type="button" role="menuitem" disabled={copyPending} onClick={()=>void copySessionId(menu.row)}><Copy size={14}/>复制会话 ID</button>
+      {menuActions.map(action=>{
         const p=meta(menu.row.key)?.parent,limit=action==="fork"&&p&&meta(p)?.parent;
         const dev=deviceOf(menu.row.deviceId);
         // a real fork needs an executor that lists the engine; an older one would open a blank session
@@ -1631,12 +1669,14 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       if(e.shiftKey && document.activeElement===first){e.preventDefault();last.focus()}else if(!e.shiftKey && document.activeElement===last){e.preventDefault();first.focus()}
     }} aria-label={actions[dialog.action]} onSubmit={e=>{e.preventDefault();void submit()}}>
       <h3>{actions[dialog.action]}</h3><p>{AGENT_LABEL[dialog.row.engine]} · {label(dialog.row)}</p>
-      {dialog.action==="id"?<code>{dialog.row.nativeId}</code>:null}
-      {dialog.action==="delete"||dialog.action==="archive"?<small>{review?"本次操作作用于隔离评审会话。子会话单独保留。":dialog.action==="archive"?(teams?.workerKeysByLead.get(dialog.row.key)?.length?"归档后会同步归档其协作工人会话，可在「已归档」中一起恢复。":"归档后会同步隐藏电脑上的原生会话，可在「已归档」中恢复。"):"将永久删除此会话和它通过协作创建的子会话，无法恢复。其他分支和侧聊会保留。"}</small>:null}
+      <small>{review?"本次操作作用于隔离评审会话。子会话单独保留。":dialog.action==="archive"?(teams?.workerKeysByLead.get(dialog.row.key)?.length?"归档后会同步归档其协作工人会话，可在「已归档」中一起恢复。":"归档后会同步隐藏电脑上的原生会话，可在「已归档」中恢复。"):"将永久删除此会话和它通过协作创建的子会话，无法恢复。其他分支和侧聊会保留。"}</small>
       {error?<p role="alert">{error}</p>:null}
-      <footer><button type="button" autoFocus onClick={dismissDialog}>关闭</button>{dialog.action==="id"?<button type="button" onClick={()=>void copyText(dialog.row.nativeId).then(result=>result==="copied"?dismissDialog():setError("请选中 ID 复制"))}>复制 ID</button>:<button className={dialog.action==="delete"?"na-confirm-delete":"primary"}>{actions[dialog.action]}</button>}</footer>
+      <footer><button type="button" autoFocus onClick={dismissDialog}>关闭</button><button className={dialog.action==="delete"?"na-confirm-delete":"primary"}>{actions[dialog.action]}</button></footer>
     </form></div>,document.body)}
     {!dialog&&error?<small role="alert">{error}</small>:null}
+    {active&&copyResult&&createPortal(<div className="image-notice" role={copyResult==="copied"?"status":"alert"}>
+      {copyResult==="copied"?"已复制会话 ID":copyResult==="empty"?"会话 ID 不可用":"复制会话 ID 失败"}
+    </div>,listRef.current?.closest(".rk-workspace")??document.body)}
   </nav>;
 }
 

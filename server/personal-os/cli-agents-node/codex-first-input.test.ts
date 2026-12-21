@@ -58,7 +58,10 @@ describe("Codex empty input box", () => {
     ["selection", ["Text selection · Enter to copy · Esc to cancel", prompt, status, hints]],
     ["working", ["Working · esc to interrupt", prompt, status, hints]],
     ["draft", ["› unsent words", status, hints]],
+    ["draft", ["› 第一行", "  第二行", status, hints]],
+    ["draft", ["› wrapped", "  continuation", status, shortcuts]],
     ["unrecognized", ["no input visible"]],
+    ["footer", ["› earlier user message", "  answer still streaming"]],
     ["footer", [prompt, "  unknown footer"]],
   ] as const)("reports %s without exposing terminal text", (reason, rows) => {
     expect(inspectCodexComposer(rows.join("\n"), 120)).toEqual({ frame: null, reason });
@@ -156,6 +159,7 @@ describe("Codex receipt boundary", () => {
     ["incomplete user record", event({ type: "item_completed", item: { type: "UserMessage" } }) + user("same"), false],
     ["older duplicate only", "", false],
     ["foreign thread", user("same", "other"), false],
+    ["malformed gap", "{broken}\n" + user("same"), false],
     ["a later turn", event({ type: "task_complete" }) + user("same"), false],
     ["an intervening input", user("different") + user("same"), false],
     ["an interruption", event({ type: "turn_aborted" }) + user("same"), false],

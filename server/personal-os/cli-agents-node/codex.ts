@@ -209,6 +209,7 @@ interface TailInfo {
   mtimeMs: number;
   /** undefined when the tail contains neither a start nor an end */
   open?: boolean;
+  turnId?: string;
   aborted?: boolean;
   lastTimestamp?: number;
   model?: string;
@@ -243,6 +244,7 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
         if (typeof kind === "string") {
           if (TURN_START.has(kind) || TURN_END.has(kind)) {
             info.open = TURN_START.has(kind);
+            info.turnId = text(payload?.turn_id);
             info.aborted = kind === "turn_aborted";
           } else if (kind === "token_count") info.context = codexContext(payload) ?? info.context;
         }
@@ -279,6 +281,7 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
             if (typeof kind === "string") {
               if (info.open === undefined && (TURN_START.has(kind) || TURN_END.has(kind))) {
                 info.open = TURN_START.has(kind);
+                info.turnId = text(payload?.turn_id);
                 info.aborted = kind === "turn_aborted";
               }
               if (!compacted && !info.context && kind === "token_count") info.context = codexContext(payload);
@@ -304,6 +307,13 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
 export async function codexTurnClosed(file: string): Promise<boolean> {
   const meta = await stat(file);
   return (await parseTail(file, meta.size, meta.mtimeMs)).open === false;
+}
+
+/** Bind an explicit steer to the active rollout turn when the CLI records its id. */
+export async function activeCodexTurn(file: string): Promise<string | null | undefined> {
+  const meta = await stat(file);
+  const tail = await parseTail(file, meta.size, meta.mtimeMs);
+  return tail.open === false ? null : tail.turnId;
 }
 
 export async function lastCodexTurnAborted(file: string | null): Promise<boolean> {

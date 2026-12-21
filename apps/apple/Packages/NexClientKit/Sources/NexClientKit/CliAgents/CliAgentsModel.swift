@@ -1405,10 +1405,7 @@ public final class CliAgentsModel {
         decision: CliDecision,
         answers: [String: String]? = nil
     ) async throws {
-        try await clientProvider().cliAnswer(id: requestId, decision: decision, answers: answers, always: false)
-        touch()
-        requests.markAnswered(sessionKey, requestId, decision, always: false)
-        scheduleExpiry()
+        try await submitAnswer(key: sessionKey, id: requestId, decision: decision, answers: answers, always: false)
         if var current = board {
             current.waiting.removeAll { $0.requestId == requestId }
             board = current
@@ -2985,9 +2982,21 @@ public final class CliAgentsModel {
     }
 
     private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws {
-        try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
+        let issued = requests.records[key]?.first { $0.id == id }?.view.createdAt
+        let outcome: String?
+        do {
+            outcome = try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
+        } catch {
+            // A late HTTP error must not close a newer reissue received on the socket.
+            if decision == .allow, id.hasPrefix("codex-ask:"), CoreError.wrap(error).code == "unknown",
+               requests.records[key]?.first(where: { $0.id == id })?.view.createdAt == issued {
+                requests.markAnswered(key, id, decision, outcome: "unknown")
+                scheduleExpiry()
+            }
+            throw error
+        }
         touch()
-        requests.markAnswered(key, id, decision, always: always)
+        requests.markAnswered(key, id, decision, always: always, outcome: outcome)
         scheduleExpiry()
     }
 

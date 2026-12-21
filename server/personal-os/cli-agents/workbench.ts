@@ -2046,6 +2046,9 @@ export class CliAgentWorkbench {
     if (duplicate) {
       const body = this.entryBody(duplicate);
       if (JSON.stringify(body.claudeSettings) !== JSON.stringify(input.claudeSettings)) throw new CliOpError("conflict");
+      if (parseCliKey(activeKey)?.engine === "codex" && (duplicate.session_key !== activeKey || body.text !== input.text)) {
+        throw new CliOpError("conflict");
+      }
       if (input.regenerate) {
         if (!body.regenerate || body.text !== input.text || duplicate.revises_message_id !== input.revisesMessageId) throw new CliOpError("conflict");
       }
@@ -2307,7 +2310,7 @@ export class CliAgentWorkbench {
       }
       const before = regenerate ? this.hub.lastTurn(targetKey) : undefined;
       const recordOpId = (id: string) => {
-        if (!compact && !regenerate) {
+        if (!compact && !regenerate && !targetRef.startsWith("codex:")) {
           const knownUserIds = new Set<string>();
           for (const item of this.hub.recentItems(targetKey, 50)) {
             if (item.kind === "user") knownUserIds.add(item.id);
@@ -2555,10 +2558,9 @@ export class CliAgentWorkbench {
 
   /** Turns a queued entry into guidance for the running turn. The entry must
    * still be pending and the session running; otherwise the text comes back
-   * and the caller chooses queueing or resending. `expectedTurnId` stays part
-   * of the contract for a device-side turn check once a harness offers one. */
+   * and the caller chooses queueing or resending. Reject stale turn-bound
+   * requests before changing the original entry. */
   async steerEntry(input: WorkbenchEntryInput, expectedTurnId?: string, waitingSteer: WaitingSteer = {}): Promise<CliQueueEntryView> {
-    void expectedTurnId;
     const row = this.entryRow(input.entryId);
     if (isCompact(row)) throw new CliOpError("invalid");
     if (["claimed", "sent", "confirmed"].includes(String(row.status))) return this.entryView(row);
@@ -2572,6 +2574,12 @@ export class CliAgentWorkbench {
     if (this.compactEntry(workbenchId)?.status === "claimed") throw new CliOpError("busy");
     const queue = this.queueState(workbenchId);
     if (queue.paused && queue.pauseReason === "stopped") throw new CliOpError("busy", "停止受理中，引导已拒绝");
+    if (session.engine === "codex" && expectedTurnId !== undefined) {
+      const tail = this.hub.recentItems(key, 50).findLast(item => item.kind === "turn" || item.turnId);
+      const turn = tail?.kind === "turn" ? (tail.phase === "started" ? tail.id : undefined) : tail?.turnId;
+      if (session.state !== "running" || key !== row.session_key || !turn ||
+          (turn !== expectedTurnId && turn !== expectedTurnId + ":started")) throw new CliOpError("turn_changed");
+    }
     if (session.state === "idle" && !waitingSteer.questionId && !waitingSteer.interruptWaiting && !this.pendingRequests(key).length) {
       this.pump(workbenchId);
       return this.entryView(this.entryRow(input.entryId));
@@ -2583,10 +2591,18 @@ export class CliAgentWorkbench {
       now(), input.entryId, input.expectedVersion,
     ).changes);
     if (!claimed) throw this.staleEntry(input.entryId);
+    if (session.engine === "codex") this.pushQueue(workbenchId);
     const outcome: DispatchOutcome = {};
     const failure = await this.dispatch("workbench", key, session.deviceId, "steer", input.entryId, outcome, waitingSteer);
     if (outcome.started) this.markAwaitingTurnEnd(workbenchId, null);
     if (!failure) {
+      this.pushQueue(workbenchId);
+      return this.entryView(this.entryRow(input.entryId));
+    }
+    // Do not silently turn an input protection refusal into an automatic
+    // next-turn send. Keep the same entry editable for an explicit retry.
+    if (session.engine === "codex" && (failure.code === "read_only" || (expectedTurnId !== undefined && failure.code !== "unknown"))) {
+      this.failEntry(workbenchId, input.entryId, failure);
       this.pushQueue(workbenchId);
       return this.entryView(this.entryRow(input.entryId));
     }
@@ -3268,12 +3284,13 @@ export class CliAgentWorkbench {
       // Older Core versions recorded an explicit unknown reply as failed +
       // unknown. It is not a definite failure and must not become editable.
       if (!op || (op.status !== "succeeded" && (op.status !== "failed" || !op.error_code || op.error_code === "unknown"))) continue;
-      const result = event?.ok && event.opId === row.op_id && event.op === "send" ? event.result as DispatchOutcome : undefined;
+      const result = event?.ok && event.opId === row.op_id && (event.op === "send" || event.op === "steer") ? event.result as DispatchOutcome : undefined;
+      const confirmed = result?.delivery === "confirmed" && !result.nativeQueued && parseCliKey(String(row.session_key))?.engine === "codex";
       const body = this.entryBody(row);
       const revision = body.regenerate === true;
       // A late rejection must not become an editable queue entry. After a restart
       // the success bit alone cannot tell whether a replacement was held.
-      const settled = op.status === "succeeded" ? (isCompact(row) ? "confirmed" : "sent") : revision ? "withdrawn" : "failed";
+      const settled = op.status === "succeeded" ? (isCompact(row) || confirmed ? "confirmed" : "sent") : revision ? "withdrawn" : "failed";
       const acknowledged = this.receiptBody(body, result ?? (revision ? { delivery: "unconfirmed" } : {}));
       let updated = 0;
       let committedHandoff = false;
@@ -3297,8 +3314,8 @@ export class CliAgentWorkbench {
       if (committedHandoff) this.pushWorkbench();
       if (settled === "failed" && !isCompact(row)) this.pause(workbenchId, "failed");
       // A resolved empty queue has no Resume control. Keep any later messages
-      // paused until explicitly resumed, except for compact and rejected revisions.
-      else if (updated && (isCompact(row) || settled === "withdrawn" || !this.headEntry(workbenchId))) {
+      // paused until explicitly resumed, except for compact, rejected revisions and confirmed Codex receipts.
+      else if (updated && (confirmed || isCompact(row) || settled === "withdrawn" || !this.headEntry(workbenchId))) {
         this.clearResolvedPause(workbenchId);
       }
     }
@@ -3308,6 +3325,9 @@ export class CliAgentWorkbench {
   /** Confirms uncertain outbox entries once a newly written matching user item
    * appears in the session transcript, clearing any resulting uncertain pause. */
   private reconcileUncertainFromTranscript(key: string, items: readonly CliItem[]): void {
+    // Codex projects an answer envelope as plain user text. Even a fresh,
+    // identical row can belong to another call or turn. Wait for the op receipt.
+    if (parseCliKey(key)?.engine === "codex") return;
     const userItems = items
       .filter((item): item is Extract<CliItem, { kind: "user" }> =>
         item.kind === "user" && !item.queued && !this.reconciledTranscriptItems.has(`${key}\0${item.id}`),

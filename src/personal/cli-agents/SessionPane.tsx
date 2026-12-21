@@ -361,7 +361,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const pendingExtras: CliQueueEntry[] = optimisticQueue
       .filter(local => {
         if (realIds.has(local.tempId) || (local.messageId && realIds.has(local.messageId))) return false;
-        const index = !local.messageId ? legacy.findIndex(entry => !local.previousIds.has(entry.id) && entry.text === local.text) : -1;
+        const index = session.engine !== "codex" && !local.messageId ? legacy.findIndex(entry => !local.previousIds.has(entry.id) && entry.text === local.text) : -1;
         if (index < 0) return true;
         legacy.splice(index, 1);
         return false;
@@ -382,7 +382,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     return queue
       ? { ...queue, entries: [...realEntries, ...pendingExtras] }
       : { workbenchId: "", sessionKey: session.key, paused: false, entries: pendingExtras };
-  }, [queue, optimisticQueue, session.key]);
+  }, [queue, optimisticQueue, session.key, session.engine]);
   useEffect(() => {
     if (!optimisticQueue.length || !queue?.entries.length) return;
     const realIds = new Set(queue.entries.flatMap(entry => [entry.id, entry.clientMessageId]));
@@ -446,9 +446,15 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const currentItems = itemsRef.current;
     const guide = { id, text: entry.text, pasteRanges: entry.pasteRanges, at, known: new Set(currentItems.map(item => item.id)),
       tail: guideTail(currentItems, id, at, guides) };
-    setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
+    // A Codex answer and a guide can have identical text. Keep the keyed
+    // queue row until Core settles it and let the actual rollout supply the bubble.
+    if (session.engine !== "codex") setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
       const result = await steerQueued(id, version, waitingSteer);
+      if (session.engine === "codex") {
+        await refreshQueue();
+        return;
+      }
       // not taken into the turn (or delivery remained unconfirmed): keep/return it in the tray where the user can inspect or delete it
       if (result.entry.status === "pending" || result.entry.status === "failed" || result.entry.status === "uncertain") {
         setGuides(list => list.filter(row => row.id !== id));
@@ -700,7 +706,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           if (outcome.messageId) setPendingSettings({ id: outcome.messageId, key, choice });
         }
       }
-      if (outcome.queued) {
+      if (outcome.status === "withdrawn") {
+        // A late receipt for a withdrawn entry must not recreate a local echo.
+        dropPending(echoId);
+        setOptimisticQueue(list => list.filter(entry => entry.tempId !== optimisticQueueId));
+        setAwaiting(current => current?.known === known ? null : current);
+        void refreshQueue();
+      } else if (outcome.queued) {
         const messageId = (result as { messageId?: string }).messageId;
         if (optimisticQueueId) {
           if (messageId) setOptimisticQueue((list) => list.map((entry) => entry.tempId === optimisticQueueId ? { ...entry, messageId } : entry));
@@ -969,8 +981,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                 try {
                   await onAnswer(id, decision, answers, always);
                 } catch (cause) {
-                  // An acknowledged denial can close the card before the follow-up fails.
-                  if ((decision === "discuss" || decision === "skip") && cause instanceof CliApiError && cause.code === "unknown" && input === composerInput.current) {
+                  // The close push can unmount the modal before the HTTP error.
+                  if ((decision === "discuss" || decision === "skip" || activeModalCard.view.tool === "request_user_input_async") && cause instanceof CliApiError && cause.code === "unknown" && input === composerInput.current) {
                     setQueueError(cliErrorText(cause));
                   }
                   throw cause;
