@@ -29,8 +29,9 @@ Linux x64 包在 WSL Ubuntu 中解包后运行了 Node 和 herdr-core。TokenDan
 - 上传了节点包、`SHA256SUMS.txt` 和 `SOURCE_COMMIT.txt`
 - GitHub 资产大小和 SHA-256 与本地产物一致
 - OSS 发布清单已写入 `linux-x64` 的 `0.1.3` 条目
-- 当前版本查询已返回 `0.1.3` 且不再提供更新
-- 旧版本更新接口等待 Core 的五分钟清单缓存刷新后再做最终下载核验
+- 旧版本 `0.1.0` 更新接口已返回 `0.1.3`
+- 当前版本 `0.1.3` 更新接口返回 `available: false`
+- Core 缓存刷新后，公网下载大小和 SHA-256 与发布清单一致
 
 ## 限制
 
