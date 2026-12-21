@@ -481,6 +481,13 @@ extension CoreClient {
         return r.harnesses
     }
 
+    public func cliInstallHarness(deviceId: String, engine: CliEngine) async throws -> CliHarnessStatus {
+        struct Body: Encodable { let deviceId: String; let engine: String }
+        let item: CliHarnessStatus = try await post(Self.cliBase + "/harnesses/install", body: Body(deviceId: deviceId, engine: engine.rawValue), timeout: 330)
+        guard item.installed, item.engine == engine else { throw CoreError(kind: .decoding, message: "安装结果格式不对") }
+        return item
+    }
+
     public func cliUpgradeHarness(deviceId: String, engine: CliEngine) async throws -> CliHarnessUpgradeResult {
         struct Body: Encodable { let deviceId: String; let engine: String }
         return try await post(Self.cliBase + "/harnesses/upgrade", body: Body(deviceId: deviceId, engine: engine.rawValue), timeout: 330)
@@ -1195,13 +1202,15 @@ public struct CliHarnessStatus: Codable, Sendable, Equatable, Identifiable {
     public let engine: CliEngine
     public let installed: Bool
     public let version: String?
+    public let canInstall: Bool?
     public let canUpgrade: Bool
     public let running: Int
 
-    public init(engine: CliEngine, installed: Bool, version: String? = nil, canUpgrade: Bool, running: Int) {
+    public init(engine: CliEngine, installed: Bool, version: String? = nil, canInstall: Bool? = nil, canUpgrade: Bool, running: Int) {
         self.engine = engine
         self.installed = installed
         self.version = version
+        self.canInstall = canInstall
         self.canUpgrade = canUpgrade
         self.running = running
     }

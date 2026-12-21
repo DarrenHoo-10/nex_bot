@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowUpCircle, Check, ChevronDown, ChevronUp, Globe, Laptop, LoaderCircle, Monitor, RefreshCw, Smartphone, Terminal, X } from "lucide-react";
+import { ArrowUpCircle, Check, ChevronDown, ChevronUp, Download, Globe, Laptop, LoaderCircle, Monitor, RefreshCw, Smartphone, Terminal, X } from "lucide-react";
 import type { CliAccountView, CliEngine, CliHarnessStatus } from "../../../shared/cli-agents";
 import type { ManagedDevicePlatform } from "../../../shared/device-telemetry";
-import { cliErrorText, fetchHarnessStatus, upgradeHarness } from "./api";
+import { desktop } from "../api";
+import { ConfirmDialog } from "../ui/Dialog";
+import { cliErrorText, fetchHarnessStatus, installHarness, upgradeHarness } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import "./cli-accounts.css";
@@ -29,7 +31,8 @@ const HARNESS_META: Record<CliEngine, { label: string }> = {
   zcode: { label: "ZCode" },
 };
 
-type UpgradeNotice =
+type HarnessNotice =
+  | { kind: "installed" }
   | { kind: "upgraded"; previousVersion?: string; version?: string; output?: string }
   | { kind: "latest"; version?: string; output?: string }
   | { kind: "error"; error: string; output?: string };
@@ -66,14 +69,16 @@ export function DeviceManageDialog({
   const [harnessLoaded, setHarnessLoaded] = useState(false);
   const [harnessLoading, setHarnessLoading] = useState(false);
   const [harnessError, setHarnessError] = useState("");
+  const [confirmInstall, setConfirmInstall] = useState<CliEngine | null>(null);
+  const [installing, setInstalling] = useState<CliEngine | null>(null);
   const [upgrading, setUpgrading] = useState<Partial<Record<CliEngine, boolean>>>({});
-  const [notices, setNotices] = useState<Partial<Record<CliEngine, UpgradeNotice>>>({});
+  const [notices, setNotices] = useState<Partial<Record<CliEngine, HarnessNotice>>>({});
   const [expandedLogs, setExpandedLogs] = useState<Partial<Record<CliEngine, boolean>>>({});
   const [accountInSub, setAccountInSub] = useState(false);
   const [accountRefreshKey, setAccountRefreshKey] = useState(0);
   const [accounts, setAccounts] = useState<readonly CliAccountView[]>(initialAccounts ?? []);
 
-  const anyUpgrading = Object.values(upgrading).some(Boolean);
+  const anyBusy = installing !== null || Object.values(upgrading).some(Boolean);
   const PlatformIcon = devicePlatformIcon(platform);
 
   const loadHarnesses = useCallback(async (refresh: boolean) => {
@@ -105,14 +110,30 @@ export function DeviceManageDialog({
 
   const handleRefresh = () => {
     if (tab === "harnesses") {
-      if (!harnessLoading && !anyUpgrading) void loadHarnesses(true);
+      if (!harnessLoading && !anyBusy) void loadHarnesses(true);
     } else {
       setAccountRefreshKey((k) => k + 1);
     }
   };
 
+  const handleInstall = async (engine: CliEngine) => {
+    setConfirmInstall(null);
+    if (anyBusy || harnessLoading) return;
+    setInstalling(engine);
+    setNotices((prev) => ({ ...prev, [engine]: undefined }));
+    try {
+      const installed = await installHarness(deviceId, engine);
+      setHarnesses((prev) => prev.map((item) => item.engine === engine ? installed : item));
+      setNotices((prev) => ({ ...prev, [engine]: { kind: "installed" } }));
+    } catch (err) {
+      setNotices((prev) => ({ ...prev, [engine]: { kind: "error", error: cliErrorText(err, "安装失败") } }));
+    } finally {
+      setInstalling(null);
+    }
+  };
+
   const handleUpgrade = async (engine: CliEngine) => {
-    if (upgrading[engine]) return;
+    if (installing || upgrading[engine]) return;
     setUpgrading((prev) => ({ ...prev, [engine]: true }));
     setNotices((prev) => {
       const next = { ...prev };
@@ -165,9 +186,14 @@ export function DeviceManageDialog({
   return (
     <div
       className="na-acc-backdrop"
-      onClick={(e) => { if (e.target === e.currentTarget && !anyUpgrading) onClose(); }}
-      onKeyDown={(e) => { if (e.key === "Escape" && !anyUpgrading) { e.stopPropagation(); onClose(); } }}
+      onClick={(e) => { if (e.target === e.currentTarget && !anyBusy) onClose(); }}
+      onKeyDown={(e) => { if (e.key === "Escape" && !anyBusy && !confirmInstall) { e.stopPropagation(); onClose(); } }}
     >
+      {confirmInstall && (
+        <ConfirmDialog open tone="primary" title={`安装 ${HARNESS_META[confirmInstall].label}`}
+          description={`在「${deviceName}」上安装 ${HARNESS_META[confirmInstall].label}？`}
+          confirmLabel="确认安装" onClose={() => setConfirmInstall(null)} onConfirm={() => handleInstall(confirmInstall)} />
+      )}
       <div className="na-acc-dialog na-dm-dialog" role="dialog" aria-modal="true" aria-label={`${deviceName} 管理`}>
         <header className="na-acc-head">
           <div className="na-acc-head-title">
@@ -178,7 +204,7 @@ export function DeviceManageDialog({
             {isCurrentDevice && <span className="na-acc-tag">本机</span>}
           </div>
           <div className="na-acc-head-actions">
-            <button type="button" className="na-acc-btn is-icon" aria-label="关闭" disabled={anyUpgrading} onClick={onClose}>
+            <button type="button" className="na-acc-btn is-icon" aria-label="关闭" disabled={anyBusy} onClick={onClose}>
               <X size={16} />
             </button>
           </div>
@@ -210,7 +236,7 @@ export function DeviceManageDialog({
             <button
               type="button"
               className="na-acc-btn"
-              disabled={tab === "harnesses" && (harnessLoading || anyUpgrading)}
+              disabled={tab === "harnesses" && (harnessLoading || anyBusy)}
               onClick={handleRefresh}
             >
               <RefreshCw size={13} className={tab === "harnesses" && harnessLoading ? "na-busy-icon" : undefined} />
@@ -241,7 +267,7 @@ export function DeviceManageDialog({
                     const notice = notices[item.engine];
                     const logOpen = Boolean(expandedLogs[item.engine]);
                     return (
-                      <div key={item.engine} className={`na-dm-row${!item.installed ? " is-muted" : ""}`}>
+                      <div key={item.engine} className={`na-dm-row${!item.installed && !item.canInstall && item.engine !== "zcode" ? " is-muted" : ""}`}>
                         <div className="na-dm-row-top">
                           <div className="na-dm-row-info">
                             <HarnessMark agentId={item.engine} size="sm" />
@@ -258,8 +284,26 @@ export function DeviceManageDialog({
                             </div>
                           </div>
                           <div className="na-dm-row-action">
-                            {!item.installed ? (
-                              <span className="na-dm-state-text">未安装</span>
+                            {installing === item.engine ? (
+                              <button type="button" className="na-acc-btn" disabled>
+                                <LoaderCircle size={13} className="na-busy-icon" />安装中…
+                              </button>
+                            ) : !item.installed && item.canInstall ? (
+                              <button type="button" className="na-acc-btn" disabled={anyBusy || harnessLoading}
+                                onClick={() => setConfirmInstall(item.engine)}>
+                                <Download size={13} />{notice?.kind === "error" ? "重试" : "安装"}
+                              </button>
+                            ) : !item.installed && item.engine === "zcode" ? (
+                              <a className="na-acc-btn" href="https://zcode.z.ai/cn/docs/install" target="_blank" rel="noopener noreferrer"
+                                onClick={(e) => {
+                                  if (!desktop?.openExternal) return;
+                                  e.preventDefault();
+                                  void desktop.openExternal(e.currentTarget.href);
+                                }}>手动安装</a>
+                            ) : !item.installed ? (
+                              <span className="na-dm-state-text">{item.canInstall === undefined ? "请更新设备端" : "手动安装"}</span>
+                            ) : notice?.kind === "installed" ? (
+                              <span className="na-dm-state-ok"><Check size={13} />已安装</span>
                             ) : !item.canUpgrade ? (
                               <span className="na-dm-state-text">手动更新</span>
                             ) : isUpgrading ? (
@@ -280,6 +324,7 @@ export function DeviceManageDialog({
                               <button
                                 type="button"
                                 className="na-acc-btn"
+                                disabled={!!installing || harnessLoading}
                                 onClick={() => void handleUpgrade(item.engine)}
                               >
                                 <ArrowUpCircle size={13} />

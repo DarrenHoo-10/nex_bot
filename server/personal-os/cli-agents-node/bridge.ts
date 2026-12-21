@@ -95,6 +95,7 @@ import { canQueueCodexAnswer, CODEX_INPUT_HINTS, type CodexInputBlock } from "..
 import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
+import { canInstallHarness, HarnessInstallError, installHarness } from "./harness-install.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { replacementGuidance } from "./regeneration.ts";
 import { AccountConfigError, CLAUDE_STRIP_ENV_VARS, CliAccountManager, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars, type ResolvedAccount } from "./accounts.ts";
@@ -237,6 +238,8 @@ export interface CliAgentBridgeOptions {
   discovery?: Partial<SessionDiscoveryOptions>;
   resolveCli?: (engine: CliEngine) => Promise<string | null>;
   cliVersion?: (file: string) => Promise<string | null>;
+  /** Isolated executors with custom CLI discovery must supply their own installer. */
+  installHarness?: typeof installHarness;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homedir?: string;
@@ -557,6 +560,8 @@ export class CliAgentBridge {
   private readonly sessionLanes = new Map<string, SessionLane>();
   private readonly sessionSignals = new Map<string, AbortSignal>();
   private readonly upgradingHarnesses = new Set<CliEngine>();
+  private installingHarness?: AbortController;
+  private installAttempts: number[] = [];
   private readonly busyPromises = new Map<string, Promise<void>>();
   /** Like an exclusive operation, except Stop must still reach the terminal while we await a receipt. */
   private readonly compactions = new Map<string, AbortController>();
@@ -1136,48 +1141,95 @@ export class CliAgentBridge {
     return { available: true, version: await version(file).catch(() => null) };
   }
 
+  private canInstall(engine: CliEngine): boolean {
+    return canInstallHarness(engine, this.platform) && (!this.options.resolveCli || !!this.options.installHarness);
+  }
+
+  private harnessStatus(engine: CliEngine, probed: { available: boolean; version: string | null }, rows = this.discovery.snapshot()): CliHarnessStatus {
+    const version = probed.version ? normalizeHarnessVersion(probed.version) : undefined;
+    const running = rows.filter((row) => row.engine === engine && row.state === "running").length;
+    return {
+      engine,
+      installed: probed.available,
+      ...(version ? { version } : {}),
+      canInstall: !probed.available && this.canInstall(engine),
+      canUpgrade: engine === "codex" || engine === "claude" || engine === "agy",
+      running: Math.min(running, MAX_SESSIONS),
+    };
+  }
+
   private async opHarnessStatus(refresh: boolean): Promise<CliOpResult["harness_status"]> {
-    if (refresh) await this.reprobe();
-    const runningByEngine = new Map<CliEngine, number>();
-    for (const row of this.discovery.snapshot()) {
-      if (row.state === "running") {
-        runningByEngine.set(row.engine, (runningByEngine.get(row.engine) ?? 0) + 1);
+    const capability = refresh ? await this.reprobe() : undefined;
+    const rows = this.discovery.snapshot();
+    const harnesses = await Promise.all(CLI_ENGINES.map(async (engine) => {
+      const fresh = refresh && this.engines.find((entry) => entry.engine === engine);
+      if (fresh) return this.harnessStatus(engine, { available: true, version: fresh.version }, rows);
+      // ZCode Desktop can supply app-server without a standalone executable on PATH.
+      const probe = engine === "zcode" ? this.driver(engine)?.probe : undefined;
+      const probed = await (probe ? probe() : this.probeCli(engine)).catch(() => ({ available: false, version: null }));
+      return this.harnessStatus(engine, probed, rows);
+    }));
+    return { harnesses, ...(capability ? { capability } : {}) };
+  }
+
+  private async harnessEnv(): Promise<NodeJS.ProcessEnv> {
+    const env = this.options.env ?? process.env;
+    return { ...env, ...await this.resolveAccountProxyEnv(this.platform, env) };
+  }
+
+  private async opHarnessInstall(engine: CliEngine, budget: number): Promise<CliOpResult["harness_install"]> {
+    if (!this.canInstall(engine)) throw new OpFailure("invalid", "该设备不支持自动安装此工具");
+    if (this.installingHarness || this.upgradingHarnesses.size) throw new OpFailure("busy", "设备正在安装或升级工具");
+    const controller = new AbortController();
+    this.installingHarness = controller;
+    const timeout = AbortSignal.timeout(Math.max(1, budget - 8_000));
+    const signal = AbortSignal.any([controller.signal, timeout]);
+    try {
+      // The list may be stale. Never reinstall or silently upgrade an existing CLI.
+      let capability = await this.reprobe();
+      if (!capability.engines.includes(engine) && !(await this.findCli(engine))) {
+        const now = Date.now();
+        this.installAttempts = this.installAttempts.filter((at) => now - at < 3_600_000);
+        if (this.installAttempts.length >= 6) throw new OpFailure("busy", "安装过于频繁，请稍后再试");
+        const env = await this.harnessEnv();
+        signal.throwIfAborted();
+        this.installAttempts.push(now);
+        await (this.options.installHarness ?? installHarness)(engine, env, signal);
+        signal.throwIfAborted();
+        // Don't join a refresh that started while the installer was still running.
+        await this.reprobing;
+        capability = await this.reprobe();
       }
+      const installed = this.engines.find((entry) => entry.engine === engine);
+      if (!installed?.version || !capability.engines.includes(engine)) {
+        throw new OpFailure("cli_missing", "未检测到可用版本，请刷新后重试");
+      }
+      this.scheduleRefresh();
+      return { harness: this.harnessStatus(engine, { available: true, version: installed.version }), capability };
+    } catch (error) {
+      if (error instanceof OpFailure) throw error;
+      if (timeout.aborted) throw new OpFailure("unknown", "安装超时，请刷新后重试");
+      if (signal.aborted) throw new OpFailure("unknown", "安装已中断");
+      throw new OpFailure("unknown", error instanceof HarnessInstallError ? error.message : "无法运行安装程序，请检查设备环境");
+    } finally {
+      this.installingHarness = undefined;
     }
-    const harnesses: CliHarnessStatus[] = await Promise.all(
-      CLI_ENGINES.map(async (engine) => {
-        const probed = await this.probeCli(engine).catch(() => ({ available: false, version: null }));
-        const version = probed.version ? normalizeHarnessVersion(probed.version) : undefined;
-        return {
-          engine,
-          installed: probed.available,
-          ...(version ? { version } : {}),
-          canUpgrade: engine === "codex" || engine === "claude" || engine === "agy",
-          running: Math.min(runningByEngine.get(engine) ?? 0, MAX_SESSIONS),
-        };
-      }),
-    );
-    return { harnesses };
   }
 
   private async opHarnessUpgrade(engine: CliEngine, deadline: number): Promise<CliHarnessUpgradeResult> {
     if (engine !== "codex" && engine !== "claude" && engine !== "agy") {
       throw new OpFailure("invalid", "该工具暂不支持在线升级，请手动更新");
     }
-    if (this.upgradingHarnesses.has(engine)) {
-      throw new OpFailure("busy", "该工具正在升级中");
+    if (this.installingHarness || this.upgradingHarnesses.has(engine)) {
+      throw new OpFailure("busy", "设备正在安装或升级工具");
     }
-    const file = await this.findCli(engine);
-    if (!file) throw new OpFailure("cli_missing", "未检测到该工具");
     this.upgradingHarnesses.add(engine);
     try {
+      const file = await this.findCli(engine);
+      if (!file) throw new OpFailure("cli_missing", "未检测到该工具");
       const before = await this.probeCli(engine).catch(() => ({ available: true, version: null }));
       const previousVersion = before.version ? normalizeHarnessVersion(before.version) : undefined;
-      const baseEnv: NodeJS.ProcessEnv = { ...(this.options.env ?? process.env) };
-      const proxyEnv = this.teamConfig.networkProxy === "off"
-        ? {}
-        : await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, baseEnv).catch(() => ({}));
-      const env: NodeJS.ProcessEnv = { ...baseEnv, ...proxyEnv };
+      const env = await this.harnessEnv();
       const timeoutMs = Math.max(10_000, Math.min(CLI_OP_TIMEOUT_MS.harness_upgrade - 5000, deadline - Date.now() - 2000));
       const run = await runCliUpdate(file, env, timeoutMs);
       if (!run.ok) {
@@ -1802,6 +1854,7 @@ export class CliAgentBridge {
 
   /** The socket dropped. Streams and watches die with it (Core re-opens what it needs); scanning and herdr-core carry on. */
   unlink(): void {
+    this.installingHarness?.abort();
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = null;
@@ -1901,6 +1954,7 @@ export class CliAgentBridge {
     if (this.detached) return;
     this.detached = true;
     this.detachAbort.abort();
+    this.installingHarness?.abort();
     this.link_ = null;
     this.revokeNativeOpen?.();
     this.revokeNativeOpen = undefined;
@@ -4075,6 +4129,8 @@ export class CliAgentBridge {
         return { capability: await this.reprobe() };
       case "harness_status":
         return this.opHarnessStatus((args as CliOpArgs["harness_status"]).refresh === true);
+      case "harness_install":
+        return this.opHarnessInstall((args as CliOpArgs["harness_install"]).engine, budget);
       case "harness_upgrade":
         return this.opHarnessUpgrade((args as CliOpArgs["harness_upgrade"]).engine, Date.now() + budget);
       case "account_upsert": {
