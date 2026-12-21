@@ -11,13 +11,13 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantClasses: Record<ButtonVariant, string> = {
   primary:
-    "bg-[var(--brand)] text-white border border-transparent shadow-[0_1px_2px_rgba(30,64,175,0.22),inset_0_1px_0_rgba(255,255,255,0.22)] hover:bg-[var(--brand-hover)] active:translate-y-px",
+    "bg-[var(--brand)] text-[var(--on-solid)] border border-transparent shadow-[0_1px_2px_rgba(30,64,175,0.22),inset_0_1px_0_rgba(255,255,255,0.22)] hover:bg-[var(--brand-hover)] active:translate-y-px",
   secondary:
     "bg-[var(--card)] text-[var(--foreground)] border border-[var(--border-strong)] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[var(--secondary)] hover:border-[var(--border-hover)]",
   ghost:
     "bg-transparent text-[var(--secondary-foreground)] border border-transparent hover:bg-[var(--wash)] hover:text-[var(--foreground)]",
   danger:
-    "bg-[var(--destructive)] text-white border border-transparent shadow-[0_1px_2px_rgba(185,28,28,0.2)] hover:brightness-95 active:translate-y-px",
+    "bg-[var(--destructive)] text-[var(--destructive-foreground)] border border-transparent shadow-[0_1px_2px_rgba(185,28,28,0.2)] hover:brightness-95 active:translate-y-px",
   icon:
     "bg-transparent text-[var(--muted-foreground)] border border-transparent hover:bg-[var(--wash)] hover:text-[var(--foreground)] rounded-full p-0",
 };

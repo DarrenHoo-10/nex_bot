@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DaemonError } from "./codex-daemon.ts";
-import { cliVersion } from "./launch.ts";
+import { cliVersion, codexQueueHelp } from "./launch.ts";
 import { CODEX_QUEUE_HELP, enqueueCodexText } from "./codex-native-queue.ts";
 
 const exec = promisify(execFile);
@@ -101,19 +101,10 @@ async function installedDesktopCodex(options: DesktopQueueOptions): Promise<stri
 
 async function probeDesktopCodex(file: string, options: DesktopQueueOptions): Promise<{ version: string; queueSupported: boolean } | null> {
   await access(file);
-  const [rawVersion, help] = await Promise.all([
-    cliVersion(file, options),
-    exec(file, ["queue", "--help"], {
-      env: options.env ?? process.env,
-      timeout: 3_000,
-      windowsHide: true,
-      maxBuffer: 64 * 1024,
-      shell: false,
-    }).then((result) => result.stdout).catch(() => ""),
-  ]);
+  const [rawVersion, help] = await Promise.all([cliVersion(file, options), codexQueueHelp(file, options)]);
   const version = VERSION.exec(rawVersion ?? "")?.[1];
   if (!version) return null;
-  return { version, queueSupported: CODEX_QUEUE_HELP.test(help) };
+  return { version, queueSupported: CODEX_QUEUE_HELP.test(help ?? "") };
 }
 
 /** Codex Desktop consumes its own message queue. Only dispatch through a

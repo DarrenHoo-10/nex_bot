@@ -288,6 +288,7 @@ export class CliAgentRoutes {
         case "/api/cli-agents/accounts/default": return await this.setDefaultAccount(request, data);
         case "/api/cli-agents/accounts/probe": return await this.probeAccounts(request, data);
         case "/api/cli-agents/harnesses/status": return await this.harnessStatus(request, data);
+        case "/api/cli-agents/harnesses/install": return await this.installHarness(request, data);
         case "/api/cli-agents/harnesses/upgrade": return await this.upgradeHarness(request, data);
         case "/api/cli-agents/auth/start": return await this.authStart(request, data);
         case "/api/cli-agents/auth/submit": return await this.authSubmit(request, data);
@@ -1089,6 +1090,21 @@ export class CliAgentRoutes {
     return { status: 200, body: result };
   }
 
+  private async installHarness(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const { deviceId, engine } = data;
+    if (!isCliDeviceId(deviceId) || !isCliEngine(engine) || engine === "zcode") return cliErrorResult("invalid");
+    const audit = { sessionId: request.sessionId, engine };
+    this.store.audit("cli.harness_install", "device", deviceId, audit);
+    try {
+      const harness = await this.hub.installHarness(request.sessionId, deviceId, engine);
+      this.store.audit("cli.harness_install_result", "device", deviceId, { ...audit, ok: true, version: harness.version });
+      return { status: 200, body: harness };
+    } catch (error) {
+      this.store.audit("cli.harness_install_result", "device", deviceId, { ...audit, ok: false, code: error instanceof CliOpError ? error.code : "unknown" });
+      throw error;
+    }
+  }
+
   private async upgradeHarness(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
     const deviceId = data.deviceId;
     const engine = data.engine;
@@ -1769,6 +1785,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/accounts/default",
   "/api/cli-agents/accounts/probe",
   "/api/cli-agents/harnesses/status",
+  "/api/cli-agents/harnesses/install",
   "/api/cli-agents/harnesses/upgrade",
   "/api/cli-agents/auth/start",
   "/api/cli-agents/auth/submit",

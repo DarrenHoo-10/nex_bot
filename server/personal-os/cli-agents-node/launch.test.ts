@@ -317,8 +317,9 @@ describe("resolveCli", () => {
     // A PATH hit still wins over the fallback folders.
     const first = touch(path.join(listed, "claude"), "#!/bin/sh\n");
     await expect(resolveCli("claude", { platform: "darwin", env, cache: false })).resolves.toBe(first);
-    // Other platforms never look there.
-    await expect(resolveCli("claude", { platform: "linux", env: { PATH: "/usr/bin", HOME: home }, cache: false })).resolves.toBeNull();
+    // Linux services also miss ~/.local/bin until a new login.
+    await expect(resolveCli("claude", { platform: "linux", env: { PATH: "/usr/bin", HOME: home }, cache: false })).resolves.toBe(local);
+    await expect(resolveCli("claude", { platform: "linux", env })).resolves.toBe(first);
   });
 
   it("caches per PATH until cleared", async () => {
