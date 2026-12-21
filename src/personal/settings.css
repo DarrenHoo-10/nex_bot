@@ -36,7 +36,7 @@
 .rk-workspace .preferences-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
 .rk-workspace .preferences-actions button, .rk-workspace .preferences-page .ds-account-actions button, .rk-workspace .preferences-page .ds-session-item button { min-height: 36px; padding: 8px 13px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); white-space: nowrap; }
 .rk-workspace .preferences-actions button:hover, .rk-workspace .preferences-page .ds-account-actions button:hover, .rk-workspace .preferences-page .ds-session-item button:hover { background: var(--secondary); }
-.rk-workspace .preferences-actions button.primary { background: #3569e8; border-color: #3569e8; color: white; }
+.rk-workspace .preferences-actions button.primary { background: var(--brand); border-color: var(--brand); color: var(--on-solid); }
 .rk-workspace .preferences-actions button.primary:hover { background: #2858cd; }
 .rk-workspace .preferences-page button:disabled, .rk-workspace .preferences-page fieldset:disabled { opacity: .55; cursor: wait; }
 .preferences-saved { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted-foreground); }
@@ -68,7 +68,7 @@
 .preferences-toggle strong { display: block; font-size: 13px; font-weight: 500; }
 .preferences-toggle small { display: block; margin-top: 6px; color: var(--muted-foreground); font-size: 11px; line-height: 1.7; }
 .rk-workspace .preferences-toggle input { appearance: none; width: 38px; height: 22px; flex: 0 0 38px; padding: 0; margin: 0; border: 0; border-radius: 20px; background: #82858d; position: relative; cursor: pointer; transition: background .15s; }
-.preferences-toggle input::after { content: ''; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: white; border-radius: 50%; transition: transform .15s; }
+.preferences-toggle input::after { content: ''; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: var(--on-solid); border-radius: 50%; transition: transform .15s; }
 .rk-workspace .preferences-toggle input:checked { background: #3569e8; }
 .preferences-toggle input:checked::after { transform: translateX(16px); }
 .rk-workspace .preferences-notice, .rk-workspace .preferences-status.is-warning { background: color-mix(in srgb, #dca842 12%, transparent); color: light-dark(#835a0e, #e7bf74); }
@@ -80,7 +80,7 @@
 .rk-workspace .preferences-page .page-intro h1, .rk-workspace .preferences-page .ds-page-hero h1 { margin: 0 0 8px; font-size: 21px; letter-spacing: -.4px; line-height: 1.4; }
 .preferences-page .page-intro .eyebrow, .preferences-page .ds-page-eyebrow { display: none; }
 .rk-workspace .preferences-page .page-intro p, .rk-workspace .preferences-page .ds-page-hero p { font-size: 13px; line-height: 1.7; color: var(--muted-foreground); }
-.rk-workspace .preferences-page button.primary { background: #3569e8; border-color: #3569e8; color: white; }
+.rk-workspace .preferences-page button.primary { background: var(--brand); border-color: var(--brand); color: var(--on-solid); }
 .rk-workspace .preferences-page .connector-layout { grid-template-columns: 190px minmax(0, 1fr); }
 .rk-workspace .preferences-page .connector-detail { padding: 20px; }
 .rk-workspace .preferences-page .connector-empty { min-height: 280px; }
@@ -135,7 +135,7 @@
 .preferences-panel-general .pref-row-todo .todo-preference { margin: 0; }
 .preferences-panel-general .pref-row-todo .todo-preference label { display: inline-flex; flex-direction: row-reverse; align-items: center; gap: 12px; font-size: 12.5px; color: var(--muted-foreground); cursor: pointer; }
 .preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"] { appearance: none; width: 38px; height: 22px; flex: 0 0 38px; margin: 0; padding: 0; border: 0; border-radius: 999px; background: var(--switch-track, #82858d); position: relative; cursor: pointer; transition: background-color 0.15s ease; }
-.preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"]::after { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.28); transition: transform 0.15s ease; }
+.preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"]::after { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--on-solid); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.28); transition: transform 0.15s ease; }
 .preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"]:checked { background: var(--brand, #3569e8); }
 .preferences-panel-general .pref-row-todo .todo-preference input[type="checkbox"]:checked::after { transform: translateX(16px); }
 @media (max-width: 540px) {

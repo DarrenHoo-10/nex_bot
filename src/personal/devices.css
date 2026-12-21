@@ -700,7 +700,7 @@
 .nb-devices-page .nb-dev-rename-act.is-primary {
   border-color: var(--brand);
   background: var(--brand);
-  color: var(--brand-foreground, #fff);
+  color: var(--on-solid);
 }
 
 .nb-devices-page .nb-dev-rename-act:disabled {
