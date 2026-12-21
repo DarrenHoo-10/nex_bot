@@ -67,10 +67,10 @@ export function InspectorTodos({ owner, today, revise, ...nav }: TodoNavigation 
     </TodoLine>)}
   </section>;
 }
-export function DailyPanelToggle({ enabled, refresh }: { enabled: boolean; refresh(): Promise<void> }) {
+export function DailyPanelToggle({ enabled, refresh, asSwitch = false }: { enabled: boolean; refresh(): Promise<void>; asSwitch?: boolean }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  return <div className="todo-preference"><label><input type="checkbox" checked={enabled} disabled={pending} onChange={async event => {
+  return <div className="todo-preference"><label><input type="checkbox" role={asSwitch ? "switch" : undefined} aria-checked={asSwitch ? enabled : undefined} checked={enabled} disabled={pending} onChange={async event => {
     setPending(true);
     setError("");
     try {

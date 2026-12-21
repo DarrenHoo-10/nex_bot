@@ -91,22 +91,29 @@ body.login-host:not(.ready) { visibility: hidden; }
   }
   body.login-host .login-screen .login-error { color: #f87171; }
 }
-.account-logout-modal { box-sizing: border-box; width: min(400px, calc(100vw - 40px)); padding: 26px; border: 1px solid rgba(24, 52, 108, 0.12); border-radius: 22px; background: #fff; color: #151e2e; box-shadow: 0 20px 64px rgba(20, 42, 86, 0.18); }
-.account-logout-modal::backdrop { background: rgba(15, 23, 42, 0.38); backdrop-filter: blur(4px); }
-.account-logout-modal .logout-symbol { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: rgba(53, 105, 232, 0.10); color: #3569e8; margin-bottom: 18px; }
+.account-logout-modal { box-sizing: border-box; width: min(400px, calc(100vw - 40px)); padding: 26px; border: 1px solid var(--border-strong, rgba(24, 52, 108, 0.12)); border-radius: 22px; background: var(--card, #fff); color: var(--foreground, #151e2e); box-shadow: var(--shadow-float, 0 20px 64px rgba(20, 42, 86, 0.18)); }
+.account-logout-modal::backdrop { background: var(--overlay, rgba(15, 23, 42, 0.38)); backdrop-filter: blur(4px); }
+.account-logout-modal .logout-symbol { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: var(--brand-soft, rgba(53, 105, 232, 0.10)); color: var(--brand-ink, #3569e8); margin-bottom: 18px; }
+.account-logout-modal .logout-symbol.is-danger { background: color-mix(in srgb, var(--destructive, #dc2626) 12%, transparent); color: var(--destructive, #dc2626); }
 .account-logout-modal h2 { margin: 0 0 8px; font-size: 19px; line-height: 1.4; font-weight: 650; }
-.account-logout-modal p { margin: 0; color: #627189; font-size: 13px; line-height: 1.7; }
+.account-logout-modal p { margin: 0; color: var(--muted-foreground, #627189); font-size: 13px; line-height: 1.7; }
 .account-logout-modal .logout-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
-.account-logout-modal button { padding: 9px 16px; font: inherit; font-size: 13px; font-weight: 550; border: 1px solid rgba(24, 52, 108, 0.15); border-radius: 12px; background: transparent; color: inherit; cursor: pointer; }
-.account-logout-modal button.primary { background: #3569e8; border-color: transparent; color: white; }
-.account-logout-modal button.primary:hover:not(:disabled) { background: #2656d1; }
-.account-logout-modal button:focus-visible { outline: 2px solid #3569e8; outline-offset: 2px; }
+.account-logout-modal button { padding: 9px 16px; font: inherit; font-size: 13px; font-weight: 550; border: 1px solid var(--border-strong, rgba(24, 52, 108, 0.15)); border-radius: 12px; background: transparent; color: inherit; cursor: pointer; }
+.account-logout-modal button.primary { background: var(--primary, #3569e8); border-color: transparent; color: var(--primary-foreground, #fff); }
+.account-logout-modal button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--primary, #3569e8) 88%, var(--background, #000)); }
+.account-logout-modal button.danger { background: var(--destructive, #dc2626); border-color: transparent; color: var(--destructive-foreground, #fff); }
+.account-logout-modal button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--destructive, #dc2626) 88%, #000); }
+.account-logout-modal button:focus-visible { outline: 2px solid var(--ring, #3569e8); outline-offset: 2px; }
 .account-logout-modal button:disabled { opacity: .5; cursor: not-allowed; }
-.account-logout-modal[data-dark="1"] { background: #172234; color: #ebf1fa; border-color: rgba(176, 206, 255, 0.14); }
-.account-logout-modal[data-dark="1"] .logout-symbol { background: rgba(85, 134, 255, 0.16); color: #8fb6ff; }
-.account-logout-modal[data-dark="1"] button:not(.primary) { border-color: rgba(176, 206, 255, 0.18); }
-.account-logout-modal[data-dark="1"] button.primary { background: #5586ff; }
-.account-logout-modal[data-dark="1"] p { color: #8a9bb5; }
+.account-logout-modal[data-dark="1"] { background: var(--card, #172234); color: var(--foreground, #ebf1fa); border-color: var(--border-strong, rgba(176, 206, 255, 0.14)); }
+.account-logout-modal[data-dark="1"] .logout-symbol { background: var(--brand-soft, rgba(85, 134, 255, 0.16)); color: var(--brand-ink, #8fb6ff); }
+.account-logout-modal[data-dark="1"] .logout-symbol.is-danger { background: color-mix(in srgb, var(--destructive, #ef4444) 16%, transparent); color: var(--destructive, #fca5a5); }
+.account-logout-modal[data-dark="1"] button:not(.primary):not(.danger) { border-color: var(--border-strong, rgba(176, 206, 255, 0.18)); }
+.account-logout-modal[data-dark="1"] button.primary { background: var(--primary, #5586ff); color: var(--primary-foreground, #fff); }
+.account-logout-modal[data-dark="1"] button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--primary, #5586ff) 88%, var(--background, #000)); }
+.account-logout-modal[data-dark="1"] button.danger { background: var(--destructive, #ef4444); color: var(--destructive-foreground, #fff); }
+.account-logout-modal[data-dark="1"] button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--destructive, #ef4444) 88%, #000); }
+.account-logout-modal[data-dark="1"] p { color: var(--muted-foreground, #8a9bb5); }
 @media (max-width: 480px) { .login-screen { padding: 20px; } .login-screen .login-card { padding: 28px 24px; border-radius: 20px; } }
 @media (prefers-reduced-motion: reduce) { .login-screen button { transition: none; } .login-screen .spin { animation: none; } }
 

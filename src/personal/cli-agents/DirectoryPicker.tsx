@@ -176,6 +176,7 @@ export function DirectoryPicker({ devices, deviceId, onDevice, value, onChange, 
 
       {devices.length > 1 ? <div className="na-dir-devices" role="radiogroup" aria-label="电脑">
         {devices.map((entry) => <button key={entry.id} type="button" role="radio" aria-checked={entry.id === deviceId}
+          data-offline={!entry.online ? "true" : undefined}
           onClick={() => { onDevice(entry.id); go(""); }}><Monitor size={13}/><span>{entry.name}</span>{entry.online ? null : <small>离线</small>}</button>)}
       </div> : !compact && device ? <div className="na-dir-device"><Monitor size={13}/><span>{device.name}</span></div> : null}
 
