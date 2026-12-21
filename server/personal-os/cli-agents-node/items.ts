@@ -767,9 +767,12 @@ function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
   const kind = asStr(payload.type);
   switch (kind) {
     case "task_started":
+    case "turn_started":
     case "task_complete":
+    case "turn_complete":
     case "turn_aborted": {
-      const phase = kind === "task_started" ? "started" : kind === "task_complete" ? "ended" : "aborted";
+      const phase = kind === "task_started" || kind === "turn_started" ? "started"
+        : kind === "task_complete" || kind === "turn_complete" ? "ended" : "aborted";
       const turnId = nonEmpty(payload.turn_id);
       return { items: [{ kind: "turn", id: clipId(turnId ? `${turnId}:${phase}` : fallbackId(ctx)), ts, phase }] };
     }

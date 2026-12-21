@@ -505,9 +505,11 @@ describe("codex: response_item fallback", () => {
 });
 
 describe("codex: turns, compaction, rows, unknown", () => {
-  it("maps task_started, task_complete and turn_aborted to turn items", () => {
+  it("maps task_started, turn_started, task_complete, turn_complete and turn_aborted to turn items", () => {
     expect(codex(line("event_msg", { type: "task_started", turn_id: "t1" })).items).toEqual([{ kind: "turn", id: "t1:started", ts: MS, phase: "started" }]);
+    expect(codex(line("event_msg", { type: "turn_started", turn_id: "t1b" })).items).toEqual([{ kind: "turn", id: "t1b:started", ts: MS, phase: "started" }]);
     expect(codex(line("event_msg", { type: "task_complete", turn_id: "t1" })).items).toEqual([{ kind: "turn", id: "t1:ended", ts: MS, phase: "ended" }]);
+    expect(codex(line("event_msg", { type: "turn_complete", turn_id: "t1b" })).items).toEqual([{ kind: "turn", id: "t1b:ended", ts: MS, phase: "ended" }]);
     expect(codex(line("event_msg", { type: "turn_aborted", turn_id: "t2", reason: "interrupted" })).items).toEqual([{ kind: "turn", id: "t2:aborted", ts: MS, phase: "aborted" }]);
     expect(codex(line("event_msg", { type: "task_started" })).items[0].id).toBe("seg:42");
   });
