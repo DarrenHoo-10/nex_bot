@@ -2,7 +2,7 @@
 //
 // Pure planning plus a little disk access: find the CLI like a shell would,
 // ask it for its version, and build the argv/env/labels handed to
-// `terminal.run`. Nothing here runs the CLI except the 5 s `--version` probe.
+// `terminal.run`. Only bounded version and help probes run the CLI here.
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access, stat } from "node:fs/promises";
@@ -193,6 +193,10 @@ export async function codexHasNoDaemonFlag(file: string, options: PlatformOption
   return /(?:^|\s)--no-daemon(?:\s|$)/.test(help ?? "");
 }
 
+export function codexQueueHelp(file: string, options: PlatformOptions): Promise<string | null> {
+  return cliOutput(file, ["queue", "--help"], { ...options, timeoutMs: 3_000 });
+}
+
 function cliOutput(file: string, cliArgs: string[], options: PlatformOptions & { timeoutMs?: number }): Promise<string | null> {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
@@ -207,20 +211,15 @@ function cliOutput(file: string, cliArgs: string[], options: PlatformOptions & {
     args = ["/d", "/s", "/c", `""${file}" ${cliArgs.join(" ")}"`];
     verbatim = true;
   }
+  // WindowsApps may allow access() but throw EPERM before execFile can invoke its callback.
   return new Promise<string | null>((resolve) => {
     execFile(
       command,
       args,
-      { timeout, windowsHide: true, windowsVerbatimArguments: verbatim, env, maxBuffer: 64 * 1024, encoding: "utf8" },
-      (error, stdout) => {
-        if (error) {
-          resolve(null);
-          return;
-        }
-        resolve(String(stdout));
-      },
+      { timeout, windowsHide: true, windowsVerbatimArguments: verbatim, shell: false, env, maxBuffer: 64 * 1024, encoding: "utf8" },
+      (error, stdout) => resolve(error ? null : String(stdout)),
     );
-  });
+  }).catch(() => null);
 }
 
 // ---------------------------------------------------------------------------
