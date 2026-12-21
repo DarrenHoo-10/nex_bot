@@ -22,6 +22,20 @@ const CLAUDE_THEME = [
   "Press Enter to continue…",
 ].join("\n");
 
+const CLAUDE_THEME_UNNUMBERED = [
+  "Welcome to Claude Code",
+  "Choose the text style that looks best with your terminal:",
+  "To change this later, run /theme",
+  "❯ ✔ Auto (match terminal)",
+  "  Dark mode",
+  "  Light mode",
+  "  Dark mode (colorblind-friendly)",
+  "  Light mode (colorblind-friendly)",
+  "  Dark mode (ANSI colors only)",
+  "  Light mode (ANSI colors only)",
+  "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting",
+].join("\n");
+
 const CLAUDE_READ = [
   "● I'll read the file.",
   RULE,
@@ -114,6 +128,22 @@ describe("parsePromptScreen", () => {
     expect(prompt.options[0]!.keys).toEqual(["enter"]);
     expect(prompt.options[1]!.keys).toEqual(["down", "enter"]);
     expect(promptQuestionCard(prompt, "claude").questions[0]?.options.map((option) => option.label)).toEqual(prompt.options.map((option) => option.label));
+  });
+
+  it("recognizes Claude 2.1.353's unnumbered theme picker and extended footer", () => {
+    const prompt = parsePromptScreen(CLAUDE_THEME_UNNUMBERED)!;
+    expect(prompt).toMatchObject({ mode: "choice", question: "Choose the text style that looks best with your terminal:" });
+    expect(prompt.options.map((option) => option.label)).toEqual([
+      "Auto (match terminal)",
+      "Dark mode",
+      "Light mode",
+      "Dark mode (colorblind-friendly)",
+      "Light mode (colorblind-friendly)",
+      "Dark mode (ANSI colors only)",
+      "Light mode (ANSI colors only)",
+    ]);
+    expect(prompt.options[0]!.keys).toEqual(["enter"]);
+    expect(prompt.options[1]!.keys).toEqual(["down", "enter"]);
   });
 
   it("reads Claude's Read dialog: the call, its argument and the session option", () => {

@@ -68,8 +68,9 @@ const UNNUMBERED_OPTION_RE = /^\s*(?:([❯›>▶►→])\s+)?(.+?)\s*$/u;
 const STARTUP_WARNING_RE = /\b(?:bypass permissions|trust this folder|accessing workspace|quick safety check|warning:)\b|信任此文件夹|跳过权限/iu;
 const STARTUP_OPTION_RE = /\b(?:trust this folder|i accept|no,\s*exit|no,\s*quit|yes,\s*continue)\b|信任|退出/iu;
 const CLAUDE_THEME_HEADING_RE = /^choose the text style\b.*$/iu;
-const CLAUDE_THEME_FOOTER_RE = /(?:press\s+)?enter\s+to\s+continue(?:\s*[.…])?$/iu;
+const CLAUDE_THEME_FOOTER_RE = /(?:press\s+)?enter\s+to\s+continue\b/iu;
 const CLAUDE_THEME_OPTION_RE = /(?:auto\s*\(match terminal\)|\b(?:dark|light)\s+mode\b|colorblind|ansi colors)/iu;
+const CLAUDE_THEME_UNNUMBERED_OPTION_RE = /^\s*(?:[❯›>▶►→]\s*)?(?:[✓✔]\s*)?(.+?)\s*$/u;
 const TRUST_DIALOG_RE = /\b(?:trust|信任)\b.*(?:directory|folder|workspace|contents|files|目录|文件夹)|(?:directory|folder|workspace|目录|文件夹).*\b(?:trust|信任)\b/iu;
 const TRUST_OPTION_RE = /trust this folder|without trusting|信任/iu;
 const SETTING_CONFIRM_QUESTION_RE = /^(?:change effort level|switch model)\?$/iu;
@@ -110,14 +111,24 @@ function parseClaudeThemeScreen(lines: string[]): ScreenPrompt | null {
   if (footerIndex < 0) return null;
 
   const found: Array<{ number: string; label: string; selected: boolean }> = [];
+  let numbered = false;
   for (let index = headingIndex + 1; index < footerIndex; index += 1) {
     const match = OPTION_RE.exec(lines[index]!);
-    if (!match || !CLAUDE_THEME_OPTION_RE.test(match[2]!)) continue;
-    found.push({ number: match[1]!, label: match[2]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[index]!) });
+    if (match && CLAUDE_THEME_OPTION_RE.test(match[2]!)) {
+      numbered = true;
+      found.push({ number: match[1]!, label: match[2]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[index]!) });
+      continue;
+    }
+    const unnumbered = CLAUDE_THEME_UNNUMBERED_OPTION_RE.exec(lines[index]!);
+    if (unnumbered && CLAUDE_THEME_OPTION_RE.test(unnumbered[1]!)) {
+      found.push({ number: String(found.length + 1), label: unnumbered[1]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[index]!) });
+    }
   }
   if (found.length < 2 || found[0]!.number !== "1") return null;
-  for (let index = 0; index < found.length; index += 1) {
-    if (Number(found[index]!.number) !== index + 1) return null;
+  if (numbered) {
+    for (let index = 0; index < found.length; index += 1) {
+      if (Number(found[index]!.number) !== index + 1) return null;
+    }
   }
 
   const selected = found.findIndex((entry) => entry.selected);
