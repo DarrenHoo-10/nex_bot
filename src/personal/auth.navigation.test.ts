@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
 const fixture = vi.hoisted(() => ({
   api: vi.fn(),
@@ -26,6 +26,7 @@ import { AccountControls, LoginGate, useAccount } from "./auth";
 import { UserAvatarProvider } from "./components/UserAvatar";
 
 let root: Root, host: HTMLDivElement;
+beforeAll(async () => { await import("./HomePage"); });
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
@@ -40,6 +41,21 @@ const render = () => act(async () => root.render(createElement(LoginGate, { chil
 async function navigate(hash: string) {
   await act(async () => { history.pushState(null, "", hash); window.dispatchEvent(new HashChangeEvent("hashchange")); });
 }
+
+it("consumes the startup status once and verifies the session again on expiry", async () => {
+  const initialStatus = Promise.resolve({ authenticated: true, initialized: true, coreId: "core", sessionId: "one", canInitialize: false });
+  await act(async () => root.render(createElement(LoginGate, { initialStatus, children: "workspace" })));
+  expect(host.textContent).toContain("workspace");
+  expect(fixture.api).not.toHaveBeenCalled();
+  await act(async () => window.dispatchEvent(new Event("nex-session-expired")));
+  expect(fixture.api.mock.calls.map(([route]) => route)).toEqual(["auth/status"]);
+});
+
+it("falls back to a fresh status when the startup check failed", async () => {
+  await act(async () => root.render(createElement(LoginGate, { initialStatus: Promise.resolve(undefined), children: "workspace" })));
+  expect(host.textContent).toContain("workspace");
+  expect(fixture.api.mock.calls.map(([route]) => route)).toEqual(["auth/status"]);
+});
 
 it("opens the account picker directly from the settings portrait without a second action", async () => {
   const edit = vi.fn();

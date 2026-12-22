@@ -5,14 +5,13 @@ import {
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
-import { privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
+import { registerUrl, privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
 import { DownloadCompanions, HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
 import { NexBotWordmark } from "./components/NexBotWordmark";
 import assistantDemo from "./assets/home-assistant-demo.svg";
 import agentDemo from "./assets/home-agent-demo.svg";
 
 const repo = "https://github.com/DarrenHoo-10/nex_bot";
-export const registerUrl = "https://user.nexorai.com.cn/register/nexbot";
 const links = { releases: `${repo}/releases` };
 
 interface ClientDownload { name?: string; url: string; size?: number; version: string; publishedAt: string; tag?: string; notarized?: boolean; testFlightUrl?: string; appStoreUrl?: string }

@@ -4,15 +4,16 @@ import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { LogOut, UserX } from "lucide-react";
 import { NicknameField } from "./components/NicknameField";
 import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
-import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, desktop, getSessionAuthVersion, isSessionVersionNewer, resetSessionAuthVersion, updateSessionAuthVersion, type SessionAuthVersion } from "./api";
 import { clearLocalCache, purgeLocalCache } from "./local-content-cache";
-import { HomePage } from "./HomePage";
 import { LoginMethods, SignupLink, type LoginSession } from "./LoginMethods";
 import { privacyPolicyUrl } from "./privacy-url";
 export type { LoginSession } from "./LoginMethods";
 
-interface IdentityStatus {
+const HomePage = lazy(() => import("./HomePage").then(module => ({ default: module.HomePage })));
+
+export interface IdentityStatus {
   authenticated: boolean; initialized: boolean; canInitialize: boolean; coreId: string;
   sessionId?: string; expiresAt?: number;
   account?: {
@@ -102,7 +103,8 @@ export function AccountControls() {
 
 function isHomeRoute() { return !desktop && ["#home", "#top", "#features", "#platforms", "#start", "#login"].includes(window.location.hash); }
 
-export function LoginGate({ children }: { children: ReactNode }) {
+export function LoginGate({ children, initialStatus }: { children: ReactNode; initialStatus?: Promise<IdentityStatus | undefined> }) {
+  const startup = useRef(initialStatus);
   const [home, setHome] = useState(isHomeRoute);
   useEffect(() => {
     const navigate = () => setHome(isHomeRoute());
@@ -129,9 +131,13 @@ export function LoginGate({ children }: { children: ReactNode }) {
     checkingDenial.current = denied;
     setVerifying(denied);
     try {
+      const first = startup.current;
+      startup.current = undefined;
+      const early = first && !denied ? await first : undefined;
+      if (current !== generation.current || loggingOut.current) return;
       const result = denied
         ? await api<IdentityStatus>("auth/status", undefined, AbortSignal.timeout(8_000))
-        : await api<IdentityStatus>("auth/status");
+        : early && (early.expiresAt === undefined || early.expiresAt > Date.now()) ? early : await api<IdentityStatus>("auth/status");
       if (current !== generation.current || loggingOut.current) return;
       if (!result.authenticated && desktop?.checkSessionAuth) {
         // Consult Daemon authority BEFORE ever clearing login on HTTP 200 `{ authenticated: false }` (S2.09 / R05).
@@ -479,10 +485,11 @@ export function LoginGate({ children }: { children: ReactNode }) {
     {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
     <div inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
     {!home && verifying && failedChecks > 0 && <main className="boot"><p role="alert">{error}</p><button onClick={() => void refresh()}>重新检查</button></main>}
-    {home && <HomePage signedIn/>}
+    {home && <Suspense fallback={null}><HomePage signedIn/></Suspense>}
     {!verifying && confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
   </Account.Provider>;
-  if (loading && !status) return <main className={desktop ? "boot" : "home-splash"} aria-busy="true"><LaunchMascot/></main>;
+  const splash = <main className={desktop ? "boot" : "home-splash"} aria-busy="true"><LaunchMascot/></main>;
+  if (loading && !status) return splash;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
   const privacyLink = <div className="login-privacy"><a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer" onClick={(event) => {
     if (desktop?.openExternal) {
@@ -492,6 +499,6 @@ export function LoginGate({ children }: { children: ReactNode }) {
   }}>隐私政策</a></div>;
   const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink setError={setError}/></> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink setError={setError}/></> : <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish}/>}{privacyLink}</section>;
   // Browsers get the public homepage; desktop and Android shells keep the bare login screen.
-  if (!desktop) return <HomePage login={card}/>;
+  if (!desktop) return <Suspense fallback={splash}><HomePage login={card}/></Suspense>;
   return <main className="login-screen">{card}</main>;
 }

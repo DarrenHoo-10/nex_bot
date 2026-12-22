@@ -255,12 +255,25 @@ export function installAndroidBridge() {
     }
   });
   let sequence = 0;
-  function call(invoke: (id: string) => void): Promise<Reply> {
+  function call(invoke: (id: string) => void, signal?: AbortSignal | null): Promise<Reply> {
     const id = String(++sequence);
-    return new Promise((resolve, reject) => {
+    const abort = () => {
+      const entry = pending.get(id);
+      if (!entry) return;
+      pending.delete(id);
+      if (!entry.sent) {
+        const index = queued.findIndex(item => item.pendingId === id);
+        if (index >= 0) queued.splice(index, 1);
+      }
+      entry.reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    const result = new Promise<Reply>((resolve, reject) => {
       pending.set(id, { resolve, reject, sent: false });
+      if (signal?.aborted) { abort(); return; }
+      signal?.addEventListener("abort", abort, { once: true });
       try { invoke(id); } catch (error) { pending.delete(id); reject(error); }
     });
+    return signal ? result.finally(() => signal.removeEventListener("abort", abort)) : result;
   }
   host.__nexReply = (id, reply) => {
     const request = pending.get(id); if (!request) return;
@@ -272,7 +285,9 @@ export function installAndroidBridge() {
     const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
     if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) throw new Error("不支持的请求地址");
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    let body = init?.body ?? (input instanceof Request && method !== "GET" ? await input.text() : "");
+    const read = method === "GET" || method === "HEAD";
+    const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+    let body = init?.body ?? (input instanceof Request && !read ? await input.text() : "");
     if (body instanceof Blob && method === "POST" && (url.pathname === "/api/cli-agents/images" || url.pathname === "/api/cli-agents/attach")) {
       const isMedia = url.pathname === "/api/cli-agents/images";
       const isImageOnly = isMedia && body.type.startsWith("image/");
@@ -282,7 +297,7 @@ export function installAndroidBridge() {
       body = toBase64(new Uint8Array(await body.arrayBuffer()));
     }
     if (body && typeof body !== "string") throw new Error("不支持的请求格式");
-    const reply = await call((id) => native.request(id, url.pathname + url.search, method, String(body ?? "")));
+    const reply = await call((id) => native.request(id, url.pathname + url.search, method, String(body ?? "")), read ? signal : undefined);
     if (reply.binary && reply.mime) return new Response(fromBase64(reply.binary), { status: reply.status ?? 200, headers: { "Content-Type": reply.mime } });
     return new Response(reply.body ?? "", { status: reply.status ?? 200, headers: { "Content-Type": "application/json" } });
   };

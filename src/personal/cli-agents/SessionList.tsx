@@ -1656,9 +1656,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
 }
 
 const SessionListBody = memo(SessionListImpl, (prev, next) => {
-  if (next.active) return false;
-  if (prev.syncWhileHidden || next.syncWhileHidden) return false;
-  return prev.pending === next.pending && prev.back === next.back;
+  if (!next.active && !prev.syncWhileHidden && !next.syncWhileHidden) {
+    return prev.pending === next.pending && prev.back === next.back;
+  }
+  const keys = Object.keys(next) as (keyof SessionListBodyProps)[];
+  return keys.length === Object.keys(prev).length && keys.every(key => Object.hasOwn(prev, key) && Object.is(prev[key], next[key]));
 });
 
 export function SessionList(props: SessionListProps) {

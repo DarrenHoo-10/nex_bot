@@ -13,6 +13,7 @@ import { parse } from "yaml";
 import { buildFeishuAvatars } from "./build-feishu-avatars.mjs";
 import { stagePersonalComputerRuntime } from "./build-personal-computer.mjs";
 import { themeBootPlugin } from "../shared/theme-boot.ts";
+import { workspacePreloadPlugin } from "../shared/ui-preload.ts";
 import { stagePdfRuntime } from "./stage-pdf-runtime.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const config = parse(readFileSync(path.join(root, "electron-builder.client.yml"), "utf8"));
@@ -77,7 +78,7 @@ const uiTask = headlessCore
   ? Promise.resolve()
   : (async () => {
       const { shell: htmlPreviewShell } = await import("./build-html-preview.mjs");
-      await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss(), themeBootPlugin()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
+      await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss(), themeBootPlugin(), workspacePreloadPlugin()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
       await buildFeishuAvatars(root, path.join(serverOutput, "ui"));
       const webVersion = config.extraMetadata.version;
       if (typeof webVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(webVersion)) throw new Error("Invalid NexBot release version");

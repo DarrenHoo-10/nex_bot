@@ -1,13 +1,16 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
-import { expireCallDetails, isCallRetention, sameDurableHistory, sameHistory, type HistoryWindow } from "./workspace-sync";
+import { useEventCallback } from "./use-event-callback";
+import { expireCallDetails, isCallRetention, reuseWorkspaceRows, sameDurableHistory, sameHistory, type HistoryWindow } from "./workspace-sync";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { ReminderReview } from "./KnowledgeReminders";
 import { AssistantActionDialog } from "./components/AssistantActions";
 import { MemoryUpdateDetail, type MemoryUpdateNotice } from "./components/MemoryUpdateDetail";
+import { useComposerAutosize } from "./cli-agents/composer-autosize";
 import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
-import { GroupWorkspace } from "./groups";
+import { DictationButton } from "./dictation/DictationButton";
+import "./groups.css";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
 import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent as ReactFocusEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
@@ -36,10 +39,9 @@ import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRig
 import { agentModeAvailable, api, desktop, getSessionAuthVersion, modelName, modelStatusBanner, openJob, reportSuspectedAuthFailure, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
-import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope } from "./local-content-cache";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope, scheduleWorkspaceSnapshot } from "./local-content-cache";
 import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "./idle-gate";
-import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsCategory } from "./panels";
-import { ProviderSettings } from "./ProviderSettings";
+import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, type SettingsCategory } from "./panel-controls";
 import { AvatarPicker, UserAvatarPicker } from "./components/AvatarPicker";
 import { UserAvatarProvider } from "./components/UserAvatar";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
@@ -56,8 +58,7 @@ import { StatsCacheContext, useStatsCache } from "./cli-agents/stats-cache";
 import { DailyTodoPanel } from "./todo/DailyTodoPanel";
 import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./todo/TodoSurfaces";
 import { OPEN_GENERAL_SETTINGS_EVENT, PixelCompanions } from "./components/PixelCompanions";
-import { TodoWorkspace } from "./todo/TodoWorkspace";
-import { MemoryLibrary } from "./MemoryLibrary";
+import "./todo/todo-attachments.css";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
 import { MePage } from "./components/MePage";
 import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
@@ -105,7 +106,6 @@ import { companionState, companionLabels, type CompanionState } from "./avatars/
 import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { OPEN_SECRETS_VAULT_EVENT, SecretCard } from "./components/SecretCards";
 import type { SecretCardView } from "../../shared/secrets";
-import { DictationButton } from "./dictation/DictationButton";
 import { ComposerControls } from "./components/ComposerControls";
 import { DocumentCard } from "./components/DocumentCard";
 import { replyLayout } from "./long-reply";
@@ -128,13 +128,22 @@ import { JobReportCard, type JobCardActions } from "./components/JobReportCard";
 import { copyText as writeCopyText } from "../lib/copy-text";
 import { filesFromClipboard, findUnreadJumpTarget, optimisticOutgoing, SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
 import { ComputerPreviewEntry } from "./computer-preview/ComputerPreviewEntry";
-import { ComputerPreviewViewer } from "./computer-preview/ComputerPreviewViewer";
 import { findActiveComputerTask, type ActiveComputerTaskTarget } from "./computer-preview/state";
 import { isComputerPreviewSupported } from "./computer-preview/stream";
 
 // Agent mode pulls in the terminal stack, so it loads only when opened.
 const agentSection = agentModeAvailable;
 const CliAgentsWorkspace = lazy(() => import("./cli-agents/CliAgentsWorkspace").then((module) => ({ default: module.CliAgentsWorkspace })));
+
+const loadSettings = () => import("./panels");
+const loadTodos = () => import("./todo/TodoWorkspace");
+const loadLibrary = () => import("./MemoryLibrary");
+const ProviderSettings = lazy(() => import("./ProviderSettings").then(module => ({ default: module.ProviderSettings })));
+const SettingsPage = lazy(() => loadSettings().then(module => ({ default: module.SettingsPage })));
+const TodoWorkspace = lazy(() => loadTodos().then(module => ({ default: module.TodoWorkspace })));
+const MemoryLibrary = lazy(() => loadLibrary().then(module => ({ default: module.MemoryLibrary })));
+const GroupWorkspace = lazy(() => import("./groups").then(module => ({ default: module.GroupWorkspace })));
+const ComputerPreviewViewer = lazy(() => import("./computer-preview/ComputerPreviewViewer").then(module => ({ default: module.ComputerPreviewViewer })));
 
 const terminal = ["succeeded", "failed", "cancelled", "rejected"];
 const EMPTY_TOPICS: FinanceTopic[] = [];
@@ -448,35 +457,7 @@ function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layou
       : current);
   }, [draftKey, store]);
   const imeEndedAt = useRef(0);
-  const lastWidthRef = useRef(-1);
-  const mountedDraftRef = useRef(false);
-  const fit = useCallback(() => {
-    const field = composerRef.current;
-    if (!field) return;
-    field.style.height = "auto";
-    if (field.scrollHeight > 0) field.style.height = `${Math.min(140, field.scrollHeight)}px`;
-  }, [composerRef]);
-  // Keep ResizeObserver and resize listeners across keystrokes instead of rebuilding them per character.
-  useLayoutEffect(() => {
-    const field = composerRef.current;
-    if (!field) return;
-    lastWidthRef.current = field.parentElement?.clientWidth ?? -1;
-    fit();
-    const onParentResize = () => {
-      const width = field.parentElement?.clientWidth ?? -1;
-      if (width > 0 && width === lastWidthRef.current) return;
-      lastWidthRef.current = width;
-      fit();
-    };
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onParentResize) : null;
-    if (observer && field.parentElement) observer.observe(field.parentElement);
-    window.addEventListener("resize", fit);
-    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
-  }, [composerRef, fit, layoutKey]);
-  useLayoutEffect(() => {
-    if (!mountedDraftRef.current) { mountedDraftRef.current = true; return; }
-    fit();
-  }, [draft, fit]);
+  useComposerAutosize(composerRef, draft, layoutKey, "parent");
   const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
   const matchingPeers = atMatch && !atDismissed ? peers.filter((p) => str(p.name).toLowerCase().includes(atMatch[1].toLowerCase())) : [];
   const atIndex = atCurrent && atState.index < matchingPeers.length ? atState.index : 0;
@@ -527,7 +508,7 @@ export function AgentDesktop() {
   const [meSheetOpen, setMeSheetOpen] = useState(false);
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const [secretFocusTarget, setSecretFocusTarget] = useState<{ itemId: string | null; nonce: number }>({ itemId: null, nonce: 0 });
-  const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
+  const openSettings = useEventCallback((category?: SettingsCategory, statsDate: string | null = null) => {
     // A heatmap date belongs to this navigation, not the next visit to Settings.
     setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
     const enteringFromOutside = page !== "settings";
@@ -545,7 +526,7 @@ export function AgentDesktop() {
     }
     setPage("settings");
     setSidebarOpen(false);
-  };
+  });
   const openStatsDate = (date: string) => openSettings("stats", date);
   const openGeneralRef = useRef(() => {});
   openGeneralRef.current = () => openSettings("general");
@@ -587,7 +568,7 @@ export function AgentDesktop() {
     setSettingsDetailOpen(true);
     setSettingsDirectOpen(false);
   };
-  const [botId, setBotId] = useState(localStorage.getItem("nexbot.selectedAgent") ?? "");
+  const [botId, setBotId] = useState(() => localStorage.getItem("nexbot.selectedAgent") ?? "");
   // The mounted UI belongs to this login, not to the current Core process or disk cache generation.
   const workspaceScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId]);
   const [cacheGeneration, setCacheGeneration] = useState(0);
@@ -639,16 +620,16 @@ export function AgentDesktop() {
   const [themePreference, setThemePreference] = useState(readThemePreference);
   const systemDark = useSystemDark();
   const dark = themePreference === "dark" || (themePreference === "system" && systemDark);
-  const chooseTheme = (next: ThemePreference, origin?: { x: number; y: number }) => {
+  const chooseTheme = useCallback((next: ThemePreference, origin?: { x: number; y: number }) => {
     if (next === themePreference) return;
     const nextDark = next === "dark" || (next === "system" && systemDark);
     if (nextDark === dark) { setThemePreference(next); return; }
     revealTheme(() => setThemePreference(next), origin);
-  };
+  }, [themePreference, systemDark, dark]);
   const [sidebarOpen, setSidebarOpen] = useState(() => page === "agent" && !window.matchMedia("(min-width: 721px)").matches);
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
-  const toggleRail = () => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; });
+  const toggleRail = useCallback(() => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; }), []);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey)) return;
@@ -896,6 +877,8 @@ export function AgentDesktop() {
   const hasUnfinishedReply = useRef(false);
   hasUnfinishedReply.current = chatVisible && botHasUnfinishedTask;
   const chatInView = chatVisible && (wide || !sidebarOpen);
+  const directoryOnly = useRef(false);
+  directoryOnly.current = chatVisible && !chatInView;
   const chatStreamingActive = chatInView && (wide || !preview);
   const chatInViewRef = useRef(chatStreamingActive);
   chatInViewRef.current = chatStreamingActive;
@@ -904,6 +887,8 @@ export function AgentDesktop() {
   const prevChatInView = useRef(false);
   const prevChatStreamingView = useRef(false);
   const prevChatVisible = useRef(false);
+  const prevChatKey = useRef(draftKey);
+  const reloadOnEntry = useRef<(() => void) | undefined>(undefined);
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
   const section = page === "settings" || page === "library" ? page : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
     : (detail && tab === "settings") || (modelChooserOpen && !modelReady) ? "chat-settings" : detail ? "work" : "chat";
@@ -949,6 +934,19 @@ export function AgentDesktop() {
   const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
   const hasState = Boolean(state);
   useEffect(() => retainIdleGate(), []);
+  useEffect(() => {
+    if (!serverStateLoaded) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const warmPages = async () => {
+      for (const load of [loadSettings, loadTodos, loadLibrary]) {
+        if (!await sleepWithSignal(1500, signal)) return;
+        await runInPrefetchSlot(signal, async () => { await load(); }).catch(() => {});
+      }
+    };
+    void warmPages();
+    return () => controller.abort();
+  }, [serverStateLoaded]);
   const [visitedCliScope, setVisitedCliScope] = useState<string>();
   useEffect(() => {
     if (showingAgentWorkspace) { setVisitedCliScope(workspaceScope); return; }
@@ -1287,18 +1285,21 @@ export function AgentDesktop() {
   const reload = useCallback(async (forceHistory = false, signal?: AbortSignal) => {
     if (destination.current !== draftKey || selected.current !== botId) return;
     const request = ++serial.current, current = selected.current;
+    // An accepted send still needs its post-accept feed before releasing the receipt.
+    const deferChat = directoryOnly.current && pendingSend.current?.botId !== current;
     const releaseSend = () => {
       const pending = pendingSend.current;
       if (!pending || request <= pending.acceptedAfter) return;
       pendingSend.current = undefined;
       setSendingBotId((id) => id === pending.botId ? undefined : id);
     };
-    const valid = () => !signal?.aborted && request === serial.current && selected.current === current && destination.current === draftKey;
+    const valid = () => !signal?.aborted && request === serial.current && selected.current === current && destination.current === draftKey
+      && (!deferChat || directoryOnly.current);
     const target=historyTarget.current?.botId===current?historyTarget.current:undefined;
     const statePath = `state?view=workspace&page=${sectionRef.current}&bot=${encodeURIComponent(current)}`;
     const conversationQuery = conversation ? "&conversationId=" + encodeURIComponent(conversation) : "";
     const topicQuery = `bot=${encodeURIComponent(current)}&view=compact`;
-    const wantsTopics = Boolean(current && (chatVisible || workPanelVisibleRef.current));
+    const wantsTopics = Boolean(current && !deferChat && (chatVisible || workPanelVisibleRef.current));
     const readWorkspace = async () => {
       const snapshot = await api<State>(statePath + conversationQuery, undefined, signal);
       // A stale directory immediately after creation must not select another
@@ -1324,7 +1325,7 @@ export function AgentDesktop() {
       const replacement=next.bots.find(bot=>bot.replaces_id===current);
       bumpDraftRevision(draftKey); drafts.current.delete(draftKey); editDrafts.current.delete(draftKey); replyJobDrafts.current.delete(draftKey); pasteDrafts.current.delete(draftKey); retries.current.delete(draftKey); attachmentDrafts.current.delete(draftKey); pendingDrafts.current.delete(draftKey);
       loaded.current=undefined; historyTarget.current=undefined; setDraft(""); setEditInput(undefined); setReplyJob(undefined); setPasteCards([]); setPastePreview(null); setPreview(undefined); setDraftPreview(undefined);
-      publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setTopicId(undefined); setTopicCatalog({ scope: nextScope, botId: "", syncKey: nextSyncKey, topics: EMPTY_TOPICS }); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); clearStreaming(); releaseSend(); return;
+      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setTopicId(undefined); setTopicCatalog({ scope: nextScope, botId: "", syncKey: nextSyncKey, topics: EMPTY_TOPICS }); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); clearStreaming(); releaseSend(); return;
     }
     if(initialTopicList && "error" in initialTopicList)throw initialTopicList.error;
     const nextBotRow = next.bots.find((entry) => entry.id === current);
@@ -1334,7 +1335,7 @@ export function AgentDesktop() {
       topicList = await api<{topics:FinanceTopic[]}>(`agents/topics?${topicQuery}`, undefined, signal);
       if (!valid()) return;
     }
-    if (chatVisible && conversation && !topicList?.topics.some(topic => topic.conversationId === conversation)) {
+    if (chatVisible && !deferChat && conversation && !topicList?.topics.some(topic => topic.conversationId === conversation)) {
       localHistory.current.delete(draftKey);
       loaded.current = undefined; setMessages([]); clearStreaming();
       setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS }); setTopicId(undefined); setError("");
@@ -1358,7 +1359,7 @@ export function AgentDesktop() {
     }
     memoryVersions.current = new Map(next.memories.map((m) => [str(m.id), `${m.version}:${m.updated_at}`]));
 
-    if (chatVisible && current) {
+    if (chatVisible && !deferChat && current) {
       // Commit task state with its feed below, so the typing indicator cannot
       // disappear a network round trip before the final reply arrives.
       const cacheKey = `history:${draftKey}`;
@@ -1551,7 +1552,8 @@ export function AgentDesktop() {
         setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS });
       }
       if (pendingCreatedBotId.current === current) setCreatedBot(undefined);
-      publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setConnected(true); setError(""); setHistoryLoading(false); releaseSend();
+      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setConnected(true); setError("");
+      if (!deferChat) { setHistoryLoading(false); releaseSend(); }
     }
   }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty, changeGeneration]);
 
@@ -1584,7 +1586,7 @@ export function AgentDesktop() {
       historySync.current = cached.sync;
       setState(cached);
       const selected = botId && cached.bots.some((entry) => str(entry.id) === botId) ? botId : str(cached.bots[0]?.id);
-      if (!selected) return;
+      if (!selected || directoryOnly.current) return;
       const preview = await readLocalCache<HistoryWindow>(scope, `history:${selected}`);
       if (cancelled || !preview?.messages?.length || publishedSync.current || localCacheScope() !== scope
         || !sameDurableHistory(preview.sync, cached.sync)) return;
@@ -1599,13 +1601,10 @@ export function AgentDesktop() {
     const scope = localCacheScope();
     if (!serverStateLoaded || !state || !scope || !sameDurableHistory(historySync.current, state.sync)) return;
     const sig = `${scope}\n${state.sync.cursor}\n${state.bots.map((entry) => `${str(entry.id)}|${str(entry.version)}|${str(entry.name)}|${str(entry.last_message_at)}|${str(entry.last_message)}|${str(entry.unread_count)}|${str(entry.read_seq)}`).join("\n")}`;
-    if (sig === lastSavedStateSig.current) return;
-    lastSavedStateSig.current = sig;
-    const timer = setTimeout(() => {
-      if (localCacheScope() === scope) queueLocalCache(scope, "workspace-state", state);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [serverStateLoaded, state]);
+    const generation = currentDataGeneration();
+    return scheduleWorkspaceSnapshot(scope, state, sig, lastSavedStateSig, () =>
+      generation === currentDataGeneration() && publishedSync.current === state.sync && sameHistory(historySync.current, state.sync));
+  }, [serverStateLoaded, state, currentDataGeneration]);
 
   // Serially prefetch the latest messages of non-topic Bots in the background while idle.
   const streamingCountRef = useRef(streaming.length);
@@ -1619,7 +1618,7 @@ export function AgentDesktop() {
   const isPrefetchBusy = useCallback(() => (
     streamingCountRef.current > 0
     || hasUnfinishedReply.current
-    || historyLoadingRef.current
+    || (!directoryOnly.current && historyLoadingRef.current)
     || (streamTextRef.current.get(destination.current)?.size ?? 0) > 0
   ), []);
   const busySourceId = useId();
@@ -1814,6 +1813,7 @@ export function AgentDesktop() {
       stale = true; forceHistory ||= force;
       if (!timer && !running) timer = setTimeout(() => { timer = undefined; void drain(); }, 180);
     };
+    reloadOnEntry.current = () => { stale = forceHistory = true; void drain(); };
     const change = (event: MessageEvent) => {
       lastFrame = Date.now();
       const value = JSON.parse(event.data) as State["sync"] & { reset?: boolean };
@@ -1912,6 +1912,7 @@ export function AgentDesktop() {
       if (leavingChat) leftChatVisibleRef.current = true;
       clearStreaming({ preserveDirty: stayingSameDraft });
       if (leavingChat && draftKey && hadActiveStream) markStreamDirty(draftKey);
+      reloadOnEntry.current = undefined;
       scope.abort(); clearTimeout(timer); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
       window.removeEventListener("focus", focused);
       window.removeEventListener("nex-session-expired", expired);
@@ -2001,6 +2002,8 @@ export function AgentDesktop() {
     const entered = chatInView && !prevChatInView.current;
     const enteredView = chatStreamingActive && !prevChatStreamingView.current;
     const visibilityChanged = chatVisible && !prevChatVisible.current;
+    const sameDraft = prevChatKey.current === draftKey;
+    prevChatKey.current = draftKey;
     prevChatInView.current = chatInView;
     prevChatStreamingView.current = chatStreamingActive;
     prevChatVisible.current = chatVisible;
@@ -2010,11 +2013,10 @@ export function AgentDesktop() {
       const currentEntry = unreadEntry.current;
       if (loadedBot.current === draftKey && currentEntry?.key === draftKey && currentEntry.state !== "await-fresh" && currentEntry.state !== "pending") {
         armChatEntry(botId, conversation, draftKey);
-        // Returning from mobile sidebar leaves chatVisible unchanged, so reload once to check unread and mark read.
-        if (!visibilityChanged && (loaded.current?.key === draftKey || streamDirty)) void reload(streamDirty).catch(() => {});
-      } else if (!visibilityChanged && ((loaded.current?.key === draftKey && currentEntry?.key === draftKey) || streamDirty)) {
-        void reload(streamDirty).catch(() => {});
       }
+      // A new stream already reloads on a page or draft switch. Reopening the same
+      // directory entry needs a read even when no history has been loaded yet.
+      if (!visibilityChanged && sameDraft) reloadOnEntry.current?.();
     } else if (enteredView && streamDirty) {
       void reload(true).catch(() => {});
     }
@@ -2464,14 +2466,14 @@ export function AgentDesktop() {
     if(message){message.scrollIntoView({block:'center'});scrolledTarget.current=focusedMessage;}
   },[focusedMessage,messages,page]);
   const latestMessages=useCallback(()=>{historyTarget.current=undefined;scrolledTarget.current='';scrolledBottomKey.current='';setFocusedMessage('');setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=true;setShowScrollPill(false);setMessages([]);setHistoryLoading(true);setChatEntrySeq((value) => value + 1);void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});}, [reload]);
-  const openSearchResult=(match:ConversationMatch)=>{
+  const openSearchResult = useEventCallback((match: ConversationMatch) => {
     setTopicId(undefined);
     ++serial.current;
     historyTarget.current={botId:match.botId,id:match.id};scrolledTarget.current='';setFocusedMessage(match.id);setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=false;
     setMessages([]);clearStreaming();setHistoryLoading(true);setError('');setPage('agent');setSidebarOpen(false);
-    if(selected.current===match.botId && !conversation)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
+    if(selected.current===match.botId && !conversation && !directoryOnly.current)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
     else setBotId(match.botId);
-  };
+  });
   const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceMenu(null); setExternalBotRebind(null); setDialog(null); }, []);
   useEffect(() => {
     setExternalDeviceMenu(null);
@@ -2556,7 +2558,7 @@ export function AgentDesktop() {
     setExternalDeviceMenu(null);
     setError("");
   }, [latestMessages, conversation, jobView, armChatEntry]);
-  const assistantAction=(id:string,action:"reset_memory"|"delete")=>setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>);
+  const assistantAction = useCallback((id: string, action: "reset_memory" | "delete") => setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>), [reload, closeDialog]);
   const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={firstCreatedBotId(state.bots)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
   const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="Agent 身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
     : setDialog("create-bot");
@@ -2948,8 +2950,69 @@ export function AgentDesktop() {
     setMessages((shown) => withPendingOptimistic(merged, shown));
   };
   const agentCreateRef = useRef<(() => void) | null>(null);
+  const signOut = useCallback(() => { void logout().catch(() => setError("退出登录未完成，请重试")); }, [logout]);
+  const userDisplayName = state?.userProfile?.nickname || accountStatus?.account?.displayName || "NexorAI 用户";
+  const userNicknameQuota = state?.userProfile?.quota ?? accountStatus?.account?.nicknameQuota;
+  const handleUpdateNickname = useMemo(() => updateNickname
+    ? async (nickname: string) => {
+        const profile = await updateNickname(nickname);
+        setState((current) => current ? { ...current, userProfile: profile } : current);
+        return profile;
+      }
+    : undefined, [updateNickname]);
+  const navigate = useCallback((target: string) => {
+    if (target === "agent") {
+      setPage("agent");
+      setSidebarOpen(!wide);
+      if (!wide) setDetail(false);
+      return;
+    }
+    if (target === "cli" && agentSection) {
+      // Leave the current directory on screen until the lazy workspace is ready.
+      startTransition(() => { setPage("cli"); setSidebarOpen(false); });
+      return;
+    }
+    if (target === "me") {
+      setPage("me");
+      setSidebarOpen(false);
+      if (!wide) setDetail(false);
+      return;
+    }
+    if (target === "todo") setTodoTarget(undefined);
+    if (target === "todo" || target === "library") { setPage(target); setSidebarOpen(false); }
+    else openSettings();
+  }, [wide, openSettings]);
+  const openGroup = useCallback((id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); }, []);
+  const botUnread = useMemo(() => state?.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0) ?? 0, [state?.bots]);
+  const agentWaiting = state?.cliAgents?.needsYou ?? state?.cliAgents?.waiting ?? 0;
+  const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
+    ? "me"
+    : showingAgentWorkspace
+      ? "agent"
+      : "bot";
+  const selectTab = useCallback((tab: WorkspaceTab) => {
+    if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
+    else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
+    else setMeSheetOpen((open) => !open);
+  }, [navigate]);
+  const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
+  // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
+  const modeSwitch = useMemo(() => wide && agentSection
+    ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
+    : undefined, [wide, activeTab, botUnread, agentWaiting, selectTab]);
+  const accountBar = useMemo(() => wide
+    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
+        onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
+    : null, [wide, userDisplayName, userNicknameQuota, handleUpdateNickname, connected, themePreference, page, openSettings, chooseTheme, signOut]);
+  const createMenu = useCallback(() => setDialog("create-menu"), []);
+  const createBot = useCallback(() => setDialog("create-bot"), []);
+  const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+  const sidebarState = useMemo(() => state && ({
+    bots: state.bots, tasks: state.tasks, jobs: state.jobs, approvals: state.approvals, todoSummary: state.todoSummary,
+    sync: { coreId: state.sync.coreId, privacyEpoch: state.sync.privacyEpoch, bootId: state.sync.bootId },
+  }), [state?.bots, state?.tasks, state?.jobs, state?.approvals, state?.todoSummary, state?.sync.coreId, state?.sync.privacyEpoch, state?.sync.bootId]);
   if (!state && !error) return <div className="boot"><LaunchMascot/></div>;
-  if (!state) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
+  if (!state || !sidebarState) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
   const botUsage = state.usage?.find((u) => u.bot_id === botId);
   const exportTranscript = async () => {
     const text = messages.map((m) => `[${formatTime(m.created_at)}] ${senderLabel(m, bot, state.bots)}: ${str(m.content)}`).join("\n\n");
@@ -2978,7 +3041,6 @@ export function AgentDesktop() {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30_000);
   };
-  const signOut = () => { void logout().catch(() => setError("退出登录未完成，请重试")); };
   // The assistant's provider, model (or that provider's default model) and reasoning effort.
   const modelChoice = modelSelection.choice;
   const botConnection = connections.find((item) => item.id === modelChoice.connectionId) ?? defaultConnection;
@@ -2991,66 +3053,13 @@ export function AgentDesktop() {
       closeDialog();
     })}/>);
   };
-  const userDisplayName = state.userProfile?.nickname || accountStatus?.account?.displayName || "NexorAI 用户";
-  const userNicknameQuota = state.userProfile?.quota ?? accountStatus?.account?.nicknameQuota;
-  const handleUpdateNickname = updateNickname
-    ? async (nickname: string) => {
-        const profile = await updateNickname(nickname);
-        setState((current) => current ? { ...current, userProfile: profile } : current);
-        return profile;
-      }
-    : undefined;
   const panelOpen = page === "agent" && detail && !!displayBot, railClosed = !rail && wide;
   const routines = state.routines.filter((r) => r.bot_id === botId);
   const heroState = !connected ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : externalPending ? "等待回复" : externalWakeFailed ? "唤醒失败" : avatarState === "idle" ? "在线" : companionLabels[avatarState];
 
-  const navigate = (target: string) => {
-    if (target === "agent") {
-      setPage("agent");
-      setSidebarOpen(!wide);
-      if (!wide) setDetail(false);
-      return;
-    }
-    if (target === "cli" && agentSection) {
-      // Leave the current directory on screen until the lazy workspace is ready.
-      startTransition(() => { setPage("cli"); setSidebarOpen(false); });
-      return;
-    }
-    if (target === "me") {
-      setPage("me");
-      setSidebarOpen(false);
-      if (!wide) setDetail(false);
-      return;
-    }
-    if (target === "todo") setTodoTarget(undefined);
-    if (target === "todo" || target === "library") { setPage(target); setSidebarOpen(false); }
-    else openSettings();
-  };
-  const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
-  const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
-  const agentWaiting = state.cliAgents?.needsYou ?? state.cliAgents?.waiting ?? 0;
-  const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
-    ? "me"
-    : showingAgentWorkspace
-      ? "agent"
-      : "bot";
-  const selectTab = (tab: WorkspaceTab) => {
-    if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
-    else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
-    else setMeSheetOpen((open) => !open);
-  };
-  const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
-  // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
-  const modeSwitch = wide && agentSection
-    ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
-    : undefined;
-  const accountBar = wide
-    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
-        onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
-    : null;
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={(id, anchor) => openExternalDeviceMenu(id, anchor, false)} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -3086,7 +3095,7 @@ export function AgentDesktop() {
           : null
     )}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} secretFocusItemId={secretFocusTarget.itemId} secretFocusNonce={secretFocusTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+    <Suspense fallback={null}><SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} secretFocusItemId={secretFocusTarget.itemId} secretFocusNonce={secretFocusTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/></Suspense>
   </> : undefined;
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
@@ -3150,7 +3159,7 @@ export function AgentDesktop() {
           : null}
       {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
       {page === "agent" && modelSelection.error ? <div role="alert" className="error-banner">{modelSelection.error}<button onClick={modelSelection.dismissError} aria-label="关闭模型错误"><X size={16}/></button></div> : null}
-      {modelBanner ? <div className="notice model-chooser-notice"><div>{modelBanner.message}<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>{modelBanner.actionLabel}</button></div>{modelChooserOpen && <ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/>}</div> : null}
+      {modelBanner ? <div className="notice model-chooser-notice"><div>{modelBanner.message}<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>{modelBanner.actionLabel}</button></div>{modelChooserOpen && <Suspense fallback={null}><ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/></Suspense>}</div> : null}
       {page === "agent" && externalWakeNotice ? <div role="alert" className="notice">{externalWakeNotice}</div> : null}
 
       {page === "agent" && !displayBot ? <div className="welcome">
@@ -3433,7 +3442,7 @@ export function AgentDesktop() {
             : <ImageLightbox src={draftPreview.src} alt={draftPreview.label} deleteLabel="移除图片" onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/>;
         })())
       : null}
-    {computerPreview ? <ComputerPreviewViewer key={computerPreview.taskId} taskId={computerPreview.taskId} deviceId={computerPreview.deviceId} deviceName={computerPreview.deviceName} devicePlatform={computerPreview.devicePlatform} onClose={() => setComputerPreview(null)}/> : null}
+    {computerPreview ? <Suspense fallback={null}><ComputerPreviewViewer key={computerPreview.taskId} taskId={computerPreview.taskId} deviceId={computerPreview.deviceId} deviceName={computerPreview.deviceName} devicePlatform={computerPreview.devicePlatform} onClose={() => setComputerPreview(null)}/></Suspense> : null}
     </WorkspaceFrame>
   </div>;
   return (
