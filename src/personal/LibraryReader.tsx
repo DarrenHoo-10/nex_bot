@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   ArrowLeft, ChevronDown, ChevronUp, Expand, FilePlus2, FileText, Pencil, Quote, Search, Shrink, Trash2, Users, X,
 } from "lucide-react";
@@ -8,6 +8,7 @@ import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { bookOutline, renderDocument, sourceCount } from "./LibraryDocument";
 import { useReading } from "./library-reading";
+import { PRIVACY_CHANGE } from "./workspace-sync";
 import { LibraryShare } from "./LibraryShare";
 import {
   fullDate, Highlight, LibraryStatus, origins, postLibrary, statusOf, useLibraryControls,
@@ -36,8 +37,14 @@ export function LibraryReader(props: ReaderProps) {
   const [failure, setFailure] = useState("");
   const [notice, setNotice] = useState(target.notice ?? "");
   const [request, setRequest] = useState({ expected: summary.revision, target });
+  const [resumed, setResumed] = useState<ReadingTarget>();
+  // Where the reader is; undefined while a page is being edited or shared.
+  const place = useRef<(() => NonNullable<ReadingTarget["restore"]>) | undefined>(undefined);
+  const shelfRevision = useRef(summary.revision);
+  shelfRevision.current = summary.revision;
   const reload = (restore?: ReadingTarget["restore"]) => {
     setBook(undefined);
+    setResumed(undefined);
     setFailure("");
     setRequest({ expected: summary.revision, target: restore ? { bookId: target.bookId, restore } : request.target });
   };
@@ -61,18 +68,39 @@ export function LibraryReader(props: ReaderProps) {
       });
     return () => controller.abort();
   }, [request, opened, checkAccess, stale]);
+  useEffect(() => {
+    if (!book) return;
+    let controller: AbortController | undefined;
+    // The open book may quote withdrawn memory: replace it at the same place, but never under an unsaved edit.
+    const changed = () => {
+      const saved = place.current?.();
+      if (!saved) return;
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      void api<LibraryBook>(`memory/library/book?bookId=${encodeURIComponent(book.id)}`, undefined, signal).then(value => {
+        const now = place.current?.();
+        if (signal.aborted || !now || value.revision === book.revision) return;
+        setResumed({ bookId: book.id, restore: { ...now, position: now.position ?? saved.position, still: true } });
+        setBook(value);
+        opened(value, shelfRevision.current);
+      }).catch((error: unknown) => { if (!signal.aborted) checkAccess(error); });
+    };
+    window.addEventListener(PRIVACY_CHANGE, changed);
+    return () => { controller?.abort(); window.removeEventListener(PRIVACY_CHANGE, changed); };
+  }, [book, opened, checkAccess]);
   const withdrawn = book && (book.scope !== summary.scope || (book.revision !== summary.revision &&
     book.chapters.some(c => !summary.chapters.some(next => next.id === c.id))));
   if (!book || withdrawn) return <div className="lib-gate">
     <button className="lib-link" type="button" onClick={props.close}><ArrowLeft size={17}/>{props.backLabel}</button>
     <LibraryStatus error={withdrawn ? "文档已变化" : failure} retry={() => reload()}/>
   </div>;
-  return <ReaderView {...props} book={book} target={request.target} reload={reload} stale={stale} notice={notice} setNotice={setNotice}/>;
+  return <ReaderView {...props} book={book} target={resumed ?? request.target} place={place} reload={reload} stale={stale} notice={notice} setNotice={setNotice}/>;
 }
 
 type Panel = "sources" | "find" | "outline" | "edit" | "create-page" | "share";
-function ReaderView({ book, target, controls, blocked, update, settings, backLabel, close, related, reload, summary, checkAccess, stale, refresh, notice: editorNotice, setNotice: setEditorNotice }: ReaderProps & {
-  book: LibraryBook; reload(restore?: ReadingTarget["restore"]): void; stale(): void; notice: string; setNotice(value: string): void;
+function ReaderView({ book, target, place, controls, blocked, update, settings, backLabel, close, related, reload, summary, checkAccess, stale, refresh, notice: editorNotice, setNotice: setEditorNotice }: ReaderProps & {
+  book: LibraryBook; place: RefObject<(() => NonNullable<ReadingTarget["restore"]>) | undefined>; reload(restore?: ReadingTarget["restore"]): void; stale(): void; notice: string; setNotice(value: string): void;
 }) {
   const { prefs } = settings;
   const [panel, setPanel] = useState<Panel | undefined>(target.sourceId ? "sources" : undefined);
@@ -101,6 +129,7 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
   const { viewport, current, actions } = useReading(book, target, update, blocked || !!panel);
   const headings = useMemo(() => bookOutline(book), [book]);
   const savePlace = useCallback(() => ({ position: actions.current?.flush(), focused, collapsed }), [actions, focused, collapsed]);
+  useLayoutEffect(() => { place.current = panel === "edit" || panel === "create-page" || panel === "share" ? undefined : savePlace; }, [place, panel, savePlace]);
   const openRelated = useCallback((next: ReadingTarget) => related(savePlace(), next), [related, savePlace]);
   const sources = useCallback((id?: string) => { setSourceId(id); setPanel("sources"); }, []);
   const start = useCallback(() => { setPanel(undefined); actions.current?.jump(); }, [actions]);

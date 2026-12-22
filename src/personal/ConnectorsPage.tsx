@@ -133,7 +133,7 @@ function CatalogRow({ item }: { item: BuiltinAppRow }) {
 }
 
 export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Promise<void> }) {
-  const groupsCache = useMemo<FeishuGroupCache>(() => new Map(), [state.sync.coreId, state.sync.bootId, state.sync.privacyEpoch]);
+  const groupsCache = useMemo<FeishuGroupCache>(() => new Map(), [state.sync.coreId, state.sync.bootId]);
   const [view, setView] = useState<"catalog" | "gmail" | "github" | "mcp" | "feishu" | "wecom">(() => typeof location !== "undefined" && new URLSearchParams(location.search).get("settings") === "feishu" ? "feishu" : "catalog");
   const [feishuAppId, setFeishuAppId] = useState("");
   const [editing, setEditing] = useState<ConnectorView | "new" | null>(null);

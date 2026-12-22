@@ -4,6 +4,7 @@ import { api, type RecordRow } from "./api";
 import type { Appearance } from "./avatars/appearance";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { UserAvatar } from "./components/UserAvatar";
+import { PRIVACY_CHANGE } from "./workspace-sync";
 import "./groups.css";
 
 export type Input = Record<string, unknown>;
@@ -77,6 +78,7 @@ export function useGroupData<T>(op: string, input: Input, options?: { keepPrevio
     };
     const changed = () => load(true);
     window.addEventListener("nex-group-change", changed);
+    window.addEventListener(PRIVACY_CHANGE, changed);
     document.addEventListener("visibilitychange", visible);
     visible();
     return () => {
@@ -84,6 +86,7 @@ export function useGroupData<T>(op: string, input: Input, options?: { keepPrevio
       current?.abort();
       clearInterval(timer);
       window.removeEventListener("nex-group-change", changed);
+      window.removeEventListener(PRIVACY_CHANGE, changed);
       document.removeEventListener("visibilitychange", visible);
     };
   }, [key, op, poll]);

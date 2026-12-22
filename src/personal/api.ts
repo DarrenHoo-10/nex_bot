@@ -156,7 +156,9 @@ export interface State {
   feishu?: FeishuState;
   wecom?: WecomState;
   sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number;
-    callRetention?: { since: number; tasks: string[] } };
+    callRetention?: { since: number; tasks: string[] };
+    /** Messages withdrawn lately, under the privacy epoch that announced them. */
+    removed?: Array<{ epoch: number; ids: string[] }> };
   config?: RecordRow; bots: RecordRow[]; conversations: RecordRow[]; approvals: RecordRow[];
   approvalRules?: Array<{ id: string; bot_id: string; label: string; active?: boolean }>;
   memories: RecordRow[]; delegations: RecordRow[]; devices: RecordRow[]; tasks: RecordRow[]; onlineDevices: string[];

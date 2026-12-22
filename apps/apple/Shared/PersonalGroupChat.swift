@@ -111,6 +111,16 @@ struct NativeGroupPanel: View {
         #if os(macOS)
         .frame(minWidth: 540, idealWidth: 680, minHeight: 480, idealHeight: 670)
         #endif
+        .onChange(of: workspace.pendingGeneration ?? workspace.sync) { previous, next in
+            guard let previous, let next, previous.privacyEpoch != next.privacyEpoch else { return }
+            let removed = next.removedMessages(after: previous)
+            if !removed.isEmpty {
+                history?.messages.removeAll { removed.contains($0.id) }
+                if let reply, removed.contains(reply.id) { self.reply = nil }
+                if let assigning, removed.contains(assigning.id) { self.assigning = nil }
+            }
+            revision += 1
+        }
         .task(id: "\(groupID)|\(before ?? 0)|\(revision)|\(phase == .active)") {
             guard !groupID.isEmpty, phase == .active else { return }
             repeat {

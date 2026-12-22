@@ -77,16 +77,33 @@ public final class ConversationStore {
     @ObservationIgnored var loadedSync: SyncIdentity?
     @ObservationIgnored private(set) var refreshFrom: Int?
 
-    func expireCallDetails(from previous: SyncIdentity, to next: SyncIdentity) {
+    /// Kept through a privacy update and not read again yet.
+    @ObservationIgnored private(set) var unverified = false
+
+    func applyPrivacyUpdate(from previous: SyncIdentity, to next: SyncIdentity) {
         generation += 1
         isLoadingOlder = false
-        let clean = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
-        if let index = messages.indices.first(where: { messages[$0] != clean[$0] }) {
-            refreshFrom = min(refreshFrom ?? Int.max, messages[index].seq)
-            messages = clean
+        let clean = messages.keeping(from: previous, to: next)
+        if next.isCallRetention(after: previous) {
+            if let index = messages.indices.first(where: { messages[$0] != clean[$0] }) {
+                refreshFrom = min(refreshFrom ?? Int.max, messages[index].seq)
+                messages = clean
+            }
+        } else if let first = messages.first?.seq {
+            unverified = true
+            // Any row may have changed, so the whole window is read again behind the current one.
+            refreshFrom = min(refreshFrom ?? Int.max, first)
+            if clean.count < messages.count {
+                messages = clean
+                // A short window that lost rows is filled from the latest page instead.
+                if hasOlder && clean.count < 100 { loadedSync = nil }
+            }
         }
         loadedSync?.privacyEpoch = next.privacyEpoch
     }
+
+    /// The quiet reload never arrived, so content that may have been withdrawn leaves the screen.
+    func dropUnverified() { if unverified { reset(keepAcceptedOptimistic: true) } }
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var readPosition = 0
     @ObservationIgnored var pendingUnreadReadSeq: Int?
@@ -213,6 +230,7 @@ public final class ConversationStore {
             if messages != history { messages = history }
             loadedSync = sync
             refreshFrom = nil
+            unverified = false
         }
         // When `preservedHistory` is true, intentionally keep the prior `loadedSync` and `refreshFrom`
         // (do not advance the completed sync baseline on an unexpected empty snapshot) so a follow-up
@@ -402,7 +420,7 @@ public final class ConversationStore {
         lastDeltaFlushAt = .distantPast
         messages = []; topics = []; streaming = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
         optimisticMessages = keepAcceptedOptimistic ? optimisticMessages.filter(\.accepted) : []
-        loadedSync = nil; refreshFrom = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
+        loadedSync = nil; refreshFrom = nil; unverified = false; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
     }
 
     func discardDraft() {

@@ -173,9 +173,11 @@ extension WorkspaceStore {
         }
         let cachedRows = cached?.sync.sameDurableStore(as: expected) == true ? cached?.messages ?? [] : []
         let memory = before == nil ? cachedTopicMessages(botID: botID, topicID: conversationID) : []
-        var messages = memory.isEmpty ? cachedRows : memory
+        let reread = before == nil ? staleTopicStart(botID: botID, topicID: conversationID) : nil
+        var messages = reread != nil ? [] : memory.isEmpty ? cachedRows : memory
         let watermark = at ?? messages.last?.row.int("created_at") ?? expected.at
-        let after = before == nil && (cached != nil || !messages.isEmpty) ? (messages.last?.seq ?? 0) : nil
+        let after = reread.map { max(0, $0 - 1) }
+            ?? (before == nil && (cached != nil || !messages.isEmpty) ? (messages.last?.seq ?? 0) : nil)
         var feed = try await client.topicFeed(botID: botID, conversationID: conversationID, before: before, after: after, at: watermark)
         let hasOlder = after == nil ? feed.hasOlder : cached?.hasOlder
         while true {
@@ -188,9 +190,10 @@ extension WorkspaceStore {
         feed.messages = messages
         feed.hasOlder = hasOlder
         if let scope {
-            let page = Feed(messages: Array(messages.suffix(200)), sync: feed.sync, hasOlder: messages.count > 200 || (hasOlder ?? false))
+            let page = Feed(messages: Array(messages.suffix(200)), sync: feed.sync, hasOlder: messages.count > 200 || (hasOlder ?? (reread != nil)))
             Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: key) }
         }
+        if reread != nil { didRereadTopic(messages, botID: botID, topicID: conversationID) }
         didSyncTopic(botID: botID, conversationID: conversationID)
         return feed
     }

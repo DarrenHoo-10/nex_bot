@@ -21,7 +21,7 @@ struct MemorySettingsSection: View {
         return id.isEmpty ? "未配置" : provider?.displayName(id) ?? id
     }
     private var scope: String {
-        "\(active)|\(workspace.state?.sync.privacyEpoch ?? 0)|\(provider?.id ?? "")|\(config?.providerID ?? "")|\(config?.endpoint ?? "")"
+        "\(active)|\(workspace.state?.sync.coreId ?? "")|\(provider?.id ?? "")|\(config?.providerID ?? "")|\(config?.endpoint ?? "")"
     }
 
     var body: some View {

@@ -85,7 +85,13 @@ public struct SyncIdentity: Codable, Sendable, Equatable {
         let since: Int
         let tasks: [String]
     }
+    /// Messages withdrawn under `epoch`. Core sends the recent ones so clients can hide them at once.
+    struct RemovedMessages: Codable, Sendable {
+        let epoch: Int
+        let ids: [String]
+    }
     var callRetention: CallRetention?
+    var removed: [RemovedMessages]?
     public var cursor: Int
     public var privacyEpoch: Int
     public var coreId: String
@@ -110,15 +116,23 @@ public struct SyncIdentity: Codable, Sendable, Equatable {
         revision = c.lenient(.init("revision"))?.intValue
         at = c.lenient(.init("at"))?.intValue
         callRetention = try? c.decode(CallRetention.self, forKey: .init("callRetention"))
+        removed = try? c.decode([RemovedMessages].self, forKey: .init("removed"))
     }
     func isCallRetention(after previous: SyncIdentity) -> Bool {
         guard let batch = callRetention, batch.since >= 0, batch.since <= previous.privacyEpoch,
               !batch.tasks.isEmpty, batch.tasks.allSatisfy({ !$0.isEmpty }) else { return false }
         return coreId == previous.coreId && privacyEpoch > previous.privacyEpoch
     }
+    /// The same Core withdrew some content: the workspace stays and is refreshed in place.
+    func isPrivacyUpdate(after previous: SyncIdentity) -> Bool {
+        coreId == previous.coreId && privacyEpoch > previous.privacyEpoch
+    }
+    public func removedMessages(after previous: SyncIdentity) -> Set<String> {
+        Set((removed ?? []).filter { $0.epoch > previous.privacyEpoch }.flatMap(\.ids))
+    }
     public func canKeepWorkspace(after previous: SyncIdentity) -> Bool {
         if sameGeneration(as: previous) { return true }
-        return cursor >= previous.cursor && (sameDurableStore(as: previous) || isCallRetention(after: previous))
+        return cursor >= previous.cursor && (sameDurableStore(as: previous) || isPrivacyUpdate(after: previous))
     }
     /// True when `self` and `other` belong to the same Core workspace (`coreId`) and `self` predates `other`
     /// under Core's durable ordering (`privacyEpoch`, then `cursor`, and `revision` only within the same `bootId`).

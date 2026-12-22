@@ -55,6 +55,7 @@ struct ConversationSearchRows: View {
             }
         }
         .task { await search.start() }
+        .onChange(of: workspace.sync?.privacyEpoch) { Task { await search.refresh() } }
         .debugCommand { command, arg in
             // searchopen <n>: the n-th hit, like a tap on its row.
             if command == "searchopen", let n = Int(arg), search.results.indices.contains(n) { open(search.results[n]) }

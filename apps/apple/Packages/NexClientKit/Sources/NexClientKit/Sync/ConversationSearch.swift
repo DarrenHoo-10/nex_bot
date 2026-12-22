@@ -23,12 +23,12 @@ public final class ConversationSearch {
     public var isEmpty: Bool { isLoaded && !isLoading && error == nil && results.isEmpty }
 
     @ObservationIgnored private let workspace: WorkspaceStore
-    @ObservationIgnored private let sync: SyncIdentity?
+    @ObservationIgnored private var sync: SyncIdentity?
     @ObservationIgnored private var nextBefore: Int?
     @ObservationIgnored private var inFlight = false
 
     /// `query` is trimmed and cut to ``maxLength``. The workspace's current sync identity is pinned: results from another
-    /// generation (Core restarted, privacy reset) are discarded.
+    /// Core run are discarded, and pages from different privacy epochs are never joined.
     public init(query: String, workspace: WorkspaceStore) {
         self.query = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxLength))
         self.workspace = workspace
@@ -48,16 +48,27 @@ public final class ConversationSearch {
     /// Repeats the request that failed (the first page when none has arrived yet).
     public func retry() async { await load(before: nextBefore) }
 
-    func load(before: Int?) async {
+    /// Reads the results again after messages were withdrawn, keeping the current list until they arrive.
+    public func refresh() async { if isLoaded { await load(before: nil, quiet: true) } }
+
+    func load(before start: Int?, quiet: Bool = false) async {
         guard !inFlight else { return }
-        inFlight = true; isLoading = true; error = nil
+        var before = start
+        inFlight = true; isLoading = !quiet; error = nil
         defer { inFlight = false; isLoading = false }
         do {
-            let page = try await workspace.client.searchConversations(query: query, before: before)
+            var page = try await workspace.client.searchConversations(query: query, before: before)
             guard !Task.isCancelled else { return }
-            if let sync, !page.sync.sameGeneration(as: sync) {
+            if let sync, page.sync.coreId != sync.coreId || page.sync.bootId != sync.bootId {
                 results = []; nextBefore = nil; error = searchChangedMessage; return
             }
+            let outdated = workspace.sync.map { page.sync.privacyEpoch < $0.privacyEpoch } ?? false
+            if outdated || (before != nil && page.sync.privacyEpoch != sync?.privacyEpoch) {
+                before = nil
+                page = try await workspace.client.searchConversations(query: query, before: nil)
+                guard !Task.isCancelled else { return }
+            }
+            sync = page.sync
             results = before == nil ? page.results : results + page.results
             nextBefore = page.nextBefore
             isLoaded = true

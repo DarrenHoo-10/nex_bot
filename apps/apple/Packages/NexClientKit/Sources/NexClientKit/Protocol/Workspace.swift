@@ -1033,3 +1033,14 @@ public struct ClientSessionList: Codable, Sendable {
         maxSessions = c.lenient(.init("maxSessions"))?.intValue
     }
 }
+
+extension Array where Element == AgentMessage {
+    /// The rows that may stay on screen after a privacy update: withdrawn messages go, expired call details are cleared.
+    public func keeping(from previous: SyncIdentity, to next: SyncIdentity) -> [AgentMessage] {
+        if next.isCallRetention(after: previous) {
+            return map { $0.removingExpiredCallDetails(from: previous, to: next) }
+        }
+        let removed = next.removedMessages(after: previous)
+        return removed.isEmpty ? self : filter { !removed.contains($0.id) }
+    }
+}

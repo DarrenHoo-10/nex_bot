@@ -139,6 +139,7 @@ private struct LibraryWorkspace: View {
             }
         }
         .task(id: retry) { await model.start(revalidate: revalidate) }
+        .onChange(of: model.workspace.sync?.privacyEpoch) { Task { await model.refresh() } }
         .onDisappear { model.stop() }
     }
 }
@@ -419,6 +420,15 @@ struct LibraryBrowser: View {
                 LibraryDetail(item: result.item, showEvidence: result.inEvidence)
             }
         }
+        .onChange(of: model.workspace.sync?.privacyEpoch) { Task { await refresh() } }
+    }
+
+    /// Withdrawn memory leaves the list and its open sheet; the search and filter stay.
+    private func refresh() async {
+        await load()
+        guard let selection, case .ready(let library) = phase,
+              !library.items.contains(where: { $0.id == selection.id }) else { return }
+        self.selection = nil
     }
 
     private func load() async {
@@ -535,6 +545,7 @@ struct LibraryItemSheet: View {
                 if item == nil { model.handle(CoreError.identityChanged("记忆已不可用"), stale: true) }
             } catch { if !model.handle(error) { self.error = CoreError.wrap(error).message } }
         }
+        .onChange(of: model.workspace.sync?.privacyEpoch) { retry += 1 }
     }
 }
 
@@ -607,6 +618,7 @@ private struct LibraryDirectItemView: View {
             }
         }
         .libraryBack(exit)
+        .onChange(of: model.workspace.sync?.privacyEpoch) { retry += 1 }
         .task(id: retry) {
             error = nil
             loaded = false

@@ -903,12 +903,12 @@ private struct ExternalBotListAvatarButton: View {
     }
 }
 
-/// A new search starts when the text changes or the account's history generation does (Core restarted, privacy reset).
+/// A new search starts when the text changes or the account's Core does (another Core or a restart).
 private struct SearchIdentity: Hashable {
     let query: String
-    let coreID: String?, bootID: String?, privacyEpoch: Int?
+    let coreID: String?, bootID: String?
     init(query: String, sync: SyncIdentity?) {
-        self.query = query; coreID = sync?.coreId; bootID = sync?.bootId; privacyEpoch = sync?.privacyEpoch
+        self.query = query; coreID = sync?.coreId; bootID = sync?.bootId
     }
 }
 
