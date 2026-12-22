@@ -486,7 +486,7 @@ export function RequestCard({
   }
 
   if (!pending) {
-    const tone = state === "denied" ? "deny" : state === "allowed" || state === "always" || state === "answered" ? "ok" : "idle";
+    const tone = state === "denied" ? "deny" : state === "allowed" || state === "always" || state === "answered" || state === "delivered" ? "ok" : "idle";
     const resolvedLabel = question ? (view.questions?.map((item) => item.question).join(" / ") || view.summary || "提问") : view.tool;
     return (
       <article

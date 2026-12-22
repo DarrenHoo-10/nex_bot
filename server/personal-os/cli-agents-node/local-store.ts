@@ -314,9 +314,11 @@ export class CliLocalStore {
   /** A Core outbox entry can be replayed with a new op id after a lost reply.
    * Keep the accepted result keyed by the durable client message id so a retry
    * never pastes the same prompt into Codex twice. */
-  clientMessage(ref: string, clientMessageId: string): StoredReply | null {
-    const row = this.db.prepare("SELECT result_json FROM client_messages WHERE ref=? AND client_message_id=?").get(ref, clientMessageId) as Row | undefined;
+  clientMessage(ref: string, clientMessageId: string, text: string): StoredReply | null {
+    const row = this.db.prepare("SELECT text,result_json FROM client_messages WHERE ref=? AND client_message_id=?").get(ref, clientMessageId) as Row | undefined;
     if (!row) return null;
+    // Reuse the original receipt only for the same Codex outbox payload.
+    if (ref.startsWith("codex:") && row.text !== text) return { ok: false, error: { code: "conflict" } };
     try { return JSON.parse(String(row.result_json)) as StoredReply; }
     catch { return { ok: false, error: { code: "unknown" } }; }
   }

@@ -38,9 +38,9 @@ struct LogoutConfirmation: View {
                     .focused($cancelFocused).focusEffectDisabled()
                     .keyboardShortcut(.defaultAction)
                     Button(action: run) {
-                        Text(pending ? "正在退出…" : "退出登录").font(Theme.font(12, weight: .medium)).foregroundStyle(.white)
+                        Text(pending ? "正在退出…" : "退出登录").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.primaryForeground)
                             .padding(.horizontal, 18).frame(height: 38)
-                            .background(Theme.brand, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .background(Theme.primary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .opacity(pending ? 0.7 : 1)
                             .contentShape(Rectangle())
                     }

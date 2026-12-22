@@ -239,7 +239,7 @@ struct AccountChoiceView: View {
     }
 
     private func action(_ title: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) { Text(title).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
+        Button(action: perform) { Text(title).frame(maxWidth: .infinity) }.primaryProminentButton()
     }
 
     private var canLink: Bool { !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty }

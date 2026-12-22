@@ -300,6 +300,8 @@ public struct CliPasteRange: Codable, Hashable, Sendable {
         for range in ranges {
             guard range.start >= 0, range.length > 0, range.start <= size - range.length,
                   let span = Range(NSRange(location: range.start, length: range.length), in: text),
+                  // Foundation can return a UTF-16 offset inside an emoji. Keep the original message intact.
+                  String.Index(span.lowerBound, within: text) != nil, String.Index(span.upperBound, within: text) != nil,
                   span.lowerBound >= end else { return (text, []) }
             parts.append(String(text[end..<span.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
             pastes.append(String(text[span]))

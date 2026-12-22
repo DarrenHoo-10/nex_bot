@@ -1,9 +1,60 @@
-import { publicMessage, publicModelFailure, publicTask } from "./model-errors.ts";
+import { SERVICE_BUSY } from "../../shared/public-errors.ts";
+import { MODEL_CONNECTION_FAILURE, publicMessage, publicModelFailure, publicTask } from "./model-errors.ts";
 import { CoreStore, id, now, text, type Row } from "./store.ts";
 import { AgentModule } from "./agents.ts";
 
+export const ROUTINE_MAX_ATTEMPTS = 5;
+export const ROUTINE_RETRY_BASE_MS = 15_000;
+export const ROUTINE_RETRY_MAX_MS = 240_000;
+
+const RETRYABLE_PUBLIC_FAILURES = new Set<string>([
+  MODEL_CONNECTION_FAILURE,
+  SERVICE_BUSY,
+  "服务响应超时，请稍后重试",
+  "请求太频繁，请稍后再试。",
+  "网络连接失败，请检查网络后重试",
+]);
+
+/** Only strictly read-only tools may have run before an automatic retry; any mutation or dispatch prevents auto-retry. */
+const ROUTINE_RETRY_SAFE_READ_TOOLS = new Set<string>([
+  "tool.search",
+  "memory.search",
+  "memory.read",
+  "secret.list",
+  "agent.directory",
+  "todo.list",
+  "routine.list",
+  "device.inventory",
+  "device.info",
+  "device.list",
+  "device.read",
+  "skill.list",
+  "skill.read",
+  "connector.list",
+  "connector.tools",
+  "attachment.read",
+  "image.models",
+  "job.list",
+  "cli.list",
+  "cli.read",
+  "web.fetch",
+]);
+
+export function routineRetryDelayMs(attempt: number): number {
+  const step = Math.max(0, Math.floor(attempt) - 1);
+  return Math.min(ROUTINE_RETRY_BASE_MS * (2 ** step), ROUTINE_RETRY_MAX_MS);
+}
+
+export function isRetryableRoutineFailure(rawSummary: string): boolean {
+  const trimmed = rawSummary.trim();
+  if (!trimmed) return false;
+  return RETRYABLE_PUBLIC_FAILURES.has(publicModelFailure(trimmed));
+}
+
 function publicOccurrence(row: Row): Row {
-  return row.status === "failed" && row.reason ? { ...row, reason: publicModelFailure(String(row.reason)) } : row;
+  return (row.status === "failed" || row.status === "retrying") && row.reason
+    ? { ...row, reason: publicModelFailure(String(row.reason)) }
+    : row;
 }
 
 export function nextDaily(time: string, zone: string, after: number): number {
@@ -23,7 +74,9 @@ export function nextDaily(time: string, zone: string, after: number): number {
 
 export class RoutineModule {
   private timer?: NodeJS.Timeout;
-  constructor(readonly store: CoreStore, readonly agents: AgentModule) {}
+  constructor(readonly store: CoreStore, readonly agents: AgentModule) {
+    agents.routines = this;
+  }
   start() { this.timer = setInterval(() => this.tick(), 5000); this.timer.unref(); this.tick(); }
   close() { clearInterval(this.timer); }
   list() { return this.store.all("SELECT * FROM agent_routines WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND deleted_at IS NULL ORDER BY created_at DESC"); }
@@ -37,7 +90,11 @@ export class RoutineModule {
     const messages = task ? this.store.all("SELECT id,role,content,source_key,created_at FROM transcript WHERE task_id=? ORDER BY created_at,rowid", task.id) : [];
     const steps = task ? this.store.all("SELECT id,tool_name,status,created_at FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid", task.id).map((call) => ({ ...call, summary: String(call.tool_name), preview: "" })) : [];
     const streaming = task ? this.agents.runtime.workers.get(String(task.id))?.streaming ?? "" : "";
-    return { occurrence: publicOccurrence(occurrence), task: task && publicTask(task), messages: messages.map(publicMessage).map(({ source_key: _source, ...message }) => message), steps, streaming };
+    const attempts = this.store.all(
+      "SELECT attempt,task_id,status,error,started_at,finished_at FROM routine_occurrence_attempts WHERE occurrence_id=? ORDER BY attempt",
+      occurrenceId,
+    ).map((row) => row.status === "failed" && row.error ? { ...row, error: publicModelFailure(String(row.error)) } : row);
+    return { occurrence: publicOccurrence(occurrence), task: task && publicTask(task), messages: messages.map(publicMessage).map(({ source_key: _source, ...message }) => message), steps, streaming, attempts };
   }
   tool(call: Row, args: Record<string, unknown>) {
     const botId = String(call.bot_id);
@@ -110,7 +167,7 @@ export class RoutineModule {
     this.store.transaction(() => {
       if (old) {
         this.store.run("UPDATE agent_routines SET name=?,prompt=?,schedule_kind=?,interval_ms=?,local_time=?,time_zone=?,next_due_at=?,task_kind=?,run_at=?,version=version+1 WHERE id=?", name, prompt, kind, interval, localTime, zone, due, taskKind, runAt, routineId);
-        if (timingChanged) this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='计划时间已修改',finished_at=? WHERE routine_id=? AND status='pending' AND trigger_source='schedule'", now(), routineId);
+        if (timingChanged) this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='计划时间已修改',retry_at=NULL,finished_at=? WHERE routine_id=? AND status IN ('pending','retrying') AND trigger_source='schedule'", now(), routineId);
       } else this.store.insert("agent_routines", { id: routineId, bot_id: botId, name, prompt, schedule_kind: kind, interval_ms: interval, local_time: localTime, time_zone: zone, enabled: 1, next_due_at: due, task_kind: taskKind, run_at: runAt, created_at: now() });
       this.store.audit("routine.configure", "routine", routineId, { botId, scheduleKind: kind });
     });
@@ -127,7 +184,7 @@ export class RoutineModule {
         due = row.schedule_kind === "daily" ? nextDaily(String(row.local_time), String(row.time_zone), now()) : now() + Number(row.interval_ms);
       }
       this.store.run("UPDATE agent_routines SET enabled=?,next_due_at=?,version=version+1 WHERE id=?", enabled ? 1 : 0, due, routineId);
-      if (!enabled) this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='计划已暂停',finished_at=? WHERE routine_id=? AND status='pending' AND trigger_source='schedule'", now(), routineId);
+      if (!enabled) this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='计划已暂停',retry_at=NULL,finished_at=? WHERE routine_id=? AND status IN ('pending','retrying') AND trigger_source='schedule'", now(), routineId);
       this.store.audit("routine.toggle", "routine", routineId, { enabled });
     }); this.agents.runtime.changed();
   }
@@ -138,7 +195,7 @@ export class RoutineModule {
       if (row.deleted_at !== null) throw new Error("例行任务已删除");
       const at = now();
       this.store.run("UPDATE agent_routines SET enabled=0,version=version+1,deleted_at=? WHERE id=?", at, routineId);
-      this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='计划已删除',finished_at=? WHERE routine_id=? AND status='pending'", at, routineId);
+      this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='计划已删除',retry_at=NULL,finished_at=? WHERE routine_id=? AND status IN ('pending','retrying')", at, routineId);
       this.store.audit("routine.delete", "routine", routineId, { botId: row.bot_id });
     });
     this.agents.runtime.changed();
@@ -158,9 +215,111 @@ export class RoutineModule {
     // HTTP retries reuse the occurrence; manual runs also work on paused plans.
     this.tick();
   }
+  private hasOnlyRetrySafeToolCalls(taskId: string): boolean {
+    if (this.store.get("SELECT 1 FROM a2a_messages WHERE parent_task_id=? LIMIT 1", taskId)) return false;
+    const calls = this.store.all("SELECT tool_name FROM tool_calls WHERE task_id=?", taskId);
+    return calls.every((row) => ROUTINE_RETRY_SAFE_READ_TOOLS.has(String(row.tool_name)));
+  }
+  /** Settles a routine occurrence when its current task ends; enters exponential backoff on retryable, side-effect-free failures. */
+  settleTask(taskId: string, at = now()): boolean {
+    let shouldReport = false;
+    let handled = false;
+    this.store.transaction(() => {
+      const occurrence = this.store.get(
+        `SELECT o.*, r.deleted_at AS routine_deleted_at, b.status AS bot_status
+         FROM routine_occurrences o
+         JOIN agent_routines r ON r.id=o.routine_id
+         JOIN bots b ON b.id=r.bot_id
+         WHERE o.task_id=?`,
+        taskId,
+      );
+      if (!occurrence) return;
+      handled = true;
+      if (occurrence.status !== "running") return;
+      const task = this.store.get("SELECT * FROM tasks WHERE id=? AND ended_at IS NOT NULL", taskId);
+      if (!task) return;
+      const endedAt = Number(task.ended_at ?? at);
+      const rawSummary = String(task.result_summary ?? "").trim();
+      const attemptStatus = task.status === "succeeded" ? "succeeded" : task.status === "cancelled" ? "cancelled" : "failed";
+      const publicError = attemptStatus === "failed" ? publicModelFailure(rawSummary || "执行失败") : null;
+      this.store.run(
+        "UPDATE routine_occurrence_attempts SET status=?,error=?,finished_at=? WHERE task_id=?",
+        attemptStatus,
+        publicError,
+        endedAt,
+        taskId,
+      );
+      if (attemptStatus === "succeeded") {
+        this.store.run("UPDATE routine_occurrences SET status='succeeded',retry_at=NULL,reason=NULL,finished_at=? WHERE id=?", endedAt, occurrence.id);
+        shouldReport = true;
+        return;
+      }
+      if (attemptStatus === "cancelled") {
+        this.store.run("UPDATE routine_occurrences SET status='cancelled',retry_at=NULL,finished_at=? WHERE id=?", endedAt, occurrence.id);
+        shouldReport = true;
+        return;
+      }
+      const attempt = Math.max(1, Number(occurrence.attempt || 1));
+      const maxAttempts = Math.max(1, Number(occurrence.max_attempts || ROUTINE_MAX_ATTEMPTS));
+      const delayMs = routineRetryDelayMs(attempt);
+      const retryAt = endedAt + delayMs;
+      const withinExpiry = occurrence.expires_at === null || occurrence.expires_at === undefined || retryAt <= Number(occurrence.expires_at);
+      const canRetry =
+        task.status === "failed" &&
+        occurrence.routine_deleted_at === null &&
+        occurrence.bot_status === "active" &&
+        attempt < maxAttempts &&
+        withinExpiry &&
+        isRetryableRoutineFailure(rawSummary) &&
+        this.hasOnlyRetrySafeToolCalls(taskId);
+      if (canRetry) {
+        this.store.run(
+          "UPDATE routine_occurrences SET status='retrying',retry_at=?,reason=?,finished_at=NULL WHERE id=?",
+          retryAt,
+          publicError,
+          occurrence.id,
+        );
+        this.store.audit("routine.retry_scheduled", "routine", String(occurrence.routine_id), {
+          occurrenceId: occurrence.id,
+          taskId,
+          attempt,
+          maxAttempts,
+          delayMs,
+          retryAt,
+          reason: publicError,
+        });
+        return;
+      }
+      this.store.run(
+        "UPDATE routine_occurrences SET status='failed',retry_at=NULL,reason=?,finished_at=? WHERE id=?",
+        publicError,
+        endedAt,
+        occurrence.id,
+      );
+      shouldReport = true;
+    });
+    if (shouldReport) this.agents.reportRoutine(taskId);
+    return handled;
+  }
   private enqueue(routine: Row, scheduled: number, at: number, trigger: "manual" | "schedule", occurrenceId: string = id()) {
     const grace = routine.task_kind === "reminder" ? 300_000 : routine.task_kind === "monitor" ? Math.min(Number(routine.interval_ms ?? 900_000), 900_000) : routine.task_kind === "report" ? 43_200_000 : 1_800_000;
-    this.store.run("INSERT OR IGNORE INTO routine_occurrences(id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", occurrenceId, routine.id, routine.version, scheduled, "pending", at, routine.name, routine.prompt, routine.task_kind, trigger, trigger === "manual" ? null : scheduled + grace);
+    this.store.run(
+      "INSERT OR IGNORE INTO routine_occurrences(id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at,attempt,max_attempts,retry_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      occurrenceId,
+      routine.id,
+      routine.version,
+      scheduled,
+      "pending",
+      at,
+      routine.name,
+      routine.prompt,
+      routine.task_kind,
+      trigger,
+      trigger === "manual" ? null : scheduled + grace,
+      0,
+      ROUTINE_MAX_ATTEMPTS,
+      null,
+    );
   }
   tick(at = now()) {
     if (this.agents.runtime.closing) return;
@@ -173,33 +332,76 @@ export class RoutineModule {
           let candidate = nextDaily(String(routine.local_time), String(routine.time_zone), Math.max(due - 1, at - 49 * 3_600_000));
           while (candidate <= at) { due = candidate; candidate = nextDaily(String(routine.local_time), String(routine.time_zone), candidate); }
         }
-        this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已合并到最新一次执行',finished_at=? WHERE routine_id=? AND status='pending' AND trigger_source='schedule'", at, routine.id);
+        this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已合并到最新一次执行',retry_at=NULL,finished_at=? WHERE routine_id=? AND status IN ('pending','retrying') AND trigger_source='schedule'", at, routine.id);
         this.enqueue(routine, due, at, "schedule");
         const next = routine.schedule_kind === "once" ? null : routine.schedule_kind === "daily" ? nextDaily(String(routine.local_time), String(routine.time_zone), at) : due + Number(routine.interval_ms);
         this.store.run("UPDATE agent_routines SET next_due_at=?,enabled=? WHERE id=?", next, next === null ? 0 : 1, routine.id);
       }
-      this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',finished_at=? WHERE status='pending' AND expires_at<?", at, at);
-      for (const expired of this.store.all("SELECT o.id,o.task_id FROM routine_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.status='running' AND o.expires_at<? AND t.ended_at IS NULL AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id=t.id)", at)) {
-        this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',finished_at=? WHERE id=?", at, expired.id);
-        this.agents.runtime.cancel(String(expired.task_id), "已超过允许迟到时间，本次定时任务未执行");
+      this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',retry_at=NULL,finished_at=? WHERE status='pending' AND expires_at<?", at, at);
+      this.store.run("UPDATE routine_occurrences SET status='failed',retry_at=NULL,finished_at=? WHERE status='retrying' AND expires_at<?", at, at);
+      for (const expired of this.store.all("SELECT o.id,o.task_id,o.attempt FROM routine_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.status='running' AND o.expires_at<? AND t.ended_at IS NULL AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id=t.id)", at)) {
+        if (Number(expired.attempt) > 1) {
+          this.store.run("UPDATE routine_occurrences SET status='failed',retry_at=NULL,finished_at=? WHERE id=?", at, expired.id);
+          this.store.run("UPDATE routine_occurrence_attempts SET status='cancelled',finished_at=? WHERE task_id=?", at, expired.task_id);
+          this.agents.runtime.cancel(String(expired.task_id), "已超过允许重试时间，本次定时任务未完成");
+        } else {
+          this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',retry_at=NULL,finished_at=? WHERE id=?", at, expired.id);
+          this.store.run("UPDATE routine_occurrence_attempts SET status='skipped',finished_at=? WHERE task_id=?", at, expired.task_id);
+          this.agents.runtime.cancel(String(expired.task_id), "已超过允许迟到时间，本次定时任务未执行");
+        }
       }
-      for (const occurrence of this.store.all("SELECT o.id,t.status,t.ended_at FROM routine_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.status='running' AND t.ended_at IS NOT NULL")) this.store.run("UPDATE routine_occurrences SET status=?,finished_at=? WHERE id=?", occurrence.status === "succeeded" ? "succeeded" : occurrence.status === "cancelled" ? "cancelled" : "failed", occurrence.ended_at, occurrence.id);
+      for (const occurrence of this.store.all("SELECT o.task_id FROM routine_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.status='running' AND t.ended_at IS NOT NULL")) {
+        this.settleTask(String(occurrence.task_id), at);
+      }
       if (!this.store.config()?.configured) return;
       // One background child per assistant; a blocked assistant never occupies another's slot.
-      for (const occurrence of this.store.all("SELECT o.*,r.bot_id FROM routine_occurrences o JOIN agent_routines r ON r.id=o.routine_id JOIN bots b ON b.id=r.bot_id WHERE o.status='pending' AND r.deleted_at IS NULL AND b.status='active' AND b.id NOT IN (SELECT bot_id FROM external_bots) ORDER BY o.scheduled_at,o.rowid")) {
+      for (const occurrence of this.store.all(
+        `SELECT o.*,r.bot_id FROM routine_occurrences o
+         JOIN agent_routines r ON r.id=o.routine_id
+         JOIN bots b ON b.id=r.bot_id
+         WHERE (o.status='pending' OR (o.status='retrying' AND o.retry_at<=?))
+           AND r.deleted_at IS NULL AND b.status='active'
+           AND b.id NOT IN (SELECT bot_id FROM external_bots)
+         ORDER BY COALESCE(o.retry_at,o.scheduled_at),o.rowid`,
+        at,
+      )) {
         if (this.store.get("SELECT t.id FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE l.bot_id=? AND l.origin='routine' AND t.ended_at IS NULL", occurrence.bot_id)) continue;
         this.store.db.exec("SAVEPOINT routine_dispatch");
         try {
-          const task = this.agents.startRoutine(String(occurrence.bot_id), String(occurrence.prompt), String(occurrence.name), `routine:${occurrence.id}`);
-          if (task) this.store.run("UPDATE routine_occurrences SET status='running',task_id=? WHERE id=?", task, occurrence.id);
+          const nextAttempt = Number(occurrence.attempt || 0) + 1;
+          const sourceKey = nextAttempt === 1 ? `routine:${occurrence.id}` : `routine:${occurrence.id}:attempt:${nextAttempt}`;
+          const task = this.agents.startRoutine(String(occurrence.bot_id), String(occurrence.prompt), String(occurrence.name), sourceKey);
+          if (task) {
+            this.store.run(
+              "UPDATE routine_occurrences SET status='running',task_id=?,attempt=?,retry_at=NULL,reason=NULL WHERE id=?",
+              task,
+              nextAttempt,
+              occurrence.id,
+            );
+            this.store.run(
+              "INSERT OR IGNORE INTO routine_occurrence_attempts(occurrence_id,attempt,task_id,status,started_at) VALUES(?,?,?,'running',?)",
+              occurrence.id,
+              nextAttempt,
+              task,
+              at,
+            );
+          }
           this.store.db.exec("RELEASE routine_dispatch");
         } catch (error) {
           this.store.db.exec("ROLLBACK TO routine_dispatch; RELEASE routine_dispatch");
-          this.store.run("UPDATE routine_occurrences SET status='failed',reason=?,finished_at=? WHERE id=?", error instanceof Error ? publicModelFailure(error.message) : "无法派发任务", at, occurrence.id);
+          this.store.run("UPDATE routine_occurrences SET status='failed',reason=?,retry_at=NULL,finished_at=? WHERE id=?", error instanceof Error ? publicModelFailure(error.message) : "无法派发任务", at, occurrence.id);
         }
       }
     });
-    for (const task of this.store.all("SELECT t.id FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE l.origin='routine' AND t.ended_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM routine_occurrences o WHERE o.task_id=t.id AND o.status='skipped') AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=t.id) AND NOT EXISTS(SELECT 1 FROM agent_messages m WHERE m.task_id=t.id AND (m.source_key='routine-report:'||t.id OR m.source_key LIKE 'answer:%' OR m.source_key LIKE 'error:%'))")) this.agents.reportRoutine(String(task.id));
+    for (const task of this.store.all(
+      `SELECT t.id FROM tasks t
+       JOIN agent_task_links l ON l.task_id=t.id
+       WHERE l.origin='routine' AND t.ended_at IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM routine_occurrences o WHERE o.task_id=t.id AND (o.status IN ('pending','running','retrying','skipped') OR (o.status='cancelled' AND t.status!='cancelled')))
+         AND NOT EXISTS(SELECT 1 FROM routine_occurrence_attempts a JOIN routine_occurrences o ON o.id=a.occurrence_id WHERE a.task_id=t.id AND (o.task_id!=t.id OR o.status IN ('pending','running','retrying','skipped')))
+         AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=t.id)
+         AND NOT EXISTS(SELECT 1 FROM agent_messages m WHERE m.task_id=t.id AND (m.source_key='routine-report:'||t.id OR m.source_key LIKE 'answer:%' OR m.source_key LIKE 'error:%'))`,
+    )) this.agents.reportRoutine(String(task.id));
     this.agents.runtime.startRecovered(); this.agents.runtime.changed();
   }
 }

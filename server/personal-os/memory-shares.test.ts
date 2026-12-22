@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -56,6 +56,14 @@ const phrases = { title: '经典语句', content: '包的兄弟：有人问能�
 const share = (f: Fixture, documentId: string, chatId = GROUP, shared = true, confirmed = false) => setDocumentShare(f.app.store, { documentId, appId: APP, chatId, shared, confirmed }, 'app');
 
 describe('the share table', () => {
+  // Two features merged with one number: whichever ran second was silently skipped in production.
+  it('has no migration number used twice', () => {
+    const source = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
+    const numbers = [...source.matchAll(/insert\("schema_migrations", \{ version: (\d+)/g)].map((match) => match[1]);
+    expect(numbers.length).toBeGreaterThan(20);
+    expect(numbers.filter((number, index) => numbers.indexOf(number) !== index)).toEqual([]);
+  });
+
   it('is created on a database whose migration 122 was the platform rebuild', () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'nex-shares-')), key = randomBytes(32);
     try {

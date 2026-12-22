@@ -472,16 +472,16 @@
 /* context ring: how much of the window the last request used */
 .na-stage .cli-app .na-context .na-context-track{stroke:var(--na-line)}
 .na-stage .cli-app .na-context .na-context-fill{stroke:var(--na-accent);transition:stroke-dasharray 300ms ease}
-.na-stage .cli-app .na-context[data-level="high"] .na-context-fill{stroke:#d68a12}
-.na-stage .cli-app .na-context[data-level="full"] .na-context-fill{stroke:#c2410c}
+.na-stage .cli-app .na-context[data-level="high"] .na-context-fill{stroke:var(--na-warn)}
+.na-stage .cli-app .na-context[data-level="full"] .na-context-fill{stroke:var(--na-danger)}
 .na-message-box .na-compose-pop[data-panel="context"]{min-width:220px}
 .na-context-detail{display:grid;gap:7px;padding:6px 6px 4px;color:var(--na-ink);font-size:12.5px}
 .na-context-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
 .na-context-head strong{font-size:15px;font-variant-numeric:tabular-nums}
-.na-context-bar{height:6px;overflow:hidden;border-radius:999px;background:var(--na-inset)}
-.na-context-bar span{display:block;height:100%;border-radius:999px;background:var(--na-accent)}
-.na-context-detail[data-level="high"] .na-context-bar span{background:#d68a12}
-.na-context-detail[data-level="full"] .na-context-bar span{background:#c2410c}
+.na-context-bar{height:6px;overflow:hidden;border-radius:3px;background:rgba(0,0,0,.08)}
+.na-context-bar span{display:block;height:100%;border-radius:3px;background:var(--na-accent)}
+.na-context-detail[data-level="high"] .na-context-bar span{background:var(--na-warn)}
+.na-context-detail[data-level="full"] .na-context-bar span{background:var(--na-danger)}
 .na-context-detail small{color:var(--na-muted);font-size:11.5px;font-variant-numeric:tabular-nums}
 
 /* Unified desktop/mobile Plan A session list controls */

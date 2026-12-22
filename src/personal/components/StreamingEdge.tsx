@@ -103,11 +103,45 @@ export function useStreamReveal(target: string, active = true, initialLength = 0
   return target.slice(0, end);
 }
 
+export function streamingTail(bubble: Element, mark: Element, cached?: Text): Text | undefined {
+  const intact = bubble.lastChild === mark && (!cached || bubble.contains(cached));
+  if (intact && cached && !mark.contains(cached) && /\S/.test(cached.data)) {
+    // An append can leave the old tail connected but no longer last.
+    let node: Node = cached;
+    while (node !== bubble && (!node.nextSibling || node.nextSibling === mark)) node = node.parentNode!;
+    if (node === bubble) return cached;
+  }
+  // Walk backwards through trailing whitespace, images and empty Markdown blocks.
+  const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+  if (intact) {
+    walker.currentNode = mark;
+    for (let node = walker.previousNode(); node; node = walker.previousNode()) {
+      if (/\S/.test(node.nodeValue ?? "")) return node as Text;
+    }
+    return;
+  }
+  // Markdown may have replaced the cached block or moved the overlay.
+  let last: Text | undefined;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!mark.contains(node) && /\S/.test(node.nodeValue ?? "")) last = node as Text;
+  }
+  return last;
+}
+
 /** A steady caret after the newest word (plan §3). It is an overlay measured from the rendered text
  * after each update, so the Markdown React renders is never split or touched. Place it last inside
  * the bubble. When the text stops arriving it blinks twice and goes. */
 export function StreamingEdge({ text, active = true }: { text: string; active?: boolean }) {
   const edge = useRef<HTMLSpanElement>(null);
+  const tail = useRef<Text | undefined>(undefined);
+  const frame = useRef<number | null>(null);
+  const idle = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancel = useCallback(() => {
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    frame.current = null;
+    clearTimeout(idle.current);
+  }, []);
+  useLayoutEffect(() => cancel, [cancel]);
   useLayoutEffect(() => {
     const mark = edge.current, bubble = mark?.parentElement;
     if (!mark || !bubble) return;
@@ -115,29 +149,31 @@ export function StreamingEdge({ text, active = true }: { text: string; active?: 
       mark.removeAttribute("data-on");
       mark.removeAttribute("data-idle");
     };
-    if (!active) { hide(); return; }
-    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
-    let last: Text | undefined;
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (!mark.contains(node) && /\S/.test(node.nodeValue ?? "")) last = node as Text;
-    }
-    if (!last) { hide(); return; }
-    let end = last.length;
-    while (end > 0 && /\s/.test(last.data[end - 1] ?? "")) end--;
-    const range = document.createRange();
-    if (typeof range.getClientRects !== "function") { hide(); return; }
-    range.setStart(last, Math.max(0, end - 1));
-    range.setEnd(last, end);
-    const rects = range.getClientRects();
-    const glyph = rects[rects.length - 1];
-    if (!glyph) { hide(); return; }
-    const box = bubble.getBoundingClientRect();
-    mark.style.transform = `translate(${glyph.right - box.left}px, ${glyph.top - box.top}px)`;
-    mark.style.height = `${glyph.height}px`;
-    mark.setAttribute("data-on", "");
-    mark.removeAttribute("data-idle");
-    const idle = setTimeout(() => mark.setAttribute("data-idle", ""), 1200);
-    return () => clearTimeout(idle);
-  }, [text, active]);
+    if (!active) { cancel(); tail.current = undefined; hide(); return; }
+    if (frame.current !== null) return;
+    clearTimeout(idle.current);
+    const measure = () => {
+      frame.current = null;
+      const last = tail.current = streamingTail(bubble, mark, tail.current);
+      if (!last) { hide(); return; }
+      let end = last.length;
+      while (end > 0 && /\s/.test(last.data[end - 1] ?? "")) end--;
+      const range = document.createRange();
+      if (typeof range.getClientRects !== "function") { hide(); return; }
+      range.setStart(last, Math.max(0, end - 1));
+      range.setEnd(last, end);
+      const rects = range.getClientRects();
+      const glyph = rects[rects.length - 1];
+      if (!glyph) { hide(); return; }
+      const box = bubble.getBoundingClientRect();
+      mark.style.transform = `translate(${glyph.right - box.left}px, ${glyph.top - box.top}px)`;
+      mark.style.height = `${glyph.height}px`;
+      mark.setAttribute("data-on", "");
+      mark.removeAttribute("data-idle");
+      idle.current = setTimeout(() => mark.setAttribute("data-idle", ""), 1200);
+    };
+    if (typeof requestAnimationFrame === "function") frame.current = requestAnimationFrame(measure);
+    else measure();
+  }, [text, active, cancel]);
   return <span ref={edge} className="stream-edge" aria-hidden="true"><i className="stream-caret"/></span>;
 }

@@ -41,7 +41,7 @@ struct ContactsView: View {
                             .background(Theme.sidebar.ignoresSafeArea())
                             .toolbar(.hidden, for: .navigationBar)
                             .safeAreaInset(edge: .top, spacing: 0) {
-                                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+                                if hasDirectory, let notice = workspace.notice { NoticeBanner(text: notice) }
                             }
                     } detail: {
                         NavigationStack(path: $nav.path) {
@@ -203,7 +203,8 @@ struct ContactsView: View {
                         agentBoard = true
                     },
                     boardSelected: agentBoard && agentComposing == nil,
-                    shortcutsEnabled: agentComposing == nil && nav.path.isEmpty
+                    shortcutsEnabled: agentComposing == nil && nav.path.isEmpty,
+                    directoryCache: nav.agentDirectory
                 )
             } else {
                 botDirectoryBody
@@ -259,7 +260,8 @@ struct ContactsView: View {
         VStack(spacing: 0) {
             Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                 HStack {
-                    Label("待办", systemImage: "checklist")
+                    Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
+                    Text("待办")
                     Spacer(minLength: 8)
                     if let summary = workspace.state?.todoSummary {
                         TodoCountBadge(count: summary.total, attention: summary.attention)
@@ -280,8 +282,7 @@ struct ContactsView: View {
                 .contentShape(Rectangle())
             }
         }
-        .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
-        .cardStyle(radius: IOSToneRadius.lg)
+        .iosTonePress(.row).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
         .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
         .disabled(workspace.state == nil)
         content
@@ -307,7 +308,7 @@ struct ContactsView: View {
                 phoneHeader(tab)
                 sidebarColumn(for: tab)
             }
-            .background(Theme.canvas.ignoresSafeArea())
+            .background(Theme.sidebar.ignoresSafeArea())
             // Both sides of an interactive pop must agree about the system bar.
             // Workspace switching already lives in phoneHeader.
             .toolbar(.hidden, for: .navigationBar, .tabBar)
@@ -316,7 +317,7 @@ struct ContactsView: View {
                     .toolbar(.hidden, for: .tabBar)
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+                if hasDirectory, let notice = workspace.notice { NoticeBanner(text: notice) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if tab != .me && !nav.showMenu && !searchOpen {
@@ -329,7 +330,7 @@ struct ContactsView: View {
                     .frame(maxWidth: .infinity)
                     .background(
                         LinearGradient(
-                            colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
+                            colors: [Theme.sidebar.opacity(0), Theme.sidebar.opacity(0.85), Theme.sidebar],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -349,7 +350,7 @@ struct ContactsView: View {
             MeView(model: model, workspace: workspace, agents: agents)
         case .agent:
             VStack(spacing: 0) {
-                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
+                AgentSessionsView(model: agents, workspace: workspace, directoryCache: nav.agentDirectory, openModelSettings: { nav.openSettings(.model) }) { id in
                     workspace.select(id)
                     preferences.selectedAgentID = id
                     nav.openChat(id)
@@ -365,14 +366,17 @@ struct ContactsView: View {
         }
     }
 
+    private var effectiveSelectedBotID: String? {
+        preferences.selectedAgentID.flatMap { workspace.bot($0)?.id }
+            ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
+            ?? workspace.bots.first?.id
+    }
+
     @ViewBuilder private var splitDetailRoot: some View {
         if nav.rootTab == .agent {
             splitAgentDetail
         } else {
-            let targetID = preferences.selectedAgentID.flatMap { id in workspace.bots.contains(where: { $0.id == id }) ? id : nil }
-                ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
-                ?? workspace.bots.first?.id
-            if let id = targetID {
+            if let id = effectiveSelectedBotID {
                 if id == workspace.financeBotID {
                     if let topicID = nav.openTopics[id] {
                         FinanceTopicsView(
@@ -454,7 +458,7 @@ struct ContactsView: View {
                             .font(Theme.font(13, weight: .semibold))
                             .padding(.horizontal, 16).padding(.vertical, 8)
                             .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.primaryForeground)
                     }
                     .buttonStyle(.plain)
                     .disabled(!agents.devices.contains(where: \.online))
@@ -466,8 +470,11 @@ struct ContactsView: View {
         .toolbar(.visible, for: .navigationBar)
     }
 
+    /// The live snapshot, or the list saved by the last visit while the first snapshot is on its way.
+    private var hasDirectory: Bool { workspace.state != nil || !workspace.bots.isEmpty }
+
     @ViewBuilder private var content: some View {
-        if workspace.state == nil {
+        if !hasDirectory {
             VStack(spacing: 12) {
                 ProgressView()
                 Text(workspace.notice ?? "正在连接…").font(.footnote).foregroundStyle(Theme.muted)
@@ -479,7 +486,7 @@ struct ContactsView: View {
     }
 
     private var list: some View {
-        let groups = groups
+        let groups = searching ? (pinned: [], rest: []) : groups
         let labelInset = WorkspaceDirectory.inset + WorkspaceDirectory.labelInset
         return List {
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
@@ -516,6 +523,7 @@ struct ContactsView: View {
     }
 
     @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool) -> some View {
+        let selectedID = effectiveSelectedBotID
         if showHeader {
             Text(title).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
                 .listRowInsets(EdgeInsets(top: 8, leading: 22, bottom: 2, trailing: 22)).plainRow()
@@ -529,6 +537,12 @@ struct ContactsView: View {
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
             } label: {
                 ContactRow(bot: bot, workspace: workspace)
+                    .background {
+                        if selectedID == bot.id {
+                            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
+                        }
+                    }
             }
             .iosTonePress(.row)
             .overlay(alignment: .leading) {
@@ -543,7 +557,7 @@ struct ContactsView: View {
             }
             .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12)).plainRow()
             .swipeActions(edge: .leading) {
-                pinButton(bot).tint(Theme.brand)
+                pinButton(bot).tint(Theme.primary).foregroundStyle(Theme.primaryForeground)
             }
             .contextMenu {
                 pinButton(bot)
@@ -642,7 +656,7 @@ struct ContactsView: View {
     private var agentWaitingCount: Int {
         // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
         let summary = workspace.state?.cliAgents
-        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+        return agents.attentionNeedsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
     private var phoneBotToolbar: some View {
@@ -681,7 +695,7 @@ struct ContactsView: View {
                 HStack(spacing: 6) {
                     Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "checklist").accessibilityHidden(true)
+                            Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
                             Text("待办").fixedSize(horizontal: true, vertical: false)
                             if let summary = workspace.state?.todoSummary, summary.total > 0 {
                                 TodoCountBadge(count: summary.total, attention: summary.attention)
@@ -689,9 +703,8 @@ struct ContactsView: View {
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(Theme.secondary, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .iosTonePress(.row)
@@ -703,9 +716,8 @@ struct ContactsView: View {
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
-                        .padding(.leading, 9).padding(.trailing, 12).padding(.vertical, 5)
-                        .background(Theme.secondary, in: Capsule())
+                        .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .iosTonePress(.row)
@@ -776,31 +788,31 @@ extension View {
 }
 
 struct ContactRow: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let bot: Bot
     let workspace: WorkspaceStore
 
-    private var phrase: String { workspace.state?.workingPhrase(botID: bot.id) ?? "" }
-
     var body: some View {
+        let phrase = workspace.state?.workingPhrase(botID: bot.id) ?? ""
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: 46)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 6) {
-                    Text(bot.name).font(Theme.font(16, weight: .semibold)).lineLimit(1)
+                    Text(bot.name).font(typeSize >= .xxLarge ? .callout.weight(.medium) : Theme.font(14, weight: .medium)).lineLimit(1)
                     Spacer(minLength: 4)
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }
                 HStack(alignment: .center) {
-                    Text(preview).font(.footnote).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                    Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
                     Spacer(minLength: 4)
                     if let date = bot.lastMessageAt {
                         Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
                     }
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.onInk)
+                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.primaryForeground)
                             .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
-                            .background(Theme.brand, in: Capsule())
+                            .background(Theme.primary, in: Capsule())
                             .accessibilityLabel("\(bot.unreadCount) 条未读")
                     }
                 }
@@ -811,11 +823,22 @@ struct ContactRow: View {
         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
-    /// Task phrase, else the last message, else the instructions, else 开始一段对话.
-    private var preview: String {
-        if !phrase.isEmpty { return phrase }
+    // A snapshot re-evaluates every row; the last message rarely changed and stripping its Markdown takes nine regexes.
+    private static let previews = BoundedValueCache<UTF8StringKey, String>(
+        countLimit: 128, maxEntryCost: 16_384, maxTotalCost: 256_000
+    )
+
+    /// The last message, else the instructions, else 开始一段对话. A task phrase takes precedence.
+    private static func preview(_ bot: Bot) -> String {
         if let last = bot.lastMessage, !last.isEmpty {
-            let flat = AttachmentLink.preview(last)
+            let key = UTF8StringKey(last)
+            let flat: String
+            if let hit = previews.get(key) {
+                flat = hit
+            } else {
+                flat = AttachmentLink.preview(last)
+                previews.set(flat, for: key, cost: last.utf8.count)
+            }
             if !flat.isEmpty { return flat }
         }
         let instructions = bot.instructions.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)

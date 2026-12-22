@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, createElement, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "./api";
 import type { TodoItem } from "../../shared/personal-todos";
 
@@ -39,6 +39,9 @@ class FakeResizeObserver {
   unobserve() {}
   disconnect() {}
 }
+beforeAll(async () => {
+  await Promise.all([import("./panels"), import("./MemoryLibrary"), import("./groups"), import("./computer-preview/ComputerPreviewViewer")]);
+});
 beforeEach(async () => {
   sources.length = 0;
   observers.length = 0;
@@ -306,6 +309,31 @@ function mockPhoneWidth() {
   })) as typeof window.matchMedia;
   return originalMatchMedia;
 }
+
+it("publishes the phone directory before loading the selected bot's topics and unread history", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  try {
+    state = { ...state, bots: [{ ...state.bots[0], topic_count: 1, unread_count: 1, read_seq: 0 }] };
+    fixture.api.mockClear().mockImplementation(async (route: string) => {
+      if (route.startsWith("state?")) return state;
+      if (route.startsWith("agents/topics")) return { topics: [] };
+      if (route.startsWith("agents/messages")) return { sync, messages: [{ id: "reply", seq: 1, role: "assistant", content: "未读回复" }], streaming: [] };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-cold" })); });
+    const contact = container.querySelector<HTMLButtonElement>('.contact-item[data-agent="agent"]')!;
+    expect(contact.textContent).toContain("Fixture");
+    const reads = () => fixture.api.mock.calls.map(([path]) => path.split("?")[0]).filter(path => /^agents\/(topics|messages|read)$/.test(path));
+    expect(reads()).toEqual([]);
+    await act(async () => { contact.click(); });
+    expect(reads()).toEqual(["agents/topics", "agents/messages", "agents/read"]);
+    expect(container.querySelector(".transcript")?.textContent).toContain("未读回复");
+  } finally {
+    focus.mockRestore();
+    window.matchMedia = originalMatchMedia;
+  }
+});
 
 it("restores the phone directory and its dock after opening a Bot or a search hit", async () => {
   const originalMatchMedia = mockPhoneWidth();

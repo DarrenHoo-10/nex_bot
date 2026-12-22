@@ -600,10 +600,10 @@ struct ChatView: View {
                 Spacer(minLength: 8)
                 Text("去处理")
                     .font(Theme.font(13, weight: .semibold))
-                    .foregroundStyle(Theme.onInk)
+                    .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 12)
                     .frame(height: 30)
-                    .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                    .background(Theme.primary, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -625,6 +625,10 @@ struct ChatView: View {
                     follow.received(through: nextSeq) { previous in
                         conv.messages.reversed().prefix { $0.seq > previous }.filter { !$0.isFromUser }.count
                     }
+                }
+                .task(id: PrepareKey(first: conv.messages.first?.seq, last: conv.messages.last?.seq)) {
+                    // Newest first: rows above the screen are parsed before they are scrolled to.
+                    await ReplyPresentation.prepare(conv.messages.reversed().lazy.filter { !$0.isFromUser }.prefix(60).map(\.content))
                 }
                 .modifier(ChatFollowChanges(conversation: conv, bottomBar: bottomBarKey, plans: livePlansKey,
                                             processing: processing) {
@@ -690,14 +694,15 @@ struct ChatView: View {
                     Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
                 }
                 .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 16)
-                .transcriptContent(follow, proxy: proxy)
+                .transcriptContent(follow, proxy: proxy, anchorSizeChanges: true)
                 .frame(minHeight: area.size.height, alignment: .bottom)
                 .contentShape(Rectangle())
             }
             .scrollDismissesKeyboard(.interactively)
             .transcriptScroll(
                 follow, proxy: proxy,
-                paused: focusedID != nil || messageSelection != nil
+                paused: focusedID != nil || messageSelection != nil,
+                anchorSizeChanges: true
             )
             .iosDismissKeyboardOnTapAndSwipeDown(
                 bridge: keyboardDismissGuard,
@@ -820,11 +825,14 @@ struct ChatView: View {
                    let plan = endedByTaskID[taskID], !placed.contains(taskID) {
                     placed.insert(taskID)
                     result[m.id] = plan
+                    if placed.count == endedByTaskID.count { break }
                 }
             }
             return result
         }()
-        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+        // One pass for the rows that depend on a later message, instead of a search per row.
+        let replies = LaterReplies(messages: conv.messages, optimistic: conv.optimisticMessages)
+        ForEach(items.indices.lazy.map { (offset: $0, element: items[$0]) }, id: \.element.id) { index, item in
             // One stable child per timeline item lets LazyVStack defer the offscreen
             // rows, including rows that sometimes have a date divider.
             VStack(alignment: .leading, spacing: 0) {
@@ -838,14 +846,14 @@ struct ChatView: View {
                     if case .message(let m) = item { return planBeforeMessageID[m.id] }
                     return nil
                 }()
-                timelineRow(item, previous: previous, next: next, conv: conv, endedPlan: endedPlan)
+                timelineRow(item, previous: previous, next: next, conv: conv, endedPlan: endedPlan, replies: replies)
             }
             .id(item.id)
         }
     }
 
     @ViewBuilder
-    private func timelineRow(_ item: ChatTimelineItem, previous: ChatTimelineItem?, next: ChatTimelineItem?, conv: ConversationStore, endedPlan: NexBotPlan?) -> some View {
+    private func timelineRow(_ item: ChatTimelineItem, previous: ChatTimelineItem?, next: ChatTimelineItem?, conv: ConversationStore, endedPlan: NexBotPlan?, replies: LaterReplies) -> some View {
         switch item {
         case .message(let message):
             let previousMsg: AgentMessage? = {
@@ -857,10 +865,10 @@ struct ChatView: View {
                 return nil
             }()
             let hasJobReply: Bool = {
-                guard message.isJobReport, let jobID = message.jobID else { return false }
-                return conv.messages.contains { $0.seq > message.seq && $0.isFromUser && $0.jobID == jobID }
+                guard message.isJobReport, let jobID = message.jobID, let reply = replies.lastJobReply[jobID] else { return false }
+                return reply > message.seq
             }()
-            let askAnswer = nextUserAnswer(after: message, in: conv.messages, optimistic: conv.optimisticMessages)
+            let askAnswer = replies.askAnswers[message.id]
             VStack(alignment: .leading, spacing: 0) {
                 if focusedID == nil && message.id == conv.unreadAnchorID {
                     UnreadDivider()
@@ -967,10 +975,10 @@ struct ChatView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
+                        .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.foreground)
                     Text(focusedID != nil ? "返回最新消息" : (showBadge ? "\(follow.unseen) 条新消息" : "回到底部"))
                         .font(Theme.font(12.5, weight: showBadge ? .semibold : .medium).monospacedDigit())
-                        .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
+                        .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.foreground)
                 }
                 .padding(.horizontal, 12).frame(height: 34)
                 .modifier(OptionalFloatingCapsule(floating: !showBadge))
@@ -1223,7 +1231,7 @@ private struct OnboardingChecklist: View {
             .padding(.leading, 16).padding(.trailing, 2)
             HStack(spacing: 4) {
                 ForEach(0..<total, id: \.self) { index in
-                    Capsule().fill(index < completed ? Theme.ink : Theme.borderStrong).frame(height: 3)
+                    Capsule().fill(index < completed ? Theme.brand : Theme.progressTrack).frame(height: 3)
                 }
             }
             .padding(.horizontal, 16).padding(.bottom, 6).accessibilityHidden(true)
@@ -1284,6 +1292,31 @@ private struct ChatStreamingRows<Row: View>: View {
     }
 }
 
+/// Identifies the loaded range whose replies are parsed ahead of scrolling.
+private struct PrepareKey: Equatable {
+    let first: Int?, last: Int?
+}
+
+/// Rows whose look depends on a message after them: a job report that was answered, an ask card that was settled.
+private struct LaterReplies {
+    /// Highest `seq` of the user's replies to each background job.
+    var lastJobReply: [String: Int] = [:]
+    /// The user's next message after each reply with ask cards.
+    var askAnswers: [String: String] = [:]
+
+    init(messages: [AgentMessage], optimistic: [OptimisticMessage]) {
+        var nextUser = optimistic.first?.text
+        for message in messages.reversed() {
+            if message.isFromUser {
+                nextUser = message.content
+                if let jobID = message.jobID, lastJobReply[jobID] == nil { lastJobReply[jobID] = message.seq }
+            } else if let nextUser, !message.asks.isEmpty {
+                askAnswers[message.id] = nextUser
+            }
+        }
+    }
+}
+
 private struct ChatFollowChanges: ViewModifier {
     let conversation: ConversationStore
     let bottomBar: String
@@ -1297,14 +1330,15 @@ private struct ChatFollowChanges: ViewModifier {
         let bottomBar: String
         let plans: String
         let processing: Bool
-        let streaming: [StreamingText]
+        /// Which replies are streaming. Their growing text is followed by height in `transcriptScroll`, not per token.
+        let streaming: [String]
     }
 
     func body(content: Content) -> some View {
         let change = Trigger(lastSeq: conversation.messages.last?.seq,
                              optimisticCount: conversation.optimisticMessages.count,
                              bottomBar: bottomBar, plans: plans, processing: processing,
-                             streaming: conversation.streaming)
+                             streaming: conversation.streaming.map(\.taskId))
         content.onChange(of: change) { follow() }
     }
 }
@@ -1369,7 +1403,7 @@ private struct OptionalFloatingCapsule: ViewModifier {
             content.iosToneFloatingSurface(Capsule())
         } else {
             content
-                .background(Theme.brand, in: Capsule())
+                .background(Theme.primary, in: Capsule())
                 .shadow(color: Theme.shadowInk.opacity(0.16), radius: 10, y: 4)
         }
     }

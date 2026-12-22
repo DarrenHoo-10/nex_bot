@@ -752,10 +752,10 @@ struct CliAccountManagerSheet: View {
                     Button { openAuth(acc) } label: {
                         Text("登录")
                             .font(Theme.font(11.5, weight: .semibold))
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.primaryForeground)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(Theme.ink, in: Capsule())
+                            .background(Theme.primary, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }

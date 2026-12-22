@@ -157,7 +157,8 @@ struct AgentTeamPanel: View {
                 Button(busyKey == "cancel:\(run.id)" ? "结束中…" : "确认结束") {
                     runAction("cancel:\(run.id)") { try await onCancel(run.id) }
                 }
-                .buttonStyle(.borderedProminent).tint(Theme.danger).controlSize(.small).disabled(busyKey != nil)
+                .buttonStyle(.borderedProminent).tint(Theme.danger).foregroundStyle(Theme.onDanger)
+                .controlSize(.small).disabled(busyKey != nil)
             } else {
                 if run.status == .paused {
                     Button {
@@ -380,7 +381,7 @@ struct AgentTeamPanel: View {
         .background(active ? Theme.nexAgentSoft : Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(active ? Theme.nexAgentAccent.opacity(0.45) : (worker.status == .failed ? Theme.danger.opacity(0.35) : Theme.nexAgentBorder))
+                .strokeBorder(active ? Theme.nexAgentAccent.opacity(0.35) : Theme.nexAgentBorder)
         )
         .modifier(WorkerRowContextMenu(
             sessionKey: worker.sessionKey,
@@ -737,29 +738,19 @@ struct AgentTeamMessageCard: View {
     let card: CliTeamCard
     var liveStatus: CliTeamWorkerStatus? = nil
     var onSelectSession: ((CliSessionKey) -> Void)? = nil
-    @Environment(\.colorScheme) private var scheme
+    @State private var hoveringView = false
     @State private var expanded = false
 
     private static let maxBriefFiles = 4
 
     private var isDispatch: Bool { card.kind == .task || card.kind == .followup }
+    private var headerEngine: CliEngine? {
+        isDispatch ? (card.targetEngine ?? card.actorEngine) : (card.actorEngine ?? card.targetEngine)
+    }
     private var isReportLike: Bool { card.kind == .report || card.kind == .review || card.kind == .escalation }
     private var isSummaryCard: Bool { isDispatch || isReportLike }
     private var isBlocked: Bool {
         card.kind == .escalation || card.outcome == "blocked" || (card.blocker?.isEmpty == false && card.outcome != "succeeded")
-    }
-
-    private var accentColor: Color {
-        if card.outcome == "failed" || isBlocked { return Theme.danger }
-        switch card.kind {
-        case .task: return Theme.brand
-        case .report, .done: return Theme.nexAgentAccent
-        case .review: return Color(hex: 0x7C3AED)
-        case .followup: return Color(hex: 0x0284C7)
-        case .question, .nudge: return Theme.approval
-        case .answer: return Theme.nexAgentAccent
-        case .escalation: return Theme.danger
-        }
     }
 
     private var symbol: String {
@@ -779,53 +770,48 @@ struct AgentTeamMessageCard: View {
 
     private func normalizeComparable(_ text: String) -> String { AgentTeamTextCompare.normalize(text) }
 
-    private func severityStyle(_ severity: String) -> (fg: Color, bg: Color) {
-        let dark = scheme == .dark
-        switch severity.lowercased() {
-        case "p0", "p1", "critical", "high":
-            return (Color(hex: dark ? 0xF38A84 : 0xB8322B), Color(hex: 0xC93B34).opacity(dark ? 0.22 : 0.11))
-        case "p2", "medium":
-            return (Color(hex: dark ? 0xF2BE63 : 0xA66208), Color(hex: 0xD68A12).opacity(dark ? 0.22 : 0.13))
-        case "clean":
-            return (Color(hex: dark ? 0x74D9AD : 0x1C6B49), Color(hex: 0x2C8F68).opacity(dark ? 0.22 : 0.12))
-        default:
-            return (Color(hex: dark ? 0x8CB9F7 : 0x2F5C8F), Color(hex: 0x3B82F6).opacity(dark ? 0.20 : 0.11))
-        }
-    }
-
-    private func severityPill(_ text: String, severity: String) -> some View {
-        let style = severityStyle(severity)
-        return HStack(spacing: 5) {
-            Circle().fill(style.fg).frame(width: 6, height: 6)
-            Text(text).font(Theme.font(11.5, weight: .semibold)).monospacedDigit()
-        }
-        .foregroundStyle(style.fg)
-        .padding(.horizontal, 8).frame(height: 22)
-        .background(style.bg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-    }
-
-    private func metaChip(label: String, value: String, role: String? = nil, engine: CliEngine? = nil) -> some View {
+    private func markedText(_ text: String, dot: Color, ink: Color = Theme.muted) -> some View {
         HStack(spacing: 5) {
-            Text(label)
-                .font(Theme.font(11, weight: .medium))
-                .foregroundStyle(Theme.nexAgentMuted)
-            if let engine {
-                AgentEngineIcon(engine: engine, tone: .idle, size: 14)
-            }
-            Text(value)
-                .font(Theme.font(12, weight: .semibold))
-                .foregroundStyle(Theme.nexAgentInk)
-                .lineLimit(1)
-            if let role, !role.isEmpty {
-                Text("· \(role)")
-                    .font(Theme.font(11.5))
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .lineLimit(1)
-            }
+            Circle().fill(dot).frame(width: 6, height: 6)
+            Text(text).font(Theme.font(12).monospacedDigit()).foregroundStyle(ink)
         }
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+        .fixedSize()
+    }
+
+    private func statusLabel(_ label: String, tone: TeamStatusTone) -> some View {
+        let color: Color = switch tone {
+        case .waiting, .paused: Theme.approval
+        case .failed: Theme.danger
+        case .reported: Theme.success
+        case .running, .stopped: Theme.muted
+        }
+        return markedText(label, dot: color, ink: tone == .reported ? Theme.muted : color)
+    }
+
+    private func severityLabel(_ text: String, severity: String) -> some View {
+        let color: Color = switch severity.lowercased() {
+        case "p0", "p1", "critical", "high": Theme.danger
+        case "p2", "medium": Theme.approval
+        case "clean": Theme.success
+        default: Theme.muted
+        }
+        return markedText(text, dot: color)
+    }
+
+    private var metadata: String {
+        var parts: [String] = []
+        if isDispatch, let assignee = card.assignee, !assignee.isEmpty {
+            parts.append("指派 \(assignee)")
+        } else if isReportLike, let worker = card.workerName, !worker.isEmpty {
+            parts.append("工人 \(worker)")
+        }
+        if !parts.isEmpty, let role = card.role, !role.isEmpty {
+            parts.append(role)
+        }
+        if isReportLike, let task = card.taskTitle, !task.isEmpty {
+            parts.append("任务 \(task)")
+        }
+        return parts.joined(separator: " · ")
     }
 
     // The synthetic worker row has a live status, a session and an assignee.
@@ -843,16 +829,16 @@ struct AgentTeamMessageCard: View {
         let title = card.taskTitle ?? card.subtitle ?? card.heading
         let info = [card.heading, card.role].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let row = HStack(spacing: 10) {
-            if let engine = card.targetEngine {
-                AgentEngineIcon(engine: engine, tone: .idle, size: 24, showStatusDot: false)
+            if let engine = headerEngine {
+                AgentEngineIcon(engine: engine, tone: .idle, size: 16, showStatusDot: false)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.ink)
+                Text(title).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.ink)
                     .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 Text(info).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let status { teamStatusPill(status.label, tone: status.tone).fixedSize() }
+            if let status { statusLabel(status.label, tone: status.tone) }
             if card.jumpKey != nil && onSelectSession != nil {
                 Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Theme.muted)
             }
@@ -873,8 +859,7 @@ struct AgentTeamMessageCard: View {
     #endif
 
     var body: some View {
-        let badge = card.outcome == "failed" ? "失败" : card.kind.badge
-        let statusPill: (label: String, tone: TeamStatusTone)? = if card.outcome == "failed" {
+        let status: (label: String, tone: TeamStatusTone)? = if card.outcome == "failed" {
             ("失败", .failed)
         } else if isBlocked {
             ("已阻塞", .failed)
@@ -912,7 +897,7 @@ struct AgentTeamMessageCard: View {
         let findingCounts = card.findingCounts
         let totalFindings = findingCounts.reduce(0) { $0 + $1.count }
         let showReviewStrip = card.kind == .review && (!findingCounts.isEmpty || card.outcome != "failed")
-        let showBlockerBox = (card.blocker?.isEmpty == false) || (card.needsHelp?.isEmpty == false)
+        let showBlockerInfo = (card.blocker?.isEmpty == false) || (card.needsHelp?.isEmpty == false)
 
         let visibleSummaryText = normalizeComparable(
             [card.goal, showDispatchBrief, showReportBrief, card.blocker, card.needsHelp]
@@ -931,16 +916,13 @@ struct AgentTeamMessageCard: View {
         let hasFindingsDetails = !card.findings.isEmpty
         let canExpand = isSummaryCard && (hasExtraBody || hasExtraFiles || hasFindingsDetails)
 
-        let insetAssignment = AgentSessionLayout.isPhone && phoneAssignment
-        let cardShape = RoundedRectangle(cornerRadius: insetAssignment ? 14 : 12, style: .continuous)
-        let showDispatchMeta = isDispatch && !phoneAssignment && (card.assignee?.isEmpty == false)
-        let showReportMeta = isReportLike && ((card.workerName?.isEmpty == false) || (card.taskTitle?.isEmpty == false))
-        let hasContent = showDispatchMeta
-            || showReportMeta
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let meta = phoneAssignment ? "" : metadata
+        let hasContent = !meta.isEmpty
             || (isDispatch && ((card.goal?.isEmpty == false) || (showDispatchBrief?.isEmpty == false)))
             || showReviewStrip
             || (showReportBrief?.isEmpty == false)
-            || showBlockerBox
+            || showBlockerInfo
             || (showGenericBody?.isEmpty == false)
             || !visibleFiles.isEmpty
             || canExpand
@@ -948,29 +930,29 @@ struct AgentTeamMessageCard: View {
         VStack(alignment: .leading, spacing: 0) {
             if phoneAssignment {
                 #if os(iOS)
-                assignmentHeader(statusPill)
+                assignmentHeader(status)
                 #endif
             } else {
-                HStack(spacing: 8) {
-                    if let engine = card.actorEngine {
-                        AgentEngineIcon(engine: engine, tone: .idle, size: 18)
+                HStack(spacing: 6) {
+                    if let engine = headerEngine {
+                        AgentEngineIcon(engine: engine, tone: .idle, size: 16, showStatusDot: false)
                     } else {
-                        Image(systemName: symbol).font(.system(size: 12.5)).foregroundStyle(accentColor).frame(width: 18, height: 18)
+                        Image(systemName: symbol).font(.system(size: 12.5)).foregroundStyle(Theme.muted).frame(width: 16, height: 16)
                     }
-                    Text(badge)
-                        .font(Theme.font(10.5, weight: .semibold))
-                        .foregroundStyle(accentColor)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    Text(card.kind.badge)
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize()
                     HStack(spacing: 4) {
-                        Text(card.heading).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        Text(card.heading).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.ink)
+                            .lineLimit(1).layoutPriority(1)
                         if let sub = card.subtitle, !sub.isEmpty {
                             Text("· \(sub)").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                         }
                     }
-                    Spacer(minLength: 6)
-                    if let statusPill {
-                        teamStatusPill(statusPill.label, tone: statusPill.tone)
+                    Spacer(minLength: 0)
+                    if let status {
+                        statusLabel(status.label, tone: status.tone)
                     }
                     if let jumpKey = card.jumpKey, let onSelectSession {
                         Button { onSelectSession(jumpKey) } label: {
@@ -978,34 +960,27 @@ struct AgentTeamMessageCard: View {
                                 Text("查看").font(Theme.font(11.5, weight: .medium))
                                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                             }
-                            .foregroundStyle(Theme.nexAgentAccent)
+                            .foregroundStyle(hoveringView ? Theme.ink : Theme.muted)
+                            .padding(.horizontal, 5).frame(height: 24)
+                            .background(hoveringView ? Theme.inset : .clear, in: RoundedRectangle(cornerRadius: 8))
+                            .fixedSize()
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .onHover { hoveringView = $0 }
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 9)
             }
 
             if hasContent {
-                Divider().overlay(Theme.nexAgentBorder)
                 VStack(alignment: .leading, spacing: 9) {
-                    if showDispatchMeta, let assignee = card.assignee {
-                        OutlineFlow(spacing: 6) {
-                            metaChip(label: "指派", value: assignee, role: card.role, engine: card.targetEngine)
-                        }
-                        .accessibilityLabel("派发对象")
-                    }
-
-                    if showReportMeta {
-                        OutlineFlow(spacing: 6) {
-                            if let worker = card.workerName, !worker.isEmpty {
-                                metaChip(label: "工人", value: worker, role: card.role)
-                            }
-                            if let taskTitle = card.taskTitle, !taskTitle.isEmpty {
-                                metaChip(label: "任务", value: taskTitle)
-                            }
-                        }
-                        .accessibilityLabel("汇报信息")
+                    if !meta.isEmpty {
+                        Text(meta)
+                            .font(Theme.font(12.5))
+                            .foregroundStyle(Theme.muted)
+                            .accessibilityLabel(isDispatch ? "派发对象" : "汇报信息")
+                            .accessibilityValue(meta)
                     }
 
                     if isDispatch && ((card.goal?.isEmpty == false) || (showDispatchBrief?.isEmpty == false)) {
@@ -1043,16 +1018,16 @@ struct AgentTeamMessageCard: View {
                         OutlineFlow(spacing: 6) {
                             if !findingCounts.isEmpty {
                                 Text("发现 \(totalFindings) 个问题")
-                                    .font(Theme.font(12.5, weight: .semibold))
+                                    .font(Theme.font(12.5, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(Theme.nexAgentInk)
                                     .frame(height: 22)
                                 ForEach(findingCounts) { entry in
                                     let isP = entry.label.range(of: #"^P\d$"#, options: [.regularExpression, .caseInsensitive]) != nil
                                     let text = isP ? "\(entry.count) 个 \(entry.label)" : "\(entry.count) 个\(entry.label)优先级"
-                                    severityPill(text, severity: entry.severity)
+                                    severityLabel(text, severity: entry.severity)
                                 }
                             } else {
-                                severityPill("未发现问题", severity: "clean")
+                                severityLabel("未发现问题", severity: "clean")
                             }
                         }
                         .accessibilityLabel("审查问题简报")
@@ -1062,14 +1037,11 @@ struct AgentTeamMessageCard: View {
                         MarkdownText(source: reportBrief, fontSize: 13.5)
                     }
 
-                    if showBlockerBox {
+                    if showBlockerInfo {
                         VStack(alignment: .leading, spacing: 6) {
                             if let blocker = card.blocker, !blocker.isEmpty {
                                 HStack(alignment: .top, spacing: 6) {
-                                    Label("阻塞原因", systemImage: "exclamationmark.triangle.fill")
-                                        .font(Theme.font(11.5, weight: .semibold))
-                                        .foregroundStyle(Theme.danger)
-                                        .fixedSize()
+                                    markedText("阻塞原因", dot: Theme.danger, ink: Theme.danger)
                                     Text(blocker)
                                         .font(Theme.font(13))
                                         .foregroundStyle(Theme.nexAgentInk)
@@ -1078,10 +1050,7 @@ struct AgentTeamMessageCard: View {
                             }
                             if let needsHelp = card.needsHelp, !needsHelp.isEmpty {
                                 HStack(alignment: .top, spacing: 6) {
-                                    Label("需要协助", systemImage: "questionmark.circle.fill")
-                                        .font(Theme.font(11.5, weight: .semibold))
-                                        .foregroundStyle(Theme.approval)
-                                        .fixedSize()
+                                    markedText("需要协助", dot: Theme.approval, ink: Theme.approval)
                                     Text(needsHelp)
                                         .font(Theme.font(13))
                                         .foregroundStyle(Theme.nexAgentInk)
@@ -1089,10 +1058,6 @@ struct AgentTeamMessageCard: View {
                                 }
                             }
                         }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.danger.opacity(scheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.danger.opacity(0.28)))
                         .accessibilityLabel("阻塞与协助信息")
                     }
 
@@ -1129,13 +1094,8 @@ struct AgentTeamMessageCard: View {
                             if !card.findings.isEmpty {
                                 VStack(alignment: .leading, spacing: 6) {
                                     ForEach(card.findings) { finding in
-                                        let style = severityStyle(finding.severity)
                                         HStack(alignment: .top, spacing: 8) {
-                                            Text(finding.severityLabel)
-                                                .font(Theme.font(10.5, weight: .semibold))
-                                                .foregroundStyle(style.fg)
-                                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                                .background(style.bg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            severityLabel(finding.severityLabel, severity: finding.severity)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(finding.line.map { "\(finding.file):\($0)" } ?? finding.file)
                                                     .font(.system(size: 11.5, design: .monospaced))
@@ -1166,25 +1126,20 @@ struct AgentTeamMessageCard: View {
                                     Text(expanded ? "收起详情" : "查看详情")
                                         .font(Theme.font(12, weight: .medium))
                                 }
-                                .foregroundStyle(Theme.nexAgentAccent)
+                                .foregroundStyle(Theme.muted)
                             }
                             .buttonStyle(.plain)
                             Spacer(minLength: 0)
                         }
                     }
                 }
-                .padding(.horizontal, insetAssignment ? 14 : 12)
-                .padding(.top, insetAssignment ? 0 : 12).padding(.bottom, 12)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
             }
         }
-        .background(insetAssignment ? Theme.nexAgentInset : Theme.nexAgentSurface)
-        .overlay(alignment: .leading) {
-            if !insetAssignment {
-                Rectangle().fill(accentColor).frame(width: 3)
-            }
-        }
+        .background(Theme.card)
         .clipShape(cardShape)
-        .overlay(cardShape.strokeBorder(insetAssignment ? Theme.nexAgentBorder : accentColor.opacity(0.32), lineWidth: 1))
+        .overlay(cardShape.strokeBorder(Theme.border, lineWidth: 1))
     }
 }
 
@@ -1393,10 +1348,10 @@ struct AgentTeamSettingsView: View {
                     } label: {
                         Text(savingScript ? "保存中…" : "保存脚本")
                             .font(Theme.font(12.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Theme.primaryForeground)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
-                            .background(Theme.brand, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(Theme.primary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .opacity(saving || !scriptDirty ? 0.5 : 1)
                     }
                     .buttonStyle(.plain)

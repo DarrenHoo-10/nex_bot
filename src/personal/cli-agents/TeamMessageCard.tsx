@@ -1,5 +1,5 @@
 // Structured collaboration ("协作") message card rendered in TranscriptView
-// with distinct semantic primary colors per task/message type.
+// with a unified neutral surface and restrained dot-and-text status markers.
 import { lazy, Suspense, useState } from "react";
 import {
   AlertTriangle,
@@ -215,7 +215,7 @@ export function TeamMessageCard({
         ) : <div className="na-assignment">{assignmentLabel}</div>
       ) : <header className="na-team-card-head">
         <span className="na-team-card-mark" aria-hidden="true">
-          {card.actorEngine ? <HarnessMark agentId={card.actorEngine} size="sm" /> : <Icon size={14} />}
+          {card.actorEngine ? <HarnessMark agentId={card.actorEngine} size="sm" /> : <Icon size={16} />}
         </span>
         <span className="na-team-card-tag">{badge}</span>
         <div className="na-team-card-heading">

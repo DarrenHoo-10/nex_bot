@@ -1207,7 +1207,7 @@ describe("session pane", () => {
     const draft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
     await typeText(draft, "接着做");
     await click(button("上下文用量"));
-    expect(container.querySelector(".na-ctx-top strong")?.textContent).toBe("111%");
+    expect(container.querySelector(".na-ctx-usage strong")?.textContent).toBe("111%");
     expect(container.querySelector<HTMLElement>(".na-ctx-bar span")?.style.width).toBe("100%");
     await click(button("压缩"));
     expect(fixture.compactSession).toHaveBeenCalledTimes(1);

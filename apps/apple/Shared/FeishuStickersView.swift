@@ -102,7 +102,7 @@ struct FeishuStickersView: View {
                 Spacer()
                 Button("取消") { adding = false; resetDraft() }.disabled(busy)
                 Button(busy ? "保存中…" : "保存") { Task { await create() } }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand)
+                    .primaryProminentButton()
                     .disabled(busy || draftData == nil || draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }

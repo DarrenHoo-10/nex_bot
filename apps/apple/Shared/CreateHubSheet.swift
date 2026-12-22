@@ -598,7 +598,7 @@ struct CreateHubSheet: View {
                     } else {
                         HStack(spacing: -12) {
                             ForEach(pickedBots.prefix(5)) { bot in
-                                AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 42)
+                                AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: 42)
                                     .padding(4)
                                     .background(Theme.card, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.border, lineWidth: 1))
@@ -633,7 +633,7 @@ struct CreateHubSheet: View {
                         ForEach(workspace.bots) { bot in
                             GroupMemberRosterRow(
                                 bot: bot,
-                                appearance: .of(bot, in: workspace.bots),
+                                appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                                 selected: members.contains(bot.id),
                                 isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,
@@ -799,13 +799,13 @@ struct GroupMemberRosterRow: View {
                 HStack(spacing: 10) {
                     ZStack {
                         Circle()
-                            .strokeBorder(selected ? Theme.brand : Theme.borderStrong, lineWidth: 1.5)
-                            .background(Circle().fill(selected ? Theme.brand : .clear))
+                            .strokeBorder(selected ? Theme.primary : Theme.borderStrong, lineWidth: 1.5)
+                            .background(Circle().fill(selected ? Theme.primary : .clear))
                             .frame(width: 20, height: 20)
                         if selected {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Theme.primaryForeground)
                         }
                     }
                     AgentAvatar(appearance: appearance, size: 32)

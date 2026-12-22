@@ -898,7 +898,7 @@ struct AgentTaskBoardView: View {
                     if task.status == .succeeded {
                         Image(systemName: "checkmark.circle.fill")
                             .symbolRenderingMode(.palette)
-                            .foregroundStyle(Theme.onDone, Theme.done)
+                            .foregroundStyle(Theme.done, Theme.brandSoft)
                     } else {
                         Image(systemName: taskSymbol(task.status))
                             .foregroundStyle(taskColor(task.status))

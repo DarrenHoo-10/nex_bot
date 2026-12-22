@@ -576,22 +576,32 @@
   align-items: center;
   gap: 5px;
   min-height: 28px;
-  padding: 0 9px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
+  border-radius: 8px;
+  background: transparent;
   color: var(--foreground);
-  font-size: 12px;
-  font-weight: 580;
+  font-size: 13px;
+  font-weight: 500;
   line-height: 1.2;
   white-space: nowrap;
   cursor: pointer;
   flex: none;
-  transition: background-color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.phone-dir-pill:hover,
+.phone-dir-pill > svg:first-child {
+  color: var(--muted-foreground);
+  flex: none;
+}
+.phone-dir-pill:hover {
+  background: var(--wash);
+}
+.phone-dir-pill:hover > svg:first-child,
+.phone-dir-pill.is-selected > svg:first-child {
+  color: var(--foreground);
+}
 .phone-dir-pill.is-selected {
-  background: color-mix(in srgb, var(--foreground) 11%, transparent);
+  background: var(--sidebar-accent);
 }
 .phone-dir-pill .phone-dir-chev {
   color: var(--muted-foreground);
@@ -749,12 +759,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    background: var(--glass, var(--card, #f5f2eb));
+    background: var(--sidebar, var(--glass, #f5f6f8));
     color: var(--foreground);
     user-select: none;
   }
   .nex-app-shell[data-mode="agent"] > .workspace-tabs-top {
-    background: var(--na-nav, var(--glass, #f5f2eb));
+    background: var(--na-nav, var(--glass, #f5f6f8));
     color: var(--na-ink, var(--foreground));
   }
   .workspace-top-avatar,
@@ -934,7 +944,7 @@
 
   /* Touch-sized overrides for unified toolbar on mobile */
   .phone-dir-toolbar { gap: 6px; min-height: 44px; padding: 4px 0 6px; }
-  .phone-dir-pill { gap: 6px; min-height: 36px; padding: 6px 12px; font-size: 13.5px; font-weight: 600; }
+  .phone-dir-pill { gap: 5px; min-height: 36px; padding: 6px 10px; font-size: 13px; font-weight: 500; }
   .phone-dir-pill .todo-count { font-size: 11.5px; padding: 1px 6px; }
   .phone-dir-search-btn { width: 38px; height: 38px; color: var(--foreground); }
   .phone-inline-search { height: 38px; padding: 0 10px 0 12px; gap: 8px; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); }

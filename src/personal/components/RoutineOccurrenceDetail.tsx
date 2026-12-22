@@ -5,10 +5,10 @@ import { X } from "lucide-react";
 import { api, statuses, str, toolLabel, type PreviewItem, type RecordRow, type RoutineOccurrenceDetail as Detail, type ToolStep } from "../api";
 import { ToolStepDetail } from "./ToolStepDetail";
 
-export const routineStatusLabel = (status: string) => ({ pending: "等待开始", queued: "等待开始", running: "正在处理", succeeded: "已完成", failed: "未完成", rejected: "未获同意", skipped: "已跳过", cancelled: "已取消", paused: "已暂停", awaiting_approval: "等待你的确认", needs_reconciliation: "需要确认结果", cancelling: "正在停止" }[status] ?? statuses[status] ?? status);
+export const routineStatusLabel = (status: string) => ({ pending: "等待开始", queued: "等待开始", running: "正在处理", retrying: "等待重试", succeeded: "已完成", failed: "未完成", rejected: "未获同意", skipped: "已跳过", cancelled: "已取消", paused: "已暂停", awaiting_approval: "等待你的确认", needs_reconciliation: "需要确认结果", cancelling: "正在停止" }[status] ?? statuses[status] ?? status);
 
-const active = new Set(["pending", "queued", "running", "awaiting_approval", "paused", "needs_reconciliation", "cancelling"]);
-export const occurrenceStatus = (row: RecordRow) => row.status === "skipped" ? "skipped" : str(row.task_status || row.status);
+const active = new Set(["pending", "queued", "running", "retrying", "awaiting_approval", "paused", "needs_reconciliation", "cancelling"]);
+export const occurrenceStatus = (row: RecordRow) => row.status === "skipped" || row.status === "retrying" ? str(row.status) : str(row.task_status || row.status);
 const time = (value: RecordRow[string] | undefined) => value ? new Date(Number(value)).toLocaleString("zh-CN") : "";
 const reasons: Record<string, string> = { expired: "已过期", coalesced: "已合并到后续执行" };
 
@@ -72,21 +72,33 @@ export function RoutineOccurrenceDetail({ id, close, renderContent }: { id: stri
   const result = str(detail?.task?.result_summary);
   const latest = output.filter((message) => message.role === "assistant").at(-1);
   const hasResult = !!result || !!latest || !!detail?.streaming;
+  const attempt = Number(occurrence?.attempt ?? 0);
+  const maxAttempts = Number(occurrence?.max_attempts ?? 0);
+  const retryAt = occurrence?.retry_at;
+  const retryLine = status === "retrying" && retryAt
+    ? `${attempt > 0 && maxAttempts > 0 ? `第 ${attempt}/${maxAttempts} 次未完成，` : ""}将于 ${time(retryAt)} 自动重试`
+    : "";
   return <div className="routine-detail">
     <div className="modal-heading"><h2>{occurrence?.name || "执行详情"}</h2><button type="button" aria-label="关闭执行详情" onClick={close}><X size={18}/></button></div>
     <div className="routine-detail-toolbar"><span role="status" className={`routine-status ${status}`}>{routineStatusLabel(status)}</span><span className="routine-detail-date">{time(occurrence?.scheduled_at)}</span><button type="button" aria-label="刷新结果" disabled={loading} onClick={() => setRefresh((value) => value + 1)}>{loading ? "加载中…" : "刷新"}</button></div>
     {error ? <p role="alert">{error}</p> : null}
     {occurrence ? <>
       <section className="routine-result" aria-label="本次结果">
-        <h3>{status === "running" ? "最新进展" : "本次结果"}</h3>
-        {status === "failed" ? <FailureNotice text={result || str(occurrence.reason)}/> : result ? renderContent(result) : detail?.streaming ? renderContent(detail.streaming, true) : latest ? renderContent(str(latest.content)) : null}
-        {status !== "failed" && occurrence.reason ? <p className="routine-detail-reason">{reasons[str(occurrence.reason)] ?? occurrence.reason}</p> : null}
-        {status !== "failed" && !hasResult && !occurrence.reason ? <p className="muted">{status === "skipped" || status === "cancelled" ? "本次未执行" : active.has(status) ? "有新进展会显示在这里" : "暂无结果"}</p> : null}
+        <h3>{status === "running" ? "最新进展" : status === "retrying" ? "等待重试" : "本次结果"}</h3>
+        {status === "failed" || status === "retrying"
+          ? <FailureNotice text={status === "retrying" ? (str(occurrence.reason) || result) : (result || str(occurrence.reason))}/>
+          : result ? renderContent(result) : detail?.streaming ? renderContent(detail.streaming, true) : latest ? renderContent(str(latest.content)) : null}
+        {retryLine ? <p className="routine-detail-reason">{retryLine}</p> : null}
+        {status !== "failed" && status !== "retrying" && occurrence.reason ? <p className="routine-detail-reason">{reasons[str(occurrence.reason)] ?? occurrence.reason}</p> : null}
+        {status !== "failed" && status !== "retrying" && !hasResult && !occurrence.reason ? <p className="muted">{status === "skipped" || status === "cancelled" ? "本次未执行" : active.has(status) ? "有新进展会显示在这里" : "暂无结果"}</p> : null}
       </section>
       <RunTranscript messages={output} steps={detail?.steps ?? []} renderContent={renderContent}/>
       <details className="routine-disclosure"><summary>任务安排</summary>
         <p className="routine-detail-prompt">{occurrence.prompt}</p>
-        <dl className="routine-detail-meta">{[["原定时间", occurrence.scheduled_at], ["开始时间", occurrence.started_at], ["完成时间", occurrence.finished_at]].map(([label, value]) => value ? <div key={String(label)}><dt>{label}</dt><dd>{time(value)}</dd></div> : null)}</dl>
+        <dl className="routine-detail-meta">
+          {[["原定时间", occurrence.scheduled_at], ["开始时间", occurrence.started_at], ["下次重试", retryAt], ["完成时间", occurrence.finished_at]].map(([label, value]) => value ? <div key={String(label)}><dt>{label}</dt><dd>{time(value)}</dd></div> : null)}
+          {attempt > 1 || status === "retrying" ? <div><dt>尝试次数</dt><dd>{maxAttempts > 0 ? `${attempt} / ${maxAttempts}` : String(attempt)}</dd></div> : null}
+        </dl>
       </details>
     </> : null}
   </div>;

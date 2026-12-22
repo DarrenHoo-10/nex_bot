@@ -21,8 +21,8 @@ struct RoutineSentenceView: View {
         RoutineSentence.parse(text, now: anchorNow)
     }
 
-    private static let inkPrimary = Theme.ink
-    private static let onInkPrimary = Theme.onInk
+    private static let inkPrimary = Theme.primary
+    private static let onInkPrimary = Theme.primaryForeground
     private static let doneColor = Theme.done
 
     var body: some View {

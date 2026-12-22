@@ -96,7 +96,7 @@ enum CodeBlockColors {
         if renderPlain {
             var attr = AttributedString(line)
             attr.font = .system(size: size, design: .monospaced)
-            attr.foregroundColor = onAccent ? .white : Theme.foreground
+            attr.foregroundColor = onAccent ? Theme.onUserBubble : Theme.foreground
             built = attr
         } else {
             built = attributedTokens(CodeSyntax.tokenize(line, language: language), size: size, mark: nil)
@@ -396,7 +396,7 @@ struct CodeBlockView: View {
         #if os(macOS)
         let isLong = totalLines > Self.previewLineLimit
         let isExpanded = isLong && activeLimit > Self.previewLineLimit
-        let actionInk = onAccent ? Theme.onUserBubble : Theme.brandInk
+        let actionInk = Theme.brandInk
         #endif
 
         VStack(alignment: .leading, spacing: 0) {

@@ -133,11 +133,11 @@ struct AttachmentChips: View {
                             else if file.errorMessage != nil {
                                 VStack(spacing: 3) {
                                     Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
-                                        .font(.system(size: 18)).foregroundStyle(.white)
-                                    if file.canRetry { Text("重试").font(Theme.font(10, weight: .semibold)).foregroundStyle(.white) }
+                                        .font(.system(size: 18)).foregroundStyle(Theme.onDanger)
+                                    if file.canRetry { Text("重试").font(Theme.font(10, weight: .semibold)).foregroundStyle(Theme.onDanger) }
                                 }
                                 .padding(8)
-                                .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(Theme.danger.opacity(0.92), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
                         }
                 }
@@ -231,11 +231,11 @@ private struct MacComposerVideoTile: View {
                     } else if file.errorMessage != nil {
                         VStack(spacing: 3) {
                             Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
-                                .font(.system(size: 18)).foregroundStyle(.white)
-                            if file.canRetry { Text("重试").font(Theme.font(10, weight: .semibold)).foregroundStyle(.white) }
+                                .font(.system(size: 18)).foregroundStyle(Theme.onDanger)
+                            if file.canRetry { Text("重试").font(Theme.font(10, weight: .semibold)).foregroundStyle(Theme.onDanger) }
                         }
                         .padding(8)
-                        .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(Theme.danger.opacity(0.92), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
             }

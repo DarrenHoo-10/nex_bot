@@ -10,8 +10,10 @@ const THEME_BOOT_CSP_HASH = `'sha256-${createHash("sha256").update(THEME_BOOT_SC
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
-import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
+import { createReadStream } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { acceptedCodings, AssetEncodings, encodeJson, isCompressibleAsset } from "./http-compression.ts";
 import { CoreStore, NicknameRateLimitError, connectionEndpoint, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { fileKind, fileMime } from "../../shared/cli-files.ts";
@@ -678,12 +680,14 @@ export async function createPersonalApp(options: AppOptions) {
     node.computer.available = () => false;
     if (node.config?.computer) node.config.computer = false;
   }
+  const assetEncodings = new AssetEncodings();
   function json(response: ServerResponse, status: number, value: unknown) {
     if (status >= 400 && value && typeof value === "object" && "error" in value) {
       const control = "code" in value && value.code === "busy" && typeof value.error === "string" && isSwitchSignal(value.error);
       if (!control) value = { ...value, error: publicFailureText(value.error, httpErrorText(status)) };
     }
-    response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); response.end(JSON.stringify(value));
+    const { body, headers } = encodeJson(JSON.stringify(value) ?? "", response.req.headers["accept-encoding"]);
+    response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers }); response.end(body);
   }
   /** The client snapshot. `summary` drops the fields a phone never renders
    * while polling — memory bodies and the finished-work journal — and names
@@ -697,7 +701,7 @@ export async function createPersonalApp(options: AppOptions) {
     const settings = !scoped || page === "settings" || page === "chat-settings" || resources?.split(",").includes("settings");
     const work = !scoped || page === "work" || resources?.split(",").includes("work");
     const jobSnapshot = chat ? jobs.archive.snapshot() : undefined;
-    const base = store.state(view === "full");
+    const base = store.state(view === "full", scoped);
     const stockBotId = finance.connectedAssistantId();
     const tasks = scoped ? (taskStatus ? [
       ...base.tasks.filter(task => task.ended_at == null),
@@ -2524,13 +2528,22 @@ export async function createPersonalApp(options: AppOptions) {
     }
     if (!options.uiDir) { response.writeHead(404); response.end(); return; }
     const root = path.resolve(options.uiDir), file = path.resolve(root, "." + decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname));
-    if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile()) { response.writeHead(404); response.end(); return; }
+    const info = file.startsWith(root + path.sep) ? await stat(file).catch(() => undefined) : undefined;
+    if (!info?.isFile()) { response.writeHead(404); response.end(); return; }
     const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
     // Vite names everything under /assets/ by content hash, so those files can be cached indefinitely; the HTML entry must always revalidate.
     const cacheControl = url.pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable"
       : /^(?:\/companions\/|\/feishu-avatars\/|\/feishu-logo\.png$)/.test(url.pathname) ? "public, max-age=300" : "no-cache";
     const isAppEntry = url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/personal.html";
-    response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream", "Cache-Control": cacheControl, ...(isAppEntry ? { "Referrer-Policy": "same-origin" } : {}) }); response.end(readFileSync(file));
+    let content: Buffer = await readFile(file);
+    const encoding: Record<string, string> = {};
+    if (isCompressibleAsset(file, content.length)) {
+      encoding.Vary = "Accept-Encoding";
+      const accepted = acceptedCodings(request.headers["accept-encoding"]), coding = accepted.has("br") ? "br" : accepted.has("gzip") ? "gzip" : undefined;
+      const encoded = coding && await assetEncodings.encode(file, `${info.mtimeMs}:${info.size}`, coding, content).catch(() => undefined);
+      if (coding && encoded) { content = encoded; encoding["Content-Encoding"] = coding; }
+    }
+    response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream", "Content-Length": content.length, "Cache-Control": cacheControl, ...encoding, ...(isAppEntry ? { "Referrer-Policy": "same-origin" } : {}) }); response.end(content);
   }
   const listen = (port: number) => new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port, options.host ?? "127.0.0.1", () => { server.off("error", reject); resolve(); }); });
   try { if (options.listen !== false) await listen(options.port ?? 0); }

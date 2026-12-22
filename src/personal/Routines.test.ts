@@ -79,6 +79,25 @@ describe("Routine occurrence detail", () => {
     expect(container.textContent).toContain("执行命令"); expect(container.textContent).toContain("执行输出");
     expect(container.textContent).not.toContain('"command":"test"');
   });
+  it("shows retrying status over a failed attempt and keeps polling until settled", async () => {
+    vi.useFakeTimers();
+    const data = detail("failed");
+    data.occurrence.status = "retrying";
+    data.occurrence.reason = "模型连接异常";
+    data.occurrence.attempt = 1;
+    data.occurrence.max_attempts = 5;
+    data.occurrence.retry_at = 16_000;
+    data.task = { result_summary: "模型连接异常" };
+    data.streaming = "";
+    fixture.api.mockResolvedValue(data);
+    await mountDetail();
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("等待重试");
+    expect(container.textContent).toContain("模型连接异常");
+    expect(container.textContent).toContain("第 1/5 次未完成");
+    expect(container.textContent).toContain("1 / 5");
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(fixture.api).toHaveBeenCalledTimes(2);
+  });
 });
 
 const jobDetail = (stage = "running"): JobDetailData => ({

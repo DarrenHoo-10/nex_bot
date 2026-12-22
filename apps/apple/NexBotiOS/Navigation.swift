@@ -70,6 +70,8 @@ final class Navigation {
     private let workspace: WorkspaceStore
     private let agents: CliAgentsModel
     private var history = ConversationTabHistory()
+    /// The Agent list is unmounted while another tab is in front. Its grouped directory waits here for the return.
+    @ObservationIgnored private(set) var agentDirectory = AgentSessionList.DirectoryCache()
     /// An Agent detail uses an item destination local to the list, outside `path`.
     private(set) var stackID = UUID()
 
@@ -169,6 +171,7 @@ final class Navigation {
 
     func resetConversations() {
         history = ConversationTabHistory()
+        agentDirectory = AgentSessionList.DirectoryCache()
         parkedChat = nil
         openTopics.removeAll()
         path = []

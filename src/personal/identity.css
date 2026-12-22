@@ -110,6 +110,7 @@
 .routine-status { display: inline-flex; align-items: center; gap: 6px; }
 .routine-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .routine-status.succeeded { color: var(--identity-accent); }
+.routine-status.retrying { color: var(--warning, #d97706); }
 .routine-status.failed, .routine-status.rejected { color: var(--destructive); }
 .routine-result { padding: 22px 20px; background: var(--secondary); border-radius: 12px; margin-bottom: 24px; line-height: 1.75; overflow-wrap: anywhere; }
 .routine-result > h3 { color: var(--muted-foreground); font-weight: 500; font-size: 11px; margin-bottom: 12px; }

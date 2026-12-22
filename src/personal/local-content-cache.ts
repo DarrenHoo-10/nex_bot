@@ -426,6 +426,33 @@ export function queueLocalCache(scope: string | undefined, key: string, value: u
   schedule();
 }
 
+export function scheduleWorkspaceSnapshot(
+  scope: string, state: State, signature: string, saved: { current: string | undefined }, isCurrent: () => boolean,
+) {
+  const expectedGen = generation;
+  const sig = `${expectedGen}\n${signature}`;
+  if (saved.current === sig || scope !== active) return;
+  const save = (urgent = false) => {
+    if (scope !== active || generation !== expectedGen || !isCurrent()) return;
+    if (saved.current !== sig) {
+      queueLocalCache(scope, "workspace-state", state);
+      saved.current = sig;
+    }
+    if (urgent) flushLocalCache(scope, "workspace-state");
+  };
+  const hide = () => save(true);
+  const visibility = () => { if (document.hidden) hide(); };
+  const timer = setTimeout(save, 500);
+  window.addEventListener("pagehide", hide);
+  document.addEventListener("visibilitychange", visibility);
+  if (document.hidden) hide();
+  return () => {
+    clearTimeout(timer);
+    window.removeEventListener("pagehide", hide);
+    document.removeEventListener("visibilitychange", visibility);
+  };
+}
+
 /** Best-effort prompt handoff to IndexedDB (e.g. on pagehide/visibilitychange).
  * Promotes `priorityKey` to the front of `queue` and drains urgently within the captured scope generation. */
 export function flushLocalCache(scope: string | undefined, priorityKey?: string) {

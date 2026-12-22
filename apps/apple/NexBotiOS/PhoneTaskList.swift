@@ -362,10 +362,10 @@ struct PhoneTaskList: View {
             Text(title).font(.subheadline.weight(.semibold))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(primary ? Theme.onInk : destructive ? Theme.danger : Theme.ink)
+                .foregroundStyle(primary ? Theme.primaryForeground : destructive ? Theme.danger : Theme.ink)
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, minHeight: 46)
-                .background(primary ? Theme.ink : Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                .background(primary ? Theme.primary : Theme.card, in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.border))
         }
         .chatPress()
@@ -436,7 +436,7 @@ private struct RunProgress: View {
                 }
                 .font(.footnote)
                 ProgressView(value: Double(complete), total: Double(total))
-                    .tint(complete == total ? Theme.success : Theme.ink)
+                    .tint(Theme.brand)
                     .accessibilityHidden(true)
             }
             .padding(.top, 2)

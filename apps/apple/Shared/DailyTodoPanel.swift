@@ -153,7 +153,7 @@ private struct DailyTodoPanel: View {
             HStack {
                 Spacer()
                 Button("关闭", action: close)
-                Button("打开待办") { open(nil) }.buttonStyle(.borderedProminent)
+                Button("打开待办") { open(nil) }.primaryProminentButton()
             }
         }
         .padding(20)

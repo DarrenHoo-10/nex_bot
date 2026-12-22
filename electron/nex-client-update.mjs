@@ -14,6 +14,7 @@ const DEFAULT_DOWNLOAD_HEADER_TIMEOUT_MS = 30_000;
 const DEFAULT_DOWNLOAD_STALL_TIMEOUT_MS = 45_000;
 const DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_INSTALLER_TIMEOUT_MS = 300_000;
+const WATCHDOG_SECONDS = 180;
 
 function writeStreamChunk(out, chunk, getWriteError) {
   const existing = getWriteError();
@@ -157,8 +158,8 @@ export class ClientUpdater {
   /**
    * Deletes installers this client no longer needs: any setup at or below the
    * running version (already installed or older), leftover partial downloads
-   * and unknown files. Only the newest installer above the running version is
-   * kept, since it may still be offered. Call before the first check.
+   * and unknown files. Keep the newest installer above the running version and
+   * the watchdog's log while it can still be polling. Call before the first check.
    */
   pruneDownloads() {
     if (this.busy) return [];
@@ -172,7 +173,13 @@ export class ClientUpdater {
     const removed = [];
     for (const entry of entries) {
       if (!entry.isFile() || entry.name === keep) continue;
-      try { rmSync(path.join(this.directory, entry.name), { force: true }); removed.push(entry.name); } catch { /* in use: next start */ }
+      const file = path.join(this.directory, entry.name);
+      try {
+        // The new GUI can start before the watchdog reads the relaunch marker.
+        if (entry.name === "updater.log" && this.now() - lstatSync(file).mtimeMs < WATCHDOG_SECONDS * 1000) continue;
+        rmSync(file, { force: true });
+        removed.push(entry.name);
+      } catch { /* in use: next start */ }
     }
     return removed;
   }
@@ -513,13 +520,13 @@ export function buildInstallerAfterExitPlan({
     `  if (Test-Running $clientExe) { return }`,
     `  if (-not (Test-Path -LiteralPath $clientExe)) { Write-UpdateLog "client executable missing ($reason)"; return }`,
     `  try { Start-Process -FilePath $clientExe${argumentList} -WorkingDirectory $env:TEMP -ErrorAction Stop; Write-UpdateLog "client started ($reason)" }`,
-    `  catch { Write-UpdateLog ("client start failed ($reason): " + $_.Exception.Message) }`,
+    `  catch { Write-UpdateLog ("client start failed ($reason) code=" + $_.Exception.HResult) }`,
     `}`,
   ];
   const scriptLines = [
     ...shared,
     `try { Set-Location -LiteralPath $env:TEMP -ErrorAction SilentlyContinue } catch {}`,
-    `Write-UpdateLog ("handoff started pid=${pid} installer=" + ${quote(downloaded)})`,
+    `Write-UpdateLog "handoff started target=${setupPattern.exec(path.basename(downloaded))?.[1] ?? "unknown"}"`,
     // Avoid Wait-Process: Windows PowerShell 5.1 calls Process.EnableRaisingEvents -> OpenProcess(PROCESS_ALL_ACCESS),
     // which fails with Win32Exception (Access Denied / STATUS_PROCESS_IS_TERMINATING) while Electron is tearing down
     // and returns immediately under -ErrorAction SilentlyContinue, causing the next Get-Process check to abort with exit 1.
@@ -556,7 +563,7 @@ export function buildInstallerAfterExitPlan({
     `    Write-UpdateLog "installer exited code=$($installer.ExitCode)"`,
     `  }`,
     `} catch {`,
-    `  Write-UpdateLog ("installer failed: " + $_.Exception.Message)`,
+    `  Write-UpdateLog ("installer failed code=" + $_.Exception.HResult)`,
     `} finally {`,
     `  for ($attempt = 1; $attempt -le 5 -and -not (Test-Running $clientExe); $attempt++) { Start-Client "relaunch $attempt"; Start-Sleep -Seconds 10 }`,
     `  if (Test-Running $clientExe) { Write-UpdateLog $done } else { Write-UpdateLog "client is not running after 5 relaunch attempts" }`,
@@ -565,7 +572,7 @@ export function buildInstallerAfterExitPlan({
   // Independent of the updater: once Setup has had time to finish, bring the client back if nothing else did.
   const watchdogLines = [
     ...shared,
-    `$until = (Get-Date).AddSeconds(180)`,
+    `$until = (Get-Date).AddSeconds(${WATCHDOG_SECONDS})`,
     `while ((Get-Date) -lt $until) {`,
     `  if ((Test-Path -LiteralPath $logFile) -and (Select-String -LiteralPath $logFile -SimpleMatch -Pattern $done -Quiet)) { exit 0 }`,
     `  Start-Sleep -Seconds 3`,
@@ -1204,6 +1211,7 @@ export async function finalizeWindowsUpdateHandoffAfterBoot({
   const result = await daemonModule.completeSwappedUpdateHandoff({
     journalPath,
     journal,
+    installedVersion: appVersion ?? "",
     authorizedCandidatePath: candidateRuntime.runtimeDir,
     candidateManifestPath: candidateManifestPath ?? path.join(candidateRuntime.runtimeDir, RUNTIME_MANIFEST_FILENAME),
     candidateAnchorRootDigest: candidateAnchorRootDigest ?? candidateRuntime.rootDigest,

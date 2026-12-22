@@ -20,6 +20,8 @@ export interface RequestRecord {
   closed: boolean;
   /** what this page answered, when it was this page */
   decision?: CliAnswerDecision;
+  /** Local HTTP receipt, independent of the request.resolved push. */
+  outcome?: string;
   /** allowed for the rest of the session */
   always?: boolean;
   by?: CliRequestResolvedBy;
@@ -47,12 +49,19 @@ function put(store: RequestStore, key: CliSessionKey, records: RequestRecord[]):
   return next;
 }
 
+// A refusal reconciled after reconnect reissues the same ID with a newer creation time.
+function reissued(record: RequestRecord, view: CliRequestView): boolean {
+  return record.by === "nexbot" && (!record.decision || record.outcome === "unknown") &&
+    view.tool === "request_user_input_async" && record.view.tool === view.tool &&
+    record.view.id === view.id && record.view.key === view.key && view.createdAt > record.view.createdAt;
+}
+
 /** `requests` for one session is its whole pending list: it replaces the open
  * cards. A card that is no longer listed was closed without a word, so it goes.
- * A card this page already closed stays closed. */
+ * A closed card requires an explicit reissue. */
 export function setPending(store: RequestStore, key: CliSessionKey, views: readonly CliRequestView[]): RequestStore {
   const current = store.get(key) ?? [];
-  const closed = current.filter((record) => record.closed);
+  const closed = current.filter((record) => record.closed && !views.some(view => reissued(record, view)));
   const seen = new Set(closed.map((record) => record.view.id));
   const open = views.filter((view) => !seen.has(view.id) && view.key === key).map((view) => ({ view, closed: false }) as RequestRecord);
   const combined = [...closed, ...open];
@@ -63,6 +72,7 @@ export function setPending(store: RequestStore, key: CliSessionKey, views: reado
       const prev = current[i]!;
       return prev.closed === record.closed &&
         prev.view.id === record.view.id &&
+        prev.view.createdAt === record.view.createdAt &&
         prev.view.expiresAt === record.view.expiresAt &&
         prev.view.summary === record.view.summary;
     })
@@ -77,7 +87,7 @@ export function setPending(store: RequestStore, key: CliSessionKey, views: reado
 export function mergePending(store: RequestStore, views: readonly CliRequestView[]): RequestStore {
   let next = store;
   for (const view of views) {
-    const current = next.get(view.key) ?? [];
+    const current = (next.get(view.key) ?? []).filter(record => !reissued(record, view));
     if (current.some((record) => record.view.id === view.id)) continue;
     next = put(next, view.key, [...current, { view, closed: false }]);
   }
@@ -98,9 +108,11 @@ export function dropOpen(store: RequestStore): RequestStore {
   return changed ? next : store;
 }
 
-function close(store: RequestStore, key: CliSessionKey, id: string, patch: Pick<RequestRecord, "by" | "decision" | "always">): RequestStore {
+function close(store: RequestStore, key: CliSessionKey, id: string, patch: Pick<RequestRecord, "by" | "decision" | "always" | "outcome">): RequestStore {
   const current = store.get(key);
-  const record = current?.find((entry) => entry.view.id === id && !entry.closed);
+  // The WebSocket close often arrives before the HTTP receipt.
+  const record = current?.find(entry => entry.view.id === id && (!entry.closed ||
+    (patch.outcome && entry.by === "nexbot" && !entry.decision)));
   if (!current || !record) return store;
   const rest = current.filter((entry) => entry !== record);
   return put(store, key, [...rest, { ...record, closed: true, closedAt: Date.now(), ...patch }]);
@@ -113,8 +125,8 @@ export function resolveRequest(store: RequestStore, key: CliSessionKey, id: stri
   return close(store, key, id, { by });
 }
 
-export function markAnswered(store: RequestStore, key: CliSessionKey, id: string, decision: CliAnswerDecision, always?: boolean): RequestStore {
-  return close(store, key, id, { by: "nexbot", decision, ...(always && decision === "allow" ? { always: true } : {}) });
+export function markAnswered(store: RequestStore, key: CliSessionKey, id: string, decision: CliAnswerDecision, always?: boolean, outcome?: string): RequestStore {
+  return close(store, key, id, { by: "nexbot", decision, ...(outcome ? { outcome } : {}), ...(always && decision === "allow" ? { always: true } : {}) });
 }
 
 /** Hides lapsed cards once the user retries, dismisses them, or sends another message.
@@ -138,7 +150,7 @@ export function dismissRequests(store: RequestStore, key: CliSessionKey, ids: re
   return changed ? put(store, key, [...kept, ...newlyClosed]) : store;
 }
 
-export type CardState = "pending" | "allowed" | "always" | "denied" | "answered" | "terminal" | "gone" | "expired";
+export type CardState = "delivered" | "queued" | "unconfirmed" | "pending" | "allowed" | "always" | "denied" | "answered" | "terminal" | "gone" | "expired";
 
 export function cardState(record: RequestRecord, now: number): CardState {
   if (!record.closed) return now > record.view.expiresAt + EXPIRY_GRACE_MS ? "expired" : "pending";
@@ -147,6 +159,9 @@ export function cardState(record: RequestRecord, now: number): CardState {
     case "gone": return "gone";
     case "timeout": return "expired";
     default:
+      if (record.view.tool === "request_user_input_async" && record.decision === "allow") {
+        return record.outcome === "ok" ? "delivered" : record.outcome === "queued" ? "queued" : "unconfirmed";
+      }
       if (record.decision === "deny") return "denied";
       if (record.decision === "allow") return record.view.kind === "question" ? "answered" : record.always ? "always" : "allowed";
       return "answered";
@@ -159,6 +174,9 @@ export const CARD_STATE_TEXT: Record<CardState, string> = {
   always: "本会话已允许",
   denied: "已拒绝",
   answered: "已处理",
+  delivered: "回答已送达",
+  queued: "回答已入队，待送达",
+  unconfirmed: "回答送达待确认",
   terminal: "已在终端处理",
   gone: "会话已结束",
   expired: "已过期",

@@ -9,6 +9,7 @@ import { conversationAudience, type Audience } from "./memory-scope.ts";
 import { entryPage, entryText } from './context-tools.ts';
 import type { TaskRuntime } from "./runtime.ts";
 import type { JobModule } from "./jobs.ts";
+import type { RoutineModule } from "./routines.ts";
 import { actions, policyTools } from "./policy.ts";
 import { universalActions } from '../../shared/personal-capabilities.ts';
 import { parseAppearance } from "../../shared/personal-appearance.ts";
@@ -99,6 +100,8 @@ export class AgentModule {
   onPublished?: (botId: string, event: PublishedMessage) => void;
   /** Background jobs; set by the app once the job module exists. */
   jobs?: JobModule;
+  /** Scheduled routines; set once the routine module exists so failed runs can enter backoff before reporting. */
+  routines?: RoutineModule;
   /** Runs inside the archive transaction: the Agent's open dispatches end (bot-links.ts). */
   onArchive?: (botId: string) => void;
   constructor(readonly store: CoreStore, readonly runtime: TaskRuntime) {
@@ -125,7 +128,8 @@ export class AgentModule {
     runtime.onSettled = (taskId) => {
       const task = store.get("SELECT * FROM tasks WHERE id=?", taskId);
       if (task?.ended_at !== null && task?.status === "succeeded") this.journal(task);
-      this.reportRoutine(taskId);
+      const handledByRoutine = this.routines?.settleTask(taskId) ?? false;
+      if (!handledByRoutine) this.reportRoutine(taskId);
       // onSettled runs inside the transaction that ends the task. A job settlement must never roll that back, so it
       // runs after the commit; if it fails, the task stays ended and recovery settles it again (publishing once).
       queueMicrotask(() => {
@@ -249,7 +253,7 @@ export class AgentModule {
       // Jobs waiting for an answer have no unfinished task; archiving ends them too. Finished jobs keep their outcome.
       for (const job of this.jobs?.openFor(botId) ?? []) this.store.run("UPDATE agent_jobs SET stopped_at=? WHERE id=? AND stopped_at IS NULL", now(), job.id);
       this.store.run("UPDATE agent_routines SET enabled=0,version=version+1 WHERE bot_id=?", botId);
-      this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='助手已归档',finished_at=? WHERE status='pending' AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", now(), botId);
+      this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='助手已归档',retry_at=NULL,finished_at=? WHERE status IN ('pending','retrying') AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", now(), botId);
       this.onArchive?.(botId);
       this.store.audit("agent.archive", "bot", botId, { version: version + 1 });
     });
@@ -651,6 +655,7 @@ export class AgentModule {
   stopAll(botId: string, reason = "用户停止了全部工作") {
     this.ensure(botId);
     this.store.run("UPDATE agent_topic_inputs SET status='cancelled' WHERE bot_id=? AND status='pending'",botId);
+    this.store.run("UPDATE routine_occurrences SET status='cancelled',reason=?,retry_at=NULL,finished_at=? WHERE status='retrying' AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", reason, now(), botId);
     // Finished jobs keep their outcome; only open ones (running, waiting for an answer, blocked...) are stopped.
     for (const job of this.jobs?.openFor(botId) ?? []) this.jobs?.stop(job.id, reason);
     for (const task of this.store.all("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL ORDER BY created_at", botId)) this.runtime.cancel(String(task.id), reason);
@@ -665,11 +670,19 @@ export class AgentModule {
       // Upgrades already delivered old terminal answers/errors directly. Do not
       // replay the complete historical backlog under the new report key.
       if (this.store.get("SELECT id FROM agent_messages WHERE task_id=? AND (source_key LIKE 'answer:%' OR source_key LIKE 'error:%')", taskId)) return;
-      const occurrence = this.store.get("SELECT name,status,reason FROM routine_occurrences WHERE task_id=?", taskId);
-      if (occurrence?.status === "skipped") return;
+      const occurrence = this.store.get("SELECT name,status,reason,attempt FROM routine_occurrences WHERE task_id=?", taskId);
+      if (occurrence && (["pending", "running", "retrying", "skipped"].includes(String(occurrence.status)) || (occurrence.status === "cancelled" && task.status !== "cancelled"))) return;
+      if (!occurrence && this.store.get("SELECT occurrence_id FROM routine_occurrence_attempts WHERE task_id=?", taskId)) return;
       const name = String(occurrence?.name || String(task.title).replace(/^例行任务：/, "")).split("\n")[0];
-      const summary = String(task.result_summary ?? "").trim() || (task.status === "succeeded" ? "已完成" : task.status === "cancelled" ? "已停止" : "执行失败");
-      const result = task.status === "succeeded" ? summary : publicModelFailure(summary);
+      const failedByOccurrence = occurrence?.status === "failed";
+      const summary = failedByOccurrence && occurrence?.reason
+        ? String(occurrence.reason).trim()
+        : String(task.result_summary ?? "").trim() || (task.status === "succeeded" ? "已完成" : task.status === "cancelled" ? "已停止" : "执行失败");
+      const baseResult = task.status === "succeeded" ? summary : publicModelFailure(summary);
+      const retries = Math.max(0, Number(occurrence?.attempt ?? 1) - 1);
+      const result = (task.status === "failed" || failedByOccurrence) && retries > 0
+        ? `${baseResult}（已自动重试 ${retries} 次）`
+        : baseResult;
       const source = `routine-report:${taskId}`;
       const images = task.status === "succeeded" ? this.reportImages(taskId, result) : [];
       const content = [`定时任务「${name}」\n${result}`, ...images].join("\n\n");

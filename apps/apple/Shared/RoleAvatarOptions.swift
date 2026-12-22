@@ -92,7 +92,7 @@ struct AvatarTile<Art: View>: View {
             .overlay(alignment: .topTrailing) {
                 if selected {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 16))
-                        .foregroundStyle(.white, Theme.identityAccent).padding(6)
+                        .foregroundStyle(Theme.primaryForeground, Theme.primary).padding(6)
                 }
             }
             .contentShape(Rectangle())

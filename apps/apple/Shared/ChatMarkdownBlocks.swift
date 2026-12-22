@@ -667,7 +667,7 @@ private struct ChatMarkdownBlock: View, Equatable {
                             } else if checked {
                                 Image(systemName: "checkmark.square.fill")
                                     .symbolRenderingMode(.palette)
-                                    .foregroundStyle(Theme.onDone, Theme.done)
+                                    .foregroundStyle(Theme.done, Theme.brandSoft)
                             } else {
                                 Image(systemName: "square")
                                     .foregroundStyle(Theme.muted)
@@ -1928,7 +1928,7 @@ private struct ChatMarkdownInline: View {
                     if let url = URL(string: destination), Markdown.isOpenable(url) { part.link = url }
                     else { part.link = fileLink(destination, label: plainText(children), allowPaths: linkFiles) }
                     if part.link != nil {
-                        part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
+                        part.foregroundColor = Theme.brandInk
                         part.underlineStyle = .single
                     }
                 }

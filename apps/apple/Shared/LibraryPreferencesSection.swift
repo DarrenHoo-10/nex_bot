@@ -978,8 +978,7 @@ struct KnowledgeRemindersSection: View {
         }
         if prominent {
             button
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.brand)
+                .primaryProminentButton()
                 .controlSize(.small)
                 .disabled(disabled)
                 .accessibilityHint(accessibilityHint)

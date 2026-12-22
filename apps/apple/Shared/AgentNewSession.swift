@@ -3644,7 +3644,7 @@ struct AgentDirectoryBrowser: View {
                 }
                 Spacer(minLength: 4)
                 Button(missing ? "新建并使用" : "使用此目录") { choose(AgentDirChoice(path: current, create: missing)) }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(current.isEmpty)
+                    .primaryProminentButton().disabled(current.isEmpty)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)

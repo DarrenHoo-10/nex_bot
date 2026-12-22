@@ -1,5 +1,5 @@
-export const THEME_COLOR_LIGHT = "#F5F2EB";
-export const THEME_COLOR_DARK = "#161616";
+export const THEME_COLOR_LIGHT = "#F5F6F8";
+export const THEME_COLOR_DARK = "#161618";
 
 /**
  * Synchronous pre-first-paint appearance boot script injected into <head>.

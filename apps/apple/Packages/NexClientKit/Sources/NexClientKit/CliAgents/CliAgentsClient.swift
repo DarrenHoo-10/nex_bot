@@ -1061,11 +1061,12 @@ extension CoreClient {
     /// A question answer maps the question text to the chosen labels joined by ", ".
     /// A request that was answered elsewhere or expired fails with code `not_found`.
     /// `always` (with allow) also allows such calls for the rest of the session, for a request that offers it.
-    public func cliAnswer(id: String, decision: CliDecision, answers: [String: String]? = nil, always: Bool = false) async throws {
+    @discardableResult public func cliAnswer(id: String, decision: CliDecision, answers: [String: String]? = nil, always: Bool = false) async throws -> String? {
         let body = CliAnswerBody(id: id, decision: decision, answers: decision == .allow ? answers : nil,
                                  always: always && decision == .allow ? true : nil)
         let timeout: TimeInterval = decision == .discuss || decision == .skip ? 90 : 15
-        let _: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: body, timeout: timeout)
+        let receipt: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: body, timeout: timeout)
+        return receipt.outcome
     }
 
     /// Hands the session's record over to an assistant. Returns where it landed.

@@ -30,7 +30,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('opens migration 124 repeatedly, rolls back all imported pages and accepts Core flags', () => {
+it('opens migration 126 repeatedly, rolls back all imported pages and accepts Core flags', () => {
   fixture();
   expect(serviceOptions(['--import-matters', 'pages.json', '--project', projectKey, '--covered-until', String(coveredUntil)], {}))
     .toMatchObject({ matterImport: { file: 'pages.json', projectKey, coveredUntil } });
@@ -43,9 +43,29 @@ it('opens migration 124 repeatedly, rolls back all imported pages and accepts Co
   expect(() => importMatters(store, { projectKey, pages: [page], coveredUntil: at })).toThrow();
   store.close();
   store = new CoreStore(dir, key, null);
-  expect(store.get('SELECT count(*) n FROM schema_migrations WHERE version=124')?.n).toBe(1);
+  expect(store.get('SELECT count(*) n FROM schema_migrations WHERE version=126')?.n).toBe(1);
   expect(store.get('SELECT covered_until FROM matter_state')?.covered_until).toBe(coveredUntil);
   expect(matterPages(store, projectKey)).toHaveLength(1);
+});
+
+it('restores either missing half of migration 126 without changing versions 124 and 125', () => {
+  fixture();
+  const history = () => store.all('SELECT version, checksum, applied_at FROM schema_migrations WHERE version BETWEEN 124 AND 126 ORDER BY version');
+  const original = history();
+  expect(original.map(row => row.version)).toEqual([124, 125, 126]);
+  store.db.exec('DROP TABLE matter_pages');
+  store.close();
+  store = new CoreStore(dir, key, null);
+  expect(history()).toEqual(original);
+  expect(store.get("SELECT 1 n FROM sqlite_schema WHERE type='table' AND name='matter_pages'")?.n).toBe(1);
+
+  importMatters(store, { projectKey, pages: [page], coveredUntil });
+  store.run('DELETE FROM schema_migrations WHERE version=126');
+  store.close();
+  store = new CoreStore(dir, key, null);
+  expect(history().slice(0, 2)).toEqual(original.slice(0, 2));
+  expect(history().map(row => row.version)).toEqual([124, 125, 126]);
+  expect(matterPages(store, projectKey)).toMatchObject([{ slug: page.slug, body: page.body }]);
 });
 
 it('uses only titles and recent ongoing work in the entry even in recall mode', async () => {

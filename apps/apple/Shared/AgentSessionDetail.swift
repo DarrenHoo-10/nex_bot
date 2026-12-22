@@ -3188,7 +3188,7 @@ struct AgentSessionDetail: View {
                 ? (geo.size.height - measuredTopY + 8)
                 : fallbackBottomInset
             let bottomInset = min(max(rawBottom, 12), max(12, geo.size.height - topInset - 150))
-            let cardWidth = min(448, max(240, geo.size.width - horizontalInset * 2))
+            let cardWidth = min(ContextUsageSummary.panelWidth, max(0, geo.size.width - horizontalInset * 2))
             let maxCardHeight = max(140, geo.size.height - bottomInset - topInset)
             ZStack(alignment: .bottomTrailing) {
                 Color.black.opacity(0.001)
@@ -3210,16 +3210,15 @@ struct AgentSessionDetail: View {
                         contextCompactRequestNonce &+= 1
                     } : nil,
                     compactDisabled: compactDisabled,
-                    compactLayout: cardWidth < 400,
                     onClose: {
                         withAnimation(.easeOut(duration: 0.16)) { contextPanelOpen = false }
                     }
                 )
                 .frame(width: cardWidth)
                 // Decorate the measured card, not the available space above it.
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(Theme.nexAgentBorderStrong)
                         .allowsHitTesting(false)
                 )
@@ -3752,7 +3751,7 @@ private struct AgentTerminalPane: View {
                     if let toastText {
                         Text(toastText)
                             .font(.caption)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(toastError ? Theme.onDanger : .white)
                             .padding(.horizontal, 12).padding(.vertical, 6)
                             .background(toastError ? Theme.danger.opacity(0.95) : SwiftUI.Color.black.opacity(0.84), in: Capsule())
                             .padding(.bottom, 12)
@@ -4092,7 +4091,7 @@ private struct AgentTerminalPane: View {
             if let button, let action {
                 Button(button, action: action)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.onInk)
+                    .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 9).padding(.vertical, 4)
                     .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: ToneRadius.sm, style: .continuous))
                     .buttonStyle(.plain)
@@ -4417,6 +4416,7 @@ struct AgentGuide: Equatable {
         let active: Bool
         let running: Bool
         let pendingCodexTurn: Bool
+        let codex: Bool
         let direct: [AgentPendingSend]
         let guides: [AgentGuide]
         let entries: [CliQueuedEntry]
@@ -4435,7 +4435,7 @@ struct AgentGuide: Equatable {
                       guides: [AgentGuide], entries: [CliQueuedEntry], anchors: [String: CliAgentsModel.QueueAnchor],
                       runs: [CliTeamRunView] = []) -> Presentation {
         let input = Context(owner: owner, key: session.key, epoch: t.epoch, view: t.view, loaded: t.loaded,
-                            state: session.state, active: active, running: running, pendingCodexTurn: pendingCodexTurn,
+                            state: session.state, active: active, running: running, pendingCodexTurn: pendingCodexTurn, codex: session.engine == .codex,
                             direct: direct, guides: guides, entries: entries, anchors: anchors, more: t.more, runs: runs)
         if input == context, let cached {
             // Equal arrays normally share storage. Check the tail first on streaming frames.
@@ -4601,6 +4601,9 @@ struct AgentGuide: Equatable {
     }
 
     private func rowsWithQueue(_ rows: [DisplayRow], items: [CliItem], context: Context) -> [DisplayRow]? {
+        // A Codex question reply and a queued message may have the same text.
+        // Keep the keyed tray independent and render only native transcript rows.
+        guard !context.codex else { return nil }
         let anchors = context.anchors
         let entries = context.entries.filter {
             !$0.isHiddenInQueue && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
@@ -4845,7 +4848,17 @@ private struct AgentTranscript: View {
 
     var body: some View {
         let t = model.transcript(key)
-        let direct = pending.filter { !$0.queueSubmission }
+        // A queue push may overtake the send receipt. Match only this session's outbox IDs.
+        let qState = model.queueState(for: key)
+        let queue = qState.queue
+        let queueEntries = engine == .codex ? (queue?.entries ?? []) : []
+        let queueIDs = Set(queueEntries.filter {
+            !$0.isHiddenInQueue && ["pending", "claimed", "failed", "uncertain"].contains($0.status)
+                && !($0.status == "claimed" && $0.delivery == "send")
+        }.flatMap { [$0.id, $0.clientMessageId].compactMap { $0 } })
+        let direct = pending.filter {
+            !$0.queueSubmission && !queueIDs.contains($0.id.uuidString) && $0.outboxID.map(queueIDs.contains) != true
+        }
         let sent: [AgentPendingSend] = {
             var consumed = Set<String>()
             var waitingItems: [AgentPendingSend] = []
@@ -4860,8 +4873,6 @@ private struct AgentTranscript: View {
             }
             return waitingItems
         }()
-        let qState = model.queueState(for: key)
-        let queue = qState.queue
         let rawEcho = model.echo(for: key)
         let echo = rawEcho.flatMap { launch in
             let recorded = t.items.contains { $0.kind == .user || (launch.nativeQueued && AgentPendingSend.isAgentRecord($0)) }
@@ -5019,8 +5030,8 @@ private struct AgentTranscript: View {
                                     .overlay(alignment: .topLeading) {
                                         if follow.unseen > 0 {
                                             Text(follow.unseen > 99 ? "99+" : String(follow.unseen))
-                                                .font(.caption2.monospacedDigit()).foregroundStyle(Theme.onInk)
-                                                .padding(.horizontal, 5).background(Theme.ink, in: Capsule())
+                                                .font(.caption2.monospacedDigit()).foregroundStyle(Theme.primaryForeground)
+                                                .padding(.horizontal, 5).background(Theme.primary, in: Capsule())
                                                 .offset(x: -6, y: -4)
                                         }
                                     }
@@ -5476,7 +5487,8 @@ private struct AgentTranscript: View {
                                tail: AgentGuide.capture(turn, id: entry.id, at: at, guides: guides))
         let questionId = steerQuestionId
         let interrupt = interruptWaiting
-        sessionGuides.append(guide)
+        // Codex projects the actual user record. Never insert a second bubble from the queued text.
+        if session.engine != .codex { sessionGuides.append(guide) }
         queueAction {
             do {
                 let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)
@@ -7601,7 +7613,7 @@ struct AgentRequestMinimizedBar: View {
                 }
                 Text("去处理")
                     .font(Theme.font(11.5, weight: .semibold))
-                    .foregroundStyle(Theme.onInk)
+                    .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .background(Theme.nexAgentSolid, in: Capsule())
             }
@@ -7838,7 +7850,7 @@ struct AgentRequestCard: View {
                         Text("让它重试")
                             .font(Theme.font(12.5, weight: .medium))
                     }
-                    .foregroundStyle(Theme.onInk)
+                    .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 12)
                     .frame(height: 30)
                     .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
@@ -7857,17 +7869,17 @@ struct AgentRequestCard: View {
     }
 
     private func resolvedPill(_ state: CliCardState) -> some View {
-        let isOK = state == .allowed || state == .always || state == .answered
+        let isOK = state == .allowed || state == .always || state == .answered || state == .delivered
         let label = request.kind == .question
             ? (request.questions?.map(\.question).joined(separator: " / ") ?? (request.summary.isEmpty ? "提问" : request.summary))
             : request.tool
         return HStack(spacing: 8) {
             ZStack {
-                Circle().fill(isOK ? Theme.done : (state == .denied ? Theme.danger.opacity(0.14) : Theme.nexAgentInset))
+                Circle().fill(isOK ? Theme.brandSoft : Theme.nexAgentInset)
                 if isOK {
                     Image(systemName: "checkmark")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Theme.onDone)
+                        .foregroundStyle(Theme.done)
                 } else if state == .denied {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
@@ -8314,7 +8326,7 @@ struct AgentRequestCard: View {
                     .fill(selected ? Theme.nexAgentSolid : Color.clear)
                     .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(selected ? Theme.nexAgentSolid : Theme.nexAgentBorderStrong, lineWidth: 1.5))
                 if selected {
-                    Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.onInk)
+                    Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.primaryForeground)
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.5).combined(with: .opacity))
                 }
             }
@@ -8325,7 +8337,7 @@ struct AgentRequestCard: View {
                 Circle().fill(selected ? Theme.nexAgentSolid : Theme.nexAgentInset)
                 Text(selected ? "✓" : marker)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(selected ? Theme.onInk : Theme.nexAgentMuted)
+                    .foregroundStyle(selected ? Theme.primaryForeground : Theme.nexAgentMuted)
             }
             .frame(width: 24, height: 24)
             .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: selected)
@@ -8355,7 +8367,7 @@ struct AgentRequestCard: View {
                 }
                 #endif
             }
-            .foregroundStyle(role == .primary ? Theme.onInk : role == .deny ? Theme.nexAgentMuted : Theme.nexAgentInk)
+            .foregroundStyle(role == .primary ? Theme.primaryForeground : role == .deny ? Theme.nexAgentMuted : Theme.nexAgentInk)
             .opacity(spinning ? 0 : 1)
             .overlay {
                 if spinning {
@@ -8364,7 +8376,7 @@ struct AgentRequestCard: View {
             }
             .padding(.horizontal, role == .primary ? 12 : 8)
             .frame(height: 32)
-            .background(role == .primary ? Theme.ink : Color.clear, in: shape)
+            .background(role == .primary ? Theme.primary : Color.clear, in: shape)
             .contentShape(shape)
             .chatHitTarget()
         }
@@ -8475,7 +8487,7 @@ struct AgentRequestCard: View {
             } catch {
                 let message = CliAgentsModel.answerErrorText(error)
                 self.error = message
-                if (decision == .discuss || decision == .skip), CoreError.wrap(error).code == "unknown" {
+                if (decision == .discuss || decision == .skip || request.tool == "request_user_input_async"), CoreError.wrap(error).code == "unknown" {
                     onGuidanceError?(message)
                 }
             }
@@ -9208,7 +9220,7 @@ private struct AgentComposer: View {
         )
         let questionId = traySteerQuestionId
         let interrupt = trayInterruptWaiting
-        guides.append(guide)
+        if session.engine != .codex { guides.append(guide) }
         runQueueAction {
             do {
                 let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)
@@ -10222,7 +10234,7 @@ private struct AgentComposer: View {
                 }
             }
         }
-        .messageComposerSurface(focused: composerFocused, dictation: dictation, flat: AgentSessionLayout.isPhone)
+        .messageComposerSurface(focused: composerFocused, dictation: dictation)
         .onChange(of: session.key) {
             dictation.cancel()
             dictationFailureID = nil

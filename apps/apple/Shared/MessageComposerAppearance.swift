@@ -1448,34 +1448,29 @@ extension View {
 #endif
 
 extension View {
-    func messageComposerSurface(focused: Bool, dictation: DictationController, flat: Bool = false) -> some View {
-        modifier(MessageComposerSurface(focused: focused, flat: flat, dictation: dictation))
+    func messageComposerSurface(focused: Bool, dictation: DictationController) -> some View {
+        modifier(MessageComposerSurface(focused: focused, dictation: dictation))
     }
 }
 
 private struct MessageComposerSurface: ViewModifier {
     let focused: Bool
-    let flat: Bool
     @ObservedObject var dictation: DictationController
-    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        #if os(iOS)
-        let radius: CGFloat = flat ? 19 : ToneRadius.xl
-        #else
-        let radius: CGFloat = 18
-        #endif
+        let radius: CGFloat = 16
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let dark = scheme == .dark
         content
             .background(Theme.card, in: shape)
-            .overlay(
-                shape.strokeBorder(Theme.borderStrong, lineWidth: dark ? 0.75 : 1)
+            .overlay {
+                if focused {
+                    shape.inset(by: -2).strokeBorder(Theme.brandRing, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+                shape.strokeBorder(focused ? Theme.brand : Theme.borderStrong, lineWidth: 1)
                     .allowsHitTesting(false)
-            )
+            }
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: radius)
-            .shadow(color: flat ? .clear : Theme.shadowInk.opacity(dark ? 0.44 : 0.06), radius: dark ? 14 : 10, y: dark ? 6 : 4)
-            .shadow(color: flat ? .clear : Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
     }
 }
 
@@ -1497,8 +1492,7 @@ struct ComposerAddIcon: View {
     }
 }
 
-/// Three-state morphing send/stop button matching `src/personal/composer.css` (32pt macOS / 34pt iOS, 10pt radius):
-/// disabled (quiet grey), ready (ink + upward arrow), stop (ink + rounded square).
+/// Send and stop share the primary button, with an inset fill while disabled.
 struct ComposerSendButton: View {
     enum Mode: Equatable { case disabled, ready, stop }
     let mode: Mode
@@ -1507,7 +1501,7 @@ struct ComposerSendButton: View {
     var size: CGFloat? = nil
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
 
     private var dimension: CGFloat {
         if let size { return size }
@@ -1528,31 +1522,28 @@ struct ComposerSendButton: View {
         let active = mode != .disabled
         Button(action: action) {
             ZStack {
-                shape.fill(active ? Theme.ink : Theme.ink.opacity(scheme == .dark ? 0.09 : 0.06))
-                if active && scheme != .dark {
-                    shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                }
+                shape.fill(active ? (hovering ? Theme.primaryHover : Theme.primary) : Theme.inset)
                 Group {
                     if mode == .stop {
                         RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(Theme.onInk)
+                            .fill(Theme.primaryForeground)
                             .frame(width: dimension * 0.31, height: dimension * 0.31)
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                     } else {
                         Image(systemName: "arrow.up")
                             .font(.system(size: dimension * 0.42, weight: .semibold))
-                            .foregroundStyle(active ? Theme.onInk : Theme.muted.opacity(0.68))
+                            .foregroundStyle(active ? Theme.primaryForeground : Theme.muted)
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                     }
                 }
             }
             .frame(width: dimension, height: dimension)
-            .shadow(color: active ? Theme.shadowInk.opacity(scheme == .dark ? 0.32 : 0.12) : .clear, radius: 1.5, y: 1)
             .contentShape(shape)
             .chatHitTarget()
             .animation(reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.22, 1.08, 0.36, 1, duration: 0.26), value: mode)
         }
         .buttonStyle(TonePressStyle(.icon))
+        .onHover { hovering = $0 }
         .disabled(mode == .disabled)
         .help(helpText ?? resolvedLabel)
         .accessibilityLabel(resolvedLabel)
@@ -1569,7 +1560,7 @@ struct ComposerContextIndicator: View {
         HStack(spacing: 4) {
             ZStack {
                 if let share = fraction {
-                    Circle().stroke(Theme.nexAgentBorder, lineWidth: 2.2)
+                    Circle().stroke(Theme.progressTrack, lineWidth: 2.2)
                     Circle().trim(from: 0, to: min(1, max(0.04, share)))
                         .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
