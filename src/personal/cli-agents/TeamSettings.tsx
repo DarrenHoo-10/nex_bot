@@ -1,7 +1,9 @@
 // Collaboration ("协作") preferences inside SettingsPage (design section 9.6).
-import { Select, Switch } from "../ui";
+import { Switch } from "../ui";
 import { useEffect, useState } from "react";
-import { Check } from "lucide-react";
+import { Check, Minus, Plus } from "lucide-react";
+import type { PlushId } from "../../../shared/personal-appearance";
+import { AgentAvatar } from "../components/AgentAvatar";
 import type { CliEngine } from "../../../shared/cli-agents";
 import { userErrorText } from "../../lib/http-errors";
 import { fetchTeamSettings, saveTeamSettings } from "./api";
@@ -16,11 +18,12 @@ import {
   type CliTeamSettings,
 } from "./team";
 
-const DISPATCH_OPTIONS: Array<{ mode: CliTeamDispatchMode; hint: string }> = [
-  { mode: "prompt", hint: "你在对话中提出协作后，由主会话自行拆解和派活" },
-  { mode: "auto", hint: "主会话认为需要时，可主动开启协作并派活" },
-  { mode: "off", hint: "禁止所有会话派活" },
+const DISPATCH_OPTIONS: Array<{ mode: CliTeamDispatchMode; hint: string; crew: PlushId[]; asleep?: boolean }> = [
+  { mode: "prompt", hint: "你在对话中提出协作后，由主会话自行拆解和派活", crew: ["blue"] },
+  { mode: "auto", hint: "主会话认为需要时，可主动开启协作并派活", crew: ["blue", "green", "apricot"] },
+  { mode: "off", hint: "禁止所有会话派活", crew: ["blue"], asleep: true },
 ];
+const WORKER_LIMITS = [1, 2, 3, 4, 5, 6, 8, 10];
 
 const NETWORK_PROXY_OPTIONS = CLI_NETWORK_PROXY_MODES.map((mode) => ({ value: mode, label: CLI_NETWORK_PROXY_LABEL[mode] }));
 
@@ -109,22 +112,23 @@ export function TeamSettings({ active }: { active: boolean }) {
           {saved ? <span className="preferences-saved"><Check size={13} />已保存</span> : null}
           {!loaded ? <span className="preferences-status">加载中…</span> : null}
         </div>
-        <div className="pref-card" role="radiogroup" aria-label="派活方式">
-          {DISPATCH_OPTIONS.map(({ mode, hint }) => (
+        <div className="pref-choices" role="radiogroup" aria-label="派活方式">
+          {DISPATCH_OPTIONS.map(({ mode, hint, crew, asleep }) => (
             <button
               key={mode}
               type="button"
               role="radio"
               aria-checked={settings.dispatchMode === mode}
-              className="pref-row pref-row-option"
+              className="pref-choice"
               disabled={saving}
               onClick={() => void update({ dispatchMode: mode })}
             >
-              <span className="pref-copy">
-                <strong>{TEAM_DISPATCH_MODE_LABEL[mode]}</strong>
-                <small>{hint}</small>
+              <span className="pref-choice-art" aria-hidden="true">
+                {crew.map((id, index) => <AgentAvatar key={id} appearance={{ kind: "plush", id }} size={index ? 38 : 56}
+                  state={asleep ? "offline" : "idle"} showBadge={false}/>)}
               </span>
-              <Check size={17} aria-hidden="true"/>
+              <strong>{TEAM_DISPATCH_MODE_LABEL[mode]}</strong>
+              <small>{hint}</small>
             </button>
           ))}
         </div>
@@ -135,14 +139,13 @@ export function TeamSettings({ active }: { active: boolean }) {
         <div className="pref-card">
           <div className="pref-row">
             <div className="pref-copy"><strong>单个主会话工人上限</strong></div>
-            <Select
-              className="pref-select"
-              aria-label="单个主会话工人上限"
-              value={String(settings.maxWorkers)}
-              disabled={saving}
-              onChange={value => void update({ maxWorkers: Number(value) })}
-              options={[1, 2, 3, 4, 5, 6, 8, 10].map(count => ({ value: String(count), label: `${count} 个工人` }))}
-            />
+            <div className="pref-stepper" role="group" aria-label="单个主会话工人上限">
+              <button type="button" aria-label="减少" disabled={saving || settings.maxWorkers <= WORKER_LIMITS[0]}
+                onClick={() => void update({ maxWorkers: WORKER_LIMITS.filter(count => count < settings.maxWorkers).pop() ?? WORKER_LIMITS[0] })}><Minus size={15}/></button>
+              <output>{settings.maxWorkers}</output>
+              <button type="button" aria-label="增加" disabled={saving || settings.maxWorkers >= WORKER_LIMITS[WORKER_LIMITS.length - 1]}
+                onClick={() => void update({ maxWorkers: WORKER_LIMITS.find(count => count > settings.maxWorkers) ?? settings.maxWorkers })}><Plus size={15}/></button>
+            </div>
           </div>
           <div className="pref-row">
             <div className="pref-copy">
@@ -232,21 +235,17 @@ export function TeamSettings({ active }: { active: boolean }) {
                   <strong>{AGENT_LABEL[engine]}</strong>
                   <span className="team-engine-installed">{installed ? "已安装" : "未检测到"}</span>
                 </div>
-                <label className="device-switch">
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    aria-label={`允许派给 ${AGENT_LABEL[engine]}`}
-                    checked={enabled}
-                    disabled={saving || !installed}
-                    onChange={(event) => {
-                      const next = event.target.checked
-                        ? [...new Set([...settings.enabledEngines, engine])]
-                        : settings.enabledEngines.filter((entry) => entry !== engine);
-                      void update({ enabledEngines: next });
-                    }}
-                  />
-                </label>
+                <Switch
+                  aria-label={`允许派给 ${AGENT_LABEL[engine]}`}
+                  checked={enabled}
+                  disabled={saving || !installed}
+                  onChange={(event) => {
+                    const next = event.target.checked
+                      ? [...new Set([...settings.enabledEngines, engine])]
+                      : settings.enabledEngines.filter((entry) => entry !== engine);
+                    void update({ enabledEngines: next });
+                  }}
+                />
               </div>
             );
           })}
