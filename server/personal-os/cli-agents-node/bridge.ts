@@ -18,6 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CLAUDE_SETTING_DRAFT_HINT,
   CLAUDE_SETTING_HINT,
   CLI_ATTACH_MAX_BYTES,
   CLI_COMPACT_BUSY_HINTS,
@@ -86,7 +87,7 @@ import { codexTurnClosed, codexTurnStartedSince, lastCodexTurnAborted } from "./
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { codexComposerContainsDraft, inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
 import { applyClaudeSetting, legacyClaudeSettings, readyForClaudeInput } from "./claude-settings.ts";
-import { compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
+import { claudeComposer, compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
 import { canQueueCodexAnswer, CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
 import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
@@ -7874,24 +7875,33 @@ export class CliAgentBridge {
       check();
       const [term, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
       check(term);
-      if (!screen.complete) throw failed();
       const state = terminalStatus(term);
-      return { text: screen.text, idle: state === "idle" || state === "done", done: state === "done", turn: term.turn };
+      // "error" is a turn that ended on a failed model call, which is exactly when people switch models.
+      const ended = state === "done" || state === "error";
+      return { text: screen.complete ? screen.text : "", idle: screen.complete && (state === "idle" || ended), ended, turn: term.turn };
     };
     const write = async (input: string) => {
       const params: HcSendParams = { terminal: address, text: input, if: "idle" };
       let before = "";
-      const result = await hc.sendGuarded(params, { signal: op.signal, beforeSend: async () => {
-        const frame = await inspect();
-        if (!readyForClaudeInput(frame)) throw failed();
-        // herdr has no "if done". Require a stable completed turn and an unchanged empty composer.
-        if (frame.done) {
+      // A local command never starts a turn, so herdr-core sits out its full wait (over 5 s, longer in a new terminal).
+      const giveUpMs = Math.max(1, Math.min(12_000, deadline - Date.now()));
+      const result = await hc.sendGuarded(params, { giveUpMs, signal: op.signal, beforeSend: async () => {
+        // A terminal that was just started or resumed needs a moment, and Claude still redraws its footer hints after a turn.
+        const settleBy = Date.now() + 2000;
+        for (let previous: Awaited<ReturnType<typeof inspect>> | undefined; ;) {
+          const frame = await inspect();
+          const ready = readyForClaudeInput(frame);
+          if (frame.idle && claudeComposer(frame.text) === "draft") throw new OpFailure("read_only", CLAUDE_SETTING_DRAFT_HINT);
+          // herdr has no "if done". Require an unchanged empty composer instead.
+          if (ready && (!frame.ended || (previous?.text === frame.text && previous.turn === frame.turn))) {
+            if (frame.ended) delete params.if;
+            before = frame.text;
+            return;
+          }
+          if (Date.now() >= settleBy || parsePromptScreen(frame.text)) throw failed();
+          previous = ready ? frame : undefined;
           await delay(120);
-          const current = await inspect();
-          if (!readyForClaudeInput(current) || current.text !== frame.text || current.turn !== frame.turn) throw failed();
-          if (current.done) delete params.if;
         }
-        before = frame.text;
       } });
       return { before, result };
     };
@@ -7903,7 +7913,7 @@ export class CliAgentBridge {
         matched = screen === expected;
         return matched;
       }, op.signal);
-      if (!matched) throw failed();
+      return matched;
     };
     const control = { inspect, submit, press, nativeId, transcript: this.discovery.transcriptFor(ref) ?? undefined, deadline };
     const recordEffort = (effort: string | undefined) => {
