@@ -1274,6 +1274,11 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(memorySharesSchema);
       this.insert("schema_migrations", { version: 122, checksum: hash(memorySharesSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=123")) this.transaction(() => {
+      const schema = "ALTER TABLE apns_devices ADD COLUMN appearance TEXT NOT NULL DEFAULT 'system' CHECK (appearance IN ('system','light','dark'));";
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 123, checksum: hash(schema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

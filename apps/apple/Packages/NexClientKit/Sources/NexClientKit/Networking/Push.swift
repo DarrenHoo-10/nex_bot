@@ -715,6 +715,7 @@ private struct PushRegistration: Encodable {
     let notificationsEnabled: Bool?
     let replyMode: String?
     let mutedBotIds: [String]?
+    let appearance: String?
     let environment: String
     let bundleId: String
     let cliEnabled: Bool
@@ -732,13 +733,15 @@ extension CoreClient {
                              activityCliEnabled: Bool? = nil,
                              notificationsEnabled: Bool? = nil,
                              replyMode: String? = nil,
-                             mutedBotIDs: [String]? = nil) async throws -> Bool {
+                             mutedBotIDs: [String]? = nil,
+                             appearance: String? = nil) async throws -> Bool {
         let body = PushRegistration(token: token, activityToken: activityToken,
                                     activityBotEnabled: activityBotEnabled,
                                     activityCliEnabled: activityCliEnabled,
                                     notificationsEnabled: notificationsEnabled,
                                     replyMode: replyMode,
                                     mutedBotIds: mutedBotIDs,
+                                    appearance: appearance,
                                     environment: environment,
                                     bundleId: bundleID, cliEnabled: cliEnabled, replyBotIds: replyBotIDs)
         let status: PushStatus = try await post("/api/client/push/register", body: body)

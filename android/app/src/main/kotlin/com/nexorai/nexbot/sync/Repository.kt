@@ -26,6 +26,7 @@ import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
 import com.nexorai.nexbot.notifications.notificationAccountDigest
+import com.nexorai.nexbot.ui.CompanionLook
 import java.io.IOException
 import java.net.URI
 import java.security.MessageDigest
@@ -2482,9 +2483,11 @@ class Repository(
         for (approval in next.approvals) {
             if (approval.externalGroup != 0 || approval.id in knownApprovals || approval.botId == suppressedBotId) continue
             if (!approvedBots.add(approval.botId)) continue
+            val bot = next.bots.firstOrNull { it.id == approval.botId }
             notifier.approval(
                 botId = approval.botId,
-                botName = notificationName(next.bots.firstOrNull { it.id == approval.botId }),
+                botName = notificationName(bot),
+                look = CompanionLook.chosen(bot, next.bots),
                 accountDigest = accountDigest,
                 preview = approval.toolName.takeIf { Regex("[A-Za-z0-9_.-]{1,48}").matches(it) }?.let { tool ->
                     when (tool) {
@@ -2522,11 +2525,6 @@ class Repository(
                 continue
             }
             val isReport = bot.notificationReport == true
-            val title = if (isReport) {
-                bot.notificationReportTitle?.takeIf { it.isNotBlank() } ?: notificationName(bot)
-            } else {
-                notificationName(bot)
-            }
             val preview = bot.notificationPreview ?: if (isReport) "查看最新回复" else null
             val eventId = if (seq != null) {
                 "bot-reply:${bot.id}:seq:$seq"
@@ -2535,7 +2533,9 @@ class Repository(
             }
             notifier.reply(
                 botId = bot.id,
-                botName = title,
+                botName = bot.notificationReportTitle?.takeIf { isReport && it.isNotBlank() } ?: notificationName(bot),
+                look = CompanionLook.chosen(bot, next.bots),
+                report = isReport,
                 accountDigest = accountDigest,
                 preview = preview,
                 urgent = bot.notificationUrgent == true,

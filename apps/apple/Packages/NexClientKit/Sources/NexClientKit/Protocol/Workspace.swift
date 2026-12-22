@@ -15,8 +15,8 @@ public enum BotNotificationKind: String, Sendable {
     case approval, reply, report, urgentReply, knowledgeReminder
 
     public var requiresReplyOptIn: Bool { self != .approval }
-    public var passive: Bool { self == .reply || self == .knowledgeReminder }
-    public var silentActive: Bool { self == .report }
+    public var passive: Bool { self == .knowledgeReminder }
+    public var silentActive: Bool { self == .reply || self == .report }
 }
 
 /// An agent contact (`bots[]` of `/api/state`, merged with the contact summary).
@@ -70,7 +70,8 @@ public struct Bot: RowBacked {
         guard case .string(let text) = preview else { return nil }
         let urgent = row["notification_urgent"] == .bool(true)
         let report = row["notification_report"] == .bool(true)
-        let kind: BotNotificationKind = urgent ? .urgentReply : report ? .report : .reply
+        let reminder = row.int("notification_is_knowledge_reminder").map { $0 == 1 } ?? lastMessageIsKnowledgeReminder
+        let kind: BotNotificationKind = urgent ? .urgentReply : report ? .report : reminder ? .knowledgeReminder : .reply
         let title = report ? notificationReportTitle : notificationTitle
         let fallback = report ? "查看最新回复" : "发来新消息"
         return (title, text.isEmpty ? fallback : text, kind, seq)

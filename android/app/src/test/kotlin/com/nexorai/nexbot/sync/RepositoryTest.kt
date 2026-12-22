@@ -8,6 +8,7 @@ import com.nexorai.nexbot.core.WorkspaceTransport
 import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
+import com.nexorai.nexbot.ui.CompanionLook
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
@@ -118,6 +119,8 @@ class RepositoryTest {
             eventId: String?,
             preview: String?,
             urgent: Boolean,
+            look: CompanionLook?,
+            report: Boolean,
         ) {
             replies.add(ReplyNotice(botId, botName, preview, urgent))
         }

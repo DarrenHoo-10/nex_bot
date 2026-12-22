@@ -3076,7 +3076,8 @@ public final class CliAgentsModel {
         for request in newRequests {
             guard !isNotificationSuppressed(for: request.key) else { continue }
             #if os(iOS)
-            guard mobileRoot(request.key)?.online == true, !notified.contains(request.key) else { continue }
+            guard mobileRoot(request.key)?.online == true, !notified.contains(request.key),
+                  rememberAttentionEvent("card:" + request.id) else { continue }
             let title = CliNotify.mobileTitle(request.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(request.mobileSubtitle)
             let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
@@ -3093,6 +3094,7 @@ public final class CliAgentsModel {
             #if os(iOS)
             guard mobileRoot(session.key) != nil else { continue }
             let att = attention(for: session.key)
+            guard att?.workerCards.isEmpty != false else { continue }
             let title = CliNotify.mobileTitle(att?.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(att?.mobileSubtitle)
             let waitingBody = "需要你确认一下"
@@ -3447,6 +3449,16 @@ public final class CliAgentsModel {
             #endif
             if attention != next { attention = next }
             #if os(iOS)
+            for view in views where !view.workerCards.isEmpty {
+                for card in view.workerCards {
+                    guard rememberAttentionEvent("card:" + card.id), previous != nil, notificationsOn,
+                          let notifier, mobileRoot(view.key) != nil,
+                          !isNotificationSuppressed(for: view.key) else { continue }
+                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle),
+                                    subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
+                                    body: card.preview, key: view.key, kind: .request)
+                }
+            }
             if previous == nil {
                 for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
                     _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
@@ -3463,7 +3475,7 @@ public final class CliAgentsModel {
                         let old = previous.byKey[view.key]
                         guard old?.phase != view.phase || old?.since != view.since else { return }
                     }
-                    guard let row = self.mobileRoot(view.key),
+                    guard !view.mobileSilent, let row = self.mobileRoot(view.key),
                           self.rememberAttentionEvent(eventID),
                           !self.isNotificationSuppressed(for: row.key) else { return }
                     let text = view.phase == .error ? "运行出错" : view.phase == .asked ? "有个问题等你确认" : "查看最新回复"

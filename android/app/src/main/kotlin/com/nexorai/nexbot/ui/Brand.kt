@@ -32,6 +32,7 @@ import com.nexorai.nexbot.sync.Repository
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import org.json.JSONObject
 
 // The old Compose reference screens share the workspace artwork and default ID order.
 // Production selection, motion and custom images are handled by WorkspaceScreen's WebView.
@@ -47,6 +48,20 @@ enum class CompanionLook(val file: String, val x: Float, val y: Float, val width
         fun appearanceOf(bot: BotRow?, firstId: String?): CompanionLook {
             if (bot == null || bot.id.isEmpty() || bot.id == firstId) return Blue
             return entries[(bot.id.hashCode().toUInt() % entries.size.toUInt()).toInt()]
+        }
+
+        /**
+         * The avatar shown in the workspace (`shared/personal-appearance.ts`). Null for an uploaded or
+         * external one: the app has no bundled artwork for it, and another Bot's plush would mislead.
+         */
+        fun chosen(bot: BotRow?, bots: List<BotRow>): CompanionLook? {
+            val saved = bot?.appearanceJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (saved != null) {
+                if (saved.optString("kind") != "plush") return null
+                entries.firstOrNull { it.file == saved.optString("id") }?.let { return it }
+            }
+            val first = bots.filter { it.createdAt != null }.minWithOrNull(compareBy<BotRow>({ it.createdAt }, { it.id }))
+            return appearanceOf(bot, (first ?: bots.firstOrNull())?.id)
         }
     }
 }

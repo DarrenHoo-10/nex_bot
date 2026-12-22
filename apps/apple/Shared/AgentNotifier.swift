@@ -124,11 +124,11 @@ final class AgentNotifier: NSObject, CliNotifying {
             content.sound = nil
         case .timely:
             lastSound = lastSound.filter { $0.value.timeIntervalSinceNow > -30 }
+            // Still something the user has to handle: skip the sound, keep it on the Lock Screen.
+            content.interruptionLevel = .active
             if lastSound[thread] != nil {
-                content.interruptionLevel = .passive
                 content.sound = nil
             } else {
-                content.interruptionLevel = .active
                 content.sound = .default
                 lastSound[thread] = Date()
             }

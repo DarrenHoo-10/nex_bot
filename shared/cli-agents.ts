@@ -767,6 +767,12 @@ export interface CliAttentionView {
   mobileTitle?: string;
   mobileSubtitle?: string;
   mobilePreview?: string;
+  /** Collaboration progress of a lead whose workers are still going. Counts only. */
+  mobileTeam?: { total: number; done: number };
+  /** A restored result may still appear in the list, but must not alert again. */
+  mobileSilent?: boolean;
+  /** User-visible worker cards, routed and redacted by Core. */
+  workerCards?: { id: string; preview: string }[];
   key: CliSessionKey;
   phase: CliAttentionPhase;
   /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
@@ -2399,6 +2405,12 @@ function attentionView(value: unknown): CliAttentionView {
     mobileTitle: optStr(o, "mobileTitle", 120),
     mobileSubtitle: optStr(o, "mobileSubtitle", 64),
     mobilePreview: optStr(o, "mobilePreview", 280),
+    mobileTeam: present(o, "mobileTeam") ? { total: int(rec(o.mobileTeam).total, 1, 1000), done: int(rec(o.mobileTeam).done, 0, 1000) } : undefined,
+    mobileSilent: optBool(o, "mobileSilent"),
+    workerCards: present(o, "workerCards") ? arr(o.workerCards, MAX_SESSIONS).map(value => {
+      const card = rec(value);
+      return { id: str(card.id, CLI_LIMITS.requestId, 1), preview: str(card.preview, 280, 1) };
+    }) : undefined,
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,
   });

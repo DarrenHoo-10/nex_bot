@@ -24,6 +24,10 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         }
     }
 
+    static var current: AppAppearance {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(AppAppearance.init) ?? .system
+    }
+
     /// Migrates the pre-Tone `nexbot.dark` preference once when `nexbot.theme` is unset.
     static func migrateLegacyIfNeeded(defaults: UserDefaults = .standard) {
         guard defaults.string(forKey: storageKey) == nil,

@@ -17,6 +17,7 @@ export type LiveActivityItem = {
   since: number;
   source: ActivitySource;
   botId?: string;
+  team?: { total: number; done: number };
 };
 
 export type ActivityRow = {
@@ -27,9 +28,11 @@ export type ActivityRow = {
   since: number;
   source?: ActivitySource;
   botId?: string;
+  team?: { total: number; done: number };
 };
 
 export type ActivityState = {
+  theme?: "light" | "dark";
   items: ActivityRow[];
   working: number;
   unread: number;
@@ -274,6 +277,7 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
       preview: v.mobilePreview || "",
       since: v.since,
       source: "agent",
+      team: v.mobileTeam,
     });
   }
   for (const b of botItems) {
@@ -297,6 +301,7 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
     preview: v.phase === "working" ? "" : v.preview,
     source: v.source,
     ...(v.botId ? { botId: v.botId } : {}),
+    ...(v.team ? { team: v.team } : {}),
   }));
   const top = candidates[0];
   return {
@@ -309,6 +314,12 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
     ...(top ? { source: top.source } : {}),
     ...(top?.botId ? { botId: top.botId } : {}),
   };
+}
+
+function deviceState(device: Row, views: CliAttentionView[], bots: LiveActivityItem[]) {
+  const state = activityState(views, bots);
+  if (device.appearance === "light" || device.appearance === "dark") state.theme = device.appearance;
+  return state;
 }
 
 function buildPayload(state: ActivityState, timestamp: number, end: boolean) {
@@ -448,7 +459,7 @@ export class LiveActivities {
         this.dirty.add(id);
         continue;
       }
-      const state = activityState(
+      const state = deviceState(device,
         device.activity_cli_enabled ? (agentViews ??= this.snapshot?.() ?? []) : [],
         device.activity_bot_enabled ? (botItems ??= this.botSnapshot?.() ?? []) : [],
       );
@@ -474,7 +485,7 @@ export class LiveActivities {
     if (!await this.authorize(String(device.session_id)) || this.closed || !bound()) return;
     if (end) {
       // A new report can arrive while authorization is in flight, before the next batched flush.
-      const current = activityState(device.activity_cli_enabled ? this.snapshot?.() ?? [] : [],
+      const current = deviceState(device, device.activity_cli_enabled ? this.snapshot?.() ?? [] : [],
         device.activity_bot_enabled ? this.botSnapshot?.() ?? [] : []);
       if (JSON.stringify(current) !== fingerprint) {
         this.dirty.add(id);
