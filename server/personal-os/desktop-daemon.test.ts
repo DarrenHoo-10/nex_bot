@@ -7935,3 +7935,222 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     ]);
   });
 });
+
+describe("Native collaboration runtime option wiring", () => {
+  it("passes nativeNex: true with or without agentEnv on real online connect, preserves user cliAgents toggle, and isolates fixtureMode", async () => {
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+
+    const runOnlineCase = async (caseOpts: {
+      name: string;
+      origin: string;
+      deviceId: string;
+      agentEnv?: NodeJS.ProcessEnv;
+      fixtureMode?: boolean;
+    }) => {
+      const profileDir = makeTempDir(`nex-native-online-${caseOpts.name}-`);
+      const endpoint = makeTestIpcEndpoint(profileDir, `native-${caseOpts.name}`);
+      const capturedOptions: Array<Record<string, unknown> | undefined> = [];
+      const tn = makeTestDeviceNode();
+      const daemon = new NexBotDesktopDaemon({
+        profileDir,
+        safeStorage,
+        platform: "linux",
+        ipcEndpoint: endpoint,
+        ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+        inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+        ...(caseOpts.agentEnv ? { agentEnv: caseOpts.agentEnv } : {}),
+        ...(caseOpts.fixtureMode !== undefined ? { fixtureMode: caseOpts.fixtureMode } : {}),
+        request: async (_origin, route) => {
+          if (route === "/api/session") {
+            return { authenticated: true, sessionId: `sess-${caseOpts.name}`, coreId: "core-1", expiresAt: Date.now() + 3_600_000 };
+          }
+          if (route === "/api/state") return { sync: { coreId: `ws-${caseOpts.name}` }, devices: [] };
+          if (route === "/api/devices") return { deviceId: caseOpts.deviceId, token: `dt-${caseOpts.name}`, credentialId: `cred-${caseOpts.name}` };
+          return { ok: true };
+        },
+        createNode: (_dir, _key, _changed, _origin, options) => {
+          capturedOptions.push(options as Record<string, unknown> | undefined);
+          return tn;
+        },
+        tickIntervalMs: 60_000,
+      });
+      cleanups.push(() => daemon.releaseAndClose());
+      await daemon.start();
+      const cli = new DaemonIpcClient({ endpoint, platform: "linux" });
+      cleanups.push(() => cli.close());
+      await cli.connect();
+      await cli.call("set_session", {
+        interactive: true,
+        isNewLogin: true,
+        session: {
+          origin: caseOpts.origin,
+          name: "PC",
+          token: `tok-${caseOpts.name}`,
+          coreId: "core-1",
+          sessionId: `sess-${caseOpts.name}`,
+          expiresAt: Date.now() + 3_600_000,
+        },
+      });
+      await waitUntil(
+        async () => ((await cli.call("get_state")) as { deviceId?: string }).deviceId === caseOpts.deviceId,
+        3_000,
+        `native online bind (${caseOpts.name})`,
+      );
+      return { cli, tn, capturedOptions };
+    };
+
+    const noEnv = await runOnlineCase({
+      name: "noenv",
+      origin: "https://core.example.com",
+      deviceId: "dev-noenv",
+    });
+    expect(noEnv.capturedOptions).toHaveLength(1);
+    expect(noEnv.capturedOptions[0]?.cliAgents).toEqual({ nativeNex: true });
+    expect(noEnv.capturedOptions[0]?.fixtureMode).toBe(false);
+    expect(noEnv.tn.configured).toHaveLength(1);
+    expect(noEnv.tn.configured[0]?.cliAgents).toBe(true);
+
+    // User disabling Agent sessions keeps existing toggle semantics without recreating the node.
+    await noEnv.cli.call("set_cli_agents", { enabled: false });
+    expect(noEnv.capturedOptions).toHaveLength(1);
+    expect(noEnv.tn.configured).toHaveLength(2);
+    expect(noEnv.tn.configured[1]?.cliAgents).toBe(false);
+
+    const mockEnv: NodeJS.ProcessEnv = { NEX_TEST_PATH: "/mock/bin" };
+    const withEnv = await runOnlineCase({
+      name: "withenv",
+      origin: "https://core.example.com",
+      deviceId: "dev-withenv",
+      agentEnv: mockEnv,
+    });
+    expect(withEnv.capturedOptions).toHaveLength(1);
+    expect(withEnv.capturedOptions[0]?.cliAgents).toEqual({ env: mockEnv, nativeNex: true });
+    expect(withEnv.capturedOptions[0]?.fixtureMode).toBe(false);
+
+    const fixture = await runOnlineCase({
+      name: "fixture",
+      origin: "http://127.0.0.1:8799",
+      deviceId: "dev-fixture",
+      agentEnv: mockEnv,
+      fixtureMode: true,
+    });
+    expect(fixture.capturedOptions).toHaveLength(1);
+    expect(fixture.capturedOptions[0]?.cliAgents).toBe(true);
+    expect(fixture.capturedOptions[0]?.fixtureMode).toBe(true);
+  });
+
+  it.each([false, true])("keeps native collaboration scoped across offline bootstrap and reconnect (fixtureMode=%s)", async (fixtureMode) => {
+    const profileDir = makeTempDir("nex-native-offline-");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+    const { createHash } = await import("node:crypto");
+    const origin = fixtureMode ? "http://127.0.0.1:8799" : "https://core.example.com";
+    const wsHash = createHash("sha256").update(JSON.stringify([origin, "core-off", "workspace", "ws-off"])).digest("hex");
+    const wsDir = path.join(profileDir, "devices", wsHash);
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(
+      path.join(wsDir, "binding.bin"),
+      safeStorage.encryptString(
+        JSON.stringify({
+          deviceId: "dev-off",
+          token: "dt-off",
+          origin,
+          workspaceCoreId: "ws-off",
+          sessionId: "sess-off",
+          credentialId: "cred-off",
+        }),
+      ),
+    );
+    writeFileSync(path.join(wsDir, "key.bin"), safeStorage.encryptString(randomBytes(32).toString("base64")));
+
+    let online = false;
+    const mockEnv: NodeJS.ProcessEnv = { NEX_TEST_PATH: "/mock/offline" };
+    const capturedOptions: Array<Record<string, unknown> | undefined> = [];
+    const tn = makeTestDeviceNode();
+    let syncBridgeCalls = 0;
+    let setScopeCalls = 0;
+    let reclaimCalls = 0;
+    let linkCalls = 0;
+    (tn.node as unknown as { syncBridge: () => void }).syncBridge = () => {
+      syncBridgeCalls += 1;
+    };
+    const bridgeSpy = tn.node.bridge as unknown as {
+      setScope: () => void;
+      ensureEndpointsReclaimed: () => Promise<null>;
+      link: () => void;
+    };
+    bridgeSpy.setScope = () => {
+      setScopeCalls += 1;
+    };
+    bridgeSpy.ensureEndpointsReclaimed = async () => {
+      reclaimCalls += 1;
+      return null;
+    };
+    bridgeSpy.link = () => {
+      linkCalls += 1;
+    };
+
+    const endpoint = makeTestIpcEndpoint(profileDir, "native-off");
+    const daemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: endpoint,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      fixtureMode,
+      agentEnv: mockEnv,
+      request: async (_origin, route) => {
+        if (!online) throw new Error("fetch failed: ECONNREFUSED");
+        if (route === "/api/session") {
+          return { authenticated: true, sessionId: "sess-off", coreId: "core-off", expiresAt: Date.now() + 3_600_000 };
+        }
+        if (route === "/api/state") {
+          return {
+            sync: { coreId: "ws-off" },
+            devices: [{ id: "dev-off", status: "bound", credential_id: "cred-off" }],
+          };
+        }
+        return { ok: true };
+      },
+      createNode: (_dir, _key, _changed, _origin, options) => {
+        capturedOptions.push(options as Record<string, unknown> | undefined);
+        return tn;
+      },
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.releaseAndClose());
+    await daemon.start();
+
+    const cli = new DaemonIpcClient({ endpoint, platform: "linux" });
+    cleanups.push(() => cli.close());
+    await cli.connect();
+    const session = {
+      origin,
+      name: "PC",
+      token: "tok-off",
+      coreId: "core-off",
+      sessionId: "sess-off",
+      expiresAt: Date.now() + 3_600_000,
+    };
+    await cli.call("set_session", { interactive: true, isNewLogin: true, session });
+    await waitUntil(() => reclaimCalls === 1, 3_000, "offline bootstrap reclaim");
+
+    expect(capturedOptions).toHaveLength(1);
+    expect(capturedOptions[0]?.autoConnect).toBe(false);
+    expect(capturedOptions[0]?.fixtureMode).toBe(fixtureMode);
+    expect(capturedOptions[0]?.cliAgents).toEqual(fixtureMode ? true : { env: mockEnv, nativeNex: true });
+    expect(syncBridgeCalls).toBe(1);
+    expect(setScopeCalls).toBe(1);
+    expect(reclaimCalls).toBe(1);
+    // Offline bootstrap prepares local reclamation only; it never configures/links or publishes native endpoints while offline.
+    expect(tn.configured).toHaveLength(0);
+    expect(linkCalls).toBe(0);
+
+    // Coming back online reuses the offline-bootstrapped runtime (with nativeNex: true already wired) instead of recreating it.
+    online = true;
+    await cli.call("set_session", { interactive: false, isNewLogin: false, session });
+    await waitUntil(() => tn.configured.length === 1, 3_000, "online confirm reuse");
+    expect(capturedOptions).toHaveLength(1);
+    expect(tn.configured[0]).toMatchObject({ deviceId: "dev-off", origin, cliAgents: true });
+  });
+});

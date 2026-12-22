@@ -456,7 +456,12 @@ struct RootView: View {
 extension WorkspaceStore {
     /// What an Agent's avatar and status line show.
     func companionState(_ botID: String) -> CompanionState {
-        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection == .connected)
+        if let bot = bot(botID), bot.isExternalBot {
+            if connection != .connected { return .offline }
+            if bot.externalWakeStatus == "failed" { return .failed }
+            if isWaitingExternalReply(botID: botID) { return .thinking }
+        }
+        return CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection == .connected)
     }
     func appearance(_ bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
 }

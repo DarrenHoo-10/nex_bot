@@ -309,3 +309,142 @@ struct ExternalBotSheet: View {
         #endif
     }
 }
+
+/// Quick wake/sleep sheet shown when tapping a linked external bot's avatar.
+struct ExternalBotDeviceSheet: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    var onEditAvatar: (() -> Void)? = nil
+    var onDismiss: () -> Void
+    @State private var busy = false
+    @State private var errorText: String?
+
+    private var bot: Bot? { workspace.bot(botID) }
+    private var deviceID: String? { bot?.externalLinkedDeviceID }
+    private var online: Bool { deviceID.map { workspace.isDeviceOnline($0) } ?? false }
+    private var deviceName: String { bot.map { workspace.linkedDeviceName(for: $0) } ?? "Grok 云电脑" }
+    private var wakeFailed: Bool { bot?.externalWakeStatus == "failed" }
+    private var connected: Bool { workspace.connection == .connected }
+
+    private var statusText: String {
+        if busy { return online ? "正在休眠…" : "唤醒中…" }
+        if online { return "在线" }
+        if wakeFailed { return "唤醒失效" }
+        return "休眠中"
+    }
+
+    private var statusColor: Color {
+        if busy { return Theme.brand }
+        if online { return Theme.success }
+        if wakeFailed { return Theme.danger }
+        return Theme.muted
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                if let bot {
+                    AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 42, showsBadge: false)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(deviceName)
+                        .font(Theme.font(15, weight: .semibold))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Circle().fill(statusColor).frame(width: 7, height: 7)
+                        Text(statusText)
+                            .font(Theme.font(12.5))
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let message = errorText ?? bot?.externalWakeNotice {
+                Text(message)
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                if let onEditAvatar {
+                    Button("更换头像") {
+                        onEditAvatar()
+                    }
+                    .buttonStyle(.plain)
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.foreground)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .disabled(busy)
+                }
+                Spacer(minLength: 0)
+                if let deviceID {
+                    if online {
+                        Button("休眠设备") {
+                            Task { await performSleep(deviceID) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(Theme.font(13, weight: .medium))
+                        .foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .disabled(busy || !connected)
+                    } else {
+                        Button {
+                            Task { await performWake(deviceID) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if busy {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "power").font(.system(size: 12, weight: .semibold))
+                                }
+                                Text(busy ? "唤醒中…" : "唤醒设备")
+                            }
+                            .font(Theme.font(13, weight: .semibold))
+                            .foregroundStyle(Theme.primaryForeground)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy || !connected)
+                    }
+                }
+                Button("关闭") { onDismiss() }
+                    .buttonStyle(.plain)
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+            }
+        }
+        .padding(18)
+        #if os(macOS)
+        .frame(width: 280)
+        #endif
+    }
+
+    private func performWake(_ deviceID: String) async {
+        busy = true
+        errorText = nil
+        do {
+            try await workspace.wakeExternalDevice(deviceID: deviceID)
+        } catch {
+            errorText = error.localizedDescription
+        }
+        busy = false
+    }
+
+    private func performSleep(_ deviceID: String) async {
+        busy = true
+        errorText = nil
+        do {
+            try await workspace.sleepExternalDevice(deviceID: deviceID)
+        } catch {
+            errorText = error.localizedDescription
+        }
+        busy = false
+    }
+}

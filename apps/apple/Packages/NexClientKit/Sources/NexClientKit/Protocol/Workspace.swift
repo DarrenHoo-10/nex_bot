@@ -24,7 +24,20 @@ public struct Bot: RowBacked {
     public let row: Row
     public init(row: Row) { self.row = row }
     public var name: String { row.string("name") ?? id }
-    public var isExternalBot: Bool { row.string("external_platform") != nil }
+    public var externalPlatform: String? { row.string("external_platform") }
+    public var isExternalBot: Bool { externalPlatform != nil }
+    public var externalLinkedDeviceID: String? {
+        row.string("external_linked_device_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    public var externalWakeStatus: String? { row.string("external_wake_status") }
+    public var externalWakeError: String? {
+        row.string("external_wake_error").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+    public var externalWakeNotice: String? {
+        guard isExternalBot, externalWakeStatus == "failed" else { return nil }
+        if let error = externalWakeError { return "唤醒失败：\(error)" }
+        return "唤醒已失效，请重新绑定"
+    }
     /// Unlike `name`, this is safe to put on the lock screen. Older Cores omit it.
     var notificationTitle: String {
         guard case .string(let value) = row["notification_title"] else { return "助手" }

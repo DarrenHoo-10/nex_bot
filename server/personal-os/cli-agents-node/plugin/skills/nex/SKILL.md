@@ -1,25 +1,26 @@
 ---
 name: nex
-description: NexAgent 协作与工具（`nex` / `nex_*`）：多 Agent 协作与独立评审（`nex start` / `nex send`）、查看设备与另开独立会话（`nex devices` / `nex open`）、密钥凭据（`nex secret`）、待办（`nex todo`）、记忆（`nex memory`）与知识库（`nex kb`）。
+description: NexAgent 协作与工具（`nex` / `nex_*`）：多 Agent 协作与独立评审（`nex start` / `nex send`）、跨设备派发与查看设备（`nex devices` / `nex start --device`）、密钥凭据（`nex secret`）、待办（`nex todo`）、记忆（`nex memory`）与知识库（`nex kb`）。
 ---
 
 # NexAgent Multi-Agent Collaboration (`nex` / `nex_*`)
 
 When the user asks to collaborate with other agents (e.g., Claude, Codex, Antigravity/`agy`), delegate implementation/review/testing, discuss a plan with another agent, or split work across multiple agents:
 
-1. **Never bypass NexAgent collaboration**: in a NexBot-managed session, NEVER invoke `claude`, `codex`, or `agy` directly in Bash/PowerShell/shell for reviews, discussions, or sub-tasks (direct CLI invocations are blocked and break parent-child linking and automatic reporting), and do NOT use `nex open` for collaboration. Always dispatch via `nex start` (or MCP tool `nex_start`).
+1. **Never bypass NexAgent collaboration**: in a NexBot-managed session (`NEX_SESSION` is set), always use the session's built-in `nex` / `nex_*` (`nexbot_cli`) tools—do NOT use the native `~/.nexbot/bin/nex` channel, and NEVER invoke `claude`, `codex`, or `agy` directly in Bash/PowerShell/shell for reviews, discussions, or sub-tasks (direct CLI invocations are blocked and break parent-child linking and automatic reporting). Workers must never nest or spawn sub-workers. Outside NexBot, native sessions use the separate `nexbot-team` skill for team collaboration only (`secret`, `todo`, `memory`, `kb` stay managed-session only).
 2. Focus on planning, dispatching work, making decisions, and following review findings through to resolution. Workers usually handle implementation and fixes. You can edit files directly when needed, for example to update a plan, documentation, or memory, or to make a small correction.
 3. Run `nex guide` (or `nex_guide`) first to read the exact commands, rules, and current collaboration settings for this session, and `nex agents` (or `nex models <agent>`) to check installed agents (`claude`, `codex`, `agy`) and their exact available model IDs before passing `--model`.
 4. Put temporary `--file` specs, fix requests, and summaries under `.nex-team/` inside the workspace (e.g., `.nex-team/plan.md`, `.nex-team/fixes.md`, `.nex-team/summary.md`), then dispatch with `nex start <agent> --title "<title>" --file .nex-team/plan.md [--cwd <absolute dir>]` (or pass `body` inline via MCP `nex_start`). Use `--cwd <absolute dir>` when reviewing or working in another local repo or existing git worktree. All workers launch automatically in full-access mode so users are not interrupted by approval prompts—for code reviews, instruct the worker in the task prompt to inspect only without modifying files.
 5. **Reuse existing workers across rounds**: when a reviewer finds an issue, send fixes back with `nex send <implementer> --file .nex-team/fixes.md` and ask the same reviewer to recheck with `nex send <reviewer> --file .nex-team/recheck.md` instead of spawning new workers every round.
-6. After dispatching workers or sending messages, end your turn immediately and wait—do not poll `nex status`. Worker reports will be delivered back to you automatically.
+6. After dispatching workers or sending messages, end your turn immediately and wait—do not poll `nex status`. In NexBot-managed sessions, worker reports are delivered back automatically (native lead sessions outside NexBot do not guarantee push wake-up and instead pull unread reports via prompt hooks or `nex inbox`).
 7. Do not dispatch workers unless the user asked for collaboration (unless `nex guide` indicates automatic dispatch is enabled in settings). **High-risk actions require explicit user approval**: unless the user explicitly asks, never instruct workers to push (`git push`), merge to main (`gh pr merge`), delete branches, deploy/touch production, publish packages (`npm publish`), make payments, or send external messages—confirm with the user first.
 
-## Standalone Sessions (`nex open` / `nex devices`)
+## Cross-Device Collaboration (`nex devices` / `nex start --device`)
 
-Only when the user **explicitly** requests a separate, unlinked NexAgent session or a session on another computer (NOT for collaboration or review), use `nex open <claude|codex|agy|zcode> [--text "first message" | --file <UTF-8 file>] [--model <id>] [--effort <level>]` (or `nex_open`). The new session has full access even if the caller is read-only or in plan mode. It opens in the current project by default. Use `nex open --list` for local harnesses.
-
-For another computer, run `nex devices` first. Select an online device by ID or unique name, e.g. `nex open codex --device "Mac Air" --cwd "~/Projects/app" --text "Review the changes"`. Quote the target directory so `~` expands on the target. Do not guess a remote path or silently switch devices. `--file` reads a local file and sends its contents. Return the target and session key; do not expect a report or retry an uncertain launch. For collaboration or reviews where results should report back, always use `nex start` instead.
+1. Run `nex devices` (or MCP tool `nex_devices`) to list online computers on the same NexBot account, their device IDs, platforms, and enabled collaboration engines.
+2. Run `nex agents --device <ID|unique name>` or `nex models [agent] --device <ID|unique name>` (or pass `device` to `nex_agents` / `nex_models`) to inspect available agents and exact model IDs on that target device.
+3. Dispatch a worker on another computer with `nex start <agent> --device <ID|unique name> --cwd "<target dir>" --title "<title>" --file .nex-team/plan.md [--in here|worktree]` (or MCP `nex_start`). Quote `~/...` so `~` expands on the target computer; never guess a remote path. `--in <worker>` automatically inherits that worker's device and directory.
+4. Remote workers cannot see local files on the lead computer—include complete context in the task prompt, and do NOT automatically run `git pull` (only pull if the user explicitly asks).
 
 ## Secrets (`nex secret`)
 

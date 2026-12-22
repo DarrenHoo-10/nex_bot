@@ -51,6 +51,7 @@ struct MessageRow: View {
     var onReplyJob: (Job) -> Void = { _ in }
     var onOpenSecretVault: ((String?) -> Void)? = nil
     var onInlineInputFocusChange: ((Bool) -> Void)? = nil
+    var onAvatarTap: (() -> Void)? = nil
     @State private var folded = true
 
     private var peerID: String? { message.a2aPeerID ?? message.senderBotID }
@@ -143,7 +144,16 @@ struct MessageRow: View {
             } else if message.role == "assistant" {
                 HStack(alignment: .bottom, spacing: 8) {
                     if groupEnd, let bot {
-                        AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22)
+                        if let onAvatarTap, bot.externalLinkedDeviceID != nil {
+                            Button(action: onAvatarTap) {
+                                AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(bot.name) 设备操作")
+                            .padding(.bottom, 22)
+                        } else {
+                            AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22)
+                        }
                     } else {
                         Color.clear.frame(width: 26, height: 1)
                     }

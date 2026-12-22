@@ -5,12 +5,26 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CliSessionKey } from "../../../shared/cli-agents";
+import type { CliEngine, CliFeature, CliModelCatalog, CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
-import { indexTeams, parseTeamCard, parseTeamRun, type CliTeamRunView } from "./team";
+import {
+  DEFAULT_TEAM_SETTINGS,
+  indexTeams,
+  parseTeamCard,
+  parseTeamRun,
+  remoteWorkerDeviceLabel,
+  resolveWorkerRetryOptions,
+  resolveWorkerRetryTarget,
+  workerDeviceId,
+  type CliTeamRunView,
+  type CliTeamSettings,
+} from "./team";
 import type { CliAttentionView } from "./attention";
 
+const fetchTeamSettings = vi.hoisted(() => vi.fn<() => Promise<CliTeamSettings>>());
+const fetchModels = vi.hoisted(() => vi.fn<(deviceId: string, engine: string, accountId?: string) => Promise<CliModelCatalog>>());
+vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), fetchTeamSettings, fetchModels }));
 vi.mock("../AgentDesktop", () => ({
   RichText: ({ value }: { value: string }) => createElement("p", null, value),
 }));
@@ -24,6 +38,10 @@ let container: HTMLDivElement;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  fetchTeamSettings.mockReset();
+  fetchTeamSettings.mockResolvedValue({ ...DEFAULT_TEAM_SETTINGS });
+  fetchModels.mockReset();
+  fetchModels.mockResolvedValue({ models: [] });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -461,5 +479,607 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(implRendered).toContain("修复触摸方向重复入队");
     expect(implRendered).toContain("+1 个文件");
     expect(implRendered).not.toContain("完整详细修改说明");
+  });
+});
+
+describe("cross-device team panel display and retry target", () => {
+  const flush = () => act(async () => { await Promise.resolve(); });
+  const teamDevice = (
+    id: string,
+    name: string,
+    options: {
+      engines?: CliEngine[];
+      features?: CliFeature[];
+      terminalReady?: boolean;
+      online?: boolean;
+      cliAgents?: boolean;
+    } = {},
+  ) => device({
+    id,
+    name,
+    online: options.online ?? true,
+    cliAgents: options.cliAgents === false ? undefined : {
+      version: 1,
+      engines: options.engines ?? ["claude", "codex"],
+      features: options.features ?? ["team", "permissions", "models"],
+      terminal: { name: "herdr-core", version: "0.1.21", ready: options.terminalReady ?? true },
+    },
+  });
+
+  it("resolves worker target device and live engine eligibility without guessing unknown devices", () => {
+    const devA = teamDevice("d1", "办公室电脑", { engines: ["claude", "codex"] });
+    const devB = teamDevice("d2", "Mac Air", { engines: ["codex", "agy"] });
+    const devOffline = teamDevice("d3", "家里电脑", { online: false });
+    const devNoCli = teamDevice("d4", "测试机", { cliAgents: false });
+    const devNoPerm = teamDevice("d5", "旧版电脑", { engines: ["claude", "codex"], features: ["team", "models"] });
+    const devNoTeam = teamDevice("d6", "无协作电脑", { engines: ["claude", "codex"], features: ["permissions", "models"] });
+    const devTermDownMixed = teamDevice("d7", "终端未就绪混合", { engines: ["claude", "codex", "agy"], terminalReady: false });
+    const devTermDownCliOnly = teamDevice("d8", "终端未就绪纯CLI", { engines: ["claude", "codex"], terminalReady: false });
+    const byId = new Map(
+      [devA, devB, devOffline, devNoCli, devNoPerm, devNoTeam, devTermDownMixed, devTermDownCliOnly].map((entry) => [entry.id, entry]),
+    );
+    const singleMap = new Map([[devA.id, devA]]);
+
+    // sessionKey wins over deviceId for legacy-Core compatibility.
+    expect(workerDeviceId({ sessionKey: "d2:codex:w1", deviceId: "d3" })).toBe("d2");
+    expect(workerDeviceId({ sessionKey: null, deviceId: "d2" })).toBe("d2");
+    expect(workerDeviceId({ sessionKey: null, deviceId: "   " })).toBeUndefined();
+
+    // Remote device label only appears when worker targets a different device from lead.
+    expect(remoteWorkerDeviceLabel({ sessionKey: "d2:codex:w1" }, LEAD_KEY, byId)).toBe("Mac Air");
+    expect(remoteWorkerDeviceLabel({ sessionKey: null, deviceId: "d2" }, LEAD_KEY, byId)).toBe("Mac Air");
+    expect(remoteWorkerDeviceLabel({ sessionKey: "d1:codex:w1" }, LEAD_KEY, byId)).toBeUndefined();
+    expect(remoteWorkerDeviceLabel({ sessionKey: null }, LEAD_KEY, byId)).toBeUndefined();
+    expect(remoteWorkerDeviceLabel({ sessionKey: "d9:codex:w1" }, LEAD_KEY, byId)).toBe("d9");
+
+    // Target resolution checks real target device, team + permissions, and never guesses unknown devices (even single-device).
+    expect(resolveWorkerRetryTarget({ sessionKey: "d2:codex:w1" }, byId)).toEqual({ deviceId: "d2", device: devB });
+    expect(resolveWorkerRetryTarget({ sessionKey: null, deviceId: "d2" }, byId)).toEqual({ deviceId: "d2", device: devB });
+    expect(resolveWorkerRetryTarget({ sessionKey: "d3:codex:w1" }, byId).blocker).toBe("电脑离线");
+    expect(resolveWorkerRetryTarget({ sessionKey: "d9:codex:w1" }, singleMap).blocker).toBe("电脑离线");
+    expect(resolveWorkerRetryTarget({ sessionKey: null, deviceId: "d4" }, byId).blocker).toBe("未开启 Agent 会话");
+    expect(resolveWorkerRetryTarget({ sessionKey: null, deviceId: "d5" }, byId).blocker).toBe("电脑端版本过旧，升级后可用");
+    expect(resolveWorkerRetryTarget({ sessionKey: null, deviceId: "d6" }, byId).blocker).toBe("电脑端版本过旧，升级后可用");
+    expect(resolveWorkerRetryTarget({ sessionKey: null }, byId)).toEqual({ blocker: "目标电脑未知" });
+    expect(resolveWorkerRetryTarget({ sessionKey: null }, singleMap)).toEqual({ blocker: "目标电脑未知" });
+
+    // Terminal not ready excludes Claude/Codex while keeping AGY selectable.
+    expect(resolveWorkerRetryOptions({ sessionKey: null, deviceId: "d7", engine: "codex" }, byId, ["claude", "codex", "agy"])).toEqual({
+      deviceId: "d7",
+      device: devTermDownMixed,
+      engines: ["agy"],
+    });
+    expect(resolveWorkerRetryOptions({ sessionKey: null, deviceId: "d8", engine: "codex" }, byId, ["claude", "codex", "agy"])).toEqual({
+      deviceId: "d8",
+      device: devTermDownCliOnly,
+      engines: [],
+      blocker: "终端组件不可用",
+    });
+  });
+
+  it("filters retry engines by real target capabilities (including terminal.ready) and queries target device models", async () => {
+    const devA = teamDevice("d1", "办公室电脑", { engines: ["claude", "codex"] });
+    const devB = teamDevice("d2", "Mac Air", { engines: ["codex", "agy"] });
+    const devTermDown = teamDevice("d-term-down", "终端未就绪机", { engines: ["claude", "codex", "agy"], terminalReady: false });
+    fetchTeamSettings.mockResolvedValue({
+      ...DEFAULT_TEAM_SETTINGS,
+      installedEngines: ["claude", "codex", "agy"],
+      enabledEngines: ["claude", "codex", "agy"],
+    });
+    const run: CliTeamRunView = {
+      id: "team_xdev",
+      leadKey: "d1:codex:native-lead",
+      title: "跨设备协作",
+      status: "active",
+      limit: 5,
+      createdAt: 1000,
+      updatedAt: 2000,
+      workers: [
+        {
+          id: "w-remote-session",
+          runId: "team_xdev",
+          name: "codex-remote",
+          engine: "codex",
+          sessionKey: "d2:codex:w-remote",
+          cwd: "/Users/me/repo",
+          role: "实现",
+          title: "远端中途失败",
+          permissions: "full",
+          status: "failed",
+          createdAt: 1001,
+          updatedAt: 1002,
+        },
+        {
+          id: "w-remote-launch",
+          runId: "team_xdev",
+          name: "agy-remote",
+          engine: "agy",
+          deviceId: "d2",
+          sessionKey: null,
+          cwd: "/Users/me/repo",
+          role: "审查",
+          title: "远端启动失败",
+          permissions: "readonly",
+          status: "failed",
+          createdAt: 1003,
+          updatedAt: 1004,
+        },
+        {
+          id: "w-term-down",
+          runId: "team_xdev",
+          name: "codex-term",
+          engine: "codex",
+          deviceId: "d-term-down",
+          sessionKey: null,
+          cwd: "/Users/me/repo",
+          role: "实现",
+          title: "终端未就绪远端工人",
+          permissions: "full",
+          status: "failed",
+          createdAt: 1005,
+          updatedAt: 1006,
+        },
+      ],
+    };
+    const onRetryWorker = vi.fn(async () => {});
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [run],
+        selectedKey: run.leadKey,
+        device: devA,
+        devices: [devA, devB, devTermDown],
+        onOpenSession: vi.fn(),
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+        onRetryWorker,
+      }));
+    });
+
+    const rows = () => container.querySelectorAll(".na-team-worker-item");
+    const switchBtn = (index: number) => Array.from(rows()[index]!.querySelectorAll("button")).find((el) => el.textContent === "换引擎重试")!;
+
+    await act(async () => { switchBtn(0).click(); });
+    await flush();
+
+    const select0 = rows()[0]!.querySelector<HTMLSelectElement>('select[aria-label="引擎"]')!;
+    expect([...select0.options].map((option) => option.value)).toEqual(["agy", "codex"]);
+    expect(fetchModels).toHaveBeenCalled();
+    expect(fetchModels.mock.calls.every(([deviceId]) => deviceId === "d2")).toBe(true);
+
+    const confirm0 = Array.from(rows()[0]!.querySelectorAll("button")).find((el) => el.textContent === "确认重试")!;
+    await act(async () => { confirm0.click(); });
+    expect(onRetryWorker).toHaveBeenCalledWith("team_xdev", "codex-remote", { engine: "agy", model: "", effort: "" });
+
+    // Launch-failed remote worker with deviceId and sessionKey: null also uses d2, never d1.
+    fetchModels.mockClear();
+    await act(async () => { switchBtn(1).click(); });
+    await flush();
+
+    const select1 = rows()[1]!.querySelector<HTMLSelectElement>('select[aria-label="引擎"]')!;
+    expect([...select1.options].map((option) => option.value)).toEqual(["codex", "agy"]);
+    expect(fetchModels).toHaveBeenCalled();
+    expect(fetchModels.mock.calls.every(([deviceId]) => deviceId === "d2")).toBe(true);
+
+    // Terminal not ready excludes Claude/Codex while keeping AGY available on the real target device.
+    fetchModels.mockClear();
+    await act(async () => { switchBtn(2).click(); });
+    await flush();
+
+    const select2 = rows()[2]!.querySelector<HTMLSelectElement>('select[aria-label="引擎"]')!;
+    expect([...select2.options].map((option) => option.value)).toEqual(["agy"]);
+    expect(fetchModels).toHaveBeenCalled();
+    expect(fetchModels.mock.calls.every(([deviceId, engine]) => deviceId === "d-term-down" && engine === "agy")).toBe(true);
+  });
+
+  it("blocks retry picker for unavailable, outdated, terminal-blocked, and unknown legacy devices while keeping plain retry", async () => {
+    const devA = teamDevice("d1", "办公室电脑", { engines: ["claude"] });
+    const devOffline = teamDevice("d2", "Mac Air", { online: false });
+    const devNoCli = teamDevice("d3", "Linux 主机", { cliAgents: false });
+    const devNoPerm = teamDevice("d4", "旧版主机", { engines: ["claude", "codex"], features: ["team", "models"] });
+    const devTermDown = teamDevice("d5", "终端未就绪机", { engines: ["claude", "codex"], terminalReady: false });
+    fetchTeamSettings.mockResolvedValue({
+      ...DEFAULT_TEAM_SETTINGS,
+      installedEngines: ["claude", "codex", "agy"],
+      enabledEngines: ["claude", "codex", "agy"],
+    });
+    const run: CliTeamRunView = {
+      id: "team_block",
+      leadKey: LEAD_KEY,
+      title: "异常目标设备",
+      status: "active",
+      limit: 5,
+      createdAt: 1000,
+      updatedAt: 2000,
+      workers: [
+        {
+          id: "w-off",
+          runId: "team_block",
+          name: "codex-off",
+          engine: "codex",
+          sessionKey: "d2:codex:w-off",
+          cwd: "/repo",
+          title: "离线设备工人",
+          permissions: "full",
+          status: "failed",
+          createdAt: 1001,
+          updatedAt: 1002,
+        },
+        {
+          id: "w-nocli",
+          runId: "team_block",
+          name: "agy-nocli",
+          engine: "agy",
+          deviceId: "d3",
+          sessionKey: null,
+          cwd: "/repo",
+          title: "未开启能力工人",
+          permissions: "full",
+          status: "failed",
+          createdAt: 1003,
+          updatedAt: 1004,
+        },
+        {
+          id: "w-noperm",
+          runId: "team_block",
+          name: "codex-noperm",
+          engine: "codex",
+          deviceId: "d4",
+          sessionKey: null,
+          cwd: "/repo",
+          title: "缺少权限能力工人",
+          permissions: "full",
+          status: "failed",
+          createdAt: 1005,
+          updatedAt: 1006,
+        },
+        {
+          id: "w-term",
+          runId: "team_block",
+          name: "codex-term",
+          engine: "codex",
+          deviceId: "d5",
+          sessionKey: null,
+          cwd: "/repo",
+          title: "终端未就绪工人",
+          permissions: "full",
+          status: "failed",
+          createdAt: 1007,
+          updatedAt: 1008,
+        },
+        {
+          id: "w-legacy",
+          runId: "team_block",
+          name: "codex-legacy",
+          engine: "codex",
+          sessionKey: null,
+          cwd: "/repo",
+          title: "旧协议未知设备工人",
+          permissions: "full",
+          status: "failed",
+          createdAt: 1009,
+          updatedAt: 1010,
+        },
+      ],
+    };
+    const onRetryWorker = vi.fn(async () => {});
+
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [run],
+        selectedKey: LEAD_KEY,
+        device: devA,
+        devices: [devA, devOffline, devNoCli, devNoPerm, devTermDown],
+        onOpenSession: vi.fn(),
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+        onRetryWorker,
+      }));
+    });
+
+    const rows = () => container.querySelectorAll(".na-team-worker-item");
+    const rowButton = (index: number, label: string) => Array.from(rows()[index]!.querySelectorAll("button")).find((el) => el.textContent === label)!;
+
+    await act(async () => { rowButton(0, "换引擎重试").click(); });
+    await flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("电脑离线");
+    expect(rows()[0]!.querySelector('select[aria-label="引擎"]')).toBeNull();
+
+    await act(async () => { rowButton(1, "换引擎重试").click(); });
+    await flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("未开启 Agent 会话");
+    expect(rows()[1]!.querySelector('select[aria-label="引擎"]')).toBeNull();
+
+    await act(async () => { rowButton(2, "换引擎重试").click(); });
+    await flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("电脑端版本过旧，升级后可用");
+    expect(rows()[2]!.querySelector('select[aria-label="引擎"]')).toBeNull();
+
+    await act(async () => { rowButton(3, "换引擎重试").click(); });
+    await flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("终端组件不可用");
+    expect(rows()[3]!.querySelector('select[aria-label="引擎"]')).toBeNull();
+
+    // Legacy worker without sessionKey/deviceId is blocked in picker without listing global engines,
+    // even when only one device is visible, while plain "重试" still delegates to Core.
+    fetchTeamSettings.mockClear();
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [run],
+        selectedKey: LEAD_KEY,
+        device: devA,
+        devices: [devA],
+        onOpenSession: vi.fn(),
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+        onRetryWorker,
+      }));
+    });
+    await act(async () => { rowButton(4, "换引擎重试").click(); });
+    await flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("目标电脑未知");
+    expect(rows()[4]!.querySelector('select[aria-label="引擎"]')).toBeNull();
+    expect(fetchTeamSettings).not.toHaveBeenCalled();
+    expect(fetchModels).not.toHaveBeenCalled();
+
+    await act(async () => { rowButton(4, "重试").click(); });
+    expect(onRetryWorker).toHaveBeenCalledWith("team_block", "codex-legacy", undefined);
+  });
+
+  it("re-checks target availability during fetchTeamSettings and after RetryPicker opens, preventing stale submits and cross-engine choice leaks", async () => {
+    const devLead = teamDevice("d-lead-live", "办公室电脑", { engines: ["claude", "codex"] });
+    const devTargetOnline = teamDevice("d-live-target", "Mac Air", { engines: ["codex", "agy"] });
+    const devTargetOther = teamDevice("d-live-other", "备用 Mac", { engines: ["claude", "agy"] });
+    const makeRun = (workerDeviceIdValue = "d-live-target"): CliTeamRunView => ({
+      id: "team_live_guard",
+      leadKey: "d-lead-live:claude:lead",
+      title: "实时状态变更",
+      status: "active",
+      limit: 5,
+      createdAt: 1000,
+      updatedAt: 2000,
+      workers: [{
+        id: "w-live",
+        runId: "team_live_guard",
+        name: "codex-live",
+        engine: "agy",
+        deviceId: workerDeviceIdValue,
+        sessionKey: null,
+        cwd: "/Users/me/repo",
+        title: "远端工人",
+        permissions: "full",
+        status: "failed",
+        createdAt: 1001,
+        updatedAt: 1002,
+      }],
+    });
+    const onRetryWorker = vi.fn(async () => {});
+    const renderPanel = (currentDevices: ReturnType<typeof device>[], currentRun: CliTeamRunView = makeRun()) => act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [currentRun],
+        selectedKey: currentRun.leadKey,
+        device: devLead,
+        devices: currentDevices,
+        onOpenSession: vi.fn(),
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+        onRetryWorker,
+      }));
+    });
+    const row = () => container.querySelector(".na-team-worker-item")!;
+    const button = (label: string) => Array.from(row().querySelectorAll("button")).find((el) => el.textContent === label)!;
+
+    // 1. Target device goes offline while fetchTeamSettings is still in flight -> picker must not open.
+    let resolveSettings!: (value: CliTeamSettings) => void;
+    fetchTeamSettings.mockImplementationOnce(() => new Promise<CliTeamSettings>((resolve) => { resolveSettings = resolve; }));
+    await renderPanel([devLead, devTargetOnline]);
+    await act(async () => { button("换引擎重试").click(); });
+    await renderPanel([devLead, teamDevice("d-live-target", "Mac Air", { engines: ["codex", "agy"], online: false })]);
+    await act(async () => {
+      resolveSettings({ ...DEFAULT_TEAM_SETTINGS, installedEngines: ["claude", "codex", "agy"], enabledEngines: ["claude", "codex", "agy"] });
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("电脑离线");
+    expect(row().querySelector('select[aria-label="引擎"]')).toBeNull();
+    expect(fetchModels).not.toHaveBeenCalled();
+
+    // 2. Open picker on d-live-target, select a codex model, then drop terminal.ready -> switches to agy with cleared choice.
+    fetchTeamSettings.mockResolvedValue({
+      ...DEFAULT_TEAM_SETTINGS,
+      installedEngines: ["claude", "codex", "agy"],
+      enabledEngines: ["claude", "codex", "agy"],
+    });
+    fetchModels.mockImplementation(async (deviceId, engine) => {
+      if (deviceId === "d-live-target" && engine === "codex") {
+        return { models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["high"] }] };
+      }
+      return { models: [] };
+    });
+    await renderPanel([devLead, devTargetOnline]);
+    await act(async () => { button("换引擎重试").click(); });
+    await flush();
+
+    const select = () => row().querySelector<HTMLSelectElement>('select[aria-label="引擎"]')!;
+    expect([...select().options].map((option) => option.value)).toEqual(["codex", "agy"]);
+    expect(select().value).toBe("codex");
+
+    // Pick GPT-5.4 on codex before capabilities downgrade.
+    const modelTrigger = row().querySelector<HTMLButtonElement>('button[aria-label="模型设置"]')!;
+    await act(async () => { modelTrigger.click(); });
+    const gptOption = row().querySelector<HTMLButtonElement>('button[role="option"][title="gpt-5.4"]')!;
+    await act(async () => { gptOption.click(); });
+
+    // terminal.ready becomes false -> codex removed, agy stays, and codex's model choice is NOT carried into agy.
+    fetchModels.mockClear();
+    await renderPanel([devLead, teamDevice("d-live-target", "Mac Air", { engines: ["codex", "agy"], terminalReady: false })]);
+    expect([...select().options].map((option) => option.value)).toEqual(["agy"]);
+    expect(select().value).toBe("agy");
+    expect(row().querySelector<HTMLButtonElement>('button[aria-label="模型设置"]')?.textContent).not.toContain("GPT-5.4");
+    expect(fetchModels.mock.calls.every(([deviceId]) => deviceId === "d-live-target")).toBe(true);
+
+    // 3. Target device goes offline / disappears / loses permissions / changes device while picker is open:
+    // confirm is disabled, cancel stays clickable, and no model request is ever sent to devLead.
+    fetchModels.mockClear();
+    await renderPanel([devLead, teamDevice("d-live-target", "Mac Air", { engines: ["codex", "agy"], online: false })]);
+    expect(row().querySelector('[role="alert"]')?.textContent).toBe("电脑离线");
+    expect(row().querySelector('select[aria-label="引擎"]')).toBeNull();
+    expect(button("确认重试").disabled).toBe(true);
+    expect(button("取消").disabled).toBe(false);
+    expect(fetchModels).not.toHaveBeenCalled();
+
+    await renderPanel([devLead]);
+    expect(row().querySelector('[role="alert"]')?.textContent).toBe("电脑离线");
+    expect(button("确认重试").disabled).toBe(true);
+    expect(fetchModels).not.toHaveBeenCalled();
+
+    await renderPanel([devLead, teamDevice("d-live-target", "Mac Air", { engines: ["codex", "agy"], features: ["team", "models"] })]);
+    expect(row().querySelector('[role="alert"]')?.textContent).toBe("电脑端版本过旧，升级后可用");
+    expect(button("确认重试").disabled).toBe(true);
+    expect(fetchModels).not.toHaveBeenCalled();
+
+    await renderPanel([devLead, devTargetOnline, devTargetOther], makeRun("d-live-other"));
+    expect(row().querySelector('[role="alert"]')?.textContent).toBe("目标电脑已变化");
+    expect(button("确认重试").disabled).toBe(true);
+    expect(fetchModels).not.toHaveBeenCalled();
+
+    // Restoring original device with terminal.ready: false still submits clean agy choice without stale gpt-5.4.
+    await renderPanel([devLead, teamDevice("d-live-target", "Mac Air", { engines: ["codex", "agy"], terminalReady: false })]);
+    expect(button("确认重试").disabled).toBe(false);
+    await act(async () => { button("确认重试").click(); });
+    expect(onRetryWorker).toHaveBeenCalledWith("team_live_guard", "codex-live", { engine: "agy", model: "", effort: "" });
+
+    // Reopen, trigger offline blocker, and verify Cancel cleanly dismisses the picker.
+    await renderPanel([devLead, devTargetOnline]);
+    await act(async () => { button("换引擎重试").click(); });
+    await flush();
+    await renderPanel([devLead, teamDevice("d-live-target", "Mac Air", { engines: ["codex", "agy"], online: false })]);
+    expect(button("确认重试").disabled).toBe(true);
+    await act(async () => { button("取消").click(); });
+    expect(button("换引擎重试")).toBeDefined();
+  });
+
+  it("shows concise remote device names on active and historical workers without repeating same-device names", async () => {
+    const devA = device({ id: "d1", name: "办公室电脑" });
+    const devB = device({ id: "d2", name: "Mac Air" });
+    const nativeLeadKey: CliSessionKey = "d1:codex:native-lead";
+    const activeRun: CliTeamRunView = {
+      id: "team_live",
+      leadKey: nativeLeadKey,
+      title: "原生主控协作",
+      status: "active",
+      limit: 5,
+      createdAt: 2000,
+      updatedAt: 2100,
+      workers: [
+        {
+          id: "w-local",
+          runId: "team_live",
+          name: "agy-local",
+          engine: "agy",
+          sessionKey: "d1:agy:local-1",
+          cwd: "/repo",
+          title: "本机工人",
+          permissions: "full",
+          status: "running",
+          createdAt: 2001,
+          updatedAt: 2002,
+        },
+        {
+          id: "w-remote",
+          runId: "team_live",
+          name: "codex-mac",
+          engine: "codex",
+          sessionKey: "d2:codex:remote-1",
+          cwd: "/Users/me/repo",
+          title: "远端工人",
+          permissions: "readonly",
+          status: "reported",
+          createdAt: 2003,
+          updatedAt: 2004,
+        },
+        {
+          id: "w-remote-fail",
+          runId: "team_live",
+          name: "agy-mac",
+          engine: "agy",
+          deviceId: "d2",
+          sessionKey: null,
+          cwd: "/Users/me/repo",
+          title: "远端启动失败",
+          permissions: "full",
+          status: "failed",
+          createdAt: 2005,
+          updatedAt: 2006,
+        },
+        {
+          id: "w-legacy",
+          runId: "team_live",
+          name: "claude-legacy",
+          engine: "claude",
+          sessionKey: null,
+          cwd: "/repo",
+          title: "旧协议工人",
+          permissions: "full",
+          status: "failed",
+          createdAt: 2007,
+          updatedAt: 2008,
+        },
+      ],
+    };
+    const historyRun: CliTeamRunView = {
+      id: "team_hist",
+      leadKey: nativeLeadKey,
+      title: "历史跨设备协作",
+      status: "finished",
+      limit: 5,
+      createdAt: 1000,
+      updatedAt: 1100,
+      workers: [
+        {
+          id: "w-hist-remote",
+          runId: "team_hist",
+          name: "codex-hist",
+          engine: "codex",
+          sessionKey: "d2:codex:hist-1",
+          cwd: "/Users/me/repo",
+          title: "历史远端工人",
+          permissions: "readonly",
+          status: "reported",
+          createdAt: 1001,
+          updatedAt: 1002,
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [activeRun, historyRun],
+        selectedKey: nativeLeadKey,
+        device: devA,
+        devices: [devA, devB],
+        onOpenSession: vi.fn(),
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+      }));
+    });
+
+    const activeItems = container.querySelectorAll(".na-team-panel > .na-team-worker-list .na-team-worker-item");
+    expect(activeItems).toHaveLength(4);
+    expect(activeItems[0]!.querySelector(".na-team-worker-device")).toBeNull();
+    expect(activeItems[1]!.querySelector(".na-team-worker-device")?.textContent).toBe("Mac Air");
+    expect(activeItems[2]!.querySelector(".na-team-worker-device")?.textContent).toBe("Mac Air");
+    expect(activeItems[3]!.querySelector(".na-team-worker-device")).toBeNull();
+
+    const histItem = container.querySelector(".na-team-history-run .na-team-worker-item")!;
+    expect(histItem.querySelector(".na-team-worker-device")?.textContent).toBe("Mac Air");
   });
 });

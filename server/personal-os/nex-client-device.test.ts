@@ -49,6 +49,10 @@ describe("ClientDevice control", () => {
     const { device, session, createNode, consentFile } = setup();
     await device.start(session);
     expect(createNode).toHaveBeenCalledTimes(1);
+    expect(createNode).toHaveBeenCalledWith(
+      expect.any(String), expect.any(Buffer), expect.any(Function), session.origin,
+      expect.objectContaining({ cliAgents: { nativeNex: true } }),
+    );
     expect(JSON.parse(readFileSync(consentFile, "utf8"))).toEqual({ allowed: true });
   });
 
@@ -87,6 +91,7 @@ describe("ClientDevice control", () => {
       session.origin,
       expect.objectContaining({
         fixtureMode: true,
+        cliAgents: true,
         profileName: "fixture-alpha",
         computer: expect.objectContaining({ getProtectedIdentities }),
       }),

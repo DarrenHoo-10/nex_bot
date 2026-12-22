@@ -242,6 +242,20 @@
 }
 
 /* External avatar inside AgentAvatar */
+.external-bot-avatar {
+  isolation: isolate;
+  overflow: visible;
+}
+
+.external-bot-avatar-frame {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
 .external-bot-avatar-img {
   width: 100%;
   height: 100%;
@@ -249,14 +263,104 @@
   display: block;
 }
 
-.external-bot-avatar.is-grok {
+.external-bot-avatar.is-grok .external-bot-avatar-frame {
   border-radius: 26%;
-  overflow: hidden;
   background: #000000;
 }
 
-.external-bot-avatar.is-muse {
+.external-bot-avatar.is-grok .external-bot-avatar-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid color-mix(in srgb, var(--foreground) 18%, transparent);
+  pointer-events: none;
+}
+
+.external-bot-avatar.is-muse .external-bot-avatar-frame {
   border-radius: 50%;
-  overflow: hidden;
   background: #ffffff;
+}
+
+.external-bot-avatar.is-muse .external-bot-avatar-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+  pointer-events: none;
+}
+
+/* Clickable message avatar for external bots with a linked cloud computer */
+.contact-avatar-action {
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  cursor: pointer;
+  z-index: 2;
+}
+.contact-avatar-action:hover {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--brand) 65%, transparent);
+}
+.contact-avatar-action:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.message-avatar-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  flex: none;
+  border-radius: 8px;
+}
+.message-avatar-button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.ext-device-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.ext-device-dialog-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.ext-device-dialog-meta strong {
+  font-size: 15px;
+  color: var(--foreground);
+}
+.ext-device-dialog-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.ext-device-dialog-error {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--destructive);
+}
+.ext-device-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
 }

@@ -290,17 +290,6 @@ export interface CliSessionWire {
   accountId?: string;
 }
 
-export type CliOpenCommand = "devices" | "open";
-export function isCliOpenCommand(value: unknown): value is CliOpenCommand {
-  return value === "devices" || value === "open";
-}
-
-/** ZCode's shared app-server cannot inject a different environment for each managed session. */
-export function isNativeOpenSource(row: CliSessionWire): boolean {
-  return row.state !== "stopped" && !row.archived && !row.terminal && row.liveIn !== "nexbot" &&
-    (row.liveIn !== "background" || row.engine === "zcode") && isAbsoluteCwd(row.cwd);
-}
-
 /** What Core sends to browsers. */
 export interface CliSessionView extends CliSessionWire {
   /** Set by Core only. Mobile clients require explicit eligibility for notifications. */
@@ -1703,9 +1692,9 @@ export type DeviceCliMessage =
   | { type: "cli.term.size"; sid: number; cols: number; rows: number }
   | { type: "cli.term.closed"; sid: number; reason: string; exitCode?: number }
   | { type: "cli.term.error"; sid: number; code: CliErrorCode }
-  | { type: "cli.team.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  /** A native harness can list targets and open sessions, never impersonate an existing session. */
-  | { type: "cli.team.call"; callId: string; requestId?: string; ref: null; command: CliOpenCommand; args: Record<string, unknown> }
+  | { type: "cli.team.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown>; native?: true }
+  /** Only accepted to return an explicit removal error to pre-collaboration native launchers. */
+  | { type: "cli.team.call"; callId: string; requestId?: string; ref: null; command: "open"; args: Record<string, unknown> }
   | { type: "cli.secret.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.todo.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.memory.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
@@ -3099,10 +3088,20 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         const callId = str(o.callId, CLI_LIMITS.opId, 1);
         const requestId = optRequestId(o);
         const args = plainJson(rec(o.args), 0) as Record<string, unknown>;
-        if (o.ref === null && isCliOpenCommand(o.command) && isAbsoluteCwd(args.sourceCwd)) {
-          return pick({ type: "cli.team.call" as const, callId, requestId, ref: null, command: o.command, args });
+        if (o.ref === null) {
+          if (o.command !== "open" || present(o, "native")) fail();
+          return pick({ type: "cli.team.call" as const, callId, requestId, ref: null, command: "open" as const, args });
         }
-        return pick({ type: "cli.team.call" as const, callId, requestId, ref: ref(o.ref), command: str(o.command, 64, 1), args });
+        const native = present(o, "native") ? (bool(o.native) ? (true as const) : undefined) : undefined;
+        return pick({
+          type: "cli.team.call" as const,
+          callId,
+          requestId,
+          ref: ref(o.ref),
+          command: str(o.command, 64, 1),
+          args,
+          native,
+        });
       }
       case "cli.secret.call":
         return pick({

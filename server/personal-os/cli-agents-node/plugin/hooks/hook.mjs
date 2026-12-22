@@ -533,11 +533,21 @@ async function main() {
     mode === "nex_pre" &&
     input.tool_name === "mcp__nexbot_cli__nex_start" &&
     input.tool_input && typeof input.tool_input === "object" && !Array.isArray(input.tool_input) &&
-    "cwd" in input.tool_input &&
-    slimmedToolInput && typeof slimmedToolInput === "object" && !Array.isArray(slimmedToolInput) &&
-    !("cwd" in slimmedToolInput)
+    slimmedToolInput && typeof slimmedToolInput === "object" && !Array.isArray(slimmedToolInput)
   ) {
-    slimmedToolInput.cwd = slim(input.tool_input.cwd);
+    // Preserve all start target fields even when tool_input has >MAX_ITEMS keys, and flag oversized
+    // target strings so slim() can never truncate or drop device/cwd/in into a false auto-approve.
+    delete slimmedToolInput.__oversizedTarget;
+    for (const key of ["device", "cwd", "in"]) {
+      if (!Object.prototype.hasOwnProperty.call(input.tool_input, key)) continue;
+      const rawVal = input.tool_input[key];
+      if (rawVal === undefined) continue;
+      if (typeof rawVal === "string" && rawVal.length > MAX_STRING) {
+        slimmedToolInput.__oversizedTarget = true;
+      } else {
+        slimmedToolInput[key] = slim(rawVal);
+      }
+    }
   }
   const requestId = randomUUID();
   let line = JSON.stringify(buildHookPayload(token, mode, input, requestId, slimmedToolInput));
