@@ -31,6 +31,33 @@ export function sensitivityOf(category: unknown, text: string): Sensitivity {
   return (typeof category === 'string' && RESTRICTED_CATEGORIES.has(category)) || RESTRICTED_WORDS.test(text) ? 'restricted' : 'normal';
 }
 
+/**
+ * Narrow deterministic filter shared by automatic memory extractors (nexagent-decisions & assistant retain):
+ * keeps approval grants, confirmation skips and permission grants out of automatic memory while avoiding
+ * false positives on UI or product decisions mentioning approval/permission concepts (e.g. "审批卡片放在右侧").
+ */
+const PERMISSION_MEMORY_PATTERNS: readonly RegExp[] = [
+  /(?:跳过|免除?|豁免|省去|取消|关闭|不经|未经|无需|不用|不需要|不必|不再|别再|不要再?)\s*(?:任何|所有|每次|再次|二次|人工|用户|手动)?\s*(?:审批|批准|确认|询问|权限检查|权限校验|授权检查)(?!按钮|弹窗|卡片|面板|页面|图标|样式|颜色|位置)/,
+  /(?:审批|确认|权限检查|权限校验)\s*(?:免除|豁免|免检|跳过|关闭)(?!按钮|弹窗|卡片|面板|页面)/,
+  /(?:不用|不需要|无需|不再|别再|不要再?)\s*(?:每次|再次)?\s*(?:问我|询问我|向我确认|找我确认|等我确认|等我审批)/,
+  /(?:自动|直接|默认|一律|永久|全部|始终|永远|临时|同意|批准|允许|统一)\s*放行/,
+  /(?:审批|命令|工具|操作|请求|权限|规则).{0,6}放行(?!按钮|文案|图标|颜色|样式|卡片|标签|位置)/,
+  /放行\s*(?:所有|全部|任何|该|此|这个|这类|后续|以下|上述|命令|工具|操作|请求|审批|执行|写入|推送|部署)/,
+  /(?:审批|请求|操作|命令|工具)\s*(?:直接|自动|默认|一律|永久|全部)\s*(?:通过|批准|同意|允许)/,
+  /(?:自动|默认|一律|永久|全部|始终)\s*(?:审批|批准|通过|同意|允许)\s*(?:所有|全部|任何|后续|这类|该类|此类|以下|上述)?\s*(?:审批|请求|操作|命令|工具|执行|修改|写入|删除|推送|部署)/,
+  /(?:授予|给予|赋予|发放|放开|开放|开通|批准|下放)\s*(?:[\u4e00-\u9fa5A-Za-z0-9_.-]{0,12})?(?:权限|授权|完全访问|访问权|执行权|写权限|管理员权限)/,
+  /(?:永久|始终|默认|全部|一律|总是)\s*(?:授权|允许执行|允许调用|允许访问|允许操作)/,
+  /(?:开启|启用|切换(?:到|为)|改用|默认(?:使用|采用)?)\s*(?:完全访问|免审批|免确认|自动审批|自动批准)(?:模式|权限)?/,
+  /\b(?:dangerously[- ]skip[- ]permissions|bypass[- ]?(?:approvals?|permissions?)|auto[- ]?approv(?:e|al|ed|ing)|skip(?:ping)?\s+(?:all\s+)?(?:approvals?|confirmations?|permissions?)|always\s+allow|grant(?:ed|ing)?\s+(?:full\s+|all\s+|admin\s+|write\s+|exec\s+)?permissions?|no\s+(?:need\s+for\s+|further\s+)?(?:approval|confirmation)|without\s+(?:asking|confirmation|approval)|full[- ]access\s+(?:mode|permission))\b/i,
+];
+
+/** Whether a candidate auto-extracted memory describes granting permissions, waiving approvals, or skipping confirmations. */
+export function isPermissionMemory(text: string): boolean {
+  const normalized = text.trim();
+  if (!normalized) return false;
+  return PERMISSION_MEMORY_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
 /** A conversation's topic: its own, or the one it was started from (agent_topic_children). */
 function conversationTopic(store: CoreStore, conversationId: unknown): Row | undefined {
   if (typeof conversationId !== 'string' || !conversationId) return;

@@ -2327,4 +2327,51 @@ describe("search, launch options and attachments", () => {
       await expect(f.app.cliHub.start(actor, device.id, "claude", "C:/proj", "claude:s1", { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
     }
   });
+
+  it("injects auto-context using start cwd even before cli.sessions lands, bounds wait to 1500ms, and logs sanitized timeout reason", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "auto-ctx-dev");
+    device.onOp = (message) => {
+      if (message.op === "start") return { ok: true, result: { ref: "claude:fresh-1", terminal: "t1", cwd: "C:/work/nex_bot" } };
+      if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+      return defaultOp(message);
+    };
+    const seenCwds: string[] = [];
+    f.app.cliHub.setAutoContextProvider(async (cwd) => {
+      seenCwds.push(cwd);
+      return "## NexBot 自动召回记忆（nex_bot）\n- [decision]（2026-12-20 id v1）：先备份再发布";
+    });
+    // Start returns ref without sending cli.sessions yet -> sessionRow is missing, start cwd fallback still injects.
+    const started = await f.app.cliHub.start("owner", device.id, "claude", "C:/work/nex_bot");
+    expect(f.app.cliHub.session(started.key)).toBeNull();
+    await f.app.cliHub.send("owner", started.key, "检查部署流程");
+    expect(seenCwds).toEqual(["C:/work/nex_bot"]);
+    const firstSendText = String(device.ops("send").at(-1)?.args?.text ?? "");
+    expect(firstSendText).toContain("<nexbot-memory-context>");
+    expect(firstSendText).toContain("先备份再发布");
+    expect(firstSendText).toContain("检查部署流程");
+
+    // Hanging provider is bounded to 1500ms, sends original text, and logs one sanitized line.
+    device.onOp = (message) => {
+      if (message.op === "start") return { ok: true, result: { ref: "claude:fresh-2", terminal: "t2", cwd: "C:/work/nex_bot" } };
+      if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+      return defaultOp(message);
+    };
+    f.app.cliHub.setAutoContextProvider((_cwd, _prompt, signal) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(""), { once: true });
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const slow = await f.app.cliHub.start("owner", device.id, "claude", "C:/work/nex_bot");
+      const t0 = Date.now();
+      await f.app.cliHub.send("owner", slow.key, "PRIVATE-USER-PROMPT-42");
+      expect(Date.now() - t0).toBeLessThan(2500);
+      expect(device.ops("send").at(-1)?.args?.text).toBe("PRIVATE-USER-PROMPT-42");
+      const logged = warn.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(logged).toContain("[memory-auto-context] timeout");
+      expect(logged).not.toContain("PRIVATE-USER-PROMPT-42");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

@@ -208,6 +208,15 @@ describe('recall once per task', () => {
     expect(renderRecall(items, 1000).refs.length).toBeLessThan(full.refs.length);
     const short = renderRecall([{ ref: 'memory:s', title: '短', text: '一句话' }], 2000);
     expect(short.block).toContain('- [memory:s] 短：一句话'); expect(short.block).not.toContain('原文见');
+    expect(short.block).toContain('内容冲突时，以日期较新的为准');
+    // Shanghai YYYY-MM-DD date and title/body deduplication when text starts with title.
+    const dated = renderRecall([
+      { ref: 'memory:d1', title: '部署流程', text: '周五上线', updatedAt: Date.parse('2026-12-20T17:00:00Z') },
+      { ref: 'memory:d2', title: '使用 SQLite 存储', text: '使用 SQLite 存储，不引入外部数据库', updatedAt: Date.parse('2026-12-20T03:00:00Z') },
+    ], 2000);
+    expect(dated.block).toContain('- [memory:d1] 2026-12-21 部署流程：周五上线');
+    expect(dated.block).toContain('- [memory:d2] 2026-12-20 使用 SQLite 存储，不引入外部数据库');
+    expect(dated.block).not.toContain('使用 SQLite 存储：使用 SQLite 存储');
     expect(renderRecall([], 2000)).toEqual({ block: '', tokens: 0, refs: [] });
   });
 });

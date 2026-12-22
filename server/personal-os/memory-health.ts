@@ -39,6 +39,31 @@ export function memoryAlerts(store: CoreStore, at = now()): MemoryAlert[] {
       const last = Number(store.get("SELECT COALESCE(MAX(created_at),0) n FROM assistant_usage WHERE bot_id=? AND purpose='retain' AND status='succeeded'", settings.bot_id)!.n);
       if (at - last >= DAY) alerts.push({ key: `stalled:${settings.bot_id}`, title: `记忆提取停滞：${name(settings.bot_id)}`, detail: '有超过一天的新对话还没有提取成长期记忆，最近一天也没有成功的提取。请检查记忆模型与每日预算。' });
     }
+    // NexAgent decisions: consecutive failures, or oldest pending turn waiting over 24h without a succeeded call in 6h.
+    const cliState = store.get('SELECT covered_until,covered_turn,failures FROM cli_memory_state WHERE id=1') ?? { covered_until: 0, covered_turn: '', failures: 0 };
+    const cliFailures = Number(cliState.failures ?? 0);
+    if (cliFailures >= STEP_FAILURES) {
+      alerts.push({
+        key: 'nexagent:failures',
+        title: 'NexAgent 决定提取连续失败',
+        detail: `NexAgent 决定提取已连续失败 ${cliFailures} 次，新会话决定暂未写入记忆。请检查默认模型配置与服务状态。`,
+      });
+    }
+    const oldestCli = store.get(
+      'SELECT MIN(t.ended_at) n FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key WHERE t.ended_at IS NOT NULL AND s.hidden=0 AND (t.ended_at,t.turn_id)>(?,?)',
+      Number(cliState.covered_until ?? 0),
+      String(cliState.covered_turn ?? ''),
+    )?.n;
+    if (oldestCli !== null && oldestCli !== undefined && at - Number(oldestCli) >= DAY) {
+      const lastCli = Number(store.get("SELECT COALESCE(MAX(created_at),0) n FROM assistant_usage WHERE purpose='nexagent-decisions' AND status='succeeded'")!.n);
+      if (at - lastCli >= 6 * HOUR) {
+        alerts.push({
+          key: 'nexagent:stalled',
+          title: 'NexAgent 决定提取停滞',
+          detail: '有超过一天的编码会话轮次尚未提取决定，且最近 6 小时没有成功的提取调用。请检查模型服务与每日预算。',
+        });
+      }
+    }
   }
   // Session summaries that mostly end without a usable answer.
   const summaries = store.get("SELECT COUNT(*) n,COALESCE(SUM(CASE WHEN status='invalid' THEN 1 ELSE 0 END),0) invalid FROM assistant_usage WHERE purpose='cli-session-summary' AND created_at>=?", at - DAY)!;

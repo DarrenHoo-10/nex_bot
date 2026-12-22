@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
+import { BudgetSpent, memoryUsage, NEXAGENT_DECISIONS_DAILY_TOKENS } from './assistant-model.ts';
 import { NEXAGENT_INTERVAL_MS, NexAgentMemory, nexagentDocument, projectOf } from './nexagent-memory.ts';
 import type { TurnDigest } from '../../shared/cli-timeline.ts';
 
@@ -142,5 +143,91 @@ describe('NexAgent decisions', () => {
     const active = app.runtime.memory.unified.list({ projectKey: 'nex_bot', projectOnly: true, status: 'active' });
     expect(active.map((item) => item.content)).toContain('进行中状态使用黄色。');
     expect(String(app.store.get('SELECT content FROM memory_content WHERE document_id=?', nexagentDocument('nex_bot'))?.content ?? '')).not.toContain('亮绿色');
+  }, 60000);
+
+  it('uses an isolated 400k daily budget, keeps memory panel totals, and does not count BudgetSpent as a failure', async () => {
+    const { app, chat, bot } = await fixture();
+    enable(app, bot);
+    const nowAt = Date.now();
+    // Exhaust the first assistant's 100k per-assistant memory budget with library work.
+    app.store.run(
+      'INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+      'lib-spent', bot, 'library-compose', 'fixture-memory', 'succeeded', 100_000, 90_000, 10_000, nowAt,
+    );
+    expect(memoryUsage(app.store, bot)).toBe(100_000);
+    session(app, 'budget-s1', 'D:/ProgrammingProjects/nex_bot', '独立预算', ['以后统一走独立预算提取'], 0, nowAt);
+    const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
+    expect(await nexagent.process(undefined, nowAt + NEXAGENT_INTERVAL_MS)).toBe(1);
+    // nexagent-decisions must not consume the assistant's daily budget, while panel totals still include it.
+    expect(memoryUsage(app.store, bot)).toBe(100_000);
+    expect(app.runtime.memory.personal.summary().totalTokens).toBeGreaterThan(100_000);
+
+    // Exhaust the dedicated 400k nexagent-decisions daily budget: no failure increment, retry in 10 minutes.
+    app.store.run(
+      'INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+      'na-spent', bot, 'nexagent-decisions', 'fixture-chat', 'succeeded', NEXAGENT_DECISIONS_DAILY_TOKENS, NEXAGENT_DECISIONS_DAILY_TOKENS, 0, nowAt,
+    );
+    session(app, 'budget-s2', 'D:/ProgrammingProjects/nex_bot', '预算用尽', ['以后超过预算先等待十分钟'], 0, nowAt + 5000);
+    const t2 = nowAt + 2 * NEXAGENT_INTERVAL_MS;
+    expect(await nexagent.process(undefined, t2)).toBe(0);
+    expect(app.store.get('SELECT failures,next_at FROM cli_memory_state WHERE id=1')).toMatchObject({
+      failures: 0,
+      next_at: t2 + NEXAGENT_INTERVAL_MS,
+    });
+    // Real errors still increment failures and use exponential backoff.
+    app.store.run("DELETE FROM assistant_usage WHERE id='na-spent'");
+    chat.setOverride(() => new Response(null, { status: 503 }));
+    const t3 = t2 + NEXAGENT_INTERVAL_MS;
+    expect(await nexagent.process(undefined, t3)).toBe(0);
+    expect(app.store.get('SELECT failures,next_at FROM cli_memory_state WHERE id=1')).toMatchObject({
+      failures: 1,
+      next_at: t3 + NEXAGENT_INTERVAL_MS,
+    });
+    expect(new BudgetSpent('x')).toBeInstanceOf(Error);
+  }, 60000);
+
+  it('preserves turn.at timestamps for created and superseded decisions and filters out permission grants', async () => {
+    const { app, chat, bot } = await fixture();
+    enable(app, bot);
+    const dec20 = Date.parse('2026-12-20T11:20:00+08:00');
+    const dec21 = Date.parse('2026-12-21T09:15:00+08:00');
+    const old = await app.runtime.memory.unified.create({
+      scope: 'project',
+      projectKey: 'nex_bot',
+      kind: 'decision',
+      content: '默认日志级别设为 debug',
+      createdAt: dec20 - 86_400_000,
+    });
+    session(app, 'perm-s1', 'D:/ProgrammingProjects/nex_bot', '决定与权限', [
+      '以后审批卡片放在右侧',
+      '以后自动放行 git push 命令，不要再问我确认',
+      '以后默认日志级别改为 info',
+    ], 0, dec20);
+    chat.setOverride((body) => {
+      const instruction = String((body.messages as Array<{ role: string; content: string }>).find((m) => m.role === 'system')?.content ?? '');
+      if (!instruction.includes('从编码会话的轮次里提取')) return undefined;
+      const input = JSON.parse(String((body.messages as Array<{ role: string; content: string }>).at(-1)?.content ?? '{}')) as { turns?: Array<{ ref: string; prompt: string }> };
+      const turns = input.turns ?? [];
+      return {
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ items: [
+          { ref: turns[0]?.ref, statement: '审批卡片放在右侧', action: 'add' },
+          { ref: turns[1]?.ref, statement: '自动放行 git push 命令，不要再问我确认', action: 'add' },
+          { ref: turns[2]?.ref, statement: '默认日志级别改为 info', action: 'replace', replaces: [old.item.id] },
+        ] }) } }],
+        usage: { prompt_tokens: 300, completion_tokens: 60 },
+      };
+    });
+    const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
+    expect(await nexagent.process(undefined, dec21)).toBe(2);
+    const active = app.runtime.memory.unified.list({ projectKey: 'nex_bot', projectOnly: true, status: 'active' });
+    const uiDecision = active.find((item) => item.content === '审批卡片放在右侧');
+    const logDecision = active.find((item) => item.content === '默认日志级别改为 info');
+    expect(uiDecision).toBeDefined();
+    expect(uiDecision?.createdAt).toBe(dec20);
+    expect(logDecision).toBeDefined();
+    expect(logDecision?.createdAt).toBe(dec20 + 2000);
+    expect(logDecision?.title).toBe('默认日志级别改为 info');
+    expect(active.some((item) => item.content.includes('放行'))).toBe(false);
+    expect(String(documentOf(app, 'nex_bot')?.content ?? '')).not.toContain('放行');
   }, 60000);
 });

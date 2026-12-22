@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliKey, cliRef, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import { requestText } from "../../shared/cli-turn-text.ts";
 import type { LibraryBook, MemoryShelf } from "../../shared/memory-library.ts";
@@ -17,7 +17,9 @@ import { MemoryModule } from "./memory.ts";
 import { NexAgentMemory } from "./nexagent-memory.ts";
 import { CoreStore, hash } from "./store.ts";
 import { embeddingHash, pendingEmbeddings, sourceRow, storeVector } from "./retrieval-index.ts";
-import { normalizeProjectKey } from "./unified-memory.ts";
+import { isPermissionMemory } from "./memory-scope.ts";
+import { AUTO_CONTEXT_MAX_RERANK, AUTO_CONTEXT_UNRANKED_LIMIT, deriveMemoryTitle, normalizeProjectKey } from "./unified-memory.ts";
+import { startFakeRetrieval } from "./testing/fake-retrieval.ts";
 import { vectorCache } from "./vector-cache.ts";
 import { applyUnifiedMemorySchema } from "./unified-memory-schema.ts";
 import { extractWikiLinks, WIKI_PAGE_SOFT_WARN_CHARS } from "./wiki-kb.ts";
@@ -591,6 +593,20 @@ describe("Unified Memory & LLM Wiki KB", () => {
     });
     expect(updatedMem.ok).toBe(true);
 
+    // 1b. Memory recall RPC includes YYYY-MM-DD Shanghai date, conflict note, and deduplicates identical title/snippet
+    const autoTitleRpc = await callRpc("cli.memory.call", "create", {
+      text: "统一走预演迁移流程再发布",
+      kind: "decision",
+    });
+    expect(autoTitleRpc.ok).toBe(true);
+    const recalledRpc = await callRpc("cli.memory.call", "recall", {
+      query: "预演迁移 RPC 记忆",
+    });
+    expect(recalledRpc.ok).toBe(true);
+    expect(recalledRpc.text).toContain("内容冲突时，以日期较新的为准");
+    expect(recalledRpc.text).toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(recalledRpc.text?.match(/统一走预演迁移流程再发布/g)).toHaveLength(1);
+
     // 2. Memory delete triggers nexbot:memory:confirm approval card; deny preserves item
     const denyDeletePromise = callRpc("cli.memory.call", "delete", { id: memId });
     await waitFor(() => app.cliHub.requests().some((r) => r.tool === "nexbot:memory:confirm"));
@@ -981,5 +997,156 @@ describe("Unified Memory & LLM Wiki KB", () => {
     memory.remove(reviewedDocId, Number(reviewedDoc.version));
     expect(sourceRow(store, "document", bot, reviewedDocId)).toBeUndefined();
     expect(pendingEmbeddings(store, bot, "test-model", undefined, 50).some((p) => p.refId === reviewedDocId)).toBe(false);
+  });
+
+  it("regenerates auto-derived titles on update/supersede, preserves custom titles, formats dates without duplicate titles, and keeps explicit permission writes working", async () => {
+    const { memory } = createFixture();
+    const unified = memory.unified;
+    const dec20 = Date.parse("2026-12-20T10:00:00+08:00");
+    const dec21 = Date.parse("2026-12-21T10:00:00+08:00");
+
+    // 1. Auto-derived title updates on both in-place update() and supersedeSync()
+    const autoTitled = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "decision",
+      content: "第一版默认使用亮绿色表示进行中",
+      createdAt: dec20,
+    });
+    expect(autoTitled.item.title).toBe(deriveMemoryTitle("第一版默认使用亮绿色表示进行中"));
+    const inPlace = await unified.update({
+      id: autoTitled.item.id,
+      content: "第二版默认使用琥珀色表示进行中",
+    });
+    expect(inPlace.item.title).toBe("第二版默认使用琥珀色表示进行中");
+    const superseded = unified.supersedeSync({
+      id: autoTitled.item.id,
+      content: "第三版默认使用黄色表示进行中",
+      createdAt: dec21,
+    });
+    expect(superseded.item.title).toBe("第三版默认使用黄色表示进行中");
+    expect(superseded.item.createdAt).toBe(dec21);
+
+    // 2. User-authored custom title stays intact on update() and supersedeSync()
+    const customTitled = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "rule",
+      title: "发布守则",
+      content: "发布前必须预演迁移",
+      createdAt: dec20,
+    });
+    const customUpdated = await unified.update({
+      id: customTitled.item.id,
+      content: "发布前必须先备份再预演迁移",
+    });
+    expect(customUpdated.item.title).toBe("发布守则");
+    const customSuperseded = unified.supersedeSync({
+      id: customTitled.item.id,
+      content: "发布前在隔离副本预演迁移并校验哈希",
+    });
+    expect(customSuperseded.item.title).toBe("发布守则");
+
+    // 3. buildAutoContext includes Shanghai YYYY-MM-DD dates, conflict note, and avoids repeating identical title/body
+    const ctxRecall = await unified.buildAutoContext("nex_bot", "进行中 黄色 迁移", "recall");
+    expect(ctxRecall).toContain("内容冲突时，以日期较新的为准");
+    expect(ctxRecall).toContain("2026-12-21");
+    expect(ctxRecall).toContain("第三版默认使用黄色表示进行中");
+    expect(ctxRecall.match(/第三版默认使用黄色表示进行中/g)).toHaveLength(1);
+    expect(ctxRecall).toContain("发布守则");
+
+    // 4. Narrow deterministic permission filter: blocks grants/skips, spares UI/product decisions, and never blocks explicit create/update
+    expect(isPermissionMemory("自动放行 git push 命令")).toBe(true);
+    expect(isPermissionMemory("部署前跳过确认直接执行")).toBe(true);
+    expect(isPermissionMemory("授予完全访问权限")).toBe(true);
+    expect(isPermissionMemory("dangerously-skip-permissions enabled")).toBe(true);
+    expect(isPermissionMemory("审批卡片放在右侧")).toBe(false);
+    expect(isPermissionMemory("审批卡片的放行按钮放在右侧")).toBe(false);
+    expect(isPermissionMemory("权限设置页增加搜索框")).toBe(false);
+    expect(isPermissionMemory("删除记忆必须先取得用户二次确认")).toBe(false);
+    expect(isPermissionMemory("会议提前十分钟确认日程")).toBe(false);
+    const explicitPermission = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "rule",
+      content: "手动记录：本地沙箱测试可跳过确认",
+      sourceKind: "cli",
+    });
+    expect(explicitPermission.created).toBe(true);
+  });
+
+  it("caps auto-context rerank to 12, degrades to top 3 fused hits on rerank timeout, stays empty on cancel/disable, and logs sanitized diagnostics", async () => {
+    const { store, memory } = createFixture();
+    const fake = await startFakeRetrieval();
+    cleanups.push(() => fake.close());
+    const unified = memory.unified;
+    const cfg = memory.retrieval.config;
+    await cfg.save({ kind: "embedding", baseUrl: fake.origin, model: "fake-embed", enabled: true, version: cfg.view().embedding.version });
+    await cfg.save({ kind: "rerank", format: "cohere", baseUrl: fake.origin, model: "fake-rerank", enabled: true, version: cfg.view().rerank.version });
+    store.run("UPDATE workspace_memory_settings SET enabled=1, version=version+1 WHERE id=1");
+
+    for (let i = 0; i < 16; i++) {
+      await unified.create({
+        scope: "project",
+        projectKey: "nex_bot",
+        kind: "decision",
+        content: `发布流程规则条目 ${i}：先备份再部署东京节点`,
+      });
+    }
+
+    // 1. Normal rerank receives at most 12 candidates in auto-context mode
+    let rerankDocCount = 0;
+    fake.state.scores = (_q, docs) => {
+      rerankDocCount = docs.length;
+      return docs.map(() => 0.9);
+    };
+    const fastCtx = await unified.buildAutoContext("nex_bot", "发布流程 备份 部署", "recall");
+    expect(rerankDocCount).toBe(AUTO_CONTEXT_MAX_RERANK);
+    expect(fastCtx).toContain("NexBot 自动召回记忆");
+
+    // 2. Rerank timeout degrades to already-fused results capped at 3 (not empty!)
+    fake.state.rerankDelay = 400;
+    const degraded = await unified.recall("发布流程 备份 部署", {
+      projectKey: "nex_bot",
+      limit: 6,
+      maxRerankCandidates: AUTO_CONTEXT_MAX_RERANK,
+      unrankedLimit: AUTO_CONTEXT_UNRANKED_LIMIT,
+      embedTimeoutMs: 500,
+      rerankTimeoutMs: 60,
+    });
+    expect(degraded.reranked).toBe(false);
+    expect(degraded.degraded).toContain("rerank_timeout");
+    expect(degraded.hits).toHaveLength(AUTO_CONTEXT_UNRANKED_LIMIT);
+
+    // 3. Explicit cancellation or memory-off still returns empty
+    const cancelled = new AbortController();
+    cancelled.abort();
+    const afterCancel = await unified.recall("发布流程 备份 部署", {
+      projectKey: "nex_bot",
+      signal: cancelled.signal,
+      rerankTimeoutMs: 60,
+    });
+    expect(afterCancel.hits).toEqual([]);
+    const afterDisable = await unified.recall("发布流程 备份 部署", {
+      projectKey: "nex_bot",
+      shouldContinue: () => false,
+      rerankTimeoutMs: 60,
+    });
+    expect(afterDisable.hits).toEqual([]);
+
+    // 4. NexAgentMemory.autoContext logs one sanitized line on disabled/empty/degraded without raw user text or memory body
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const nexagentMem = new NexAgentMemory(store, memory);
+      const secretPrompt = "UNIQUE-USER-PROMPT-TOKEN-991";
+      await nexagentMem.autoContext("/work/nex_bot", secretPrompt, "recall");
+      expect(warn).toHaveBeenCalled();
+      const logged = warn.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(logged).toContain("[memory-auto-context]");
+      expect(logged).not.toContain(secretPrompt);
+      expect(logged).not.toContain("先备份再部署东京节点");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

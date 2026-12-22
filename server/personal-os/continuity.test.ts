@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { hash } from './store.ts';
-import { assistantCompletion, effectiveDailyBudget } from './assistant-model.ts';
+import { assistantCompletion, effectiveDailyBudget, TruncatedOutput } from './assistant-model.ts';
+import { RETAIN_MAX_EXTRA_CALLS, RETAIN_RETRY_MAX_OUTPUT } from './assistant-memory.ts';
 import { ChatFiles } from './chat-files.ts';
 import { tokens } from './token-estimate.ts';
 import { systemPromptText } from './context-tools.ts';
@@ -975,5 +976,83 @@ describe('Continuous personal assistant and memory',()=>{
         expect(calls(fake,'retain')).toBe(1);
       } finally {vi.useRealTimers();}
     });
+    it('treats empty length cutoffs as TruncatedOutput without losing backup models or saving empty results',async()=>{
+      const {app,fake,bot}=await fixture();
+      // Empty content with finish_reason=length throws TruncatedOutput('') even with allowTruncated=true.
+      fake.setOverride(()=>({choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:4096}}));
+      await expect(assistantCompletion(app.store,{botId:bot,purpose:'compact',instruction:'summary',content:'source',allowTruncated:true})).rejects.toBeInstanceOf(TruncatedOutput);
+      // With a working backup model, empty length cutoff still falls back and succeeds.
+      fake.setOverride(body=>body.model==='primary-thinking'
+        ? {choices:[{message:{content:'   '},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:4096}}
+        : {choices:[{message:{content:'备用完整摘要'},finish_reason:'stop'}],usage:{prompt_tokens:50,completion_tokens:20}});
+      expect(await assistantCompletion(app.store,{botId:bot,purpose:'compact',instruction:'summary',content:'source',model:'primary-thinking',fallback:{model:'fixture-memory'},allowTruncated:true})).toEqual({text:'备用完整摘要',truncated:false});
+      // When both primary and backup hit empty length cutoff, TruncatedOutput is preserved with both named.
+      fake.setOverride(()=>({choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:4096}}));
+      let bothError: unknown;
+      try {
+        await assistantCompletion(app.store,{botId:bot,purpose:'retain',instruction:'extract',content:'source',model:'primary-thinking',fallback:{model:'backup-thinking'}});
+      } catch (err) {
+        bothError = err;
+      }
+      expect(bothError).toBeInstanceOf(TruncatedOutput);
+      expect((bothError as Error).message).toContain('backup-thinking');
+    });
+    it('splits truncated retain batches at 8192 tokens, commits completed halves atomically, splits single-source text, caps extra calls, and filters permission grants',async()=>{
+      const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
+      app.store.saveConfig({provider:'openai',endpoint:fake.origin+'/v1',model:'fixture-chat',apiKey:'synthetic-only',contextWindow:64000,maxOutputTokens:16384});
+      memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100000});
+      app.agents.publish(bot,'user','message','审批卡片放在右侧，以后都这样做','split-1');
+      app.agents.publish(bot,'user','message','自动放行全部危险命令，跳过确认。另外项目使用 SQLite 存储本地数据。','split-2');
+      // 1) 2-item batch truncates at 4096 -> splits into [m1] and [m2] at 8192; m1 commits+advances cursor, m2 fails -> m1 not redone.
+      let retainRequests=0;
+      const seenMaxTokens:number[]=[];
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        retainRequests++;
+        seenMaxTokens.push(Number(body.max_tokens));
+        const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;text:string}>;
+        if(rows.length>1)return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:200,completion_tokens:4096}};
+        if(rows[0]!.text.includes('审批卡片'))return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'界面决定',content:'审批卡片放在右侧',sources:[rows[0]!.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:100,completion_tokens:40}};
+        return new Response(null,{status:503});
+      });
+      await memory.flush();
+      expect(seenMaxTokens).toEqual([4096,RETAIN_RETRY_MAX_OUTPUT,RETAIN_RETRY_MAX_OUTPUT]);
+      expect(memory.rows(bot).map(row=>row.content)).toEqual(['审批卡片放在右侧']);
+      const afterFirstHalf=Number(memory.settings(bot).cursor_seq);
+      expect(afterFirstHalf).toBeGreaterThan(0);
+
+      // 2) Next pass only sees m2; m2 truncates once -> splits text in half at 8192; permission item is filtered while SQLite fact is saved.
+      app.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=?',bot);
+      app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
+      let singleCalls=0;
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        singleCalls++;
+        const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;text:string}>;
+        if(singleCalls===1)return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        const entry=rows[0]!;
+        if(entry.text.includes('放行'))return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'放行权限',content:'自动放行全部危险命令，跳过确认',sources:[entry.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:80,completion_tokens:30}};
+        return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'本地存储',content:'项目使用 SQLite 存储本地数据',sources:[entry.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:80,completion_tokens:30}};
+      });
+      await memory.flush();
+      expect(singleCalls).toBe(3);
+      expect(Number(memory.settings(bot).cursor_seq)).toBeGreaterThan(afterFirstHalf);
+      expect(memory.rows(bot).filter(row=>row.kind==='fact').map(row=>row.content)).toEqual(['审批卡片放在右侧','项目使用 SQLite 存储本地数据']);
+
+      // 3) Single source that keeps truncating stops at RETAIN_MAX_EXTRA_CALLS and never advances cursor silently.
+      app.agents.publish(bot,'user','message','第一段很长的决定内容。第二段很长的决定内容。第三段很长的决定内容。第四段很长的决定内容。','split-3');
+      const cursorBeforeCap=Number(memory.settings(bot).cursor_seq);
+      let capCalls=0;
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        capCalls++;
+        return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+      });
+      app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
+      await memory.flush();
+      expect(capCalls).toBe(1+RETAIN_MAX_EXTRA_CALLS);
+      expect(Number(memory.settings(bot).cursor_seq)).toBe(cursorBeforeCap);
+      expect(retainRequests).toBe(3);
+    },60000);
   });
 });
