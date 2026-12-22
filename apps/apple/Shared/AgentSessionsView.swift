@@ -2536,7 +2536,7 @@ struct AgentSessionList: View {
                                 .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
                             Circle().fill(group.device.online ? Theme.deviceOnline : Theme.offline).frame(width: 7, height: 7)
                             Text(group.device.name).font(.callout.weight(.semibold)).lineLimit(1)
-                            Text(group.device.online ? "\(group.count)" : "离线")
+                            Text(group.device.online ? "\(group.count)" : (group.device.wakeable ? "休眠" : "离线"))
                                 .font(.footnote).monospacedDigit().foregroundStyle(Theme.muted)
                             Spacer(minLength: 0)
                         }
@@ -2563,7 +2563,7 @@ struct AgentSessionList: View {
                     .buttonStyle(.plain)
                     Circle().fill(group.device.online ? Theme.deviceOnline : Theme.offline).frame(width: 7, height: 7)
                     Text(group.device.name).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                    Text(group.device.online ? "\(group.count)" : "离线").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                    Text(group.device.online ? "\(group.count)" : (group.device.wakeable ? "休眠" : "离线")).font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     Spacer()
                     if !archivedMode {
                         Button { managingDevice = group.device.id } label: { Image(systemName: "line.3.horizontal") }
@@ -2758,7 +2758,7 @@ struct AgentSessionList: View {
                         .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
                     Text(folder.label).font(.footnote.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     if showDevice {
-                        Text("· \(group.device.name)\(group.device.online ? "" : " (离线)")")
+                        Text("· \(group.device.name)\(group.device.online ? "" : (group.device.wakeable ? " (休眠)" : " (离线)"))")
                             .font(.caption).foregroundStyle(Theme.muted).opacity(0.8).lineLimit(1)
                     }
                     if query.isEmpty && isClosed(folderNodeId) {
@@ -2784,7 +2784,7 @@ struct AgentSessionList: View {
             .buttonStyle(.plain)
             Text(folder.label).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
             if showDevice {
-                Text("· \(group.device.name)\(group.device.online ? "" : " (离线)")")
+                Text("· \(group.device.name)\(group.device.online ? "" : (group.device.wakeable ? " (休眠)" : " (离线)"))")
                     .font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).opacity(0.8).lineLimit(1)
             }
             if query.isEmpty && isClosed(folderNodeId) {
@@ -3084,7 +3084,7 @@ struct AgentSessionList: View {
                 let binding = model.teamIndex.workerBySession[node.id]
                 let summary = teamActivity(node.id, sessions: sessions, pending: pending)
                 let projectPart: String? = CliSessions.projectLabel(session)
-                let devicePart = showDevice ? model.device(session.deviceId).map { $0.online ? $0.name : "\($0.name) · 离线" } : nil
+                let devicePart = showDevice ? model.device(session.deviceId).map { $0.online ? $0.name : "\($0.name) · \($0.wakeable ? "休眠" : "离线")" } : nil
                 let joined = [projectPart, devicePart].compactMap { $0 }.joined(separator: " · ")
                 let context = node.depth == 0 && binding == nil && !joined.isEmpty ? joined : nil
                 let remoteDevice: String? = {
@@ -3477,7 +3477,7 @@ struct AgentSessionList: View {
         var parts: [String] = []
         if !project.isEmpty { parts.append(project) }
         if showDevice, let dev = model.device(session.deviceId) {
-            parts.append(dev.online ? dev.name : "\(dev.name) · 离线")
+            parts.append(dev.online ? dev.name : "\(dev.name) · \(dev.wakeable ? "休眠" : "离线")")
         } else if !session.online {
             parts.append("离线")
         }

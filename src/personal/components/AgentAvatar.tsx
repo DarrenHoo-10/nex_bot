@@ -33,7 +33,7 @@ export function AgentAvatar({ bot, allBots, size = 36, large, working, state, ap
     <span className="custom-avatar-frame"><img className="custom-avatar-image" src={customAvatarUrl(look.id)} alt="" draggable={false}/></span>{badge}
   </span>;
   if (look.kind === "external") return <span className={`agent-glyph external-bot-avatar is-${look.id}`} data-avatar={`external-${look.id}`} data-state={status} style={style} aria-hidden="true">
-    <img className="external-bot-avatar-img" src={EXTERNAL_BOT_AVATARS[look.id]} alt="" draggable={false}/>{badge}
+    <span className="external-bot-avatar-frame"><img className="external-bot-avatar-img" src={EXTERNAL_BOT_AVATARS[look.id]} alt="" draggable={false}/></span>{badge}
   </span>;
 
   const { x, y, width, tilt } = plushArt[look.id];

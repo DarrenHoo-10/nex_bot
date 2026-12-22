@@ -14,6 +14,44 @@ struct AssistantSwitcher: View {
     var compact = false
     #endif
     let choose: (String) -> Void
+    @State private var deviceActionBusy = false
+
+    @ViewBuilder private var linkedDeviceRow: some View {
+        if let bot = workspace.bot(selectedID), let deviceID = bot.externalLinkedDeviceID {
+            let online = workspace.isDeviceOnline(deviceID)
+            let failed = bot.externalWakeStatus == "failed"
+            let statusLabel = online ? "在线" : (failed ? "唤醒失效" : "休眠")
+            let actionLabel = deviceActionBusy ? (online ? "正在休眠…" : "唤醒中…") : (online ? "休眠设备" : "唤醒设备")
+            Button {
+                guard !deviceActionBusy else { return }
+                deviceActionBusy = true
+                Task {
+                    defer { deviceActionBusy = false }
+                    if online {
+                        try? await workspace.sleepExternalDevice(deviceID: deviceID)
+                    } else {
+                        try? await workspace.wakeExternalDevice(deviceID: deviceID)
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "power").font(.system(size: 13, weight: .semibold))
+                    Text(actionLabel).font(Theme.font(13, weight: .semibold)).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(statusLabel)
+                        .font(Theme.font(11.5, weight: .medium))
+                        .foregroundStyle(online ? Theme.success : Theme.muted)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 38)
+                .background(Theme.secondary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(deviceActionBusy || workspace.connection != .connected)
+        }
+    }
+
     #if os(iOS)
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -21,6 +59,8 @@ struct AssistantSwitcher: View {
                 Text("切换助手").font(Theme.font(18, weight: .semibold))
                     .padding(.horizontal, 12).padding(.top, 20)
             }
+            linkedDeviceRow
+                .padding(.horizontal, compact ? 4 : 0)
             PhoneSwitcherList(items: workspace.bots, selected: selectedID, prompt: "搜索助手",
                               matches: { bot, term in bot.name.localizedStandardContains(term) }) { bot in
                 let selected = bot.id == selectedID
@@ -69,7 +109,10 @@ struct AssistantSwitcher: View {
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 4) {
+            linkedDeviceRow
+                .padding(.horizontal, 2)
+            Group {
             if count == 1, let assistant = assistants.first {
                 option(assistant, highlighted: true)
             } else if count > 1 {
@@ -105,6 +148,7 @@ struct AssistantSwitcher: View {
                     }
                 }
             }
+        }
         }
         .frame(width: fittingWidth)
         .padding(4)

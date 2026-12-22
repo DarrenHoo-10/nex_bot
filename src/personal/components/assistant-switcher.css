@@ -156,3 +156,32 @@
 @media (hover: hover) {
   .assistant-switch-phone button.assistant-switch-row:hover:not([aria-current]) { background: var(--wash, var(--secondary)); }
 }
+
+.assistant-switch-panel button.assistant-switch-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  margin-bottom: 4px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 10px 10px 0 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+.assistant-switch-panel button.assistant-switch-action:hover:not(:disabled) {
+  background: var(--wash, var(--secondary));
+}
+.assistant-switch-panel button.assistant-switch-action:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.assistant-switch-action-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assistant-switch-action-status { font-size: 11.5px; color: var(--muted-foreground); font-weight: 500; flex: none; }
+.assistant-switch-action-status.is-online { color: var(--success); }

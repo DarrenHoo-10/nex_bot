@@ -24,6 +24,7 @@ struct ChatView: View {
     @State private var keyboardDismissGuard = IOSKeyboardDismissBridge()
     @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var showMemory = false
+    @State private var showExternalDeviceSheet = false
     @State private var switchingAssistant = false
     @State private var follow = TranscriptFollow()
     @State private var knownMemories: [String: String]?
@@ -124,9 +125,13 @@ struct ChatView: View {
         let excluded = conversation.topicActiveTaskIDs
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup && !excluded.contains($0.id) }
     }
+    private var externalWaiting: Bool {
+        guard let bot, bot.isExternalBot, bot.externalWakeStatus != "failed", bot.externalWakeStatus != "disabled" else { return false }
+        return conversation.isWaitingExternalReply
+    }
     private var processing: Bool {
         workspace.connection == .connected && !conversation.hasStreamingReplies && approvals.isEmpty && livePlans.isEmpty
-            && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
+            && (conversation.isSending || externalWaiting || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
     }
     private var modelBanner: ModelBanner? {
         workspace.state.flatMap { ToolLabels.modelBanner(for: $0.resolvedModelStatus(forBotID: botID)) }
@@ -180,6 +185,12 @@ struct ChatView: View {
         chatShell(conv)
             .errorAlert($errorText)
             .sheet(isPresented: $showMemory) { MemoryEditorSheet(workspace: workspace, botID: botID) }
+            .sheet(isPresented: $showExternalDeviceSheet) {
+                ExternalBotDeviceSheet(workspace: workspace, botID: botID) { showExternalDeviceSheet = false }
+                    .presentationDetents([.height(220)])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(IOSToneRadius.xl)
+            }
             .sheet(item: $editingMemory) { memory in MemoryEditorSheet(workspace: workspace, botID: botID, existing: memory) }
             .sheet(item: $memoryDetail, onDismiss: {
                 if let pending = pendingEditMemory {
@@ -451,6 +462,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             if let notice = workspace.notice { NoticeBanner(text: notice) }
             if let banner = modelBanner { noModelBanner(banner) }
+            if let wakeNotice = bot?.externalWakeNotice { externalWakeBanner(wakeNotice) }
             if let notice = memoryNotice { memoryPill(notice) }
         }
     }
@@ -678,7 +690,7 @@ struct ChatView: View {
                         }
                     }
                     if processing {
-                        let phrase = tasks.first?.phrase ?? "正在发送…"
+                        let phrase = tasks.first?.phrase ?? (conversation.isSending ? "正在发送…" : "等待回复…")
                         NexBotThinkingRow(bot: bot, bots: workspace.bots, phrase: phrase.isEmpty ? "正在处理…" : phrase)
                             .padding(.top, 14)
                     }
@@ -896,7 +908,8 @@ struct ChatView: View {
                            onOpenJob: { jobSheet = JobSheetItem(id: $0) },
                            onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) },
                            onOpenSecretVault: { nav.openSecretsVault($0) },
-                           onInlineInputFocusChange: { inlineCardInputFocused = $0 })
+                           onInlineInputFocusChange: { inlineCardInputFocused = $0 },
+                           onAvatarTap: bot?.externalLinkedDeviceID != nil ? { showExternalDeviceSheet = true } : nil)
                 let decoratedRow = row
                     .overlay {
                         if message.id == focusedID {
@@ -1051,6 +1064,17 @@ struct ChatView: View {
                 ScrollView { SettingsModelView(workspace: workspace, form: modelForm).padding(14) }
                     .frame(maxHeight: 320)
             }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal, 12).padding(.vertical, 4)
+    }
+
+    private func externalWakeBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
+            Text(text).font(.footnote).foregroundStyle(Theme.foreground).lineLimit(2)
+            Spacer(minLength: 4)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

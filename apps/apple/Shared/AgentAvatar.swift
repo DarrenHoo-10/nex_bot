@@ -91,10 +91,13 @@ struct AgentAvatar: View {
                     Image("external-muse").resizable().scaledToFill()
                         .frame(width: size, height: size)
                         .clipShape(Circle())
+                        .overlay(Circle().strokeBorder(Theme.foreground.opacity(0.10), lineWidth: 1))
                 } else {
+                    let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
                     Image("external-grok").resizable().scaledToFill()
                         .frame(width: size, height: size)
-                        .clipShape(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+                        .clipShape(shape)
+                        .overlay(shape.strokeBorder(Theme.foreground.opacity(0.18), lineWidth: 1))
                 }
             case .custom(let id):
                 CustomAvatarBody(id: id, state: displayedState, size: size, workspace: workspace, animated: animated)
