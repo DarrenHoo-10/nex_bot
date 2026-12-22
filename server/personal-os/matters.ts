@@ -1,6 +1,7 @@
 import { stripLeadingMemoryContext, type CliItem } from '../../shared/cli-agents.ts';
 import { shanghaiDate, type TurnDigest } from '../../shared/cli-timeline.ts';
 import { looksSecret } from '../../shared/secrets.ts';
+import { promptSpeaker } from './cli-agents/sender-label.ts';
 import type { CliAgentHub } from './cli-agents/hub.ts';
 import { embedRequests, embedTexts, type EmbeddingSettings } from './embeddings.ts';
 import { isPermissionMemory } from './memory-scope.ts';
@@ -135,9 +136,11 @@ function exchange(items: CliItem[], turnId: string, detail = false) {
     }
   }
   const prompts = matches.flatMap(i => i.kind === 'user' && !i.queued ? [stripLeadingMemoryContext(i.text)] : []);
+  // Steering can mix real user messages and automated dispatches in one native turn.
+  const human = prompts.filter(p => promptSpeaker(p) === 'user');
   const answers = matches.flatMap(i => i.kind === 'assistant' && (!i.replyPhase || i.replyPhase === 'final') ? [i] : []);
   const reply = answers.findLast(i => i.replyPhase === 'final') ?? (prompts.length ? answers.at(-1) : undefined);
-  return { prompt: prompts.join('\n'), reply: reply?.text };
+  return { prompt: (human.length ? human : prompts).join('\n'), reply: reply?.text };
 }
 
 async function withDeadline<T>(request: Promise<T>, ms: number) {
@@ -178,10 +181,12 @@ export async function readMatterTurn(store: CoreStore, hub: MatterHub | undefine
       reply ||= pair.reply;
     } catch { /* digest is the final fallback */ }
   }
+  const digestOnly = !prompt;
   prompt ||= typeof digest.prompt === 'string' ? digest.prompt : '';
   reply ||= typeof digest.reply === 'string' ? digest.reply : '';
-  if (!prompt.trim() || looksSecret(prompt) || looksSecret(key) || looksSecret(turnId)) return;
-  return { ref: 'cli:' + key + ':' + turnId, at: Number(row.ended_at), prompt: prompt.slice(0, 3000), reply: looksSecret(reply) ? '' : reply.slice(0, 3000) };
+  if ((!prompt.trim() && !reply.trim()) || looksSecret(prompt) || looksSecret(key) || looksSecret(turnId)) return;
+  const speaker = promptSpeaker(prompt, digestOnly);
+  return { ref: 'cli:' + key + ':' + turnId, at: Number(row.ended_at), speaker, digestOnly, prompt: prompt.slice(0, 3000), reply: looksSecret(reply) ? '' : reply.slice(0, 3000) };
 }
 
 interface Candidate {
@@ -435,6 +440,7 @@ export class Matters {
       ? matterPages(this.store, key).filter(page => page.turns.some(t => t.ref === ref)) : [];
     this.record(key, 'source', ref, live.map(p => p.id), at);
     if (!turn || !live.length) throw new Error('来源轮次不可用');
-    return { ok: true, text: [REFERENCE, '用户：' + turn.prompt, '回复：' + turn.reply].join('\n'), data: { item: turn, projectKey: key } };
+    const sender = { user: '用户', bot: 'Bot', team: '协作', system: '系统' }[turn.speaker];
+    return { ok: true, text: [REFERENCE, sender + '：' + turn.prompt, '回复：' + turn.reply].join('\n'), data: { item: turn, projectKey: key } };
   }
 }

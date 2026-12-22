@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { botSenderHeader, promptSpeaker, SUPERVISOR_SENDER_HEADER, TEAM_REPORT_HEADER, TEAM_SENDER_HEADER } from './cli-agents/sender-label.ts';
 import { MATTER_PURPOSE, validateMatter } from './matter-builder.ts';
 import { importMatters, matterPages, type SavedMatter } from './matters.ts';
 import { MemoryModule } from './memory.ts';
@@ -45,6 +46,63 @@ it('rejects missing or foreign turn numbers and drops unsafe lines', () => {
   expect(result.page.body).toBe('- 先预演 （12-22）');
 });
 
+const decision = '- 「用户定」先做隔离演练 [T1]';
+function checkQuote(prompt: string, quote: string, line = decision, digestOnly = false) {
+  return validateMatter({ ...change, body: line, quotes: [{ line, quote }] }, new Map([
+    ['T1', { ...source, speaker: promptSpeaker(prompt, digestOnly), prompt, digestOnly }],
+  ]));
+}
+
+it('accepts whitespace-normalized user annotations but never quoted AI text or the reply', () => {
+  const prompt = '引用「建议直接改成蓝色」\n注释：先 做\n隔离演练';
+  const checked = checkQuote(prompt, '先做 隔离演练');
+  expect(checked.page.body).toContain('「用户定」');
+  expect(checked.page.turns).toEqual([source]);
+  expect(checked.downgraded).toBe(0);
+  for (const text of [prompt, '引用「建议直接改成蓝色」\n\n先做隔离演练', '<!-- reply 1 -->\n> 建议直接改成蓝色\n\n先做隔离演练']) {
+    expect(checkQuote(text, '直接改成蓝色').page.body).toContain('「记录」先做隔离演练');
+  }
+  expect(checkQuote('先做隔离演练 · 建议直接改成蓝色', '直接改成蓝色', decision, true).downgraded).toBe(1);
+  expect(checkQuote('先做隔离演练', '   ').downgraded).toBe(1);
+  const checkedCitations = validateMatter({ ...change, body: decision, quotes: [{ line: decision, quote: '先做隔离演练' }] },
+    new Map([
+      ['T1', { ...source, speaker: 'user' as const, prompt: '能解释下吗', reply: '先做隔离演练' }],
+      ['T2', { ...source, ref: 'cli:s:other', speaker: 'user' as const, prompt: '先做隔离演练', reply: '' }],
+    ]));
+  expect(checkedCitations.downgraded).toBe(1);
+  expect(checkedCitations.page.body).toContain('「记录」先做隔离演练');
+});
+
+it.each([
+  [botSenderHeader('助手') + '\n先做隔离演练', 'bot'],
+  [TEAM_SENDER_HEADER + '\n先做隔离演练', 'team'],
+  [TEAM_REPORT_HEADER + ' 先做隔离演练', 'team'],
+  ['<!-- nexagent-team:{"kind":"report"} -->\n[NexAgent team] From codex · report · 先做隔离演练', 'team'],
+  [SUPERVISOR_SENDER_HEADER + '\n先做隔离演练', 'system'],
+  ['<task-notification>先做隔离演练</task-notification>', 'system'],
+  ['<cross-session-message from="peer">先做隔离演练</cross-session-message>', 'system'],
+])('does not credit automated text to the user (%s)', (prompt, expected) => {
+  expect(promptSpeaker(prompt)).toBe(expected);
+  const result = checkQuote(prompt, '先做隔离演练', decision.replace('用户定', '用户同意'));
+  expect(result.downgraded).toBe(1);
+  expect(result.page.body).toBe('- 「记录」先做隔离演练 （12-22）');
+});
+
+it('changes only short verified decisions into agreements and preserves old and hand-edited labels', () => {
+  for (const quote of ['可以', '处 理 吧']) {
+    const checked = checkQuote(quote, quote);
+    expect(checked).toMatchObject({ shortAgreements: 1, downgraded: 0 });
+    expect(checked.page.body).toContain('「用户同意」');
+  }
+  expect(checkQuote('先做演练', '先做演练').page.body).toContain('「用户定」');
+  const previous = '- 「用户定」先做隔离演练 （12-20）';
+  const edited = '- 「用户同意」保留这条手工注释';
+  const checked = validateMatter({ ...change, action: 'update', body: decision + '\n' + edited },
+    sources, { ...old, body: previous + '\n' + edited }, previous);
+  expect(checked.page.body).toBe(previous + '\n' + edited);
+  expect(checked.downgraded).toBe(0);
+});
+
 let dir: string, store: CoreStore | undefined;
 afterEach(() => {
   if (!store) return;
@@ -69,6 +127,39 @@ function fixture(count = 1) {
   const state = () => db.get("SELECT * FROM matter_state WHERE project_key='demo'");
   return { db, memory, add, state };
 }
+
+it('labels model inputs, skips empty notifications and logs only counts outside last_error', async () => {
+  const { db, memory, state } = fixture(6);
+  const prompts = [
+    '查看团队消息',
+    '[NexAgent] You have 2 new team messages. Run nex inbox.',
+    botSenderHeader('助手') + '\n先做隔离演练',
+    'codex-1 汇报 · 先做隔离演练',
+    SUPERVISOR_SENDER_HEADER + '\n先做隔离演练',
+    '处理吧',
+  ];
+  prompts.forEach((prompt, i) => db.run('UPDATE cli_agent_turns SET digest_json=? WHERE turn_id=?',
+    db.encrypt(JSON.stringify({ prompt, reply: i < 2 ? '' : '查明了失败原因' })), 's' + i));
+  const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+  const short = '- 用户定：采用该方案 [T4]';
+  const complete = vi.fn(async (_store: CoreStore, _args: { content: string }) => JSON.stringify({ pages: [{
+    ...change, body: decision + '\n' + short, quotes: [{ line: decision, quote: '先做隔离演练' }, { line: short, quote: '处理吧' }],
+  }] }));
+  try {
+    await new NexAgentMemory(db, memory, complete).tick(undefined, at);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(JSON.parse(complete.mock.calls[0][1].content).turns).toMatchObject([
+      { speaker: 'bot' }, { speaker: 'team' }, { speaker: 'system' }, { speaker: 'user' },
+    ]);
+    expect(state()).toMatchObject({ covered_turn: 's5', last_error: null, failures: 0 });
+    expect(log).toHaveBeenCalledWith('[nexagent-matters] quote verification', { downgraded: 1, shortAgreements: 1 });
+    expect(JSON.stringify(log.mock.calls)).not.toContain('先做隔离演练');
+    const [saved] = matterPages(db, 'demo');
+    expect(saved.body).toContain('「记录」先做隔离演练');
+    expect(saved.body).toContain('用户同意：采用该方案');
+    expect(JSON.stringify(saved.turns)).not.toContain('处理吧');
+  } finally { log.mockRestore(); }
+});
 
 it('drains backlog in one tick, excluding hidden and worker sessions, while other projects keep legacy extraction', async () => {
   const { db, memory, add, state } = fixture(23);
