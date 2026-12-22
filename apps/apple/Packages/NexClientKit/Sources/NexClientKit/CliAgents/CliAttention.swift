@@ -102,6 +102,12 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         public let preview: String
     }
     public var workerCards: [WorkerCard] = []
+    public struct Team: Sendable, Hashable, Decodable {
+        public let total: Int
+        public let done: Int
+    }
+    /// Collaboration progress while the lead's workers are still going.
+    public var mobileTeam: Team?
     public var mobileSilent = false
     /// Last turn's error text, only kept when `phase == .error`.
     public var error: String?
@@ -129,7 +135,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, mobileTitle, mobileSubtitle, mobilePreview, workerCards, mobileSilent
+        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, mobileTitle, mobileSubtitle, mobilePreview, workerCards, mobileTeam, mobileSilent
     }
 
     public init(from decoder: Decoder) throws {
@@ -158,6 +164,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.mobilePreview = try? c.decodeIfPresent(String.self, forKey: .mobilePreview)
         self.mobileSilent = (try? c.decode(Bool.self, forKey: .mobileSilent)) ?? false
         self.workerCards = (try? c.decode([WorkerCard].self, forKey: .workerCards)) ?? []
+        self.mobileTeam = try? c.decodeIfPresent(Team.self, forKey: .mobileTeam)
         let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
         self.error = phase == .error ? rawError : nil
     }

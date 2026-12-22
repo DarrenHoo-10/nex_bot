@@ -546,8 +546,8 @@ describe("APNs", () => {
     expect(() => push.register(client.sessionId, { ...registration, appearance: null })).toThrow("推送设备参数无效");
     const other = login();
     const view: CliAttentionView = { key: "d:codex:lead", phase: "working", rank: 30, counted: false, since: 1,
-      mobilePreview: "3 个工人，2 个已完成" };
-    expect(activityState([{ ...view, mobilePreview: "private" }]).items[0].preview).toBe("");
+      mobileTeam: { total: 3, done: 2 } };
+    expect(activityState([{ ...view, mobilePreview: "private" }]).items[0]).toMatchObject({ preview: "", team: { total: 3, done: 2 } });
     push.observe({
       mobileRoots: () => new Set([view.key]), session: () => null, requests: () => [], onRequests: () => () => {},
     }, { snapshot: () => ({ sessions: [view], needsYou: 0, unread: 0 }), onChange: () => () => {} });
@@ -563,7 +563,7 @@ describe("APNs", () => {
     expect(states("ef".repeat(32))).toHaveLength(1);
     expect(states("ef".repeat(32))[0]).not.toHaveProperty("theme");
     expect(states(config.activityToken).map(s => s.theme)).toEqual(["dark", "light", undefined]);
-    expect(states(config.activityToken)[0].items[0].preview).toBe(view.mobilePreview);
+    expect(states(config.activityToken)[0].items[0].team).toEqual(view.mobileTeam);
   });
 
   it("supports standalone Bot Live Activity without cliEnabled while keeping old clients compatible", async () => {

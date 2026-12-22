@@ -496,7 +496,7 @@ describe("collaboration attention", () => {
     attention.onChange(s => { for (const v of s.sessions) if (v.phase === "done") results.push(v.mobilePreview!); });
     finish(1, "派发检查", "owner");
     vi.advanceTimersByTime(ATTENTION_GRACE_MS);
-    expect(view()).toMatchObject({ phase: "working", mobilePreview: "1 个工人，0 个已完成" });
+    expect(view()).toMatchObject({ phase: "working", mobileTeam: { total: 1, done: 0 } });
     finish(2, "继续等其他报告");
     vi.advanceTimersByTime(TEAM_PROGRESS_GRACE_MS);
     expect(view()?.phase).toBe("working");
@@ -602,7 +602,7 @@ describe("collaboration attention", () => {
     store.insert("cli_team_mail", { id: "mail", run_id: "run", seq: 1, sender: "worker:w", recipient: "lead",
       type: "report", subject: "报告", body: "ok", status: "pending", created_at: Date.now() });
     hub.notifyTeam({});
-    expect(view()?.mobilePreview).toBe("1 个工人，1 个已完成");
+    expect(view()?.mobileTeam).toEqual({ total: 1, done: 1 });
     store.run("UPDATE cli_team_mail SET hold_reason='pull'");
     hub.notifyTeam({});
     expect(view()?.phase).toBe("done");

@@ -135,7 +135,7 @@ function attentionEntryFingerprint(entry: CliAttentionSnapshot["sessions"][numbe
     entry.pendingResult === true,
     entry.mobilePendingResult === true,
     entry.error ?? "",
-    entry.mobileTitle, entry.mobileSubtitle, entry.mobilePreview, entry.workerCards, entry.mobileSilent,
+    entry.mobileTitle, entry.mobileSubtitle, entry.mobilePreview, entry.workerCards, entry.mobileTeam, entry.mobileSilent,
     entry.dispatch?.id ?? "",
   ]);
 }

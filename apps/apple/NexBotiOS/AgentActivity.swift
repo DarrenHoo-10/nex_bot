@@ -20,6 +20,7 @@ struct AgentActivityObserver: View {
         let since: Int
         let source: String
         let botId: String?
+        var team: NexActivityAttributes.Item.Team?
     }
 
     private struct Input: Equatable {
@@ -64,11 +65,11 @@ struct AgentActivityObserver: View {
                         phase: item.phase.rawValue,
                         rank: item.rank,
                         title: CliNotify.mobileTitle(item.mobileTitle),
-                        // Core sets a working preview only for collaboration progress.
-                        preview: item.mobilePreview ?? "",
+                        preview: item.phase == .working ? "" : (item.mobilePreview ?? ""),
                         since: item.since,
                         source: "agent",
-                        botId: nil
+                        botId: nil,
+                        team: item.mobileTeam.map { .init(total: $0.total, done: $0.done) }
                     ))
                 }
             }
@@ -101,7 +102,8 @@ struct AgentActivityObserver: View {
                             preview: item.preview,
                             since: item.since,
                             source: item.source,
-                            botId: item.botId
+                            botId: item.botId,
+                            team: item.team
                         ))
                     }
                     if summary.key.isEmpty {

@@ -942,9 +942,8 @@ export class CliAttention {
           if (team?.cards.length) view.workerCards = team.cards;
           // A pre-restart result may only surface after the worker timeout or read grace.
           if (view.since < this.startedAt && ["done", "error", "asked"].includes(view.phase)) view.mobileSilent = true;
-          const detail = view.phase === "working" && team?.active && team.workers
-            ? `${team.workers} 个工人，${team.completed} 个已完成`
-            : view.phase === "error" ? clean(view.error ?? "")
+          if (view.phase === "working" && team?.active && team.workers) view.mobileTeam = { total: team.workers, done: team.completed };
+          const detail = view.phase === "error" ? clean(view.error ?? "")
             : view.phase === "needs_you" ? team?.cards[0]?.preview ?? cards?.get(view.key)?.[0]?.mobilePreview
             : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;
           if (detail) view.mobilePreview = detail;

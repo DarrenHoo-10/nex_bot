@@ -51,7 +51,7 @@
 
 每条会话的字段：
 - 必有：`key`、`phase`、`rank`、`counted`、`since`。
-- 可选字段 `workerCards` 包含交给用户处理的卡片 ID 和安全摘要（`id`、`preview`）。`mobilePreview` 在协作进行中只含工人总数和完成数。`mobileSilent` 为真表示恢复的旧结果只展示，不发通知。
+- 可选字段 `workerCards` 包含交给用户处理的卡片 ID 和安全摘要（`id`、`preview`）。`mobileTeam` 只在协作进行中出现，含工人总数 `total` 和完成数 `done`。`mobileSilent` 为真表示恢复的旧结果只展示，不发通知。
 - 可选：`dispatch`，含 `id`、`botId`、`title`、`status`、`reworkCount`、`question`、`doneWhen`。
 - 可选：`error`，只在 error 阶段出现。
 

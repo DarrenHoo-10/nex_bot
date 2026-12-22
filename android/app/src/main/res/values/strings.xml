@@ -41,5 +41,6 @@
 
     <string name="notification_action">等你处理</string>
     <string name="notification_quiet">完成与回复</string>
+    <string name="notification_self">我</string>
     <string name="notification_cli_default_title">Agent 会话</string>
 </resources>

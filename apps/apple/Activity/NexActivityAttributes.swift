@@ -13,9 +13,15 @@ struct NexActivityAttributes: ActivityAttributes, Sendable {
         let since: Int
         var source: String?
         var botId: String?
+        var team: Team?
+
+        /// Workers of a collaboration. Counts only, never names.
+        struct Team: Codable, Hashable, Sendable {
+            let total, done: Int
+        }
 
         init(key: String, phase: String, title: String, preview: String, since: Int,
-             source: String? = nil, botId: String? = nil) {
+             source: String? = nil, botId: String? = nil, team: Team? = nil) {
             self.key = key
             self.phase = phase
             self.title = title
@@ -23,6 +29,7 @@ struct NexActivityAttributes: ActivityAttributes, Sendable {
             self.since = since
             self.source = source
             self.botId = botId
+            self.team = team
         }
     }
 

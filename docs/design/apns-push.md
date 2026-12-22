@@ -56,7 +56,7 @@ Widget 扩展统一为 NexBot 品牌，仅打包原版蓝色毛毡形象（`blue
 
 同一张实时活动同时聚合 Agent 主会话与 Core 生成的脱敏 Bot 条目（`/api/state` 可选字段 `activityItems` 与服务端 `LiveActivities` 共用同一份投影）：覆盖 Bot 待确认审批、进行中或受阻的后台任务、以及未读且近期内的 `job-report` / `routine-report`；同一后台任务与其审批或汇报去重计数，已读或过期历史内容不上岛，普通聊天 `answer` 不上岛。按行点击准确跳转对应 Bot 或 Agent 主会话（URL 区分 `kind=bot&botId=` 与 `kind=cli&key=`，兼容旧版 `key=`），冷启动时暂存并核对登录会话 SHA-256 摘要防串号。
 
-协作进度只显示主会话一行，`working` 的 `preview` 只含「3 个工人，2 个已完成」这类数字进度，其他进行中条目不带摘要。工人卡片需要用户处理时，主会话显示 `needs_you`。迁移 122 在 `apns_devices` 中保存每台设备的 `appearance`。Core 在生成共享内容后为指定浅色或深色的设备加入 `content-state.theme`（`light` 或 `dark`），跟随系统时省略。主题参与设备的内容指纹，单独切换主题也会更新实时活动。
+协作进度只显示主会话一行，条目的 `team` 只含工人总数 `total` 和已完成数 `done`，进行中条目不带摘要。工人卡片需要用户处理时，主会话显示 `needs_you`。迁移 122 在 `apns_devices` 中保存每台设备的 `appearance`。Core 在生成共享内容后为指定浅色或深色的设备加入 `content-state.theme`（`light` 或 `dark`），跟随系统时省略。主题参与设备的内容指纹，单独切换主题也会更新实时活动。
 
 迁移 112 新增实时活动令牌密文及散列，迁移 113 新增 `activity_bot_enabled`，迁移 118 新增 `activity_cli_enabled` 以区分新旧客户端与独立开关（旧客户端不接收 Bot 条目且仍随 `cli_enabled` 生效），和普通设备令牌的失效处理相互独立。后台通过 [ActivityKit APNs](https://developer.apple.com/documentation/activitykit/starting-and-updating-live-activities-with-activitykit-push-notifications) 按设备偏好分别投影并更新已有卡片，发送汇总数量和最多两条会话的安全摘要并限制在 APNs 4KB 上限内，合并 1.5 秒内变化。无进行中或待处理项时，如有未读完成汇报先保留约 180 秒便于查看再收起，清空或进入 20 秒已读宽限期时先以「暂无活跃任务」平和过渡约 60 秒后结束；30 分钟未更新时毛毡角色闭眼休眠并仅显示「等待同步…」，隐藏过时计数与任务行。同一活动的更新串行发送，结束前复查当前内容和宽限期。完成汇报与 Agent 最终答复已独立发送锁屏可见通知，不再依赖实时活动失败回退，避免重复推送。无 APNs 配置时只能在客户端仍有执行时间且连接可用时刷新。
 

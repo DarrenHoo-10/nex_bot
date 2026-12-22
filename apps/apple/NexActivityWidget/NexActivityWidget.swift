@@ -13,21 +13,24 @@ private enum FacePalette {
     static let eyeShadow = Color(red: 0.05, green: 0.12, blue: 0.38).opacity(0.46)
 }
 
-/// Lock Screen colors follow the app's own appearance setting. The Dynamic Island is always drawn
-/// on black by the system, so it only ever uses `dark`.
+/// The Lock Screen card follows the app's own appearance setting. The Dynamic Island is always drawn on
+/// black by the system, so it only ever uses `dark`.
 private struct ActivityPalette {
-    let background, text, secondary, hairline: Color
+    let background, text: Color
     let error, waiting, working, unread: Color
+    /// Strength of the status glow behind the plush.
+    let glow: Double
 
     static let dark = ActivityPalette(
-        background: rgb(0x191918), text: rgb(0xF0F0EC), secondary: rgb(0xA8A69E), hairline: .white.opacity(0.12),
-        error: rgb(0xFF7A70), waiting: rgb(0xFFB830), working: rgb(0x34D399), unread: rgb(0x8FB6FF)
+        background: rgb(0x17181C), text: .white,
+        error: rgb(0xFF8A7C), waiting: rgb(0xFFC42E), working: rgb(0x6E95FF), unread: rgb(0x5FE0AC), glow: 0.38
     )
-    // Status colors are deepened so 12 pt text keeps at least 4.5:1 on white.
     static let light = ActivityPalette(
-        background: .white, text: rgb(0x1A1A17), secondary: rgb(0x6B6A63), hairline: .black.opacity(0.10),
-        error: rgb(0xC4372F), waiting: rgb(0x9A5600), working: rgb(0x0B7A55), unread: rgb(0x2859DC)
+        background: .white, text: rgb(0x15171C),
+        error: rgb(0xFF9A8E), waiting: rgb(0xFFC02E), working: rgb(0x86A8FF), unread: rgb(0x63DBA8), glow: 0.62
     )
+
+    var secondary: Color { text.opacity(0.68) }
 
     private static func rgb(_ hex: UInt32) -> Color {
         Color(red: Double(hex >> 16 & 0xFF) / 255, green: Double(hex >> 8 & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
@@ -35,11 +38,12 @@ private struct ActivityPalette {
 }
 
 private enum ActivityMetrics {
-    static let compactFace: CGFloat = 22
-    static let islandFace: CGFloat = 30
-    static let cardFace: CGFloat = 36
-    static let cardGap: CGFloat = 12
-    static let timerMaxWidth: CGFloat = 58
+    static let compactFace: CGFloat = 25
+    static let cardFace: CGFloat = 140
+    static let islandFace: CGFloat = 128
+    /// Room kept free for the plush leaning in from the corner.
+    static let faceInset: CGFloat = 114
+    static let worker: CGFloat = 30
 }
 
 // MARK: - Bundled NexBot blue plush felt artwork
@@ -283,6 +287,62 @@ private struct PlushActivityFace: View {
     }
 }
 
+// MARK: - Collaboration crew
+
+/// One small plush per worker. A finished worker smiles.
+private struct WorkerFace: View {
+    struct Look { let file: String; let x, y, width: CGFloat; let tilt: Double }
+
+    /// Same eye placement as `CompanionLook` on Android and the plush avatars on the web.
+    static let looks = [
+        Look(file: "green", x: 0.4553, y: 0.5027, width: 0.421, tilt: 8.6),
+        Look(file: "apricot", x: 0.53, y: 0.55, width: 0.41, tilt: -5.7),
+        Look(file: "iris", x: 0.46, y: 0.56, width: 0.41, tilt: 4.9),
+        Look(file: "petal", x: 0.52, y: 0.62, width: 0.38, tilt: 6.6),
+        Look(file: "slate", x: 0.54, y: 0.56, width: 0.41, tilt: -2),
+    ]
+
+    let look: Look
+    let done: Bool
+    let size: CGFloat
+
+    var body: some View {
+        let eyes = size * look.width
+        ZStack {
+            if let coat = PlushActivityArtwork.image(look.file, maxPoints: size) {
+                Image(decorative: coat, scale: 3).resizable().scaledToFit()
+            }
+            Group {
+                if done {
+                    CurvedEyesShape(happy: true)
+                        .stroke(FacePalette.eyeWhite, style: StrokeStyle(lineWidth: max(1.5, eyes * 0.16), lineCap: .round))
+                        .frame(width: eyes, height: eyes * 0.6)
+                } else if let open = PlushActivityArtwork.image("blue-eyes", maxPoints: eyes) {
+                    Image(decorative: open, scale: 3).resizable().scaledToFit().frame(width: eyes)
+                }
+            }
+            .rotationEffect(.degrees(look.tilt))
+            .position(x: size * look.x, y: size * look.y)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct Crew: View {
+    let team: NexActivityAttributes.Item.Team
+
+    var body: some View {
+        // Core allows at most five workers in one collaboration.
+        let shown = min(team.total, WorkerFace.looks.count)
+        HStack(spacing: 5) {
+            ForEach(0..<shown, id: \.self) { index in
+                WorkerFace(look: WorkerFace.looks[index], done: index < team.done, size: ActivityMetrics.worker)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 // MARK: - State projections
 
 /// What one session or job needs from the user, in the order Core ranks them.
@@ -301,14 +361,14 @@ private enum Stage {
     }
 
     /// An unread result is not necessarily a success, so it is never called "done".
-    var label: String {
+    var headline: String {
         switch self {
-        case .error: "出错"
+        case .error: "出错了"
         case .needsYou: "等你处理"
         case .decide: "等你决定"
         case .asked: "等你回答"
-        case .working: "进行中"
-        case .unread: "有新回复"
+        case .working: "正在进行"
+        case .unread: "有结果了"
         }
     }
 
@@ -319,6 +379,15 @@ private enum Stage {
         case .asked: "questionmark.bubble.fill"
         case .working: "arrow.triangle.2.circlepath"
         case .unread: "text.bubble.fill"
+        }
+    }
+
+    var mood: PlushActivityFace.Mood {
+        switch self {
+        case .error: .error
+        case .needsYou, .decide, .asked: .waiting
+        case .working: .working
+        case .unread: .result
         }
     }
 
@@ -333,11 +402,9 @@ private enum Stage {
 }
 
 private extension Status {
-    var visibleItems: [NexActivityAttributes.Item] {
-        Array((items ?? []).prefix(2))
-    }
+    var first: NexActivityAttributes.Item? { items?.first }
 
-    /// The one stage the compact island and the plush face speak for.
+    /// The one stage the island and the plush face speak for.
     var stage: Stage? {
         if waiting > 0 {
             let top = Stage(phase)
@@ -353,24 +420,15 @@ private extension Status {
         return working > 0 ? working : unread
     }
 
-    var hiddenCount: Int {
-        max(0, waiting + working + unread - visibleItems.count)
-    }
+    var otherCount: Int { max(0, waiting + working + unread - 1) }
 
-    var stageAccessibilityText: String {
+    var accessibilityText: String {
         guard let stage else { return "暂无任务" }
-        return stageCount > 1 ? "\(stage.label) \(stageCount) 项" : stage.label
+        return stageCount > 1 ? "\(stage.headline)，\(stageCount) 项" : stage.headline
     }
 
     func mood(stale: Bool) -> PlushActivityFace.Mood {
-        if stale { return .stale }
-        return switch stage {
-        case .error: .error
-        case .needsYou, .decide, .asked: .waiting
-        case .working: .working
-        case .unread: .result
-        case nil: .idle
-        }
+        stale ? .stale : stage?.mood ?? .idle
     }
 
     private static func activityURL(scope: String, kind: String, target: String) -> URL? {
@@ -386,37 +444,30 @@ private extension Status {
         return url.url
     }
 
-    func link(scope: String, item: NexActivityAttributes.Item) -> URL? {
-        if item.source == "bot", let botId = item.botId, !botId.isEmpty {
+    func link(scope: String) -> URL? {
+        let isBot = (first?.source ?? source) == "bot"
+        if isBot, let botId = first?.botId ?? botId, !botId.isEmpty {
             return Self.activityURL(scope: scope, kind: "bot", target: botId)
         }
-        return Self.activityURL(scope: scope, kind: "cli", target: item.key)
-    }
-
-    func cardLink(scope: String) -> URL? {
-        if let first = visibleItems.first {
-            return link(scope: scope, item: first)
-        }
-        if source == "bot", let botId, !botId.isEmpty {
-            return Self.activityURL(scope: scope, kind: "bot", target: botId)
-        }
-        return Self.activityURL(scope: scope, kind: "cli", target: key)
+        return Self.activityURL(scope: scope, kind: "cli", target: first?.key ?? key)
     }
 }
 
 private extension NexActivityAttributes.Item {
     var stage: Stage { Stage(phase) }
 
-    /// Core only sends a working preview for collaboration progress, for example 「3 个工人，2 个已完成」.
-    var progress: String? {
-        phase == "working" && !preview.isEmpty ? preview : nil
+    var headline: String {
+        guard stage == .working, let team, team.total > 0 else { return stage.headline }
+        let left = team.total - team.done
+        if team.done <= 0 { return "\(team.total) 个工人在干活" }
+        return left > 0 ? "干完 \(team.done) 个，还剩 \(left) 个" : "工人都干完了"
     }
 
-    /// The sentence under the title. It says what to do next and never repeats the status.
+    /// The sentence under the headline. It says what happened and never repeats the status.
     var detail: String? {
-        guard phase != "working" else { return nil }
-        // Core prefixes failures with 「出错：」 for plain notifications, which have no status line.
-        let text = phase == "error" && preview.hasPrefix("出错：") ? String(preview.dropFirst(3)) : preview
+        guard stage != .working else { return nil }
+        // Core prefixes failures with 「出错：」 for plain notifications, which have no headline.
+        let text = stage == .error && preview.hasPrefix("出错：") ? String(preview.dropFirst(3)) : preview
         return text.isEmpty ? nil : text
     }
 }
@@ -449,29 +500,11 @@ private struct IslandWidth<Content: View>: View {
     #endif
 }
 
-private struct StageLabel: View {
-    let stage: Stage
-    let palette: ActivityPalette
-    var size: CGFloat = 13
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: stage.symbol)
-                .font(.system(size: size - 2, weight: .semibold))
-            Text(stage.label)
-                .font(.system(size: size, weight: .semibold))
-        }
-        .foregroundStyle(stage.color(palette))
-        .lineLimit(1)
-        .fixedSize()
-        .accessibilityElement(children: .combine)
-    }
-}
-
 private struct ElapsedTime: View {
     let since: Int
-    let palette: ActivityPalette
-    var size: CGFloat = 13
+    let size: CGFloat
+    let maxWidth: CGFloat
+    var alignment: TextAlignment = .leading
 
     var body: some View {
         if since > 0 {
@@ -479,84 +512,79 @@ private struct ElapsedTime: View {
             Text(timerInterval: start...Date.distantFuture, countsDown: false, showsHours: true)
                 .font(.system(size: size, weight: .medium, design: .rounded))
                 .monospacedDigit()
-                .foregroundStyle(palette.secondary)
-                .multilineTextAlignment(.trailing)
+                .multilineTextAlignment(alignment)
                 .lineLimit(1)
-                .frame(maxWidth: ActivityMetrics.timerMaxWidth, alignment: .trailing)
+                .frame(maxWidth: maxWidth, alignment: alignment == .leading ? .leading : .trailing)
         }
     }
 }
 
-private struct ItemTitle: View {
+/// Session name, one large headline, then either the crew or a sentence.
+private struct Story: View {
     let item: NexActivityAttributes.Item
+    let others: Int
     let palette: ActivityPalette
+    /// The island has no glow, so the headline carries the status color there.
+    let tinted: Bool
 
     var body: some View {
-        Text(verbatim: item.title)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(palette.text)
-            .lineLimit(1)
-            .privacySensitive()
-    }
-}
-
-private struct ItemDetail: View {
-    let text: String
-    let palette: ActivityPalette
-    let lines: Int
-
-    var body: some View {
-        Text(verbatim: text)
-            .font(.system(size: 13.5))
-            .foregroundStyle(palette.text.opacity(0.86))
-            .lineLimit(lines)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .privacySensitive()
-    }
-}
-
-/// Everything after the first item stays on one quiet line.
-private struct NextItemRow: View {
-    let item: NexActivityAttributes.Item
-    let hidden: Int
-    let palette: ActivityPalette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(verbatim: item.title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(verbatim: item.title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .lineLimit(1)
+                    .privacySensitive()
+                if item.stage == .working {
+                    ElapsedTime(since: item.since, size: 13.5, maxWidth: 58)
+                        .layoutPriority(1)
+                }
+                if others > 0 {
+                    Text("+\(others)")
+                        .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                        .fixedSize()
+                        .accessibilityLabel("另有 \(others) 项")
+                }
+            }
+            .foregroundStyle(palette.secondary)
+            Text(item.headline)
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(tinted && item.stage != .working ? item.stage.color(palette) : palette.text)
                 .lineLimit(1)
-                .privacySensitive()
-            Spacer(minLength: 4)
-            StageLabel(stage: item.stage, palette: palette, size: 12)
-            if hidden > 0 {
-                Text("+\(hidden)")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.secondary)
-                    .fixedSize()
-                    .accessibilityLabel("还有 \(hidden) 项")
+                .minimumScaleFactor(0.8)
+                .padding(.top, 2)
+            if item.stage == .working, let team = item.team, team.total > 0 {
+                Crew(team: team)
+                    .padding(.top, 9)
+            } else if let detail = item.detail {
+                Text(verbatim: detail)
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.text.opacity(0.84))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+                    .privacySensitive()
             }
         }
-        .padding(.top, 8)
-        .overlay(alignment: .top) {
-            Rectangle().fill(palette.hairline).frame(height: 0.5)
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-private struct Linked<Content: View>: View {
-    let url: URL?
-    @ViewBuilder var content: Content
+private struct Notice: View {
+    let title: String
+    let palette: ActivityPalette
 
     var body: some View {
-        if let url {
-            Link(destination: url) { content }
-        } else {
-            content
+        VStack(alignment: .leading, spacing: 2) {
+            Text("NexBot")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(palette.secondary)
+            Text(title)
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(palette.text)
+                .lineLimit(1)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -582,128 +610,113 @@ private struct NexLockScreenView: View {
 
     var body: some View {
         let palette: ActivityPalette = scheme == .dark ? .dark : .light
-        let items = state.visibleItems
-        HStack(alignment: .top, spacing: ActivityMetrics.cardGap) {
-            PlushActivityFace(size: ActivityMetrics.cardFace, mood: state.mood(stale: stale))
-            VStack(alignment: .leading, spacing: 8) {
-                if stale {
-                    summary("NexBot", detail: "等待同步…", palette: palette)
-                } else if let first = items.first {
-                    Linked(url: state.link(scope: scope, item: first)) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            lead(first, palette: palette)
-                            if let detail = first.detail {
-                                ItemDetail(text: detail, palette: palette, lines: items.count > 1 ? 1 : 2)
-                            }
-                        }
-                    }
-                    if items.count > 1 {
-                        Linked(url: state.link(scope: scope, item: items[1])) {
-                            NextItemRow(item: items[1], hidden: state.hiddenCount, palette: palette)
-                        }
-                    }
-                } else {
-                    summary("NexBot", detail: state.stageAccessibilityText, palette: palette)
-                }
+        let mood = state.mood(stale: stale)
+        Group {
+            if stale {
+                Notice(title: "等待同步", palette: palette)
+            } else if let first = state.first {
+                Story(item: first, others: state.otherCount, palette: palette, tinted: false)
+            } else {
+                Notice(title: state.accessibilityText, palette: palette)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.leading, 18)
+        .padding(.trailing, ActivityMetrics.faceInset + 18)
+        .padding(.vertical, 18)
+        .frame(minHeight: 112)
+        .background(alignment: .bottomTrailing) {
+            PlushActivityFace(size: ActivityMetrics.cardFace, mood: mood)
+                // The working face looks down, so it sits a little higher to keep the eyes in view.
+                .offset(x: 12, y: mood == .working ? 24 : 35)
+        }
+        .background {
+            if !stale, !isLuminanceReduced, let stage = state.stage {
+                let glow = stage.color(palette)
+                RadialGradient(colors: [glow.opacity(palette.glow), glow.opacity(palette.glow / 4), .clear],
+                               center: UnitPoint(x: 0.86, y: 0.95), startRadius: 0, endRadius: 300)
+            }
+        }
+        .clipped()
         .dynamicTypeSize(...DynamicTypeSize.large)
         .environment(\.colorScheme, scheme)
         .activityBackgroundTint(palette.background)
-        .activitySystemActionForegroundColor(palette.unread)
-        .widgetURL(stale ? nil : state.cardLink(scope: scope))
-    }
-
-    private func lead(_ item: NexActivityAttributes.Item, palette: ActivityPalette) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ItemTitle(item: item, palette: palette)
-            HStack(spacing: 6) {
-                StageLabel(stage: item.stage, palette: palette)
-                if let progress = item.progress {
-                    Text(verbatim: progress)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if item.stage == .working {
-                    ElapsedTime(since: item.since, palette: palette)
-                }
-            }
-        }
-    }
-
-    private func summary(_ title: String, detail: String, palette: ActivityPalette) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(palette.text)
-            Text(detail)
-                .font(.system(size: 13))
-                .foregroundStyle(palette.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .activitySystemActionForegroundColor(palette.text)
+        .widgetURL(stale ? nil : state.link(scope: scope))
     }
 }
 
 // MARK: - Dynamic Island
 
-/// Icon first, with a number only when there is more than one.
+/// Symbols and digits only. The collapsed island is too narrow for words.
 private struct IslandStage: View {
     let state: Status
     let stale: Bool
 
     var body: some View {
-        if stale {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(ActivityPalette.dark.secondary)
-                .accessibilityLabel("等待同步")
-        } else if let stage = state.stage {
-            HStack(spacing: 3) {
-                Image(systemName: stage.symbol)
-                    .font(.system(size: 12, weight: .bold))
-                if state.stageCount > 1 {
-                    Text(state.stageCount > 99 ? "99+" : String(state.stageCount))
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            }
-            .foregroundStyle(stage.color(.dark))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(state.stageAccessibilityText)
-        }
-    }
-}
-
-private struct IslandDetails: View {
-    let state: Status
-    let scope: String
-
-    var body: some View {
-        let items = state.visibleItems
-        VStack(alignment: .leading, spacing: 8) {
-            if let first = items.first {
-                Linked(url: state.link(scope: scope, item: first)) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ItemTitle(item: first, palette: .dark)
-                        if let line = first.detail ?? first.progress {
-                            ItemDetail(text: line, palette: .dark, lines: items.count > 1 ? 1 : 2)
+        Group {
+            if stale {
+                symbol("wifi.exclamationmark")
+                    .foregroundStyle(ActivityPalette.dark.secondary)
+            } else if let stage = state.stage {
+                Group {
+                    if stage == .working, state.stageCount == 1, let first = state.first {
+                        if let team = first.team, team.total > 0 {
+                            digits("\(min(team.done, team.total))/\(team.total)")
+                        } else {
+                            ElapsedTime(since: first.since, size: 14, maxWidth: 46, alignment: .trailing)
+                                .minimumScaleFactor(0.7)
+                        }
+                    } else {
+                        HStack(spacing: 3) {
+                            symbol(stage.symbol)
+                            if state.stageCount > 1 { digits(state.stageCount > 99 ? "99+" : String(state.stageCount)) }
                         }
                     }
                 }
-            }
-            if items.count > 1 {
-                Linked(url: state.link(scope: scope, item: items[1])) {
-                    NextItemRow(item: items[1], hidden: state.hiddenCount, palette: .dark)
-                }
+                .foregroundStyle(stage.color(.dark))
             }
         }
-        .padding(.horizontal, 6)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(stale ? "等待同步" : state.accessibilityText)
+    }
+
+    private func symbol(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 15, weight: .bold))
+    }
+
+    private func digits(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 15, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+private struct IslandExpanded: View {
+    let state: Status
+    let stale: Bool
+
+    var body: some View {
+        let mood = state.mood(stale: stale)
+        Group {
+            if stale {
+                Notice(title: "等待同步", palette: .dark)
+            } else if let first = state.first {
+                Story(item: first, others: state.otherCount, palette: .dark, tinted: true)
+            } else {
+                Notice(title: state.accessibilityText, palette: .dark)
+            }
+        }
+        .padding(.leading, 26)
+        .padding(.trailing, ActivityMetrics.faceInset + 18)
+        .padding(.top, 2)
+        .padding(.bottom, 20)
+        .frame(minHeight: 96)
+        .background(alignment: .bottomTrailing) {
+            PlushActivityFace(size: ActivityMetrics.islandFace, mood: mood, islandUpdate: state.islandUpdate)
+                .offset(x: 4, y: mood == .working ? 20 : 28)
+        }
     }
 }
 
@@ -718,33 +731,8 @@ struct NexActivityWidget: Widget {
             let state = context.state
             let stale = context.isStale
             return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) {
-                    PlushActivityFace(size: ActivityMetrics.islandFace, mood: state.mood(stale: stale),
-                                      islandUpdate: state.islandUpdate)
-                        .padding(.leading, 4)
-                }
-                DynamicIslandExpandedRegion(.trailing, priority: 1) {
-                    Group {
-                        if stale {
-                            Text("等待同步")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(ActivityPalette.dark.secondary)
-                        } else if let first = state.visibleItems.first {
-                            VStack(alignment: .trailing, spacing: 1) {
-                                StageLabel(stage: first.stage, palette: .dark)
-                                if first.stage == .working {
-                                    ElapsedTime(since: first.since, palette: .dark, size: 12)
-                                }
-                            }
-                        } else {
-                            IslandStage(state: state, stale: false)
-                        }
-                    }
-                    .frame(minHeight: ActivityMetrics.islandFace)
-                    .padding(.trailing, 4)
-                }
                 DynamicIslandExpandedRegion(.bottom) {
-                    if !stale { IslandDetails(state: state, scope: context.attributes.scope) }
+                    IslandExpanded(state: state, stale: stale)
                 }
             } compactLeading: {
                 IslandWidth { limited in
@@ -753,24 +741,24 @@ struct NexActivityWidget: Widget {
                     } else {
                         PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale),
                                           islandUpdate: state.islandUpdate)
-                            .padding(.leading, 2)
                     }
                 }
             } compactTrailing: {
                 IslandWidth { limited in
                     if !limited {
                         IslandStage(state: state, stale: stale)
-                            .padding(.trailing, 2)
                     }
                 }
             } minimal: {
-                if stale || state.stage == nil {
+                if stale || state.stage == nil || state.stage == .working {
                     PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale))
                 } else {
                     IslandStage(state: state, stale: false)
                 }
             }
-            .widgetURL(stale ? nil : state.cardLink(scope: context.attributes.scope))
+            // The plush leans in from the island's own edge.
+            .contentMargins(.all, 0, for: .expanded)
+            .widgetURL(stale ? nil : state.link(scope: context.attributes.scope))
             .keylineTint(stale ? Color.white.opacity(0.28) : state.stage?.color(.dark) ?? Color.white.opacity(0.32))
         }
     }

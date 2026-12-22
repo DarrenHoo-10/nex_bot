@@ -17,6 +17,7 @@ export type LiveActivityItem = {
   since: number;
   source: ActivitySource;
   botId?: string;
+  team?: { total: number; done: number };
 };
 
 export type ActivityRow = {
@@ -27,6 +28,7 @@ export type ActivityRow = {
   since: number;
   source?: ActivitySource;
   botId?: string;
+  team?: { total: number; done: number };
 };
 
 export type ActivityState = {
@@ -275,6 +277,7 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
       preview: v.mobilePreview || "",
       since: v.since,
       source: "agent",
+      team: v.mobileTeam,
     });
   }
   for (const b of botItems) {
@@ -295,9 +298,10 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
     key: v.key,
     since: v.since,
     title: v.title,
-    preview: v.phase !== "working" || (v.source === "agent" && /^\d+ 个工人，\d+ 个已完成$/.test(v.preview)) ? v.preview : "",
+    preview: v.phase === "working" ? "" : v.preview,
     source: v.source,
     ...(v.botId ? { botId: v.botId } : {}),
+    ...(v.team ? { team: v.team } : {}),
   }));
   const top = candidates[0];
   return {

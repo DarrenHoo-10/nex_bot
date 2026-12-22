@@ -20,7 +20,11 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.nexorai.nexbot.MainActivity
 import com.nexorai.nexbot.R
 import com.nexorai.nexbot.ui.CompanionLook
@@ -170,6 +174,11 @@ class NotificationNotifier(private val context: Context) : Notifier {
             manager.cancel(BOT_NOTIFICATION_ID)
             manager.cancel(CLI_NOTIFICATION_ID)
         }
+        // Shortcuts carry conversation titles and must not outlive the account.
+        runCatching {
+            messageShortcuts().map { it.id }.takeIf { it.isNotEmpty() }
+                ?.let { ShortcutManagerCompat.removeLongLivedShortcuts(context, it) }
+        }
     }
 
     private fun enabled(channel: String) =
@@ -250,7 +259,6 @@ class NotificationNotifier(private val context: Context) : Notifier {
         val builder = base()
             .setContentTitle(subject)
             .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setGroup(group)
             .setSilent(!status.action || repeat)
             .setOnlyAlertOnce(repeat)
@@ -259,7 +267,18 @@ class NotificationNotifier(private val context: Context) : Notifier {
             .setAutoCancel(true)
             .setDeleteIntent(delete)
             .setContentIntent(pending)
-        look?.let(::plushAvatar)?.let { builder.setLargeIcon(it) }
+        val avatar = look?.let(::plushAvatar)
+        val shortcut = avatar?.let { conversation(tag, subject, it, buildNotificationIntent(context, kind, targetId, accountDigest)) }
+        if (shortcut != null) {
+            // Android puts a conversation's picture on the left without any backdrop, so only the plush shows.
+            val sender = Person.Builder().setName(subject).setKey(shortcut.id).setIcon(IconCompat.createWithBitmap(avatar)).build()
+            builder.setShortcutInfo(shortcut).setStyle(
+                NotificationCompat.MessagingStyle(Person.Builder().setName(context.getString(R.string.notification_self)).build())
+                    .addMessage(body, timestamp, sender),
+            )
+        } else {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(body)).setLargeIcon(avatar)
+        }
         runCatching {
             manager.notify(tag, id, builder.build())
             if (status.action && !repeat) lastSound[key] = now
@@ -282,6 +301,30 @@ class NotificationNotifier(private val context: Context) : Notifier {
             }
         }
     }
+
+    /**
+     * Publishes the long-lived shortcut a conversation notification needs. Null before Android 13, where it
+     * could not be kept out of the launcher's long-press menu, or when the system declines it.
+     */
+    private fun conversation(tag: String, title: String, avatar: Bitmap, open: Intent): ShortcutInfoCompat? = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@runCatching null
+        val shortcut = ShortcutInfoCompat.Builder(context, tag)
+            .setShortLabel(title)
+            .setLongLived(true)
+            .setExcludedFromSurfaces(ShortcutInfoCompat.SURFACE_LAUNCHER)
+            .setIcon(IconCompat.createWithBitmap(avatar))
+            .setIntent(open.setAction(Intent.ACTION_VIEW))
+            .build()
+        // Background publishing is rate limited, so an unchanged conversation is not published again.
+        val known = messageShortcuts().firstOrNull { it.id == tag }
+        if (known?.shortLabel?.toString() != title) ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+        shortcut.takeIf { messageShortcuts().any { it.id == tag } }
+    }.getOrNull()
+
+    private fun messageShortcuts() = ShortcutManagerCompat.getShortcuts(
+        context,
+        ShortcutManagerCompat.FLAG_MATCH_DYNAMIC or ShortcutManagerCompat.FLAG_MATCH_CACHED,
+    ).filter { it.id.startsWith(TAG_PREFIX) }
 
     private fun plushAvatar(look: CompanionLook): Bitmap? {
         avatars.get(look)?.let { return it }
