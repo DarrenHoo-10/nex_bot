@@ -395,7 +395,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliInputGuard = new CliInputGuard(inputGuard);
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
   const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
-  const externalEcosystem = new ExternalBotEcosystem(store, externalBots, agents, gateway, runtime.memory, todos, cliHub, changed);
+  const externalEcosystem = new ExternalBotEcosystem(store, externalBots, agents, gateway, groups, files, runtime.memory, todos, cliHub, changed);
   externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
   runtime.delegateExternal = (req) => externalBots.delegateFromAssistant(req);
@@ -1146,7 +1146,52 @@ export async function createPersonalApp(options: AppOptions) {
             return;
           }
         }
-        // Full Nex ecosystem endpoints (bots, groups, unified memory, wiki KB, todos, devices, NexAgent CLI, MCP)
+        // Full Nex ecosystem endpoints (bots, groups, attachments, unified memory, wiki KB, todos, devices, NexAgent CLI, MCP)
+        if (url.pathname === "/api/ext/v1/attachments" && request.method === "POST") {
+          json(response, 200, await externalEcosystem.uploadAttachment(ext, input));
+          return;
+        }
+        const extAttReadMatch = /^\/api\/ext\/v1\/attachments\/([^/]+)\/read$/.exec(url.pathname);
+        if (extAttReadMatch && request.method === "GET") {
+          json(response, 200, await externalEcosystem.readAttachment(seg(extAttReadMatch[1]!)));
+          return;
+        }
+        const extAttMatch = /^\/api\/ext\/v1\/attachments\/([^/]+)$/.exec(url.pathname);
+        if (extAttMatch && request.method === "GET") {
+          const file = await externalEcosystem.downloadAttachment(seg(extAttMatch[1]!));
+          response.writeHead(200, {
+            "Content-Type": file.mime || "application/octet-stream",
+            "Content-Length": file.bytes.length,
+            "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+          });
+          response.end(file.bytes);
+          return;
+        }
+        const extGrpFilesMatch = /^\/api\/ext\/v1\/groups\/([^/]+)\/files$/.exec(url.pathname);
+        if (extGrpFilesMatch && request.method === "POST") {
+          json(response, 200, externalEcosystem.uploadGroupFile(ext, seg(extGrpFilesMatch[1]!), input));
+          return;
+        }
+        const extGrpFileReadMatch = /^\/api\/ext\/v1\/groups\/([^/]+)\/files\/([^/]+)\/read$/.exec(url.pathname);
+        if (extGrpFileReadMatch && request.method === "GET") {
+          json(response, 200, await externalEcosystem.readGroupFile(ext, seg(extGrpFileReadMatch[1]!), seg(extGrpFileReadMatch[2]!)));
+          return;
+        }
+        const extGrpFileMatch = /^\/api\/ext\/v1\/groups\/([^/]+)\/files\/([^/]+)$/.exec(url.pathname);
+        if (extGrpFileMatch && request.method === "GET") {
+          const file = await externalEcosystem.downloadGroupFile(ext, seg(extGrpFileMatch[1]!), seg(extGrpFileMatch[2]!));
+          response.writeHead(200, {
+            "Content-Type": file.mime || "application/octet-stream",
+            "Content-Length": file.bytes.length,
+            "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+          });
+          response.end(file.bytes);
+          return;
+        }
         if (url.pathname === "/api/ext/v1/mcp" && request.method === "POST") {
           const reply = await externalEcosystem.handleMcp(ext, input, ac.signal);
           if (response.writableEnded) return;
