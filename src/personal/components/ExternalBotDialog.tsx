@@ -108,7 +108,7 @@ export function ExternalBotDialog({
       onClose={onClose}
       title={meta ? `接入 ${meta.name}` : "外部 Bot"}
       headerStart={
-        platform && !initialPlatform ? (
+        platform && !rebindBotId ? (
           <Button
             variant="icon"
             size="md"
