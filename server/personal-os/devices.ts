@@ -1466,7 +1466,7 @@ export class DeviceGateway {
     const deviceId = String(call.target_id);
     let ws = this.sockets.get(deviceId);
     if ((!ws || ws.readyState !== WebSocket.OPEN) && this.onWakeDevice && this.wakeInfo?.(deviceId)?.wakeable) {
-      await this.onWakeDevice(deviceId, 25_000).catch(() => undefined);
+      await this.onWakeDevice(deviceId, 60_000).catch(() => undefined);
       ws = this.sockets.get(deviceId);
     }
     const local = this.store.get("SELECT * FROM device_local_grants WHERE device_id=? AND local_grant_id='shared' AND status='active'", deviceId);

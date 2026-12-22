@@ -113,7 +113,7 @@ class WorkspaceTransportTest {
         }
     }
     @Test fun `long-running cli-agents endpoints use the extended timeout`() {
-        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/regenerate", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/items", "/api/cli-agents/images", "/api/bots/avatars", "/api/account/delete")) {
+        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/regenerate", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/dirs", "/api/cli-agents/items", "/api/cli-agents/images", "/api/bots/avatars", "/api/account/delete", "/api/external-bots/wake")) {
             assertTrue(WorkspaceTransport.usesLongTimeout(route, null, "POST"), route)
         }
         assertTrue(WorkspaceTransport.usesLongTimeout("/api/bots/avatars/12345678-0000-4000-8000-000000000000", null, "GET"))

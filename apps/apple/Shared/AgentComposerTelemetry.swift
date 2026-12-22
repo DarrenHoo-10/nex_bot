@@ -612,7 +612,6 @@ struct AgentPixelCompanions: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("逗逗\(avatar.name)")
         .onHover { isHovering in
             if isHovering { hoveredAvatar = avatar }
             else if hoveredAvatar == avatar { hoveredAvatar = nil }
