@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DAY_MS } from '../../shared/cli-timeline.ts';
-import { importMatters, matterBook, matterBookSlug, matterPages, Matters, readMatterTurn, type MatterHub } from './matters.ts';
+import { importMatters, matterBook, matterBookSlug, matterPages, Matters, readMatterTurn, writeMatter, type MatterHub } from './matters.ts';
 import { MemoryModule } from './memory.ts';
 import { NexAgentMemory } from './nexagent-memory.ts';
 import { hash, CoreStore } from './store.ts';
@@ -66,6 +66,30 @@ it('restores either missing half of migration 126 without changing versions 124 
   expect(history().slice(0, 2)).toEqual(original.slice(0, 2));
   expect(history().map(row => row.version)).toEqual([124, 125, 126]);
   expect(matterPages(store, projectKey)).toMatchObject([{ slug: page.slug, body: page.body }]);
+});
+
+it('keeps open clients in place while pages are updated automatically, but not after edits or removals', () => {
+  const { kb } = fixture();
+  const epoch = () => Number(store.get('SELECT privacy_epoch FROM sync_state WHERE id=1')!.privacy_epoch);
+  const cursor = () => Number(store.get('SELECT max(seq) seq FROM sync_events')!.seq);
+  const { book, documents: [id] } = importMatters(store, { projectKey, pages: [page], coveredUntil });
+  const saved = () => matterPages(store, projectKey)[0];
+  const auto = (body: string) => writeMatter(kb, projectKey, String(matterBook(store, projectKey)!.id), { ...saved(), body }, saved());
+  const edit = (content: string) => kb.updatePageSync({ book: String(book), page: page.slug, content });
+  const before = epoch(), position = cursor();
+  auto('自动补充一行');
+  auto('自动再补充一行');
+  expect(saved().body).toBe('自动再补充一行');
+  expect(epoch()).toBe(before);
+  expect(cursor()).toBeGreaterThan(position);
+  edit('手动改写');
+  expect(epoch()).toBe(before + 1);
+  auto('手动改写后自动补充');
+  expect(epoch()).toBe(before + 1);
+  store.run("UPDATE memory_content SET content='已清理' WHERE document_id=?", id);
+  expect(epoch()).toBe(before + 2);
+  store.run("UPDATE memory_documents SET status='deleted' WHERE id=?", id);
+  expect(epoch()).toBe(before + 3);
 });
 
 it('uses only titles and recent ongoing work in the entry even in recall mode', async () => {
