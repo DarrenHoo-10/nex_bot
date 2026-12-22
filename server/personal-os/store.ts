@@ -1278,11 +1278,6 @@ CREATE TABLE personal_connector_deliveries (
         this.insert("schema_migrations", { version: 123, checksum: hash(memorySharesSchema), applied_at: now() });
       }
     });
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=123")) this.transaction(() => {
-      const schema = "ALTER TABLE apns_devices ADD COLUMN appearance TEXT NOT NULL DEFAULT 'system' CHECK (appearance IN ('system','light','dark'));";
-      applyCliAdditions(schema);
-      this.insert("schema_migrations", { version: 123, checksum: hash(schema), applied_at: now() });
-    });
     const routineRetryReady =
       String(this.get("SELECT sql FROM sqlite_schema WHERE type='table' AND name='routine_occurrences'")?.sql ?? "").includes("'retrying'") &&
       Boolean(this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='routine_occurrence_attempts'"));
@@ -1307,6 +1302,15 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
+    // Merged as a second 123, so a database that took 123 from the share table above never got the column.
+    const apnsAppearanceSchema = "ALTER TABLE apns_devices ADD COLUMN appearance TEXT NOT NULL DEFAULT 'system' CHECK (appearance IN ('system','light','dark'));";
+    const apnsAppearanceReady = Boolean(this.get("SELECT 1 FROM pragma_table_info('apns_devices') WHERE name='appearance'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=125") || !apnsAppearanceReady) this.transaction(() => {
+      applyCliAdditions(apnsAppearanceSchema);
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=125")) {
+        this.insert("schema_migrations", { version: 125, checksum: hash(apnsAppearanceSchema), applied_at: now() });
+      }
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();
