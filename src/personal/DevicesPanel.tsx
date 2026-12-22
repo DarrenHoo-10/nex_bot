@@ -447,7 +447,7 @@ export function Devices({
     try {
       const res = await api<{ ok?: boolean; detail?: string; online?: boolean }>("external-bots/wake", {
         deviceId: device.deviceId,
-        waitOnlineMs: 45_000,
+        waitOnlineMs: 60_000,
       });
       await fetchDevices();
       if (res && res.ok === false && !res.online) setError(res.detail || "唤醒失败");

@@ -1104,21 +1104,16 @@ private struct AssistantFrame<Content: View>: View {
     var avatarLift: CGFloat = 22
     var state: CompanionState = .idle
     @ViewBuilder let content: () -> Content
-    @State private var showExternalDevice = false
+    @Environment(UIState.self) private var ui
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if showAvatar, let bot {
                 if bot.externalLinkedDeviceID != nil {
-                    Button { showExternalDevice = true } label: {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { ui.openSettings(.devices) }) {
                         AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26)
                     }
-                    .buttonStyle(.plain)
                     .help("唤醒或管理云电脑")
-                    .accessibilityLabel("\(bot.name) 设备操作")
-                    .popover(isPresented: $showExternalDevice, arrowEdge: .trailing) {
-                        ExternalBotDeviceSheet(workspace: workspace, botID: bot.id) { showExternalDevice = false }
-                    }
                     .padding(.bottom, avatarLift)
                 } else {
                     AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26).padding(.bottom, avatarLift)
