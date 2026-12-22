@@ -6,6 +6,7 @@ public enum ToolLabels {
         "queued": "排队中",
         "skipped": "已跳过",
         "running": "执行中",
+        "retrying": "等待重试",
         "awaiting_approval": "等你批准",
         "paused": "已暂停",
         "needs_reconciliation": "需核对结果",

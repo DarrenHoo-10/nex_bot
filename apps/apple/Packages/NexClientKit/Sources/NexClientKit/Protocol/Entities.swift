@@ -72,20 +72,23 @@ public struct RoutineOccurrence: RowBacked {
     public var routineID: String { row.string("routine_id") ?? "" }
     public var routineVersion: Int { row.int("routine_version") ?? 0 }
     public var scheduledAt: Date? { dateFromMilliseconds(row.double("scheduled_at")) }
-    /// `pending`, `running`, `succeeded`, `failed`, `cancelled` or `skipped`.
+    /// `pending`, `running`, `retrying`, `succeeded`, `failed`, `cancelled` or `skipped`.
     public var status: String { row.string("status") ?? "" }
     public var taskStatus: String? { row.string("task_status") }
     public var displayStatus: String {
-        if status == "skipped" { return status }
+        if status == "skipped" || status == "retrying" { return status }
         return taskStatus.flatMap { $0.isEmpty ? nil : $0 } ?? status
     }
-    public static let activeTaskStatuses: Set<String> = ["queued", "running", "awaiting_approval", "paused", "needs_reconciliation"]
+    public static let activeTaskStatuses: Set<String> = ["queued", "running", "retrying", "awaiting_approval", "paused", "needs_reconciliation"]
     public var statusText: String { ToolLabels.statusText(displayStatus) }
     public var prompt: String { row.string("prompt") ?? "" }
     public var reason: String? { row.string("reason") }
     public var taskKind: RoutineTaskKind? { row.string("task_kind").flatMap(RoutineTaskKind.init(rawValue:)) }
     public var startedAt: Date? { dateFromMilliseconds(row.double("started_at")) }
     public var finishedAt: Date? { dateFromMilliseconds(row.double("finished_at")) }
+    public var attempt: Int { row.int("attempt") ?? 0 }
+    public var maxAttempts: Int { row.int("max_attempts") ?? 5 }
+    public var retryAt: Date? { dateFromMilliseconds(row.double("retry_at")) }
     public var taskID: String? { row.string("task_id") }
     public var botID: String { row.string("bot_id") ?? "" }
     public var name: String { row.string("name") ?? "" }
@@ -101,7 +104,7 @@ public struct RoutineOccurrenceDetail: Decodable, Sendable {
     public let steps: [ToolStep]
     public let streaming: String
     public var status: String {
-        if occurrence.status == "skipped" { return "skipped" }
+        if occurrence.status == "skipped" || occurrence.status == "retrying" { return occurrence.status }
         if let status = task?.status, !status.isEmpty { return status }
         return occurrence.displayStatus
     }

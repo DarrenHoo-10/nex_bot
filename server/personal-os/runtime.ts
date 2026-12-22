@@ -459,13 +459,20 @@ export class TaskRuntime {
     if (this.closing || this.workers.has(taskId)) return;
     const task = this.store.get("SELECT * FROM tasks WHERE id=? AND ended_at IS NULL", taskId);
     if (!task || !["queued", "running"].includes(String(task.status)) || this.localTaskAllowed?.(task) === false) return;
-    const occurrence = this.store.get("SELECT id,expires_at FROM routine_occurrences WHERE task_id=?", taskId);
+    const occurrence = this.store.get("SELECT id,expires_at,attempt FROM routine_occurrences WHERE task_id=?", taskId);
     // Lateness limits the first execution, not recovery of already-started work.
     // Check after authorization as a login/capacity wait may outlive the window.
     if (occurrence?.expires_at != null && Number(occurrence.expires_at) < now() && !this.store.get("SELECT id FROM task_runs WHERE task_id=?", taskId)) {
       this.store.transaction(() => {
-        this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',finished_at=? WHERE id=?", now(), occurrence.id);
-        this.cancel(taskId, "已超过允许迟到时间，本次定时任务未执行", "expired");
+        if (Number(occurrence.attempt) > 1) {
+          this.store.run("UPDATE routine_occurrences SET status='failed',retry_at=NULL,finished_at=? WHERE id=?", now(), occurrence.id);
+          this.store.run("UPDATE routine_occurrence_attempts SET status='cancelled',finished_at=? WHERE task_id=?", now(), taskId);
+          this.cancel(taskId, "已超过允许重试时间，本次定时任务未完成", "expired");
+        } else {
+          this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',retry_at=NULL,finished_at=? WHERE id=?", now(), occurrence.id);
+          this.store.run("UPDATE routine_occurrence_attempts SET status='skipped',finished_at=? WHERE task_id=?", now(), taskId);
+          this.cancel(taskId, "已超过允许迟到时间，本次定时任务未执行", "expired");
+        }
       });
       return;
     }
@@ -2135,7 +2142,16 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     this.flushStreamMasker(worker, task);
     const diagnostic = this.maskRunText(worker, rawDetail);
     const detail = publicModelFailure(diagnostic);
+    const diagnosticSnippet = diagnostic.replace(/\s+/g, " ").trim().slice(0, 240);
+    console.warn(`[runtime] task failed task=${worker.taskId} run=${worker.runId} provider=${worker.model.provider} model=${worker.model.model} public=${detail} detail=${diagnosticSnippet}`);
     this.store.transaction(() => {
+      this.store.audit("task.failed", "task", worker.taskId, {
+        runId: worker.runId,
+        provider: worker.model.provider,
+        model: worker.model.model,
+        publicError: detail,
+        diagnostic: diagnosticSnippet,
+      });
       this.store.message(String(task.conversation_id), worker.taskId, "system", detail, `error:${worker.runId}`, worker.streaming);
       this.onResult?.(task, "system", detail, `error:${worker.runId}`);
       this.finishTask(worker.taskId, "failed", diagnostic.startsWith("模型服务返回 404。请求地址：") ? diagnostic : detail);

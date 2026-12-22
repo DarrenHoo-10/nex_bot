@@ -765,6 +765,7 @@ enum RunPresentation {
         switch status {
         case "succeeded": "checkmark"
         case "running": "arrow.triangle.2.circlepath"
+        case "retrying": "clock.arrow.2.circlepath"
         case "pending", "queued": "clock"
         default: "exclamationmark.circle"
         }
@@ -773,7 +774,7 @@ enum RunPresentation {
         switch status {
         case "succeeded": .success
         case "running": .live
-        case "pending", "queued": .pending
+        case "pending", "queued", "retrying": .pending
         default: .warn
         }
     }

@@ -16,7 +16,7 @@ import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
-import { routineSchema } from "./routine-schema.ts";
+import { routineRetrySchema, routineSchema } from "./routine-schema.ts";
 import { adapterActivitySql, dropAdapterSchema, memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { memoryLibrarySchema } from "./memory-library-schema.ts";
 import { applyUnifiedMemorySchema, memoryVectorsV96Sql, unifiedMemorySchemaSql } from "./unified-memory-schema.ts";
@@ -1283,6 +1283,30 @@ CREATE TABLE personal_connector_deliveries (
       applyCliAdditions(schema);
       this.insert("schema_migrations", { version: 123, checksum: hash(schema), applied_at: now() });
     });
+    const routineRetryReady =
+      String(this.get("SELECT sql FROM sqlite_schema WHERE type='table' AND name='routine_occurrences'")?.sql ?? "").includes("'retrying'") &&
+      Boolean(this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='routine_occurrence_attempts'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=124") || !routineRetryReady) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          if (!routineRetryReady) {
+            const beforeOccurrences = Number(this.get("SELECT COUNT(*) n FROM routine_occurrences")?.n ?? 0);
+            this.db.exec(routineRetrySchema);
+            const afterOccurrences = Number(this.get("SELECT COUNT(*) n FROM routine_occurrences")?.n ?? 0);
+            if (beforeOccurrences !== afterOccurrences) {
+              throw new Error(`routine_occurrences v124 rebuild lost rows (${beforeOccurrences}->${afterOccurrences})`);
+            }
+            if (this.get("PRAGMA foreign_key_check")) throw new Error("routine_occurrences v124 foreign key check failed");
+          }
+          if (!this.get("SELECT version FROM schema_migrations WHERE version=124")) {
+            this.insert("schema_migrations", { version: 124, checksum: hash(routineRetrySchema), applied_at: now() });
+          }
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();
