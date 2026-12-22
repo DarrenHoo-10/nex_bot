@@ -88,6 +88,7 @@ import { CLI_ATTACH_MAX_BYTES, parseCliKey } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
+import { documentShares, opensDocument, setDocumentShare, shareLabel } from "./memory-shares.ts";
 import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, isApprovalRememberDisabled, revokeApprovalRule } from "./approval-rules.ts";
 import { notificationText } from "./notification-preview.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
@@ -734,8 +735,8 @@ export async function createPersonalApp(options: AppOptions) {
         return {
           ...approval,
           review_reason: store.approvalHint("NexBot", String(approval.id)),
-          remember_disabled: snapshot.rememberDisabled === true || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
-          remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
+          remember_disabled: snapshot.rememberDisabled === true || opensDocument(parsedArgs) || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
+          remember_label: shareLabel(store, parsedArgs) ?? approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };
       }),
@@ -1401,6 +1402,14 @@ export async function createPersonalApp(options: AppOptions) {
           const view = reminders.update(data);
           changed();
           json(response, 200, view);
+          return;
+        }
+        if (path === "shares") {
+          if (request.method === "GET") { json(response, 200, documentShares(store, url.searchParams.get("documentId"))); return; }
+          if (request.method !== "POST") throw new IdentityError(405, "请求方法无效");
+          const shares = setDocumentShare(store, data, "app");
+          changed();
+          json(response, 200, shares);
           return;
         }
         const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);

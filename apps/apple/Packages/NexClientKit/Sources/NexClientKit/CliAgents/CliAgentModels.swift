@@ -941,7 +941,7 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public func failureBadgeText(codex: Bool) -> String {
         let fallback = (codex && errorCode == "read_only")
             ? "Codex 未就绪"
-            : (errorCode.flatMap { CliErrorText.byCode[$0] } ?? "发送失败")
+            : (errorCode.flatMap { $0 == "unknown" ? nil : CliErrorText.byCode[$0] } ?? "发送失败")
         let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !detail.isEmpty else { return fallback }
         return FailureText.message(detail, fallback: fallback)

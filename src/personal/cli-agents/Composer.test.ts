@@ -19,7 +19,7 @@ const fetchModels = vi.hoisted(() => vi.fn(async () => ({
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), uploadAttachment, fetchSkills, fetchModels }));
 const layout = vi.hoisted(() => ({ compact: false }));
 vi.mock("../components/use-compact-composer", () => ({ useCompactComposer: () => layout.compact }));
-import { Composer, deliveryNote, HELD_NOTE, NATIVE_QUEUED_NOTE, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
+import { Composer, deliveryNote, HELD_NOTE, NATIVE_QUEUED_NOTE, WAITING_NOTE } from "./Composer";
 import { session } from "./fixtures";
 import { CliStream } from "./stream";
 
@@ -273,8 +273,8 @@ it("clears pending annotations from the open list and keeps the message draft", 
 
 describe("what a send says about a session on the computer", () => {
   it("builds the line from the result", () => {
-    expect(deliveryNote({ turn: 0, delivery: "unconfirmed" })).toBe(UNCONFIRMED_NOTE);
-    expect(deliveryNote({ turn: 0, delivery: "unconfirmed", waiting: true })).toBe(`${UNCONFIRMED_NOTE}，${WAITING_NOTE}`);
+    expect(deliveryNote({ turn: 0, delivery: "unconfirmed" })).toBe("");
+    expect(deliveryNote({ turn: 0, delivery: "unconfirmed", waiting: true })).toBe(WAITING_NOTE);
     expect(deliveryNote({ turn: 0, waiting: true })).toBe(WAITING_NOTE);
     expect(deliveryNote({ turn: 0, delivery: "confirmed" })).toBe("");
     // an idle Claude on the computer that did not take it in is holding it for approval there
@@ -316,7 +316,7 @@ describe("composer for a session outside nex_bot's terminals", () => {
     await submit();
     expect(onSend).toHaveBeenCalledWith("继续");
     expect(area().value).toBe("");
-    expect(note()).toBe(UNCONFIRMED_NOTE);
+    expect(note()).toBeUndefined();
     await type("下一条");
     expect(note()).toBeUndefined();
   });
@@ -333,10 +333,10 @@ describe("composer for a session outside nex_bot's terminals", () => {
     expect(sendButton().disabled).toBe(false);
   });
 
-  it("only collapses the floating composer after confirmed delivery with no newer edit", async () => {
+  it("only collapses the floating composer after a send that needs nothing more, with no newer edit", async () => {
     let finish!: () => void;
     const onSend = vi.fn(async (): Promise<unknown> => ({ delivery: "confirmed" }))
-      .mockResolvedValueOnce({ delivery: "unconfirmed" })
+      .mockResolvedValueOnce({ delivery: "unconfirmed", held: true })
       .mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
     const onFloatSent = vi.fn();
     await act(async () => root.render(createElement(Composer, {
@@ -344,7 +344,7 @@ describe("composer for a session outside nex_bot's terminals", () => {
     })));
     await type("请确认");
     await submit();
-    expect(note()).toBe(UNCONFIRMED_NOTE);
+    expect(note()).toBe(HELD_NOTE);
     expect(onFloatSent).not.toHaveBeenCalled();
     await type("第一条");
     await submit();
@@ -380,7 +380,7 @@ describe("composer for a session outside nex_bot's terminals", () => {
     await show(undefined, async () => ({ turn: 0, delivery: "unconfirmed", waiting: true }));
     await type("选 2");
     await submit();
-    expect(note()).toBe(`${UNCONFIRMED_NOTE}，${WAITING_NOTE}`);
+    expect(note()).toBe(WAITING_NOTE);
   });
 
   it("says nothing extra for a confirmed delivery", async () => {

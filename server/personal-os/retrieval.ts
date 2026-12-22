@@ -6,7 +6,7 @@ import { rerankDocuments } from './rerank.ts';
 import { createPublicFetch } from './net-guard.ts';
 import { POOL_KINDS, describe, embeddingHash, lexicalHits, pendingEmbeddings, sourceRow, storeVector, type Hit, type PendingEmbedding, type PoolKind } from './retrieval-index.ts';
 import { vectorCache } from './vector-cache.ts';
-import { publicItem, publicSource, taskAudience, type Audience } from './memory-scope.ts';
+import { publicItem, publicSource, taskAudience, taskGroup, type Audience, type ChatGroup } from './memory-scope.ts';
 
 // Hybrid retrieval over one pool: assistant memories, episode archives and memory documents.
 //   BM25 (FTS5 trigram, top 50)  +  vectors (cosine, top 50)  ->  RRF (k=60, top 20)  ->  rerank (>= 0.3)
@@ -73,7 +73,7 @@ export interface RetrieveOptions {
   timeoutMs?: number;
   /** At most this many candidates (default 20). */
   limit?: number;
-  /** Who will see the result; by default the audience of `taskId` (memory-scope.ts). A public task only gets what was said in public. */
+  /** Who will see the result; by default the audience of `taskId` (memory-scope.ts). A public task only gets what was said in public, and the documents opened to its group. */
   audience?: Audience;
 }
 
@@ -101,12 +101,12 @@ export class Retrieval {
     const item = describe(kind, row);
     return { kind, refId: String(row.id), ref: item.ref, title: item.title, text: item.text, tokens: tokens(item.text), score, sources, updatedAt: item.updatedAt, row };
   }
-  private accept(botId: string, audience: Audience) {
-    return (kind: PoolKind, row: Row) => (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience))) && (audience === 'private' || publicItem(this.store, kind, row));
+  private accept(botId: string, audience: Audience, group?: ChatGroup) {
+    return (kind: PoolKind, row: Row) => (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience))) && (audience === 'private' || publicItem(this.store, kind, row, group));
   }
 
-  /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. A public audience opens only what was said in public. */
-  private exact(botId: string, query: string, audience: Audience): Candidate[] | undefined {
+  /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. A public audience opens only what was said in public or what the owner opened to its group. */
+  private exact(botId: string, query: string, audience: Audience, group?: ChatGroup): Candidate[] | undefined {
     const match = /^(entry|message|episode|memory):(\S+)$/.exec(query);
     if (!match) return;
     const [, prefix, ident] = match, found: Candidate[] = [];
@@ -124,7 +124,7 @@ export class Retrieval {
       const memory = sourceRow(this.store, 'memory', botId, ident);
       if (memory && this.valid(botId, memory) && (audience === 'private' || publicItem(this.store, 'memory', memory))) found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
       const document = sourceRow(this.store, 'document', botId, ident);
-      if (document && (audience === 'private' || publicItem(this.store, 'document', document))) found.push(this.candidate('document', document, 1, ['exact']));
+      if (document && (audience === 'private' || publicItem(this.store, 'document', document, group))) found.push(this.candidate('document', document, 1, ['exact']));
     }
     return found;
   }
@@ -156,10 +156,10 @@ export class Retrieval {
   private trim(cache: Map<string, unknown>) { while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!); }
 
   /** The closest vectors, cosine similarity in memory; vectors of changed text and invalid memories are skipped. */
-  private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string, audience: Audience): Hit[] {
+  private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string, audience: Audience, group?: ChatGroup): Hit[] {
     // Above 2000 vectors the assistant's rows are kept in memory (vector-cache.ts); the scores are the same.
     const scored = vectorCache(this.store).scan(this.store, kinds, botId, model, query);
-    const accept = this.accept(botId, audience), hits: Hit[] = [];
+    const accept = this.accept(botId, audience, group), hits: Hit[] = [];
     for (const item of scored) {
       if (hits.length >= VECTOR_TOP) break;
       const row = sourceRow(this.store, item.kind, botId, item.refId);
@@ -173,11 +173,12 @@ export class Retrieval {
     const text = query.trim(), kinds = options.kinds ?? POOL_KINDS, degraded: string[] = [];
     const audience = options.audience ?? taskAudience(this.store, options.taskId);
     if (!text) return { candidates: [], reranked: false, vector: false, budget: RECALL_BUDGET_UNRANKED, degraded };
-    const direct = this.exact(botId, text, audience);
+    const group = audience === 'public' ? taskGroup(this.store, options.taskId) : undefined;
+    const direct = this.exact(botId, text, audience, group);
     if (direct) return { candidates: direct, reranked: false, vector: false, budget: RECALL_BUDGET, degraded };
     const timeout = options.timeoutMs ?? RETRIEVAL_TIMEOUT_MS;
     const overall = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
-    const lexical = lexicalHits(this.store, botId, text, kinds, { accept: this.accept(botId, audience) });
+    const lexical = lexicalHits(this.store, botId, text, kinds, { accept: this.accept(botId, audience, group) });
 
     let vector: Hit[] = [], vectorUsed = false, queryVec: Float32Array | undefined;
     const embedding = this.config.embedding();
@@ -185,7 +186,7 @@ export class Retrieval {
       try {
         // Half of the time at most: the reranker needs the rest.
         const queryVector = queryVec = await this.queryVector(botId, embedding, text.slice(-QUERY_CHARS), AbortSignal.any([overall, AbortSignal.timeout(Math.max(1, Math.floor(timeout / 2)))]), options.taskId);
-        vector = this.vectorHits(botId, kinds, queryVector, embedding.model, audience); vectorUsed = true;
+        vector = this.vectorHits(botId, kinds, queryVector, embedding.model, audience, group); vectorUsed = true;
       } catch { degraded.push('embedding'); }
     }
     // Routing (topic-tree.ts) reuses the query vector: a container the query names, or is close to, lifts what is already found.
@@ -205,7 +206,7 @@ export class Retrieval {
     let ranked =[...fused.values()].sort((a, b) => b.rrf - a.rrf || describe(b.kind, b.row).updatedAt - describe(a.kind, a.row).updatedAt).slice(0, FUSED_TOP)
       .map((entry) => ({ ...this.candidate(entry.kind, entry.row, entry.rrf, entry.sources), similarity: entry.similarity }));
 
-    const checkAccept = this.accept(botId, audience);
+    const checkAccept = this.accept(botId, audience, group);
     const revalidate = (list: typeof ranked) =>
       list.filter((item) => {
         if (item.kind !== 'memory' && item.kind !== 'document' && item.kind !== 'episode') return true;

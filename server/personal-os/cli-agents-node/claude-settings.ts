@@ -24,6 +24,15 @@ export function effortPickerKey(screen: string): "s" | "enter" | undefined {
   return match ? (match[1] ? "s" : "enter") : undefined;
 }
 
+/** The levels on the slider, left to right. A wide terminal puts the Ultracode switch ("tab to toggle") on the same row. */
+function effortSlots(screen: string): readonly string[] {
+  const row = screen.slice(screen.lastIndexOf("Effort")).split(/\r?\n/u)
+    .map(line => line.trim().toLowerCase().split(/\s+/u)).find(words => words[0] === "low" && words.includes("high"));
+  if (!row) return CLI_EFFORTS.claude;
+  const end = row.findIndex(word => !CLI_EFFORTS.claude.includes(word));
+  return end < 0 ? row : row.slice(0, end);
+}
+
 function settingOutput(output: string, effort?: string): boolean {
   const text = flat(stripVTControlCharacters(output));
   if (!effort) return /^Set model to \S/iu.test(text);
@@ -87,7 +96,8 @@ export function readyForClaudeInput(frame: ClaudeFrame): boolean {
 
 interface SettingControl {
   inspect(): Promise<ClaudeFrame>;
-  press(keys: string[], expected: string): Promise<void>;
+  /** False when the screen changed first and nothing was pressed. */
+  press(keys: string[], expected: string): Promise<boolean>;
   submit(command: string): Promise<string>;
   transcript?: string;
   nativeId: string;
@@ -117,23 +127,19 @@ export async function applyClaudeSetting(control: SettingControl, change: { mode
         if (!prompt.settingConfirm || !picked || !prompt.allow ||
             !prompt.question.toLowerCase().startsWith(effort ? "change effort" : "switch model")) return false;
         if (confirmed) continue;
-        await control.press(prompt.allow.keys, screen);
-        confirmed = true;
+        confirmed = await control.press(prompt.allow.keys, screen);
         continue;
       }
       if (effort && !picked && effortPickerKey(screen)) {
-        const slots = screen.slice(screen.lastIndexOf("Effort")).split(/\r?\n/u)
-          .map(line => line.trim().toLowerCase().split(/\s+/u)).find(words => words[0] === "low" && words.includes("high"));
-        const levels = slots ?? CLI_EFFORTS.claude;
+        const levels = effortSlots(screen);
         const slot = levels.indexOf(effort);
-        if (slot < 0 || levels.length > CLI_EFFORTS.claude.length + 1) return false;
-        await control.press([...Array<string>(levels.length + 1).fill("left"), ...Array<string>(slot).fill("right")], screen);
+        if (slot < 0) return false;
+        if (!await control.press([...Array<string>(levels.length + 1).fill("left"), ...Array<string>(slot).fill("right")], screen)) continue;
         await delay(180);
         const adjusted = await control.inspect();
         const key = effortPickerKey(adjusted.text);
         if (!key || parsePromptScreen(adjusted.text)) return false;
-        await control.press([key], adjusted.text);
-        picked = true;
+        picked = await control.press([key], adjusted.text);
         continue;
       }
       if (!picked || !readyForClaudeInput(frame)) continue;
@@ -143,13 +149,15 @@ export async function applyClaudeSetting(control: SettingControl, change: { mode
         return true;
       }
       const echo = screen.lastIndexOf(command);
-      if (echo >= 0 && screen !== before && /Invalid model|Unknown model|not available|not found|CLAUDE_CODE_EFFORT_LEVEL=|Not applied:|Couldn't set effort level/iu.test(screen.slice(echo))) return false;
+      if (echo >= 0 && screen !== before && /Invalid model|Unknown model|not available|not found|model not changed|CLAUDE_CODE_EFFORT_LEVEL=|Not applied:|Couldn't set effort level/iu.test(screen.slice(echo))) return false;
     }
     return false;
   } finally {
     if (!finished && effort) {
-      const frame = await control.inspect().catch(() => undefined);
-      if (frame && effortPickerKey(frame.text) && !parsePromptScreen(frame.text)) await control.press(["esc"], frame.text);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const frame = await control.inspect().catch(() => undefined);
+        if (!frame || !effortPickerKey(frame.text) || parsePromptScreen(frame.text) || await control.press(["esc"], frame.text)) break;
+      }
     }
   }
 }

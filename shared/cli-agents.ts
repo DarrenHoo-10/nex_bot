@@ -1222,6 +1222,9 @@ export interface ClaudeSessionSettings {
 }
 
 export const CLAUDE_SETTING_HINT = "未确认 Claude 设置已生效，请检查终端后重试";
+export const CLAUDE_SETTING_DRAFT_HINT = "Claude 终端输入框里有未发送的内容，请处理后重试";
+export const isClaudeSettingHint = (message: unknown): message is string =>
+  message === CLAUDE_SETTING_HINT || message === CLAUDE_SETTING_DRAFT_HINT;
 
 export function parseClaudeSettings(value: unknown): ClaudeSessionSettings | null {
   return guard(() => {
