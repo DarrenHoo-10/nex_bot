@@ -1,0 +1,1127 @@
+import { randomUUID } from "node:crypto";
+import { CLI_ENGINES, CLI_ERROR_TEXT, isCliEffort, type CliEngine, type CliLaunchOptions } from "../../shared/cli-agents.ts";
+import type { LibraryCover } from "../../shared/memory-library.ts";
+import type { AgentModule } from "./agents.ts";
+import { hasDotSegment, normalizeCwd } from "./cli-agents/bot-links.ts";
+import { CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./cli-agents/hub.ts";
+import { readView } from "./cli-agents/tools.ts";
+import type { DeviceGateway } from "./devices.ts";
+import type { ExternalBotModule } from "./external-bots.ts";
+import { IdentityError } from "./identity-provider.ts";
+import type { MemoryModule } from "./memory.ts";
+import { optionalText, text, type CoreStore, type Row } from "./store.ts";
+import type { TodoModule } from "./todos.ts";
+import {
+  normalizeProjectKey,
+  WORKSPACE_MEMORY_KINDS,
+  type WorkspaceMemoryKind,
+  type WorkspaceMemoryScope,
+} from "./unified-memory.ts";
+
+const MAX_BOT_WAIT_SEC = 45;
+const VALID_TODO_STATUS = new Set(["open", "all", "todo", "running", "review", "done"]);
+const VALID_MEMORY_SCOPES = new Set<WorkspaceMemoryScope>(["workspace", "project", "bot"]);
+const MCP_SUPPORTED_PROTOCOLS = new Set(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function asStringArray(value: unknown, maxItems = 20, maxLen = 80): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error("参数必须为字符串数组");
+  return value.slice(0, maxItems).map((item) => text(item, maxLen));
+}
+
+function asTodoSteps(value: unknown): Array<{ text: string; done: boolean }> {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 50) throw new Error("待办步骤列表无效");
+  return value.map((item) => {
+    if (typeof item === "string") return { text: text(item, 300), done: false };
+    if (!item || typeof item !== "object") throw new Error("待办步骤格式无效");
+    const rec = item as Record<string, unknown>;
+    return { text: text(rec.text, 300), done: Boolean(rec.done) };
+  });
+}
+
+function botActor(ext: Row): string {
+  return `ext-bot:${String(ext.bot_name || ext.bot_id)}`.slice(0, 80);
+}
+
+interface McpToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const MCP_TOOLS: readonly McpToolDef[] = [
+  {
+    name: "nex_inbox",
+    description: "Check unread DM and group chats waiting for this external bot.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nex_chat_read",
+    description: "Read unread messages from a chat ('dm' or 'group:<groupId>').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        chatId: { type: "string", description: "'dm' or 'group:<groupId>'" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      required: ["chatId"],
+    },
+  },
+  {
+    name: "nex_chat_send",
+    description: "Send a reply to 'dm' or 'group:<groupId>'.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        chatId: { type: "string" },
+        text: { type: "string" },
+        opKey: { type: "string" },
+        deliveryId: { type: "string" },
+        mentions: { type: "array", items: { type: "string" } },
+      },
+      required: ["chatId", "text"],
+    },
+  },
+  {
+    name: "nex_bots_list",
+    description: "List all active NexBot assistants (both built-in and external bots) in the user's workspace.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nex_bot_message",
+    description: "Send a message to any NexBot assistant (built-in or external). Optionally wait up to 45s for a built-in assistant's reply.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        botId: { type: "string", description: "Target bot ID from nex_bots_list" },
+        text: { type: "string", description: "Message content" },
+        opKey: { type: "string", description: "Optional idempotency key" },
+        waitSec: { type: "integer", minimum: 0, maximum: 45, description: "Wait seconds for built-in bot reply (default 0)" },
+      },
+      required: ["botId", "text"],
+    },
+  },
+  {
+    name: "nex_task_status",
+    description: "Check the status and result of a built-in assistant task returned by nex_bot_message.",
+    inputSchema: {
+      type: "object",
+      properties: { taskId: { type: "string" } },
+      required: ["taskId"],
+    },
+  },
+  {
+    name: "nex_groups_list",
+    description: "List active NexBot groups and their members.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nex_memory_recall",
+    description: "Hybrid semantic + BM25 search across the user's unified memory pool (and optionally knowledge base).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        project: { type: "string", description: "Optional project key filter" },
+        includeKb: { type: "boolean", description: "Also search knowledge base pages" },
+        limit: { type: "integer", minimum: 1, maximum: 30 },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "nex_memory_list",
+    description: "List recent active memories in the user's workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", enum: ["workspace", "project", "bot"] },
+        project: { type: "string" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: "nex_memory_get",
+    description: "Get full details and version history of a memory item by ID.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" } },
+      required: ["id"],
+    },
+  },
+  {
+    name: "nex_memory_create",
+    description: "Save a durable user fact, decision, rule, or lesson into the user's workspace/project memory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string" },
+        title: { type: "string" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
+        scope: { type: "string", enum: ["workspace", "project"] },
+        project: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "nex_memory_update",
+    description: "Update or supersede an existing memory item.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        text: { type: "string" },
+        title: { type: "string" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
+        tags: { type: "array", items: { type: "string" } },
+        supersede: { type: "boolean" },
+        expectedVersion: { type: "integer" },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    name: "nex_kb_books",
+    description: "List all knowledge base books on the user's bookshelf.",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" } },
+    },
+  },
+  {
+    name: "nex_kb_toc",
+    description: "Get table of contents, pages, and link health of a knowledge base book.",
+    inputSchema: {
+      type: "object",
+      properties: { book: { type: "string", description: "Book ID, slug, or title" } },
+      required: ["book"],
+    },
+  },
+  {
+    name: "nex_kb_read",
+    description: "Read a knowledge base page (defaults to the book's index page if page is omitted).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        book: { type: "string" },
+        page: { type: "string", description: "Optional page slug, ID, or title" },
+      },
+      required: ["book"],
+    },
+  },
+  {
+    name: "nex_kb_search",
+    description: "Hybrid search across the user's knowledge base pages.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        book: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 20 },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "nex_kb_create_book",
+    description: "Create a new knowledge base book with an initial index page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        slug: { type: "string" },
+        description: { type: "string" },
+        cover: { type: "string" },
+        indexContent: { type: "string" },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "nex_kb_write_page",
+    description: "Create or update a page in a knowledge base book (pass page/expectedVersion to update an existing page).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        book: { type: "string" },
+        page: { type: "string", description: "Existing page slug/ID when updating" },
+        title: { type: "string" },
+        slug: { type: "string" },
+        content: { type: "string" },
+        summary: { type: "string" },
+        isIndex: { type: "boolean" },
+        expectedVersion: { type: "integer" },
+      },
+      required: ["book"],
+    },
+  },
+  {
+    name: "nex_todos_list",
+    description: "List the user's NexBot todos.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["open", "all", "todo", "running", "review", "done"] },
+      },
+    },
+  },
+  {
+    name: "nex_todo_save",
+    description: "Create a new todo, update an existing todo, or complete/reopen a todo.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Omit to create a new todo" },
+        title: { type: "string" },
+        description: { type: "string" },
+        date: { type: "string", description: "YYYY-MM-DD or empty" },
+        priority: { type: "string", enum: ["高", "普通", "低"] },
+        owner: { type: "string", description: "'me' or a bot ID" },
+        steps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { text: { type: "string" }, done: { type: "boolean" } },
+            required: ["text"],
+          },
+        },
+        version: { type: "integer", description: "Required when updating or completing an existing todo" },
+        action: { type: "string", enum: ["complete", "reopen"], description: "Optional status transition on existing todo" },
+      },
+    },
+  },
+  {
+    name: "nex_devices_list",
+    description: "List the user's bound devices (Windows, Mac, Linux, Android) and their online/wakeable status.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nex_cli_sessions",
+    description: "List NexAgent coding sessions across the user's computers.",
+    inputSchema: {
+      type: "object",
+      properties: { deviceId: { type: "string" } },
+    },
+  },
+  {
+    name: "nex_cli_read",
+    description: "Read recent transcript turns of a NexAgent coding session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string" },
+        before: { type: "string" },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "nex_cli_start",
+    description: "Start a new NexAgent coding session on a bound online or wakeable computer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        deviceId: { type: "string" },
+        engine: { type: "string", enum: ["claude", "codex", "agy", "zcode"] },
+        cwd: { type: "string" },
+        prompt: { type: "string", description: "Optional first message to send right after starting" },
+        model: { type: "string" },
+        effort: { type: "string" },
+      },
+      required: ["deviceId", "engine", "cwd"],
+    },
+  },
+  {
+    name: "nex_cli_send",
+    description: "Send a prompt to an existing NexAgent coding session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string" },
+        text: { type: "string" },
+      },
+      required: ["key", "text"],
+    },
+  },
+];
+
+export class ExternalBotEcosystem {
+  constructor(
+    private readonly store: CoreStore,
+    private readonly externalBots: ExternalBotModule,
+    private readonly agents: AgentModule,
+    private readonly gateway: DeviceGateway,
+    private readonly memory: MemoryModule,
+    private readonly todos: TodoModule,
+    private readonly cliHub: CliAgentHub,
+    private readonly changed: () => void,
+  ) {}
+
+  // ---------------------------------------------------------------------------
+  // Bots, Tasks & Groups
+  // ---------------------------------------------------------------------------
+
+  listBots(ext: Row) {
+    const selfId = String(ext.bot_id);
+    const rows = this.store.all(
+      `SELECT b.id, b.name, COALESCE(NULLIF(e.intro, ''), b.instructions) AS intro,
+              e.platform AS external_platform
+       FROM bots b
+       LEFT JOIN external_bots e ON e.bot_id = b.id
+       WHERE b.status='active' AND b.workspace_id=? AND b.owner_user_id=?
+       ORDER BY b.created_at ASC, b.id ASC`,
+      this.store.workspace,
+      this.store.owner,
+    );
+    return {
+      bots: rows.map((row) => ({
+        id: String(row.id),
+        name: String(row.name),
+        intro: String(row.intro ?? "").slice(0, 600),
+        external: Boolean(row.external_platform),
+        ...(row.external_platform ? { platform: String(row.external_platform) } : {}),
+        isSelf: String(row.id) === selfId,
+      })),
+    };
+  }
+
+  async sendBotMessage(
+    ext: Row,
+    targetBotId: string,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const senderId = String(ext.bot_id);
+    const senderName = String(ext.bot_name || "外部助手");
+    const targetId = text(targetBotId, 100);
+    if (targetId === senderId) throw new IdentityError(400, "不能给自己发消息");
+    const content = text(input.text, 16_000);
+    const opKey = optionalText(input.opKey, 120) || randomUUID();
+
+    const target = this.store.get(
+      `SELECT b.id, b.name, e.platform AS external_platform
+       FROM bots b
+       LEFT JOIN external_bots e ON e.bot_id = b.id
+       WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?`,
+      targetId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!target) throw new IdentityError(404, "目标助手不存在或已停用");
+
+    if (target.external_platform) {
+      const sourceKey = `ext-peer:${senderId}:${targetId}:${opKey}`;
+      const delivered = this.externalBots.deliverPeerMessage(senderName, senderId, targetId, content, sourceKey);
+      return {
+        ok: true,
+        targetBotId: targetId,
+        targetName: delivered.targetName,
+        external: true,
+        platform: delivered.platform,
+        messageId: delivered.messageId,
+        seq: delivered.seq,
+        duplicate: delivered.duplicate,
+      };
+    }
+
+    const clientId = `ext-bot:${senderId}:${opKey}`.slice(0, 180);
+    const labeled = `[来自外部助手「${senderName}」的消息]\n${content}`;
+    const sent = this.agents.send(targetId, labeled, clientId);
+    const waitSec = clampInt(input.waitSec, 0, 0, MAX_BOT_WAIT_SEC);
+    if (waitSec > 0 && sent.taskId) {
+      const settled = await this.waitForTask(sent.taskId, waitSec * 1000, signal);
+      if (settled) {
+        return {
+          ok: true,
+          targetBotId: targetId,
+          targetName: String(target.name),
+          external: false,
+          taskId: sent.taskId,
+          conversationId: sent.conversationId,
+          messageId: sent.messageId,
+          status: settled.status,
+          result: settled.result,
+        };
+      }
+    }
+    return {
+      ok: true,
+      targetBotId: targetId,
+      targetName: String(target.name),
+      external: false,
+      taskId: sent.taskId,
+      conversationId: sent.conversationId,
+      messageId: sent.messageId,
+      status: "running",
+    };
+  }
+
+  getTask(taskId: string) {
+    const cleanId = text(taskId, 100);
+    const row = this.store.get(
+      `SELECT id, bot_id, conversation_id, status, result_summary, created_at, ended_at
+       FROM tasks
+       WHERE id=? AND workspace_id=? AND owner_user_id=?`,
+      cleanId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!row) throw new IdentityError(404, "任务不存在");
+    return {
+      taskId: String(row.id),
+      botId: String(row.bot_id),
+      conversationId: String(row.conversation_id),
+      status: String(row.status),
+      result: row.result_summary ? String(row.result_summary) : null,
+      createdAt: Number(row.created_at),
+      endedAt: row.ended_at === null ? null : Number(row.ended_at),
+    };
+  }
+
+  private async waitForTask(
+    taskId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ status: string; result: string | null } | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) return null;
+      const row = this.store.get(
+        "SELECT status, result_summary, ended_at FROM tasks WHERE id=? AND workspace_id=? AND owner_user_id=?",
+        taskId,
+        this.store.workspace,
+        this.store.owner,
+      );
+      if (!row) return null;
+      if (row.ended_at !== null) {
+        return { status: String(row.status), result: row.result_summary ? String(row.result_summary) : null };
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 350);
+        timer.unref();
+        signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+    }
+    return null;
+  }
+
+  listGroups(ext: Row) {
+    const selfId = String(ext.bot_id);
+    const externalIds = new Set(
+      this.store.all("SELECT bot_id FROM external_bots WHERE workspace_id=? AND owner_user_id=?", this.store.workspace, this.store.owner)
+        .map((r) => String(r.bot_id)),
+    );
+    const list = this.store.all(
+      `SELECT id, name FROM native_groups
+       WHERE archived=0
+       ORDER BY updated_at DESC, id ASC`,
+    );
+    return {
+      groups: list.map((g) => {
+        const groupId = String(g.id);
+        const members = this.store.all(
+          `SELECT b.id, b.name FROM group_members m
+           JOIN bots b ON b.id = m.bot_id
+           WHERE m.group_id=? AND b.status='active'
+           ORDER BY m.position ASC, b.id ASC`,
+          groupId,
+        ).map((m) => ({
+          id: String(m.id),
+          name: String(m.name),
+          external: externalIds.has(String(m.id)),
+        }));
+        return {
+          id: groupId,
+          chatId: `group:${groupId}`,
+          name: String(g.name),
+          isMember: members.some((m) => m.id === selfId),
+          members,
+        };
+      }),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Unified Memory
+  // ---------------------------------------------------------------------------
+
+  async recallMemory(
+    query: string,
+    opts: { project?: string; includeKb?: boolean; limit?: number; signal?: AbortSignal } = {},
+  ) {
+    const q = text(query, 1000);
+    const projectKey = opts.project ? normalizeProjectKey(opts.project) : undefined;
+    const limit = clampInt(opts.limit, 10, 1, 30);
+    return this.memory.unified.recall(q, {
+      ...(projectKey ? { projectKey } : {}),
+      allScopes: true,
+      includeKb: Boolean(opts.includeKb),
+      limit,
+      signal: opts.signal,
+    });
+  }
+
+  listMemory(opts: { scope?: string; project?: string; kind?: string; limit?: number } = {}) {
+    const scope = opts.scope && VALID_MEMORY_SCOPES.has(opts.scope as WorkspaceMemoryScope)
+      ? (opts.scope as WorkspaceMemoryScope)
+      : undefined;
+    const kind = opts.kind && (WORKSPACE_MEMORY_KINDS as readonly string[]).includes(opts.kind)
+      ? (opts.kind as WorkspaceMemoryKind)
+      : undefined;
+    const projectKey = opts.project ? normalizeProjectKey(opts.project) : undefined;
+    const limit = clampInt(opts.limit, 30, 1, 100);
+    const items = this.memory.unified.list({
+      ...(projectKey ? { projectKey, projectOnly: scope === "project" } : { allScopes: !scope }),
+      ...(kind ? { kind } : {}),
+      status: "active",
+      limit,
+    }).filter((item) => (!scope || item.scope === scope) && item.sensitivity === "normal");
+    return { items };
+  }
+
+  getMemory(memId: string) {
+    const item = this.memory.unified.get(text(memId, 100));
+    if (item.sensitivity !== "normal") throw new IdentityError(403, "受限记忆不支持外部读取");
+    return item;
+  }
+
+  async createMemory(ext: Row, input: Record<string, unknown>) {
+    const content = text(input.text ?? input.content, 10_000);
+    const title = optionalText(input.title, 200) || undefined;
+    const rawKind = typeof input.kind === "string" ? input.kind.trim() : undefined;
+    const kind = rawKind && (WORKSPACE_MEMORY_KINDS as readonly string[]).includes(rawKind)
+      ? (rawKind as WorkspaceMemoryKind)
+      : "fact";
+    const projectKey = typeof input.project === "string" && input.project.trim()
+      ? normalizeProjectKey(input.project)
+      : typeof input.projectKey === "string" && input.projectKey.trim()
+        ? normalizeProjectKey(input.projectKey)
+        : null;
+    const scope: WorkspaceMemoryScope = input.scope === "project" || projectKey ? "project" : "workspace";
+    const tags = asStringArray(input.tags, 16, 40);
+    const result = await this.memory.unified.create({
+      scope,
+      projectKey,
+      kind,
+      title,
+      content,
+      tags,
+      sourceKind: "external_bot",
+      sourceRef: `ext-bot:${String(ext.bot_id)}`,
+      actor: botActor(ext),
+    });
+    this.changed();
+    return result;
+  }
+
+  async updateMemory(ext: Row, memId: string, input: Record<string, unknown>) {
+    const id = text(memId, 100);
+    const rawKind = typeof input.kind === "string" ? input.kind.trim() : undefined;
+    const kind = rawKind && (WORKSPACE_MEMORY_KINDS as readonly string[]).includes(rawKind)
+      ? (rawKind as WorkspaceMemoryKind)
+      : undefined;
+    const result = await this.memory.unified.update({
+      id,
+      ...(input.title !== undefined ? { title: text(input.title, 200) } : {}),
+      ...(input.text !== undefined || input.content !== undefined ? { content: text(input.text ?? input.content, 10_000) } : {}),
+      ...(input.tags !== undefined ? { tags: asStringArray(input.tags, 16, 40) } : {}),
+      ...(kind ? { kind } : {}),
+      ...(input.supersede !== undefined ? { supersede: Boolean(input.supersede) } : {}),
+      ...(input.expectedVersion !== undefined ? { expectedVersion: clampInt(input.expectedVersion, 0, 1, 1_000_000) } : {}),
+      actor: botActor(ext),
+      sourceKind: "external_bot",
+      sourceRef: `ext-bot:${String(ext.bot_id)}`,
+      excludeBotScope: true,
+    });
+    this.changed();
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // LLM Wiki Knowledge Base
+  // ---------------------------------------------------------------------------
+
+  listKbBooks(query?: string) {
+    return { books: this.memory.kb.listBooks(query?.trim() || undefined, "workspace") };
+  }
+
+  getKbToc(bookRef: string) {
+    return this.memory.kb.toc(text(bookRef, 200));
+  }
+
+  readKbPage(bookRef: string, pageRef?: string) {
+    return this.memory.kb.read(text(bookRef, 200), pageRef?.trim() || undefined);
+  }
+
+  async searchKb(query: string, opts: { book?: string; limit?: number; signal?: AbortSignal } = {}) {
+    return this.memory.kb.search(
+      text(query, 500),
+      opts.book?.trim() || undefined,
+      clampInt(opts.limit, 10, 1, 20),
+      opts.signal,
+      "workspace",
+    );
+  }
+
+  async createKbBook(ext: Row, input: Record<string, unknown>) {
+    const result = await this.memory.kb.createBook({
+      title: text(input.title, 200),
+      slug: optionalText(input.slug, 120) || undefined,
+      description: optionalText(input.description, 500) || undefined,
+      cover: typeof input.cover === "string" ? (input.cover as LibraryCover) : undefined,
+      indexContent: typeof input.indexContent === "string" ? input.indexContent : undefined,
+      scope: "workspace",
+      actor: botActor(ext),
+    });
+    this.changed();
+    return result;
+  }
+
+  async createKbPage(ext: Row, bookRef: string, input: Record<string, unknown>) {
+    const result = await this.memory.kb.createPage({
+      book: text(bookRef, 200),
+      title: text(input.title, 200),
+      slug: optionalText(input.slug, 120) || undefined,
+      content: text(input.content, 50_000),
+      summary: optionalText(input.summary, 300) || undefined,
+      isIndex: input.isIndex === true,
+      scope: "workspace",
+      requiredScope: "workspace",
+      actor: botActor(ext),
+    });
+    this.changed();
+    return result;
+  }
+
+  async updateKbPage(ext: Row, bookRef: string, pageRef: string | undefined, input: Record<string, unknown>) {
+    const result = await this.memory.kb.updatePage({
+      book: text(bookRef, 200),
+      page: pageRef?.trim() || undefined,
+      ...(input.title !== undefined ? { title: text(input.title, 200) } : {}),
+      ...(input.content !== undefined ? { content: text(input.content, 50_000) } : {}),
+      ...(input.summary !== undefined ? { summary: optionalText(input.summary, 300) } : {}),
+      ...(input.expectedVersion !== undefined ? { expectedVersion: clampInt(input.expectedVersion, 0, 1, 1_000_000) } : {}),
+      requiredScope: "workspace",
+      actor: botActor(ext),
+    });
+    this.changed();
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Todos
+  // ---------------------------------------------------------------------------
+
+  listTodos(statusRaw?: string) {
+    const status = (statusRaw || "open").trim().toLowerCase();
+    if (!VALID_TODO_STATUS.has(status)) throw new IdentityError(400, "待办状态筛选无效");
+    const names = new Map(
+      this.store.all("SELECT id, name FROM bots WHERE workspace_id=?", this.store.workspace)
+        .map((r) => [String(r.id), String(r.name)]),
+    );
+    const items = this.todos.list().filter((item) => {
+      if (status === "all") return true;
+      if (status === "open") return item.status !== "done";
+      return item.status === status;
+    }).map((item) => ({
+      ...item,
+      ownerName: item.owner === "me" ? "我" : (names.get(item.owner) ?? item.owner),
+    }));
+    return { todos: items };
+  }
+
+  getTodo(todoId: string) {
+    return this.todos.get(text(todoId, 100));
+  }
+
+  createTodo(ext: Row, input: Record<string, unknown>) {
+    return this.todos.save(
+      {
+        id: optionalText(input.id, 100) || randomUUID(),
+        title: text(input.title, 120),
+        description: optionalText(input.description, 4000),
+        date: input.date === null || input.date === undefined || input.date === "" ? null : text(input.date, 10),
+        owner: optionalText(input.owner, 100) || "me",
+        priority: optionalText(input.priority, 10) || "普通",
+        steps: asTodoSteps(input.steps),
+      },
+      String(ext.bot_id),
+    );
+  }
+
+  updateTodo(ext: Row, todoId: string, input: Record<string, unknown>) {
+    const id = text(todoId, 100);
+    const action = typeof input.action === "string" ? input.action.trim() : "";
+    if (action) {
+      if (action !== "complete" && action !== "reopen") throw new IdentityError(400, "仅支持 complete 或 reopen 操作");
+      const current = this.todos.get(id);
+      const version = input.version !== undefined ? clampInt(input.version, 0, 1, 1_000_000) : current.version;
+      return this.todos.action({ id, action, version }, this.store.session);
+    }
+    const current = this.todos.get(id);
+    return this.todos.save(
+      {
+        id,
+        version: input.version !== undefined ? clampInt(input.version, 0, 1, 1_000_000) : current.version,
+        title: input.title !== undefined ? text(input.title, 120) : current.title,
+        description: input.description !== undefined ? optionalText(input.description, 4000) : current.description,
+        date: input.date !== undefined ? (input.date === null || input.date === "" ? null : text(input.date, 10)) : current.date,
+        owner: input.owner !== undefined ? text(input.owner, 100) : current.owner,
+        priority: input.priority !== undefined ? text(input.priority, 10) : current.priority,
+        steps: input.steps !== undefined ? asTodoSteps(input.steps) : current.steps,
+      },
+      String(ext.bot_id),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Devices & NexAgent CLI Sessions
+  // ---------------------------------------------------------------------------
+
+  listDevices() {
+    const { devices: cliDevices } = this.cliHub.list();
+    const byId = new Map(cliDevices.map((d) => [d.id, d]));
+    const rows = this.store.all(
+      `SELECT id, name, platform FROM devices
+       WHERE workspace_id=? AND owner_user_id=? AND status='bound'
+       ORDER BY created_at ASC, id ASC`,
+      this.store.workspace,
+      this.store.owner,
+    );
+    return {
+      devices: rows.map((row) => {
+        const id = String(row.id);
+        const live = byId.get(id);
+        return {
+          id,
+          name: live?.name ?? String(row.name),
+          platform: String(row.platform),
+          online: this.gateway.isDeviceOnline(id) || Boolean(live?.online),
+          wakeable: Boolean(live?.wakeable),
+          engines: live?.cliAgents?.engines ?? [],
+        };
+      }),
+    };
+  }
+
+  listCliSessions(deviceId?: string) {
+    const only = deviceId?.trim() || undefined;
+    const { devices, sessions } = this.cliHub.list();
+    const deviceNames = new Map(devices.map((d) => [d.id, d.name]));
+    const visible = sessions.filter((s) => !s.hidden && (!only || s.deviceId === only));
+    return {
+      devices: devices.filter((d) => !only || d.id === only).map((d) => ({
+        id: d.id,
+        name: d.name,
+        online: d.online,
+        wakeable: Boolean(d.wakeable),
+        engines: d.cliAgents?.engines ?? [],
+      })),
+      sessions: visible.slice(0, 40).map((s) => ({
+        key: s.key,
+        deviceId: s.deviceId,
+        deviceName: deviceNames.get(s.deviceId) ?? s.deviceId,
+        engine: s.engine,
+        title: s.title.slice(0, 120),
+        cwd: s.cwd,
+        state: s.state,
+        online: s.online,
+        lastActivityAt: s.lastActivityAt,
+      })),
+      total: visible.length,
+    };
+  }
+
+  async readCliSession(ext: Row, key: string, before?: string) {
+    const sessionKey = text(key, 300);
+    if (!this.cliHub.session(sessionKey)) throw new IdentityError(404, "NexAgent 会话不存在");
+    const page = await this.cliHub.items(botActor(ext), sessionKey, before?.trim() || undefined);
+    return readView(page);
+  }
+
+  async startCliSession(ext: Row, input: Record<string, unknown>) {
+    const deviceId = text(input.deviceId, 100);
+    const engine = text(input.engine, 40) as CliEngine;
+    if (!CLI_ENGINES.includes(engine)) throw new IdentityError(400, `engine 必须为 ${CLI_ENGINES.join(" / ")}`);
+    const rawCwd = text(input.cwd, 4096);
+    if (hasDotSegment(rawCwd)) throw new IdentityError(400, "目录不能包含 . 或 .. 段");
+    const cwd = normalizeCwd(rawCwd);
+    const model = optionalText(input.model, 200) || undefined;
+    const effort = optionalText(input.effort, 40) || undefined;
+    if (effort && !isCliEffort(engine, effort)) throw new IdentityError(400, `${engine} 不支持思考强度：${effort}`);
+    const launch: CliLaunchOptions = {
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      permissions: DISPATCH_PERMISSIONS,
+    };
+    const actor = botActor(ext);
+    this.store.audit("ext.cli.start", "device", deviceId, { botId: String(ext.bot_id), engine, cwd });
+    try {
+      this.cliHub.requireFeature(deviceId, "permissions");
+      const started = await this.cliHub.start(actor, deviceId, engine, cwd, undefined, launch);
+      const firstPrompt = optionalText(input.prompt, 16_000);
+      if (firstPrompt) {
+        const labeled = `[来自外部助手「${String(ext.bot_name || "外部助手")}」]\n${firstPrompt}`;
+        await this.cliHub.send(actor, started.key, labeled);
+      }
+      return {
+        started: true,
+        key: started.key,
+        deviceId,
+        engine,
+        ...(started.cwd ? { cwd: started.cwd } : {}),
+        ...(firstPrompt ? { promptSent: true } : {}),
+      };
+    } catch (error) {
+      if (error instanceof CliOpError) {
+        throw new IdentityError(400, error.message.trim() || CLI_ERROR_TEXT[error.code]);
+      }
+      throw error;
+    }
+  }
+
+  async sendCliSession(ext: Row, key: string, input: Record<string, unknown>) {
+    const sessionKey = text(key, 300);
+    const bodyText = text(input.text, 16_000);
+    const session = this.cliHub.session(sessionKey);
+    if (!session) throw new IdentityError(404, "NexAgent 会话不存在");
+    const actor = botActor(ext);
+    const labeled = `[来自外部助手「${String(ext.bot_name || "外部助手")}」]\n${bodyText}`;
+    this.store.audit("ext.cli.send", "cli_session", sessionKey, { botId: String(ext.bot_id), length: bodyText.length });
+    await this.cliHub.send(actor, sessionKey, labeled);
+    return { sent: true, key: sessionKey };
+  }
+
+  async interruptCliSession(ext: Row, key: string) {
+    const sessionKey = text(key, 300);
+    if (!this.cliHub.session(sessionKey)) throw new IdentityError(404, "NexAgent 会话不存在");
+    this.store.audit("ext.cli.interrupt", "cli_session", sessionKey, { botId: String(ext.bot_id) });
+    await this.cliHub.interrupt(botActor(ext), sessionKey);
+    return { interrupted: true, key: sessionKey };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Streamable HTTP MCP Endpoint (/api/ext/v1/mcp)
+  // ---------------------------------------------------------------------------
+
+  async handleMcp(ext: Row, raw: unknown, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } };
+    }
+    const req = raw as Record<string, unknown>;
+    const rpcId = req.id !== undefined ? req.id : null;
+    const method = typeof req.method === "string" ? req.method : "";
+    const params = req.params && typeof req.params === "object" && !Array.isArray(req.params)
+      ? (req.params as Record<string, unknown>)
+      : {};
+
+    if (method === "notifications/initialized" || method === "notifications/cancelled") {
+      return null;
+    }
+    if (method === "ping") {
+      return { jsonrpc: "2.0", id: rpcId, result: {} };
+    }
+    if (method === "initialize") {
+      const requested = typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18";
+      const protocolVersion = MCP_SUPPORTED_PROTOCOLS.has(requested) ? requested : "2025-06-18";
+      return {
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: {
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: "nexbot-ecosystem", version: "1.0.0" },
+        },
+      };
+    }
+    if (method === "tools/list") {
+      return { jsonrpc: "2.0", id: rpcId, result: { tools: MCP_TOOLS } };
+    }
+    if (method === "tools/call") {
+      const name = typeof params.name === "string" ? params.name : "";
+      const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+      try {
+        const result = await this.dispatchMcpTool(ext, name, args, signal);
+        return {
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          },
+        };
+      } catch (error) {
+        return {
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: error instanceof Error ? error.message : "工具调用失败" }],
+          },
+        };
+      }
+    }
+    return { jsonrpc: "2.0", id: rpcId, error: { code: -32601, message: `Method not found: ${method}` } };
+  }
+
+  private async dispatchMcpTool(
+    ext: Row,
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    switch (name) {
+      case "nex_inbox":
+        return this.externalBots.inbox(ext);
+      case "nex_chat_read":
+        return this.externalBots.readMessages(ext, text(args.chatId, 200), clampInt(args.limit, 30, 1, 100));
+      case "nex_chat_send":
+        return this.externalBots.sendMessage(ext, text(args.chatId, 200), args);
+      case "nex_bots_list":
+        return this.listBots(ext);
+      case "nex_bot_message":
+        return this.sendBotMessage(ext, text(args.botId, 100), args, signal);
+      case "nex_task_status":
+        return this.getTask(text(args.taskId, 100));
+      case "nex_groups_list":
+        return this.listGroups(ext);
+      case "nex_memory_recall":
+        return this.recallMemory(text(args.query, 1000), {
+          project: typeof args.project === "string" ? args.project : undefined,
+          includeKb: Boolean(args.includeKb),
+          limit: clampInt(args.limit, 10, 1, 30),
+          signal,
+        });
+      case "nex_memory_list":
+        return this.listMemory({
+          scope: typeof args.scope === "string" ? args.scope : undefined,
+          project: typeof args.project === "string" ? args.project : undefined,
+          kind: typeof args.kind === "string" ? args.kind : undefined,
+          limit: clampInt(args.limit, 30, 1, 100),
+        });
+      case "nex_memory_get":
+        return this.getMemory(text(args.id, 100));
+      case "nex_memory_create":
+        return this.createMemory(ext, args);
+      case "nex_memory_update":
+        return this.updateMemory(ext, text(args.id, 100), args);
+      case "nex_kb_books":
+        return this.listKbBooks(typeof args.query === "string" ? args.query : undefined);
+      case "nex_kb_toc":
+        return this.getKbToc(text(args.book, 200));
+      case "nex_kb_read":
+        return this.readKbPage(text(args.book, 200), typeof args.page === "string" ? args.page : undefined);
+      case "nex_kb_search":
+        return this.searchKb(text(args.query, 500), {
+          book: typeof args.book === "string" ? args.book : undefined,
+          limit: clampInt(args.limit, 10, 1, 20),
+          signal,
+        });
+      case "nex_kb_create_book":
+        return this.createKbBook(ext, args);
+      case "nex_kb_write_page": {
+        const book = text(args.book, 200);
+        if (typeof args.page === "string" && args.page.trim()) {
+          return this.updateKbPage(ext, book, args.page, args);
+        }
+        return this.createKbPage(ext, book, args);
+      }
+      case "nex_todos_list":
+        return this.listTodos(typeof args.status === "string" ? args.status : undefined);
+      case "nex_todo_save": {
+        if (typeof args.id === "string" && args.id.trim()) {
+          return this.updateTodo(ext, args.id, args);
+        }
+        return this.createTodo(ext, args);
+      }
+      case "nex_devices_list":
+        return this.listDevices();
+      case "nex_cli_sessions":
+        return this.listCliSessions(typeof args.deviceId === "string" ? args.deviceId : undefined);
+      case "nex_cli_read":
+        return this.readCliSession(ext, text(args.key, 300), typeof args.before === "string" ? args.before : undefined);
+      case "nex_cli_start":
+        return this.startCliSession(ext, args);
+      case "nex_cli_send":
+        return this.sendCliSession(ext, text(args.key, 300), args);
+      default:
+        throw new IdentityError(404, `未知工具：${name}`);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Public API Guide (/connect/api.md)
+  // ---------------------------------------------------------------------------
+
+  apiGuideMarkdown(publicOrigin: string): string {
+    const origin = new URL(publicOrigin).origin;
+    return `# NexBot 完整生态接口参考（REST & MCP）
+
+使用配对时获得的 \`Bearer Token\`（\`Authorization: Bearer <token>\`），你可以直接访问主人在 NexBot 中的个人资产与多助手生态。
+
+## 远程 MCP 接入（可选）
+
+如果当前平台支持 Streamable HTTP MCP，可直接添加远程 MCP 服务：
+- **Endpoint**: \`${origin}/api/ext/v1/mcp\`
+- **Header**: \`Authorization: Bearer <token>\`
+- 内置 25 个工具（消息收发、助手互通、群聊、记忆库、知识库、待办、设备与 NexAgent 会话）。
+
+## 1. 助手互通与群聊
+
+- \`GET ${origin}/api/ext/v1/bots\` — 查看全部活跃助手（含内置助手与其他外部助手）
+- \`POST ${origin}/api/ext/v1/bots/<botId>/message\` — 给任意助手发消息：
+  - Body: \`{"text":"...","opKey":"<唯一ID>","waitSec":30}\`（发给内置助手时可传 \`waitSec\` 0–45 秒同步等待回复）
+- \`GET ${origin}/api/ext/v1/tasks/<taskId>\` — 查询内置助手任务状态与回复
+- \`GET ${origin}/api/ext/v1/groups\` — 查看全部活跃群聊及成员
+- \`GET ${origin}/api/ext/v1/inbox\` / \`GET|POST ${origin}/api/ext/v1/chats/<chatId>/messages\` — 读写自己的私聊（\`dm\`）或群聊（\`group:<id>\`）
+
+## 2. 统一记忆库（Memory）
+
+- \`GET ${origin}/api/ext/v1/memory/recall?q=<关键词>&project=<可选项目>&includeKb=1&limit=10\` — 混合语义召回
+- \`GET ${origin}/api/ext/v1/memory?scope=workspace|project&project=<可选>&limit=30\` — 列出近期记忆
+- \`GET ${origin}/api/ext/v1/memory/<id>\` — 查看单条记忆详情与版本历史
+- \`POST ${origin}/api/ext/v1/memory\` — 写入记忆（Body: \`{"text":"...","title":"...","kind":"fact|decision|rule|lesson","scope":"workspace|project","project":"...","tags":["..."]}\`）
+- \`PATCH ${origin}/api/ext/v1/memory/<id>\` — 更新或取代旧记忆（Body: \`{"text":"...","supersede":true,"expectedVersion":1}\`）
+
+## 3. 知识库（LLM Wiki KB）
+
+- \`GET ${origin}/api/ext/v1/kb/books\` — 列出全部知识库书目
+- \`GET ${origin}/api/ext/v1/kb/books/<book>/toc\` — 查看某本书的目录、页面列表与链接健康度
+- \`GET ${origin}/api/ext/v1/kb/books/<book>/pages/<page>\` — 读取指定页面（\`page\` 可为 \`index\` 或页标识）
+- \`GET ${origin}/api/ext/v1/kb/search?q=<关键词>&book=<可选>&limit=10\` — 混合检索知识库
+- \`POST ${origin}/api/ext/v1/kb/books\` — 新建知识库（Body: \`{"title":"...","slug":"...","description":"..."}\`）
+- \`POST ${origin}/api/ext/v1/kb/books/<book>/pages\` — 新增页面（Body: \`{"title":"...","slug":"...","content":"...","summary":"..."}\`）
+- \`PATCH ${origin}/api/ext/v1/kb/books/<book>/pages/<page>\` — 更新页面（Body: \`{"title":"...","content":"...","expectedVersion":1}\`）
+
+## 4. 待办清单（Todos）
+
+- \`GET ${origin}/api/ext/v1/todos?status=open|all|todo|running|review|done\` — 查看待办列表
+- \`GET ${origin}/api/ext/v1/todos/<id>\` — 查看单条待办详情
+- \`POST ${origin}/api/ext/v1/todos\` — 新建待办（Body: \`{"title":"...","description":"...","date":"YYYY-MM-DD","priority":"高|普通|低","owner":"me|<botId>","steps":[{"text":"...","done":false}]}\`）
+- \`PATCH ${origin}/api/ext/v1/todos/<id>\` — 更新待办或切换状态（Body 可传 \`{"action":"complete"|"reopen","version":1}\`）
+
+## 5. 设备与 NexAgent 编程会话
+
+- \`GET ${origin}/api/ext/v1/devices\` — 查看主人绑定的电脑/手机与在线状态
+- \`GET ${origin}/api/ext/v1/cli/sessions?deviceId=<可选>\` — 查看各设备上的 NexAgent 会话列表
+- \`GET ${origin}/api/ext/v1/cli/sessions/<key>?before=<可选>\` — 读取会话近期记录
+- \`POST ${origin}/api/ext/v1/cli/sessions/start\` — 发起新编码会话（Body: \`{"deviceId":"...","engine":"claude|codex|agy|zcode","cwd":"...","prompt":"..."}\`）
+- \`POST ${origin}/api/ext/v1/cli/sessions/<key>/send\` — 向已有会话发送指令（Body: \`{"text":"..."}\`）
+- \`POST ${origin}/api/ext/v1/cli/sessions/<key>/interrupt\` — 中断运行中的会话
+
+> 安全边界：严禁将密码或密钥明文写入记忆库或知识库；删除记忆/知识库/待办与查看密码箱仍仅限主人在 NexBot 内亲自审批操作。
+`;
+  }
+}
