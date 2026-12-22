@@ -12,12 +12,11 @@ struct AgentDetailView: View {
     @State private var busyTask: String?
 
     enum Sheet: Identifiable {
-        case avatar, externalDevice, identity, routine(Routine), occurrence(RoutineOccurrence), job(String)
+        case avatar, identity, routine(Routine), occurrence(RoutineOccurrence), job(String)
         var id: String {
             switch self {
             case .occurrence(let o): "occurrence-\(o.id)"
             case .avatar: "avatar"
-            case .externalDevice: "external-device"
             case .identity: "identity"
             case .routine(let r): "routine-\(r.id)"
             case .job(let id): "job-\(id)"
@@ -58,11 +57,6 @@ struct AgentDetailView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(IOSToneRadius.xl)
             case .avatar: AvatarPickerSheet(workspace: workspace, botID: botID)
-            case .externalDevice:
-                ExternalBotDeviceSheet(workspace: workspace, botID: botID, onEditAvatar: { sheet = .avatar }) { sheet = nil }
-                    .presentationDetents([.height(220)])
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(IOSToneRadius.xl)
             case .identity: AgentEditorSheet(workspace: workspace, botID: botID)
             case .routine(let routine):
                 RoutinePlanDetailView(workspace: workspace, routine: routine)
@@ -111,15 +105,25 @@ struct AgentDetailView: View {
     private var header: some View {
         VStack(spacing: 4) {
             if let bot {
-                Button { sheet = bot.externalLinkedDeviceID != nil ? .externalDevice : .avatar } label: {
-                    if case .plush = workspace.appearance(of: bot) {
-                        workspace.avatar(of: bot, size: 144, animated: true)
-                    } else {
-                        workspace.avatar(of: bot, size: 96, animated: true)
+                if bot.externalLinkedDeviceID != nil {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: botID, onOpenDevices: { nav.openDevices() }, onEditAvatar: { sheet = .avatar }) {
+                        if case .plush = workspace.appearance(of: bot) {
+                            workspace.avatar(of: bot, size: 144, animated: true)
+                        } else {
+                            workspace.avatar(of: bot, size: 96, animated: true)
+                        }
                     }
+                } else {
+                    Button { sheet = .avatar } label: {
+                        if case .plush = workspace.appearance(of: bot) {
+                            workspace.avatar(of: bot, size: 144, animated: true)
+                        } else {
+                            workspace.avatar(of: bot, size: 96, animated: true)
+                        }
+                    }
+                    .iosTonePress(.button)
+                    .accessibilityLabel("更换 \(bot.name) 的头像")
                 }
-                .iosTonePress(.button)
-                .accessibilityLabel(bot.externalLinkedDeviceID != nil ? "\(bot.name) 设备操作" : "更换 \(bot.name) 的头像")
             }
             Button { sheet = .identity } label: {
                 Text(bot?.name ?? "").font(Theme.font(20, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)

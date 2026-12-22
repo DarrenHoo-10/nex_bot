@@ -2764,7 +2764,7 @@ export class CliAgentHub {
   async ensureAwake(deviceId: string, op: CliOp): Promise<void> {
     if (!CLI_WAKE_OPS.has(op) || this.closed || this.caps.has(deviceId) || !this.onWakeDevice) return;
     if (!this.wakeableDevicesProvider?.().has(deviceId)) return;
-    await this.onWakeDevice(deviceId, 25_000).catch(() => undefined);
+    await this.onWakeDevice(deviceId, 60_000).catch(() => undefined);
   }
 
   /** Sends one operation to a device and waits for its answer. A mutating

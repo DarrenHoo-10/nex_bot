@@ -32,7 +32,7 @@ import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES, chatArchiveMime, chatA
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelRight, Power, Sparkles, Square, X } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelRight, Sparkles, Square, X } from "lucide-react";
 import { agentModeAvailable, api, desktop, getSessionAuthVersion, modelName, modelStatusBanner, openJob, reportSuspectedAuthFailure, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
@@ -43,6 +43,7 @@ import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker, UserAvatarPicker } from "./components/AvatarPicker";
 import { UserAvatarProvider } from "./components/UserAvatar";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
+import { ExternalDeviceMenu } from "./components/ExternalDeviceMenu";
 import { appearanceOf, firstCreatedBotId } from "./avatars/appearance";
 import { AgentAvatar as Avatar, ThinkingAvatar } from "./components/AgentAvatar";
 import { OnboardingChecklist } from "./components/OnboardingChecklist";
@@ -864,7 +865,7 @@ export function AgentDesktop() {
   const [externalWaitNow, setExternalWaitNow] = useState(() => Date.now());
   const [deviceActionBusy, setDeviceActionBusy] = useState(false);
   const [deviceActionError, setDeviceActionError] = useState<{ kind: "wake" | "sleep"; deviceId: string; message: string } | null>(null);
-  const [externalDeviceDialog, setExternalDeviceDialog] = useState<{ botId: string; allowAvatarEdit?: boolean } | null>(null);
+  const [externalDeviceMenu, setExternalDeviceMenu] = useState<{ botId: string; anchor: HTMLElement; allowAvatarEdit?: boolean } | null>(null);
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
   const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
@@ -2469,7 +2470,10 @@ export function AgentDesktop() {
     if(selected.current===match.botId && !conversation)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
     else setBotId(match.botId);
   };
-  const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceDialog(null); setDialog(null); }, []);
+  const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceMenu(null); setDialog(null); }, []);
+  useEffect(() => {
+    setExternalDeviceMenu(null);
+  }, [page, showingAgentWorkspace]);
   useEffect(() => {
     if (deviceActionError?.kind !== "wake") return;
     if (!state?.onlineDevices?.includes(deviceActionError.deviceId)) return;
@@ -2485,7 +2489,7 @@ export function AgentDesktop() {
     try {
       const res = await api<{ ok?: boolean; detail?: string; online?: boolean }>("external-bots/wake", {
         deviceId,
-        waitOnlineMs: 45_000,
+        waitOnlineMs: 60_000,
       });
       await reload();
       if (res && res.ok === false && !res.online) {
@@ -2520,12 +2524,18 @@ export function AgentDesktop() {
   }, [deviceActionBusy, reload]);
   const wakeLinkedDevice = useCallback(() => wakeExternalDeviceById(linkedDeviceId), [wakeExternalDeviceById, linkedDeviceId]);
   const sleepLinkedDevice = useCallback(() => sleepExternalDeviceById(linkedDeviceId), [sleepExternalDeviceById, linkedDeviceId]);
-  const openExternalDeviceDialog = useCallback((targetBotId: string, allowAvatarEdit = false) => {
+  const closeExternalDeviceMenu = useCallback(() => {
+    setExternalDeviceMenu(null);
+  }, []);
+  const openExternalDeviceMenu = useCallback((targetBotId: string, anchor: HTMLElement, allowAvatarEdit = false) => {
     const target = state?.bots.find((entry) => entry.id === targetBotId);
     if (!target?.external_linked_device_id) return;
     setDeviceActionError(null);
-    setExternalDeviceDialog({ botId: targetBotId, allowAvatarEdit });
-    setDialog("external-bot-device");
+    setExternalDeviceMenu((current) =>
+      current?.botId === targetBotId && current.anchor === anchor
+        ? null
+        : { botId: targetBotId, anchor, allowAvatarEdit },
+    );
   }, [state?.bots]);
   const select = useCallback((target: string) => {
     const hadHistoryTarget = !!historyTarget.current;
@@ -2541,6 +2551,7 @@ export function AgentDesktop() {
     setBotId(target);
     setPage("agent");
     setSidebarOpen(false);
+    setExternalDeviceMenu(null);
     setError("");
   }, [latestMessages, conversation, jobView, armChatEntry]);
   const assistantAction=(id:string,action:"reset_memory"|"delete")=>setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>);
@@ -2901,11 +2912,11 @@ export function AgentDesktop() {
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
         {planRow}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} onAvatarClick={linkedDeviceId ? () => openExternalDeviceDialog(botId, false) : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} onOpenSecretVault={openSecretsVault} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} onAvatarClick={linkedDeviceId ? (anchor) => openExternalDeviceMenu(botId, anchor, false) : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} onOpenSecretVault={openSecretsVault} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { bumpDraftRevision(draftKey); replyJobDrafts.current.delete(draftKey); setReplyJob(undefined); editDrafts.current.set(draftKey, str(m.id)); setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, botId, linkedDeviceId, openExternalDeviceDialog, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, openSecretsVault, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions, notes, updateNotes]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, botId, linkedDeviceId, openExternalDeviceMenu, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, openSecretsVault, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions, notes, updateNotes]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -3037,7 +3048,7 @@ export function AgentDesktop() {
     : null;
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={(id) => openExternalDeviceDialog(id, false)} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={(id, anchor) => openExternalDeviceMenu(id, anchor, false)} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -3053,38 +3064,6 @@ export function AgentDesktop() {
     void reload();
     select(id);
   }}/> : dialog === "user-avatar" ? (state.userAvatar && <UserAvatarPicker current={state.userAvatar} onChange={reload} close={closeDialog}/>)
-    : dialog === "external-bot-device" && externalDeviceDialog ? (() => {
-      const targetBot = state.bots.find((entry) => entry.id === externalDeviceDialog.botId);
-      const targetDeviceId = str(targetBot?.external_linked_device_id);
-      if (!targetBot || !targetDeviceId) return null;
-      const targetDeviceRow = state.devices.find((d) => d.id === targetDeviceId);
-      const targetDeviceName = str(targetDeviceRow?.name) || "Grok 云电脑";
-      const targetOnline = Boolean(state.onlineDevices?.includes(targetDeviceId));
-      const targetWakeFailed = str(targetBot.external_wake_status) === "failed";
-      const targetWakeNotice = targetWakeFailed
-        ? (str(targetBot.external_wake_error) ? `唤醒失败：${str(targetBot.external_wake_error)}` : "唤醒已失效，请重新绑定")
-        : "";
-      return <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget) closeDialog(); }} onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true" aria-label="云电脑设备操作">
-        <div className="ext-device-dialog-head">
-          <Avatar bot={targetBot} allBots={state.bots} size={42} state={targetWakeFailed ? "failed" : "idle"}/>
-          <div className="ext-device-dialog-meta">
-            <strong>{targetDeviceName}</strong>
-            <span className="ext-device-dialog-status">
-              <span className={`ext-bot-dot ${deviceActionBusy ? "is-waiting" : targetOnline ? "is-online" : targetWakeFailed ? "is-error" : "is-waiting"}`}/>
-              {deviceActionBusy ? (targetOnline ? "正在休眠…" : "唤醒中…") : targetOnline ? "在线" : targetWakeFailed ? "唤醒失效" : "休眠中"}
-            </span>
-          </div>
-        </div>
-        {(deviceActionError?.message || targetWakeNotice) ? <p className="ext-device-dialog-error" role="alert">{deviceActionError?.message || targetWakeNotice}</p> : null}
-        <div className="ext-device-dialog-actions">
-          {externalDeviceDialog.allowAvatarEdit ? <button type="button" disabled={deviceActionBusy} onClick={editAvatar}>更换头像</button> : null}
-          {targetOnline
-            ? <button type="button" disabled={deviceActionBusy || !connected} onClick={() => void sleepExternalDeviceById(targetDeviceId)}>休眠设备</button>
-            : <button type="button" className="primary" disabled={deviceActionBusy || !connected} onClick={() => void wakeExternalDeviceById(targetDeviceId)}><Power size={14} aria-hidden="true"/>{deviceActionBusy ? "唤醒中…" : "唤醒设备"}</button>}
-          <button type="button" onClick={closeDialog}>关闭</button>
-        </div>
-      </div></div>;
-    })()
     : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
   const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", groups: "返回", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
@@ -3351,7 +3330,7 @@ export function AgentDesktop() {
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
     {page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
-        <button type="button" className="profile-avatar-button" title={linkedDeviceId ? "设备操作或更换头像" : "更换头像"} aria-label={linkedDeviceId ? `${displayBot.name} 设备操作` : `更换 ${displayBot.name} 的头像`} disabled={!bot} onClick={() => linkedDeviceId ? openExternalDeviceDialog(botId, true) : editAvatar()}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
+        <button type="button" className="profile-avatar-button" title={linkedDeviceId ? "设备操作或更换头像" : "更换头像"} aria-label={linkedDeviceId ? `${displayBot.name} 设备操作` : `更换 ${displayBot.name} 的头像`} aria-haspopup={linkedDeviceId ? "menu" : undefined} disabled={!bot} onClick={(e) => linkedDeviceId ? openExternalDeviceMenu(botId, e.currentTarget, true) : editAvatar()}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
         <button type="button" className="profile-name-button" title="修改名称" aria-label={`修改 ${displayBot.name} 的名称`} disabled={!bot} onClick={() => editBot(bot)}>{displayBot.name}</button>
         <span className="hero-state" data-state={avatarState}><i/>{heroState}</span>
       </div>
@@ -3465,6 +3444,35 @@ export function AgentDesktop() {
           tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, nicknameQuota: userNicknameQuota, onUpdateNickname: handleUpdateNickname, connected, onSelect: selectTab,
             onCreate: activeTab === "agent" ? () => agentCreateRef.current?.() : activeTab === "bot" ? () => setDialog("create-menu") : undefined,
             createLabel: activeTab === "agent" ? "新建会话" : "新建" }}/>
+        {externalDeviceMenu ? (() => {
+          const targetBot = state.bots.find((entry) => entry.id === externalDeviceMenu.botId);
+          const targetDeviceId = str(targetBot?.external_linked_device_id);
+          if (!targetBot || !targetDeviceId) return null;
+          const targetDeviceRow = state.devices.find((d) => d.id === targetDeviceId);
+          const targetDeviceName = str(targetDeviceRow?.name) || "Grok 云电脑";
+          const targetOnline = Boolean(state.onlineDevices?.includes(targetDeviceId));
+          const targetWakeFailed = str(targetBot.external_wake_status) === "failed";
+          const targetWakeNotice = targetWakeFailed
+            ? (str(targetBot.external_wake_error) ? `唤醒失败：${str(targetBot.external_wake_error)}` : "唤醒已失效，请重新绑定")
+            : "";
+          const activeError = (deviceActionError?.deviceId === targetDeviceId ? deviceActionError.message : "") || targetWakeNotice;
+          return <ExternalDeviceMenu
+            anchor={externalDeviceMenu.anchor}
+            botName={str(targetBot.name) || "Grok Bot"}
+            deviceName={targetDeviceName}
+            online={targetOnline}
+            busy={deviceActionBusy}
+            connected={connected}
+            wakeFailed={targetWakeFailed}
+            errorMessage={activeError || undefined}
+            allowAvatarEdit={externalDeviceMenu.allowAvatarEdit}
+            onWake={() => void wakeExternalDeviceById(targetDeviceId)}
+            onSleep={() => void sleepExternalDeviceById(targetDeviceId)}
+            onOpenDevices={() => { setSidebarOpen(false); openSettings("devices"); }}
+            onEditAvatar={externalDeviceMenu.allowAvatarEdit ? editAvatar : undefined}
+            onClose={closeExternalDeviceMenu}
+          />;
+        })() : null}
         {!wide && meSheetOpen ? (
           <MePage
             asSheet
@@ -3560,7 +3568,7 @@ function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key:
     {detail ? <p className="cli-dispatch-detail">{detail}</p> : null}
   </div>;
 }
-const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, onAvatarClick, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; onAvatarClick?: () => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
+const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, onAvatarClick, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; onAvatarClick?: (anchor: HTMLElement) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
   const parsedAnn = useMemo(() => (m.role === "user" && parsed.text ? parseSentAnnotations(parsed.text) : { text: parsed.text, annotations: [] }), [m.role, parsed.text]);
@@ -3599,7 +3607,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
   const text = parsedAnn.annotations.length ? parsedAnn.text : parsed.text;
   const assistant = m.role === "assistant", document = assistant && !!text && replyLayout(text).document;
   return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={msgId}>
-    {assistant ? groupEnd ? (onAvatarClick ? <button type="button" className="message-avatar-button" aria-label={`${bot?.name ?? "Agent"} 设备操作`} title="唤醒或管理云电脑" onClick={onAvatarClick}><Avatar bot={bot} allBots={bots} size={26}/></button> : <Avatar bot={bot} allBots={bots} size={26}/>) : <span className="message-gutter" aria-hidden="true"/> : null}
+    {assistant ? groupEnd ? (onAvatarClick ? <button type="button" className="message-avatar-button" aria-label={`${bot?.name ?? "Agent"} 设备操作`} aria-haspopup="menu" title="唤醒或管理云电脑" onClick={(e) => onAvatarClick(e.currentTarget)}><Avatar bot={bot} allBots={bots} size={26}/></button> : <Avatar bot={bot} allBots={bots} size={26}/>) : <span className="message-gutter" aria-hidden="true"/> : null}
     <div className="message-body" {...(canAct && messageActionTarget(msgId, showActions, toggleActions))}>
       {m.role === "user" && jobId ? <div className="job-reply-label">回复后台任务：{job?.title ?? str(m.job_title)}</div> : null}
       {m.role === "peer" ? <div className="message-author"><Avatar bot={peer} allBots={bots} size={22}/>{peer?.name ?? "Agent"} · {m.kind === "request" ? "发来任务" : "返回结果"}</div> : null}

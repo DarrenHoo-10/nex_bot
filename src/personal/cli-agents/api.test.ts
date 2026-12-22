@@ -311,9 +311,10 @@ describe("request timeouts", () => {
     expect(cliRequestTimeoutMs("/regenerate")).toBe(90_000);
     expect(cliRequestTimeoutMs("/steer-waiting")).toBe(90_000);
     expect(cliRequestTimeoutMs("/queue/steer")).toBe(90_000);
-    expect(cliRequestTimeoutMs("/start")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/dirs")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/start")).toBe(90_000);
     expect(cliRequestTimeoutMs("/translate")).toBe(60_000);
-    expect(cliRequestTimeoutMs("/continue")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/continue")).toBe(90_000);
     expect(cliRequestTimeoutMs("/interrupt")).toBe(25_000);
     expect(cliRequestTimeoutMs("/attach?key=a&name=b")).toBe(120_000);
     expect(cliRequestTimeoutMs("/images?key=a&name=b")).toBe(120_000);

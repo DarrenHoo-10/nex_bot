@@ -376,7 +376,7 @@ extension CoreClient {
     }
 
     /// Core holds the request until the device is online or `waitOnlineMs` passes, so the timeout covers that wait.
-    public func wakeExternalDevice(deviceID: String, waitOnlineMs: Int = 45_000) async throws -> ExternalBotWakeResult {
+    public func wakeExternalDevice(deviceID: String, waitOnlineMs: Int = 60_000) async throws -> ExternalBotWakeResult {
         try await post(
             "/api/external-bots/wake",
             body: WakeExternalDeviceBody(deviceId: deviceID, waitOnlineMs: waitOnlineMs),
