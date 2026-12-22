@@ -111,44 +111,32 @@ struct CreateHubSheet: View {
                 switch mode {
                 case .menu:
                     entryBody
-                    HStack(spacing: 12) {
+                    HStack(spacing: 16) {
                         Button {
-                            externalLaunch = ExternalBotLaunchTarget(platform: nil)
+                            externalLaunch = ExternalBotLaunchTarget(platform: "grok")
                         } label: {
-                            Text("外部 Bot")
-                                .font(Theme.font(14.5, weight: .semibold))
-                                .foregroundStyle(Theme.foreground)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+                            AgentAvatar(appearance: .external("grok"), size: 36)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("接入 Grok Bot")
 
-                        HStack(spacing: 10) {
-                            Button {
-                                externalLaunch = ExternalBotLaunchTarget(platform: "grok")
-                            } label: {
-                                AgentAvatar(appearance: .external("grok"), size: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("接入 Grok Bot")
-
-                            Button {
-                                externalLaunch = ExternalBotLaunchTarget(platform: "muse")
-                            } label: {
-                                AgentAvatar(appearance: .external("muse"), size: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("接入 Muse")
-
-                            Button {
-                                externalLaunch = ExternalBotLaunchTarget(platform: "dot")
-                            } label: {
-                                AgentAvatar(appearance: .external("dot"), size: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("接入 Dot")
+                        Button {
+                            externalLaunch = ExternalBotLaunchTarget(platform: "muse")
+                        } label: {
+                            AgentAvatar(appearance: .external("muse"), size: 36)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("接入 Muse")
+
+                        Button {
+                            externalLaunch = ExternalBotLaunchTarget(platform: "dot")
+                        } label: {
+                            AgentAvatar(appearance: .external("dot"), size: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("接入 Dot")
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
