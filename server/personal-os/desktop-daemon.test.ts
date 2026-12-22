@@ -188,6 +188,7 @@ function makeTestDeviceNode(opts: TestNodeOptions = {}): {
   const fakeNode = {
     commands,
     computer: { available: () => true },
+    sendNexBotInfo: () => {},
     bridge: {
       getScopeKey: () => "scope-test-1",
       activeSessionCount: () => 0,

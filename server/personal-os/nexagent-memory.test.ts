@@ -478,7 +478,7 @@ describe('NexAgent decisions', () => {
         app.store.run(
           'UPDATE workspace_memories SET content=?, content_hash=?, updated_at=?, version=version+1 WHERE id=?',
           '并发改后规则D：日志保留三十天',
-          'concurrent-new-hash-d',
+          'd'.repeat(64),
           dec22,
           mLiveEdited.item.id,
         );
@@ -488,7 +488,7 @@ describe('NexAgent decisions', () => {
           title: mLiveEdited.item.title,
           content: '并发改后规则D：日志保留三十天',
           tags_json: '[]',
-          content_hash: 'concurrent-new-hash-d',
+          content_hash: 'd'.repeat(64),
           actor: 'owner',
           created_at: dec22,
         });
@@ -526,7 +526,7 @@ describe('NexAgent decisions', () => {
     }
   }, 60000);
 
-  it('logs a sanitized info line on successful autoContext injection without prompt or memory text', async () => {
+  it('uses the fixed lookup entry even for legacy projects without injecting matching decisions', async () => {
     const { app, bot } = await fixture();
     enable(app, bot);
     await app.runtime.memory.unified.create({
@@ -536,22 +536,10 @@ describe('NexAgent decisions', () => {
       content: '发布前必须在隔离副本预演迁移流程',
     });
     const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
-    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
-    try {
-      const ctx = await nexagent.autoContext('D:/ProgrammingProjects/nex_bot', '发布前 预演迁移 SECRET-PROMPT-MARKER-777', 'recall');
-      expect(ctx).toContain('发布前必须在隔离副本预演迁移流程');
-      expect(info).toHaveBeenCalled();
-      const logged = info.mock.calls.map((args) => args.join(' ')).join('\n');
-      expect(logged).toContain('[memory-auto-context] injected');
-      expect(logged).toContain('project=nex_bot');
-      expect(logged).toContain('hits=1');
-      expect(logged).toContain('reranked=false');
-      expect(logged).toContain('elapsedMs=');
-      expect(logged).not.toContain('SECRET-PROMPT-MARKER-777');
-      expect(logged).not.toContain('预演迁移流程');
-    } finally {
-      info.mockRestore();
-    }
+    const ctx = await nexagent.autoContext('D:/ProgrammingProjects/nex_bot', '发布前 预演迁移', 'recall');
+    expect(ctx).not.toContain('预演迁移');
+    expect(ctx).toContain('nex memory recall');
+    expect(ctx).toContain('nex memory show');
   });
 
   it('reconciles stale lines of superseded/deleted memories out of active summary docs idempotently without harming in-place edits or resurrecting deleted docs', async () => {

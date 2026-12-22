@@ -11,7 +11,7 @@ import { shanghaiDate } from "../../../shared/cli-timeline.ts";
 import { cliKey, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../../shared/memory-library.ts";
 import type { MemoryModule } from "../memory.ts";
-import { projectOf } from "../nexagent-memory.ts";
+import { Matters, matterBook, projectOf, REFERENCE, RELEASE_NOTE } from "../matters.ts";
 import { now, type CoreStore } from "../store.ts";
 import {
   normalizeProjectKey,
@@ -217,6 +217,9 @@ export class CliMemoryKbService {
             ? [kindRaw as WorkspaceMemoryKind]
             : undefined;
           const limit = asStrictInt(args.limit, "limit") ?? 8;
+          if (projectKey && !kindRaw && !allScopes && !args.includeKb && matterBook(this.store, projectKey)) {
+            return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval).find(query, projectKey, limit, args.projectOnly === true);
+          }
           const result = await this.memory.unified.recall(query, {
             projectKey,
             projectOnly: args.projectOnly === true,
@@ -325,7 +328,15 @@ export class CliMemoryKbService {
         case "show": {
           const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
           if (!memId) return { ok: false, error: "用法: nex memory show <id>" };
+          const project = this.resolveProjectArg(deviceId, ref, args.project, args.all === true);
+          const matters = project && !args.kind && !args.includeKb && matterBook(this.store, project)
+            ? new Matters(this.store, sessionKey, this.hub, this.memory.retrieval) : undefined;
+          const started = now();
+          if (matters && project && !this.store.get("SELECT 1 FROM workspace_memories WHERE id=?", memId)) {
+            return memId.startsWith("cli:") ? await matters.source(memId, project) : matters.open(memId, project);
+          }
           const detail = this.memory.unified.get(memId, { excludeBotScope: true });
+          if (matters && project) matters.record(project, "open", memId, [detail.id], started);
           const cappedVersions = capVersionsByBytes(detail.versions);
           const cappedSupersedes = capArray(detail.supersedesIds, MAX_LINK_ARRAY);
           const lines = [
@@ -336,7 +347,9 @@ export class CliMemoryKbService {
             ...(detail.supersedesIds.length ? [`取代旧记忆: ${detail.supersedesIds.slice(0, 20).join(", ")}`] : []),
             `标题: ${detail.title}`,
             "---",
+            ...(matters ? [REFERENCE] : []),
             detail.content,
+            ...(matters ? [RELEASE_NOTE] : []),
           ];
           return {
             ok: true,

@@ -37,6 +37,7 @@ import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveRea
 import { groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
+import { matterSchema } from "./matter-schema.ts";
 import { memorySharesSchema } from "./memory-shares-schema.ts";
 
 export type Row = Record<string, string | number | null>;
@@ -144,7 +145,7 @@ export class CoreStore {
   readonly session = "desktop-owner";
   readonly modelLimits: ModelLimits;
   readonly calibration = new ModelCalibration(this);
-  constructor(dir: string, readonly key: Buffer, token: string, catalog?: ModelCatalogConfig) {
+  constructor(dir: string, readonly key: Buffer, token: string | null, catalog?: ModelCatalogConfig) {
     if (key.length !== 32) throw new Error("Invalid credential vault key");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.dir = realpathSync(dir);
@@ -169,7 +170,7 @@ export class CoreStore {
         this.insert("memberships", { workspace_id: this.workspace, user_id: this.owner, status: "active", created_at: now() });
       });
     }
-    this.run("INSERT INTO user_sessions(id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at) VALUES(?,?,?,?, 'local','local',?,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at", this.session, this.workspace, this.owner, hash(token), now(), now() + 365 * 86_400_000);
+    if (token !== null) this.run("INSERT INTO user_sessions(id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at) VALUES(?,?,?,?, 'local','local',?,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at", this.session, this.workspace, this.owner, hash(token), now(), now() + 365 * 86_400_000);
     if (!this.get("SELECT version FROM schema_migrations WHERE version=2")) {
       const agentSql = readFileSync(new URL("./agent-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -1309,6 +1310,13 @@ CREATE TABLE personal_connector_deliveries (
       applyCliAdditions(apnsAppearanceSchema);
       if (!this.get("SELECT version FROM schema_migrations WHERE version=125")) {
         this.insert("schema_migrations", { version: 125, checksum: hash(apnsAppearanceSchema), applied_at: now() });
+      }
+    });
+    const mattersReady = Boolean(this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='matter_pages'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=126") || !mattersReady) this.transaction(() => {
+      this.db.exec(matterSchema);
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=126")) {
+        this.insert("schema_migrations", { version: 126, checksum: hash(matterSchema), applied_at: now() });
       }
     });
   }

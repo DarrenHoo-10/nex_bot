@@ -2862,7 +2862,7 @@ export class CliAgentHub {
 
     if (!ctx) return { args, consumedFreshKey: sessionKey };
     const safeCtx = ctx.replace(/<\/nexbot-memory-context\b/gi, "<\\/nexbot-memory-context");
-    const clipped = this.clipUtf8(safeCtx, Math.min(remainingBytes, 1800)).trim();
+    const clipped = this.clipUtf8(safeCtx, remainingBytes).trim();
     if (!clipped) {
       console.warn(`[memory-auto-context] skipped reason=oversize session=${sessionKey}`);
       return { args, consumedFreshKey: sessionKey };

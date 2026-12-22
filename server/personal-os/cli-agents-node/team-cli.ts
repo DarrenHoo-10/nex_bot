@@ -118,6 +118,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_todo_list",
   "nex_todo_show",
   "nex_linux_command",
+  "nex_find",
   "nex_memory_recall",
   "nex_memory_create",
   "nex_memory_update",
@@ -154,6 +155,7 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
 const NEX_TODO_INSTRUCTION =
   "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
   "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。" +
+  "查以前的事用 `nex find <问题>`，看正文用 `nex find --open <标识>`，核对原话用 `nex find --source <轮次>`（或 `nex_find`）。" +
   "读写项目与工作区记忆用 `nex memory recall|create|update|delete|forget|list|show|status`（或 `nex_memory_*`）。当前用户明确纠正记忆时，用 update --supersede 保留取代关系；delete 和 forget 都要等用户确认卡通过；" +
   "维护多页互链知识库用 `nex kb list|toc|read|search|create-book|create|update|delete|links`（或 `nex_kb_*`，大块知识请按 LLM Wiki 思路拆成多页并用 `[[页标识]]` 互链；删除操作会弹审批确认）。";
 
@@ -743,6 +745,7 @@ function usage() {
     "审查汇报:   nex report --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
+    "查找事项:   find <问题> | find --open <标识> | find --source <轮次> [--json]",
     "记忆命令:   memory recall | create | update | delete | forget | list | show | status | embed",
     "知识库命令: kb list | toc | read | search | create-book | create | update | delete | links",
     "Linux 命令: linux command（接入 Linux 服务器的一次性安装命令）",
@@ -761,6 +764,7 @@ function todoUsage() {
 function memoryUsage() {
   return [
     "用法: nex memory <子命令> [选项]",
+    "  nex find <问题> | nex find --open <标识> | nex find --source <轮次> [--json]",
     "  recall <查询词> [--project <仓库|auto|all>] [--kind <fact|decision|rule|lesson|observation>] [--include-kb] [--limit <n>] [--json]",
     "  create --text <内容> | --file <路径> [--title <标题>] [--project <仓库|auto|workspace>] [--kind <类型>] [--tags <a,b>] [--sync-embed] [--json]",
     "  update <id> [--text <内容> | --file <路径>] [--title <标题>] [--supersede] [--version <v>] [--sync-embed] [--json]",
@@ -1866,6 +1870,16 @@ async function main() {
     await runTodoCli(rawArgv.slice(1));
     return;
   }
+  if (rawArgv[0] === "find") {
+    const args = rawArgv.slice(1);
+    const show = args[0] === "--open" || args[0] === "--source";
+    if (show) args.shift();
+    if (args.some(arg => arg.startsWith("-") && !["--json", "--help", "-h"].includes(arg))) {
+      throw new Error("用法: nex find <问题> | --open <标识> | --source <轮次> [--json]");
+    }
+    await runMemoryCli([show ? "show" : "recall", ...args]);
+    return;
+  }
   if (rawArgv[0] === "memory") {
     await runMemoryCli(rawArgv.slice(1));
     return;
@@ -2217,7 +2231,14 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
-    name: "nex_memory_recall", kind: "memory", command: "recall", description: "走 NexBot 混合召回（BM25 + 本地向量 + 重排）检索项目与工作区记忆，可附加检索知识库。",
+    name: "nex_find", kind: "memory", command: "recall", description: "查以前的事、看正文或核对原话。query、open、source 三选一。",
+    inputSchema: {
+      type: "object", additionalProperties: false, minProperties: 1, maxProperties: 1,
+      properties: { query: { type: "string" }, open: { type: "string" }, source: { type: "string" } },
+    },
+  },
+  {
+    name: "nex_memory_recall", kind: "memory", command: "recall", description: "查找事项或项目与工作区记忆，可附加检索知识库。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2291,7 +2312,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_memory_show", kind: "memory", command: "show", description: "查看单条记忆的完整正文、版本历史与取代链。",
+    name: "nex_memory_show", kind: "memory", command: "show", description: "按标识查看记忆、事项页、知识库页或原始轮次。",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
   },
   {
@@ -2532,6 +2553,14 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
 
 async function invokeTool(tool, rawArgs, meta = null) {
   const args = { ...(rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}) };
+  if (tool.name === "nex_find") {
+    const keys = Object.keys(args);
+    const key = keys[0];
+    if (keys.length !== 1 || !["query", "open", "source"].includes(key) || typeof args[key] !== "string" || !args[key].trim()) {
+      return { ok: false, error: "query、open、source 必须且只能提供一个非空字符串" };
+    }
+    if (key !== "query") return invokeTool({ kind: "memory", command: "show" }, { id: args[key] }, meta);
+  }
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
   }

@@ -1019,7 +1019,7 @@ describe('Continuous personal assistant and memory',()=>{
       });
       await memory.flush();
       expect(seenMaxTokens).toEqual([4096,RETAIN_RETRY_MAX_OUTPUT,RETAIN_RETRY_MAX_OUTPUT]);
-      expect(memory.rows(bot).map(row=>row.content)).toEqual(['审批卡片放在右侧']);
+      expect(memory.rows(bot).filter(row=>row.kind==='fact').map(row=>row.content)).toEqual(['审批卡片放在右侧']);
       const afterFirstHalf=Number(memory.settings(bot).cursor_seq);
       expect(afterFirstHalf).toBeGreaterThan(0);
 
@@ -1039,10 +1039,10 @@ describe('Continuous personal assistant and memory',()=>{
       await memory.flush();
       expect(singleCalls).toBe(3);
       expect(Number(memory.settings(bot).cursor_seq)).toBeGreaterThan(afterFirstHalf);
-      expect(memory.rows(bot).filter(row=>row.kind==='fact').map(row=>row.content)).toEqual(['审批卡片放在右侧','项目使用 SQLite 存储本地数据']);
+      expect(memory.rows(bot).filter(row=>row.kind==='fact').map(row=>row.content).sort()).toEqual(['审批卡片放在右侧','项目使用 SQLite 存储本地数据'].sort());
 
       // 3) Single source that keeps truncating stops at RETAIN_MAX_EXTRA_CALLS and never advances cursor silently.
-      app.agents.publish(bot,'user','message','第一段很长的决定内容。第二段很长的决定内容。第三段很长的决定内容。第四段很长的决定内容。','split-3');
+      app.agents.publish(bot,'user','message','这一段是很长的决定内容。'.repeat(40),'split-3');
       const cursorBeforeCap=Number(memory.settings(bot).cursor_seq);
       let capCalls=0;
       fake.setOverride(body=>{
