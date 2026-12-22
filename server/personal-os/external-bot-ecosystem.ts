@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { chatAttachmentReference } from "../../shared/chat-attachments.ts";
 import { CLI_ENGINES, CLI_ERROR_TEXT, isCliEffort, type CliEngine, type CliLaunchOptions } from "../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../shared/memory-library.ts";
 import type { AgentModule } from "./agents.ts";
+import { chatImageMime, readChatFile, type ChatFiles } from "./chat-files.ts";
 import { hasDotSegment, normalizeCwd } from "./cli-agents/bot-links.ts";
 import { CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./cli-agents/hub.ts";
 import { readView } from "./cli-agents/tools.ts";
 import type { DeviceGateway } from "./devices.ts";
 import type { ExternalBotModule } from "./external-bots.ts";
+import type { GroupChats } from "./groups.ts";
 import { IdentityError } from "./identity-provider.ts";
 import type { MemoryModule } from "./memory.ts";
 import { optionalText, text, type CoreStore, type Row } from "./store.ts";
@@ -76,17 +79,43 @@ const MCP_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: "nex_chat_send",
-    description: "Send a reply to 'dm' or 'group:<groupId>'.",
+    description: "Send a reply (text and/or uploaded attachment IDs) to 'dm' or 'group:<groupId>'.",
     inputSchema: {
       type: "object",
       properties: {
         chatId: { type: "string" },
         text: { type: "string" },
+        attachments: { type: "array", items: { type: "string" }, description: "Attachment IDs returned by nex_attachment_upload" },
         opKey: { type: "string" },
         deliveryId: { type: "string" },
         mentions: { type: "array", items: { type: "string" } },
       },
-      required: ["chatId", "text"],
+      required: ["chatId"],
+    },
+  },
+  {
+    name: "nex_attachment_read",
+    description: "Read a DM/workspace attachment or group file (images are returned as native image content; PDFs/docs/code as extracted text).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        attachmentId: { type: "string", description: "Attachment ID (for DM/workspace files)" },
+        groupId: { type: "string", description: "Group ID when reading a group file" },
+        fileId: { type: "string", description: "File ID when reading a group file" },
+      },
+    },
+  },
+  {
+    name: "nex_attachment_upload",
+    description: "Upload a base64-encoded image or file to send in DM or group chat via nex_chat_send.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "File name, e.g. chart.png or report.pdf" },
+        data: { type: "string", description: "Base64-encoded file bytes (no data: prefix)" },
+        groupId: { type: "string", description: "Optional group ID if uploading for a group chat" },
+      },
+      required: ["name", "data"],
     },
   },
   {
@@ -362,11 +391,79 @@ export class ExternalBotEcosystem {
     private readonly externalBots: ExternalBotModule,
     private readonly agents: AgentModule,
     private readonly gateway: DeviceGateway,
+    private readonly groups: GroupChats,
+    private readonly files: ChatFiles,
     private readonly memory: MemoryModule,
     private readonly todos: TodoModule,
     private readonly cliHub: CliAgentHub,
     private readonly changed: () => void,
   ) {}
+
+  // ---------------------------------------------------------------------------
+  // Attachments (DM / Workspace + Group Files)
+  // ---------------------------------------------------------------------------
+
+  async downloadAttachment(attachmentId: string) {
+    const { row, bytes } = await this.files.file(text(attachmentId, 100));
+    const mime = chatImageMime(bytes, String(row.mime));
+    return { id: String(row.id), name: String(row.name), mime, size: bytes.length, bytes };
+  }
+
+  async readAttachment(attachmentId: string) {
+    const { row, bytes } = await this.files.file(text(attachmentId, 100));
+    const mime = chatImageMime(bytes, String(row.mime));
+    if (["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mime)) {
+      return { id: String(row.id), name: String(row.name), mime, size: bytes.length, isImage: true, dataBase64: bytes.toString("base64") };
+    }
+    const parsed = await readChatFile(row, bytes);
+    return { ...parsed, id: String(row.id), name: String(row.name), mime, size: bytes.length, isImage: false };
+  }
+
+  async uploadAttachment(ext: Row, input: Record<string, unknown>) {
+    const botId = String(ext.bot_id);
+    const file = this.files.upload({ botId, name: input.name, data: input.data }, `ext-bot:${botId}`);
+    await this.files.persist(file.id);
+    return {
+      ...file,
+      url: `/api/attachments/${file.id}`,
+      downloadPath: `/api/ext/v1/attachments/${encodeURIComponent(file.id)}`,
+      markdown: chatAttachmentReference(file.name, file.id),
+    };
+  }
+
+  async downloadGroupFile(ext: Row, groupId: string, fileId: string) {
+    const res = await this.groups.externalReadFile(String(ext.bot_id), text(groupId, 100), text(fileId, 100), true) as {
+      name: string; mime: string; data: string;
+    };
+    const bytes = Buffer.from(res.data, "base64");
+    const mime = chatImageMime(bytes, String(res.mime));
+    return { id: text(fileId, 100), name: String(res.name), mime, size: bytes.length, bytes };
+  }
+
+  async readGroupFile(ext: Row, groupId: string, fileId: string) {
+    const downloaded = await this.downloadGroupFile(ext, groupId, fileId);
+    if (["image/png", "image/jpeg", "image/webp", "image/gif"].includes(downloaded.mime)) {
+      return {
+        id: downloaded.id,
+        name: downloaded.name,
+        mime: downloaded.mime,
+        size: downloaded.size,
+        isImage: true,
+        dataBase64: downloaded.bytes.toString("base64"),
+      };
+    }
+    const parsed = await readChatFile({ name: downloaded.name, mime: downloaded.mime, size: downloaded.size }, downloaded.bytes);
+    return { ...parsed, id: downloaded.id, name: downloaded.name, mime: downloaded.mime, size: downloaded.size, isImage: false };
+  }
+
+  uploadGroupFile(ext: Row, groupId: string, input: Record<string, unknown>) {
+    const file = this.groups.externalUploadFile(String(ext.bot_id), text(groupId, 100), input);
+    return {
+      ...file,
+      groupId: text(groupId, 100),
+      downloadPath: `/api/ext/v1/groups/${encodeURIComponent(text(groupId, 100))}/files/${encodeURIComponent(file.id)}`,
+    };
+  }
 
   // ---------------------------------------------------------------------------
   // Bots, Tasks & Groups
@@ -955,6 +1052,19 @@ export class ExternalBotEcosystem {
         : {};
       try {
         const result = await this.dispatchMcpTool(ext, name, args, signal);
+        if (name === "nex_attachment_read" && result && typeof result === "object" && (result as Record<string, unknown>).isImage === true) {
+          const img = result as { id: string; name: string; mime: string; size: number; dataBase64: string };
+          return {
+            jsonrpc: "2.0",
+            id: rpcId,
+            result: {
+              content: [
+                { type: "text", text: JSON.stringify({ id: img.id, name: img.name, mime: img.mime, size: img.size }) },
+                { type: "image", data: img.dataBase64, mimeType: img.mime },
+              ],
+            },
+          };
+        }
         return {
           jsonrpc: "2.0",
           id: rpcId,
@@ -989,6 +1099,18 @@ export class ExternalBotEcosystem {
         return this.externalBots.readMessages(ext, text(args.chatId, 200), clampInt(args.limit, 30, 1, 100));
       case "nex_chat_send":
         return this.externalBots.sendMessage(ext, text(args.chatId, 200), args);
+      case "nex_attachment_read": {
+        if (typeof args.groupId === "string" && args.groupId.trim()) {
+          return this.readGroupFile(ext, args.groupId, text(args.fileId ?? args.attachmentId, 100));
+        }
+        return this.readAttachment(text(args.attachmentId ?? args.fileId, 100));
+      }
+      case "nex_attachment_upload": {
+        if (typeof args.groupId === "string" && args.groupId.trim()) {
+          return this.uploadGroupFile(ext, args.groupId, args);
+        }
+        return this.uploadAttachment(ext, args);
+      }
       case "nex_bots_list":
         return this.listBots(ext);
       case "nex_bot_message":
@@ -1076,16 +1198,22 @@ export class ExternalBotEcosystem {
 如果当前平台支持 Streamable HTTP MCP，可直接添加远程 MCP 服务：
 - **Endpoint**: \`${origin}/api/ext/v1/mcp\`
 - **Header**: \`Authorization: Bearer <token>\`
-- 内置 25 个工具（消息收发、助手互通、群聊、记忆库、知识库、待办、设备与 NexAgent 会话）。
+- 内置 27 个工具（消息收发、双向附件、助手互通、群聊、记忆库、知识库、待办、设备与 NexAgent 会话）。
 
-## 1. 助手互通与群聊
+## 1. 助手互通、群聊与双向附件
 
 - \`GET ${origin}/api/ext/v1/bots\` — 查看全部活跃助手（含内置助手与其他外部助手）
 - \`POST ${origin}/api/ext/v1/bots/<botId>/message\` — 给任意助手发消息：
   - Body: \`{"text":"...","opKey":"<唯一ID>","waitSec":30}\`（发给内置助手时可传 \`waitSec\` 0–45 秒同步等待回复）
 - \`GET ${origin}/api/ext/v1/tasks/<taskId>\` — 查询内置助手任务状态与回复
 - \`GET ${origin}/api/ext/v1/groups\` — 查看全部活跃群聊及成员
-- \`GET ${origin}/api/ext/v1/inbox\` / \`GET|POST ${origin}/api/ext/v1/chats/<chatId>/messages\` — 读写自己的私聊（\`dm\`）或群聊（\`group:<id>\`）
+- \`GET ${origin}/api/ext/v1/inbox\` / \`GET|POST ${origin}/api/ext/v1/chats/<chatId>/messages\` — 读写自己的私聊（\`dm\`）或群聊（\`group:<id>\`）；消息若包含附件会附带 \`attachments: [{id, name, mime, size, downloadPath}]\`
+- **下载 / 解析收到的附件**：
+  - \`GET ${origin}/api/ext/v1/attachments/<id>\` — 下载私聊/工作区原文件（图片、PDF、压缩包、视频等）
+  - \`GET ${origin}/api/ext/v1/attachments/<id>/read\` — JSON 形式获取文档解析文本或图片 Base64
+  - \`GET ${origin}/api/ext/v1/groups/<groupId>/files/<fileId>\`（及 \`/read\`）— 下载或解析群聊附件
+- **上传并回传附件**：
+  - \`POST ${origin}/api/ext/v1/attachments\`（私聊）或 \`POST ${origin}/api/ext/v1/groups/<groupId>/files\`（群聊），Body: \`{"name":"chart.png","data":"<base64>"}\`（单文件 ≤ 5 MB，视频 ≤ 25 MB），拿到 \`id\` 后在 \`POST /api/ext/v1/chats/<chatId>/messages\` 中传入 \`"attachments":["<id>"]\` 即可原生渲染展示
 
 ## 2. 统一记忆库（Memory）
 

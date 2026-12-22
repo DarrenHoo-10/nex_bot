@@ -1319,6 +1319,24 @@ CREATE TABLE personal_connector_deliveries (
         this.insert("schema_migrations", { version: 126, checksum: hash(matterSchema), applied_at: now() });
       }
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=127")) this.transaction(() => {
+      // Automatic matter upkeep is not a privacy change: raising the epoch makes every open client
+      // drop its history and rebuild. As in 89, only the version being written is exempt, so manual
+      // edits, redactions and deletions still revoke cached content.
+      const schema = `DROP TRIGGER IF EXISTS privacy_memory_content_update;
+        CREATE TRIGGER privacy_memory_content_update AFTER UPDATE ON memory_content
+        WHEN OLD.content IS NOT NEW.content AND NOT EXISTS (
+          SELECT 1 FROM memory_documents d WHERE d.id=NEW.document_id
+            AND d.scope='workspace' AND d.status='active'
+            AND ((d.id GLOB 'nexagent-*' AND json_extract(d.source_json,'$.generatedBy')='nexagent-decisions')
+              OR (json_extract(d.source_json,'$.actor')='nexagent-matters'
+                AND EXISTS (SELECT 1 FROM matter_pages p WHERE p.document_id=d.id)))
+            AND NOT EXISTS (SELECT 1 FROM memory_document_versions v WHERE v.document_id=d.id AND v.version=d.version)
+            AND (SELECT active FROM memory_privacy_maintenance WHERE id=1)=0
+        ) BEGIN UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1; END;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 127, checksum: hash(schema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

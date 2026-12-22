@@ -122,9 +122,9 @@ let serial = 0;
 const ids = { client: () => "cm-" + ++serial, request: () => "rq-" + ++serial };
 
 /** The workbench routes of one fixture, against one device's session. */
-async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device, nativeId: string, state = "running") {
-  const key = keyOf(device, nativeId);
-  device.sessions([runningWire(nativeId, { state })], { full: true });
+async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device, nativeId: string, state = "running", engine = "claude") {
+  const key = keyOf(device, nativeId, engine);
+  device.sessions([runningWire(nativeId, { state, engine })], { full: true });
   await until(() => f.app.cliHub.list().sessions.some((s) => s.key === key), "session listed");
   return key;
 }
@@ -414,6 +414,26 @@ describe("queue delivery", () => {
     expect(hub.cachedPage(key).items).toEqual([previous, expected, sameWords]);
     device.onOp = () => ({ ok: true, result: { items: [sameWords, item], more: false } });
     expect((await hub.items("human", key)).items).toEqual([sameWords, expected]);
+  });
+
+  it("keeps paste boundaries from a computer with a slow clock, and after AGY renames the message", async () => {
+    const f = await fixture();
+    const hub = f.app.cliHub;
+    for (const engine of ["claude", "agy"] as const) {
+      const device = await connectDevice(f, `slow-${engine}`);
+      const key = await sessionOn(f, device, `slow-${engine}`, "idle", engine);
+      const card = "x".repeat(240), text = `看下\n\n${card}`, pasteRanges = [{ start: 4, length: card.length }];
+      expect((await f.call("cli-agents/send", { key, text, clientMessageId: ids.client(), requestId: ids.request(), pasteRanges })).status).toBe(200);
+      const item = { kind: "user", id: "temporary", text, ts: Date.now() - 4_500 };
+      const push = (items: unknown[], removeIds?: string[]) => hub.fromDevice(device.id, { type: "cli.items", ref: `${engine}:slow-${engine}`, items, ...(removeIds ? { removeIds } : {}) });
+      push([item]);
+      expect(hub.cachedPage(key).items).toEqual([{ ...item, pasteRanges }]);
+      if (engine !== "agy") continue;
+      const native = { ...item, id: "agy:12" };
+      push([native], ["temporary"]);
+      push([native]);
+      expect(hub.cachedPage(key).items).toEqual([{ ...native, pasteRanges }]);
+    }
   });
 
   it("queues while a turn runs and dispatches in order after each turn ends", async () => {
