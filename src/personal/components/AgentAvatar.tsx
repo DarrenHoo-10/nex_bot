@@ -2,6 +2,7 @@ import { useEffect, useState, type CSSProperties } from "react";
 import { plushArt, plushEyes } from "../../../shared/plush-art";
 import type { RecordRow } from "../api";
 import { appearanceOf, customAvatarUrl, firstCreatedBotId, type Appearance, type CompanionState } from "../avatars/appearance";
+import { EXTERNAL_BOT_AVATARS } from "./external-bot-avatars";
 
 /** A reply in progress uses the same portrait as the transcript, without a second status badge. */
 export function ThinkingAvatar({ appearance, size }: { appearance: Appearance; size: number }) {
@@ -30,6 +31,9 @@ export function AgentAvatar({ bot, allBots, size = 36, large, working, state, ap
   const badge = showBadge && status !== "idle" && <i className={`companion-badge state-${status}`}/>;
   if (look.kind === "custom") return <span className="agent-glyph custom-avatar" data-avatar={look.id} data-state={status} style={style} aria-hidden="true">
     <span className="custom-avatar-frame"><img className="custom-avatar-image" src={customAvatarUrl(look.id)} alt="" draggable={false}/></span>{badge}
+  </span>;
+  if (look.kind === "external") return <span className={`agent-glyph external-bot-avatar is-${look.id}`} data-avatar={`external-${look.id}`} data-state={status} style={style} aria-hidden="true">
+    <span className="external-bot-avatar-frame"><img className="external-bot-avatar-img" src={EXTERNAL_BOT_AVATARS[look.id]} alt="" draggable={false}/></span>{badge}
   </span>;
 
   const { x, y, width, tilt } = plushArt[look.id];

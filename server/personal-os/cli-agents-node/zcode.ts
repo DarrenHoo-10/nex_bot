@@ -99,6 +99,10 @@ export interface ZcodeSessionRow {
   running: boolean;
   /** True when the externally opened session is waiting for user input or approval. */
   waiting?: boolean;
+  /** Live external PIDs from `session_runtime_presence` (device-only, never sent to Core). */
+  pids?: number[];
+  /** True when any live PID in raw `session_runtime_presence` is shared across >1 distinct session (even if archived/truncated). */
+  sharedPid?: boolean;
   parentId: string | null;
   model?: string;
   context?: CliContextUsage;
@@ -388,15 +392,25 @@ export class ZcodeDb {
     const ignored = options?.ignorePids ?? this.options.ignorePids?.();
     const desktopState = this.readTasksIndexState();
     try {
-      const presence = new Map<string, boolean>();
+      const presence = new Map<string, number[]>();
+      const sessionsByPid = new Map<number, Set<string>>();
       for (const row of db.prepare("SELECT session_id, process_id FROM session_runtime_presence").all() as Array<Rec>) {
         const session = str(row.session_id, 200);
         if (!session) continue;
         const pid = Number(row.process_id);
-        if (ignored?.has(pid)) continue;
-        presence.set(session, presence.get(session) === true || alive(pid));
+        if (!Number.isInteger(pid) || pid <= 1 || ignored?.has(pid)) continue;
+        if (!alive(pid)) continue;
+        const list = presence.get(session) ?? [];
+        if (!list.includes(pid)) list.push(pid);
+        presence.set(session, list);
+        let pidSessions = sessionsByPid.get(pid);
+        if (!pidSessions) {
+          pidSessions = new Set<string>();
+          sessionsByPid.set(pid, pidSessions);
+        }
+        pidSessions.add(session);
       }
-      const activeInDb = [...presence.values()].some(Boolean) ? this.activeDbSessions(db) : new Set<string>();
+      const activeInDb = presence.size > 0 ? this.activeDbSessions(db) : new Set<string>();
       const purged = new Set<string>();
       try {
         for (const row of db.prepare("SELECT session_id FROM session_purge").all() as Array<Rec>) {
@@ -420,7 +434,9 @@ export class ZcodeDb {
         const timeUpdated = Number(row.time_updated);
         if (!id || !Number.isSafeInteger(timeUpdated)) continue;
         if (purged.has(id) || desktopState.deleted.has(id)) continue;
-        const opened = presence.get(id) === true;
+        const pids = presence.get(id);
+        const sharedPid = Boolean(pids?.some((pid) => (sessionsByPid.get(pid)?.size ?? 0) > 1));
+        const opened = Boolean(pids && pids.length > 0);
         let running = false;
         let waiting = false;
         if (opened) {
@@ -440,6 +456,8 @@ export class ZcodeDb {
           opened,
           running,
           ...(waiting ? { waiting: true } : {}),
+          ...(pids?.length ? { pids } : {}),
+          ...(sharedPid ? { sharedPid: true } : {}),
           parentId: row.parent_id === null || row.parent_id === undefined ? null : str(row.parent_id, 200),
         });
         if (filtered.length >= MAX_SESSIONS) break;
@@ -984,6 +1002,7 @@ export class ZcodeScanner {
           ...(row.timeCreated > 0 ? { createdAt: row.timeCreated } : {}),
           lastActivityAt: row.timeUpdated,
           transcript: "",
+          ...(row.pids?.length ? { localProcess: { pids: [...row.pids], ...(row.sharedPid ? { sharedPid: true } : {}) } } : {}),
         };
         if (row.archived && !row.running && !row.waiting) session.archived = true;
         if (row.parentId && isCliNativeId(row.parentId)) session.forkOf = row.parentId;

@@ -384,13 +384,13 @@ extension CoreClient {
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
                                 permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom,
                                 forkAt: forkFrom != nil ? forkAt : nil)
-        let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 60), as: CliKeyResult.self)
+        let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 90), as: CliKeyResult.self)
         return r.key
     }
 
     /// `GET /api/cli-agents/dirs`: the sub-folders of an absolute folder on the computer; "" lists its drives and home folder.
     public func cliDirs(deviceId: String, path: String) async throws -> CliDirListing {
-        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)])
+        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)], timeout: 90)
     }
 
     /// `POST /api/cli-agents/probe`: the computer looks for its CLIs again (one installed since it connected shows up).
@@ -542,7 +542,7 @@ extension CoreClient {
     }
 
     public func cliContinueDetailed(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) async throws -> CliContinueResult {
-        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 60)
+        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 90)
     }
 
     /// A handoff can start a new process before sending. Recover a lost acknowledgement

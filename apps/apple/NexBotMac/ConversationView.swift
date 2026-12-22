@@ -50,6 +50,7 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             header
             if let banner = modelBanner { noModelBanner(banner) }
+            if let wakeNotice = bot?.externalWakeNotice { externalWakeBanner(wakeNotice) }
             if let topicID = openTopicID {
                 FinanceTopicsView(
                     workspace: workspace,
@@ -254,6 +255,17 @@ struct ConversationView: View {
                 ScrollView { SettingsModelPane(workspace: workspace).padding(16) }
                     .frame(maxHeight: 360)
             }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.bottom, 8)
+    }
+
+    private func externalWakeBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
+            Text(text).font(Theme.font(12)).foregroundStyle(Theme.foreground).lineLimit(2)
+            Spacer()
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -1092,11 +1104,20 @@ private struct AssistantFrame<Content: View>: View {
     var avatarLift: CGFloat = 22
     var state: CompanionState = .idle
     @ViewBuilder let content: () -> Content
+    @Environment(UIState.self) private var ui
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if showAvatar, let bot {
-                AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26).padding(.bottom, avatarLift)
+                if bot.isExternalBot {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { ui.openSettings(.devices) }) {
+                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26)
+                    }
+                    .help(bot.externalLinkedDeviceID != nil ? "唤醒或管理云电脑" : "查看连接状态")
+                    .padding(.bottom, avatarLift)
+                } else {
+                    AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26).padding(.bottom, avatarLift)
+                }
             } else {
                 Color.clear.frame(width: 26, height: 1)
             }
@@ -1580,11 +1601,16 @@ private struct TypingDots: View {
 @MainActor private func isBotProcessing(
     workspace: WorkspaceStore,
     conversation: ConversationStore,
+    bot: Bot?,
     livePlans: [NexBotPlan],
     tasks: [AgentTask]
 ) -> Bool {
-    workspace.connection == .connected && !conversation.hasStreamingReplies && livePlans.isEmpty
-        && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
+    let externalWaiting = bot?.isExternalBot == true
+        && bot?.externalWakeStatus != "failed"
+        && bot?.externalWakeStatus != "disabled"
+        && conversation.isWaitingExternalReply
+    return workspace.connection == .connected && !conversation.hasStreamingReplies && livePlans.isEmpty
+        && (conversation.isSending || externalWaiting || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
 }
 
 private struct BotScrollAnchorModifier: ViewModifier {
@@ -1717,10 +1743,10 @@ private struct BotProcessingRow: View {
     let tasks: [AgentTask]
 
     var body: some View {
-        if isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+        if isBotProcessing(workspace: workspace, conversation: conversation, bot: bot, livePlans: livePlans, tasks: tasks) {
             NexBotThinkingRow(
                 bot: bot, bots: workspace.bots,
-                phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
+                phrase: tasks.isEmpty ? (conversation.isSending ? "正在发送…" : "等待回复…") : ToolLabels.taskPhrase(tasks.first)
             )
             .padding(.top, 14)
         }
@@ -1742,7 +1768,7 @@ private struct BotEmptyOverlay<Welcome: View>: View {
             }
         } else if conversation.timelineIsEmpty && conversation.optimisticMessages.isEmpty
                     && !conversation.hasStreamingReplies && livePlans.isEmpty
-                    && !isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+                    && !isBotProcessing(workspace: workspace, conversation: conversation, bot: workspace.bot(conversation.botID), livePlans: livePlans, tasks: tasks) {
             welcome()
         }
     }
@@ -1781,7 +1807,7 @@ private struct BotFollowObserver: ViewModifier {
             approvalCount: workspace.approvals.count,
             livePlansKey: livePlansKey,
             activeTaskID: tasks.first?.id ?? "",
-            processing: isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks)
+            processing: isBotProcessing(workspace: workspace, conversation: conversation, bot: workspace.bot(conversation.botID), livePlans: livePlans, tasks: tasks)
         )
         content
             .onChange(of: trigger) { onTailChange() }

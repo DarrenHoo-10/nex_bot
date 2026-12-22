@@ -452,6 +452,11 @@ struct ContactsList: View {
                     }
                 }
                 .buttonStyle(TonePressStyle(.row))
+                .overlay(alignment: .leading) {
+                    if !collapsed, bot.isExternalBot {
+                        ExternalBotListAvatarButton(workspace: workspace, bot: bot) { ui.openSettings(.devices) }
+                    }
+                }
                 .help(collapsed ? bot.name : "")
                 .accessibilityLabel(bot.name)
                 .accessibilityAddTraits(selected ? .isSelected : [])
@@ -887,6 +892,20 @@ private struct RailIconButton: View {
         .buttonStyle(TonePressStyle(.icon))
         .onHover { hovering = $0 }
         .help(label).accessibilityLabel(label)
+    }
+}
+
+private struct ExternalBotListAvatarButton: View {
+    let workspace: WorkspaceStore
+    let bot: Bot
+    let onOpenDevices: () -> Void
+
+    var body: some View {
+        ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: onOpenDevices) {
+            Color.clear.frame(width: 48, height: 48).contentShape(Rectangle())
+        }
+        .padding(.leading, 4)
+        .help(bot.externalLinkedDeviceID != nil ? "唤醒或管理云电脑" : "查看连接状态")
     }
 }
 

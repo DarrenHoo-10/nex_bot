@@ -218,16 +218,20 @@ struct ComposerView: View {
                             .disabled(conversation.isSending || conversation.isUploadingAttachments)
                             .accessibilityLabel("添加文件或指令")
 
-                            Button { menu = nil; showModels = true } label: {
-                                modelTriggerLabel
-                            }
-                            .chatPress()
-                            .disabled(bot == nil || conversation.isSending)
+                            if bot?.isExternalBot != true {
+                                Button { menu = nil; showModels = true } label: {
+                                    modelTriggerLabel
+                                }
+                                .chatPress()
+                                .disabled(bot == nil || conversation.isSending)
 
+                            }
                             Spacer(minLength: 4)
 
-                            ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
-                                .fixedSize()
+                            if bot?.isExternalBot != true {
+                                ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                                    .fixedSize()
+                            }
                             DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                             disabled: workspace.connection != .connected || conversation.isSending,
                                             onSend: { Task { await send() } }) { actionError = $0 }
@@ -507,12 +511,14 @@ struct ComposerView: View {
             menuRow("paperclip", "文件", "file", disabled: conversation.isUploadingAttachments) { menu = nil; showFiles = true }
             menuRow("photo", "照片与视频", "media", disabled: conversation.isUploadingAttachments) { menu = nil; showPhotos = true }
             pasteRow
-            heading("指令")
-            menuRow("book", "技能", disabled: bot == nil) { menu = nil; showSkills = true }
-            menuRow("alarm", "定时任务", "routine", disabled: bot == nil) { menu = nil; showRoutine = true }
-            menuRow("cpu", "模型", "model", disabled: bot == nil || conversation.isSending) { menu = nil; showModels = true }
-            menuRow(mode == .full ? "exclamationmark.shield" : "checkmark.shield", "权限", "permission", value: mode.title, disabled: bot == nil) { menu = .permissions }
-            menuRow("plus.bubble", "新话题", "topic", disabled: conversation.messages.isEmpty || bot == nil) { menu = nil; Task { await startNewTopic() } }
+            if bot?.isExternalBot != true {
+                heading("指令")
+                menuRow("book", "技能", disabled: bot == nil) { menu = nil; showSkills = true }
+                menuRow("alarm", "定时任务", "routine", disabled: bot == nil) { menu = nil; showRoutine = true }
+                menuRow("cpu", "模型", "model", disabled: bot == nil || conversation.isSending) { menu = nil; showModels = true }
+                menuRow(mode == .full ? "exclamationmark.shield" : "checkmark.shield", "权限", "permission", value: mode.title, disabled: bot == nil) { menu = .permissions }
+                menuRow("plus.bubble", "新话题", "topic", disabled: conversation.messages.isEmpty || bot == nil) { menu = nil; Task { await startNewTopic() } }
+            }
             menuRow("square.and.arrow.down", "导出对话", "export", value: exporting ? "导出中…" : "Markdown", disabled: conversation.messages.isEmpty || exporting) { menu = nil; Task { await export() } }
         }
         .padding(.bottom, 4)

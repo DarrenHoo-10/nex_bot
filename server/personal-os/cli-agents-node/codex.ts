@@ -306,6 +306,18 @@ export async function codexTurnClosed(file: string): Promise<boolean> {
   return (await parseTail(file, meta.size, meta.mtimeMs)).open === false;
 }
 
+/** Whether a turn began in what the rollout gained after `offset`. */
+export async function codexTurnStartedSince(file: string, offset: number): Promise<boolean> {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    if (size <= offset) return false;
+    return /"type":\s*"(?:task|turn)_started"/.test((await readRange(handle, offset, Math.min(size - offset, 1024 * 1024))).toString("utf8"));
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function lastCodexTurnAborted(file: string | null): Promise<boolean> {
   if (!file) return false;
   const meta = await stat(file).catch(() => null);
@@ -318,6 +330,8 @@ export async function lastCodexTurnAborted(file: string | null): Promise<boolean
 export interface CodexScannerOptions {
   historyDays?: number;
   maxSessions?: number;
+  /** Thread IDs (e.g. active collaboration leads) preserved past `maxSessions` for discovery prioritization. */
+  includeIds?: () => ReadonlySet<string>;
   /** defaults to liveness.codexWriter */
   writer?: (home: string, threadId: string, now: number) => CodexWriter;
   /** tests: decides whether a rollout path from the App database exists */
@@ -383,6 +397,18 @@ export class CodexScanner {
     const activeRollouts = allEntries.filter((e) => !e.file.archived).sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
     const archivedRollouts = allEntries.filter((e) => e.file.archived).sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
     const chosen = [...activeRollouts.slice(0, limit), ...archivedRollouts.slice(0, Math.max(0, limit - activeRollouts.length))];
+    const includeIds = this.options.includeIds?.();
+    if (includeIds && includeIds.size > 0) {
+      const chosenIds = new Set(chosen.map((entry) => entry.meta.id));
+      for (const id of includeIds) {
+        if (chosenIds.has(id)) continue;
+        const extra = byId.get(id);
+        if (extra) {
+          chosen.push(extra);
+          chosenIds.add(id);
+        }
+      }
+    }
     const rollouts: Array<(typeof chosen)[number] & { tail: TailInfo }> = [];
     for (const entry of chosen) rollouts.push({ ...entry, tail: await this.tail(entry.file) });
     const appChats = (await this.appDb.scan(now)).filter((chat) => !byId.has(chat.nativeId));

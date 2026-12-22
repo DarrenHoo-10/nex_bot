@@ -367,6 +367,7 @@ class WorkspaceTransport(
             "/api/cli-agents/translate",
             "/api/cli-agents/attach",
             "/api/cli-agents/git",
+            "/api/cli-agents/dirs",
             "/api/cli-agents/items",
             "/api/cli-agents/file",
             "/api/cli-agents/file/site",
@@ -374,7 +375,7 @@ class WorkspaceTransport(
         fun usesLongTimeout(route: String, query: String?, method: String) =
             (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route) || isBotAvatar(route) || isFileRaw(route) || route == "/api/preview")) ||
                 route == "/api/attachments" || route == "/api/attachments/archive" || route == "/api/bots/avatars" ||
-                route == "/api/cli-agents/images" || route == "/api/account/delete" || route in longCliRoutes
+                route == "/api/cli-agents/images" || route == "/api/account/delete" || route == "/api/external-bots/wake" || route in longCliRoutes
         private val imageTypes = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/webp" to "webp", "image/gif" to "gif")
         private val cliImagePath = Regex("^/api/cli-agents/images/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
         fun isCliImage(path: String) = cliImagePath.matches(path)

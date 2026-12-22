@@ -230,6 +230,8 @@ const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "pasteRanges" 
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
 const normalizeReconcileText = (text: string): string => text.replace(/\r\n/g, "\n").trim();
+/** A busy terminal can drop a line break out of a paste; the message is still the one that was sent. */
+const withoutLineBreaks = (text: string): string => normalizeReconcileText(text).replace(/\n/g, "");
 
 export class CliAgentWorkbench {
   /** Single-flight per logical session: a re-entrant pump sets this and runs once more. */
@@ -319,6 +321,21 @@ export class CliAgentWorkbench {
         store.run("UPDATE cli_agent_outbox SET status='pending',version=version+1,updated_at=? WHERE id=?", now(), row.id);
       }
     }
+    // Safely withdraw any pre-upgrade pending `nex open` first-prompt entries (`actor === "team:open"`).
+    // Pre-filter by the legacy `nex-open:%` request_id prefix to avoid decrypting unrelated pending user entries at boot,
+    // then strictly verify `actor === "team:open"` so user-crafted request IDs are never withdrawn.
+    const retiredOpenWorkbenches = new Set<string>();
+    for (const row of store.all("SELECT id,workbench_id,request_id,body,version FROM cli_agent_outbox WHERE status='pending' AND request_id LIKE 'nex-open:%'")) {
+      if (!this.isLegacyOpenEntry(row)) continue;
+      const ch = Number(store.run(
+        "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
+        now(), row.id, row.version,
+      ).changes);
+      if (ch > 0) retiredOpenWorkbenches.add(String(row.workbench_id));
+    }
+    for (const wbId of retiredOpenWorkbenches) {
+      this.clearStaleStoppedPause(wbId);
+    }
     this.reconcileAllPendingStarts();
     this.detach.add(hub.onRequests(message => {
       if (message.type !== "request.resolved") return;
@@ -328,14 +345,7 @@ export class CliAgentWorkbench {
       if (parseCliKey(message.key)?.engine === "codex" || this.hasQueuedSettings(id)) {
         // A skip/discuss answer can synchronously start its own follow-up after this notification.
         setImmediate(() => { if (!this.closed && this.headEntry(id)) this.pump(id); });
-      } else if (this.compactEntry(id)?.status === "pending" || this.hasOpenPrompt(id)) this.pump(id);
-    }));
-    this.detach.add(hub.onAutomationPauseChange((paused) => {
-      if (paused) return;
-      for (const row of this.store.all("SELECT DISTINCT workbench_id FROM cli_agent_outbox WHERE status='pending' AND request_id LIKE 'nex-open:%'")) {
-        const id = String(row.workbench_id);
-        if (this.hasOpenPrompt(id)) this.pump(id);
-      }
+      } else if (this.compactEntry(id)?.status === "pending") this.pump(id);
     }));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
@@ -2028,6 +2038,10 @@ export class CliAgentWorkbench {
   // Submitting: send, queue, steer, edit-and-resend
 
   async submit(actor: string, key: string, input: WorkbenchSubmitInput): Promise<WorkbenchSubmitResult> {
+    return this.submitEntry(actor, key, input, false);
+  }
+
+  private async submitEntry(actor: string, key: string, input: WorkbenchSubmitInput, woke: boolean): Promise<WorkbenchSubmitResult> {
     const shape = fingerprintOf({ key, ...input });
     // Check requestId dedup BEFORE ensureSession so retries on a folded old key return the original receipt.
     const request = this.store.get("SELECT * FROM cli_agent_send_requests WHERE request_id=?", input.requestId);
@@ -2050,6 +2064,12 @@ export class CliAgentWorkbench {
         if (!body.regenerate || body.text !== input.text || duplicate.revises_message_id !== input.revisesMessageId) throw new CliOpError("conflict");
       }
       return this.submitResult(duplicate, null);
+    }
+    const deviceId = parseCliKey(activeKey)?.deviceId;
+    if (!woke && deviceId && this.hub.onWakeDevice && !this.hub.isDeviceOnline(deviceId) && this.hub.wakeableDevicesProvider?.().has(deviceId)) {
+      await this.hub.ensureAwake(deviceId, "send");
+      // Another submit may have claimed this request or changed the active key during wake.
+      return this.submitEntry(actor, key, input, true);
     }
     const pendingCount = Number(this.store.get(
       "SELECT COUNT(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='pending'", workbenchId,
@@ -2744,11 +2764,6 @@ export class CliAgentWorkbench {
     return this.store.get("SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND status='pending' ORDER BY seq LIMIT 1", workbenchId);
   }
 
-  private hasOpenPrompt(workbenchId: string): boolean {
-    const head = this.headEntry(workbenchId);
-    return !!head && this.entryActor(head) === "team:open";
-  }
-
   private entryBody(row: Row): Record<string, unknown> {
     try { return JSON.parse(this.store.decrypt(String(row.body))) ?? {}; }
     catch { return {}; }
@@ -2757,6 +2772,10 @@ export class CliAgentWorkbench {
   private entryActor(row: Row): string {
     const { actor } = this.entryBody(row);
     return typeof actor === "string" && actor ? actor : "workbench";
+  }
+
+  private isLegacyOpenEntry(row: Row): boolean {
+    return this.entryActor(row) === "team:open";
   }
 
   private hasQueuedSettings(workbenchId: string): boolean {
@@ -2879,6 +2898,18 @@ export class CliAgentWorkbench {
     if (this.awaitingTurnEnd.has(workbenchId) && this.hub.session(key)?.state !== "stopped") return;
     const head = this.headEntry(workbenchId);
     if (!head) return;
+    if (this.isLegacyOpenEntry(head)) {
+      const ch = Number(this.store.run(
+        "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
+        now(), head.id, head.version,
+      ).changes);
+      if (ch > 0) {
+        this.clearStaleStoppedPause(workbenchId);
+        this.pushQueue(workbenchId);
+        if (!this.queueState(workbenchId).paused && this.headEntry(workbenchId)) this.repump.add(workbenchId);
+      }
+      return;
+    }
     const wbDeviceId = typeof wb.device_id === "string" && wb.device_id ? wb.device_id : (parseCliKey(key)?.deviceId ?? "");
     // Gate all queue claims, pauses, and handoff materialization while the device is still completing syncProtocol=2 (S1.04).
     if (wbDeviceId && this.hub.isDeviceSyncing(wbDeviceId)) return;
@@ -2922,7 +2953,7 @@ export class CliAgentWorkbench {
     if (this.hub.automationPaused() && isTeamAssignment(actor)) return;
     // A Codex approval can be on screen while its terminal still reports idle. An automatic
     // follow-up must not answer a dialog or implicitly dismiss an outstanding question.
-    if (this.pendingRequests(key).length && (session.engine === "codex" || isCompact(head) || actor === "team:open" ||
+    if (this.pendingRequests(key).length && (session.engine === "codex" || isCompact(head) ||
         String(head.request_id).startsWith("team-mail:") || this.entryBody(head).claudeSettings)) return;
     // Preserve `queue` and `send` (expected by workbench tests and client queue bubbles);
     // only convert a non-compact `steer` returned to the queue into `queue` so `claimed + steer`
@@ -3341,7 +3372,7 @@ export class CliAgentWorkbench {
         !usedIds.has(item.id) &&
         !baseline?.knownUserIds.has(item.id) &&
         item.ts >= minTs &&
-        normalizeReconcileText(item.text) === expected,
+        withoutLineBreaks(item.text) === withoutLineBreaks(expected),
       );
       if (!matched) continue;
       const updated = Number(this.store.run(

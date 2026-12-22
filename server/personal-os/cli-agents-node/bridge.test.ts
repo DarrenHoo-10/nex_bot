@@ -14,6 +14,8 @@ import { FakeHc, type FakeTerminal } from "./fake-hc.ts";
 import { HcError } from "./hc.ts";
 import { codexReceipt } from "./codex-first-input.ts";
 import type { CommandRunner } from "./liveness.ts";
+import { renderCodexNativeMcpBlock } from "./native-nex-toml.ts";
+import { leadInstruction, NEX_MCP_SOURCE } from "./team-cli.ts";
 
 const CID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const XID = (n: number) => `019a0000-0000-7000-8000-${String(n).padStart(12, "0")}`;
@@ -938,6 +940,51 @@ describe("Codex session mapping", () => {
     expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nex."))).toBe(false);
     expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli."))).toBe(false);
     expect(continueArgv.some((arg) => arg.startsWith("mcp_servers.nexbot_cli_openmausbot.command="))).toBe(true);
+  });
+
+  it("disables mcp_servers.nexbot_native on managed Codex start and continue ONLY when config.toml holds NexBot's managed block", async () => {
+    const existingId = XID(3);
+    codexRollout(existingId, "earlier message");
+    const configPath = path.join(codexHome, "config.toml");
+
+    // 1. NexBot-managed block -> managed Codex start & continue pass `-c mcp_servers.nexbot_native.enabled=false`.
+    writeFileSync(
+      configPath,
+      renderCodexNativeMcpBlock({
+        node: process.execPath,
+        mcpScript: path.join(dataDir, "cli-agents-bin", "nex-mcp.mjs"),
+      }) + "\n",
+    );
+    const tManaged = setup();
+    await tManaged.start();
+    const managedStart = await tManaged.call("start", { engine: "codex", cwd: workDir, permissions: "full" });
+    expect(managedStart.ok).toBe(true);
+    const managedStartArgv = hc.terminals.get((managedStart.result as { terminal: string }).terminal)!.argv;
+    expect(managedStartArgv).toContain("mcp_servers.nexbot_native.enabled=false");
+
+    const managedCont = await tManaged.call("continue", { ref: `codex:${existingId}`, permissions: "full" });
+    expect(managedCont.ok).toBe(true);
+    const managedContArgv = hc.terminals.get((managedCont.result as { terminal: string }).terminal)!.argv;
+    expect(managedContArgv).toContain("mcp_servers.nexbot_native.enabled=false");
+    await tManaged.bridge.detach();
+
+    // 2. User-owned `[mcp_servers.nexbot_native]` (no NexBot markers) -> NEVER disabled.
+    writeFileSync(
+      configPath,
+      ['[mcp_servers.nexbot_native]', 'command = "my-custom-mcp"', ""].join("\n"),
+    );
+    hc = new FakeHc();
+    const tUser = setup();
+    await tUser.start();
+    const userStart = await tUser.call("start", { engine: "codex", cwd: workDir, permissions: "full" });
+    expect(userStart.ok).toBe(true);
+    const userStartArgv = hc.terminals.get((userStart.result as { terminal: string }).terminal)!.argv;
+    expect(userStartArgv).not.toContain("mcp_servers.nexbot_native.enabled=false");
+
+    const userCont = await tUser.call("continue", { ref: `codex:${existingId}`, permissions: "full" });
+    expect(userCont.ok).toBe(true);
+    const userContArgv = hc.terminals.get((userCont.result as { terminal: string }).terminal)!.argv;
+    expect(userContArgv).not.toContain("mcp_servers.nexbot_native.enabled=false");
   });
 
   it.each(["› existing local draft", "› phone message", "Warnings · 1 of 2 · Startup\nesc dismiss & close"])("delivers a phone message to a restored Codex terminal without altering its screen: %s", async (screen) => {
@@ -3977,6 +4024,77 @@ describe("Stage 3 draining active-ownership gate for callCoreTeam (S3.03 / R09)"
     expect(stopRes.requestId).toBe("req-stop-reject");
     expect(teamCallCount()).toBe(countBeforeStop);
   });
+
+  it("gates cross-device --device calls on Core teamConfig.crossDevice so older Cores never silently run locally", async () => {
+    const t = setup();
+    await t.start();
+    const leadRef: CliSessionRef = `claude:${CID(105)}`;
+    const invokeTeamCall = (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId: string) =>
+      (
+        t.bridge as unknown as {
+          callCoreTeam(
+            r: CliSessionRef,
+            cmd: string,
+            a: Record<string, unknown>,
+            reqId?: string,
+          ): Promise<{ ok: boolean; text?: string; error?: string; requestId?: string }>;
+        }
+      ).callCoreTeam(ref, command, args, requestId);
+
+    const teamCallCount = () => t.messages.filter((m) => m.type === "cli.team.call").length;
+    const resolveLatest = (text: string) => {
+      const msg = t.messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.team.call" }> => m.type === "cli.team.call").at(-1);
+      expect(msg).toBeDefined();
+      t.bridge.handle({ type: "cli.team.result", callId: msg!.callId, ok: true, text, requestId: msg!.requestId });
+    };
+
+    // Older Core pushes cli.team.config without `crossDevice: true`
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "prompt", allowNexInAsk: true } });
+    const before = teamCallCount();
+    for (const cmd of ["start", "agents", "models"] as const) {
+      const res = await invokeTeamCall(leadRef, cmd, { device: "Mac Air" }, `req-old-${cmd}`);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("Core 版本过旧");
+      expect(res.requestId).toBe(`req-old-${cmd}`);
+    }
+    expect(teamCallCount()).toBe(before);
+
+    // Local call without `device` still forwards to older Core
+    const localPromise = invokeTeamCall(leadRef, "agents", {}, "req-local-agents");
+    resolveLatest("local ok");
+    expect(await localPromise).toMatchObject({ ok: true, text: "local ok" });
+
+    // Newer Core advertises `crossDevice: true` -> `--device` calls pass through
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "prompt", allowNexInAsk: true, crossDevice: true } });
+    const remotePromise = invokeTeamCall(leadRef, "start", { device: "Mac Air", agent: "codex", cwd: "/repo", title: "t", body: "b" }, "req-new-start");
+    resolveLatest("codex-1 started");
+    expect(await remotePromise).toMatchObject({ ok: true, text: "codex-1 started" });
+
+    // Unlink + relink invalidates cached `crossDevice` until the new link pushes `cli.team.config`
+    t.bridge.unlink();
+    t.bridge.link(t.link);
+    const countAfterUnlink = teamCallCount();
+    const afterUnlink = await invokeTeamCall(leadRef, "start", { device: "Mac Air", agent: "codex", cwd: "/repo", title: "t", body: "b" }, "req-after-unlink");
+    expect(afterUnlink.ok).toBe(false);
+    expect(afterUnlink.error).toContain("Core 版本过旧");
+    expect(teamCallCount()).toBe(countAfterUnlink);
+
+    // Re-enabling then directly calling `link(newLink)` without `unlink()` ALSO invalidates `crossDevice`
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "prompt", allowNexInAsk: true, crossDevice: true } });
+    const secondLink = { json: (m: DeviceCliMessage) => (t.messages.push(m), true), binary: () => true };
+    t.bridge.link(secondLink);
+    const countAfterRebuild = teamCallCount();
+    const afterRebuild = await invokeTeamCall(leadRef, "agents", { device: "Mac Air" }, "req-after-rebuild");
+    expect(afterRebuild.ok).toBe(false);
+    expect(afterRebuild.error).toContain("Core 版本过旧");
+    expect(teamCallCount()).toBe(countAfterRebuild);
+
+    // Pushing fresh `crossDevice: true` on the rebuilt link restores cross-device calls
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "prompt", allowNexInAsk: true, crossDevice: true } });
+    const rebuiltPromise = invokeTeamCall(leadRef, "agents", { device: "Mac Air" }, "req-rebuilt-ok");
+    resolveLatest("mac agents");
+    expect(await rebuiltPromise).toMatchObject({ ok: true, text: "mac agents" });
+  });
 });
 
 describe("Claude collaboration injection and guard PATH", () => {
@@ -3996,6 +4114,9 @@ describe("Claude collaboration injection and guard PATH", () => {
     const promptText = readFileSync(leadTerm.argv[promptFlag + 1]!, "utf8");
     expect(promptText).toContain("nex start");
     expect(promptText).toContain("严禁在终端直接调用");
+    expect(promptText).not.toContain("git pull");
+    expect(leadInstruction("auto")).not.toContain("git pull");
+    expect(NEX_MCP_SOURCE).not.toContain("git pull");
     const mcpConfig = JSON.parse(readFileSync(leadTerm.argv[mcpFlag + 1]!, "utf8")) as {
       mcpServers: { nexbot_cli: { command: string; args: string[]; env: Record<string, string> } };
     };

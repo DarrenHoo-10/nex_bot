@@ -235,6 +235,93 @@ public enum CliSessions {
 
     public static func hiddenCount(_ sessions: [CliSession]) -> Int { sessions.filter(isArchived).count }
 
+    /// Resolves the visible ancestor lead a team worker attaches to within `byKey`.
+    /// Returns `session` itself when not a worker, when its parent is absent, or when a cycle is detected.
+    public static func workerAnchor(
+        for session: CliSession,
+        in byKey: [CliSessionKey: CliSession],
+        isWorker: (CliSession) -> Bool,
+        parentOf: (CliSession) -> CliSessionKey?
+    ) -> CliSession {
+        guard isWorker(session) else { return session }
+        var cur = session
+        var seen: Set<CliSessionKey> = [session.key]
+        while isWorker(cur), let parentKey = parentOf(cur), let next = byKey[parentKey] {
+            if !seen.insert(next.key).inserted { return session }
+            cur = next
+        }
+        return cur
+    }
+
+    /// Partitions directory sessions into per-device buckets.
+    /// When `crossDevice` is true (all-devices view), a team worker whose lead is visible in `sessions`
+    /// is hosted in its lead's device bucket so it nests under the lead without duplication.
+    /// When `crossDevice` is false (single-device filter) or the lead is not visible, the worker stays
+    /// in its own real device bucket.
+    public static func partitionDirectorySessionsByDevice(
+        deviceIds: [String],
+        sessions: [CliSession],
+        crossDevice: Bool,
+        isWorker: (CliSession) -> Bool,
+        parentOf: (CliSession) -> CliSessionKey?
+    ) -> [String: [CliSession]] {
+        var buckets: [String: [CliSession]] = [:]
+        for id in deviceIds { buckets[id] = [] }
+        let byKey = crossDevice
+            ? Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+            : [:]
+        for session in sessions {
+            let host = crossDevice ? workerAnchor(for: session, in: byKey, isWorker: isWorker, parentOf: parentOf) : session
+            let hostId = buckets[host.deviceId] != nil ? host.deviceId : session.deviceId
+            buckets[hostId, default: []].append(session)
+        }
+        return buckets
+    }
+
+    /// Re-groups a device bucket's sessions into project folders so team workers sit in their anchor lead's project.
+    /// Folder `cwd` and `roots` are derived from the anchor lead, never from a hosted remote worker.
+    public static func directoryProjectFolders(
+        sessions: [CliSession],
+        order: [String],
+        isWorker: (CliSession) -> Bool,
+        parentOf: (CliSession) -> CliSessionKey?
+    ) -> [CliFolderGroup] {
+        let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        var folders: [String: CliFolderGroup] = [:]
+        var folderOrder: [String] = []
+        for s in sessions.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) {
+            let anchor = workerAnchor(for: s, in: byKey, isWorker: isWorker, parentOf: parentOf)
+            let project = projectRoot(anchor)
+            let scratch = project == nil
+            let root = project ?? ""
+            let label = scratch ? scratchLabel : folderLabel(root)
+            let name = scratch ? scratchKey : label.lowercased()
+            if folders[name] == nil {
+                folders[name] = CliFolderGroup(cwd: root, label: label, sessions: [], scratch: scratch)
+                folderOrder.append(name)
+            }
+            if !scratch, folders[name]?.roots.contains(root) == false { folders[name]?.roots.append(root) }
+            folders[name]?.sessions.append(s)
+        }
+        let sorted = folderOrder.compactMap { folders[$0] }.sorted {
+            if $0.scratch != $1.scratch { return !$0.scratch }
+            return ($0.sessions.first?.lastActivityAt ?? 0) > ($1.sessions.first?.lastActivityAt ?? 0)
+        }
+        return orderProjects(sorted, saved: order)
+    }
+
+    /// Session keys owned by `deviceId` in `folder` whose hidden state should flip (never touches hosted remote workers).
+    public static func projectHideKeys(
+        in folder: CliFolderGroup,
+        deviceId: String,
+        hidden: Bool,
+        isArchived: (CliSession) -> Bool
+    ) -> [CliSessionKey] {
+        folder.sessions
+            .filter { $0.deviceId == deviceId && isArchived($0) != hidden }
+            .map(\.key)
+    }
+
     /// Case-insensitive multi-term search matching `matchesTerms` in `session-model.ts`.
     public static func matchesTerms(_ haystack: String, query: String) -> Bool {
         let terms = query.lowercased().split(whereSeparator: \.isWhitespace)
@@ -390,7 +477,8 @@ public enum CliSessions {
 
     /// Why a new session cannot start on this computer, or nil when it can.
     public static func deviceBlocker(_ device: CliDevice?, engine: CliEngine? = nil) -> String? {
-        guard let device, device.online else { return "电脑离线" }
+        guard let device else { return "电脑离线" }
+        if !device.online { return device.wakeable ? nil : "电脑离线" }
         guard let agents = device.cliAgents else { return "未开启 Agent 会话" }
         if engine == .agy { return agents.engines.contains(.agy) ? nil : (agents.agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI") }
         if engine == .zcode { return agents.engines.contains(.zcode) ? nil : "找不到 ZCode" }

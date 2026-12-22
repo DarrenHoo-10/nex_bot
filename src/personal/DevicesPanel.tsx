@@ -164,9 +164,9 @@ export function stabilizeOnlineDevices(
   previousIds: readonly string[],
   localDeviceId?: string,
 ): ManagedDeviceView[] {
-  const online = incoming.filter((device) => device.online);
+  const visible = incoming.filter((device) => device.online || device.wakeable);
   const byId = new Map<string, ManagedDeviceView>();
-  for (const device of online) {
+  for (const device of visible) {
     if (!byId.has(device.id)) byId.set(device.id, device);
   }
 
@@ -183,18 +183,19 @@ export function stabilizeOnlineDevices(
   const isEffectiveCurrent = (device: ManagedDeviceView) =>
     device.isCurrent || (Boolean(localDeviceId) && device.deviceId === localDeviceId);
 
-  const newcomers = online
+  const newcomers = visible
     .filter((device) => !seen.has(device.id))
     .map((device, index) => ({ device, index }))
     .sort((a, b) =>
       Number(b.device.kind === "computer") - Number(a.device.kind === "computer")
+      || Number(b.device.online) - Number(a.device.online)
       || Number(isEffectiveCurrent(b.device)) - Number(isEffectiveCurrent(a.device))
       || a.index - b.index,
     )
     .map((entry) => entry.device);
 
   ordered.push(...newcomers);
-  return ordered;
+  return ordered.sort((a, b) => Number(b.online) - Number(a.online));
 }
 
 function CpuSparkline({ values, tone }: { values: readonly number[]; tone: "ok" | "warn" | "danger" }) {
@@ -370,7 +371,7 @@ export function Devices({
   }, [active, fetchDevices, refreshNotificationState]);
 
   const effectiveDevices = devices
-    .filter((device) => device.online)
+    .filter((device) => device.online || device.wakeable)
     .map((device) => {
       const isCurrent = device.isCurrent || (Boolean(local?.deviceId) && device.deviceId === local?.deviceId);
       const isHost = Boolean(device.isHost) || (Boolean(state.hostDeviceId) && device.deviceId === state.hostDeviceId);
@@ -379,7 +380,8 @@ export function Devices({
 
   const computers = effectiveDevices.filter((d) => d.kind === "computer");
   const clients = effectiveDevices.filter((d) => d.kind === "client");
-  const onlineCount = effectiveDevices.length;
+  const onlineCount = effectiveDevices.filter((d) => d.online).length;
+  const sleepingCount = effectiveDevices.filter((d) => !d.online && d.wakeable).length;
   const activeAgentCount = computers.reduce((sum, d) => sum + d.activeSessions, 0);
   const computerDeviceIds = computers.map((d) => d.deviceId).filter((id): id is string => Boolean(id)).join(",");
 
@@ -438,6 +440,39 @@ export function Devices({
     }
   };
 
+  const wakeDevice = async (device: ManagedDeviceView) => {
+    if (!device.deviceId) return;
+    setPendingId(device.id);
+    setError("");
+    try {
+      const res = await api<{ ok?: boolean; detail?: string; online?: boolean }>("external-bots/wake", {
+        deviceId: device.deviceId,
+        waitOnlineMs: 60_000,
+      });
+      await fetchDevices();
+      if (res && res.ok === false && !res.online) setError(res.detail || "唤醒失败");
+    } catch (e) {
+      await fetchDevices().catch(() => {});
+      setError(userErrorText(e, "唤醒失败"));
+    } finally {
+      setPendingId(undefined);
+    }
+  };
+
+  const sleepDevice = async (device: ManagedDeviceView) => {
+    if (!device.deviceId) return;
+    setPendingId(device.id);
+    setError("");
+    try {
+      await api("external-bots/sleep", { deviceId: device.deviceId });
+      await fetchDevices();
+    } catch (e) {
+      setError(userErrorText(e, "休眠失败"));
+    } finally {
+      setPendingId(undefined);
+    }
+  };
+
   const deleteDevice = async (device: ManagedDeviceView) => {
     setPendingId(device.id);
     setError("");
@@ -462,9 +497,11 @@ export function Devices({
   };
 
   const promptDelete = (device: ManagedDeviceView) => {
-    const title = device.kind === "computer" ? "断开并删除设备？" : "删除设备？";
+    const title = device.kind === "computer" ? (device.online ? "断开并删除设备？" : "删除设备？") : "删除设备？";
     const detail = device.kind === "computer"
-      ? `「${device.name}」当前在线，删除后将断开连接并撤销其登录与设备凭据。`
+      ? (device.online
+        ? `「${device.name}」当前在线，删除后将断开连接并撤销其登录与设备凭据。`
+        : `「${device.name}」正在休眠，删除后将撤销其设备凭据，需要重新配对。`)
       : `删除后「${device.name}」需要重新登录。`;
     setDialog(
       <ConfirmBody
@@ -579,12 +616,20 @@ export function Devices({
         </div>
       )}
 
-      {loaded && !error && onlineCount > 0 && (
+      {loaded && !error && (onlineCount > 0 || sleepingCount > 0) && (
         <div className="nb-devices-summary">
-          <span className="nb-devices-summary-online">
-            <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
-            {onlineCount} 台在线
-          </span>
+          {onlineCount > 0 && (
+            <span className="nb-devices-summary-online">
+              <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+              {onlineCount} 台在线
+            </span>
+          )}
+          {sleepingCount > 0 && (
+            <>
+              {onlineCount > 0 && <span aria-hidden="true">·</span>}
+              <span>{sleepingCount} 台休眠</span>
+            </>
+          )}
           {activeAgentCount > 0 && (
             <>
               <span aria-hidden="true">·</span>
@@ -595,7 +640,7 @@ export function Devices({
       )}
 
       {!loaded && <p className="preferences-description" role="status">正在加载…</p>}
-      {loaded && !error && onlineCount === 0 && <p className="preferences-description">暂无在线设备</p>}
+      {loaded && !error && onlineCount === 0 && sleepingCount === 0 && <p className="preferences-description">暂无在线设备</p>}
       {error && <p role="alert" className="model-error nb-devices-error">{error}</p>}
 
       {computers.length > 0 && (
@@ -606,7 +651,7 @@ export function Devices({
             const busy = pendingId === device.id;
             const subtitle = hardwareSubtitle(device);
 
-            const t = device.telemetry;
+            const t = device.online ? device.telemetry : undefined;
             const cpuPct = t ? t.cpuPercent : 0;
             const memPct = t ? Math.round((t.memUsedBytes / t.memTotalBytes) * 100) : 0;
             const hasDisk = Boolean(t?.diskTotalBytes && t.diskTotalBytes > 0 && t.diskUsedBytes !== undefined);
@@ -681,6 +726,7 @@ export function Devices({
                             </button>
                           )}
                           {device.isCurrent && <span className="nb-dev-tag is-brand">本机</span>}
+                          {device.externalBotName && <span className="nb-dev-tag is-brand">{device.externalBotName}</span>}
                           {highLoad && <span className="nb-dev-tag is-danger">高负载</span>}
                         </div>
                       )}
@@ -688,10 +734,41 @@ export function Devices({
                     </div>
                   </div>
                   <div className="nb-dev-head-actions">
-                    <span className="nb-dev-status" data-state="online">
-                      <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
-                      <span>在线</span>
-                    </span>
+                    {device.online ? (
+                      <>
+                        <span className="nb-dev-status" data-state="online">
+                          <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+                          <span>在线</span>
+                        </span>
+                        {device.wakeable && device.activeSessions === 0 && (
+                          <button
+                            type="button"
+                            className="nb-dev-delete-pill is-subtle"
+                            disabled={busy}
+                            onClick={() => void sleepDevice(device)}
+                          >
+                            休眠
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <span className="nb-dev-status" data-state={device.wakeState === "failed" ? "error" : "offline"}>
+                          <i className="nb-dev-dot" data-state={device.wakeState === "failed" ? "error" : "offline"} aria-hidden="true" />
+                          <span>{busy || device.wakeState === "waking" ? "唤醒中…" : device.wakeState === "failed" ? "唤醒失效" : "休眠"}</span>
+                        </span>
+                        {device.wakeable && (
+                          <button
+                            type="button"
+                            className="nb-dev-delete-pill is-subtle"
+                            disabled={busy || device.wakeState === "waking"}
+                            onClick={() => void wakeDevice(device)}
+                          >
+                            {busy || device.wakeState === "waking" ? "唤醒中…" : "唤醒"}
+                          </button>
+                        )}
+                      </>
+                    )}
                     {canDelete && (
                       <button
                         type="button"
@@ -699,7 +776,7 @@ export function Devices({
                         disabled={busy}
                         onClick={() => promptDelete(device)}
                         aria-label={`删除 ${device.name}`}
-                        title="断开并删除设备"
+                        title={device.online ? "断开并删除设备" : "删除设备"}
                       >
                         <Trash2 size={14} aria-hidden="true" />
                       </button>
@@ -707,7 +784,11 @@ export function Devices({
                   </div>
                 </div>
 
-                {t ? (
+                {!device.online && device.wakeable ? (
+                  <div className="nb-dev-telemetry is-pending">
+                    <span>{device.wakeState === "failed" ? (device.wakeError || "唤醒失效") : busy || device.wakeState === "waking" ? "正在连接开发机…" : "休眠中"}</span>
+                  </div>
+                ) : t ? (
                   <div className="nb-dev-telemetry">
                     <div className="nb-dev-metric">
                       <div className="nb-dev-metric-row">

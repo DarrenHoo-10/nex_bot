@@ -188,7 +188,7 @@ export class ClientDevice {
       : undefined;
     this.runtime = this.createNode(this.folder, key, this.changed, session.origin, {
       autoConnect: false,
-      cliAgents: { nativeOpen: true },
+      cliAgents: this.fixtureMode ? true : { nativeNex: true },
       ...(computer ? { computer } : {}),
       ...(this.fixtureMode ? { fixtureMode: true } : {}),
       ...(this.profileName ? { profileName: this.profileName } : {}),

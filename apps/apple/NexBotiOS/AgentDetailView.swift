@@ -105,15 +105,25 @@ struct AgentDetailView: View {
     private var header: some View {
         VStack(spacing: 4) {
             if let bot {
-                Button { sheet = .avatar } label: {
-                    if case .plush = workspace.appearance(of: bot) {
-                        workspace.avatar(of: bot, size: 144, animated: true)
-                    } else {
-                        workspace.avatar(of: bot, size: 96, animated: true)
+                if bot.isExternalBot {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: botID, onOpenDevices: { nav.openDevices() }, onEditAvatar: { sheet = .avatar }) {
+                        if case .plush = workspace.appearance(of: bot) {
+                            workspace.avatar(of: bot, size: 144, animated: true)
+                        } else {
+                            workspace.avatar(of: bot, size: 96, animated: true)
+                        }
                     }
+                } else {
+                    Button { sheet = .avatar } label: {
+                        if case .plush = workspace.appearance(of: bot) {
+                            workspace.avatar(of: bot, size: 144, animated: true)
+                        } else {
+                            workspace.avatar(of: bot, size: 96, animated: true)
+                        }
+                    }
+                    .iosTonePress(.button)
+                    .accessibilityLabel("更换 \(bot.name) 的头像")
                 }
-                .iosTonePress(.button)
-                .accessibilityLabel("更换 \(bot.name) 的头像")
             }
             Button { sheet = .identity } label: {
                 Text(bot?.name ?? "").font(Theme.font(20, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)

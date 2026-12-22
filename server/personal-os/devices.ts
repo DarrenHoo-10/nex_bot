@@ -227,6 +227,18 @@ export class DeviceGateway {
   onDeviceRevoked?: (deviceId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
   onCollectorBootstrap?: (deviceId: string, deviceName: string) => Promise<CollectorBootstrapPayload | null>;
+  /** Optional provider returning external-bot wake metadata for a linked device. */
+  wakeInfo?: (deviceId: string) => {
+    wakeable: boolean;
+    wakeState: "idle" | "waking" | "failed";
+    wakeError?: string;
+    externalBotId: string;
+    externalBotPlatform: string;
+    externalBotName: string;
+  } | undefined;
+  /** Optional handler to wake a sleeping external-bot cloud computer before failing offline calls. */
+  onWakeDevice?: (deviceId: string, waitOnlineMs?: number) => Promise<{ ok: boolean; online: boolean }>;
+  private readonly onlineWaiters = new Map<string, Set<() => void>>();
   private readonly alive = new Set<WebSocket>();
   /** Calls to one device run one at a time; parallel tool calls wait their turn instead of failing. */
   private readonly queues = new Map<string, Promise<unknown>>();
@@ -253,6 +265,56 @@ export class DeviceGateway {
     if (history.length > 12) history.splice(0, history.length - 12);
     this.cpuHistories.set(deviceId, history);
     this.telemetry.set(deviceId, { ...sample, cpuHistory: [...history] });
+  }
+  isDeviceOnline(deviceId: string): boolean {
+    return this.isDeviceSynced(deviceId);
+  }
+  activeCallsOnDevice(deviceId: string): number {
+    let count = 0;
+    for (const pending of this.pending.values()) {
+      if (pending.deviceId === deviceId) count++;
+    }
+    return count || Number(this.queues.has(deviceId));
+  }
+  authenticateDeviceToken(token: string): string | undefined {
+    if (!token || token.length > 200) return undefined;
+    const credential = this.store.get(
+      "SELECT device_id FROM device_credentials WHERE access_hash=? AND status='active' AND access_expires_at>?",
+      hash(token),
+      now(),
+    );
+    if (!credential) return undefined;
+    const device = this.store.get("SELECT id FROM devices WHERE id=? AND status='bound'", credential.device_id);
+    return device ? String(device.id) : undefined;
+  }
+  waitForDeviceOnline(deviceId: string, timeoutMs = 25_000): Promise<boolean> {
+    if (this.isDeviceOnline(deviceId)) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const done = (online: boolean) => {
+        clearTimeout(timer);
+        const set = this.onlineWaiters.get(deviceId);
+        if (set) {
+          set.delete(onOnline);
+          if (!set.size) this.onlineWaiters.delete(deviceId);
+        }
+        resolve(online);
+      };
+      const onOnline = () => done(true);
+      const timer = setTimeout(() => done(this.isDeviceOnline(deviceId)), Math.max(100, timeoutMs));
+      timer.unref?.();
+      let set = this.onlineWaiters.get(deviceId);
+      if (!set) {
+        set = new Set();
+        this.onlineWaiters.set(deviceId, set);
+      }
+      set.add(onOnline);
+    });
+  }
+  private notifyDeviceOnline(deviceId: string) {
+    const waiters = this.onlineWaiters.get(deviceId);
+    if (!waiters) return;
+    this.onlineWaiters.delete(deviceId);
+    for (const fn of waiters) fn();
   }
   telemetryOf(deviceId: string): DeviceTelemetry | undefined {
     return this.telemetry.get(deviceId);
@@ -405,7 +467,7 @@ export class DeviceGateway {
           }
         }
       }
-      const metrics = this.telemetry.get(deviceId);
+      const metrics = online ? this.telemetry.get(deviceId) : undefined;
       const workload = workloads.get(deviceId);
       const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
       const lastSeenCandidates = [
@@ -417,6 +479,7 @@ export class DeviceGateway {
       const hostname = typeof scope.identity?.hostname === "string" && scope.identity.hostname ? scope.identity.hostname : undefined;
       const displayName = String(row.name || linkedSession?.name || hostname || "未命名设备");
       const outputSessionId = effectiveSessionId ?? linkedSessionId;
+      const wake = this.wakeInfo?.(deviceId);
       entries.push({
         createdAt,
         item: {
@@ -433,8 +496,16 @@ export class DeviceGateway {
           ...(deviceId === this.hostDeviceId ? { isHost: true } : {}),
           ...(lastSeenCandidates.length ? { lastSeenAt: Math.max(...lastSeenCandidates) } : {}),
           activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
-          engines: online ? (workload?.engines ?? []) : [],
+          engines: online ? (workload?.engines ?? []) : wake?.wakeable ? this.cli?.lastEngines(deviceId) ?? [] : [],
           ...(metrics ? { telemetry: metrics } : {}),
+          ...(wake ? {
+            wakeable: wake.wakeable,
+            wakeState: wake.wakeState,
+            ...(wake.wakeError ? { wakeError: wake.wakeError } : {}),
+            externalBotId: wake.externalBotId,
+            externalBotPlatform: wake.externalBotPlatform,
+            externalBotName: wake.externalBotName,
+          } : {}),
         },
       });
     }
@@ -907,6 +978,7 @@ export class DeviceGateway {
     if (state.expectCli) {
       this.cli?.notifyDeviceSynced(deviceId, state.syncRoundId);
     }
+    this.notifyDeviceOnline(deviceId);
     this.changed();
   }
 
@@ -1228,6 +1300,7 @@ export class DeviceGateway {
             event.computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION;
           if (computerPreview) this.computerPreviewCaps.add(deviceId); else this.computerPreviewCaps.delete(deviceId);
           this.computerPreview?.deviceOnline(deviceId, computerPreview);
+          if (!wantsSyncV2) this.notifyDeviceOnline(deviceId);
           this.changed();
         }
         if (event.type === "result") {
@@ -1347,6 +1420,8 @@ export class DeviceGateway {
       this.syncStates.delete(ws);
       if (this.sockets.get(deviceId) === ws) {
         this.sockets.delete(deviceId);
+        this.telemetry.delete(deviceId);
+        this.cpuHistories.delete(deviceId);
         this.connectionHosts.delete(deviceId);
         this.cliCaps.delete(deviceId);
         this.computerPreviewCaps.delete(deviceId);
@@ -1388,7 +1463,13 @@ export class DeviceGateway {
     return run;
   }
   private async executeNow(call: Row, args: Record<string, unknown>) {
-    const deviceId = String(call.target_id), ws = this.sockets.get(deviceId), local = this.store.get("SELECT * FROM device_local_grants WHERE device_id=? AND local_grant_id='shared' AND status='active'", deviceId);
+    const deviceId = String(call.target_id);
+    let ws = this.sockets.get(deviceId);
+    if ((!ws || ws.readyState !== WebSocket.OPEN) && this.onWakeDevice && this.wakeInfo?.(deviceId)?.wakeable) {
+      await this.onWakeDevice(deviceId, 60_000).catch(() => undefined);
+      ws = this.sockets.get(deviceId);
+    }
+    const local = this.store.get("SELECT * FROM device_local_grants WHERE device_id=? AND local_grant_id='shared' AND status='active'", deviceId);
     if (!ws || ws.readyState !== WebSocket.OPEN || !local) throw new Error(!ws || ws.readyState !== WebSocket.OPEN ? "设备离线，请确认设备上的 NexBot 已登录并在线" : "设备没有本地授权，请在设备上开启本机控制");
     // Closes BOTH the pre-hello window (not yet in connectionSupported) and the syncProtocol=2 bound-pre-synced window (S1.03).
     if (!this.isDeviceSynced(deviceId)) throw new Error("设备正在同步状态，请稍后重试");

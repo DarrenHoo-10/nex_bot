@@ -35,7 +35,7 @@ import { Composer, transferComposerDraft, type ComposerProps } from "./Composer"
 import type { AttachmentPreview } from "./composer-additions";
 import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
-import { SessionPane, TeamLiveRunsContext, type SessionPaneProps } from "./SessionPane";
+import { SessionPane, TeamDevicesContext, TeamLiveRunsContext, type SessionPaneProps } from "./SessionPane";
 import { SessionPeek } from "./SessionPeek";
 import { CliSessionActionsContext, type CliSessionActions } from "./session-actions";
 import { TaskBoard } from "./TaskBoard";
@@ -884,7 +884,10 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
-  const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
+  const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => {
+    const device = devicesRef.current.find((entry) => entry.id === deviceId);
+    return device?.wakeable ? ["dirs"] : device?.cliAgents?.features;
+  }), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
   const [pastePreview, setPastePreview] = useState<{ card: PastedTextCard; onExpand: () => void; onRemove: () => void } | null>(null);
   const inspectPaste = useCallback((card: PastedTextCard, onExpand: () => void, onRemove: () => void) => {
@@ -1304,6 +1307,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
             <button type="button" className="text-button" disabled={pauseBusy} onClick={() => void togglePause(false)}>恢复</button>
           </div>}
           <CliFileOpenContext.Provider value={openFile}>
+          <TeamDevicesContext.Provider value={devices}>
           <TeamLiveRunsContext.Provider value={teams.index.runsByLead}>
           <ExecutionDock.Provider value={executionDockValue}>
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
@@ -1517,6 +1521,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
           </div>
           </ExecutionDock.Provider>
           </TeamLiveRunsContext.Provider>
+          </TeamDevicesContext.Provider>
           </CliFileOpenContext.Provider>
           {status === "closed" && <span className="cli-link-state" role="status">连接已断开</span>}
           {readOnlyBanner ? <div style={{ padding: "8px 16px 12px" }}>{readOnlyBanner}</div> : null}

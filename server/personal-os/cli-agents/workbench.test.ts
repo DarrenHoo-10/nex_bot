@@ -1056,7 +1056,7 @@ describe("uncertain outcomes", () => {
     device.onOp = (message) => message.op === "steer" ? { ok: false, error: { code: "unknown" } } : { ok: true, result: { turn: 1, started: false } };
     const next = await f.call("cli-agents/send", { key, text: "下一条排队", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
     expect(next.data.status).toBe("pending");
-    const steered = await f.call("cli-agents/send", { key, text: "为啥需要单独标签表?", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
+    const steered = await f.call("cli-agents/send", { key, text: "为啥需要\n单独标签表?", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
     expect(steered.data.status).toBe("uncertain");
     expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
 
@@ -1066,6 +1066,7 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
 
     // Once Codex flushes the steered message into the rollout, Core confirms it and unpauses the queue.
+    // The terminal may have lost a line break on the way.
     device.send({ type: "cli.items", ref, items: [{ kind: "user", id: "u-new", ts: Date.now(), text: "为啥需要单独标签表?" }] });
     await until(() => f.app.cliWorkbench.queueForSessionKey(key)?.paused === false, "uncertain steer reconciled from transcript");
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.map((e) => [e.text, e.status])).toEqual([["下一条排队", "pending"]]);
@@ -1411,5 +1412,123 @@ describe("notes", () => {
     };
     await runCase(true);
     await runCase(false);
+  });
+
+  it("withdraws pre-upgrade pending team:open outbox entries without affecting user messages (including nex-open request_id) or already-sent entries", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "legacy-open-cleanup");
+    const key = await sessionOn(f, device, "s-open", "idle");
+    const wb = f.app.cliWorkbench.ensureSession(key);
+    const wbId = String(wb.id);
+    const at = Date.now();
+
+    // Seed: (1) already-sent legacy team:open row, (2) pending legacy team:open row,
+    // (3) pending real user message, (4) pending real user message whose request_id happens to start with `nex-open:`.
+    f.app.store.insert("cli_agent_outbox", {
+      id: "legacy-open-sent",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 1,
+      delivery: "queue",
+      status: "sent",
+      client_message_id: "nex-open:sent-1",
+      request_id: "nex-open:sent-1",
+      body: f.app.store.encrypt(JSON.stringify({ text: "历史已发", actor: "team:open" })),
+      op_id: "op-old-sent",
+      revises_message_id: null,
+      version: 1,
+      created_at: at - 2000,
+      updated_at: at - 2000,
+    });
+    f.app.store.insert("cli_agent_outbox", {
+      id: "legacy-open-pending",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 2,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "nex-open:pending-1",
+      request_id: "nex-open:pending-1",
+      body: f.app.store.encrypt(JSON.stringify({ text: "升级前未发的首条消息", actor: "team:open" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at - 1000,
+      updated_at: at - 1000,
+    });
+    f.app.store.insert("cli_agent_outbox", {
+      id: "user-pending-after-open",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 3,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "user-msg-1",
+      request_id: "user-req-1",
+      body: f.app.store.encrypt(JSON.stringify({ text: "用户的正常排队消息", actor: "owner-session" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at,
+      updated_at: at,
+    });
+    f.app.store.insert("cli_agent_outbox", {
+      id: "user-crafted-nex-open-req",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 4,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "nex-open:user-crafted",
+      request_id: "nex-open:user-crafted",
+      body: f.app.store.encrypt(JSON.stringify({ text: "用户自带nex-open前缀的消息", actor: "owner-session" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at + 1,
+      updated_at: at + 1,
+    });
+    f.app.store.run(
+      "INSERT OR REPLACE INTO cli_agent_queue_state(workbench_id,session_key,paused,pause_reason,next_seq,updated_at) VALUES(?,?,0,NULL,5,?)",
+      wbId, key, at,
+    );
+
+    // Pause automation & reboot workbench: legacy `team:open` pending entry is withdrawn on startup;
+    // sent entry stays sent; BOTH real user messages (including the `nex-open:` request_id) stay pending.
+    f.app.cliHub.setAutomationPaused("owner", true);
+    f.app.cliWorkbench.close();
+    const restarted = new CliAgentWorkbench(f.app.cliHub, f.app.store);
+    cleanups.push(() => restarted.close());
+
+    const rowStatus = (entryId: string) => f.app.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", entryId)?.status;
+    expect(rowStatus("legacy-open-sent")).toBe("sent");
+    expect(rowStatus("legacy-open-pending")).toBe("withdrawn");
+    expect(rowStatus("user-pending-after-open")).toBe("pending");
+    expect(rowStatus("user-crafted-nex-open-req")).toBe("pending");
+
+    // Also verify runtime pump guard withdraws a legacy `team:open` entry without sending it, then dispatches BOTH real user messages.
+    f.app.store.insert("cli_agent_outbox", {
+      id: "legacy-open-runtime",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 2,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "legacy-open-rt",
+      request_id: "other-req-rt",
+      body: f.app.store.encrypt(JSON.stringify({ text: "运行时旧open消息", actor: "team:open" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at,
+      updated_at: at,
+    });
+    restarted.pump(wbId);
+    await until(() => device.ops("send").some((op) => op.args.text === "用户的正常排队消息"), "first user message sent");
+    expect(rowStatus("legacy-open-runtime")).toBe("withdrawn");
+    // End turn so the second user message (with `nex-open:` request_id) also dispatches normally.
+    device.turn("s-open", 1);
+    await until(() => device.ops("send").some((op) => op.args.text === "用户自带nex-open前缀的消息"), "user nex-open prefixed message sent");
+    expect(device.ops("send").map((op) => op.args.text)).toEqual(["用户的正常排队消息", "用户自带nex-open前缀的消息"]);
   });
 });

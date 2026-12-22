@@ -72,4 +72,143 @@ final class CliTeamVisibilityTests: XCTestCase {
         XCTAssertEqual(card.needsHelp, "请提供临时只读 Token")
         XCTAssertEqual(card.body, "详细堆栈日志与排查记录")
     }
+
+    func testWorkerDecodesOptionalDeviceIdAndResolvesTargetDevice() throws {
+        let withBoth = try worker(#","sessionKey":"d2:codex:w1","deviceId":"d3""#)
+        XCTAssertEqual(withBoth.deviceId, "d3")
+        // sessionKey prefix takes precedence for legacy-Core compatibility.
+        XCTAssertEqual(withBoth.resolvedDeviceId, "d2")
+
+        let launchFailed = try worker(#","sessionKey":null,"deviceId":"d2""#)
+        XCTAssertNil(launchFailed.sessionKey)
+        XCTAssertEqual(launchFailed.deviceId, "d2")
+        XCTAssertEqual(launchFailed.resolvedDeviceId, "d2")
+
+        let legacy = try worker("")
+        XCTAssertNil(legacy.deviceId)
+        XCTAssertNil(legacy.resolvedDeviceId)
+
+        let run = CliTeamRunView(
+            id: "r1",
+            leadKey: "d1:codex:native-lead",
+            title: "跨设备协作",
+            status: .active,
+            workers: [withBoth, launchFailed, legacy]
+        )
+        let names: [String: String] = ["d1": "办公室电脑", "d2": "Mac Air"]
+        XCTAssertEqual(run.remoteDeviceName(for: withBoth, deviceName: { names[$0] }), "Mac Air")
+        XCTAssertEqual(run.remoteDeviceName(for: launchFailed, deviceName: { names[$0] }), "Mac Air")
+        XCTAssertEqual(run.remoteDeviceName(for: launchFailed, deviceName: { _ in nil }), "d2")
+        XCTAssertNil(run.remoteDeviceName(for: legacy, deviceName: { names[$0] }))
+
+        let sameDevice = try worker(#","sessionKey":"d1:agy:local-1""#)
+        XCTAssertNil(run.remoteDeviceName(for: sameDevice, deviceName: { names[$0] }))
+    }
+
+    func testCrossDeviceDirectoryPartitionHostsWorkersUnderVisibleLeadAndProtectsFolderMetadata() {
+        let lead = cliSession("d1:codex:native-lead", device: "d1", cwd: "/work/alpha", liveIn: .terminal, at: 2000, engine: .codex, title: "原生主会话")
+        let localWorker = cliSession("d1:agy:w-local", device: "d1", cwd: "/work/alpha-wt", at: 2100, engine: .agy, title: "本机工人")
+        let remoteWorker = cliSession("d2:codex:w-remote", device: "d2", cwd: "/Users/me/beta", at: 2200, engine: .codex, title: "远端工人")
+        let run = CliTeamRunView(
+            id: "r-xdev",
+            leadKey: lead.key,
+            title: "跨设备协作",
+            status: .active,
+            workers: [
+                CliTeamWorkerView(id: "w1", runId: "r-xdev", name: "agy-1", engine: .agy, sessionKey: localWorker.key, cwd: localWorker.cwd, status: .running, deviceId: "d1"),
+                CliTeamWorkerView(id: "w2", runId: "r-xdev", name: "codex-1", engine: .codex, sessionKey: remoteWorker.key, cwd: remoteWorker.cwd, status: .running, deviceId: "d2"),
+            ]
+        )
+        let index = CliTeamIndex.build([run])
+        let isWorker: (CliSession) -> Bool = { index.workerBySession[$0.key] != nil }
+        let parentOf: (CliSession) -> CliSessionKey? = { index.workerBySession[$0.key]?.run.leadKey }
+
+        let partitioned = CliSessions.partitionDirectorySessionsByDevice(
+            deviceIds: ["d1", "d2"],
+            sessions: [lead, localWorker, remoteWorker],
+            crossDevice: true,
+            isWorker: isWorker,
+            parentOf: parentOf
+        )
+        XCTAssertEqual(partitioned["d1"]?.map(\.key), [lead.key, localWorker.key, remoteWorker.key])
+        XCTAssertEqual(partitioned["d2"]?.map(\.key), [])
+
+        // Host folder derives cwd/roots strictly from lead, never from remoteWorker's /Users/me/beta.
+        let folders = CliSessions.directoryProjectFolders(
+            sessions: partitioned["d1"] ?? [],
+            order: [],
+            isWorker: isWorker,
+            parentOf: parentOf
+        )
+        XCTAssertEqual(folders.map(\.label), ["alpha"])
+        XCTAssertEqual(folders.first?.cwd, "/work/alpha")
+        XCTAssertEqual(folders.first?.roots, ["/work/alpha"])
+        XCTAssertEqual(Set(folders.first?.sessions.map(\.key) ?? []), Set([lead.key, localWorker.key, remoteWorker.key]))
+
+        // Batch project hide on d1 touches only d1 sessions, never the hosted d2 worker.
+        let hideKeys = CliSessions.projectHideKeys(
+            in: folders[0],
+            deviceId: "d1",
+            hidden: true,
+            isArchived: CliSessions.isArchived
+        )
+        XCTAssertEqual(Set(hideKeys), Set([lead.key, localWorker.key]))
+        XCTAssertFalse(hideKeys.contains(remoteWorker.key))
+    }
+
+    func testCrossDeviceDirectoryPartitionKeepsWorkerOnRealDeviceWhenFilteredOrLeadHiddenAndBreaksCycles() {
+        let lead = cliSession("d1:claude:lead", device: "d1", cwd: "/work/alpha", at: 1000)
+        let mid = cliSession("d2:codex:mid", device: "d2", cwd: "/work/beta", at: 1100, engine: .codex)
+        let leaf = cliSession("d3:agy:leaf", device: "d3", cwd: "/work/gamma", at: 1200, engine: .agy)
+        let parents: [CliSessionKey: CliSessionKey] = [mid.key: lead.key, leaf.key: mid.key]
+
+        // Single-device filter (crossDevice: false) keeps every worker on its real device.
+        let isolated = CliSessions.partitionDirectorySessionsByDevice(
+            deviceIds: ["d1", "d2", "d3"],
+            sessions: [lead, mid, leaf],
+            crossDevice: false,
+            isWorker: { parents[$0.key] != nil },
+            parentOf: { parents[$0.key] }
+        )
+        XCTAssertEqual(isolated["d1"]?.map(\.key), [lead.key])
+        XCTAssertEqual(isolated["d2"]?.map(\.key), [mid.key])
+        XCTAssertEqual(isolated["d3"]?.map(\.key), [leaf.key])
+
+        // Multi-hop chain hosts all descendants under visible root lead in all-devices view.
+        let chain = CliSessions.partitionDirectorySessionsByDevice(
+            deviceIds: ["d1", "d2", "d3"],
+            sessions: [lead, mid, leaf],
+            crossDevice: true,
+            isWorker: { parents[$0.key] != nil },
+            parentOf: { parents[$0.key] }
+        )
+        XCTAssertEqual(chain["d1"]?.map(\.key), [lead.key, mid.key, leaf.key])
+        XCTAssertEqual(chain["d2"]?.map(\.key), [])
+        XCTAssertEqual(chain["d3"]?.map(\.key), [])
+
+        // Invisible lead (omitted from visible sessions) keeps worker on its real device.
+        let leadHidden = CliSessions.partitionDirectorySessionsByDevice(
+            deviceIds: ["d1", "d2"],
+            sessions: [mid],
+            crossDevice: true,
+            isWorker: { parents[$0.key] != nil },
+            parentOf: { parents[$0.key] }
+        )
+        XCTAssertEqual(leadHidden["d1"]?.map(\.key), [])
+        XCTAssertEqual(leadHidden["d2"]?.map(\.key), [mid.key])
+
+        // Cross-device cycle keeps each session on its own device without loss.
+        let cycA = cliSession("d1:claude:ca", device: "d1", cwd: "/work/a", at: 1000)
+        let cycB = cliSession("d2:codex:cb", device: "d2", cwd: "/work/b", at: 1001, engine: .codex)
+        let cycleParents: [CliSessionKey: CliSessionKey] = [cycA.key: cycB.key, cycB.key: cycA.key]
+        let cycle = CliSessions.partitionDirectorySessionsByDevice(
+            deviceIds: ["d1", "d2"],
+            sessions: [cycA, cycB],
+            crossDevice: true,
+            isWorker: { _ in true },
+            parentOf: { cycleParents[$0.key] }
+        )
+        XCTAssertEqual(cycle["d1"]?.map(\.key), [cycA.key])
+        XCTAssertEqual(cycle["d2"]?.map(\.key), [cycB.key])
+    }
 }

@@ -817,6 +817,31 @@ export async function createWorkspaceService(options: AppOptions) {
         if (!target || target === primary) return false;
         await target.handleRequest(request, response); return true;
       }
+      if (route === "/api/devices/hold-status" && request.method === "GET") {
+        const devToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
+        const target = apps().find((app) => Boolean(app.gateway.authenticateDeviceToken(devToken)));
+        if (!target || target === primary) return false;
+        await target.handleRequest(request, response); return true;
+      }
+      if (route === "/api/ext/v1/pair" && request.method === "POST") {
+        const code = (await requestBody(request)).code;
+        const target = apps().find((app) => app.externalBots.ownsPairingCode(code));
+        if (!target || target === primary) return false;
+        await target.handleRequest(request, response); return true;
+      }
+      if (route === "/api/ext/v1/signal" && request.method === "GET") {
+        const rawKey = request.headers["x-nexbot-signal-key"];
+        const signalKey = typeof rawKey === "string" ? rawKey.trim() : "";
+        const target = apps().find((app) => app.externalBots.ownsSignalKey(signalKey));
+        if (!target || target === primary) return false;
+        await target.handleRequest(request, response); return true;
+      }
+      if (route.startsWith("/api/ext/v1/")) {
+        const extToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
+        const target = apps().find((app) => app.externalBots.ownsToken(extToken));
+        if (!target || target === primary) return false;
+        await target.handleRequest(request, response); return true;
+      }
       if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
       if (route === "/api/session" && request.method === "POST") token = String((await requestBody(request)).token ?? "");

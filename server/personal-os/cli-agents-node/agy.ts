@@ -364,11 +364,14 @@ export class AgyRuntime {
         rows.set(id, next);
         continue;
       }
-      const explicit = this.writers.sessions.has(id.toLowerCase());
+      const key = id.toLowerCase();
+      const explicit = this.writers.sessions.has(key);
+      const writerPids = explicit ? this.writers.pidsBySession?.get(key) : undefined;
       const next: LocalSession = {
         ...row,
         state: working && (explicit || this.writers.unknown) ? "running" : explicit ? "idle" : "stopped",
         ...(explicit ? { liveIn: "terminal" } : {}),
+        ...(writerPids?.length ? { localProcess: { pids: [...writerPids] } } : {}),
         ...(!explicit && this.writers.unknown ? { writerUnknown: true } : {}),
       };
       if (working || explicit) delete next.archived;
@@ -393,6 +396,19 @@ export class AgyRuntime {
   hasRequest(id: string): boolean { return this.requests.has(id); }
 
   hasManagedSession(id: string): boolean { return this.sessions.has(id); }
+
+  /** Live OS PIDs of NexBot-managed AGY ACP child processes (device-only). */
+  ownedPids(): ReadonlySet<number> {
+    const pids = new Set<number>();
+    for (const proc of this.processes) if (proc.pid) pids.add(proc.pid);
+    return pids;
+  }
+
+  /** Forces one on-demand refresh of external AGY CLI/Desktop writer processes (used only on native caller miss). */
+  async refreshWritersNow(): Promise<void> {
+    if (this.disposed || (!this.enabled && !this.options.desktopDir)) return;
+    await this.refreshWriters();
+  }
 
   commands(id: string): SkillOption[] { return this.sessions.get(id)?.commands ?? []; }
 

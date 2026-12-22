@@ -687,7 +687,8 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
 /** A message sent from this page that the session's records do not hold yet. */
 export interface PendingSend { id: string; pasteRanges?: CliPasteRange[]; text: string; at: number; known: ReadonlySet<string>; queueId?: string }
 
-export const plainPendingText = (text: string) => privateCliImageLinks(stripLeadingMemoryContext(unwrapPastedContent(text))).replace(/\s+/g, " ").trim();
+/** For comparing a sent message with its record only: a terminal can wrap it or drop a line break. */
+export const plainPendingText = (text: string) => privateCliImageLinks(stripLeadingMemoryContext(unwrapPastedContent(text))).replace(/\s+/g, "");
 
 /** Index of the last item in `items` already present in `known`, or -1. */
 export function lastKnownIndex(items: readonly CliItem[], known: ReadonlySet<string>): number {

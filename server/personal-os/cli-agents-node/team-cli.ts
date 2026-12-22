@@ -2,8 +2,8 @@
 // `nex-mcp.mjs`) and constructs lead instructions and single-launch Codex MCP
 // override flags for multi-agent collaboration ("协作", code name `team`).
 //
-// Managed sessions receive PATH/env/argv per launch. Native sessions reach
-// only devices and open via a separate, revocable launcher (native-open.ts).
+// Managed sessions receive PATH/env/argv per launch. Native sessions reach lead
+// collaboration commands via a separate, revocable native.json launcher (native-nex.ts).
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { mountedMcpServerName } from "../../drivers/codex-mcp-names.ts";
@@ -65,6 +65,12 @@ export function isSafeAutoApproveNexCommand(
 ): boolean {
   const parsed = parsePureNexCommand(command);
   if (!parsed) return false;
+  // Remote `--device` and `--in <worker>` (which may reuse a remote device or out-of-workspace cwd)
+  // cannot be verified against the local workspace in ask mode.
+  if (parsed.subcommand === "start") {
+    if (parsed.deviceArg !== undefined) return false;
+    if (parsed.inArg !== undefined && parsed.inArg !== "here" && parsed.inArg !== "worktree") return false;
+  }
   const scopedPaths = parsed.cwdArg !== undefined ? [...parsed.fileArgs, parsed.cwdArg] : parsed.fileArgs;
   if (scopedPaths.length === 0) return true;
   for (const rawPath of scopedPaths) {
@@ -89,7 +95,6 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_devices",
   "nex_models",
   "nex_start",
-  "nex_open",
   "nex_status",
   "nex_inbox",
   "nex_send",
@@ -139,7 +144,7 @@ export const NEX_MCP_TOOL_NAMES = [
 export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
   const guard =
-    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作，也不要用 `nex open` 替代协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，多轮评审优先用 `nex send <工人名>` 复用已有工人。";
+    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线电脑再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），多轮评审优先用 `nex send <工人名>` 复用已有工人。";
   if (mode === "auto") {
     return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
   }
@@ -157,7 +162,7 @@ const NEX_TODO_INSTRUCTION =
  * always-on read-only `nex` tools. */
 export function sessionInstruction(mode: CliTeamDispatchMode): string {
   const lead = leadInstruction(mode);
-  return lead ? `${lead}\n仅在用户明确要求「另开一个不关联的独立会话」或「在另一台电脑开启会话」时，才用 nex open <agent> [--text <首条消息>]（或 nex_open）以最高权限（full）开启，不等待回报；协作/评审请用 nex start。默认本机当前项目；跨设备先用 nex devices（nex_devices）查看在线电脑与可用工具，再加 --device <设备ID或唯一名称> --cwd "目标目录"，不要猜测远端路径。\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
+  return lead ? `${lead}\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
 }
 
 /** Default Codex/Claude MCP server name for the single-launch NexBot CLI MCP bridge.
@@ -220,9 +225,9 @@ export function codexMcpArgs(input: {
   ];
   if (input.allowInAsk) {
     for (const tool of NEX_MCP_TOOL_NAMES) {
-      // `nex_open` and `nex_start` spawn full-access sessions and accept cross-directory `cwd`;
-      // Codex's static per-tool `approval_mode` cannot inspect arguments, so ask mode must confirm them.
-      if (tool === "nex_open" || tool === "nex_start") continue;
+      // `nex_start` spawns full-access workers and accepts cross-directory / cross-device `cwd`;
+      // Codex's static per-tool `approval_mode` cannot inspect arguments, so ask mode must confirm it.
+      if (tool === "nex_start") continue;
       args.push("-c", `mcp_servers.${serverName}.tools.${tool}.approval_mode="approve"`);
     }
   }
@@ -555,7 +560,7 @@ process.exit(typeof res.status === "number" ? res.status : 0);
 // ---------------------------------------------------------------------------
 // Zero-dependency `nex.mjs` CLI source (executed via ELECTRON_RUN_AS_NODE=1)
 
-export const NEX_CLI_SOURCE = `// NexAgent CLI (zero dependencies; native harnesses may only list targets and open sessions).
+export const NEX_CLI_SOURCE = `// NexAgent CLI (zero dependencies; supports managed sessions and verified native sessions).
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -564,16 +569,64 @@ import net from "node:net";
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-const MUTATING = new Set(["open", "start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate", "note"]);
-const OPEN_UNCERTAIN = "创建结果待确认，请先查看 NexAgent 会话列表，不要重复创建。";
+const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate", "note"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "done"]);
+const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
+const HOOK_STDIN_LIMIT = 256 * 1024;
+const HOOK_PROMPT_TIMEOUT_MS = 2800;
 const TIMEOUT_MS = 65_000;
 const SECRET_WAIT_TIMEOUT_MS = 560_000;
 const SECRET_ACK_TIMEOUT_MS = 10_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
 const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
 const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
+
+function hasAnyManagedEnv(env = process.env) {
+  return Boolean(
+    (env.NEX_SESSION && env.NEX_SESSION.trim()) ||
+    (env.NEX_PIPE && env.NEX_PIPE.trim()) ||
+    (env.NEX_HTTP && env.NEX_HTTP.trim()) ||
+    (env.NEXBOT_HOOK_TOKEN && env.NEXBOT_HOOK_TOKEN.trim()) ||
+    (env.NEXBOT_HOOK_PIPE && env.NEXBOT_HOOK_PIPE.trim()) ||
+    (env.NEX_TEAM_ROLE && env.NEX_TEAM_ROLE.trim())
+  );
+}
+
+function readNativeEndpoint() {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(new URL("./native.json", import.meta.url), "utf8"));
+  } catch {
+    throw new Error("请先在当前电脑登录 NexBot 并保持在线。");
+  }
+  const token = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.token === "string" ? raw.token.trim() : "";
+  const pipe = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.pipe === "string" ? raw.pipe.trim() : "";
+  const httpUrl = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.httpUrl === "string" ? raw.httpUrl.trim() : "";
+  if (!token || (!pipe && !httpUrl)) {
+    throw new Error("请先在当前电脑登录 NexBot 并保持在线。");
+  }
+  return { token, pipe, httpUrl };
+}
+
+function buildNativeCliCaller() {
+  const hints = {};
+  // Codex 0.177.3: only CODEX_THREAD_ID identifies the current thread (never CODEX_SESSION_ID).
+  const codexThreadId = typeof process.env.CODEX_THREAD_ID === "string" ? process.env.CODEX_THREAD_ID.trim() : "";
+  if (codexThreadId) hints.codexThreadId = codexThreadId;
+  const claudeSessionId = typeof process.env.CLAUDE_CODE_SESSION_ID === "string" ? process.env.CLAUDE_CODE_SESSION_ID.trim() : "";
+  if (claudeSessionId) hints.claudeSessionId = claudeSessionId;
+  let cwd;
+  try { cwd = process.cwd(); } catch { cwd = undefined; }
+  return {
+    source: "cli",
+    pid: process.pid,
+    ppid: process.ppid,
+    ...(cwd ? { cwd } : {}),
+    ...(Object.keys(hints).length ? { hints } : {}),
+  };
+}
 
 // --- Inline secret masking (must stay behaviour-identical to shared/secrets.ts) ---
 function escapeRegExp(literal) {
@@ -683,10 +736,9 @@ class StreamMasker {
 function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
-    "可用设备:   nex devices | nex open --list [--device <设备名或ID>]",
-    "独立会话（完全访问）: nex open <claude|codex|agy|zcode> [--device <设备名或ID> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]",
-    "跨设备时，--cwd 需为目标电脑上的绝对路径或带引号的 ~/ 路径。",
-    "主会话命令: agents | models | start [--cwd <绝对目录>] | status | inbox | send | reply | approve | read | stop | done | guide",
+    "可用设备:   nex devices",
+    "主会话命令: devices | agents [--device <设备>] | models [agent] [--device <设备>] | start [--device <设备>] [--cwd <目标目录>] | status | inbox | send | reply | approve | read | stop | done | guide",
+    "跨设备派发: 先用 nex devices 查看在线电脑与设备 ID，再加 --device <设备名或ID> --cwd <目标目录>（目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "审查汇报:   nex report --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
@@ -781,15 +833,17 @@ function parseCliArgs(argv) {
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       const name = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
-      if (eq < 0 && (boolFlags.has(name) || (positional[0] === "open" && name === "list"))) {
+      if (eq < 0 && boolFlags.has(name)) {
         flags[name] = true;
         continue;
       }
-      const target = (positional[0] === "open" && (name === "device" || name === "cwd")) || (positional[0] === "start" && name === "cwd");
+      const target =
+        (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in")) ||
+        ((positional[0] === "agents" || positional[0] === "models") && name === "device");
       if (valueFlags.has(name) || target) {
-        if (target && flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
+        if ((target || name === "in") && flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
         const value = eq > 2 ? arg.slice(eq + 1) : argv[++i];
-        if (value === undefined || (target && (!value.trim() || (eq < 0 && value.startsWith("--"))))) throw new Error(\`选项 --\${name} 缺少参数值\`);
+        if (value === undefined || ((target || name === "in") && (!value.trim() || (eq < 0 && value.startsWith("--"))))) throw new Error(\`选项 --\${name} 缺少参数值\`);
         flags[name] = value;
         continue;
       }
@@ -808,17 +862,14 @@ function buildPayload(command, positional, flags) {
     if (positional.length || Object.keys(flags).length) throw new Error("用法: nex devices [--json]");
     return args;
   }
-  if (command === "open") {
+  if (command === "agents") {
+    if (positional.length) throw new Error("用法: nex agents [--device <设备>] [--json]");
     if (flags.device !== undefined) args.device = flags.device;
-    if (flags.list && !positional.length && Object.keys(flags).every((key) => key === "device" || key === "list")) return { ...args, list: true };
-    if (positional.length !== 1 || Object.keys(flags).some((key) => !["device", "cwd", "text", "file", "model", "effort"].includes(key))) {
-      throw new Error("用法: nex open --list [--device <设备>] 或 nex open <claude|codex|agy|zcode> [--device <设备> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]");
-    }
-    if (flags.cwd !== undefined) args.cwd = flags.cwd;
-    if (flags.file !== undefined && flags.text !== undefined) throw new Error("--text 和 --file 不能同时使用");
-    args.agent = positional[0];
-  } else if (command === "start" || command === "models") {
+    return args;
+  }
+  if (command === "start" || command === "models") {
     if (positional[0]) args.agent = positional[0];
+    if (flags.device !== undefined) args.device = flags.device;
     if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
   } else if (command === "send" || command === "read" || command === "stop") {
     if (positional[0]) args.worker = positional[0];
@@ -1018,25 +1069,42 @@ function formatUnknownReply(requestId, customError) {
  *   or when the server explicitly returns HTTP 503 / \`{ retryable: true }\`.
  * - NEVER retries blindly after bytes were written to the socket; surfaces explicit \`unknown\` with \`requestId\`.
  */
-async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS, explicitRequestId) {
+async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS, explicitRequestId, options = {}) {
+  const managedEnv = hasAnyManagedEnv();
   let pipe = process.env.NEX_PIPE;
   let httpUrl = process.env.NEX_HTTP;
   let token = process.env.NEX_SESSION;
-  if (!token && !pipe && !httpUrl && kind === "team" && (command === "devices" || command === "open")) {
-    try {
-      ({ pipe, httpUrl, token } = JSON.parse(readFileSync(new URL("./open.json", import.meta.url), "utf8")));
-    } catch {
-      throw new Error("请先在当前电脑登录 NexBot 并保持在线。");
+  let nativeMode = false;
+  let caller;
+  if (managedEnv) {
+    // Never degrade to native.json when any managed session environment is present.
+    if (!token || (!pipe && !httpUrl)) {
+      throw new Error("托管会话环境不完整，缺少 NexBot 连接凭据。");
     }
-    args = { ...args, sourceCwd: process.cwd() };
-  }
-  if (!token || (!pipe && !httpUrl)) {
-    throw new Error("原生会话仅支持 nex devices 和 nex open；其他命令需要由 NexBot 启动的会话。");
+  } else {
+    if (kind !== "team") {
+      throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+    }
+    const hookCaller = options && options.hookCaller ? options.hookCaller : null;
+    if (hookCaller) {
+      if (!NATIVE_HOOK_TEAM_COMMANDS.has(command)) {
+        throw new Error("原生钩子不支持该命令。");
+      }
+      caller = hookCaller;
+    } else {
+      if (!NATIVE_PUBLIC_TEAM_COMMANDS.has(command)) {
+        throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+      }
+      caller = buildNativeCliCaller();
+    }
+    ({ pipe, httpUrl, token } = readNativeEndpoint());
+    nativeMode = true;
   }
   const requestId = typeof explicitRequestId === "string" && explicitRequestId.trim() ? explicitRequestId.trim() : randomUUID();
-  const payload = { v: 1, kind, token, requestId, command, args };
+  const payload = { v: 1, kind, token, requestId, command, args, ...(caller ? { caller } : {}) };
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  const effectiveTimeoutMs = Number(process.env.NEX_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.NEX_REQUEST_TIMEOUT_MS) : timeoutMs;
+  const effectiveTimeoutMs = !(options && options.hookCaller) && Number(process.env.NEX_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.NEX_REQUEST_TIMEOUT_MS) : timeoutMs;
+  const maxRetries = typeof options?.maxRetries === "number" ? Math.max(0, Math.min(options.maxRetries, PRE_WRITE_BACKOFF_MS.length)) : PRE_WRITE_BACKOFF_MS.length;
   const deadline = Date.now() + effectiveTimeoutMs;
 
   const attemptOnce = async (budgetMs) => {
@@ -1057,29 +1125,51 @@ async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS,
     return await callHttp(httpUrl, token, payload, route, budgetMs);
   };
 
+  const formatNativeTransportError = (error) => {
+    const err = error instanceof Error ? error : new Error(String(error));
+    if (
+      nativeMode &&
+      !(options && options.hookCaller) &&
+      err.notWritten === true &&
+      typeof process.env.CODEX_THREAD_ID === "string" &&
+      process.env.CODEX_THREAD_ID.trim() &&
+      !err.message.includes("MCP")
+    ) {
+      return Object.assign(new Error(\`\${err.message}（若在 Codex 沙箱中受限，请改用 nex_* MCP 工具）\`), { notWritten: true, code: err.code, requestId });
+    }
+    return Object.assign(err, { requestId });
+  };
+
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      throw Object.assign(makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" }), { requestId });
+      throw formatNativeTransportError(makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" }));
     }
     let reply;
     try {
       reply = await attemptOnce(remaining);
     } catch (error) {
       const canRetry = Boolean(error && error.notWritten === true);
-      if (!canRetry || attempt >= PRE_WRITE_BACKOFF_MS.length) {
-        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { requestId });
+      if (!canRetry || attempt >= maxRetries) {
+        throw formatNativeTransportError(error);
       }
       const leftAfter = deadline - Date.now();
       if (leftAfter <= 50) {
-        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { requestId });
+        throw formatNativeTransportError(error);
       }
       const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
       if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
       continue;
     }
-    const serverRetryable = Boolean(reply && reply.ok === false && reply.data && reply.data.retryable === true);
-    if (!serverRetryable || attempt >= PRE_WRITE_BACKOFF_MS.length) {
+    const serverRetryable = Boolean(
+      reply &&
+      reply.ok === false &&
+      !reply.uncertain &&
+      reply.status !== "unknown" &&
+      reply.data &&
+      reply.data.retryable === true,
+    );
+    if (!serverRetryable || attempt >= maxRetries) {
       return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
     }
     const leftAfter = deadline - Date.now();
@@ -1171,6 +1261,9 @@ async function ackSecretWait(reply) {
 }
 
 async function runSecretCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(secretUsage() + "\\n");
@@ -1396,6 +1489,9 @@ async function sendTodoRequest(command, args, timeoutMs = TIMEOUT_MS) {
 }
 
 async function runTodoCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(todoUsage() + "\\n");
@@ -1439,6 +1535,9 @@ async function runTodoCli(rawArgv) {
 }
 
 async function runLinuxCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const json = rawArgv.includes("--json");
   const rest = rawArgv.filter((arg) => arg !== "--json");
   if (rest.length !== 1 || rest[0] !== "command") {
@@ -1462,6 +1561,9 @@ async function sendMemoryRequest(command, args, timeoutMs = TIMEOUT_MS) {
 }
 
 async function runMemoryCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(memoryUsage() + "\\n");
@@ -1523,6 +1625,9 @@ async function sendKbRequest(command, args, timeoutMs = TIMEOUT_MS) {
 }
 
 async function runKbCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(kbUsage() + "\\n");
@@ -1589,8 +1694,166 @@ async function runKbCli(rawArgv) {
   process.exitCode = ok ? 0 : 1;
 }
 
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[^\\x20-\\x7e]/g, (char) => "\\\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
+function readHookStdin(budgetMs) {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY || budgetMs <= 0) return resolve("");
+    let settled = false;
+    const chunks = [];
+    let size = 0;
+    const finish = (text) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(text);
+    };
+    const timer = setTimeout(() => {
+      try { process.stdin.destroy(); } catch { /* ignore */ }
+      finish("");
+    }, Math.max(50, budgetMs));
+    timer.unref?.();
+    process.stdin.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
+      if (size > HOOK_STDIN_LIMIT) {
+        chunks.length = 0;
+        try { process.stdin.destroy(); } catch { /* ignore */ }
+        finish("");
+        return;
+      }
+      chunks.push(buf);
+    });
+    process.stdin.on("end", () => finish(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", () => finish(""));
+  });
+}
+
+function isHookSubagentInput(input, env = process.env) {
+  if ((env.CLAUDE_CODE_SUBAGENT && env.CLAUDE_CODE_SUBAGENT.trim()) || (env.CODEX_SUBAGENT && env.CODEX_SUBAGENT.trim())) {
+    return true;
+  }
+  if (!input || typeof input !== "object") return true;
+  if (
+    input.is_subagent === true ||
+    input.isSidechain === true ||
+    input.subagent === true ||
+    (typeof input.agent_id === "string" && input.agent_id.trim()) ||
+    (typeof input.agent_type === "string" && input.agent_type.trim()) ||
+    (typeof input.subagent_id === "string" && input.subagent_id.trim()) ||
+    (typeof input.parent_session_id === "string" && input.parent_session_id.trim()) ||
+    (typeof input.parent_thread_id === "string" && input.parent_thread_id.trim()) ||
+    input.thread_source === "subagent" ||
+    (typeof input.source === "string" && input.source.startsWith("subagent")) ||
+    (input.source && typeof input.source === "object" && Boolean(input.source.subagent))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function writeStdoutStrict(text) {
+  return new Promise((resolve) => {
+    if (process.stdout.destroyed || process.stdout.writableEnded) {
+      resolve(false);
+      return;
+    }
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      process.stdout.off("error", onError);
+      resolve(ok);
+    };
+    const onError = () => finish(false);
+    process.stdout.once("error", onError);
+    try {
+      process.stdout.write(text, (err) => finish(!err));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function runHookCli(rawArgv) {
+  const deadline = Date.now() + HOOK_PROMPT_TIMEOUT_MS;
+  const watchdog = setTimeout(() => process.exit(0), 2950);
+  watchdog.unref?.();
+  try {
+    if (hasAnyManagedEnv()) return;
+    if (rawArgv[0] !== "prompt") return;
+    let engine = "";
+    for (let i = 1; i < rawArgv.length; i++) {
+      const arg = rawArgv[i];
+      if (arg === "--engine") {
+        engine = rawArgv[++i] || "";
+      } else if (arg.startsWith("--engine=")) {
+        engine = arg.slice("--engine=".length);
+      } else {
+        return;
+      }
+    }
+    if (engine !== "codex" && engine !== "claude") return;
+
+    const stdinBudget = Math.min(500, deadline - Date.now());
+    const rawStdin = await readHookStdin(stdinBudget);
+    if (!rawStdin) return;
+    let input;
+    try {
+      input = JSON.parse(rawStdin);
+    } catch {
+      return;
+    }
+    if (!input || typeof input !== "object" || Array.isArray(input)) return;
+    if (input.hook_event_name !== "UserPromptSubmit") return;
+    if (isHookSubagentInput(input)) return;
+
+    // Whitelist identity ONLY: never forward prompt body, user config, or arbitrary env.
+    const sessionId = typeof input.session_id === "string" ? input.session_id.trim() : "";
+    if (!sessionId || !/^[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$/.test(sessionId)) return;
+
+    const hookCaller = engine === "codex"
+      ? { source: "codex-hook", pid: process.pid, ppid: process.ppid, hints: { codexThreadId: sessionId } }
+      : { source: "claude-hook", pid: process.pid, ppid: process.ppid, hints: { claudeSessionId: sessionId } };
+
+    const pullBudget = Math.min(1800, deadline - Date.now());
+    if (pullBudget < 100) return;
+    const reply = await sendRequest("pull", {}, "team", pullBudget, undefined, { hookCaller, maxRetries: 1 });
+    if (!reply || !reply.ok || typeof reply.text !== "string" || !reply.text.trim()) return;
+
+    const output = {
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: reply.text,
+      },
+    };
+    const wrote = await writeStdoutStrict(asciiJson(output) + "\\n");
+    if (!wrote) return;
+
+    const data = reply.data && typeof reply.data === "object" ? reply.data : null;
+    const runId = data && typeof data.runId === "string" ? data.runId.trim() : "";
+    const ids = data && Array.isArray(data.ids)
+      ? data.ids.filter((id) => typeof id === "string" && id.trim().length > 0)
+      : [];
+    const ackBudget = Math.min(800, deadline - Date.now());
+    if (runId && ids.length > 0 && ackBudget >= 100) {
+      await sendRequest("pull-ack", { runId, ids }, "team", ackBudget, undefined, { hookCaller, maxRetries: 0 });
+    }
+  } catch {
+    // Silent exit 0 on any failure so hooks never block user prompts.
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === "hook") {
+    await runHookCli(rawArgv.slice(1));
+    process.exit(0);
+  }
   if (rawArgv[0] === "linux") {
     await runLinuxCli(rawArgv.slice(1));
     return;
@@ -1611,11 +1874,23 @@ async function main() {
     await runKbCli(rawArgv.slice(1));
     return;
   }
+  if (rawArgv[0] === "open") {
+    const msg = "nex open 已移除，请用 nex start（跨设备加 --device）";
+    if (rawArgv.includes("--json")) process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + "\\n");
+    else process.stderr.write(msg + "\\n");
+    process.exit(1);
+  }
   const { json, positional, flags } = parseCliArgs(rawArgv);
   const command = positional[0];
   if (!command || flags.help) {
     process.stdout.write(usage() + "\\n");
     process.exit(0);
+  }
+  if (NATIVE_HOOK_TEAM_COMMANDS.has(command)) {
+    const msg = \`未知命令: \${command}\`;
+    if (json) process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + "\\n");
+    else process.stderr.write(msg + "\\n");
+    process.exit(1);
   }
   const args = buildPayload(command, positional.slice(1), flags);
   const requestId = randomUUID();
@@ -1624,8 +1899,8 @@ async function main() {
     reply = await sendRequest(command, args, "team", TIMEOUT_MS, requestId);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (MUTATING.has(command) && !args.list && msg.startsWith("UNCERTAIN_")) {
-      const uncertain = formatUnknownReply(requestId, command === "open" ? OPEN_UNCERTAIN : undefined);
+    if (MUTATING.has(command) && msg.startsWith("UNCERTAIN_")) {
+      const uncertain = formatUnknownReply(requestId);
       if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
       else process.stderr.write(uncertain.error + "\\n");
       process.exit(2);
@@ -1635,9 +1910,8 @@ async function main() {
     process.exit(1);
   }
 
-  if (reply?.uncertain && command === "open" && args.list) reply = { ok: false, error: "读取运行工具列表失败，请检查本机 NexBot 连接。" };
   if (reply && (reply.uncertain || reply.status === "unknown") && MUTATING.has(command)) {
-    const uncertain = formatUnknownReply(reply.requestId || requestId, command === "open" ? OPEN_UNCERTAIN : reply.error);
+    const uncertain = formatUnknownReply(reply.requestId || requestId, reply.error);
     if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
     else process.stderr.write(uncertain.error + "\\n");
     process.exit(2);
@@ -1667,6 +1941,7 @@ export const NEX_MCP_SOURCE = `// Thin stdio MCP bridge for NexAgent collaborati
 // Security boundary: NEVER reads local file paths on behalf of a sandboxed model;
 // callers pass UTF-8 strings inline via JSON tool arguments (body/text).
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 
@@ -1674,19 +1949,74 @@ const TIMEOUT_MS = 65_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
 const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
 const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
+const NATIVE_LEAD_TOOL_NAMES = new Set([
+  "nex_devices",
+  "nex_guide",
+  "nex_agents",
+  "nex_models",
+  "nex_start",
+  "nex_status",
+  "nex_inbox",
+  "nex_send",
+  "nex_reply",
+  "nex_approve",
+  "nex_read",
+  "nex_stop",
+  "nex_done",
+]);
+const NATIVE_CODEX_FLAG = process.argv.includes("--native-codex");
+
+function hasAnyManagedEnv(env = process.env) {
+  return Boolean(
+    (env.NEX_SESSION && env.NEX_SESSION.trim()) ||
+    (env.NEX_PIPE && env.NEX_PIPE.trim()) ||
+    (env.NEX_HTTP && env.NEX_HTTP.trim()) ||
+    (env.NEXBOT_HOOK_TOKEN && env.NEXBOT_HOOK_TOKEN.trim()) ||
+    (env.NEXBOT_HOOK_PIPE && env.NEXBOT_HOOK_PIPE.trim()) ||
+    (env.NEX_TEAM_ROLE && env.NEX_TEAM_ROLE.trim())
+  );
+}
+
+const MANAGED_ENV_AT_START = hasAnyManagedEnv();
+const IS_NATIVE_MODE = NATIVE_CODEX_FLAG || !MANAGED_ENV_AT_START;
+
+function readNativeEndpoint() {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(new URL("./native.json", import.meta.url), "utf8"));
+  } catch {
+    return null;
+  }
+  const token = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.token === "string" ? raw.token.trim() : "";
+  const pipe = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.pipe === "string" ? raw.pipe.trim() : "";
+  const httpUrl = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.httpUrl === "string" ? raw.httpUrl.trim() : "";
+  if (!token || (!pipe && !httpUrl)) return null;
+  return { token, pipe, httpUrl };
+}
 
 const TOOLS = [
   { name: "nex_guide", command: "guide", description: "打印当前版本的多 Agent 协作完整指南、规则与用户协作配置脚本。", inputSchema: { type: "object", properties: {} } },
-  { name: "nex_agents", command: "agents", description: "查看本机可派活的 Agent 及各引擎当前可用模型 ID（工人默认最高权限，Codex 审查角色只读）。", inputSchema: { type: "object", properties: {} } },
   {
-    name: "nex_models", command: "models", description: "查看指定（或全部）Agent 当前可用模型 ID、名称与推理强度，启动协作前用于选择准确 model。",
+    name: "nex_agents", command: "agents", description: "查看本机或目标设备可派活的 Agent 及各引擎当前可用模型 ID（工人默认最高权限，审查角色通过规则软约束为只读）。",
     inputSchema: {
       type: "object",
-      properties: { agent: { type: "string", enum: ["claude", "codex", "agy"] } },
+      properties: {
+        device: { type: "string", description: "可选：同账号电脑的设备 ID 或唯一名称（先通过 nex_devices 查看）" },
+      },
     },
   },
   {
-    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy）。跨仓库或已有工作树可传 cwd，多轮评审优先用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
+    name: "nex_models", command: "models", description: "查看指定（或全部）Agent 在本机或目标设备上当前可用模型 ID、名称与推理强度，启动协作前用于选择准确 model。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", enum: ["claude", "codex", "agy"] },
+        device: { type: "string", description: "可选：同账号电脑的设备 ID 或唯一名称（先通过 nex_devices 查看）" },
+      },
+    },
+  },
+  {
+    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；多轮评审优先用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1694,8 +2024,9 @@ const TOOLS = [
         title: { type: "string" },
         body: { type: "string", description: "任务说明正文（直接传 UTF-8 字符串）" },
         role: { type: "string" },
+        device: { type: "string", description: "可选：目标电脑的设备 ID 或唯一名称（先通过 nex_devices 查看；跨设备时 cwd 必填）" },
         in: { type: "string", description: "here | worktree | <工人名>" },
-        cwd: { type: "string", description: "可选：本机其他已存在的绝对工作目录（跨仓库或已有工作树时使用；不能与 in=<工人名> 同时使用）" },
+        cwd: { type: "string", description: "目标设备上的绝对目录（本机跨仓库/已有工作树可选；跨设备时必填，也支持 ~/...；不能与 in=<工人名> 同时使用）" },
         after: { type: "string", description: "逗号分隔的依赖工人名" },
         model: { type: "string", description: "来自 nex_agents / nex_models 的精确模型 ID" },
         effort: { type: "string" },
@@ -1704,24 +2035,8 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_devices", command: "devices", description: "查看同账号下的 NexAgent 电脑、设备 ID、在线状态和可用运行工具。",
+    name: "nex_devices", command: "devices", description: "查看同账号下在线的 NexAgent 电脑、设备 ID、平台与可派发工人的运行工具。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
-    name: "nex_open", command: "open", description: "仅在用户明确要求「另开一个不关联的独立会话」或「跨设备开启会话」时使用，以最高权限（full）创建，不挂载父子关联也不等待回报。需要协作、评审或等结果时必须改用 nex_start，不要用 nex_open。跨设备先用 nex_devices 确认设备，再指定 device 和目标 cwd。传 list=true 仅查看可用工具。",
-    inputSchema: {
-      type: "object",
-      properties: {
-        device: { type: "string", description: "同账号电脑的设备 ID 或唯一名称" },
-        cwd: { type: "string", description: "仅跨设备创建时必填：目标电脑上的绝对路径或 ~/ 路径" },
-        agent: { type: "string", enum: ["claude", "codex", "agy", "zcode"] },
-        list: { type: "boolean" },
-        body: { type: "string", description: "可选首条消息" },
-        model: { type: "string" },
-        effort: { type: "string" },
-      },
-      additionalProperties: false,
-    },
   },
   { name: "nex_status", command: "status", description: "查看当前协作及所有工人状态。", inputSchema: { type: "object", properties: {} } },
   { name: "nex_inbox", command: "inbox", description: "读取未读协作消息并标记已读。", inputSchema: { type: "object", properties: {} } },
@@ -2071,7 +2386,8 @@ const TOOLS = [
   },
 ];
 
-const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
+const ACTIVE_TOOLS = IS_NATIVE_MODE ? TOOLS.filter((t) => NATIVE_LEAD_TOOL_NAMES.has(t.name)) : TOOLS;
+const ACTIVE_TOOL_BY_NAME = new Map(ACTIVE_TOOLS.map((t) => [t.name, t]));
 
 function makeTransportError(message, { notWritten, code } = {}) {
   return Object.assign(new Error(message), { notWritten: Boolean(notWritten), ...(code ? { code } : {}) });
@@ -2214,22 +2530,55 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
   });
 }
 
-async function invokeTool(tool, rawArgs) {
-  const pipe = process.env.NEX_PIPE;
-  const httpUrl = process.env.NEX_HTTP;
-  const token = process.env.NEX_SESSION;
-  if (!token || (!pipe && !httpUrl)) {
-    return { ok: false, error: "只能在 NexBot 启动的会话里使用 nex 工具。" };
-  }
-  const args = { ...(rawArgs && typeof rawArgs === "object" ? rawArgs : {}) };
+async function invokeTool(tool, rawArgs, meta = null) {
+  const args = { ...(rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}) };
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
   }
   const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : tool.kind === "memory" ? "memory" : tool.kind === "kb" ? "kb" : "team";
+  let pipe = process.env.NEX_PIPE;
+  let httpUrl = process.env.NEX_HTTP;
+  let token = process.env.NEX_SESSION;
+  let caller;
+  if (IS_NATIVE_MODE) {
+    if (NATIVE_CODEX_FLAG && hasAnyManagedEnv()) {
+      return { ok: false, error: "当前处于 NexBot 托管会话环境，请使用托管会话的 nex_* 工具。" };
+    }
+    if (hasAnyManagedEnv()) {
+      return { ok: false, error: "托管会话环境不完整，缺少 NexBot 连接凭据。" };
+    }
+    if (kind !== "team" || !NATIVE_LEAD_TOOL_NAMES.has(tool.name)) {
+      return { ok: false, error: "原生会话仅支持主会话协作工具。" };
+    }
+    if (args.ref !== undefined || args.native !== undefined) {
+      return { ok: false, error: "不允许在工具参数中指定会话身份或原生标志。" };
+    }
+    // Codex 0.177.3: read per-call params._meta.threadId only (never arguments, never sessionId, never cached).
+    const threadId = meta && typeof meta.threadId === "string" ? meta.threadId.trim() : "";
+    if (!threadId) {
+      return { ok: false, error: "无法确认当前 Codex 会话线程 ID（缺少 _meta.threadId），已拒绝操作。" };
+    }
+    const endpoint = readNativeEndpoint();
+    if (!endpoint) {
+      return { ok: false, error: "请先在当前电脑登录 NexBot 并保持在线。" };
+    }
+    ({ pipe, httpUrl, token } = endpoint);
+    caller = {
+      source: "codex-mcp",
+      pid: process.pid,
+      ppid: process.ppid,
+      hints: { codexThreadId: threadId },
+    };
+  } else {
+    // Managed MCP instance: never fall back to native.json on missing env, invalid token, or transport errors.
+    if (!token || (!pipe && !httpUrl)) {
+      return { ok: false, error: "只能在 NexBot 启动的会话里使用 nex 工具。" };
+    }
+  }
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
   const timeoutMs = (kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (tool.command === "delete" || tool.command === "forget")) ? 560_000 : TIMEOUT_MS;
   const requestId = randomUUID();
-  const payload = { v: 1, kind, token, requestId, command: tool.command, args };
+  const payload = { v: 1, kind, token, requestId, command: tool.command, args, ...(caller ? { caller } : {}) };
   const deadline = Date.now() + timeoutMs;
 
   const sendOnce = async (budgetMs) => {
@@ -2280,13 +2629,20 @@ async function invokeTool(tool, rawArgs) {
       }
       return { ok: false, requestId, error: msg };
     }
-    const serverRetryable = Boolean(reply && reply.ok === false && reply.data && reply.data.retryable === true);
+    const serverRetryable = Boolean(
+      reply &&
+      reply.ok === false &&
+      !reply.uncertain &&
+      reply.status !== "unknown" &&
+      reply.data &&
+      reply.data.retryable === true,
+    );
     if (!serverRetryable || attempt >= PRE_WRITE_BACKOFF_MS.length) {
       if (reply && (reply.uncertain || reply.status === "unknown")) {
-        const errText = reply.error && String(reply.error).includes(requestId)
-          ? String(reply.error)
-          : \`\${reply.error || "结果未知，请调用 nex_status 或 nex_inbox 核对，不要盲目重试。"}（requestId: \${reply.requestId || requestId}）\`;
-        return { ok: false, status: "unknown", uncertain: true, requestId: reply.requestId || requestId, error: errText };
+        const effId = reply.requestId || requestId;
+        const base = reply.error ? String(reply.error) : "结果未知，请勿重复派发，请调用 nex_status 或 nex_inbox 核对状态。";
+        const errText = base.includes(effId) ? base : \`\${base}（requestId: \${effId}）\`;
+        return { ok: false, status: "unknown", uncertain: true, requestId: effId, error: errText };
       }
       return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
     }
@@ -2333,7 +2689,7 @@ async function handleRequest(msg) {
       jsonrpc: "2.0",
       id,
       result: {
-        tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+        tools: ACTIVE_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
       },
     });
     return;
@@ -2341,15 +2697,14 @@ async function handleRequest(msg) {
 
   if (method === "tools/call") {
     const name = params && typeof params.name === "string" ? params.name : "";
-    const tool = TOOL_BY_NAME.get(name);
+    const tool = ACTIVE_TOOL_BY_NAME.get(name);
     if (!tool) {
       writeMessage({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: \`未知工具: \${name}\` }] } });
       return;
     }
-    const reply = await invokeTool(tool, params?.arguments ?? {});
-    const text = tool.command === "open" && reply?.uncertain
-      ? (params?.arguments?.list ? "读取运行工具列表失败，请检查本机 NexBot 连接。" : "创建结果待确认，请先查看 NexAgent 会话列表，不要重复创建。")
-      : reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "命令失败");
+    const meta = params && typeof params._meta === "object" && params._meta !== null && !Array.isArray(params._meta) ? params._meta : null;
+    const reply = await invokeTool(tool, params?.arguments ?? {}, meta);
+    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "命令失败");
     writeMessage({
       jsonrpc: "2.0",
       id,

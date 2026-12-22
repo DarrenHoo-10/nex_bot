@@ -55,10 +55,24 @@ export interface AppChat {
   threadId: string;
 }
 
+/** Device-only local process identity for native caller verification. Never sent to Core. */
+export interface LocalProcessIdentity {
+  pids: number[];
+  /** OS process creation timestamp recorded by the harness (e.g. Claude `procStart` / `procStartFt`). */
+  procStart?: string;
+  /** True when the PID may be shared across multiple sessions/threads. */
+  sharedPid?: boolean;
+}
+
 /** A session row as the scanners and the discovery keep it on the computer.
  * `transcript` is the session file path (empty when none exists yet) and is
- * never sent to Core; neither are `route` and `appChat`. */
-export type LocalSession = CliSessionWire & { transcript: string; route?: SendRoute; appChat?: AppChat };
+ * never sent to Core; neither are `route`, `appChat`, and `localProcess`. */
+export type LocalSession = CliSessionWire & {
+  transcript: string;
+  route?: SendRoute;
+  appChat?: AppChat;
+  localProcess?: LocalProcessIdentity;
+};
 
 /** Cuts to `max` UTF-16 units without splitting a surrogate pair (the wire
  * parsers cap strings in units). */

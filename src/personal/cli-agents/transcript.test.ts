@@ -98,6 +98,9 @@ describe("pending send placement and settling", () => {
     expect(hasNewAgentItem(withOlderPrepended, known)).toBe(false);
     expect(settlePending([{ text: "更早的消息", known }], withOlderPrepended)).toHaveLength(1);
 
+    // The terminal lost a line break: still the same message, not a second bubble.
+    expect(settlePending([{ text: "第一行\n第二行", known }], [...withOlderPrepended, userItem("u9", t0 + 31_000, "第一行第二行")])).toHaveLength(0);
+
     const withRewrittenOlder = [
       userItem("u1", t0, "上一条"),
       assistantItem("a1", t0 + 5_000, "上一条回复"),

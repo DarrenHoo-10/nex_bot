@@ -10,6 +10,7 @@ import type { ForgetPlan } from "./memory-privacy.ts";
 type Action = "reset_memory" | "delete";
 type Ticket = { bot: string; action: Action; revision: string; expires: number };
 export class AssistantLifecycle {
+  onExternalDeleted?: (botId: string, deviceId?: string | null) => void;
   private previews = new Map<string, Ticket>();
   private sweeping?: Promise<void>;
   private failedObjects = new Set<string>();
@@ -51,6 +52,7 @@ export class AssistantLifecycle {
   preview(data: Record<string,unknown>) {
     const bot = text(data.botId,100), action = data.action;
     if (action !== "delete" && action !== "reset_memory") throw new Error("无效操作");
+    if (action === "reset_memory") this.store.requireLocalBot(bot);
     const { target, revision, busy, blockers, stoppable } = this.scope(bot,action);
     const counts=this.counts(bot);
     for (const [key,item] of this.previews) if (item.expires <= now()) this.previews.delete(key);
@@ -65,11 +67,18 @@ export class AssistantLifecycle {
     const ticket=this.previews.get(preview);
     if(!ticket||ticket.expires<=now())throw new IdentityError(409,"确认已过期，请重新打开菜单");
     const {bot,action}=ticket;
+    const external = s.get("SELECT linked_device_id FROM external_bots WHERE bot_id=?", bot);
     s.transaction(()=>{
       const {revision,busy}=this.scope(bot,action);
       if(revision!==ticket.revision||busy)throw new IdentityError(409,"助手状态已变化，请核对未结束工作后重新确认");
       s.insert("bot_lifecycle_operations",{id:request,preview_id:preview,bot_id:bot,created_at:now(),phase:"references"});
       s.run("UPDATE bots SET status='deleted',version=version+1,memory_epoch=memory_epoch+1 WHERE id=?",bot);
+      if (external) {
+        s.run("DELETE FROM external_bot_pairing_codes WHERE paired_bot_id=? OR rebind_bot_id=?", bot, bot);
+        // The cursor FK cascades. No credentials survive soft deletion or the later asynchronous sweep.
+        s.run("DELETE FROM external_bots WHERE bot_id=?", bot);
+        s.run("UPDATE group_deliveries SET status='stopped' WHERE bot_id=? AND status IN ('running','waiting','queued')", bot);
+      }
       const replacement = action==="reset_memory" ? this.replace(bot) : null;
       s.run("UPDATE bot_lifecycle_operations SET replacement_id=? WHERE id=?",replacement,request);
       if(replacement){
@@ -95,6 +104,7 @@ export class AssistantLifecycle {
       s.run("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1");
       s.audit("agent."+action,"bot",bot,{operationId:request,replacement});
     });
+    if (external) this.onExternalDeleted?.(bot, external.linked_device_id ? String(external.linked_device_id) : null);
     this.previews.delete(preview);
     this.runtime.memory.personal.pause(bot);
     for(const run of this.runtime.maintenance.values()) if(run.botId===bot)this.runtime.stopMaintenance(run.conversationId);

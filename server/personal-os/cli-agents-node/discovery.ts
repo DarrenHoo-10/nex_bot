@@ -61,6 +61,10 @@ export interface SessionDiscoveryOptions {
   /** sessions that run in a nex_bot terminal: ref to herdr-core terminal address */
   nexbotTerminals?: () => ReadonlyMap<string, string>;
   terminalEffort?: (address: string) => string | undefined;
+  /** Active or paused collaboration lead refs prioritized inside `MAX_SESSIONS` without displacing other live rows. */
+  activeLeadRefs?: () => ReadonlySet<CliSessionRef>;
+  /** Maximum rows retained per snapshot (defaults to MAX_SESSIONS; tests may pass a smaller cap). */
+  maxSessions?: number;
   /** Codex threads loaded in a shared app-server daemon, per CODEX_HOME: `threads` is the last known
    * set (undefined: no daemon), `refresh` asks the daemon again. Never starts one. */
   codexDaemon?: {
@@ -122,6 +126,7 @@ export class SessionDiscovery {
     const allCodexHomes = [...new Set([...this.baseCodexHomes, ...(options.extraCodexHomes ?? [])])];
     const codexOpts: CodexScannerOptions = {
       ...options.codex,
+      includeIds: () => this.activeLeadIdsFor("codex"),
       onError: (error) => { options.codex?.onError?.(error); this.fail(error); },
     };
     this.scanners = allCodexHomes.map((home) => new CodexScanner(home, codexOpts));
@@ -136,6 +141,15 @@ export class SessionDiscovery {
   /** Claude Desktop roots configured for this discovery instance (empty in hermetic tests). */
   claudeDesktopRoots(): readonly string[] {
     return this.desktopRoots;
+  }
+
+  private activeLeadIdsFor(engine: "claude" | "codex"): Set<string> {
+    const out = new Set<string>();
+    const prefix = `${engine}:`;
+    for (const ref of this.options.activeLeadRefs?.() ?? []) {
+      if (ref.startsWith(prefix)) out.add(ref.slice(prefix.length));
+    }
+    return out;
   }
 
   /** Dynamically merge scanned Claude/Codex directories when accounts are added or removed. */
@@ -154,6 +168,7 @@ export class SessionDiscovery {
       for (const home of this.codex.keys()) if (!keep.has(home)) this.codex.delete(home);
       const codexOpts: CodexScannerOptions = {
         ...this.options.codex,
+        includeIds: () => this.activeLeadIdsFor("codex"),
         onError: (error) => { this.options.codex?.onError?.(error); this.fail(error); },
       };
       this.scanners = merged.map((home) => byHome.get(home) ?? new CodexScanner(home, codexOpts));
@@ -201,6 +216,16 @@ export class SessionDiscovery {
   get(ref: string): CliSessionWire | null {
     const row = this.rows.get(ref);
     return row ? toWire(row, this.options.resolveAccountId) : null;
+  }
+
+  /** Device-only session rows (includes local process metadata that never goes to Core). */
+  localRows(): LocalSession[] {
+    return [...this.rows.values()];
+  }
+
+  /** One device-only session row, or null when absent from the list. */
+  localRow(ref: string): LocalSession | null {
+    return this.rows.get(ref) ?? null;
   }
 
   /** Recomputes the list from the scans already done (the nex_bot terminal map
@@ -283,7 +308,8 @@ export class SessionDiscovery {
     this.lastRefreshHadError = hadError;
     this.scanned = true;
     this.schedule(options.flush === true);
-    return { ok: !hadError, truncated: this.lastMergedCount > MAX_SESSIONS || this.rows.size >= MAX_SESSIONS };
+    const maxSessions = this.options.maxSessions ?? MAX_SESSIONS;
+    return { ok: !hadError, truncated: this.lastMergedCount > maxSessions || this.rows.size >= maxSessions };
   }
 
   /** Runs the live and history scans now. With `flush` the diff is reported
@@ -384,10 +410,11 @@ export class SessionDiscovery {
         this.fail(error);
       }
       const sidebar = desktopAlwaysListed(this.desktopIndex);
+      const activeClaudeLeads = [...this.activeLeadIdsFor("claude")];
       await Promise.all(
         this.claudeDirs.map(async (dir) => {
           try {
-            const include = [...(this.live.get(dir) ?? []).map((l) => l.sessionId), ...sidebar];
+            const include = [...(this.live.get(dir) ?? []).map((l) => l.sessionId), ...sidebar, ...activeClaudeLeads];
             this.history.set(dir, await scanHistory(dir, { now: this.now(), include, onError: (error) => this.fail(error) }));
           } catch (error) {
             this.fail(error);
@@ -498,13 +525,31 @@ export class SessionDiscovery {
       }
     }
 
+    const maxSessions = this.options.maxSessions ?? MAX_SESSIONS;
     this.lastMergedCount = merged.size;
-    // newest first; live non-archived sessions are never dropped, then non-archived stopped, then archived
+    const activeLeads = this.options.activeLeadRefs?.() ?? new Set<CliSessionRef>();
+    // newest first; live non-archived sessions are never displaced, then active collaboration leads, then non-archived stopped, then archived
     const sorted = [...merged.entries()].sort((a, b) => b[1].lastActivityAt - a[1].lastActivityAt);
-    const live = sorted.filter(([, row]) => !row.archived && row.state !== "stopped");
-    const stopped = sorted.filter(([, row]) => !row.archived && row.state === "stopped").slice(0, Math.max(0, MAX_SESSIONS - live.length));
-    const archived = sorted.filter(([, row]) => row.archived === true).slice(0, Math.max(0, MAX_SESSIONS - live.length - stopped.length));
-    const kept = new Map([...live, ...stopped, ...archived].sort((a, b) => b[1].lastActivityAt - a[1].lastActivityAt).slice(0, MAX_SESSIONS));
+    const allLive = sorted.filter(([, row]) => !row.archived && row.state !== "stopped");
+    const live = allLive.length <= maxSessions
+      ? allLive
+      : [
+          ...allLive.filter(([ref]) => activeLeads.has(ref as CliSessionRef)),
+          ...allLive.filter(([ref]) => !activeLeads.has(ref as CliSessionRef)),
+        ].slice(0, maxSessions);
+    const liveRefs = new Set(live.map(([ref]) => ref));
+    const afterLiveBudget = Math.max(0, maxSessions - live.length);
+    const pinnedLeads = sorted
+      .filter(([ref]) => !liveRefs.has(ref) && activeLeads.has(ref as CliSessionRef))
+      .slice(0, afterLiveBudget);
+    const pinnedRefs = new Set(pinnedLeads.map(([ref]) => ref));
+    const stopped = sorted
+      .filter(([ref, row]) => !row.archived && row.state === "stopped" && !pinnedRefs.has(ref))
+      .slice(0, Math.max(0, afterLiveBudget - pinnedLeads.length));
+    const archived = sorted
+      .filter(([ref, row]) => row.archived === true && !pinnedRefs.has(ref))
+      .slice(0, Math.max(0, afterLiveBudget - pinnedLeads.length - stopped.length));
+    const kept = new Map([...live, ...pinnedLeads, ...stopped, ...archived].sort((a, b) => b[1].lastActivityAt - a[1].lastActivityAt));
     // a fork parent is only reported when it is in the list the report carries, so the
     // reference always resolves (the cap, an archive or a window edge may have dropped it)
     for (const [ref, row] of kept) {

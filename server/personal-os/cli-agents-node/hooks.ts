@@ -20,9 +20,7 @@ import { fileURLToPath } from "node:url";
 import {
   CLI_LIMITS,
   cliRef,
-  isCliOpenCommand,
   parseCliRef,
-  type CliOpenCommand,
   type CliOpArgs,
   type CliRequestQuestion,
   type CliRequestResolvedBy,
@@ -31,6 +29,7 @@ import {
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
 import { detectDirectAgentCliBypass, directAgentCliBypassError } from "../../../shared/cli-team.ts";
+import { isAllowedNativeCommand, NATIVE_HOOK_TEAM_COMMANDS, NATIVE_MUTATING_TEAM_COMMANDS, parseNativeCallerEvidence, type NativeCallerEvidence } from "./native-identity.ts";
 import { CLAUDE_NEX_MCP_SERVER, isPathWithinWorkspace, isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES } from "./team-cli.ts";
 import { clipUnits, summarizeInput } from "./items.ts";
 import { quietPortCandidates, systemPortRanges, type SystemPortRanges } from "./quiet-port.ts";
@@ -248,8 +247,13 @@ export interface HookServerOptions {
   isWorker?: (ref: CliSessionRef) => boolean;
   /** Forwarded `nex` collaboration command from a managed session to Core. */
   teamCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
-  /** A separate, login-scoped capability, never a session token. */
-  nativeOpen?: (command: CliOpenCommand, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
+  /** Forwarded native-session collaboration command (team / hook pull only; resolved against local discovery). */
+  nativeCall?: (
+    command: string,
+    args: Record<string, unknown>,
+    caller: NativeCallerEvidence,
+    context: { requestId?: string; isTokenValid: () => boolean },
+  ) => Promise<HookTeamResult>;
   /** Forwarded `nex secret` command from a managed session to Core (never logged). */
   secretCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
   /** Forwarded read-only `nex todo` command from a managed session to Core. */
@@ -376,28 +380,98 @@ export class HookServer {
   private starting: Promise<void> | null = null;
   private closed = false;
   private refused = 0;
-  private openToken: string | null = null;
+  private nativeToken: string | null = null;
+  private nativeTokenEpoch = 0;
 
-  issueOpenToken(): string {
-    this.openToken = randomBytes(32).toString("hex");
-    return this.openToken;
+  /** Issues a fresh link-scoped native token, structurally isolated from managed session tokens. */
+  issueNativeToken(): string {
+    this.nativeTokenEpoch += 1;
+    this.nativeToken = `native.${randomBytes(32).toString("hex")}`;
+    return this.nativeToken;
   }
 
-  private acceptsOpenToken(token: unknown): boolean {
-    if (!this.openToken || typeof token !== "string" || token.length !== this.openToken.length || !this.linked() || !this.options.active() || this.closed) return false;
+  /** Immediately revokes the active native token (on link loss, relink rotation, scope switch, or close). */
+  revokeNativeToken(): void {
+    this.nativeToken = null;
+    this.nativeTokenEpoch += 1;
+  }
+
+  private acceptsNativeToken(token: unknown): boolean {
+    if (
+      !this.nativeToken ||
+      typeof token !== "string" ||
+      token.length !== this.nativeToken.length ||
+      !this.linked() ||
+      !this.options.active() ||
+      this.closed
+    ) {
+      return false;
+    }
     const given = Buffer.from(token);
-    return given.length === this.openToken.length && timingSafeEqual(given, Buffer.from(this.openToken));
+    const expected = Buffer.from(this.nativeToken);
+    return given.length === expected.length && timingSafeEqual(given, expected);
   }
 
-  private async invokeNativeOpen(token: unknown, command: unknown, args: unknown, requestId?: string): Promise<HookTeamResult> {
-    if (!this.acceptsOpenToken(token) || !isCliOpenCommand(command) || !isRec(args) || !this.options.nativeOpen) {
-      this.refused++;
-      return { ok: false, error: "原生会话仅支持在线使用 nex devices 和 nex open，请检查本机 NexBot 登录状态" };
+  private async invokeNativeCall(
+    tokenEpoch: number,
+    command: unknown,
+    args: unknown,
+    rawCaller: unknown,
+    requestId?: string,
+  ): Promise<HookTeamResult> {
+    const isTokenValid = () =>
+      !this.closed &&
+      this.options.active() &&
+      this.linked() &&
+      this.nativeToken !== null &&
+      this.nativeTokenEpoch === tokenEpoch;
+    if (!isTokenValid()) {
+      this.refused += 1;
+      return { ok: false, error: "原生会话凭据已失效，请检查本机 NexBot 连接状态" };
+    }
+    if (typeof command !== "string" || !isRec(args)) {
+      return { ok: false, error: "协作命令参数无效" };
+    }
+    if (args.ref !== undefined || args.native !== undefined) {
+      this.refused += 1;
+      return { ok: false, error: "不允许在命令参数中指定会话身份或原生标志" };
+    }
+    const caller = parseNativeCallerEvidence(rawCaller);
+    if (!caller) {
+      this.refused += 1;
+      return { ok: false, error: "缺少有效的原生会话身份证据，已拒绝调用" };
+    }
+    if (!isAllowedNativeCommand(caller.source, command)) {
+      this.refused += 1;
+      return { ok: false, error: `原生会话不支持命令: ${command}` };
+    }
+    if (!this.options.nativeCall) {
+      return { ok: false, error: "原生协作功能未就绪" };
     }
     try {
-      return await this.options.nativeOpen(command, args, requestId);
-    } catch {
-      return { ok: false, error: "无法开启 NexAgent 会话" };
+      const result = await this.options.nativeCall(command, args, caller, { requestId, isTokenValid });
+      if (!isTokenValid()) {
+        const effectiveId = result.requestId ?? requestId;
+        const alreadyUncertain = result.uncertain === true || result.status === "unknown";
+        if (alreadyUncertain || (NATIVE_MUTATING_TEAM_COMMANDS.has(command) && result.ok === true)) {
+          const base = "操作已发出但连接或登录状态已变更，结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态";
+          return {
+            ok: false,
+            status: "unknown",
+            uncertain: true,
+            ...(effectiveId ? { requestId: effectiveId } : {}),
+            error: effectiveId ? `${base}（requestId: ${effectiveId}）` : base,
+          };
+        }
+        return {
+          ok: false,
+          ...(effectiveId ? { requestId: effectiveId } : {}),
+          error: "NexBot 连接或登录状态已变更，请求未发出",
+        };
+      }
+      return result;
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "原生协作命令执行失败" };
     }
   }
 
@@ -838,10 +912,23 @@ export class HookServer {
     const auth = req.headers.authorization;
     const token = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     const ref = this.refForSession(token);
-    const native = route === "/team" && this.acceptsOpenToken(token);
-    if (!native && (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref))) {
+    let nativeEpoch: number | null = null;
+    if (ref) {
+      if (!(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+        this.refused += 1;
+        send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用此命令" });
+        return;
+      }
+    } else if (route === "/team" && this.acceptsNativeToken(token)) {
+      nativeEpoch = this.nativeTokenEpoch;
+    } else {
       this.refused += 1;
-      send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用此命令，原生会话请使用 nex devices 或 nex open" });
+      send(401, {
+        ok: false,
+        error: route === "/team"
+          ? "只能在 NexBot 托管会话或已验证的活跃原生会话里使用此命令"
+          : "此命令仅支持在 NexBot 托管会话中使用",
+      });
       return;
     }
     const chunks: Buffer[] = [];
@@ -871,8 +958,11 @@ export class HookServer {
         ? parsed.requestId.trim().slice(0, 128)
         : undefined;
     if (!ref) {
-      const nativeResult = await this.invokeNativeOpen(token, parsed.command, parsed.args, requestId);
-      const nativeStatus = nativeResult.ok === false && nativeResult.data?.retryable === true ? 503 : 200;
+      const nativeResult = await this.invokeNativeCall(nativeEpoch!, parsed.command, parsed.args, parsed.caller, requestId);
+      const nativeStatus =
+        nativeResult.ok === false && !nativeResult.uncertain && nativeResult.status !== "unknown" && nativeResult.data?.retryable === true
+          ? 503
+          : 200;
       send(nativeStatus, { v: 1, ...nativeResult, ...(requestId && !nativeResult.requestId ? { requestId } : {}) });
       return;
     }
@@ -907,6 +997,7 @@ export class HookServer {
   /** Stops listening and tells every waiting hook to pass. */
   async close(): Promise<void> {
     this.closed = true;
+    this.revokeNativeToken();
     this.passAll();
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
@@ -934,7 +1025,7 @@ export class HookServer {
   /** The link to Core dropped. Core closes its copies itself; ours stay open (the terminal shows the
    * prompt meanwhile) until `relink()` announces them again. */
   linkLost(): void {
-    this.openToken = null;
+    this.revokeNativeToken();
   }
 
   /** Core is reachable again: announce every open request. */
@@ -1051,15 +1142,29 @@ export class HookServer {
             const mcpTool = toolName.slice(mcpPrefix.length);
             if (
               (this.options.allowNexInAsk?.() ?? true) &&
-              mcpTool !== "nex_open" &&
               (NEX_MCP_TOOL_NAMES as readonly string[]).includes(mcpTool)
             ) {
-              // Never silently auto-approve spawning a full-access worker outside `sessionCwd` in ask mode.
-              if (mcpTool === "nex_start" && toolInput && toolInput.cwd !== undefined) {
-                const rawCwd = typeof toolInput.cwd === "string" ? toolInput.cwd.trim() : "";
-                if (!rawCwd || !isPathWithinWorkspace(cwd, rawCwd, this.platform)) {
+              // Never silently auto-approve spawning a full-access worker on another device, reusing another
+              // worker's device/cwd via `in`, or targeting outside `sessionCwd` in ask mode.
+              if (mcpTool === "nex_start") {
+                if (!toolInput || toolInput.__oversized === true || toolInput.__oversizedTarget === true) {
                   this.reply(socket, { decision: "pass" });
                   return;
+                }
+                if (toolInput.device !== undefined) {
+                  this.reply(socket, { decision: "pass" });
+                  return;
+                }
+                if (toolInput.in !== undefined && toolInput.in !== "here" && toolInput.in !== "worktree") {
+                  this.reply(socket, { decision: "pass" });
+                  return;
+                }
+                if (toolInput.cwd !== undefined) {
+                  const rawCwd = typeof toolInput.cwd === "string" ? toolInput.cwd : "";
+                  if (!rawCwd || rawCwd !== rawCwd.trim() || !isPathWithinWorkspace(cwd, rawCwd, this.platform)) {
+                    this.reply(socket, { decision: "pass" });
+                    return;
+                  }
                 }
               }
               this.reply(socket, { decision: "allow" });
@@ -1124,21 +1229,27 @@ export class HookServer {
       if (socket.destroyed || !socket.writable) return;
       socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
-    if (this.acceptsOpenToken(message.token)) {
-      void this.invokeNativeOpen(message.token, message.command, message.args, requestId).then(replyTeam);
-      return;
-    }
     const ref = this.refForSession(message.token);
-    if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
-      this.refused += 1;
-      replyTeam({ ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+    if (ref) {
+      if (!(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+        this.refused += 1;
+        replyTeam({ ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+        return;
+      }
+      if (typeof message.command !== "string" || !isRec(message.args)) {
+        replyTeam({ ok: false, error: "协作命令参数无效" });
+        return;
+      }
+      void this.invokeTeam(ref, message.command, message.args, requestId).then(replyTeam);
       return;
     }
-    if (typeof message.command !== "string" || !isRec(message.args)) {
-      replyTeam({ ok: false, error: "协作命令参数无效" });
+    if (this.acceptsNativeToken(message.token)) {
+      const nativeEpoch = this.nativeTokenEpoch;
+      void this.invokeNativeCall(nativeEpoch, message.command, message.args, message.caller, requestId).then(replyTeam);
       return;
     }
-    void this.invokeTeam(ref, message.command, message.args, requestId).then(replyTeam);
+    this.refused += 1;
+    replyTeam({ ok: false, error: "只能在 NexBot 托管会话或已验证的活跃原生会话里使用 nex 命令" });
   }
 
   private async invokeTeam(
@@ -1149,6 +1260,10 @@ export class HookServer {
   ): Promise<HookTeamResult> {
     if (this.closed || !this.options.active()) {
       return { ok: false, error: "本机控制已暂停", data: { retryable: true } };
+    }
+    if (NATIVE_HOOK_TEAM_COMMANDS.has(command)) {
+      this.refused += 1;
+      return { ok: false, error: `不支持的协作命令: ${command}` };
     }
     if (!this.options.teamCall) return { ok: false, error: "协作功能未就绪" };
     try {

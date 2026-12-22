@@ -440,6 +440,15 @@ public final class WorkspaceStore {
         let c = ConversationStore(botID: botID, workspace: self); conversations[botID] = c; return c
     }
 
+    public func isWaitingExternalReply(botID: String) -> Bool {
+        guard let bot = bot(botID),
+              bot.isExternalBot,
+              bot.externalWakeStatus != "failed",
+              bot.externalWakeStatus != "disabled",
+              connection == .connected else { return false }
+        return conversations[botID]?.isWaitingExternalReply == true
+    }
+
     private func armConversationEntry(_ botID: String) {
         let conv = conversation(for: botID)
         if let bot = self.bot(botID), bot.unreadCount > 0 {
@@ -1452,5 +1461,49 @@ public final class WorkspaceStore {
         do { removed = try await client.cleanOfflineDevices() } catch { throw report(error) }
         try await loadSessions()
         return removed
+    }
+
+    /// Wakes a sleeping cloud machine. Core answers `ok: false` with a `detail` when the wake failed.
+    public func wakeDevice(_ device: ManagedDevice) async throws {
+        guard let deviceID = device.deviceId, !deviceID.isEmpty else { return }
+        let result: CoreClient.ExternalBotWakeResult
+        do { result = try await client.wakeExternalDevice(deviceID: deviceID) } catch { throw report(error) }
+        guard result.ok else {
+            // Show the failed wake state before surfacing Core's reason.
+            try? await loadSessions()
+            let detail = result.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw CoreError(kind: .http, message: detail.isEmpty ? "唤醒失败" : detail)
+        }
+        try await loadSessions()
+    }
+
+    public func sleepDevice(_ device: ManagedDevice) async throws {
+        guard let deviceID = device.deviceId, !deviceID.isEmpty else { return }
+        do { try await client.sleepExternalDevice(deviceID: deviceID) } catch { throw report(error) }
+        try await loadSessions()
+    }
+
+    public func isDeviceOnline(_ deviceID: String) -> Bool {
+        state?.onlineDevices.contains(deviceID) == true
+    }
+
+    public func linkedDeviceName(for bot: Bot) -> String {
+        bot.externalLinkedDeviceID.flatMap { state?.deviceName(for: $0) } ?? "Grok 云电脑"
+    }
+
+    public func wakeExternalDevice(deviceID: String) async throws {
+        let result: CoreClient.ExternalBotWakeResult
+        do { result = try await client.wakeExternalDevice(deviceID: deviceID) } catch { throw report(error) }
+        guard result.ok else {
+            _ = await refresh()
+            let detail = result.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw CoreError(kind: .http, message: detail.isEmpty ? "唤醒失败" : detail)
+        }
+        _ = await refresh()
+    }
+
+    public func sleepExternalDevice(deviceID: String) async throws {
+        do { try await client.sleepExternalDevice(deviceID: deviceID) } catch { throw report(error) }
+        _ = await refresh()
     }
 }

@@ -612,8 +612,9 @@ struct AgentSessionList: View {
     }
 
     /// Hides or shows every session of one project in one batch; the archive view and the manager still list them.
+    /// Scoped strictly to `group.device.id` so hosted cross-device workers are never mutated by another device's project action.
     private func hideProject(_ folder: CliFolderGroup, of group: CliDeviceGroup, hidden: Bool) {
-        let keys = folder.sessions.filter { model.isArchived($0) != hidden }.map(\.key)
+        let keys = CliSessions.projectHideKeys(in: folder, deviceId: group.device.id, hidden: hidden, isArchived: { model.isArchived($0) })
         guard !keys.isEmpty else { return }
         Task {
             actionBusy = true; defer { actionBusy = false }
@@ -622,10 +623,21 @@ struct AgentSessionList: View {
         }
     }
 
+    private func remoteDeviceLabel(for session: CliSession) -> String {
+        if let name = model.device(session.deviceId)?.name.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return session.deviceId
+    }
+
     private func matches(_ session: CliSession, folderLabel: String = "", root: String = "") -> Bool {
         guard !query.isEmpty else { return true }
         if contentHits[session.key] != nil { return true }
         let binding = model.teamIndex.workerBySession[session.key]
+        let remoteDev: String = {
+            guard let binding, let leadDev = binding.run.leadDeviceId, leadDev != session.deviceId else { return "" }
+            return remoteDeviceLabel(for: session)
+        }()
         let hay = [
             model.displayTitle(for: session),
             folderLabel,
@@ -636,6 +648,7 @@ struct AgentSessionList: View {
             binding?.worker.role ?? "",
             binding?.worker.name ?? "",
             binding?.run.title ?? "",
+            remoteDev,
         ].joined(separator: " ")
         return CliSessions.matchesTerms(hay, query: query)
     }
@@ -707,6 +720,7 @@ struct AgentSessionList: View {
     fileprivate struct RenderedDevice: Identifiable {
         let group: CliDeviceGroup
         let nodeId: String
+        let ownSessionCount: Int
         let folders: [RenderedFolder]
         var id: String { group.device.id }
     }
@@ -720,34 +734,12 @@ struct AgentSessionList: View {
 
     /// Re-groups a device's sessions so team workers always sit in their lead's project folder.
     private func projectFoldersForDevice(_ all: [CliSession], order: [String]) -> [CliFolderGroup] {
-        let byKey = Dictionary(all.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-        var folders: [String: CliFolderGroup] = [:]
-        var folderOrder: [String] = []
-        for s in all.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) {
-            // A worker may run in a different checkout from its lead.
-            var anchor = s
-            var seen = Set<CliSessionKey>()
-            while model.isTeamWorker(anchor), let key = directoryParent(anchor),
-                  let parent = byKey[key], seen.insert(anchor.key).inserted {
-                anchor = parent
-            }
-            let project = CliSessions.projectRoot(anchor)
-            let scratch = project == nil
-            let root = project ?? ""
-            let label = scratch ? CliSessions.scratchLabel : CliSessions.folderLabel(root)
-            let name = scratch ? CliSessions.scratchKey : label.lowercased()
-            if folders[name] == nil {
-                folders[name] = CliFolderGroup(cwd: root, label: label, sessions: [], scratch: scratch)
-                folderOrder.append(name)
-            }
-            if !scratch, folders[name]?.roots.contains(root) == false { folders[name]?.roots.append(root) }
-            folders[name]?.sessions.append(s)
-        }
-        let sorted = folderOrder.compactMap { folders[$0] }.sorted {
-            if $0.scratch != $1.scratch { return !$0.scratch }
-            return ($0.sessions.first?.lastActivityAt ?? 0) > ($1.sessions.first?.lastActivityAt ?? 0)
-        }
-        return CliSessions.orderProjects(sorted, saved: order)
+        CliSessions.directoryProjectFolders(
+            sessions: all,
+            order: order,
+            isWorker: { model.isTeamWorker($0) },
+            parentOf: { directoryParent($0) }
+        )
     }
 
     /// Filters out stale non-terminal live statuses on historical (non-active) collaboration runs
@@ -1836,14 +1828,29 @@ struct AgentSessionList: View {
                 .sorted { $0.lastActivityAt > $1.lastActivityAt }
             : []
         let order = (byTime || collapsesDirectory) ? [:] : projectOrder
+        let crossDeviceDirectory = !byTime && !collapsesDirectory && activeDeviceID == nil && scopedGroups.count > 1
+        let hostedProjectSessions: [String: [CliSession]]
+        if crossDeviceDirectory {
+            let allProjectSessions = scopedGroups.flatMap { projectSessions[$0.device.id] ?? [] }
+            hostedProjectSessions = CliSessions.partitionDirectorySessionsByDevice(
+                deviceIds: scopedGroups.map(\.device.id),
+                sessions: allProjectSessions,
+                crossDevice: true,
+                isWorker: { model.isTeamWorker($0) },
+                parentOf: { directoryParent($0) }
+            )
+        } else {
+            hostedProjectSessions = projectSessions
+        }
         let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : scopedGroups.map { group in
             let deviceNodeId = "dev:\(group.device.id)"
+            let ownCount = projectSessions[group.device.id]?.count ?? 0
             let hideDevice = true
             // Searching overrides collapse in isClosed. Hidden device headers stay expanded.
             if !hideDevice && isClosed(deviceNodeId) {
-                return RenderedDevice(group: group, nodeId: deviceNodeId, folders: [])
+                return RenderedDevice(group: group, nodeId: deviceNodeId, ownSessionCount: ownCount, folders: [])
             }
-            let folders = projectFoldersForDevice(projectSessions[group.device.id] ?? [], order: order[group.device.id] ?? []).compactMap { folder -> RenderedFolder? in
+            let folders = projectFoldersForDevice(hostedProjectSessions[group.device.id] ?? [], order: order[group.device.id] ?? []).compactMap { folder -> RenderedFolder? in
                 let folderNodeId = "proj:\(group.device.id):\(folder.id)"
                 if isClosed(folderNodeId) {
                     return RenderedFolder(folder: folder, nodeId: folderNodeId, rows: [], olderCount: 0)
@@ -1852,7 +1859,7 @@ struct AgentSessionList: View {
                 guard !tree.rows.isEmpty else { return nil }
                 return RenderedFolder(folder: folder, nodeId: folderNodeId, rows: tree.rows, olderCount: tree.olderCount)
             }
-            return RenderedDevice(group: group, nodeId: deviceNodeId, folders: folders)
+            return RenderedDevice(group: group, nodeId: deviceNodeId, ownSessionCount: ownCount, folders: folders)
         }
         let orderKids: ([CliSessionKey]) -> [CliSessionKey] = { keys in
             CliSessions.orderRecentChildren(keys.compactMap { sessionsByKey[$0] }).map(\.key)
@@ -2403,12 +2410,17 @@ struct AgentSessionList: View {
                     let workerSub: String? = binding.map { b in
                         "协作 · 来自 \(leadSession.map { model.displayTitle(for: $0) } ?? b.run.title)"
                     }
+                    let remoteDevice: String? = {
+                        guard let binding, let leadDev = binding.run.leadDeviceId, leadDev != session.deviceId else { return nil }
+                        return remoteDeviceLabel(for: session)
+                    }()
                     let ctx = (binding != nil || teamSummary != nil) ? nil : CliSessions.projectLabel(session)
                     VStack(alignment: .leading, spacing: 1) {
                         row(
                             session,
                             asked: pending[session.key] ?? 0,
                             context: ctx,
+                            remoteDeviceName: remoteDevice,
                             snippet: query.isEmpty ? nil : contentHits[session.key],
                             depth: 0,
                             hasChildren: false,
@@ -2524,7 +2536,7 @@ struct AgentSessionList: View {
                                 .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
                             Circle().fill(group.device.online ? Theme.deviceOnline : Theme.offline).frame(width: 7, height: 7)
                             Text(group.device.name).font(.callout.weight(.semibold)).lineLimit(1)
-                            Text(group.device.online ? "\(group.count)" : "离线")
+                            Text(group.device.online ? "\(group.count)" : (group.device.wakeable ? "休眠" : "离线"))
                                 .font(.footnote).monospacedDigit().foregroundStyle(Theme.muted)
                             Spacer(minLength: 0)
                         }
@@ -2551,7 +2563,7 @@ struct AgentSessionList: View {
                     .buttonStyle(.plain)
                     Circle().fill(group.device.online ? Theme.deviceOnline : Theme.offline).frame(width: 7, height: 7)
                     Text(group.device.name).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                    Text(group.device.online ? "\(group.count)" : "离线").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                    Text(group.device.online ? "\(group.count)" : (group.device.wakeable ? "休眠" : "离线")).font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     Spacer()
                     if !archivedMode {
                         Button { managingDevice = group.device.id } label: { Image(systemName: "line.3.horizontal") }
@@ -2565,7 +2577,7 @@ struct AgentSessionList: View {
             if hideHeader || !isClosed(deviceNodeId) {
                 #if os(iOS)
                 if !archivedMode {
-                    if query.isEmpty && rendered.folders.isEmpty {
+                    if query.isEmpty && rendered.folders.isEmpty && rendered.ownSessionCount == 0 {
                         emptySessions(for: group.device)
                     } else if !query.isEmpty && group.count == 0 {
                         Text("暂无会话").font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -2746,7 +2758,7 @@ struct AgentSessionList: View {
                         .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
                     Text(folder.label).font(.footnote.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     if showDevice {
-                        Text("· \(group.device.name)\(group.device.online ? "" : " (离线)")")
+                        Text("· \(group.device.name)\(group.device.online ? "" : (group.device.wakeable ? " (休眠)" : " (离线)"))")
                             .font(.caption).foregroundStyle(Theme.muted).opacity(0.8).lineLimit(1)
                     }
                     if query.isEmpty && isClosed(folderNodeId) {
@@ -2772,7 +2784,7 @@ struct AgentSessionList: View {
             .buttonStyle(.plain)
             Text(folder.label).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
             if showDevice {
-                Text("· \(group.device.name)\(group.device.online ? "" : " (离线)")")
+                Text("· \(group.device.name)\(group.device.online ? "" : (group.device.wakeable ? " (休眠)" : " (离线)"))")
                     .font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).opacity(0.8).lineLimit(1)
             }
             if query.isEmpty && isClosed(folderNodeId) {
@@ -2857,8 +2869,15 @@ struct AgentSessionList: View {
         #else
         let inCard = false
         #endif
-        let rowView = row(session, asked: asked, context: nil, snippet: contentHits[session.key], depth: depth, hasChildren: childCount > 0, childCount: childCount, guides: guides, historyStyle: historyStyle, teamSummary: team, childWaiting: childWaiting, inFolderCard: inCard, section: "folder:\(folderNodeId)")
-        let movable = query.isEmpty && !archivedMode && !historyStyle && !CliLaunches.isLaunchKey(session.key)
+        let isRemoteHosted = session.deviceId != deviceId
+        let remoteDevice = isRemoteHosted ? remoteDeviceLabel(for: session) : nil
+        let hasRemoteSibling = parent != nil && rows.contains { entry in
+            guard case .session(let candidate, _, _, _, let history, let rowParent) = entry,
+                  !history, rowParent == parent else { return false }
+            return candidate.deviceId != deviceId
+        }
+        let rowView = row(session, asked: asked, context: nil, remoteDeviceName: remoteDevice, snippet: contentHits[session.key], depth: depth, hasChildren: childCount > 0, childCount: childCount, guides: guides, historyStyle: historyStyle, teamSummary: team, childWaiting: childWaiting, inFolderCard: inCard, section: "folder:\(folderNodeId)")
+        let movable = query.isEmpty && !archivedMode && !historyStyle && !CliLaunches.isLaunchKey(session.key) && !isRemoteHosted && !hasRemoteSibling
         if movable {
             let dropHere = sessionDropTarget?.key == session.key
             let dropAfter = sessionDropTarget?.after == true
@@ -2890,7 +2909,7 @@ struct AgentSessionList: View {
                     // Scan the folder once on drop, never once per rendered row.
                     let siblings = rows.compactMap { candidate -> CliSession? in
                         guard case .session(let row, _, _, _, let history, let rowParent) = candidate,
-                              !history, rowParent == parent, !CliLaunches.isLaunchKey(row.key) else { return nil }
+                              !history, rowParent == parent, row.deviceId == deviceId, !CliLaunches.isLaunchKey(row.key) else { return nil }
                         return row
                     }
                     guard siblings.contains(where: { $0.key == verified.key }) else { return }
@@ -3065,10 +3084,20 @@ struct AgentSessionList: View {
                 let binding = model.teamIndex.workerBySession[node.id]
                 let summary = teamActivity(node.id, sessions: sessions, pending: pending)
                 let projectPart: String? = CliSessions.projectLabel(session)
-                let devicePart = showDevice ? model.device(session.deviceId).map { $0.online ? $0.name : "\($0.name) · 离线" } : nil
+                let devicePart = showDevice ? model.device(session.deviceId).map { $0.online ? $0.name : "\($0.name) · \($0.wakeable ? "休眠" : "离线")" } : nil
                 let joined = [projectPart, devicePart].compactMap { $0 }.joined(separator: " · ")
                 let context = node.depth == 0 && binding == nil && !joined.isEmpty ? joined : nil
-                row(session, asked: pending[node.id] ?? 0, context: context, snippet: contentHits[node.id],
+                let remoteDevice: String? = {
+                    if node.depth > 0 {
+                        if let parentKey = directoryParent(session), let parentSession = sessions[parentKey], parentSession.deviceId != session.deviceId {
+                            return remoteDeviceLabel(for: session)
+                        }
+                        return nil
+                    }
+                    let remoteFromLead = binding?.run.leadDeviceId != nil && binding?.run.leadDeviceId != session.deviceId
+                    return (binding != nil && (showDevice || (active && remoteFromLead))) ? remoteDeviceLabel(for: session) : nil
+                }()
+                row(session, asked: pending[node.id] ?? 0, context: context, remoteDeviceName: remoteDevice, snippet: contentHits[node.id],
                     depth: node.depth, hasChildren: node.childCount > 0, childCount: node.childCount,
                     guides: node.guides, historyStyle: binding?.isActiveRun == false,
                     activeSection: active, forceOpen: filtered, teamSummary: summary, section: active ? "active" : "flat")
@@ -3448,7 +3477,7 @@ struct AgentSessionList: View {
         var parts: [String] = []
         if !project.isEmpty { parts.append(project) }
         if showDevice, let dev = model.device(session.deviceId) {
-            parts.append(dev.online ? dev.name : "\(dev.name) · 离线")
+            parts.append(dev.online ? dev.name : "\(dev.name) · \(dev.wakeable ? "休眠" : "离线")")
         } else if !session.online {
             parts.append("离线")
         }
@@ -3482,12 +3511,22 @@ struct AgentSessionList: View {
                     let binding = model.teamIndex.workerBySession[node.id]
                     let summary = teamActivity(node.id, sessions: sessions, pending: pending)
                     let context = node.depth == 0 && binding == nil ? macRootContext(for: session, showDevice: showDevice) : nil
+                    let remoteDevice: String? = {
+                        if node.depth > 0 {
+                            if let parentKey = directoryParent(session), let parentSession = sessions[parentKey], parentSession.deviceId != session.deviceId {
+                                return remoteDeviceLabel(for: session)
+                            }
+                            return nil
+                        }
+                        return (binding != nil && showDevice) ? remoteDeviceLabel(for: session) : nil
+                    }()
                     let creatingChild = pendingFork?.parentKey == node.id
                     let effectiveChildCount = node.childCount + (creatingChild ? 1 : 0)
                     row(
                         session,
                         asked: pending[node.id] ?? 0,
                         context: context,
+                        remoteDeviceName: remoteDevice,
                         snippet: contentHits[node.id],
                         depth: node.depth,
                         hasChildren: effectiveChildCount > 0,
@@ -3550,6 +3589,7 @@ struct AgentSessionList: View {
         _ session: CliSession,
         asked: Int,
         context: String?,
+        remoteDeviceName: String? = nil,
         snippet: String?,
         depth: Int,
         hasChildren: Bool,
@@ -3590,7 +3630,7 @@ struct AgentSessionList: View {
         let autoOpen = !query.isEmpty || forceOpen
         let folded = !autoOpen && isClosed(branchNodeId)
         let historyLabel = historyStyle && role != "历史" ? "历史" : nil
-        let metadata = [historyLabel, workerName, role, phoneAccount(session), context]
+        let metadata = [historyLabel, workerName, role, remoteDeviceName, phoneAccount(session), context]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let highlight = depth > 0 && waiting
         let lines = PhoneBranchLines(depth: depth, guides: guides, gap: byTime ? WorkspaceDirectory.gap : 2,
@@ -3673,6 +3713,7 @@ struct AgentSessionList: View {
             workerSummary: binding?.worker.summary,
             accountName: accountName,
             context: context,
+            remoteDeviceName: remoteDeviceName,
             snippet: snippet,
             depth: depth,
             hasChildren: hasChildren,
@@ -3725,6 +3766,7 @@ struct AgentSessionList: View {
         let workerSummary: String?
         let accountName: String?
         let context: String?
+        let remoteDeviceName: String?
         let snippet: String?
         let depth: Int
         let hasChildren: Bool
@@ -3892,7 +3934,7 @@ struct AgentSessionList: View {
                                     .lineLimit(1)
                                     .fixedSize()
                             }
-                            Text("\(agentName(session.engine))\(role.isEmpty || role == "协作" ? "" : " · \(role)")")
+                            Text([agentName(session.engine), (role.isEmpty || role == "协作") ? nil : role, remoteDeviceName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                                 .font(Theme.font(11.5))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .lineLimit(1)
@@ -4071,7 +4113,7 @@ struct AgentSessionList: View {
                     .focusable(!isLaunch)
                     .focusEffectDisabled()
                     .focused(focusedListTarget, equals: .row(rowAnchor))
-                    .accessibilityLabel("\(title)，\(agentName(session.engine))，\(statusLabelForA11y)")
+                    .accessibilityLabel([title, agentName(session.engine), remoteDeviceName, statusLabelForA11y].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，"))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
                 .background {
@@ -4115,7 +4157,7 @@ struct AgentSessionList: View {
             }
             .padding(.top, (!inFolderCard && depth == 0) ? (hasChildren ? 4 : 2) : 0)
             .opacity(isArchived ? 0.65 : historyStyle ? 0.78 : 1)
-            .help("\(agentName(session.engine)) · \(CliSessions.statusLabel(session))")
+            .help([agentName(session.engine), remoteDeviceName, CliSessions.statusLabel(session)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
         }
     }
     #endif

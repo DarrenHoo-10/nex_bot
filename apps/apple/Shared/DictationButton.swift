@@ -269,7 +269,7 @@ final class DictationController: ObservableObject {
                                     else if editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         let report = onError
                                         cancel(rollback: false)
-                                        report?(Self.noSpeechMessage)
+                                        report(Self.noSpeechMessage)
                                     }
                                 }
                             } else if hasWords {
@@ -889,7 +889,10 @@ struct DictationButton: View {
 
     private var pointerInput: some ViewModifier {
         #if os(macOS)
-        MacHoldToTalk(
+        let disabledPress: (@MainActor () -> Void)? = (disabled && !controller.isActive)
+            ? { @MainActor in onError("当前无法听写，请稍后重试") }
+            : nil
+        return MacHoldToTalk(
             isEnabled: !disabled && !controller.isActive,
             isTrackingHold: controller.phase == .recording && controller.inputMode == .hold,
             toolTip: floating ? "点击听写，或按住说话后松开填入" : "轻点听写，长按说话",
@@ -898,7 +901,7 @@ struct DictationButton: View {
             release: { controller.endHold(translation: $0, location: $1, heldDuration: $2) },
             escape: { if controller.isActive && controller.inputMode == .hold { controller.cancel() } },
             interruptHold: { controller.interruptHold() },
-            onDisabledPress: disabled && !controller.isActive ? { onError("当前无法听写，请稍后重试") } : nil
+            onDisabledPress: disabledPress
         )
         #else
         TouchHoldToTalk(gesture: DragGesture(minimumDistance: 0, coordinateSpace: .global)

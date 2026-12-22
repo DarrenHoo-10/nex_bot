@@ -22,6 +22,8 @@ struct CreateHubSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var mode: CreateHubMode
+    @State private var externalLaunch: ExternalBotLaunchTarget?
+    @State private var connectedBotID: String?
     // Bot draft
     @State private var appearance: AgentAppearance = .plush(.blue)
     @State private var uploadedCustomID: String?
@@ -74,6 +76,7 @@ struct CreateHubSheet: View {
         switch appearance {
         case .plush(let avatar): return avatar.name
         case .custom: return "自定义头像"
+        case .external: return "官方头像"
         }
     }
 
@@ -108,6 +111,42 @@ struct CreateHubSheet: View {
                 switch mode {
                 case .menu:
                     entryBody
+                    HStack(spacing: 12) {
+                        Button {
+                            externalLaunch = ExternalBotLaunchTarget(platform: nil)
+                        } label: {
+                            Text("外部 Bot")
+                                .font(Theme.font(14.5, weight: .semibold))
+                                .foregroundStyle(Theme.foreground)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                externalLaunch = ExternalBotLaunchTarget(platform: "grok")
+                            } label: {
+                                AgentAvatar(appearance: .external("grok"), size: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("接入 Grok Bot")
+
+                            Button {
+                                externalLaunch = ExternalBotLaunchTarget(platform: "muse")
+                            } label: {
+                                AgentAvatar(appearance: .external("muse"), size: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("接入 Muse")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
                 case .bot:
                     botBody
                     footer(submitTitle: saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
@@ -121,11 +160,18 @@ struct CreateHubSheet: View {
                 }
             }
         }
+        .sheet(item: $externalLaunch, onDismiss: {
+            guard let id = connectedBotID else { return }
+            onBotCreated(id)
+            dismiss()
+        }) { target in
+            ExternalBotSheet(workspace: workspace, initialPlatform: target.platform) { connectedBotID = $0 }
+        }
         .environment(workspace)
         .interactiveDismissDisabled(busy)
         #if os(macOS)
         .frame(width: mode == .menu ? 424 : 444)
-        .frame(minHeight: mode == .menu ? 250 : 480, maxHeight: 640)
+        .frame(minHeight: mode == .menu ? 318 : 480, maxHeight: 640)
         #else
         .presentationDetents(initialMode == .menu ? [.medium, .large] : [.large], selection: $detent)
         .presentationDragIndicator(.hidden)
@@ -331,7 +377,7 @@ struct CreateHubSheet: View {
                                     onKey: true
                                 )
                                 .id(jumpTick)
-                            case .custom:
+                            case .external, .custom:
                                 AgentAvatar(appearance: appearance, size: 88)
                             }
                         }
@@ -816,4 +862,9 @@ struct GroupMemberRosterRow: View {
                 .strokeBorder(selected ? Theme.brand.opacity(0.42) : Theme.border, lineWidth: 1)
         )
     }
+}
+
+private struct ExternalBotLaunchTarget: Identifiable {
+    let id = UUID()
+    let platform: String?
 }

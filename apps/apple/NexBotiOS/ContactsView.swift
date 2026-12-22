@@ -531,6 +531,13 @@ struct ContactsView: View {
                 ContactRow(bot: bot, workspace: workspace)
             }
             .iosTonePress(.row)
+            .overlay(alignment: .leading) {
+                if bot.isExternalBot {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { nav.openDevices() }) {
+                        Color.clear.frame(width: 56, height: 56).contentShape(Rectangle())
+                    }
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if bot.row.int("memory_epoch") != nil { AssistantActionsMenu(workspace: workspace, bot: bot).padding(.trailing, 6) }
             }

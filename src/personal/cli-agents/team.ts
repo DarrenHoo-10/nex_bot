@@ -2,8 +2,15 @@
 // extraction and lead/worker lookup indexes. Re-exports shared wire types/parsers
 // from `shared/cli-team` so Core and Web UI stay strictly in sync.
 import {
+  CLI_ERROR_TEXT,
+  CLI_OUTDATED_TEXT,
+  cliPermissionModes,
+  hasCliFeature,
+  isCliDeviceId,
   isCliEngine,
   isCliKey,
+  parseCliKey,
+  type CliDeviceView,
   type CliEngine,
   type CliSessionKey,
   type CliSessionView,
@@ -87,6 +94,94 @@ export {
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+
+/** Resolves a collaborator's real target device ID.
+ * Prefers `worker.sessionKey` for legacy-Core compatibility, falling back to explicit `worker.deviceId`
+ * (e.g. launch failures that never received a session key). */
+export function workerDeviceId(worker: Pick<CliTeamWorkerView, "sessionKey" | "deviceId">): string | undefined {
+  const fromKey = parseCliKey(worker.sessionKey)?.deviceId;
+  if (fromKey) return fromKey;
+  if (typeof worker.deviceId === "string") {
+    const trimmed = worker.deviceId.trim();
+    if (isCliDeviceId(trimmed)) return trimmed;
+  }
+  return undefined;
+}
+
+/** Short device label for a collaborator running on a different device from its lead, or undefined for same-device / legacy unknown. */
+export function remoteWorkerDeviceLabel(
+  worker: Pick<CliTeamWorkerView, "sessionKey" | "deviceId">,
+  leadKey: CliSessionKey,
+  deviceById: ReadonlyMap<string, Pick<CliDeviceView, "id" | "name">>,
+  fallbackLeadDeviceId?: string,
+): string | undefined {
+  const targetId = workerDeviceId(worker);
+  const leadId = parseCliKey(leadKey)?.deviceId ?? fallbackLeadDeviceId;
+  if (!targetId || !leadId || targetId === leadId) return undefined;
+  const name = deviceById.get(targetId)?.name?.trim();
+  return name || targetId;
+}
+
+export interface WorkerRetryTarget {
+  deviceId?: string;
+  device?: CliDeviceView;
+  blocker?: string;
+}
+
+export interface WorkerRetryOptions extends WorkerRetryTarget {
+  engines: CliEngine[];
+}
+
+/** Resolves the real target device for switching engine/model on retry.
+ * Never guesses the lead device or a lone visible device when neither `sessionKey` nor `deviceId` is present. */
+export function resolveWorkerRetryTarget(
+  worker: Pick<CliTeamWorkerView, "sessionKey" | "deviceId">,
+  deviceById: ReadonlyMap<string, CliDeviceView>,
+): WorkerRetryTarget {
+  const targetId = workerDeviceId(worker);
+  if (!targetId) return { blocker: "目标电脑未知" };
+  const target = deviceById.get(targetId);
+  if (!target || !target.online) return { deviceId: targetId, device: target, blocker: "电脑离线" };
+  if (!target.cliAgents) return { deviceId: targetId, device: target, blocker: "未开启 Agent 会话" };
+  if (!hasCliFeature(target.cliAgents, "team") || !hasCliFeature(target.cliAgents, "permissions")) {
+    return { deviceId: targetId, device: target, blocker: CLI_OUTDATED_TEXT };
+  }
+  return { deviceId: targetId, device: target };
+}
+
+/** Resolves live eligible retry engines for a failed worker against its real target device capabilities
+ * (matching Core's `device-target.ts`: team, permissions, full dispatch mode, and terminal.ready for Claude/Codex). */
+export function resolveWorkerRetryOptions(
+  worker: Pick<CliTeamWorkerView, "sessionKey" | "deviceId" | "engine">,
+  deviceById: ReadonlyMap<string, CliDeviceView>,
+  enabledEngines: readonly CliEngine[],
+): WorkerRetryOptions {
+  const target = resolveWorkerRetryTarget(worker, deviceById);
+  if (target.blocker || !target.device?.cliAgents) {
+    return { ...target, engines: [] };
+  }
+  const cap = target.device.cliAgents;
+  const features = cap.features ?? [];
+  const candidates = SUPPORTED_TEAM_ENGINES.filter((engine) =>
+    cap.engines.includes(engine)
+    && enabledEngines.includes(engine)
+    && cliPermissionModes(engine, features).includes("full"),
+  );
+  const engines = candidates.filter((engine) =>
+    (engine !== "claude" && engine !== "codex") || cap.terminal.ready,
+  );
+  if (!engines.length) {
+    return {
+      ...target,
+      engines: [],
+      blocker: candidates.length > 0 && !cap.terminal.ready ? CLI_ERROR_TEXT.hc_unavailable : "没有可用的协作引擎",
+    };
+  }
+  engines.sort((a, b) => Number(a === worker.engine) - Number(b === worker.engine));
+  return { ...target, engines };
 }
 
 // ---------------------------------------------------------------------------

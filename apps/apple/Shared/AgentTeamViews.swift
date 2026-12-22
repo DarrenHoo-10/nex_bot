@@ -20,6 +20,7 @@ struct AgentTeamPanel: View {
     let onAnswer: (CliSessionKey, String, CliDecision) async throws -> Void
     var onPeekSession: ((CliSessionKey) -> Void)? = nil
     var onOpenSideSession: ((CliSessionKey) -> Void)? = nil
+    var deviceName: ((String) -> String?)? = nil
     /// When rendered as a top-right floating card (matching Android/Web `.na-workspace-layer`), hug content height until constrained.
     var embedded = false
     // Callers may pass actions; otherwise the Agent area injects them (AgentPinnedSessions.swift).
@@ -138,7 +139,7 @@ struct AgentTeamPanel: View {
 
         VStack(spacing: 6) {
             ForEach(activeWorkers) { worker in
-                workerRow(worker, runId: run.id, allowStop: true)
+                workerRow(worker, run: run, allowStop: true)
                 if let request = worker.pendingRequest, let key = worker.sessionKey {
                     pendingRow(request, key: key)
                 }
@@ -234,7 +235,7 @@ struct AgentTeamPanel: View {
                         }
                         VStack(spacing: 5) {
                             ForEach(entry.workers) { worker in
-                                workerRow(worker, runId: run.id, allowStop: false)
+                                workerRow(worker, run: run, allowStop: false)
                             }
                         }
                     }
@@ -267,12 +268,14 @@ struct AgentTeamPanel: View {
         .buttonStyle(.bordered).controlSize(.small).disabled(busyKey != nil)
     }
 
-    private func workerRow(_ worker: CliTeamWorkerView, runId: String, allowStop: Bool) -> some View {
+    private func workerRow(_ worker: CliTeamWorkerView, run: CliTeamRunView, allowStop: Bool) -> some View {
+        let runId = run.id
         let tone = workerTone(worker.status)
         let active = worker.sessionKey == selectedKey
         let canStop = allowStop && worker.status.isLive
         let stopping = busyKey == "stop:\(runId):\(worker.name)"
         let permLabel = CliPermissions.label(engine: worker.engine, mode: worker.permissions)
+        let remoteDevice = run.remoteDeviceName(for: worker, deviceName: { deviceName?($0) })
         let ctxPct: String? = worker.context.flatMap { c in
             guard let w = c.window, w > 0 else { return nil }
             return "\(min(100, Int((Double(c.used) / Double(w) * 100).rounded())))%"
@@ -297,6 +300,10 @@ struct AgentTeamPanel: View {
                             Text(permLabel).foregroundStyle(worker.permissions == .readonly ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                             Text("·")
                             Text(worker.name).font(.system(size: 11, design: .monospaced))
+                            if let remoteDevice {
+                                Text("·")
+                                Text(remoteDevice).lineLimit(1)
+                            }
                             if let findings = worker.findingsCount, findings > 0 {
                                 Text("·")
                                 Text("\(findings) 个问题").foregroundStyle(Theme.approval)
@@ -587,7 +594,8 @@ struct AgentTeamSwitcher: View {
     private func row(_ peer: Peer) -> some View {
         let worker = peer.worker
         let selected = peer.key == selectedKey
-        let info = [worker.name, worker.role].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let remoteDevice = run.remoteDeviceName(for: worker, deviceName: { model.device($0)?.name })
+        let info = [worker.name, worker.role, remoteDevice].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                                           : AnyLayout(HStackLayout(spacing: 8))
         return Button {

@@ -119,11 +119,15 @@ struct Composer: View {
                     textInput.padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
                     HStack(spacing: 6) {
                         plusButton
-                        Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
-                            .buttonStyle(TonePressStyle(.button)).disabled(controlsDisabled)
-                            .popover(isPresented: modelMenuOpen, arrowEdge: .bottom) { modelMenu }
+                        if bot?.isExternalBot != true {
+                            Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
+                                .buttonStyle(TonePressStyle(.button)).disabled(controlsDisabled)
+                                .popover(isPresented: modelMenuOpen, arrowEdge: .bottom) { modelMenu }
+                        }
                         Spacer(minLength: 8)
-                        ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                        if bot?.isExternalBot != true {
+                            ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                        }
                         DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                         disabled: workspace.connection != .connected || conversation.isSending,
                                         onSend: send) { menuError = $0 }
@@ -234,7 +238,7 @@ struct Composer: View {
     private func close() { ui.composerMenu = nil; focused = true }
 
     private var addMenu: some View {
-        ComposerMenu(label: "添加与指令", entries: [
+        let entries: [ComposerMenuEntry] = [
             .heading("添加"),
             .row(.init(id: "file", icon: "paperclip", title: "文件", key: "file", enabled: !conversation.isUploadingAttachments, action: { close(); chooseFiles() })),
             .row(.init(id: "skills", icon: "book", title: "技能", key: "skill", action: { close(); showSkills = true })),
@@ -246,7 +250,9 @@ struct Composer: View {
                        enabled: !conversation.messages.isEmpty, action: { close(); startNewTopic() })),
             .row(.init(id: "export", icon: "arrow.down.to.line", title: "导出对话", key: "export", value: "Markdown",
                        enabled: !conversation.messages.isEmpty, action: { close(); exportConversation() })),
-        ], initialID: "file", width: 340, close: close)
+        ]
+        return ComposerMenu(label: "添加与指令", entries: bot?.isExternalBot == true ? entries.filter { $0.id == "file" || $0.id == "export" } : entries,
+                            initialID: "file", width: 340, close: close)
     }
 
     private var permissionMenu: some View {

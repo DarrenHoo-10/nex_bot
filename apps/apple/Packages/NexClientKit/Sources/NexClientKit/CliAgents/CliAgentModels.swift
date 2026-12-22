@@ -230,17 +230,19 @@ public struct CliDevice: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var name: String
     public var online: Bool
+    public var wakeable: Bool
     public var cliAgents: CliCapability?
     public var accounts: [CliAccountView]?
-    public init(id: String, name: String, online: Bool, cliAgents: CliCapability? = nil, accounts: [CliAccountView]? = nil) {
-        self.id = id; self.name = name; self.online = online; self.cliAgents = cliAgents; self.accounts = accounts
+    public init(id: String, name: String, online: Bool, wakeable: Bool = false, cliAgents: CliCapability? = nil, accounts: [CliAccountView]? = nil) {
+        self.id = id; self.name = name; self.online = online; self.wakeable = wakeable; self.cliAgents = cliAgents; self.accounts = accounts
     }
-    enum CodingKeys: String, CodingKey { case id, name, online, cliAgents, accounts }
+    enum CodingKeys: String, CodingKey { case id, name, online, wakeable, cliAgents, accounts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         online = try c.decode(Bool.self, forKey: .online)
+        wakeable = (try? c.decodeIfPresent(Bool.self, forKey: .wakeable)) ?? false
         cliAgents = try? c.decodeIfPresent(CliCapability.self, forKey: .cliAgents)
         accounts = (try? c.decodeIfPresent(LossyList<CliAccountView>.self, forKey: .accounts))?.values
     }
@@ -952,7 +954,8 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
             body = body.replacingOccurrences(of: #"https?://[^/\s()\"'<>]+(/api/cli-agents/images/[0-9a-fA-F-]{36})\?ticket=[0-9]+\.[0-9a-f]{64}"#,
                                              with: "$1", options: .regularExpression)
         }
-        return body.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        // For comparison only: a terminal can wrap the message or drop a line break.
+        return body.split(whereSeparator: \.isWhitespace).joined()
     }
 }
 public struct CliSessionQueue: Decodable, Equatable, Sendable {

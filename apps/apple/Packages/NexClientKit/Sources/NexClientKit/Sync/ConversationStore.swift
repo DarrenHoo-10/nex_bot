@@ -50,6 +50,8 @@ public final class ConversationStore {
     /// Structured delivery status for the latest send (distinguishing notSent, uncertain, and acceptedSyncFailed).
     public private(set) var sendStatus: ConversationSendStatus?
     public private(set) var isSending = false
+    /// True while waiting for an external bot (e.g. Grok Bot / Muse) to reply after a recent user message.
+    public private(set) var isWaitingExternalReply = false
     /// Workspace serial when Core accepted the latest send. The typing row stays until a later snapshot is published.
     @ObservationIgnored var sendAcceptedSerial: Int?
     /// Changes at send initiation, even when a fast request finishes in the same UI update.
@@ -97,6 +99,10 @@ public final class ConversationStore {
     @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
     @ObservationIgnored private var lastDeltaFlushAt: Date = .distantPast
     @ObservationIgnored private var uploads: [String: Task<ChatAttachment, Error>] = [:]
+    @ObservationIgnored private var lastExternalSend: (sourceKey: String, sentAt: Date)?
+    @ObservationIgnored private var externalWaitTask: Task<Void, Never>?
+    @ObservationIgnored private var externalWaitDeadline: Date?
+    private static let externalReplyWaitSeconds: TimeInterval = 180
 
     init(botID: String, workspace: WorkspaceStore) { self.botID = botID; self.workspace = workspace }
 
@@ -196,6 +202,7 @@ public final class ConversationStore {
         messages = history
         isLoaded = true
         if let hasOlder { self.hasOlder = hasOlder }
+        syncExternalReplyWait()
     }
 
     func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil, preserveExistingIfEmpty: Bool = false) {
@@ -252,6 +259,7 @@ public final class ConversationStore {
             sendError = nil
         }
         if !preservedHistory, let hasOlder, self.hasOlder != hasOlder { self.hasOlder = hasOlder }
+        syncExternalReplyWait()
     }
 
     private func remainingReplies(_ streaming: [StreamingText], history: [AgentMessage]) -> [StreamingText] {
@@ -325,15 +333,70 @@ public final class ConversationStore {
         if streaming != next { streaming = next }
     }
 
+    func syncExternalReplyWait() {
+        guard let bot = workspace.bot(botID),
+              bot.isExternalBot,
+              bot.externalWakeStatus != "failed",
+              bot.externalWakeStatus != "disabled",
+              workspace.connection == .connected,
+              focusedMessageID == nil,
+              !hasStreamingReplies else {
+            clearExternalReplyWait()
+            return
+        }
+        let now = Date()
+        let deadline: Date?
+        if let latestOptimistic = optimisticMessages.last {
+            deadline = latestOptimistic.createdAt.addingTimeInterval(Self.externalReplyWaitSeconds)
+        } else if let lastTurn = messages.last(where: { $0.role == "user" || $0.role == "assistant" || $0.kind == "error" }),
+                  lastTurn.role == "user" {
+            if let sent = lastExternalSend, sent.sourceKey == lastTurn.sourceKey {
+                deadline = sent.sentAt.addingTimeInterval(Self.externalReplyWaitSeconds)
+            } else if let createdAt = lastTurn.createdAt {
+                deadline = createdAt.addingTimeInterval(Self.externalReplyWaitSeconds)
+            } else {
+                deadline = nil
+            }
+        } else {
+            deadline = nil
+        }
+        guard let deadline, deadline > now else {
+            clearExternalReplyWait()
+            return
+        }
+        if !isWaitingExternalReply { isWaitingExternalReply = true }
+        if externalWaitDeadline != deadline || externalWaitTask == nil {
+            externalWaitTask?.cancel()
+            externalWaitDeadline = deadline
+            let remaining = deadline.timeIntervalSince(now)
+            externalWaitTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(remaining + 0.05))
+                guard !Task.isCancelled else { return }
+                self?.externalWaitTask = nil
+                self?.externalWaitDeadline = nil
+                self?.syncExternalReplyWait()
+            }
+        }
+    }
+
+    private func clearExternalReplyWait() {
+        externalWaitTask?.cancel()
+        externalWaitTask = nil
+        externalWaitDeadline = nil
+        if isWaitingExternalReply { isWaitingExternalReply = false }
+    }
+
     func finishSending() {
         isSending = false
         sendAcceptedSerial = nil
+        syncExternalReplyWait()
     }
 
     func reset(keepAcceptedOptimistic: Bool = false) {
         generation += 1
         deltaFlushTask?.cancel()
         deltaFlushTask = nil
+        clearExternalReplyWait()
         pendingDeltas.removeAll()
         deltaLengths.removeAll()
         lastDeltaFlushAt = .distantPast
@@ -476,9 +539,13 @@ public final class ConversationStore {
         }
         do {
             try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids, ask: ask)
+            if workspace.bot(botID)?.isExternalBot == true {
+                lastExternalSend = (sourceKey: "agent-input:\(botID):\(clientID)", sentAt: Date())
+            }
             if let index = optimisticMessages.firstIndex(where: { $0.id == clientID }) {
                 optimisticMessages[index].accepted = true
             }
+            syncExternalReplyWait()
             pending = nil
             attachments.removeAll { $0.attachment.map { ids.contains($0.id) } ?? false }
             if ask == nil && override == nil && draft == submittedDraft { draft = "" }

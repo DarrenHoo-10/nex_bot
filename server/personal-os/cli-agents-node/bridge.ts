@@ -13,7 +13,7 @@ import { writeFileAtomicIfChanged } from "../../atomic.ts";
 import { downloadCliFile, downloadCliMedia } from "./attachment-download.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -37,12 +37,8 @@ import {
   clampTermSize,
   cliModelEfforts,
   cliRef,
-  isAbsoluteCwd,
   isCliAccountEngine,
   isCliEngine,
-  isCliOpenCommand,
-  isNativeOpenSource,
-  type CliOpenCommand,
   parseCliOpResult,
   parseCliRef,
   parseCoreCliMessage,
@@ -86,7 +82,7 @@ import { AgyError, AgyRuntime, type AgyAccountTarget } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
-import { codexTurnClosed, lastCodexTurnAborted } from "./codex.ts";
+import { codexTurnClosed, codexTurnStartedSince, lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { codexComposerContainsDraft, inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
 import { applyClaudeSetting, legacyClaudeSettings, readyForClaudeInput } from "./claude-settings.ts";
@@ -107,7 +103,7 @@ import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, t
 import { ScreenPromptError, ScreenPrompts, parsePromptScreen, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
 import { stopHerdrCoreIfIdle, type IdleStopOutcome } from "./hc-sweep.ts";
-import { isPidAlive } from "./liveness.ts";
+import { codexWriterPid, isPidAlive } from "./liveness.ts";
 import {
   currentOsUser,
   deriveScopeKey,
@@ -123,7 +119,14 @@ import {
 import { cleanTempAttachments, pruneWorktrees } from "./housekeeping.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { codexConfigMcpServerNames } from "../../drivers/codex-mcp-names.ts";
-import { publishNativeOpen } from "./native-open.ts";
+import { hasManagedNativeMcp, NATIVE_MCP_SERVER, publishNativeNex } from "./native-nex.ts";
+import {
+  ProcessTableCache,
+  resolveNativeCaller,
+  type ManagedProcessInfo,
+  type NativeCallerEvidence,
+  type ProcessTableReader,
+} from "./native-identity.ts";
 import {
   claudeMcpConfigJson,
   codexMcpArgs,
@@ -136,7 +139,7 @@ import {
   type TeamGuardPaths,
 } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
-import { clipUnits } from "./items.ts";
+import { clipUnits, type LocalSession } from "./items.ts";
 import { TurnLedger } from "./turn-ledger.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
 import {
@@ -269,8 +272,8 @@ export interface CliAgentBridgeOptions {
   coalesceMs?: number;
   /** nex_bot's Claude plugin (permission prompts, questions, turn ends). Default: locateHookPlugin(); null turns hooks off. */
   pluginDir?: string | null;
-  /** Only login-backed executors publish a launcher to the local user's harnesses. */
-  nativeOpen?: boolean;
+  /** Only login-backed executors publish the local `nex` launcher and ZCode PATH entry. */
+  nativeNex?: boolean;
   /** The Node runtime the hooks run with. Default: this process (the Electron executor runs it as Node). */
   hookNode?: string;
   /** How long a Claude session must stay idle before the status fallback reports a turn end. Default 3 s. */
@@ -324,6 +327,8 @@ export interface CliAgentBridgeOptions {
   fetch?: typeof fetch;
   /** Test seam: construct a custom HookServer instance (e.g. to pause `start()` across scope changes, S2.33). */
   createHookServer?: (options: HookServerOptions) => HookServer;
+  /** Test seam: process table snapshot reader for local native caller identity verification. */
+  nativeProcessTable?: ProcessTableReader;
 }
 
 export interface StopAllOwnedResult {
@@ -394,6 +399,8 @@ interface TerminalInfo {
   firstCodexInput?: { confirmed: boolean };
   /** Covers a follow-up arriving before Codex flushes its turn_aborted rollout event. */
   codexStoppedAt?: number;
+  /** The last message Codex took into its own queue, and how long the rollout was before that. */
+  codexQueued?: { at: number; offset: number };
   /** herdr-core has listed it at least once, so a later absence means it ended */
   seen: boolean;
   /** The collaboration run a worker terminal was launched for (kept in its label across client restarts). */
@@ -412,6 +419,7 @@ interface TerminalInfo {
   provenOwned?: boolean;
   provisionalRef?: string | null;
   pid?: number | null;
+  processCreateTime?: string | null;
   hcGeneration?: number;
 }
 
@@ -474,7 +482,7 @@ function isNexBotManagedSession(row: Pick<CliSessionWire, "liveIn" | "sendVia">)
 const HC_LABELS = { nexbot: "1" } as const;
 const FIRST_CODEX_INPUT = "nexbot.codex-first-input";
 const TEAM_RUN_LABEL = "nexbot.team-run";
-const READ_ONLY_TEAM_COMMANDS = new Set(["guide", "agents", "models", "status", "inbox", "read", "task"]);
+const READ_ONLY_TEAM_COMMANDS = new Set(["guide", "devices", "agents", "models", "status", "inbox", "read", "task", "pull"]);
 /** The model relay port a terminal's CLI was launched with ("off": none). It lives on the terminal, so a
  * restarted client knows which running sessions it still serves. */
 const RELAY_LABEL = "nexbot.relay";
@@ -632,6 +640,8 @@ export class CliAgentBridge {
   private pluginDir: string | null | undefined;
   private teamConfig: CliTeamDeviceConfig = { ...DEFAULT_TEAM_DEVICE_CONFIG };
   private readonly activeLeadRefs = new Set<CliSessionRef>();
+  /** True once the current link received an authoritative `cli.team.config.activeLeadRefs` list from Core. */
+  private activeLeadRefsKnown = false;
   private readonly activeWorkerRefs = new Set<CliSessionRef>();
   private readonly workerTeamRunByRef = new Map<CliSessionRef, string>();
   /** Runs Core still holds open on this device; null until a Core that reports them says so. */
@@ -647,7 +657,8 @@ export class CliAgentBridge {
   private teamBin: TeamBinPaths | null = null;
   private teamGuard: TeamGuardPaths | null = null;
   private readonly workerRefs = new Set<CliSessionRef>();
-  private revokeNativeOpen?: () => void;
+  private revokeNativeNex?: () => void;
+  private readonly processTableCache: ProcessTableCache;
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout; requestId?: string }>();
   private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingTodoCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
@@ -680,6 +691,10 @@ export class CliAgentBridge {
 
   constructor(private readonly options: CliAgentBridgeOptions) {
     this.platform = options.platform ?? process.platform;
+    this.processTableCache = new ProcessTableCache({
+      platform: this.platform,
+      ...(options.nativeProcessTable ? { reader: options.nativeProcessTable } : {}),
+    });
     this.scope = {
       osUser: options.osUser ?? currentOsUser(options.env),
       profileDir: options.dir,
@@ -808,7 +823,7 @@ export class CliAgentBridge {
       host: options.zcodeHost,
       resolveCli: (engine) => this.findCli(engine),
       resolveLaunch: options.zcodeLaunch,
-      nexBin: options.nativeOpen ? () => this.ensureTeamBinPaths().binDir : undefined,
+      nexBin: options.nativeNex ? () => this.ensureTeamBinPaths().binDir : undefined,
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => { this.sendJson(message); },
@@ -919,6 +934,7 @@ export class CliAgentBridge {
       ...(this.codexDesktopQueue ? { codexDesktopQueue: this.codexDesktopQueue } : {}),
       ...options.discovery,
       extraSources: [this.zcode, ...(options.discovery?.extraSources ?? [])],
+      activeLeadRefs: () => this.activeLeadRefs,
       nexbotTerminals: () => this.nexbotTerminals(),
       terminalEffort: address => this.terminals.get(address)?.effort,
       resolveAccountId: (row) => {
@@ -1429,6 +1445,11 @@ export class CliAgentBridge {
     this.hcGeneration += 1;
     this.scope = nextScope;
     this.teamConfig = { ...DEFAULT_TEAM_DEVICE_CONFIG };
+    this.activeLeadRefsKnown = false;
+    this.revokeNativeNex?.();
+    this.revokeNativeNex = undefined;
+    this.hooks?.revokeNativeToken();
+    this.processTableCache.clear();
     // Only un-pause the newly entered scope; NEVER clear an active stop gate on another scope (P1.03).
     this.stoppingScopes.delete(nextDerived.scopeKey);
     this.herdrCoresSwept = false;
@@ -1798,10 +1819,22 @@ export class CliAgentBridge {
     }));
   }
 
+  private resetCrossDeviceCapability(): void {
+    this.activeLeadRefsKnown = false;
+    if (this.teamConfig.crossDevice !== undefined) {
+      const { crossDevice: _drop, ...rest } = this.teamConfig;
+      this.teamConfig = rest;
+    }
+  }
+
   /** Core accepted the device: report every session and start watching terminals. */
   link(link: BridgeLink, options?: { syncRoundId?: string | null }): void {
     if (this.detached) return;
     if (this.link_ && this.link_ !== link) this.cancelTerminalGuards();
+    this.resetCrossDeviceCapability();
+    this.hooks?.revokeNativeToken();
+    this.revokeNativeNex?.();
+    this.revokeNativeNex = undefined;
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = link;
@@ -1838,20 +1871,26 @@ export class CliAgentBridge {
     void this.ensureHooks().then((hooks) => {
       if (!hooks || this.detached || this.link_ !== link) return;
       hooks.relink();
-      if (!this.options.nativeOpen) return;
+      if (!this.options.nativeNex) return;
+      const token = hooks.issueNativeToken();
       try {
-        this.revokeNativeOpen?.();
-        this.revokeNativeOpen = publishNativeOpen({
+        this.revokeNativeNex?.();
+        this.revokeNativeNex = publishNativeNex({
           home: this.options.homedir ?? os.homedir(),
           binDir: this.ensureTeamBinPaths().binDir,
           node: this.options.hookNode ?? process.execPath,
           platform: this.platform,
           pipe: hooks.pipe,
           httpUrl: hooks.httpUrl,
-          token: hooks.issueOpenToken(),
+          token,
+          ...(this.options.claudeDirs ? { claudeDirs: this.options.claudeDirs } : {}),
+          ...(this.options.codexHomes ? { codexHomes: this.options.codexHomes } : {}),
+          ...(this.options.env ? { env: this.options.env } : {}),
+          ...(this.options.zcodeHomes ? { zcodeHomes: this.options.zcodeHomes } : {}),
         });
       } catch (error) {
-        this.log("warn", `native nex open unavailable: ${String(error)}`);
+        hooks.revokeNativeToken();
+        this.log("warn", `native nex launcher unavailable: ${String(error)}`);
       }
     });
     this.screens.relink();
@@ -1876,11 +1915,12 @@ export class CliAgentBridge {
   /** The socket dropped. Streams and watches die with it (Core re-opens what it needs); scanning and herdr-core carry on. */
   unlink(): void {
     this.installingHarness?.abort();
+    this.resetCrossDeviceCapability();
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = null;
-    this.revokeNativeOpen?.();
-    this.revokeNativeOpen = undefined;
+    this.revokeNativeNex?.();
+    this.revokeNativeNex = undefined;
     this.linkSyncRoundId = null;
     this.inFlightGoneFlush = null;
     this.syncedForRound = false;
@@ -1896,7 +1936,7 @@ export class CliAgentBridge {
     this.streams.closeAll("link_lost");
     this.closeWatches();
     this.hooks?.linkLost();
-    this.failPendingTeamCalls("设备与 Core 断开连接，请运行 `nex status` 确认状态");
+    this.failPendingTeamCalls("设备与 Core 断开连接，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态");
     this.failPendingSecretCalls("设备与 Core 断开连接");
     this.failPendingTodoCalls("设备与 Core 断开连接");
     this.failPendingMemoryCalls("设备与 Core 断开连接");
@@ -1976,9 +2016,11 @@ export class CliAgentBridge {
     this.detached = true;
     this.detachAbort.abort();
     this.installingHarness?.abort();
+    this.resetCrossDeviceCapability();
+    this.processTableCache.clear();
     this.link_ = null;
-    this.revokeNativeOpen?.();
-    this.revokeNativeOpen = undefined;
+    this.revokeNativeNex?.();
+    this.revokeNativeNex = undefined;
     this.cancelTerminalGuards();
     this.streams.closeAll("detached");
     this.closeWatches();
@@ -2014,7 +2056,7 @@ export class CliAgentBridge {
     this.hooksStarting = null;
     this.hooksStartingEpoch = -1;
     this.inFlightGoneFlush = null;
-    this.failPendingTeamCalls("本机控制已停止");
+    this.failPendingTeamCalls("本机控制已停止，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态");
     this.failPendingSecretCalls("本机控制已停止");
     this.failPendingTodoCalls("本机控制已停止");
     this.failPendingMemoryCalls("本机控制已停止");
@@ -2171,12 +2213,18 @@ export class CliAgentBridge {
       case "cli.term.close":
         this.streams.close(message.sid);
         return;
-      case "cli.team.config":
+      case "cli.team.config": {
         this.teamConfig = message.config;
         try { writeTeamGuardMode(this.options.dir, this.teamConfig.dispatchMode); } catch { /* best effort */ }
+        let leadsChanged = false;
         if (message.config.activeLeadRefs !== undefined) {
+          this.activeLeadRefsKnown = true;
+          const prev = new Set(this.activeLeadRefs);
           this.activeLeadRefs.clear();
           for (const ref of message.config.activeLeadRefs) this.activeLeadRefs.add(ref);
+          if (prev.size !== this.activeLeadRefs.size || [...this.activeLeadRefs].some((ref) => !prev.has(ref))) {
+            leadsChanged = true;
+          }
         }
         if (message.config.activeWorkerRefs !== undefined) {
           this.activeWorkerRefs.clear();
@@ -2188,7 +2236,11 @@ export class CliAgentBridge {
             if (!this.activeTeamRuns.has(runId)) this.workerTeamRunByRef.delete(workerRef);
           }
         }
+        if (leadsChanged && this.discoveryStarted) {
+          this.discovery.reapply();
+        }
         return;
+      }
       case "cli.team.result":
         this.onTeamResult(message);
         return;
@@ -2331,27 +2383,7 @@ export class CliAgentBridge {
     return false;
   }
 
-  private async nativeOpen(command: CliOpenCommand, args: Record<string, unknown>, requestId?: string): Promise<HookTeamResult> {
-    const link = this.link_;
-    if (!link || !this.options.nativeOpen || !isAbsoluteCwd(args.sourceCwd)) return { ok: false, error: "本机 NexAgent 不可用" };
-    const normalize = (cwd: string) => this.platform === "win32" ? normalizeFsKey(cwd, this.platform) : path.resolve(cwd);
-    const key = normalize(args.sourceCwd);
-    await this.discovery.refresh({ flush: true });
-    const sources = this.discovery.snapshot().filter(isNativeOpenSource);
-    let row = sources.find((s) => normalize(s.cwd) === key);
-    // A shell reports its physical cwd even when the harness recorded a symlink (e.g. /tmp on macOS).
-    if (!row && this.platform !== "win32") {
-      for (const source of sources) {
-        if (await realpath(source.cwd).catch(() => null) === key) { row = source; break; }
-      }
-    }
-    if (link !== this.link_ || this.detached) return { ok: false, error: "设备连接已变更" };
-    if (!row) return { ok: false, error: "未发现当前目录的活跃原生会话，请在原会话项目目录中运行命令" };
-    return this.callCoreTeam(null, command, { ...args, sourceCwd: row.cwd }, requestId);
-  }
-
   private hasActiveTeamOwnershipForDraining(ref: CliSessionRef, command: string): boolean {
-    if (command === "open") return false;
     if (this.activeLeadRefs.has(ref)) return true;
     // Only an already-active lead owning an active/paused run may dispatch `start` during draining.
     if (command === "start") return false;
@@ -2375,25 +2407,196 @@ export class CliAgentBridge {
     return false;
   }
 
+  private managedProcessInfos(): ManagedProcessInfo[] {
+    const out: ManagedProcessInfo[] = [];
+    const seen = new Set<number>();
+    const add = (pid: number | null | undefined, createTime?: string | null) => {
+      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1 || seen.has(pid)) return;
+      seen.add(pid);
+      out.push(createTime ? { pid, createTime } : { pid });
+    };
+    for (const info of this.terminals.values()) {
+      if (!info.pid) continue;
+      let createTime = info.processCreateTime ?? null;
+      if (!createTime && info.launchId && !this.store.isClosed) {
+        createTime = this.store.provenanceByLaunchId(info.launchId)?.processCreateTime ?? null;
+      }
+      add(info.pid, createTime);
+    }
+    for (const pid of this.agy.ownedPids()) {
+      const rt = this.runtimeLaunchByPid.get(`agy:${pid}`);
+      const createTime = rt && !this.store.isClosed
+        ? this.store.provenanceByLaunchId(rt.launchId)?.processCreateTime ?? null
+        : null;
+      add(pid, createTime);
+    }
+    for (const pid of this.zcode.ownedPids()) {
+      const rt = this.runtimeLaunchByPid.get(`zcode:${pid}`);
+      const createTime = rt && !this.store.isClosed
+        ? this.store.provenanceByLaunchId(rt.launchId)?.processCreateTime ?? null
+        : null;
+      add(pid, createTime);
+    }
+    return out;
+  }
+
+  private nativeSessionMembership(): { managedTerminalRefs: Set<CliSessionRef>; workerTerminalRefs: Set<CliSessionRef> } {
+    const managedTerminalRefs = new Set<CliSessionRef>();
+    const workerTerminalRefs = new Set<CliSessionRef>();
+    for (const info of this.terminals.values()) {
+      if (info.nativeId) {
+        try {
+          const ref = cliRef(info.engine, info.nativeId);
+          managedTerminalRefs.add(ref);
+          if (info.provenOwned && info.teamRun) workerTerminalRefs.add(ref);
+        } catch {
+          // ignore invalid native id
+        }
+      }
+      if (info.provisionalRef) {
+        managedTerminalRefs.add(info.provisionalRef as CliSessionRef);
+      }
+    }
+    return { managedTerminalRefs, workerTerminalRefs };
+  }
+
+  private async handleNativeTeamCall(
+    command: string,
+    args: Record<string, unknown>,
+    caller: NativeCallerEvidence,
+    context: { requestId?: string; isTokenValid: () => boolean },
+  ): Promise<HookTeamResult> {
+    const { requestId, isTokenValid } = context;
+    const startLink = this.link_;
+    const startScopeEpoch = this.scopeEpoch;
+    const isStillValid = (): boolean =>
+      !this.detached &&
+      startLink !== null &&
+      this.link_ === startLink &&
+      this.scopeEpoch === startScopeEpoch &&
+      isTokenValid();
+
+    if (!this.options.nativeNex) {
+      return { ok: false, error: "当前设备未启用原生协作入口", ...(requestId ? { requestId } : {}) };
+    }
+    if (!isStillValid()) {
+      return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
+    }
+    if (this.teamConfig.crossDevice !== true) {
+      return {
+        ok: false,
+        error: "Core 尚未启用统一协作能力或版本过旧，暂不支持原生会话协作，请先升级 Core。",
+        ...(requestId ? { requestId } : {}),
+      };
+    }
+
+    // Cheap no-active-run short-circuit for UserPromptSubmit pull/pull-ack:
+    // avoids full OS process-table scans, AGY/discovery refreshes, and Core RPCs on everyday sessions
+    // once the current link has received `activeLeadRefs`. Never used to relax auth when a lead IS active.
+    if ((command === "pull" || command === "pull-ack") && this.activeLeadRefsKnown) {
+      const hasCodexHint = Boolean(caller.hints?.codexThreadId);
+      const hasClaudeHint = Boolean(caller.hints?.claudeSessionId);
+      if (hasCodexHint !== hasClaudeHint) {
+        const candidateRef =
+          caller.source === "codex-hook" && caller.hints?.codexThreadId
+            ? cliRef("codex", caller.hints.codexThreadId)
+            : caller.source === "claude-hook" && caller.hints?.claudeSessionId
+              ? cliRef("claude", caller.hints.claudeSessionId)
+              : null;
+        if (candidateRef && !this.activeLeadRefs.has(candidateRef)) {
+          return command === "pull"
+            ? { ok: true, text: "", data: { runId: "", ids: [] }, ...(requestId ? { requestId } : {}) }
+            : { ok: true, ...(requestId ? { requestId } : {}) };
+        }
+      }
+    }
+
+    let membership = this.nativeSessionMembership();
+    const isManagedSession = (ref: CliSessionRef, row: LocalSession): boolean =>
+      membership.managedTerminalRefs.has(ref) ||
+      row.liveIn === "nexbot" ||
+      (row.engine === "agy" && this.agy.hasManagedSession(row.nativeId)) ||
+      // External ZCode Desktop sessions also use `sendVia: "host"`, so distinguish managed
+      // ZCode runs strictly by `zcode.hasManagedSession(nativeId)`.
+      (row.engine === "zcode" && this.zcode.hasManagedSession(row.nativeId));
+    const isWorkerSession = (ref: CliSessionRef): boolean =>
+      this.workerRefs.has(ref) || this.activeWorkerRefs.has(ref) || membership.workerTerminalRefs.has(ref);
+
+    const needsAgyRefresh = caller.source === "cli" && !caller.hints?.codexThreadId && !caller.hints?.claudeSessionId;
+    const resolved = await resolveNativeCaller(caller, {
+      localRows: () => this.discovery.localRows(),
+      localRow: (ref) => this.discovery.localRow(ref),
+      refreshDiscovery: async () => {
+        if (needsAgyRefresh) await this.agy.refreshWritersNow().catch(() => {});
+        await this.discovery.refresh({ flush: true });
+        membership = this.nativeSessionMembership();
+      },
+      isStillValid,
+      isManagedSession,
+      isWorkerSession,
+      managedProcesses: () => this.managedProcessInfos(),
+      codexWriterPid: (home, threadId) => codexWriterPid(home, threadId),
+      processTableForPid: (pid) => this.processTableCache.forPid(pid),
+    });
+
+    if (!isStillValid()) {
+      return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
+    }
+    if (this.teamConfig.crossDevice !== true) {
+      return {
+        ok: false,
+        error: "Core 尚未启用统一协作能力或版本过旧，暂不支持原生会话协作，请先升级 Core。",
+        ...(requestId ? { requestId } : {}),
+      };
+    }
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error, ...(requestId ? { requestId } : {}) };
+    }
+
+    return this.callCoreTeam(resolved.ref, command, args, requestId, { native: true });
+  }
+
   private callCoreTeam(
-    ref: CliSessionRef | null,
+    ref: CliSessionRef,
     command: string,
     args: Record<string, unknown>,
     requestId?: string,
+    options?: { native?: boolean },
   ): Promise<HookTeamResult> {
-    const caller = ref !== null ? { ref, command } : isCliOpenCommand(command) ? { ref, command } : null;
-    if (!caller) {
-      return Promise.resolve({ ok: false, error: "原生会话仅支持 nex devices 和 nex open", ...(requestId ? { requestId } : {}) });
+    const native = options?.native === true;
+    if (native) {
+      if (this.teamConfig.crossDevice !== true) {
+        return Promise.resolve({
+          ok: false,
+          error: "Core 尚未启用统一协作能力或版本过旧，暂不支持原生会话协作，请先升级 Core。",
+          ...(requestId ? { requestId } : {}),
+        });
+      }
+      if ("ref" in args || "native" in args) {
+        return Promise.resolve({
+          ok: false,
+          error: "原生协作调用不允许通过参数传递会话身份",
+          ...(requestId ? { requestId } : {}),
+        });
+      }
     }
-    const isReadOnlyCommand =
-      READ_ONLY_TEAM_COMMANDS.has(command) ||
-      command === "devices" ||
-      (command === "open" && args.list === true);
+    if (
+      (command === "start" || command === "agents" || command === "models") &&
+      args.device !== undefined &&
+      this.teamConfig.crossDevice !== true
+    ) {
+      return Promise.resolve({
+        ok: false,
+        error: "Core 版本过旧，不支持跨设备 `--device`，请先升级 Core。",
+        ...(requestId ? { requestId } : {}),
+      });
+    }
+    const isReadOnlyCommand = READ_ONLY_TEAM_COMMANDS.has(command);
     if (this.options.canAcceptNewWork?.() === false) {
       if (this.options.canContinueActiveTurn?.() === true) {
         // S3.03 (draining): allow read-only queries and mutating writes ONLY from an active lead
-        // or active team run participant; reject idle leads, native open writes, & unrelated sessions with retryable error (R09).
-        if (!isReadOnlyCommand && (ref === null || !this.hasActiveTeamOwnershipForDraining(ref, command))) {
+        // or active team run participant; reject idle leads & unrelated sessions with retryable error (R09).
+        if (!isReadOnlyCommand && !this.hasActiveTeamOwnershipForDraining(ref, command)) {
           return Promise.resolve({
             ok: false,
             error: "设备正在更新排空，已拒绝非活跃会话的协作写入",
@@ -2435,8 +2638,10 @@ export class CliAgentBridge {
         type: "cli.team.call",
         callId,
         ...(requestId ? { requestId } : {}),
-        ...caller,
+        ref,
+        command,
         args,
+        ...(native ? { native: true } : {}),
       });
       if (!sent) {
         this.pendingTeamCalls.delete(callId);
@@ -2993,7 +3198,7 @@ export class CliAgentBridge {
           teamGuard: () => this.teamConfig.dispatchMode !== "off",
           isWorker: (ref) => this.isWorkerSession(ref),
           teamCall: (ref, command, args, requestId) => this.callCoreTeam(ref, command, args, requestId),
-          nativeOpen: (command, args, requestId) => this.nativeOpen(command, args, requestId),
+          nativeCall: (command, args, caller, context) => this.handleNativeTeamCall(command, args, caller, context),
           secretCall: (ref, command, args, requestId) => this.callCoreSecret(ref, command, args, requestId),
           todoCall: (ref, command, args, requestId) => this.callCoreTodo(ref, command, args, requestId),
           memoryCall: (ref, command, args, requestId) => this.callCoreMemory(ref, command, args, requestId),
@@ -4100,8 +4305,12 @@ export class CliAgentBridge {
         return this.exclusive((args as CliOpArgs["steer"]).ref, () => this.opSteer(args as CliOpArgs["steer"], Date.now() + budget));
       case "compact":
         return this.opCompact(message.args, Date.now() + Math.min(budget, message.deadlineMs) - 100);
-      case "interrupt":
-        return this.exclusive(message.args.ref, () => this.opInterrupt(message.args, Date.now() + budget), true);
+      case "interrupt": {
+        const key = this.scopeRefKey(message.args.ref);
+        // Stop cuts a send or a compact short: its text may start a turn the transcript does not show yet.
+        const cutsIn = this.busyRefs.has(key) || this.compactions.has(key);
+        return this.exclusive(message.args.ref, () => this.opInterrupt(message.args, Date.now() + budget, cutsIn), true);
+      }
       case "answer":
         return this.opAnswer(args as CliOpArgs["answer"], budget);
       case "dispatch_checks":
@@ -5712,16 +5921,30 @@ export class CliAgentBridge {
     return { ...env, ...harnessConfigEnv(engine, configDir, homedir, this.platform) };
   }
 
+  private resolvedCodexHome(planEnv: Record<string, string>, fallbackConfigDir?: string): string {
+    return (
+      planEnv.CODEX_HOME ||
+      fallbackConfigDir ||
+      this.launchEnvironment("codex", undefined).CODEX_HOME ||
+      path.join(this.options.homedir ?? os.homedir(), ".codex")
+    );
+  }
+
   /** Reads `[mcp_servers.<name>]` names already declared in the target Codex home's `config.toml`
    * so single-launch `-c mcp_servers.<name>.*` overrides never collide with user-configured servers. */
   private codexTakenMcpNames(planEnv: Record<string, string>, fallbackConfigDir?: string): Set<string> {
     const baseEnv = this.options.env ?? process.env;
-    const codexHome =
-      planEnv.CODEX_HOME ||
-      fallbackConfigDir ||
-      this.launchEnvironment("codex", undefined).CODEX_HOME ||
-      path.join(this.options.homedir ?? os.homedir(), ".codex");
+    const codexHome = this.resolvedCodexHome(planEnv, fallbackConfigDir);
     return codexConfigMcpServerNames({ ...baseEnv, ...planEnv, CODEX_HOME: codexHome });
+  }
+
+  /** Disables NexBot's global native MCP block on managed Codex launches ONLY when `config.toml`
+   * under the active `CODEX_HOME` is confirmed to contain our own managed block (never a user table). */
+  private codexDisableNativeMcpArgs(planEnv: Record<string, string>, fallbackConfigDir?: string): string[] {
+    const codexHome = this.resolvedCodexHome(planEnv, fallbackConfigDir);
+    return hasManagedNativeMcp(codexHome)
+      ? ["-c", `mcp_servers.${NATIVE_MCP_SERVER}.enabled=false`]
+      : [];
   }
 
   private async launchOptions(engine: CliEngine, args: CliLaunchOptions, configDir?: string, sessionModel?: string, fallback?: CliPermissionMode) {
@@ -5952,6 +6175,7 @@ export class CliAgentBridge {
       provenOwned: hasCompleteReceipt,
       provisionalRef: null,
       pid: terminal.pid ?? null,
+      processCreateTime: ownership?.processCreateTime ?? null,
       hcGeneration: ownership?.hcGeneration ?? this.hcGeneration,
       ...(permissions ? { permissions } : {}),
       ...(effort ? { effort } : {}),
@@ -6415,6 +6639,9 @@ export class CliAgentBridge {
     }
     // the fork reads the parent from the config home the parent lives in (when no account override resolved it)
     if (fork && !resolvedAccount) plan.env = { ...plan.env, ...this.launchEnvironment(args.engine, fork.row.configDir) };
+    if (args.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable))) {
+      plan.argv.push(...this.codexDisableNativeMcpArgs(plan.env, codexHome ?? (fork && !resolvedAccount ? fork.row.configDir : undefined)));
+    }
     let claudeSettingsWritten = false;
     let relayPort: number | undefined;
     if (nativeId) {
@@ -6659,17 +6886,20 @@ export class CliAgentBridge {
     if (parsed.engine === "claude") {
       await this.writeClaudeTeamArgs(plan, args.ref, teamEnv, isWorker);
     }
-    if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable)) && teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {
-      const { mcpScript } = this.ensureTeamBinPaths();
-      plan.argv.push(...codexMcpArgs({
-        node: this.options.hookNode ?? process.execPath,
-        mcpScript,
-        pipe: teamEnv.NEX_PIPE,
-        httpUrl: teamEnv.NEX_HTTP,
-        sessionToken: teamEnv.NEX_SESSION,
-        allowInAsk: this.teamConfig.allowNexInAsk,
-        takenServerNames: this.codexTakenMcpNames(plan.env, effectiveConfigDir),
-      }));
+    if (parsed.engine === "codex" && !(this.platform === "win32" && isCmdScript(executable))) {
+      plan.argv.push(...this.codexDisableNativeMcpArgs(plan.env, effectiveConfigDir));
+      if (teamEnv.NEX_PIPE && teamEnv.NEX_SESSION) {
+        const { mcpScript } = this.ensureTeamBinPaths();
+        plan.argv.push(...codexMcpArgs({
+          node: this.options.hookNode ?? process.execPath,
+          mcpScript,
+          pipe: teamEnv.NEX_PIPE,
+          httpUrl: teamEnv.NEX_HTTP,
+          sessionToken: teamEnv.NEX_SESSION,
+          allowInAsk: this.teamConfig.allowNexInAsk,
+          takenServerNames: this.codexTakenMcpNames(plan.env, effectiveConfigDir),
+        }));
+      }
     }
     const launchConfigDir = effectiveConfigDir ?? "";
     if (this.stoppingScopes.has(scopeKey) || this.scopeEpoch !== continueScopeEpoch) throw new OpFailure("paused", "正在停止本机后台任务");
@@ -7045,7 +7275,7 @@ export class CliAgentBridge {
   }
 
   /** Paste once after an owner/state check. Complete a verified stuck paste
-   * with one guarded Enter, never by erasing a draft or pasting a second time. */
+   * with a guarded Enter, never by erasing a draft or pasting a second time. */
   private async sendToEmptyCodex(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean } | undefined, deadline: number, { steer = false, validateTerminal, checkQuestion }: { steer?: boolean; validateTerminal?: (current: HcTerminal) => void; checkQuestion?: () => void } = {}): Promise<CliOpResult["send"]> {
     // A lost receipt or a native queue ACK must not restart a 30 s startup
     // window on every follow-up. Neither is permission to skip the screen check.
@@ -7073,6 +7303,8 @@ export class CliAgentBridge {
     const instance = this.terminals.get(address)?.instance;
     let activeHc: HcLike | null = null;
     let pastedIn: HcTerminal | undefined;
+    /** The terminal as it was when herdr-core refused a write before typing. */
+    let refusedIn: HcTerminal | undefined;
     let attempted = false;
     let expired = false;
     const ownsTerminal = (hc: HcLike) => {
@@ -7099,8 +7331,10 @@ export class CliAgentBridge {
       const prior = pastedIn;
       const params: HcSendParams = { terminal: address, text: args.text, if: steer ? "working" : "idle" };
       const priorFile = prior && this.discovery.transcriptFor(args.ref);
-      const acceptDone = afterMismatch && prior && terminalStatus(prior) === "done" && prior.pid != null &&
-        Number.isSafeInteger(prior.turn) && priorFile && await codexTurnClosed(priorFile).catch(() => false);
+      const refused = prior ?? refusedIn;
+      const refusedFile = priorFile || (refused && this.discovery.transcriptFor(args.ref));
+      const acceptDone = afterMismatch && refused && terminalStatus(refused) === "done" && refused.pid != null &&
+        Number.isSafeInteger(refused.turn) && refusedFile && await codexTurnClosed(refusedFile).catch(() => false);
       const check = () => {
         if (expired || Date.now() >= readyBy) throw notReady();
         this.throwIfSessionAborted(args.ref);
@@ -7148,7 +7382,7 @@ export class CliAgentBridge {
             if (checkQuestion && (!file || !(await this.codexQuestions.check(args.ref, file)))) throw notReady("receipt");
             receipt ??= await codexReceipt(file, nativeId);
             if (!receipt) throw notReady("receipt");
-            if (acceptDone && state === "done") delete params.if;
+            if (acceptDone && state === "done" && terminal.turn === refused.turn) delete params.if;
             pastedIn = terminal;
             break;
           }
@@ -7165,25 +7399,30 @@ export class CliAgentBridge {
       if (!handle) return "unconfirmed";
       const activeThread = steer ? nativeId : undefined;
       const confirmUntil = Math.min(deadline - 150, Date.now() + confirmMs);
-      if (((steer && args.text.trim().includes("\n")) || (recover && Number.isSafeInteger(original?.turn))) &&
-          original?.pid != null && hc?.enterGuarded) {
-        const firstUntil = Math.min(confirmUntil, Date.now() + Math.min(1000, Math.max(1, Math.floor(confirmMs / 2))));
+      // Codex takes an Enter that closely follows typed-looking text for part of a paste, so any message, not only a
+      // multi-line one, can stay in the input box and block every later send. Press it again, twice at most, and only
+      // while the box still holds exactly this text. Keep looking until the receipt is due: a busy TUI can paint the
+      // paste seconds later, and a running turn keeps writing records between a look and the key.
+      let presses = 0;
+      while (presses < 2 && (steer || Number.isSafeInteger(original?.turn)) && original?.pid != null && hc?.enterGuarded) {
+        const firstUntil = Math.min(confirmUntil, Date.now() + Math.min(700, Math.max(1, Math.floor(confirmMs / 2))));
         const first = await handle.poll(args.text, firstUntil, activeThread).catch(() => "unavailable" as const);
         if (first === "confirmed") return "confirmed";
         if (first !== "timeout" || Date.now() >= confirmUntil || !ownsTerminal(hc)) return "unconfirmed";
-        // ConPTY can leave PasteBurst's Enter in the draft. A second live frame
-        // must still match after the first read, with no intervening rollout data.
+        // A second live frame must still match after the first read, with no intervening rollout data.
+        let pressed = false;
         const owner = this.terminals.get(address);
         const allow = (terminal: HcTerminal, screen: string) => {
           if (!ownsTerminal(hc) || this.terminals.get(address) !== owner || Date.now() >= confirmUntil || terminal.cols !== original.cols ||
               terminal.labels["nexbot.native"] !== original.labels["nexbot.native"] ||
-              terminal.labels["nexbot.codex-home"] !== original.labels["nexbot.codex-home"]) return false;
+              terminal.labels["nexbot.codex-home"] !== original.labels["nexbot.codex-home"]) return pressed = false;
           const { state, blocked } = inspectTerminal(terminal);
           checkQuestion?.();
           const ready = steer ? state === "working" : (state === "idle" || state === "done") &&
             !this.streams.hasWriter(address) && !parsePromptScreen(screen) && handle.unchangedSinceSubmit();
-          return ready && !blocked && terminal.turn === original.turn &&
+          pressed = ready && !blocked && terminal.turn === original.turn &&
             codexComposerContainsDraft(screen, terminal.cols, args.text, steer ? "working" : "idle", nativeId ? { cwd: terminal.cwd, nativeId } : undefined) && handle.unchangedAtEof();
+          return pressed;
         };
         try {
           const [terminal, screen] = await withDeadline(Promise.all([hc.get(address), hc.read(address, { lines: 0 })]), confirmUntil - Date.now());
@@ -7193,21 +7432,25 @@ export class CliAgentBridge {
         } catch {
           // A failed guard or ambiguous key write can only be resolved by a receipt.
         }
+        if (pressed) presses++;
       }
       return await handle.confirmed(args.text, confirmUntil, activeThread).catch(() => false) ? "confirmed" : "unconfirmed";
     };
     const coldStart = startup > 0;
+    // Right after Stop the TUI is still leaving the turn: herdr-core can refuse the first try before typing anything.
+    const settling = !!validateTerminal;
     const sending = (async () => {
       let retryDone = false;
       for (let attempt = 0; ; attempt++) {
         try {
-          return await submit(recover && attempt > 0 && retryDone);
+          return await submit(attempt > 0 && retryDone);
         } catch (error) {
-          const maxAttempts = recover ? 2 : coldStart ? 5 : 0;
+          const maxAttempts = recover ? 2 : coldStart || settling ? 5 : 0;
           if (expired || !maxAttempts || !attempted || !refusedBeforeTyping(error) || attempt >= maxAttempts || Date.now() + 450 >= readyBy) throw error;
-          retryDone = recover && error.kind === "status_mismatch";
+          retryDone = (recover || settling) && error.kind === "status_mismatch";
           attempted = false;
           if (!recover) {
+            refusedIn = pastedIn;
             pastedIn = undefined;
             const staleReceipt = receipt as CodexReceiptHandle;
             receipt = null;
@@ -7326,6 +7569,9 @@ export class CliAgentBridge {
       const status = current.status;
       const state = status && typeof status === "object" && "state" in status ? status.state : status;
       if (checkQuestion && state === "blocked") throw new CodexInputBlocked("dialog");
+      const known = this.terminals.get(address);
+      const rollout = this.discovery.transcriptFor(args.ref);
+      if (known) known.codexQueued = { at: Date.now(), offset: rollout ? (await stat(rollout).catch(() => null))?.size ?? 0 : 0 };
       return Math.max(1, Math.min(8_000, deadline - 150 - Date.now()));
     });
     if (queued) return { turn: 0, started: false, delivery: "unconfirmed", nativeQueued: true };
@@ -7717,7 +7963,25 @@ export class CliAgentBridge {
     throw new OpFailure(row?.state === "running" || row?.state === "waiting" ? "invalid" : "turn_changed");
   }
 
-  private async opInterrupt(args: CliOpArgs["interrupt"], settleDeadline = Date.now() + 1500): Promise<{ outcome: string }> {
+  /** Stop that arrives after the turn ended has nothing to stop. Esc on Codex's idle input box starts
+   * editing the previous message instead, and the next Enter there would rewind the conversation. */
+  private async codexTurnOver(hc: HcLike, address: string, ref: CliSessionRef): Promise<boolean> {
+    if (this.codexDialogPending(ref)) return false;
+    const file = this.discovery.transcriptFor(ref);
+    const terminal = file ? await hc.get(address).catch(() => null) : null;
+    const state = terminal && terminalStatus(terminal);
+    return (state === "idle" || state === "done") && await codexTurnClosed(file!).catch(() => false);
+  }
+
+  /** Codex can take several seconds to pick a message up from its own queue. Until then there is no turn to stop, and
+   * the message would run after a Stop that claimed success. */
+  private async codexAwaitsPickup(known: TerminalInfo, ref: CliSessionRef): Promise<boolean> {
+    if (!known.codexQueued || Date.now() - known.codexQueued.at > 30_000) return false;
+    const file = this.discovery.transcriptFor(ref);
+    return !file || !(await codexTurnStartedSince(file, known.codexQueued.offset).catch(() => true));
+  }
+
+  private async opInterrupt(args: CliOpArgs["interrupt"], settleDeadline = Date.now() + 1500, cutsIn = false): Promise<{ outcome: string }> {
     const address = this.addressFor(args.ref);
     if (!address) {
       const row = this.discovery.get(args.ref);
@@ -7729,8 +7993,19 @@ export class CliAgentBridge {
       throw new OpFailure("not_found");
     }
     const hc = await this.requireHc();
-    const result = await hc.interrupt(address, { timeout: 5 });
     const known = this.terminals.get(address);
+    if (known?.engine === "codex") {
+      const pickupBy = settleDeadline - 1500;
+      while (Date.now() < pickupBy && await this.codexAwaitsPickup(known, args.ref)) {
+        await sleep(150);
+        if (Date.now() >= pickupBy) throw new OpFailure("busy", "Codex 还没开始处理这条消息，请稍后再停止");
+      }
+    }
+    if (known?.engine === "codex" && !cutsIn && await this.codexTurnOver(hc, address, args.ref)) {
+      this.scheduleRefresh();
+      return { outcome: "stopped" };
+    }
+    const result = await hc.interrupt(address, { timeout: 5 });
     if (known?.engine === "codex" && (result.outcome === "stopped" || result.outcome === "interrupted")) known.codexStoppedAt = Date.now();
     if (known?.engine === "codex" && (result.outcome === "stopped" || result.outcome === "interrupted")) {
       // herdr-core's interrupt reply acknowledges the control request. Give
@@ -7743,6 +8018,9 @@ export class CliAgentBridge {
         if (!current || state === "idle" || state === "done" || Date.now() >= settleDeadline) break;
         await sleep(Math.min(50, Math.max(1, settleDeadline - Date.now())));
       }
+      // Until the list says idle, a message sent right after Stop is parked in the queue instead of going out.
+      this.scheduleRefresh();
+      this.track(this.refreshSessions());
     }
     return { outcome: String(result.outcome ?? "unknown").slice(0, 100) };
   }

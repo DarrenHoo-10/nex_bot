@@ -8,7 +8,8 @@
 // Only `run` ever creates the DeviceNode: its constructor marks unfinished
 // journal calls unknown, so `status`, `pair` and `logout` read and write the
 // encrypted pairing records directly.
-import { randomBytes, randomUUID } from "node:crypto";
+import { createServer } from "node:net";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -171,7 +172,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     if (!argument.startsWith("--")) throw new Error(`未知参数：${argument}`);
     const [name, inline] = argument.slice(2).split(/=(.*)/s, 2) as [string, string | undefined];
     if (inline !== undefined) flags[name] = inline;
-    else if (["core", "code", "name"].includes(name)) {
+    else if (["core", "code", "name", "lease", "seq", "max", "idle"].includes(name)) {
       const value = rest[index + 1];
       if (value === undefined || value.startsWith("--")) throw new Error(`--${name} 缺少取值`);
       flags[name] = value; index++;
@@ -280,6 +281,25 @@ function stableRuntime(paths: NodePaths) {
 }
 
 async function run(io: CommandIo) {
+  // A Linux abstract-domain socket is an exclusive per-install lock. The kernel releases it
+  // even on SIGKILL; there is no stale pidfile to unlink while another hold starts a node.
+  const paths = nodePaths(io.env);
+  mkdirSync(paths.base, { recursive: true, mode: 0o700 });
+  const key = createHash("sha256").update(realpathSync(paths.base)).digest("hex");
+  const lock = createServer(socket => socket.destroy());
+  try {
+    await new Promise<void>((resolve, reject) => {
+      lock.once("error", reject);
+      lock.listen(`\0nexbot-node-${key}`, () => { lock.off("error", reject); resolve(); });
+    });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EADDRINUSE") { io.err("节点已在运行"); return 0; }
+    throw err;
+  }
+  try { return await runLocked(io); } finally { lock.close(); }
+}
+
+async function runLocked(io: CommandIo) {
   if (process.getuid?.() === 0 && io.env.NEXBOT_NODE_ALLOW_ROOT !== "1") throw new Error("节点不能以 root 运行；安装脚本会为它准备一个普通用户");
   const paths = nodePaths(io.env);
   const paired = pairingOf(paths);
@@ -301,8 +321,13 @@ async function run(io: CommandIo) {
     if (state.status !== lastStatus) { lastStatus = state.status; io.err(`[nexbot-node] ${state.status}`); }
     try { const temporary = `${paths.stateFile}.${process.pid}.tmp`; writeFileSync(temporary, JSON.stringify({ ...snapshot, updatedAt: Date.now() }) + "\n", { mode: 0o600 }); renameSync(temporary, paths.stateFile); } catch { /* status only */ }
   };
-  runtime = createClientNode(paths.data, key, writeState, undefined, { autoConnect: false, cliAgents: { nativeOpen: true, env: { ...process.env }, ...stableRuntime(paths) } });
+  runtime = createClientNode(paths.data, key, writeState, undefined, { autoConnect: false, cliAgents: { nativeNex: true, env: { ...process.env }, ...stableRuntime(paths) } });
   const { node } = runtime;
+  const onWakeSignal = () => {
+    io.err("[nexbot-node] 收到唤醒信号，检查并重连 Core");
+    node.reconnectNow();
+  };
+  if (process.platform !== "win32") process.on("SIGUSR1", onWakeSignal);
   if (paired.kind === "pending") {
     node.configure({ origin: paired.pairing.origin, token: paired.pairing.token, root: os.homedir(), exec: true, computer: false, cliAgents: true });
     deleteClientSecrets(paths.data, [PAIRING_RECORD]);
@@ -311,9 +336,111 @@ async function run(io: CommandIo) {
   io.err(`[nexbot-node] ${nodeVersion()} 已启动，Core ${paired.pairing.origin}`);
   const keepAlive = setInterval(writeState, 30_000);
   await new Promise<void>((resolve) => { process.once("SIGTERM", resolve); process.once("SIGINT", resolve); });
+  if (process.platform !== "win32") process.off("SIGUSR1", onWakeSignal);
   clearInterval(keepAlive);
   await runtime.close();
   io.err("[nexbot-node] 已停止");
+  return 0;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function readNodeState(paths: NodePaths): { pid?: number; connected?: boolean; deviceId?: string; status?: string } {
+  try { return JSON.parse(readFileSync(paths.stateFile, "utf8")); } catch { return {}; }
+}
+
+async function hold(flags: ParsedArgs["flags"], io: CommandIo): Promise<number> {
+  const paths = nodePaths(io.env);
+  const paired = pairingOf(paths);
+  if (!paired) { io.err("这台机器还没有配对"); return EXIT_NOT_PAIRED; }
+  const leaseId = typeof flags.lease === "string" && flags.lease.trim() ? flags.lease.trim() : randomUUID();
+  const maxSec = Math.min(750, Math.max(30, Number(flags.max ?? 660) || 660));
+  const idleSec = Math.min(600, Math.max(30, Number(flags.idle ?? 180) || 180));
+  const leaseSeq = Number(flags.seq ?? 0);
+  if (!/^[0-9a-f-]{36}$/.test(leaseId) || !Number.isSafeInteger(leaseSeq) || leaseSeq < 0 ||
+      !Number.isInteger(maxSec) || !Number.isInteger(idleSec)) throw new Error("保活租约参数无效");
+  // Only Core may decide handover. Starting a late hold must never evict a newer one.
+  const wakeNode = () => {
+    const { pid } = readNodeState(paths);
+    if (pid && isPidAlive(pid)) {
+      try {
+        const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+        if (argv[2] === "run" && argv[1] && path.basename(argv[1]) === path.basename(process.argv[1]!)) {
+          process.kill(pid, "SIGUSR1");
+          return;
+        }
+      } catch { /* A stale PID is not a reason to signal an unrelated process. */ }
+    }
+    const entry = process.argv[1];
+    if (!entry) return;
+    const child = spawn(process.execPath, [entry, "run"], { detached: true, stdio: "ignore", env: io.env });
+    child.on("error", () => io.err("[hold] 无法拉起节点"));
+    child.unref();
+  };
+  wakeNode();
+  let offlinePolls = 0;
+  const startedAt = Date.now();
+  let lastActiveAt = startedAt;
+  let lastHeartbeatAt = 0;
+  let stopped = false;
+  const stop = () => { stopped = true; };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+
+  io.out(`[hold] start lease=${leaseId} max=${maxSec}s idle=${idleSec}s`);
+  try {
+    while (!stopped) {
+      const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      if (elapsedSec >= maxSec) {
+        io.out(`[hold] reached max=${maxSec}s, exiting cleanly`);
+        break;
+      }
+
+      let online = readNodeState(paths).connected === true;
+      let active = false;
+      let shouldRelease = false;
+      try {
+        const res = await io.fetch(`${paired.pairing.origin}/api/devices/hold-status?lease=${encodeURIComponent(leaseId)}&startedAt=${startedAt}&seq=${leaseSeq}`, {
+          headers: { Authorization: `Bearer ${paired.pairing.token}` },
+          redirect: "error", signal: AbortSignal.timeout(8_000),
+        });
+        if (res.status === 401) {
+          io.err("[hold] 设备凭据已失效 (401)，停止保活");
+          return EXIT_NOT_PAIRED;
+        }
+        if (res.ok) {
+          const data = await res.json() as { online?: boolean; active?: boolean; release?: boolean };
+          online = data.online === true;
+          active = data.active === true;
+          shouldRelease = data.release === true;
+          offlinePolls = data.online === false ? offlinePolls + 1 : 0;
+          if (!shouldRelease && offlinePolls >= 2) { wakeNode(); offlinePolls = 0; }
+        }
+      } catch { /* transient network error; fall back to local state */ }
+
+      if (shouldRelease) {
+        io.out("[hold] release requested by Core, exiting cleanly");
+        break;
+      }
+      if (active) lastActiveAt = Date.now();
+      const idleElapsedSec = Math.floor((Date.now() - lastActiveAt) / 1000);
+      if (idleElapsedSec >= idleSec) {
+        io.out(`[hold] idle ${idleElapsedSec}s >= ${idleSec}s, exiting to sleep`);
+        break;
+      }
+      if (Date.now() - lastHeartbeatAt >= 30_000) {
+        lastHeartbeatAt = Date.now();
+        io.out(`[hold] alive elapsed=${elapsedSec}s online=${online} active=${active} idle=${idleElapsedSec}s`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10_000));
+    }
+  } finally {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+  }
   return 0;
 }
 
@@ -321,6 +448,8 @@ const HELP = `nexbot-node <命令>
   status           查看配对、服务和连接状态
   logout            退出并把这台机器从 NexBot 移除
   update            显示更新命令
+  device-id         输出本机 machine-id（用于关联外部 Bot）
+  hold [--lease ID] [--seq 序号] [--max 秒] [--idle 秒]  前台托举保活，防止云电脑休眠
   pair --core <地址> --code <配对码> [--name <设备名>]
   run               前台运行（systemd 服务调用）`;
 
@@ -329,6 +458,8 @@ export async function main(argv: readonly string[], io: CommandIo = { out: (line
   const paths = nodePaths(io.env);
   switch (command) {
     case "run": return run(io);
+    case "hold": return hold(flags, io);
+    case "device-id": io.out(loadMachineId(paths)); return 0;
     case "pair": await pair(flags, io); return 0;
     case "status": return status(flags, io);
     case "logout": await logout(io); return 0;

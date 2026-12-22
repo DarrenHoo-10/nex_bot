@@ -458,7 +458,6 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
               data-jump={jumpParity}
               style={petStyle}
               onClick={() => triggerPet(id, 0)}
-              title={`逗逗${art.name}（右键可隐藏）`}
             >
               {burst.active && canAnimate ? (
                 <span key={`${id}-${burst.nonce}`} className="na-pet-plus">

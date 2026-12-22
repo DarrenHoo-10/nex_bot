@@ -64,19 +64,39 @@ struct InspectorView: View {
 
     private var profile: some View {
         VStack(spacing: 4) {
-            Button { AgentUI.shared.pickAvatar(botID) } label: {
-                Group {
-                    if let bot, case .plush = workspace.appearance(bot) {
-                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 144, animated: preferences.motionEnabled)
-                    } else {
-                        HeroHalo(accent: bot.map { workspace.appearance($0).accent } ?? Color(hex: Theme.defaultAccent)) {
-                            if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 96, animated: preferences.motionEnabled) }
+            if bot?.isExternalBot == true {
+                ExternalBotDeviceMenu(workspace: workspace, botID: botID, onOpenDevices: { ui.openSettings(.devices) }, onEditAvatar: { AgentUI.shared.pickAvatar(botID) }) {
+                    Group {
+                        if let bot, case .plush = workspace.appearance(bot) {
+                            AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 144, animated: preferences.motionEnabled)
+                        } else {
+                            HeroHalo(accent: bot.map { workspace.appearance($0).accent } ?? Color(hex: Theme.defaultAccent)) {
+                                if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 96, animated: preferences.motionEnabled) }
+                            }
                         }
                     }
+                    .contentShape(Circle())
                 }
-                .contentShape(Circle())
+                .help("设备操作或更换头像")
+            } else {
+                Button {
+                    AgentUI.shared.pickAvatar(botID)
+                } label: {
+                    Group {
+                        if let bot, case .plush = workspace.appearance(bot) {
+                            AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 144, animated: preferences.motionEnabled)
+                        } else {
+                            HeroHalo(accent: bot.map { workspace.appearance($0).accent } ?? Color(hex: Theme.defaultAccent)) {
+                                if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 96, animated: preferences.motionEnabled) }
+                            }
+                        }
+                    }
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("更换头像")
+                .accessibilityLabel("更换 \(bot?.name ?? "") 的头像")
             }
-            .buttonStyle(.plain).help("更换头像").accessibilityLabel("更换 \(bot?.name ?? "") 的头像")
             Button { AgentUI.shared.editIdentity(botID) } label: {
                 Text(bot?.name ?? "").font(Theme.font(17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())

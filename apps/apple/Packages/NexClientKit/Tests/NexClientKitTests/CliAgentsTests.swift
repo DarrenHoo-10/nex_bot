@@ -1400,6 +1400,8 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliTranscript.summarizeUserMessage(raw), "1、设备在线标识应该是亮绿色")
         XCTAssertEqual(CliTurnText.request(raw), "1、设备在线标识应该是亮绿色")
         XCTAssertEqual(CliQueuedEntry.echoText(raw), "1、设备在线标识应该是亮绿色")
+        // The terminal lost a line break: still the same message.
+        XCTAssertEqual(CliQueuedEntry.echoText("第一行\n第二行"), CliQueuedEntry.echoText("第一行第二行"))
 
         let wrapped = "<pasted_content id=\"1\"><nexbot-memory-context>\n## NexBot 项目记忆摘要（nex_bot）\n- [observation] 转义标签：内部含 <\\/nexbot-memory-context> 文本\n</nexbot-memory-context>\n\n真正的问题</pasted_content>"
         let parsedWrapped = CliTranscript.parseLeadingMemoryContext(wrapped)

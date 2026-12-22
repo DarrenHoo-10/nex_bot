@@ -93,6 +93,8 @@ import { notificationText } from "./notification-preview.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
+import { ExternalBotModule } from "./external-bots.ts";
+import { isExternalBotPlatform } from "../../shared/external-bots.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import { GroupChats } from "./groups.ts";
 import type { GroupJudge } from "./group-routing.ts";
@@ -390,6 +392,19 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.cli = cliHub;
   const cliInputGuard = new CliInputGuard(inputGuard);
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
+  const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
+  externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
+  agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
+  lifecycle.onExternalDeleted = (botId, deviceId) => {
+    externalBots.notifySignal(botId);
+    if (deviceId) externalBots.forgetDevice(deviceId);
+  };
+  gateway.wakeInfo = deviceId => externalBots.deviceWakeInfo(deviceId);
+  gateway.onWakeDevice = (deviceId, waitOnlineMs) => externalBots.wakeDevice(deviceId, { waitOnlineMs });
+  cliHub.wakeableDevicesProvider = () => externalBots.wakeableDevices();
+  cliHub.onWakeDevice = gateway.onWakeDevice;
+  groups.isExternalBot = botId => store.isExternalBot(botId);
+  groups.onExternalDelivery = (botId, groupId, preview) => externalBots.notifyGroupActivity(botId, groupId, preview);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
   // The work Agents hand to Agent sessions (bot-links.ts).
@@ -404,7 +419,11 @@ export async function createPersonalApp(options: AppOptions) {
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
   cliSupervisor.onActionChange = notifyAttention;
-  gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
+  gateway.onDeviceRevoked = (deviceId) => {
+    externalBots.forgetDevice(deviceId);
+    store.run("UPDATE external_bots SET linked_device_id=NULL WHERE linked_device_id=?", deviceId);
+    botLinks.retireDevice(deviceId);
+  };
   agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
   const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
   const cliImages = new CliImages(store, options.key);
@@ -706,7 +725,7 @@ export async function createPersonalApp(options: AppOptions) {
       // builds as they were. Newer clients ignore it.
       memoryEngine: { provider: "native", status: "not_installed", revision: "native" },
       bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1, notification_report: bot.notification_report === 1,
-        ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+        ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), ...externalBots.botMetadata(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -1036,6 +1055,76 @@ export async function createPersonalApp(options: AppOptions) {
       response.end(request.method === "HEAD" ? undefined : script);
       return;
     }
+    const connectGuide = /^\/connect\/([a-z0-9-]+)\.md$/.exec(url.pathname);
+    if (connectGuide && (request.method === "GET" || request.method === "HEAD")) {
+      const platform = connectGuide[1];
+      if (!isExternalBotPlatform(platform)) { json(response, 404, { error: "Not found" }); return; }
+      const doc = externalBots.guideMarkdown(platform, options.publicOrigin ?? requestOrigin);
+      response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" });
+      response.end(request.method === "HEAD" ? undefined : doc);
+      return;
+    }
+    if (url.pathname === "/api/devices/hold-status" && request.method === "GET") {
+      const devToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
+      const deviceId = gateway.authenticateDeviceToken(devToken);
+      if (!deviceId) { json(response, 401, { error: "Unauthorized" }); return; }
+      const leaseId = url.searchParams.get("lease") ?? undefined;
+      json(response, 200, externalBots.holdStatusForDevice(deviceId, leaseId, Number(url.searchParams.get("startedAt")), Number(url.searchParams.get("seq"))));
+      return;
+    }
+    if (url.pathname.startsWith("/api/ext/v1/")) {
+      response.setHeader("Cache-Control", "no-store");
+      if (url.pathname === "/api/ext/v1/pair" && request.method === "POST") {
+        throttleLogin(remoteAddress);
+        const data = await body(request);
+        json(response, 200, externalBots.pair(data, options.publicOrigin ?? requestOrigin));
+        return;
+      }
+      if (url.pathname === "/api/ext/v1/signal" && request.method === "GET") {
+        const rawKey = request.headers["x-nexbot-signal-key"];
+        const signalKey = typeof rawKey === "string" ? rawKey.trim() : "";
+        if (!signalKey || !externalBots.ownsSignalKey(signalKey)) throw new IdentityError(401, "无效的信号密钥");
+        const waitParam = Number(url.searchParams.get("wait") ?? 0);
+        const waitSec = Number.isFinite(waitParam) ? waitParam : 0;
+        const after = url.searchParams.get("after") ?? "";
+        const ac = new AbortController();
+        const abort = () => ac.abort();
+        request.once("close", abort);
+        try {
+          const result = await externalBots.pollSignal(signalKey, { waitSec, after, signal: ac.signal });
+          if (!response.writableEnded) json(response, 200, result);
+        } finally {
+          request.off("close", abort);
+        }
+        return;
+      }
+      const extToken = /^Bearer (nbext_[A-Za-z0-9_-]+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
+      if (!extToken || !externalBots.ownsToken(extToken)) throw new IdentityError(401, "无效的外部 Bot 令牌");
+      const input = mutating && url.pathname !== "/api/ext/v1/wake/signing-secret" ? await body(request) : {};
+      const ext = externalBots.authenticateToken(extToken);
+      if (url.pathname === "/api/ext/v1/me" && request.method === "GET") { json(response, 200, externalBots.me(ext)); return; }
+      if (url.pathname === "/api/ext/v1/me" && request.method === "PATCH") { json(response, 200, externalBots.updateMe(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/wake/signing-secret" && request.method === "POST") { json(response, 200, externalBots.rotateSigningSecret(ext)); return; }
+      if (url.pathname === "/api/ext/v1/wake" && request.method === "PUT") { json(response, 200, await externalBots.setWake(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/device/link" && request.method === "POST") { json(response, 200, externalBots.linkDevice(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/checkin" && request.method === "PUT") { json(response, 200, externalBots.setCheckin(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/inbox" && request.method === "GET") { json(response, 200, externalBots.inbox(ext)); return; }
+      const chatMatch = /^\/api\/ext\/v1\/chats\/([^/]+)\/messages$/.exec(url.pathname);
+      if (chatMatch) {
+        const chatId = decodeURIComponent(chatMatch[1]!);
+        if (request.method === "GET") {
+          const limit = Number(url.searchParams.get("limit") ?? 30);
+          json(response, 200, externalBots.readMessages(ext, chatId, Number.isFinite(limit) ? limit : 30));
+          return;
+        }
+        if (request.method === "POST") {
+          json(response, 200, externalBots.sendMessage(ext, chatId, input));
+          return;
+        }
+      }
+      json(response, 404, { error: "Not found" });
+      return;
+    }
     if (url.pathname === "/api/devices/claim" && request.method === "POST") {
       // A Linux node exchanges the one-time code from the 设备 page for its own device credential.
       if (request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
@@ -1275,6 +1364,11 @@ export async function createPersonalApp(options: AppOptions) {
         if (url.pathname.endsWith("/unregister")) push.unregister(String(session.id));
         else push.register(String(session.id), data);
         json(response, 200, { enabled: true }); return;
+      }
+      if (url.pathname === "/api/external-bots/pair/status" && request.method === "GET") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权查看外部 Bot 状态" }); return; }
+        json(response, 200, externalBots.pairingStatus(url.searchParams.get("code") ?? ""));
+        return;
       }
       if (url.pathname === "/api/clients" && request.method === "GET") {
         const list = clients.list();
@@ -2039,6 +2133,40 @@ export async function createPersonalApp(options: AppOptions) {
         protectRunningConnection(store.defaultConnection(), data);
         store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return;
       }
+      if (url.pathname === "/api/external-bots/pair/start") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有接入外部 Bot 的权限" }); return; }
+        json(response, 200, externalBots.startPairing(data, options.publicOrigin ?? requestOrigin));
+        return;
+      }
+      if (url.pathname === "/api/external-bots/wake") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权唤醒设备" }); return; }
+        const deviceId = optionalText(data.deviceId, 100);
+        const botId = optionalText(data.botId, 100);
+        if (deviceId) {
+          const waitOnlineMs = typeof data.waitOnlineMs === "number" && Number.isFinite(data.waitOnlineMs) ? Math.min(60_000, Math.max(0, data.waitOnlineMs)) : 0;
+          json(response, 200, await externalBots.wakeDevice(deviceId, { waitOnlineMs, force: true }));
+          return;
+        }
+        if (botId) {
+          json(response, 200, await externalBots.sendWebhook(botId, { mode: "chat", chatId: "dm", botId }));
+          return;
+        }
+        throw new Error("请指定 deviceId 或 botId");
+      }
+      if (url.pathname === "/api/external-bots/sleep") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权休眠设备" }); return; }
+        json(response, 200, externalBots.requestDeviceSleep(text(data.deviceId, 100)));
+        return;
+      }
+      if (url.pathname === "/api/external-bots/remove") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权删除外部 Bot" }); return; }
+        const botId = text(data.botId, 100);
+        if (!store.isExternalBot(botId)) throw new IdentityError(404, "外部 Bot 不存在");
+        const { previewId } = lifecycle.preview({ botId, action: "delete" });
+        lifecycle.execute({ requestId: id(), previewId });
+        json(response, 200, { ok: true });
+        return;
+      }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
       if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
@@ -2201,7 +2329,7 @@ export async function createPersonalApp(options: AppOptions) {
         const managed = gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads());
         let removed = 0;
         for (const item of managed) {
-          if (item.online || item.isCurrent || item.isHost) continue;
+          if (item.online || item.isCurrent || item.isHost || item.wakeable) continue;
           if (item.deviceId) {
             try { gateway.revoke(item.deviceId); } catch { /* ignore */ }
           }
@@ -2313,9 +2441,9 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, push, runtime, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; clearInterval(reminderTimer); autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    closing = true; externalBots.close(); clearInterval(reminderTimer); autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
     await reminderJob;
     await identity?.close();
     await closeDictation();

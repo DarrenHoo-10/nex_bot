@@ -8,6 +8,7 @@ import {
   CLI_WORKTREE_NAME_MAX,
   cliPermissionLabel,
   hasCliFeature,
+  isCliEffort,
   cliPermissionModes,
   normalizeWorktreePathKey,
   type CliDeviceView,
@@ -23,7 +24,7 @@ import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchBranches, probeDevice } from "./api";
-import type { LaunchChoice } from "./CliModelMenu";
+import { useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { Composer, type ComposerStarter } from "./Composer";
 import { getNewSessionPermissions, saveNewSessionPermission } from "./composer-additions";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
@@ -75,14 +76,25 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const compact = useCompactComposer();
   const [toolOpen, setToolOpen] = useState(false);
   const cardIconRef = useRef<HTMLButtonElement>(null);
-  const defaultDevice = devices.find((entry) => entry.id === initialDeviceId)
-    ?? devices.find((entry) => !deviceBlocker(entry))
+  // An online, usable computer wins; a sleeping cloud computer is only the fallback.
+  const initial = devices.find((entry) => entry.id === initialDeviceId);
+  const defaultDevice = (initial?.online && !deviceBlocker(initial) ? initial : undefined)
+    ?? devices.find((entry) => entry.online && !deviceBlocker(entry))
+    ?? (initial?.wakeable ? initial : undefined)
+    ?? devices.find((entry) => !entry.online && entry.wakeable)
     ?? devices.find((entry) => entry.online)
     ?? devices[0];
   const [selectedDeviceId, setDeviceId] = useState(() => defaultDevice?.id ?? "");
   const deviceId = selectedDeviceId || defaultDevice?.id || "";
   const device = devices.find((entry) => entry.id === deviceId);
-  const engines = useMemo(() => STARTABLE.filter((engine) => device?.cliAgents?.engines.includes(engine) && !deviceBlocker(device, engine)), [device]);
+  const engines = useMemo(() => {
+    if (!device?.online && device?.wakeable) {
+      // A sleeping computer keeps the engines it reported last time it was online.
+      const known = STARTABLE.filter((engine) => device.cliAgents?.engines.includes(engine));
+      return known.length ? known : [...STARTABLE];
+    }
+    return STARTABLE.filter((engine) => device?.cliAgents?.engines.includes(engine) && !deviceBlocker(device, engine));
+  }, [device]);
   const [engine, setEngine] = useState<CliEngine>(engines[0] ?? "claude");
   const [accountByKey, setAccountByKey] = useState<Record<string, string>>({});
   const supportsAccounts = !!device?.cliAgents?.features?.includes("accounts");
@@ -130,6 +142,12 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
 
   const features = device?.cliAgents?.features ?? EMPTY_FEATURES;
   const canPickBranch = features.includes("gitBranch");
+  const readClaudeDefaults = engine === "claude" && !!device?.online && features.includes("models") && features.includes("launchOptions");
+  const { catalog } = useModelCatalog(deviceId, engine, readClaudeDefaults, true, activeAccount?.id);
+  // Keep the device default separate from manual picks. Older executors use high if effort is omitted.
+  const launchChoice = readClaudeDefaults && !choice.effort && isCliEffort(engine, catalog.currentEffort)
+    ? { ...choice, effort: catalog.currentEffort }
+    : choice;
 
   useEffect(() => {
     if (selectedDeviceId || !deviceId) return;
@@ -158,7 +176,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     setDirtyAction(undefined);
     setSelectedBranch("");
     setBaseBranch("");
-    if (!dir || dir.create) return;
+    if (!dir || dir.create || !device?.online) return;
     let listingGit: boolean | null = null;
     source(deviceId).list(dir.path).then((listing) => {
       if (!live) return;
@@ -189,7 +207,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       });
     }
     return () => { live = false; abort.abort(); };
-  }, [dir, deviceId, source, canPickBranch]);
+  }, [dir, deviceId, device?.online, source, canPickBranch]);
 
   const activeNamed = useMemo(
     () => sortNamedWorktreesByRecency(namedWorktrees.filter((entry) => !entry.stale)),
@@ -261,9 +279,9 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   // the box below is the session's own message box: it only needs the computer, CLI and folder
   const draft: CliSessionView = useMemo(() => ({
     key: draftKey, deviceId, engine, nativeId: "new-session", configDir: "", cwd: launchCwd,
-    title: "", state: "idle", lastActivityAt: 0, hidden: false, online: !!device?.online,
+    title: "", state: "idle", lastActivityAt: 0, hidden: false, online: !!(device?.online || device?.wakeable),
     ...(activeAccount ? { accountId: activeAccount.id } : {}),
-  }), [draftKey, deviceId, engine, launchCwd, device?.online, activeAccount]);
+  }), [draftKey, deviceId, engine, launchCwd, device?.online, device?.wakeable, activeAccount]);
 
   const start = (message: string, files: File[], preserveWhitespace?: boolean, pasteRanges?: CliPasteRange[]) => {
     if (!dir || !ready) return;
@@ -289,7 +307,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               }
             : {})
           : switchingInPlace ? { switchBranch: selectedBranch, ...(dirtySwitch && dirtyAction ? { switchDirty: dirtyAction } : {}) } : {}),
-      choice: features.includes("launchOptions") ? choice : { model: "", effort: "" },
+      choice: features.includes("launchOptions") ? launchChoice : { model: "", effort: "" },
       ...(canChoosePermissions ? { permissions: selectedPermissions } : {}),
     });
   };
@@ -337,7 +355,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     try { await probeDevice(deviceId); } catch (error) { setProbeError(cliErrorText(error, "检测失败")); } finally { setProbing(false); }
   };
   const manageAccountsCb = deviceId && onManageAccounts && supportsAccounts ? () => onManageAccounts(deviceId) : undefined;
-  const toolDisabled = !device?.online || !device.cliAgents;
+  const toolDisabled = !device?.wakeable && (!device?.online || !device.cliAgents);
   const showPathSlash = !!dir && (worktreeOn || !!selectedBranch);
 
   const directoryNode = (
@@ -544,7 +562,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>前往登录</button>
             ) : null}
           </div> : null}
-          <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
+          <Composer key={draft.key} session={draft} features={features} launch={launchChoice} onLaunch={setChoice}
             header={compact ? undefined : contextBar}
             starter={starter} onSend={NOOP_ASYNC} onInterrupt={NOOP_ASYNC} onInspectPaste={onInspectPaste}/>
         </div>

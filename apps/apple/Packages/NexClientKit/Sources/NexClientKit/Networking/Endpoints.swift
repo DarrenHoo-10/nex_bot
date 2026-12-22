@@ -5,7 +5,11 @@ import Foundation
 /// Avatar choice for `bots/appearance`.
 public enum AppearanceChoice: Sendable, Hashable, Encodable {
     case plush(PlushAvatar)
+    /// A paired external bot (`{"kind":"external","id":"grok"|"muse"}`); only Core sets it.
+    case external(String)
     case custom(String)
+
+    public static let externalIDs: Set<String> = ["grok", "muse"]
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
@@ -13,6 +17,9 @@ public enum AppearanceChoice: Sendable, Hashable, Encodable {
         case .plush(let avatar):
             try c.encode("plush", forKey: .init("kind"))
             try c.encode(avatar.rawValue, forKey: .init("id"))
+        case .external(let id):
+            try c.encode("external", forKey: .init("kind"))
+            try c.encode(id, forKey: .init("id"))
         case .custom(let id):
             try c.encode("custom", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
         }

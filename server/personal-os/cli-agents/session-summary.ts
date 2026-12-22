@@ -129,7 +129,7 @@ export class SessionSummaries {
     const settings = this.settings();
     if (!settings.available || !settings.selection) return;
     const session = this.store.get("SELECT title,git_branch,first_seen_at FROM cli_agent_sessions WHERE key=?",key);
-    const bot = this.store.get("SELECT id FROM bots WHERE status='active' ORDER BY created_at,id LIMIT 1");
+    const bot = this.store.get("SELECT id FROM bots WHERE status='active' AND id NOT IN (SELECT bot_id FROM external_bots) ORDER BY created_at,id LIMIT 1");
     if (!session || !bot) return;
     const prior = this.store.get("SELECT * FROM cli_agent_summaries WHERE session_key=?",key);
     const readBatch = (ids: string | null) => this.store.all(`SELECT ended_at,turn_id,digest_json FROM cli_agent_turns
