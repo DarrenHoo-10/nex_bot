@@ -13,6 +13,7 @@ import {
   cliTaskNotice,
   formatCliAgentSender,
   isCliCommandRecord,
+  modelFailureReason,
   parseCliAgentMessage,
   parseCliTaskNotification,
   truncateUtf8,
@@ -26,6 +27,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isVideoFileName, stripLocalCliMediaHints, videoExtension } from "../../../shared/cli-images.ts";
+import { publicFailureText } from "../../../shared/public-errors.ts";
 import { formatCompactTokens } from "../../../shared/token-count.ts";
 import { claudeCompactUsage } from "./context-usage.ts";
 import { isCodexCompactRecord, isSuccessfulCodexCompactItem } from "./native-compact.ts";
@@ -546,7 +548,15 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
   // system
   const subtype = asStr(record.subtype);
   if (subtype === "api_error") {
-    return { items: [notice(baseId, ts, "error", systemErrorText(record))] };
+    const raw = systemErrorText(record);
+    if (isRetryingApiError(record)) {
+      const attempt = typeof record.retryAttempt === "number" ? record.retryAttempt : undefined;
+      const max = typeof record.maxRetries === "number" ? record.maxRetries : undefined;
+      const progress = attempt !== undefined && max !== undefined ? `（${attempt}/${max}）` : "";
+      const reason = modelFailureReason(raw) ?? publicFailureText(raw, "请求异常");
+      return { items: [notice(baseId, ts, "info", `模型请求重试中${progress}：${reason}`)] };
+    }
+    return { items: [notice(baseId, ts, "error", raw)] };
   }
   if (subtype === "compact_boundary") {
     const { before, after } = claudeCompactUsage(record.compactMetadata);
@@ -569,6 +579,14 @@ function stripTags(text: string): string {
     .trim();
 }
 
+/** True when Claude's `system/api_error` record is an intermediate SDK retry rather than a terminal failure. */
+export function isRetryingApiError(record: Rec): boolean {
+  const attempt = typeof record.retryAttempt === "number" ? record.retryAttempt : undefined;
+  const max = typeof record.maxRetries === "number" ? record.maxRetries : undefined;
+  if (attempt !== undefined && max !== undefined) return max > 0 && attempt < max;
+  return attempt !== undefined && attempt > 0 && typeof record.retryInMs === "number" && record.retryInMs > 0;
+}
+
 function systemErrorText(record: Rec): string {
   const direct = nonEmpty(record.content) ?? nonEmpty(record.message);
   if (direct) return direct;
@@ -576,9 +594,21 @@ function systemErrorText(record: Rec): string {
   if (typeof error === "string") return error;
   if (isRec(error)) {
     const inner = isRec(error.error) ? error.error : undefined;
-    const innerMessage = inner && isRec(inner.error) ? asStr(inner.error.message) : undefined;
-    const text = innerMessage ?? asStr(inner?.message) ?? asStr(error.message) ?? (typeof error.status === "number" ? `HTTP ${error.status}` : undefined);
-    if (text) return text;
+    const deep = inner && isRec(inner.error) ? inner.error : undefined;
+    const cause = isRec(error.cause) ? error.cause : undefined;
+    const status = typeof error.status === "number" ? error.status : undefined;
+    const innerType = nonEmpty(inner?.type);
+    const kind = nonEmpty(deep?.type) ?? (innerType && innerType !== "error" ? innerType : undefined) ?? nonEmpty(error.type);
+    const code = nonEmpty(error.code) ?? nonEmpty(cause?.code);
+    const message = nonEmpty(deep?.message) ?? nonEmpty(inner?.message) ?? nonEmpty(error.message) ?? nonEmpty(cause?.message);
+    const headParts: string[] = [];
+    if (status !== undefined) headParts.push(`HTTP ${status}`);
+    if (kind && (!message || !message.toLowerCase().includes(kind.toLowerCase()))) headParts.push(kind);
+    if (code && (!message || !message.toLowerCase().includes(code.toLowerCase()))) headParts.push(code);
+    const head = headParts.join(" ");
+    if (head && message) return `${head}: ${message}`;
+    if (message) return message;
+    if (head) return head;
   }
   return "API error";
 }

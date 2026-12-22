@@ -686,18 +686,39 @@ public enum CliTranscript {
                 if visible.isEmpty, let previous = turns.lastIndex(where: { !$0.items.isEmpty }),
                    merge(into: &turns[previous].items) { return }
             }
+            if item.kind == .notice, item.level == .error,
+               let last = visible.last, last.kind == .notice, last.level == .error {
+                let prev = splitErrorRepeat(displayErrorText(last.text))
+                let next = splitErrorRepeat(displayErrorText(item.text))
+                if prev.base == next.base {
+                    visible[visible.count - 1].text = "\(prev.base)（×\(prev.count + next.count)）"
+                    return
+                }
+            }
             visible.append(item)
         }
         func flush(live: Bool = false) {
             guard let first = pending.first else { return }
             defer { pending.removeAll(keepingCapacity: true) }
             if let id = first.turnId, let info = pending.first(where: { $0.turnInfo != nil })?.turnInfo {
+                var recoveredInSegment = info.state == .ended && info.hasDetails
+                var droppedErrors = Set<Int>()
+                for index in pending.indices.reversed() {
+                    let item = pending[index]
+                    if item.kind == .user, !isCommandRecord(item.text), !isInterruptRecord(item.text) {
+                        recoveredInSegment = false
+                    } else if item.kind == .assistant, !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        recoveredInSegment = true
+                    } else if item.kind == .notice, item.level == .error, recoveredInSegment {
+                        droppedErrors.insert(index)
+                    }
+                }
                 var visible: [CliItem] = []
-                for item in pending {
+                for (index, item) in pending.enumerated() {
                     switch item.kind {
                     case .assistant: if item.replyPhase == "commentary" { continue }
                     case .user: if isCommandRecord(item.text) { continue }
-                    case .notice: if item.text.isEmpty || item.taskEnd != nil { continue }
+                    case .notice: if item.text.isEmpty || item.taskEnd != nil || droppedErrors.contains(index) { continue }
                     case .turn, .tool, .thinking: continue
                     }
                     appendVisible(item, to: &visible)
@@ -718,9 +739,30 @@ public enum CliTranscript {
             }
             let failed = tail?.kind == .notice && tail?.level == .error
             let state: CliTurnInfo.State = interrupted ? .aborted : live ? .running : failed ? .failed : .ended
+            var visibleErrorIndices = Set<Int>()
+            do {
+                var recoveredInSegment = false
+                var keptUnrecovered = false
+                for index in pending.indices.reversed() {
+                    let item = pending[index]
+                    if item.kind == .user, !isCommandRecord(item.text), !isInterruptRecord(item.text) {
+                        recoveredInSegment = false
+                        keptUnrecovered = false
+                    } else if item.kind == .tool || item.kind == .thinking ||
+                              (item.kind == .assistant && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                        recoveredInSegment = true
+                    } else if item.kind == .notice, item.level == .error {
+                        if !recoveredInSegment && !keptUnrecovered {
+                            visibleErrorIndices.insert(index)
+                            keptUnrecovered = true
+                        }
+                    }
+                }
+            }
             var provisionalId: String?
             var abortedAssistants: [CliItem] = []
-            for var item in pending {
+            for (index, rawItem) in pending.enumerated() {
+                var item = rawItem
                 switch item.kind {
                 case .turn: continue
                 case .user:
@@ -732,6 +774,7 @@ public enum CliTranscript {
                 case .notice:
                     guard !item.text.isEmpty, item.taskEnd == nil else { continue }
                     if item.level == .info && !CliCompact.isNotice(item.text) { details.append(item); continue }
+                    if item.level == .error && !visibleErrorIndices.contains(index) { details.append(item); continue }
                 case .assistant:
                     if item.replyPhase != "final", item.replyPhase != "artifact" {
                         let nonEmpty = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1194,8 +1237,20 @@ public enum CliTranscript {
                     if item.text.count > lastText.count { blocks[blocks.count - 1] = .notice(id: id, level: .info, text: item.text) }
                     continue
                 }
-                if item.level == .error, let reason = modelFailureReason(item.text) { blocks.append(.notice(id: item.id, level: .error, text: "模型调用失败：" + reason)) }
-                else { blocks.append(.notice(id: item.id, level: item.level, text: item.text)) }
+                if item.level == .error {
+                    let text = displayErrorText(item.text)
+                    if case .notice(let id, .error, let lastText)? = blocks.last {
+                        let prev = splitErrorRepeat(lastText)
+                        let next = splitErrorRepeat(text)
+                        if prev.base == next.base {
+                            blocks[blocks.count - 1] = .notice(id: id, level: .error, text: "\(prev.base)（×\(prev.count + next.count)）")
+                            continue
+                        }
+                    }
+                    blocks.append(.notice(id: item.id, level: .error, text: text))
+                } else {
+                    blocks.append(.notice(id: item.id, level: item.level, text: item.text))
+                }
             case .turn: if item.phase == .aborted { blocks.append(.notice(id: item.id, level: .info, text: "已中断")) }
             }
         }
@@ -1709,12 +1764,28 @@ public enum CliTranscript {
         return commandRecordRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
+    private static func displayErrorText(_ raw: String) -> String {
+        if let reason = modelFailureReason(raw) { return "模型调用失败：" + reason }
+        return raw
+    }
+
+    private static func splitErrorRepeat(_ text: String) -> (base: String, count: Int) {
+        guard text.hasSuffix("）"),
+              let open = text.range(of: "（×", options: .backwards) else { return (text, 1) }
+        let digits = text[open.upperBound..<text.index(before: text.endIndex)]
+        guard let count = Int(digits), count >= 2 else { return (text, 1) }
+        return (String(text[..<open.lowerBound]), count)
+    }
+
     /// Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …"); nil for any other notice.
     /// The provider's raw wording is never shown (same rule as the web client).
     public static func modelFailureReason(_ text: String) -> String? {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
         func has(_ pattern: String) -> Bool { raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
-        guard has(#"^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b"#) else { return nil }
+        let apiPrefixed = has(#"^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b"#)
+        let bareTransportOrServer = !raw.hasPrefix("{") && has(#"\b(?:connection (?:error|reset|closed|lost|refused|timed out)|fetch failed|premature close|stream disconnected|socket hang up|terminated|internal server error|bad gateway|service unavailable|gateway timeout|too many requests|rate[\s_-]?limit(?:ed| exceeded)?|request timed out|timed out|overloaded|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b"#)
+        guard apiPrefixed || bareTransportOrServer else { return nil }
         var status = 0
         if let match = raw.range(of: #"\b[1-5]\d\d\b"#, options: .regularExpression) { status = Int(raw[match]) ?? 0 }
         if has("credit|quota|usage limit|billing|balance|insufficient|余额|额度") { return "模型服务的额度已用完" }
@@ -1722,8 +1793,9 @@ public enum CliTranscript {
         if status == 401 || status == 403 || has("authentication|api key|unauthori[sz]ed|forbidden|permission") { return "模型服务的密钥无效或没有权限" }
         if has("context|too long|maximum.*tokens|prompt is too long") { return "对话内容超出了模型的上下文长度" }
         if status == 404 || has("model.*not.*(found|exist|available)") { return "找不到这个模型，请换一个模型" }
-        if status == 529 || status >= 500 || has("overloaded|unavailable|internal server") { return "模型服务暂时不可用" }
-        if has("timeout|timed out|ECONN|ENOTFOUND|network|fetch failed|socket") { return "连接不上模型服务" }
+        if status == 408 || status == 504 || has("gateway timeout|request timed out|timed out|ETIMEDOUT") { return "模型服务响应超时" }
+        if status == 529 || status >= 500 || has("overloaded|unavailable|internal server|bad gateway") { return "模型服务暂时不可用" }
+        if has(#"timeout|ECONN|ENOTFOUND|EAI_AGAIN|EPIPE|network|fetch failed|socket|connection (?:error|reset|closed|lost|refused)|premature close|stream disconnected|\bterminated\b"#) { return "连接不上模型服务" }
         return "模型服务返回了错误"
     }
 
