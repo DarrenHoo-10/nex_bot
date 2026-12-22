@@ -44,7 +44,12 @@ export function connectorAccess(store: CoreStore, args: Record<string, unknown>)
     const name = text(args.tool, 200);
     if (!(JSON.parse(String(row.tools_json)) as ConnectorTool[]).some((tool) => tool.name === name)) throw new Error("连接器没有这个工具");
     if (!object(args.parameters ?? {}) || JSON.stringify(args.parameters ?? {}).length > 32_000) throw new Error("连接器参数无效或过大");
-    if (args.connectorVersion !== row.version) throw new Error("连接器配置或工具目录已变化，请重新读取工具目录");
+    if (typeof args.connectorVersion !== "number" || !Number.isSafeInteger(args.connectorVersion)) {
+      throw new Error("connector.call 缺少必填参数 connectorVersion（整数）；请将 connector.tools 返回的 connectorVersion 放在 broker 顶层。");
+    }
+    if (args.connectorVersion !== row.version) {
+      throw new Error("连接器配置或工具目录已变化，请重新读取 connector.tools 并在 broker 顶层传入最新的 connectorVersion");
+    }
     if (row.provider === "gmail") validateGmailArguments(name, (args.parameters ?? {}) as Record<string, unknown>);
     if (row.provider === "github") validateGithubArguments(name, (args.parameters ?? {}) as Record<string, unknown>);
   }

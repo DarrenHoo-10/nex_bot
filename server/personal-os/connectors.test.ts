@@ -68,6 +68,8 @@ describe("generic MCP connectors in disposable Core", () => {
     for (const bot of f.bots) await expect(module.execute({ bot_id: bot.id }, args, async () => {})).resolves.toHaveProperty("isError", false);
     expect(f.mcp.calls).toHaveLength(2);
     await expect(module.execute({ bot_id: f.bots[0].id }, { ...args, tool: "nonexistent_tool" }, async () => {})).rejects.toThrow("连接器没有这个工具");
+    await expect(module.execute({ bot_id: f.bots[0].id }, { action: "connector.call", connectorId: connector.id, tool: "echo", parameters: {} }, async () => {})).rejects.toThrow("缺少必填参数 connectorVersion");
+    await expect(module.execute({ bot_id: f.bots[0].id }, { ...args, connectorVersion: String(connector.version) }, async () => {})).rejects.toThrow("缺少必填参数 connectorVersion");
     await expect(module.execute({ bot_id: f.bots[0].id }, { ...args, connectorVersion: 1 }, async () => {})).rejects.toThrow("已变化");
     expect((await f.api("connectors/save", { ...connector, url: f.mcp.origin + "/other" })).status).toBe(200);
     expect(await f.current()).toMatchObject({ hasToken: false, grants: [], tools: [] }); expect(f.mcp.calls).toHaveLength(2);
