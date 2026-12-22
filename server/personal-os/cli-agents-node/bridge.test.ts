@@ -2656,6 +2656,43 @@ describe("media localization and startup prompts", () => {
     expect(t.messages.filter(m => m.type === "cli.request")).toHaveLength(0);
   });
 
+  it("reports the session as running, never as waiting for the user, while Claude's own dialog is open", async () => {
+    const t = await settingSession();
+    const id = t.ref.slice("claude:".length);
+    claudeLive(51, id, "idle");
+    await t.bridge.refreshSessions();
+    const states = () => t.messages.flatMap(m => m.type === "cli.sessions" ? m.upserts : []).filter(row => row.nativeId === id).map(row => row.state);
+    const before = states().length;
+    hc.onSend = (term, { text }) => {
+      if (text === "继续") { claudeLive(51, id, "busy"); return; }
+      claudeLive(51, id, "waiting");
+      term.status = { state: "blocked" };
+      term.screen = cacheDialog;
+    };
+    hc.onKeys = term => {
+      claudeLive(51, id, "idle");
+      term.status = { state: "idle" };
+      term.screen = "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ ";
+    };
+    expect(await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" })).toMatchObject({ ok: true });
+    claudeLive(51, id, "idle");
+    await until(() => states().at(-1) === "idle");
+    expect([...new Set(states().slice(before))]).toEqual(["running", "idle"]);
+  });
+
+  it("goes on once the screen confirms, while herdr-core still waits for a turn that never starts", async () => {
+    const t = await settingSession();
+    const guarded = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options?: { beforeSend?: () => Promise<void>; signal?: AbortSignal }) => {
+      const result = await guarded(params, options);
+      if (params.text === "继续") return result;
+      return new Promise<never>((_, reject) => options!.signal!.addEventListener("abort", () => reject(new HcError("hc_closed", "closed")), { once: true }));
+    };
+    hc.onSend = (term, { text }) => { if (text !== "继续") term.screen = "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ "; };
+    expect(await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" })).toMatchObject({ ok: true, result: { started: true } });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet", "继续"]);
+  });
+
   // Claude Code 2.1.355 on a wide terminal: the Ultracode switch shares the row with the levels.
   const wideSlider = [
     "  Effort",

@@ -548,6 +548,8 @@ export class CliAgentBridge {
   private readonly platform: NodeJS.Platform;
   private readonly store: CliLocalStore;
   private readonly settingChanges = new Map<CliSessionRef, AbortController>();
+  /** Sessions reported as running because of such a change. Outlasts it until Claude's own status has caught up. */
+  private readonly settingHolds = new Map<string, AbortController>();
   private readonly regenerating = new Set<CliSessionRef>();
   private readonly regenerationStops = new Map<CliSessionRef, (reason: string) => void>();
   private readonly lockDbKey: string;
@@ -938,6 +940,7 @@ export class CliAgentBridge {
       activeLeadRefs: () => this.activeLeadRefs,
       nexbotTerminals: () => this.nexbotTerminals(),
       terminalEffort: address => this.terminals.get(address)?.effort,
+      changingSettings: ref => this.settingHolds.has(ref),
       resolveAccountId: (row) => {
         const ref = cliRef(row.engine, row.nativeId);
         for (const info of this.terminals.values()) {
@@ -3029,6 +3032,8 @@ export class CliAgentBridge {
     for (const row of diff.upserts) {
       if (!harnessFor(row.engine)?.features.statusTurnFallback) continue;
       const ref = cliRef(row.engine, row.nativeId);
+      // Running for a settings change is not a turn: neither its start nor its end may count as one.
+      if (this.settingHolds.has(ref)) continue;
       const before = this.states.get(ref);
       this.states.set(ref, row.state);
       if (row.state === "running") this.cancelFallback(ref);
@@ -3055,7 +3060,10 @@ export class CliAgentBridge {
     if (this.detached || this.fallbackTimers.has(ref)) return;
     const timer = setTimeout(() => {
       this.fallbackTimers.delete(ref);
-      if (this.detached || this.discovery.get(ref)?.state !== "idle") return;
+      const row = this.discovery.get(ref);
+      // The turn before a settings change still ended.
+      const idle = row && this.settingHolds.has(ref) ? this.discovery.claudeLive(row.nativeId)?.state !== "running" : row?.state === "idle";
+      if (this.detached || !idle) return;
       this.turns.report(ref, "end", "status");
     }, this.options.turnFallbackMs ?? 3000);
     timer.unref?.();
@@ -7856,6 +7864,27 @@ export class CliAgentBridge {
     }
   }
 
+  /** Ends the hold once Claude reports the turn sent at `sentAt`, or without one, that its dialog is closed. */
+  private async releaseSettingHold(ref: CliSessionRef, nativeId: string, op: AbortController, sentAt?: number): Promise<void> {
+    // An older Claude Code writes no status to wait for.
+    const end = this.discovery.claudeLive(nativeId) ? Date.now() + 3000 : 0;
+    while (!this.detached && this.settingHolds.get(ref) === op && Date.now() < end) {
+      const live = await this.discovery.readClaudeLive(nativeId).catch(() => undefined);
+      // Claude can note the closed dialog a moment after the message was typed. That is not yet the new turn's end.
+      if (live && (sentAt === undefined ? live.state !== "waiting" : live.state === "running" || live.updatedAt >= sentAt + 200)) break;
+      await delay(150);
+    }
+    // A newer change took over.
+    if (this.settingHolds.get(ref) !== op) return;
+    this.settingHolds.delete(ref);
+    this.discovery.reapply({ flush: true });
+    const state = this.discovery.get(ref)?.state;
+    if (!state) return;
+    this.states.set(ref, state);
+    // The turn was over before Claude's status could be read.
+    if (sentAt !== undefined && state === "idle") this.armFallback(ref);
+  }
+
   private async sendWithClaudeSettings(
     hc: HcLike, ref: CliSessionRef, address: string, settings: ClaudeSessionSettings, text: string | undefined, deadline: number,
   ): Promise<CliOpResult["send"]> {
@@ -7880,12 +7909,12 @@ export class CliAgentBridge {
       const ended = state === "done" || state === "error";
       return { text: screen.complete ? screen.text : "", idle: screen.complete && (state === "idle" || ended), ended, turn: term.turn };
     };
-    const write = async (input: string) => {
+    const write = async (input: string, signal = op.signal, typing?: (before: string) => void) => {
       const params: HcSendParams = { terminal: address, text: input, if: "idle" };
-      let before = "";
+      let at = 0;
       // A local command never starts a turn, so herdr-core sits out its full wait (over 5 s, longer in a new terminal).
       const giveUpMs = Math.max(1, Math.min(12_000, deadline - Date.now()));
-      const result = await hc.sendGuarded(params, { giveUpMs, signal: op.signal, beforeSend: async () => {
+      const result = await hc.sendGuarded(params, { giveUpMs, signal, beforeSend: async () => {
         // A terminal that was just started or resumed needs a moment, and Claude still redraws its footer hints after a turn.
         const settleBy = Date.now() + 2000;
         for (let previous: Awaited<ReturnType<typeof inspect>> | undefined; ;) {
@@ -7895,7 +7924,8 @@ export class CliAgentBridge {
           // herdr has no "if done". Require an unchanged empty composer instead.
           if (ready && (!frame.ended || (previous?.text === frame.text && previous.turn === frame.turn))) {
             if (frame.ended) delete params.if;
-            before = frame.text;
+            typing?.(frame.text);
+            at = Date.now();
             return;
           }
           if (Date.now() >= settleBy || parsePromptScreen(frame.text)) throw failed();
@@ -7903,9 +7933,15 @@ export class CliAgentBridge {
           await delay(120);
         }
       } });
-      return { before, result };
+      return { at, result };
     };
-    const submit = async (command: string) => (await write(command)).before;
+    const submit = (command: string) => new Promise<{ before: string; reply: Promise<unknown>; release(): void }>((resolve, reject) => {
+      const waiting = new AbortController();
+      const reply = write(command, AbortSignal.any([op.signal, waiting.signal]),
+        before => resolve({ before, reply, release: () => waiting.abort() }));
+      // Refused before it was typed. Afterwards the caller has `reply` itself.
+      reply.catch(reject);
+    });
     const press = async (keys: string[], expected: string) => {
       let matched = false;
       await hc.keysGuarded!(address, keys, Math.min(deadline, Date.now() + 2000), (term, screen) => {
@@ -7925,6 +7961,9 @@ export class CliAgentBridge {
     };
     const timer = setTimeout(() => op.abort(), Math.max(1, deadline - Date.now()));
     this.settingChanges.set(ref, op);
+    this.settingHolds.set(ref, op);
+    this.discovery.reapply({ flush: true });
+    let sentAt: number | undefined;
     try {
       if (settings.model) {
         if (!await applyClaudeSetting(control, { model: settings.model })) throw failed();
@@ -7936,7 +7975,8 @@ export class CliAgentBridge {
         recordEffort(settings.effort);
       }
       if (!text) return { started: false, turn: 0 };
-      const { result } = await write(text);
+      const { at, result } = await write(text);
+      if (result.started === true) sentAt = at;
       return { started: result.started === true, turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0 };
     } catch (error) {
       if (refusedBeforeTyping(error) || (error instanceof HcError && error.kind === "blocked")) throw failed();
@@ -7946,6 +7986,7 @@ export class CliAgentBridge {
       clearTimeout(timer);
       op.abort();
       this.settingChanges.delete(ref);
+      this.track(this.releaseSettingHold(ref, nativeId, op, sentAt));
     }
   }
 

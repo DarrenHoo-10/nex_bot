@@ -8733,7 +8733,10 @@ private struct AgentComposer: View {
         }
     }
     private var canStop: Bool {
-        if model.queueState(for: session.key).queue?.compactEntry?.status == "claimed" { return false }
+        let queue = model.queueState(for: session.key).queue
+        if queue?.compactEntry?.status == "claimed" { return false }
+        // Core is still delivering a message. It refuses Stop until the session has taken it.
+        if queue?.entries.contains(where: { !$0.isHiddenInQueue && $0.status == "claimed" && $0.delivery != "steer" }) == true { return false }
         if case .send(let running) = composerMode { return running }
         return false
     }
