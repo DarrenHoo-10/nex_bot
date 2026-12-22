@@ -230,6 +230,8 @@ const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "pasteRanges" 
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
 const normalizeReconcileText = (text: string): string => text.replace(/\r\n/g, "\n").trim();
+/** A busy terminal can drop a line break out of a paste; the message is still the one that was sent. */
+const withoutLineBreaks = (text: string): string => normalizeReconcileText(text).replace(/\n/g, "");
 
 export class CliAgentWorkbench {
   /** Single-flight per logical session: a re-entrant pump sets this and runs once more. */
@@ -3370,7 +3372,7 @@ export class CliAgentWorkbench {
         !usedIds.has(item.id) &&
         !baseline?.knownUserIds.has(item.id) &&
         item.ts >= minTs &&
-        normalizeReconcileText(item.text) === expected,
+        withoutLineBreaks(item.text) === withoutLineBreaks(expected),
       );
       if (!matched) continue;
       const updated = Number(this.store.run(
