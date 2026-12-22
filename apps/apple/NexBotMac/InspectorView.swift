@@ -8,6 +8,7 @@ struct InspectorView: View {
     let botID: String
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
+    @State private var showExternalDevice = false
     private var tab: InspectorTab { ui.inspectorTab }
 
     private var bot: Bot? { workspace.bot(botID) }
@@ -64,7 +65,13 @@ struct InspectorView: View {
 
     private var profile: some View {
         VStack(spacing: 4) {
-            Button { AgentUI.shared.pickAvatar(botID) } label: {
+            Button {
+                if bot?.externalLinkedDeviceID != nil {
+                    showExternalDevice = true
+                } else {
+                    AgentUI.shared.pickAvatar(botID)
+                }
+            } label: {
                 Group {
                     if let bot, case .plush = workspace.appearance(bot) {
                         AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 144, animated: preferences.motionEnabled)
@@ -76,7 +83,17 @@ struct InspectorView: View {
                 }
                 .contentShape(Circle())
             }
-            .buttonStyle(.plain).help("更换头像").accessibilityLabel("更换 \(bot?.name ?? "") 的头像")
+            .buttonStyle(.plain)
+            .help(bot?.externalLinkedDeviceID != nil ? "设备操作或更换头像" : "更换头像")
+            .accessibilityLabel(bot?.externalLinkedDeviceID != nil ? "\(bot?.name ?? "") 设备操作" : "更换 \(bot?.name ?? "") 的头像")
+            .popover(isPresented: $showExternalDevice, arrowEdge: .bottom) {
+                ExternalBotDeviceSheet(workspace: workspace, botID: botID, onEditAvatar: {
+                    showExternalDevice = false
+                    AgentUI.shared.pickAvatar(botID)
+                }) {
+                    showExternalDevice = false
+                }
+            }
             Button { AgentUI.shared.editIdentity(botID) } label: {
                 Text(bot?.name ?? "").font(Theme.font(17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())

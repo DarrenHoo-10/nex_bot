@@ -95,11 +95,11 @@ export function ComposerControls({ external, mode, disabled, uploading, canExpor
       </>}
       <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onExport(); }}><Download size={18}/><span>导出对话</span><span className="menu-value">Markdown</span></button>
     </div>}
-    {!external && <>
+    {!external ? <>
     <ModelMenu composer label="选择模型" triggerClassName={compact ? "composer-model-trigger is-compact" : "composer-model-trigger"} displayValue={modelLabel} connections={connections} choice={choice}
       onChange={onModel} disabled={disabled} open={menu === "models"} onOpenChange={open => setMenu(current => open ? "models" : current === "models" ? null : current)}/>
     <ComposerContext {...context} open={menu === "context"} onOpenChange={open => setMenu(current => open ? "context" : current === "context" ? null : current)}/>
-    </>}
+    </> : <span className="composer-toolbar-spacer" aria-hidden="true"/>}
     {children}
   </div>;
 }
