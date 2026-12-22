@@ -1,5 +1,5 @@
 import type { State } from "./api";
-import { isCallRetention } from "./workspace-sync";
+import { isPrivacyUpdate } from "./workspace-sync";
 
 type Row = { key: string; scope: string; size: number; used: number; value: unknown };
 type Write = { scope: string; key: string; value: unknown };
@@ -372,7 +372,7 @@ export function authorizeLocalCache(sync: State["sync"], sessionId: string | und
     authorization ??= { sync, sessionId, agentScope: scope };
     return;
   }
-  const agentScope = authorization?.sessionId === sessionId && isCallRetention(authorization.sync, sync)
+  const agentScope = authorization?.sessionId === sessionId && isPrivacyUpdate(authorization.sync, sync)
     ? authorization.agentScope : scope;
   resetScope(scope, false);
   authorization = { sync, sessionId, agentScope };

@@ -32,7 +32,7 @@ export function useMemorySettings(state: State, active: boolean) {
     };
     void load(); const timer = setInterval(() => void load(), 5000);
     return () => { generation.current++; clearInterval(timer); };
-  }, [active, state.sync.privacyEpoch]);
+  }, [active, state.sync.coreId]);
   async function save(change: { enabled?: boolean } | { model: string; modelConnectionId: string | null } | { fallbackModel: string; fallbackConnectionId: string | null }) {
     if (!summary || saving.current) return;
     const current = generation.current;

@@ -2,7 +2,7 @@
 import { expect, it } from "vitest";
 import type { Job, State } from "./api";
 import { indexContactActivity } from "./components/ContactSidebar";
-import { reuseWorkspaceRows } from "./workspace-sync";
+import { refreshHistory, reuseWorkspaceRows } from "./workspace-sync";
 
 const sync = { coreId: "core", bootId: "boot", cursor: 7, privacyEpoch: 1 };
 const job: Job = {
@@ -35,6 +35,22 @@ it("shares equal workspace sections while checking order and nested fields indep
   expect(changed.approvals).toBe(previous.approvals);
   next.sync.privacyEpoch++;
   expect(reuseWorkspaceRows(previous, next)).toBe(next);
+});
+
+it("hides only messages withdrawn since the last sync and reads the whole window again", () => {
+  const messages = Array.from({ length: 50 }, (_, i) => ({ id: `m${i + 5}`, seq: i + 5 }));
+  const entry = { botId: "a", key: "a", messages, sync, olderEnd: false };
+  const next = { ...sync, privacyEpoch: 3, removed: [{ epoch: 1, ids: ["m6"] }, { epoch: 3, ids: ["m5", "m7"] }] };
+  const { scrub, update, removed } = refreshHistory(sync, next);
+  expect(removed).toEqual(["m5", "m7"]);
+  const kept = update(entry);
+  expect(kept.messages.map(row => row.seq).slice(0, 3)).toEqual([6, 8, 9]);
+  expect(kept).toMatchObject({ refreshFrom: 5, unverified: true, sync: { privacyEpoch: 3 } });
+  // A short window with earlier history asks for the latest page instead.
+  expect(update({ ...entry, messages: messages.slice(0, 40) }).sync.privacyEpoch).toBe(1);
+  expect(update({ ...entry, messages: messages.slice(0, 40), olderEnd: true }).sync.privacyEpoch).toBe(3);
+  const others = messages.slice(10);
+  expect(scrub(others)).toBe(others);
 });
 
 it("keeps the first eligible task and job and excludes external group activity", () => {

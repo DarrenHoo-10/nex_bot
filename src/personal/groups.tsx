@@ -12,6 +12,7 @@ import {
   type GroupFile,
 } from "../../shared/personal-groups";
 import { GroupAvatar, groupApi, refreshGroups, useGroupData, type Input } from "./GroupContacts";
+import { PRIVACY_CHANGE } from "./workspace-sync";
 import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 
 function People({ bots, selected, change }: { bots: RecordRow[]; selected: string[]; change(ids: string[]): void }) {
@@ -240,6 +241,40 @@ function GroupChat({
   const { active: actionMessage, toggle: toggleActions } = useMessageActions(id, !!selection);
   const [deleted,setDeleted] = useState<string[]>([]);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before }, { keepPreviousData: true });
+  const olderRef = useRef(olderPages);
+  olderRef.current = olderPages;
+  useEffect(() => {
+    let closed = false;
+    // The latest page reloads by itself. Earlier pages are read again behind the current ones.
+    const withdrawn = (event: Event) => {
+      const ids = (event as CustomEvent<string[]>).detail;
+      if (ids.length) {
+        setDeleted((previous) => [...previous, ...ids]);
+        setQuote((current) => current && ids.includes(current.id) ? undefined : current);
+        setAssign((current) => current && ids.includes(current.id) ? undefined : current);
+      }
+      const oldest = olderRef.current[0]?.seq, newest = olderRef.current.at(-1)?.seq;
+      if (oldest === undefined || newest === undefined) return;
+      void (async () => {
+        const fresh: GroupMessage[] = [];
+        for (let next = newest + 1; next > oldest;) {
+          const page = await groupApi<GroupHistory>("history", { groupId: id, before: next });
+          if (closed) return;
+          if (!page.messages.length) break;
+          fresh.unshift(...page.messages);
+          next = page.messages[0].seq;
+          if (!page.hasMore) break;
+        }
+        setOlderPages((current) => [...current.filter((m) => m.seq < oldest), ...fresh.filter((m) => m.seq >= oldest)]);
+      })().catch(() => {
+        if (closed) return;
+        setOlderPages([]);
+        setOlderHasMore(null);
+      });
+    };
+    window.addEventListener(PRIVACY_CHANGE, withdrawn);
+    return () => { closed = true; window.removeEventListener(PRIVACY_CHANGE, withdrawn); };
+  }, [id]);
   const field = useRef<HTMLTextAreaElement>(null);
   const [dictating, setDictating] = useState(false);
   const [editing, setEditing] = useState(false),

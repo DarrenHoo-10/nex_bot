@@ -214,6 +214,7 @@ struct MemoryWorkbench: View {
             }
             .padding(.top, 6)
         }
+        .onChange(of: workspace.sync?.privacyEpoch) { facts = []; answers = []; expanded = [:] }
         .iosToneConfirmSheet(
             item: $pendingForget,
             title: { _ in "确认遗忘这些记录？" },

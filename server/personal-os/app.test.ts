@@ -626,7 +626,7 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     const f = await fixture(), botId = String(f.bots[1].id);
     for (let i = 0; i < 450; i++) f.app.agents.publish(botId, "assistant", "message", `合成消息 ${i}`, `sync-fixture:${i}`);
     const headers = { Authorization: `Bearer ${f.token}` };
-    type SyncState = { sync: { privacyEpoch: number; cursor: number } };
+    type SyncState = { sync: { privacyEpoch: number; cursor: number; removed?: Array<{ epoch: number; ids: string[] }> } };
     const state = await (await fetch(f.app.origin + "/api/state", { headers })).json() as SyncState;
     let after = 0; const seen: string[] = [];
     for (let page = 0; page < 3; page++) {
@@ -638,6 +638,7 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
     const first = f.app.store.get("SELECT id FROM agent_messages WHERE bot_id=? AND seq=1", botId)!;
     f.app.store.run("UPDATE agent_messages SET content='[已遗忘]' WHERE id=?", first.id);
     const newer = await (await fetch(f.app.origin + "/api/state", { headers })).json() as SyncState;
+    expect(newer.sync.removed).toEqual([{ epoch: newer.sync.privacyEpoch, ids: [first.id] }]);
     expect(newer.sync.privacyEpoch).toBeGreaterThan(state.sync.privacyEpoch); expect(newer.sync.cursor).toBeGreaterThan(state.sync.cursor);
     const abort = new AbortController();
     const stream = await fetch(f.app.origin + "/api/events?after=999999999", { headers, signal: abort.signal });

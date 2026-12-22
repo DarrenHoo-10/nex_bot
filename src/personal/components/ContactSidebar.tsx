@@ -218,8 +218,8 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
         </div>
       ) : null}
       <div className="contact-groups">
-        {props.onGroup && <GroupContacts key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} visible={props.visible} appearances={appearances} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={railCollapsed} open={props.onGroup}/>}
-        {!railCollapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId,state.sync.bootId,state.sync.privacyEpoch])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{railCollapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
+        {props.onGroup && <GroupContacts key={state.sync.coreId} visible={props.visible} appearances={appearances} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={railCollapsed} open={props.onGroup}/>}
+        {!railCollapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{railCollapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
           // Working: the main chat has an unfinished non-group task, or a non-group background job is running or queued.
           const chat = chats.get(bot.id);
           const job = chat ? undefined : background.get(bot.id);

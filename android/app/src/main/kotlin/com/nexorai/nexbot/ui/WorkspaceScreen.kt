@@ -1501,6 +1501,9 @@ internal class AndroidWorkspace(
                                 frame.callRetention?.let { batch ->
                                     change.put("callRetention", JSONObject().put("since", batch.since).put("tasks", JSONArray(batch.tasks)))
                                 }
+                                frame.removed?.let { entries ->
+                                    change.put("removed", JSONArray(entries.map { JSONObject().put("epoch", it.epoch).put("ids", JSONArray(it.ids)) }))
+                                }
                                 event(generation, id, "change", change.toString())
                             }
                             LiveFrame.Revoked -> {

@@ -163,8 +163,28 @@ final class SyncTests: XCTestCase {
         XCTAssertTrue(core.recorded("/api/agents/messages").last!.query.contains("after=0"))
     }
 
-    func testPrivacyAndCoreChangesInvalidate() async throws {
-        for changed in [syncJSON(epoch: 1), syncJSON(core: "core-2")] {
+    func testPrivacyUpdateHidesWithdrawnMessagesAndReloadsInPlace() async throws {
+        let core = StubCore(), fake = Fake(); core.handle(fake.handler)
+        let store = makeStore(core); store.select("b1"); await store.refresh()
+        let conv = store.conversation(for: "b1"); conv.draft = "未发送"
+        store.diskCacheScope = LocalContentCache.digest("fixture-before-withdrawal")
+        let scope = store.agentWorkspaceScope, generation = store.workspaceGeneration
+        var next = syncJSON(epoch: 2)
+        next["removed"] = [["epoch": 2, "ids": ["m2"]]] as [[String: Any]]
+        store.handleChange(try JSONDecoder().decode(ChangeEvent.self, from: JSONSerialization.data(withJSONObject: next)))
+        XCTAssertNotNil(store.state)
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 3])
+        XCTAssertTrue(conv.unverified)
+        XCTAssertEqual(store.agentWorkspaceScope, scope); XCTAssertNil(store.contentCacheScope)
+        fake.lock.withLock { fake.sync = next; fake.seqs = [1, 3] }
+        await store.refresh()
+        XCTAssertEqual(conv.messages.map(\.seq), [1, 3]); XCTAssertFalse(conv.unverified)
+        XCTAssertEqual(conv.draft, "未发送"); XCTAssertEqual(store.workspaceGeneration, generation)
+        XCTAssertTrue(core.recorded("/api/agents/messages").last!.query.contains("after=0"))
+    }
+
+    func testCoreChangeInvalidates() async throws {
+        for changed in [syncJSON(core: "core-2")] {
             let core = StubCore(), fake = Fake(); core.handle(fake.handler)
             let store = makeStore(core); store.select("b1")
             let conv = store.conversation(for: "b1")

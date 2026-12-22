@@ -73,6 +73,12 @@ class SseTest {
     }
 
     @Test
+    fun `forwards withdrawn message ids to the workspace`() {
+        val live = SseFrame("""{"privacyEpoch":5,"removed":[{"epoch":5,"ids":["m1","m2"]}]}""", "change", null).toLiveFrame() as LiveFrame.Change
+        assertEquals(listOf(RemovedMessages(5, listOf("m1", "m2"))), live.removed)
+    }
+
+    @Test
     fun `decodes revoked and keeps unknown events as data`() {
         assertEquals(LiveFrame.Revoked, parse("event: revoked\ndata: {}\n\n").single().toLiveFrame())
         val unknown = parse("event: future-thing\ndata: x\n\n").single().toLiveFrame()

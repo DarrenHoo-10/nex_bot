@@ -139,7 +139,7 @@ export function useReading(book: LibraryBook, target: ReadingTarget, update: Upd
       scroll((blockId && byKey.get(anchorKey(target.chapterId, blockId))) || chapterNode, undefined, true);
       dirty = true;
     } else restore(target.restore ? target.restore.position : book.position);
-    if (!target.sourceId) view.focus({ preventScroll: true });
+    if (!target.sourceId && !target.restore?.still) view.focus({ preventScroll: true });
 
     const visibility = () => { if (document.hidden) flush(); schedule(); };
     const observer = new ResizeObserver(() => {

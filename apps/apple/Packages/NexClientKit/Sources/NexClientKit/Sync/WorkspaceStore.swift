@@ -102,6 +102,20 @@ public final class WorkspaceStore {
     @ObservationIgnored private var streamOpenedAt: Date?
 
     @ObservationIgnored private var topicWindows: [String: [AgentMessage]] = [:]
+    /// Topic windows kept through a privacy update that still have to be read again from their first row.
+    @ObservationIgnored private var staleTopicKeys: Set<String> = []
+    @ObservationIgnored private var privacyDeadline: Task<Void, Never>?
+    /// Rises when such a window could not be read again in time and must leave the screen.
+    public private(set) var expiredTopics = 0
+
+    func staleTopicStart(botID: String, topicID: String) -> Int? {
+        let key = botID + ":" + topicID
+        return staleTopicKeys.contains(key) ? topicWindows[key]?.first?.seq : nil
+    }
+    func didRereadTopic(_ messages: [AgentMessage], botID: String, topicID: String) {
+        let key = botID + ":" + topicID
+        if staleTopicKeys.remove(key) != nil { topicWindows[key] = Array(messages.suffix(250)) }
+    }
     @ObservationIgnored private var recentTopicKeys: [String] = []
     private var topicDrafts: [String: String] = [:]
     private var editingTopicMessageIDs: [String: String] = [:]
@@ -917,13 +931,45 @@ public final class WorkspaceStore {
         pendingGeneration = next
         needsLiveCatchUp = true
         topicCatchUpRequired = true
-        guard next.isCallRetention(after: previous) else { return }
+        guard next.isPrivacyUpdate(after: previous) else { return }
         retainedAgentScope = agentWorkspaceScope
         invalidateContentCache()
-        for conversation in conversations.values { conversation.expireCallDetails(from: previous, to: next) }
-        topicWindows = topicWindows.filter { _, rows in
-            !rows.contains { $0.removingExpiredCallDetails(from: previous, to: next) != $0 }
+        for conversation in conversations.values { conversation.applyPrivacyUpdate(from: previous, to: next) }
+        if next.isCallRetention(after: previous) {
+            topicWindows = topicWindows.filter { _, rows in rows.keeping(from: previous, to: next) == rows }
+            return
         }
+        topicWindows = topicWindows.mapValues { $0.keeping(from: previous, to: next) }
+        staleTopicKeys = Set(topicWindows.keys)
+        expireUnrefreshed()
+    }
+
+    /// Content that may have been withdrawn must not outlive a quiet reload that never succeeds.
+    private func expireUnrefreshed() {
+        privacyDeadline?.cancel()
+        privacyDeadline = Task { [weak self] in
+            repeat { try? await Task.sleep(for: .seconds(10)) } while !Task.isCancelled && self?.dropUnverified() == false
+        }
+    }
+
+    /// False while the open conversation waits behind another page: it is read again when it shows.
+    private func dropUnverified() -> Bool {
+        let openTopic = activeTopic.map { $0.bot + ":" + $0.id }
+        for (id, conversation) in conversations where id != selectedBotID { conversation.dropUnverified() }
+        for key in staleTopicKeys where key != openTopic {
+            topicWindows.removeValue(forKey: key)
+            staleTopicKeys.remove(key)
+        }
+        let conversation = selectedBotID.flatMap { conversations[$0] }
+        guard conversation?.unverified == true || !staleTopicKeys.isEmpty else { return true }
+        guard chatVisible else { return false }
+        conversation?.dropUnverified()
+        if let openTopic, staleTopicKeys.remove(openTopic) != nil {
+            topicWindows.removeValue(forKey: openTopic)
+            expiredTopics &+= 1
+        }
+        scheduleRefresh(after: 0)
+        return true
     }
 
     func handleChange(_ change: ChangeEvent) {
@@ -982,6 +1028,7 @@ public final class WorkspaceStore {
         cliNextStepWriteGeneration &+= 1
         cliNextStepInFlightSaves = 0
         clearLocalAssets()
+        privacyDeadline?.cancel(); privacyDeadline = nil; staleTopicKeys.removeAll()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
         if invalidateDisk {
             topicDrafts.removeAll(); editingTopicMessageIDs.removeAll(); pendingTopicInputs.removeAll(); sendingTopicBots.removeAll()
