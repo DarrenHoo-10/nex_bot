@@ -96,7 +96,7 @@ struct ExternalBotSheet: View {
 
     private var header: some View {
         HStack {
-            if selectedPlatform != nil && initialPlatform == nil {
+            if selectedPlatform != nil && rebindBotID == nil {
                 Button {
                     selectedPlatform = nil
                     pairing = nil

@@ -867,7 +867,7 @@ export function AgentDesktop() {
   const [deviceActionBusy, setDeviceActionBusy] = useState(false);
   const [deviceActionError, setDeviceActionError] = useState<{ kind: "wake" | "sleep"; deviceId: string; message: string } | null>(null);
   const [externalDeviceMenu, setExternalDeviceMenu] = useState<{ botId: string; anchor: HTMLElement; allowAvatarEdit?: boolean } | null>(null);
-  const [externalBotRebind, setExternalBotRebind] = useState<{ platform: ExternalBotPlatform; botId: string } | null>(null);
+  const [externalBotLaunch, setExternalBotLaunch] = useState<{ platform?: ExternalBotPlatform; botId?: string } | null>(null);
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
   const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
@@ -2472,7 +2472,7 @@ export function AgentDesktop() {
     if(selected.current===match.botId && !conversation)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
     else setBotId(match.botId);
   };
-  const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceMenu(null); setExternalBotRebind(null); setDialog(null); }, []);
+  const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceMenu(null); setExternalBotLaunch(null); setDialog(null); }, []);
   useEffect(() => {
     setExternalDeviceMenu(null);
   }, [page, showingAgentWorkspace]);
@@ -3054,14 +3054,14 @@ export function AgentDesktop() {
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
-    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onConnectExternal={() => { setExternalBotRebind(null); setDialog("external-bot"); }} onBotCreated={preview => {
+    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onConnectExternal={(platform) => { setExternalBotLaunch(platform ? { platform } : null); setDialog("external-bot"); }} onBotCreated={preview => {
     setCreatedBot({ scope: workspaceScope, preview });
     closeDialog();
     select(preview.id);
   }} onGroupCreated={id => {
     closeDialog();
     openGroup(id);
-  }}/> : dialog === "external-bot" ? <ExternalBotDialog initialPlatform={externalBotRebind?.platform} rebindBotId={externalBotRebind?.botId} onClose={closeDialog} onConnected={id => {
+  }}/> : dialog === "external-bot" ? <ExternalBotDialog key={`${externalBotLaunch?.platform ?? "pick"}:${externalBotLaunch?.botId ?? ""}`} initialPlatform={externalBotLaunch?.platform} rebindBotId={externalBotLaunch?.botId} onClose={closeDialog} onConnected={id => {
     closeDialog();
     void reload();
     select(id);
@@ -3479,7 +3479,7 @@ export function AgentDesktop() {
             onSleep={targetDeviceId ? () => void sleepExternalDeviceById(targetDeviceId) : undefined}
             onOpenDevices={targetDeviceId ? () => { setSidebarOpen(false); openSettings("devices"); } : undefined}
             onRebind={targetPlatform ? () => {
-              setExternalBotRebind({ platform: targetPlatform, botId: str(targetBot.id) });
+              setExternalBotLaunch({ platform: targetPlatform, botId: str(targetBot.id) });
               setDialog("external-bot");
             } : undefined}
             onEditAvatar={externalDeviceMenu.allowAvatarEdit ? editAvatar : undefined}

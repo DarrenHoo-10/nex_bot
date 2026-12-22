@@ -6,6 +6,7 @@ import { api, str, type RecordRow } from "../api";
 import { plushIds, type Appearance } from "../avatars/appearance";
 import { AgentAvatar } from "./AgentAvatar";
 import { uploadCustomAvatar } from "./AvatarPicker";
+import { EXTERNAL_BOT_PLATFORMS, type ExternalBotPlatform } from "../../../shared/external-bots";
 import { EXTERNAL_BOT_AVATARS } from "./external-bot-avatars";
 
 export type CreateHubMode = "menu" | "bot" | "group";
@@ -16,7 +17,7 @@ export interface CreateHubDialogProps {
   onClose(): void;
   onBotCreated(bot: { id: string; name: string; instructions: string; appearance_json: string }): void;
   onGroupCreated(id: string): void;
-  onConnectExternal?(): void;
+  onConnectExternal?(platform?: ExternalBotPlatform): void;
 }
 
 function hexRgba(hex: string, alpha: number): string {
@@ -280,14 +281,29 @@ export function CreateHubDialog({
               </button>
             </div>
             {onConnectExternal ? (
-              <button type="button" className="create-hub-external" onClick={onConnectExternal}>
-                <span className="create-hub-external-marks" aria-hidden="true">
-                  <img src={EXTERNAL_BOT_AVATARS.grok} alt="" draggable={false} />
-                  <img src={EXTERNAL_BOT_AVATARS.muse} alt="" draggable={false} />
-                </span>
-                <strong>外部 Bot</strong>
-                <span className="create-hub-sub">Grok Bot · Muse</span>
-              </button>
+              <div className="create-hub-external">
+                <button
+                  type="button"
+                  className="create-hub-external-title"
+                  onClick={() => onConnectExternal()}
+                >
+                  <strong>外部 Bot</strong>
+                </button>
+                <div className="create-hub-external-marks">
+                  {EXTERNAL_BOT_PLATFORMS.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`create-hub-external-avatar is-${item.id}`}
+                      aria-label={`接入 ${item.name}`}
+                      title={`接入 ${item.name}`}
+                      onClick={() => onConnectExternal(item.id)}
+                    >
+                      <img src={EXTERNAL_BOT_AVATARS[item.id]} alt="" draggable={false} />
+                    </button>
+                  ))}
+                </div>
+              </div>
             ) : null}
           </div>
         ) : mode === "bot" ? (
