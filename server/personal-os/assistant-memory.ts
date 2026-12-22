@@ -109,7 +109,7 @@ export class AssistantMemory {
   fallback(settings = this.globalSettings()) {
     return this.selected(settings, true);
   }
-  private memoryModels(settings: Row) {
+  memoryModels(settings = this.globalSettings()) {
     const fallback = this.fallback(settings);
     const provider = settings.model ? undefined : this.store.defaultConnection();
     const primary = settings.model ? this.selected(settings) : provider?.default_model && provider.enabled

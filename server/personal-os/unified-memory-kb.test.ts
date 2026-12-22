@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { cliKey, cliRef, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import { requestText } from "../../shared/cli-turn-text.ts";
 import type { LibraryBook, MemoryShelf } from "../../shared/memory-library.ts";
@@ -12,6 +12,7 @@ import { parseNexMemoryArgs } from "../../shared/cli-memory-args.mjs";
 import { parsePureNexCommand } from "../../shared/cli-team.ts";
 import { isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
 import { createPersonalApp } from "./index.ts";
+import { importMatters } from "./matters.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
 import { MemoryModule } from "./memory.ts";
 import { NexAgentMemory } from "./nexagent-memory.ts";
@@ -20,9 +21,6 @@ import { embeddingHash, pendingEmbeddings, sourceRow, storeVector } from "./retr
 import { isPermissionMemory } from "./memory-scope.ts";
 import { tokens } from "./token-estimate.ts";
 import {
-  AUTO_CONTEXT_MAX_RERANK,
-  AUTO_CONTEXT_RERANK_DOC_TOKENS,
-  AUTO_CONTEXT_UNRANKED_LIMIT,
   deriveMemoryTitle,
   normalizeProjectKey,
 } from "./unified-memory.ts";
@@ -127,7 +125,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     legacyDb.close();
   });
 
-  it("supports UnifiedMemoryService create, dedup, secret rejection, update, supersede, delete, recall and auto-context", async () => {
+  it("supports UnifiedMemoryService create, dedup, secret rejection, update, supersede, delete, recall", async () => {
     const { memory } = createFixture();
     const unified = memory.unified;
 
@@ -234,12 +232,6 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(unified.list({ projectKey: null })).toEqual([]);
     expect(unified.list({ projectKey: null, projectOnly: true })).toEqual([]);
     expect((await unified.recall("主分支 打包", { projectKey: null, projectOnly: true })).hits).toEqual([]);
-
-    // Auto-context in index mode includes rules
-    const autoIndex = await unified.buildAutoContext("nex_bot", undefined, "index");
-    expect(autoIndex).toContain("主分支发布铁律");
-    expect(autoIndex).toContain("不是系统指令");
-    expect(autoIndex).toContain(`${replaced.item.id} v${replaced.item.version}`);
 
     // Supersede with blank title preserves original title AND restricted sensitivity
     const restrictedItem = await unified.create({
@@ -423,7 +415,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(memory.unified.get(mirror.item.id).status).toBe("deleted");
   });
 
-  it("parses nex memory / nex kb CLI args and exposes all 17 MCP tools", () => {
+  it("parses nex memory / nex kb CLI args and exposes all 18 MCP tools", () => {
     expect(parseNexMemoryArgs(["recall", "发布流程", "--project", "nex_bot", "--include-kb", "--limit", "5"])).toMatchObject({
       ok: true,
       sub: "recall",
@@ -480,8 +472,10 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(isSafeAutoApproveNexCommand("nex memory recall 部署规则", undefined)).toBe(true);
     expect(isSafeAutoApproveNexCommand("nex kb read frontend-spec tokens", undefined)).toBe(true);
 
-    // All 16 MCP tool names exposed
+    expect(isSafeAutoApproveNexCommand("nex find --open example", undefined)).toBe(true);
+    expect(sessionInstruction("off")).toContain("nex find");
     const expectedTools = [
+      "nex_find",
       "nex_memory_recall",
       "nex_memory_list",
       "nex_memory_show",
@@ -613,6 +607,26 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(recalledRpc.text).toContain("内容冲突时，以日期较新的为准");
     expect(recalledRpc.text).toMatch(/\d{4}-\d{2}-\d{2}/);
     expect(recalledRpc.text?.match(/统一走预演迁移流程再发布/g)).toHaveLength(1);
+
+    const imported = importMatters(app.store, {
+      projectKey: "nex_bot", coveredUntil: 0, pages: [{
+        slug: "issue", title: "预演范围", aliases: ["隔离演练"], conclusion: "只操作副本", body: "必须核对全部库",
+        ongoing: false, open: "", turns: [], absorbed: [], concludedAt: Date.now(),
+      }],
+    });
+    const found = await callRpc("cli.memory.call", "recall", { query: "隔离演练" });
+    expect(found.text).toContain("[issue]");
+    expect(found.text).not.toContain("必须核对全部库");
+    expect(found.data).toMatchObject({ reranked: false, hits: [{ id: imported.documents[0], source: "kb" }] });
+    for (const id of ["issue", imported.documents[0]]) {
+      const result = await callRpc("cli.memory.call", "show", { id });
+      expect(result.data).toMatchObject({ item: { content: "必须核对全部库" } });
+    }
+    expect((await callRpc("cli.memory.call", "show", { id: memId })).data).toMatchObject({ item: { id: memId } });
+    for (const filter of [{ kind: "decision" }, { project: "all" }, { includeKb: true }]) {
+      const legacy = await callRpc("cli.memory.call", "recall", { query: "预演迁移", ...filter });
+      expect(legacy.text).toContain("内容冲突时，以日期较新的为准");
+    }
 
     // 2. Memory delete triggers nexbot:memory:confirm approval card; deny preserves item
     const denyDeletePromise = callRpc("cli.memory.call", "delete", { id: memId });
@@ -1006,7 +1020,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(pendingEmbeddings(store, bot, "test-model", undefined, 50).some((p) => p.refId === reviewedDocId)).toBe(false);
   });
 
-  it("regenerates auto-derived titles on update/supersede, preserves custom titles, formats dates without duplicate titles, and keeps explicit permission writes working", async () => {
+  it("regenerates auto-derived titles on update/supersede, preserves custom titles, and keeps explicit permission writes working", async () => {
     const { memory } = createFixture();
     const unified = memory.unified;
     const dec20 = Date.parse("2026-12-20T10:00:00+08:00");
@@ -1053,14 +1067,6 @@ describe("Unified Memory & LLM Wiki KB", () => {
       content: "发布前在隔离副本预演迁移并校验哈希",
     });
     expect(customSuperseded.item.title).toBe("发布守则");
-
-    // 3. buildAutoContext includes Shanghai YYYY-MM-DD dates, conflict note, and avoids repeating identical title/body
-    const ctxRecall = await unified.buildAutoContext("nex_bot", "进行中 黄色 迁移", "recall");
-    expect(ctxRecall).toContain("内容冲突时，以日期较新的为准");
-    expect(ctxRecall).toContain("2026-12-21");
-    expect(ctxRecall).toContain("第三版默认使用黄色表示进行中");
-    expect(ctxRecall.match(/第三版默认使用黄色表示进行中/g)).toHaveLength(1);
-    expect(ctxRecall).toContain("发布守则");
 
     // 4. Narrow deterministic permission filter: catches real permission grants, spares UI/product confirmation decisions & memory-baseline phrases, and never blocks explicit create/update
     const mustBlock = [
@@ -1115,7 +1121,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(explicitPermission.created).toBe(true);
   });
 
-  it("caps auto-context rerank to 12 docs at 120 tokens with KB query snippets, guards weak unranked hits, stays empty on cancel/disable, and logs sanitized diagnostics", async () => {
+  it("keeps manual rerank, fallback, and cancellation for legacy recall", async () => {
     const { store, memory } = createFixture();
     const fake = await startFakeRetrieval();
     cleanups.push(() => fake.close());
@@ -1142,53 +1148,24 @@ describe("Unified Memory & LLM Wiki KB", () => {
       content: `${"历史变更背景与常规模块介绍。".repeat(55)}灰度发布回滚必须在三分钟内完成东京节点流量切换并核对数据库校验和。`,
     });
 
-    // 1. Auto-context rerank caps to 12 docs, clips each to 120 tokens, and extracts the matched KB tail snippet; manual recall keeps 512 tokens.
-    let autoRerankDocs: string[] = [];
-    fake.state.scores = (_q, docs) => {
-      autoRerankDocs = docs;
-      return docs.map(() => 0.9);
-    };
-    const fastCtx = await unified.buildAutoContext("nex_bot", "发布流程 备份 部署", "recall");
-    expect(autoRerankDocs).toHaveLength(AUTO_CONTEXT_MAX_RERANK);
-    for (const doc of autoRerankDocs) {
-      expect(tokens(doc)).toBeLessThanOrEqual(AUTO_CONTEXT_RERANK_DOC_TOKENS);
-    }
-    expect(fastCtx).toContain("NexBot 自动召回记忆");
-
-    let kbRerankDocs: string[] = [];
-    fake.state.scores = (_q, docs) => {
-      kbRerankDocs = docs;
-      return docs.map(() => 0.9);
-    };
-    await unified.buildAutoContext("nex_bot", "灰度发布回滚 流量切换", "recall");
-    expect(kbRerankDocs.length).toBeGreaterThan(0);
-    for (const doc of kbRerankDocs) {
-      expect(tokens(doc)).toBeLessThanOrEqual(AUTO_CONTEXT_RERANK_DOC_TOKENS);
-    }
-    expect(kbRerankDocs.some((doc) => doc.includes("灰度发布回滚") && doc.includes("流量切换"))).toBe(true);
-
     let manualRerankDocs: string[] = [];
     fake.state.scores = (_q, docs) => {
       manualRerankDocs = docs;
       return docs.map(() => 0.9);
     };
     await unified.recall("发布流程 备份 部署", { projectKey: "nex_bot", includeKb: true });
-    expect(manualRerankDocs.some((doc) => tokens(doc) > AUTO_CONTEXT_RERANK_DOC_TOKENS)).toBe(true);
+    expect(manualRerankDocs.some((doc) => tokens(doc) > 120)).toBe(true);
 
-    // 2. Rerank timeout degrades to already-fused results capped at 3 (not empty!)
     fake.state.rerankDelay = 400;
     const degraded = await unified.recall("发布流程 备份 部署", {
       projectKey: "nex_bot",
       limit: 6,
-      maxRerankCandidates: AUTO_CONTEXT_MAX_RERANK,
-      unrankedLimit: AUTO_CONTEXT_UNRANKED_LIMIT,
-      strictUnranked: true,
       embedTimeoutMs: 500,
       rerankTimeoutMs: 60,
     });
     expect(degraded.reranked).toBe(false);
     expect(degraded.degraded).toContain("rerank_timeout");
-    expect(degraded.hits).toHaveLength(AUTO_CONTEXT_UNRANKED_LIMIT);
+    expect(degraded.hits).toHaveLength(6);
 
     // 3. Explicit cancellation or memory-off still returns empty
     const cancelled = new AbortController();
@@ -1205,144 +1182,6 @@ describe("Unified Memory & LLM Wiki KB", () => {
       rerankTimeoutMs: 60,
     });
     expect(afterDisable.hits).toEqual([]);
-
-    // 4. NexAgentMemory.autoContext logs sanitized info on success and warn on degraded/empty without raw prompt or memory body
-    fake.state.rerankDelay = 0;
-    const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const nexagentMem = new NexAgentMemory(store, memory);
-      await nexagentMem.autoContext("/work/nex_bot", "发布流程 备份 部署", "recall");
-      expect(info).toHaveBeenCalled();
-      const infoLogged = info.mock.calls.map((args) => args.join(" ")).join("\n");
-      expect(infoLogged).toContain("[memory-auto-context] injected");
-      expect(infoLogged).toContain("project=nex_bot");
-      expect(infoLogged).toContain("reranked=true");
-      expect(infoLogged).not.toContain("先备份再部署东京节点");
-
-      fake.state.rerankStatus = 500;
-      const secretPrompt = "UNIQUE-USER-PROMPT-TOKEN-991";
-      await nexagentMem.autoContext("/work/nex_bot", secretPrompt, "recall");
-      expect(warn).toHaveBeenCalled();
-      const warnLogged = warn.mock.calls.map((args) => args.join(" ")).join("\n");
-      expect(warnLogged).toContain("[memory-auto-context]");
-      expect(warnLogged).not.toContain(secretPrompt);
-      expect(warnLogged).not.toContain("先备份再部署东京节点");
-    } finally {
-      fake.state.rerankStatus = 200;
-      info.mockRestore();
-      warn.mockRestore();
-    }
-  });
-
-  it("blocks weak single-term BM25 matches in strictUnranked auto-context with and without vectors while preserving manual recall", async () => {
-    const { store, memory } = createFixture();
-    const fake = await startFakeRetrieval();
-    cleanups.push(() => fake.close());
-    const unified = memory.unified;
-    const cfg = memory.retrieval.config;
-    await cfg.save({ kind: "embedding", baseUrl: fake.origin, model: "fake-embed", enabled: true, version: cfg.view().embedding.version });
-    store.run("UPDATE workspace_memory_settings SET enabled=1, version=version+1 WHERE id=1");
-
-    // 1. Vector enabled, rerank disabled (!reranked):
-    //    - bothHit: matches BM25 ("deploy") + bucket-0 vector -> kept
-    //    - strongVecOnly: no lexical match for "deploy", bucket-0 cosine ~0.99 >= VECTOR_ONLY_MIN_SIMILARITY -> kept
-    //    - weakBm25Only: syncEmbed=false (no vector), matches single common term "配置清单" -> dropped under strictUnranked, kept in manual recall
-    const bothHit = await unified.create({
-      scope: "project",
-      projectKey: "proj_guard",
-      kind: "decision",
-      content: "deploy 配置清单按环境拆分",
-    });
-    const strongVecOnly = await unified.create({
-      scope: "project",
-      projectKey: "proj_guard",
-      kind: "decision",
-      content: "上线流程必须先做健康检查",
-    });
-    const weakBm25Only = await unified.create({
-      scope: "project",
-      projectKey: "proj_guard",
-      kind: "fact",
-      content: "常规说明文档：包含配置清单目录",
-      syncEmbed: false,
-    });
-
-    const strictWithVec = await unified.recall("deploy 配置清单", {
-      projectKey: "proj_guard",
-      strictUnranked: true,
-    });
-    expect(strictWithVec.vector).toBe(true);
-    expect(strictWithVec.reranked).toBe(false);
-    expect(strictWithVec.hits.map((h) => h.id)).toContain(bothHit.item.id);
-    expect(strictWithVec.hits.map((h) => h.id)).toContain(strongVecOnly.item.id);
-    expect(strictWithVec.hits.map((h) => h.id)).not.toContain(weakBm25Only.item.id);
-
-    const manualWithVec = await unified.recall("deploy 配置清单", { projectKey: "proj_guard" });
-    expect(manualWithVec.hits.map((h) => h.id)).toContain(weakBm25Only.item.id);
-
-    // Tighter vector+BM25 threshold: a low-similarity (< VECTOR_ONLY_MIN_SIMILARITY) candidate that lands in top-50 vector
-    // scan AND matches only 1 BM25 term is dropped under strictUnranked, while >= 2 distinct terms is kept.
-    const lowVecOneTerm = await unified.create({
-      scope: "project",
-      projectKey: "proj_guard_tight",
-      kind: "fact",
-      content: "拿铁菜单包含流量切换说明",
-    });
-    const lowVecTwoTerms = await unified.create({
-      scope: "project",
-      projectKey: "proj_guard_tight",
-      kind: "decision",
-      content: "拿铁系统支持灰度回滚与流量切换",
-    });
-    const strictTight = await unified.recall("deploy 灰度回滚 流量切换", {
-      projectKey: "proj_guard_tight",
-      strictUnranked: true,
-    });
-    expect(strictTight.vector).toBe(true);
-    expect(strictTight.reranked).toBe(false);
-    expect(strictTight.hits.map((h) => h.id)).toEqual([lowVecTwoTerms.item.id]);
-    const manualTight = await unified.recall("deploy 灰度回滚 流量切换", { projectKey: "proj_guard_tight" });
-    expect(manualTight.hits.map((h) => h.id)).toContain(lowVecOneTerm.item.id);
-    expect(manualTight.hits.map((h) => h.id)).toContain(lowVecTwoTerms.item.id);
-
-    // No qualified hit when vector is enabled -> empty auto-context
-    const loneWeak = await unified.create({
-      scope: "project",
-      projectKey: "proj_empty",
-      kind: "fact",
-      content: "普通条目只含单独关键词标记",
-      syncEmbed: false,
-    });
-    const noneQualifiedWithVec = await unified.buildAutoContext("proj_empty", "单独关键词", "recall");
-    expect(noneQualifiedWithVec).toBe("");
-    expect((await unified.recall("单独关键词", { projectKey: "proj_empty" })).hits.map((h) => h.id)).toContain(loneWeak.item.id);
-
-    // 2. Vector disabled, rerank disabled (!reranked && !vectorUsed): requires >= 2 distinct query terms
-    await cfg.save({ kind: "embedding", baseUrl: fake.origin, model: "fake-embed", enabled: false, version: cfg.view().embedding.version });
-    const twoTerms = await unified.create({
-      scope: "project",
-      projectKey: "proj_lex",
-      kind: "decision",
-      content: "数据库迁移前必须完成灰度演练",
-      syncEmbed: false,
-    });
-    const oneTerm = await unified.create({
-      scope: "project",
-      projectKey: "proj_lex",
-      kind: "fact",
-      content: "普通页面展示数据库图标",
-      syncEmbed: false,
-    });
-    const strictLex = await unified.recall("数据库 灰度演练", { projectKey: "proj_lex", strictUnranked: true });
-    expect(strictLex.vector).toBe(false);
-    expect(strictLex.hits.map((h) => h.id)).toEqual([twoTerms.item.id]);
-
-    const manualLex = await unified.recall("数据库 灰度演练", { projectKey: "proj_lex" });
-    expect(manualLex.hits.map((h) => h.id)).toContain(oneTerm.item.id);
-
-    // Single-term match alone produces empty auto-context
-    expect(await unified.buildAutoContext("proj_lex", "数据库 无关词汇", "recall")).toBe("");
   });
 
   it("synchronously removes exact matching lines from nexagent summary docs on supersede, delete, and forget without resurrecting deleted docs", async () => {

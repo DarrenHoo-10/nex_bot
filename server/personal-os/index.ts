@@ -290,9 +290,6 @@ export async function createPersonalApp(options: AppOptions) {
   // Memory health: a condition that needs the owner becomes a todo in their inbox, raised again only after it cleared.
   const health = new MemoryHealth(store, (alert) => todos.notice(alert.title, alert.detail));
   runtime.memory.personal.health = health;
-  // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
-  const nexagentMemory = new NexAgentMemory(store, runtime.memory);
-  runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const bookshelf = new MemoryBookshelf(runtime.memory);
   const reminders = new KnowledgeReminders(store, bookshelf, agents);
   if (push) push.allowReminder = (botId, source) => reminders.canNotify(botId, source);
@@ -438,6 +435,9 @@ export async function createPersonalApp(options: AppOptions) {
   push?.observe(cliHub, cliAttention);
   push?.observeBots(() => botActivityItems(store, vault));
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
+  // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
+  const nexagentMemory = new NexAgentMemory(store, runtime.memory, undefined, cliHub);
+  runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
   const cliNextStep = new CliNextStepService(cliHub, store);
   const autoApproval = new AutoApproval(store, cliHub, runtime, vault, callId => push?.approval(callId));

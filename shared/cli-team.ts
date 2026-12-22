@@ -963,6 +963,12 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       fileArgs: parsedTodo.fileArgs,
     };
   }
+  if (sub === "find") {
+    const args = tokens.slice(2);
+    if (args[0] === "--open" || args[0] === "--source") args.shift();
+    if (args.some(arg => arg.startsWith("-") && !["--json", "--help", "-h"].includes(arg))) return null;
+    return { bin, subcommand: "find", tokens, fileArgs: [] };
+  }
   if (sub === "memory") {
     const parsedMemory = parseNexMemoryArgs(tokens.slice(2));
     if (!parsedMemory.ok) return null;
