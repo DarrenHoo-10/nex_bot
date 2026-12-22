@@ -1750,7 +1750,7 @@ private val CLI_STREAM_METHODS = setOf("streamOpen", "dictationOpen", "streamTex
 internal val CLI_SESSION_KEY_PATTERN = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:(claude|codex|zcode|agy):[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$")
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()
 private val WORKSPACE_DARK_BG: Int = 0xFF161618.toInt()
-private const val THEME_BOOT_CSP_HASH = "'sha256-sqmx+b1AW17cx2Gmam7NxvAI0F9Aj8v1ZQQXHuQXtPY='"
+private const val THEME_BOOT_CSP_HASH = "'sha256-xR8ZFiBJokwZUNze+EEpvGaw0xPKMwAt+xYcsANWEpY='"
 
 internal fun workspaceCanvasColor(dark: Boolean): Int =
     if (dark) WORKSPACE_DARK_BG else WORKSPACE_LIGHT_BG
