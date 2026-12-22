@@ -37,7 +37,7 @@ private struct WorkspaceAgentAvatar: View {
 
 extension View {
     func cardStyle(radius: CGFloat = IOSToneRadius.lg, stroke: Color = Theme.hairline) -> some View {
-        modifier(IOSToneCardSurface(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), stroke: stroke))
+        modifier(CardSurface(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), stroke: stroke))
     }
 }
 
@@ -55,10 +55,10 @@ struct PillButtonStyle: ButtonStyle {
         let pressed = configuration.isPressed && isEnabled
         configuration.label
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(primary ? Theme.onInk : danger ? Theme.danger : Theme.foreground)
+            .foregroundStyle(primary ? Theme.primaryForeground : danger ? Theme.danger : Theme.foreground)
             .padding(.horizontal, 16).padding(.vertical, 8)
             .background(
-                primary ? Theme.ink : danger ? Theme.danger.opacity(0.10) : Theme.secondary,
+                primary ? Theme.primary : danger ? Theme.danger.opacity(0.10) : Theme.secondary,
                 in: shape
             )
             .overlay {

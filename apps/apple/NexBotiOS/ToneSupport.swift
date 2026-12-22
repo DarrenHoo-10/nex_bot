@@ -43,44 +43,6 @@ enum IOSToneBubble {
 
 // MARK: - Surfaces
 
-/// Opaque Tone card: 0.5pt hairline ring, subtle dark-mode top bevel, and layered soft shadow (no 1pt border).
-struct IOSToneCardSurface<S: InsettableShape>: ViewModifier {
-    let shape: S
-    var fill: Color = Theme.card
-    var stroke: Color = Theme.hairline
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        let dark = colorScheme == .dark
-        content
-            // shadow the card shape, not every text run inside it (offscreen passes made scrolling stutter)
-            .background(
-                shape.fill(fill)
-                    .shadow(color: dark ? Color.black.opacity(0.45) : Theme.shadowInk.opacity(0.05), radius: dark ? 2 : 1.5, y: 1)
-                    .shadow(color: dark ? Color.black.opacity(0.55) : Theme.shadowInk.opacity(0.10), radius: dark ? 16 : 14, y: dark ? 10 : 8)
-            )
-            .overlay {
-                if dark {
-                    shape
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.06), Color.clear],
-                                startPoint: .top,
-                                endPoint: .center
-                            ),
-                            lineWidth: 1
-                        )
-                        .allowsHitTesting(false)
-                }
-            }
-            .overlay {
-                shape
-                    .strokeBorder(stroke, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-    }
-}
-
 /// Compact raised paper surface for active segmented thumbs, selected tabs, and small opaque chrome buttons.
 struct IOSToneRaisedSurface<S: InsettableShape>: ViewModifier {
     let shape: S
@@ -149,11 +111,11 @@ struct IOSToneFloatingSurface<S: InsettableShape>: ViewModifier {
         content
             .background {
                 if reduceTransparency {
-                    shape.fill(Theme.card)
+                    shape.fill(Theme.popover)
                 } else {
                     ZStack {
                         shape.fill(.ultraThinMaterial)
-                        shape.fill(Theme.card.opacity(dark ? opacityDark : opacityLight))
+                        shape.fill(Theme.popover.opacity(dark ? opacityDark : opacityLight))
                     }
                 }
             }
@@ -167,55 +129,17 @@ struct IOSToneFloatingSurface<S: InsettableShape>: ViewModifier {
     }
 }
 
-/// Opaque Tone composer shell with 0.5pt hairline ring, quiet focus ring, and dictation glow.
-struct IOSToneComposerSurface: ViewModifier {
-    let focused: Bool
-    @ObservedObject var dictation: DictationController
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        let dark = colorScheme == .dark
-        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.xl, style: .continuous)
-        content
-            .background(shape.fill(Theme.card))
-            .overlay {
-                if dark {
-                    shape
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.06), Color.clear],
-                                startPoint: .top,
-                                endPoint: .center
-                            ),
-                            lineWidth: 1
-                        )
-                        .allowsHitTesting(false)
-                }
-            }
-            .overlay {
-                shape
-                    .strokeBorder(Theme.hairline, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: IOSToneRadius.xl)
-            .shadow(color: dark ? Color.black.opacity(0.36) : Theme.shadowInk.opacity(0.04), radius: 2, y: 1)
-            // docked, not floating: a short shadow like Web's composer
-            .shadow(color: dark ? Color.black.opacity(0.40) : Theme.shadowInk.opacity(0.06), radius: 8, y: 3)
-    }
-}
-
 // MARK: - Completion checkmark
 
-/// Solid circular completion checkmark: ink in light mode, green in dark mode (`Theme.done` / `Theme.onDone`).
 struct IOSToneDoneCheckmark: View {
     var size: CGFloat = 18
 
     var body: some View {
         ZStack {
-            Circle().fill(Theme.done)
+            Circle().fill(Theme.brandSoft)
             Image(systemName: "checkmark")
                 .font(.system(size: size * 0.52, weight: .semibold))
-                .foregroundStyle(Theme.onDone)
+                .foregroundStyle(Theme.done)
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -411,10 +335,6 @@ extension View {
 
     func iosToneFloatingSurface(radius: CGFloat = IOSToneRadius.lg) -> some View {
         modifier(IOSToneFloatingSurface(shape: RoundedRectangle(cornerRadius: radius, style: .continuous)))
-    }
-
-    func iosToneComposerSurface(focused: Bool, dictation: DictationController) -> some View {
-        modifier(IOSToneComposerSurface(focused: focused, dictation: dictation))
     }
 
     func iosTonePress(_ kind: TonePressTarget = .button) -> some View {

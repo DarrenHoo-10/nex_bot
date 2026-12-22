@@ -799,13 +799,13 @@ struct GroupMemberRosterRow: View {
                 HStack(spacing: 10) {
                     ZStack {
                         Circle()
-                            .strokeBorder(selected ? Theme.brand : Theme.borderStrong, lineWidth: 1.5)
-                            .background(Circle().fill(selected ? Theme.brand : .clear))
+                            .strokeBorder(selected ? Theme.primary : Theme.borderStrong, lineWidth: 1.5)
+                            .background(Circle().fill(selected ? Theme.primary : .clear))
                             .frame(width: 20, height: 20)
                         if selected {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Theme.primaryForeground)
                         }
                     }
                     AgentAvatar(appearance: appearance, size: 32)

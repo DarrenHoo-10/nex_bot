@@ -2,12 +2,12 @@ import SwiftUI
 import NexClientKit
 
 enum PortraitTheme {
-    static let card = Theme.dynamic(light: 0xFFFFFF, dark: 0x191918)
-    static let subtle = Theme.dynamic(light: 0xF2F2EF, dark: 0x141413)
-    static let ink = Theme.dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
-    static let line = Theme.dynamic(light: 0xE6E6E1, dark: 0x252522)
-    static let accent = Theme.dynamic(light: 0x1A1A17, dark: 0xEEEEEC)
-    static let onAccent = Theme.dynamic(light: 0xFFFFFF, dark: 0x111110)
+    static let card = Theme.card
+    static let subtle = Theme.inset
+    static let ink = Theme.ink
+    static let line = Theme.border
+    static let accent = Theme.primary
+    static let onAccent = Theme.primaryForeground
 }
 
 /// The web and Apple clients share transparent cels, registered to the uncropped portrait.

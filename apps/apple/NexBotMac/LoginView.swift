@@ -121,7 +121,7 @@ struct LoginView: View {
         HStack(spacing: 6) {
             Text("没有账号？").foregroundStyle(Theme.muted)
             Button("去注册") { NSWorkspace.shared.open(URL(string: "https://user.nexorai.com.cn/register/nexbot")!) }
-                .buttonStyle(.plain).foregroundStyle(Theme.brand)
+                .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
         }
         .font(Theme.font(13)).frame(maxWidth: .infinity).padding(.top, 8)
     }
@@ -189,8 +189,8 @@ struct LoginView: View {
                 if self.model.isLoggingIn { ProgressView().controlSize(.small) }
                 Text(self.model.isLoggingIn ? "正在登录…" : "登录").font(Theme.font(14, weight: .semibold))
             }
-            .foregroundStyle(Theme.onInk).frame(maxWidth: .infinity).frame(height: 44)
-            .background(Theme.ink.opacity(enabled ? 1 : 0.45), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            .foregroundStyle(Theme.primaryForeground).frame(maxWidth: .infinity).frame(height: 44)
+            .background(Theme.primary.opacity(enabled ? 1 : 0.45), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .shadow(color: enabled ? Theme.shadowInk.opacity(0.14) : .clear, radius: 10, y: 4)
             .contentShape(Rectangle())
         }

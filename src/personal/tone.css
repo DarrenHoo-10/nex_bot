@@ -112,7 +112,7 @@
 .rk-workspace .contact-item.todo-entry.is-selected svg { color: var(--foreground); }
 .rk-workspace .contact-item-heading strong { font-size: 14px; font-weight: 500; }
 .rk-workspace .contact-item-heading time { font-size: 12px; }
-.rk-workspace .contact-item-preview { font-size: 13px; }
+.rk-workspace .contact-item-preview { font-size: 12.5px; }
 .rk-workspace .contact-item-preview .is-working { color: var(--foreground); }
 .rk-workspace .contact-unread { font-size: 12px; box-shadow: none; }
 
@@ -283,10 +283,10 @@
 .nex-app-shell[data-dark="0"],
 .nex-app-shell[data-mode="agent"][data-dark="0"] {
   background: var(--background, var(--rail-bg));
-  --rail-bg: #f5f2eb;
+  --rail-bg: #f5f6f8;
   --rail-border: transparent;
   --rail-fg: #1a1a17;
-  --rail-muted: #6b6a63;
+  --rail-muted: #656a74;
   --rail-hover: rgba(26, 26, 23, 0.045);
   --rail-active-bg: #ffffff;
   --rail-active-fg: #1a1a17;

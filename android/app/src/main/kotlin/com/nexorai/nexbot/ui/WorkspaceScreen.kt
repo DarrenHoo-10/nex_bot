@@ -336,7 +336,7 @@ internal class AndroidWorkspace(
     var darkTheme by mutableStateOf(systemDark())
         private set
 
-    var canvasColor by mutableStateOf(if (systemDark()) Color(0xFF161616) else Color(0xFFFFFFFF))
+    var canvasColor by mutableStateOf(if (systemDark()) Color(0xFF161618) else Color(0xFFFFFFFF))
         private set
 
     val web = WebView(context).apply {
@@ -1410,7 +1410,7 @@ internal class AndroidWorkspace(
     private fun setTheme(dark: Boolean) {
         val color = workspaceCanvasColor(dark)
         darkTheme = dark
-        canvasColor = if (dark) Color(0xFF161616) else Color(0xFFFFFFFF)
+        canvasColor = if (dark) Color(0xFF161618) else Color(0xFFFFFFFF)
         web.setBackgroundColor(color)
         (context as? ComponentActivity)?.let {
             it.setTheme(if (dark) R.style.Theme_NexBot_Dark else R.style.Theme_NexBot_Light)
@@ -1749,7 +1749,7 @@ private const val CLI_RELAY_MAX_ID = 40
 private val CLI_STREAM_METHODS = setOf("streamOpen", "dictationOpen", "streamText", "streamBinary", "streamClose")
 internal val CLI_SESSION_KEY_PATTERN = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:(claude|codex|zcode|agy):[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$")
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()
-private val WORKSPACE_DARK_BG: Int = 0xFF161616.toInt()
+private val WORKSPACE_DARK_BG: Int = 0xFF161618.toInt()
 private const val THEME_BOOT_CSP_HASH = "'sha256-sqmx+b1AW17cx2Gmam7NxvAI0F9Aj8v1ZQQXHuQXtPY='"
 
 internal fun workspaceCanvasColor(dark: Boolean): Int =

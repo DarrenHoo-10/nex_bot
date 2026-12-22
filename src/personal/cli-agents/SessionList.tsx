@@ -354,7 +354,7 @@ const SessionRow = memo(function SessionRow({
       {hasChildren && <button type="button" className="na-child-count" disabled={filterActive}
         aria-label={(isOpen ? "收起" : "展开") + title + "的 " + childCount + " 个子会话" + (hasChildWaiting ? "，有待处理" : "")}
         aria-expanded={isOpen} onClick={() => handlers.onToggle(sessionKey)}>
-        <span>{childCount}{isOpen ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}</span>
+        <span>{childCount}</span>
       </button>}
       <button type="button" className="icon-button na-more" title={`会话操作 · ${AGENT_LABEL[engine]}`} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={title + "的操作"} onClick={e => handlers.onMoreClick(sessionKey, e.currentTarget)}>{engineMark}</button>
     </div>
@@ -1392,7 +1392,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   };
   useEffect(()=>{if(active&&showDeviceBar)updateDeviceStripMask()},[active,showDeviceBar,groups.length]);
   const taskEntry = tasks && <button type="button" className="na-tasks-entry" aria-pressed={tasks.selected} onClick={tasks.open}>
-      <ListChecks size={narrow ? 17 : 14} aria-hidden/><span>任务</span>
+      <ListChecks size={16} aria-hidden/><span>任务</span>
       {narrow && attention && attention.needsYou > 0
         ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou} 待处理</small>
         : attention && attention.needsYou > 0

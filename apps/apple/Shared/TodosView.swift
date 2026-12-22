@@ -168,7 +168,7 @@ struct TodosView: View {
                 HStack(spacing: 7) {
                     Image(systemName: "checkmark.circle.fill")
                         .symbolRenderingMode(.palette)
-                        .foregroundStyle(Theme.onDone, Theme.done)
+                        .foregroundStyle(Theme.done, Theme.brandSoft)
                     Text(toastText).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9)
@@ -1130,7 +1130,7 @@ struct TodosView: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: size))
                 .symbolRenderingMode(.palette)
-                .foregroundStyle(Theme.onDone, Theme.done)
+                .foregroundStyle(Theme.done, Theme.brandSoft)
         default: Image(systemName: "circle").font(.system(size: size)).foregroundStyle(Theme.muted)
         }
     }
@@ -1533,7 +1533,7 @@ private struct TodoEditorSheet: View {
                     .keyboardShortcut(.cancelAction)
                     .disabled(busy)
                 Button(busy ? "保存中…" : "保存") { Task { await save() } }
-                    .buttonStyle(.borderedProminent)
+                    .primaryProminentButton()
                     .keyboardShortcut(.defaultAction)
                     .disabled(busy || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -1843,7 +1843,7 @@ struct TodoDetailsPane: View {
                                             if step.done {
                                                 Image(systemName: "checkmark.square.fill")
                                                     .symbolRenderingMode(.palette)
-                                                    .foregroundStyle(Theme.onDone, Theme.done)
+                                                    .foregroundStyle(Theme.done, Theme.brandSoft)
                                             } else {
                                                 Image(systemName: "square")
                                                     .foregroundStyle(Theme.muted)

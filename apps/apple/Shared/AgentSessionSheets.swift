@@ -29,7 +29,7 @@ private struct AgentChip: View {
     var body: some View {
         Button(action: action) {
             Text(text).font(Theme.font(12)).lineLimit(1)
-                .foregroundStyle(on ? Theme.onInk : Theme.foreground)
+                .foregroundStyle(on ? Theme.primaryForeground : Theme.foreground)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(on ? Theme.nexAgentSolid : Theme.wash, in: Capsule())
         }
@@ -111,9 +111,7 @@ private struct CodexStepBlossom: View {
     let time: TimeInterval
     @Environment(\.colorScheme) private var scheme
 
-    private var color: Color {
-        scheme == .dark ? Color(hex: 0xECEBE6) : Color(hex: 0x171717)
-    }
+    private var color: Color { Theme.ink }
 
     private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
         let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
@@ -520,7 +518,7 @@ struct AgentForkSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }.buttonStyle(.bordered)
                 Button(busy ? "正在创建…" : title) { Task { await fork() } }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(busy || botId.isEmpty)
+                    .primaryProminentButton().disabled(busy || botId.isEmpty)
             }
         }
         .onAppear {
@@ -565,7 +563,7 @@ struct AgentSupervisionSheet: View {
                 Button("重试") { Task { await load() } }.buttonStyle(.bordered)
             }
             if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(Theme.danger) }
-            HStack { Spacer(); Button("完成") { dismiss() }.buttonStyle(.borderedProminent).tint(Theme.brand) }
+            HStack { Spacer(); Button("完成") { dismiss() }.primaryProminentButton() }
         }
         .task { await load() }
     }

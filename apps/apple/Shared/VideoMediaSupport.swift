@@ -251,7 +251,7 @@ struct ChatVideoViewer: View {
             if !errorText.isEmpty {
                 Text(errorText)
                     .font(.footnote)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.onDanger)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(Theme.danger.opacity(0.92), in: Capsule())

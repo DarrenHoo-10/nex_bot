@@ -73,8 +73,8 @@ func nextUserAnswer(
 
 private enum AskPalette {
     static let done = Theme.done
-    static let inkPrimary = Theme.ink
-    static let onInkPrimary = Theme.onInk
+    static let inkPrimary = Theme.primary
+    static let onInkPrimary = Theme.primaryForeground
     static let trough = Theme.secondary
 }
 

@@ -140,7 +140,7 @@ struct LoginView: View {
         if currentMode == .password && !IOSAppUpdater.isStoreChannel {
             HStack(spacing: 6) {
                 Text("没有账号？").foregroundStyle(Theme.muted)
-                Link("去注册", destination: URL(string: "https://user.nexorai.com.cn/register/nexbot")!).foregroundStyle(Theme.brand)
+                Link("去注册", destination: URL(string: "https://user.nexorai.com.cn/register/nexbot")!).foregroundStyle(Theme.brandInk)
             }
             .font(.footnote).frame(maxWidth: .infinity).padding(.top, 4)
         }
@@ -193,7 +193,7 @@ struct LoginView: View {
         loginButton(disabled: phoneDisabled, action: verify)
         if model.loginMethods.password {
             Button("已有邮箱账号？用邮箱登录") { mode = .password; focus = .account }
-                .buttonStyle(.plain).font(.footnote).foregroundStyle(Theme.brand).frame(maxWidth: .infinity)
+                .buttonStyle(.plain).font(.footnote).foregroundStyle(Theme.brandInk).frame(maxWidth: .infinity)
                 .disabled(model.isLoggingIn || model.isSendingCode)
         }
     }
@@ -223,8 +223,8 @@ struct LoginView: View {
     private func loginButton(disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(model.isLoggingIn ? "正在登录…" : "登录").font(.body.weight(.semibold))
-                .foregroundStyle(Theme.onInk).frame(maxWidth: .infinity).frame(height: 46)
-                .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                .foregroundStyle(Theme.primaryForeground).frame(maxWidth: .infinity).frame(height: 46)
+                .background(Theme.primary, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
         }
         .iosTonePress(.button)
         .disabled(disabled).opacity(disabled ? 0.45 : 1)
