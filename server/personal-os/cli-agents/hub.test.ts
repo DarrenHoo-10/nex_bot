@@ -2027,7 +2027,7 @@ describe("search, launch options and attachments", () => {
       wire("live", { liveIn: "nexbot", terminal: "t" }), wire("busy", { state: "running", liveIn: "terminal" }),
     ], { full: true });
     await until(() => f.app.cliHub.list().sessions.length === 5);
-    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref, terminal: "t" } } : defaultOp(message);
     const resumed = async (actor: string, id: string, launch = {}) => {
       await f.app.cliHub.continueSession(actor, keyOf(device, id), launch);
       return device.ops("continue").at(-1)!.args.permissions;
