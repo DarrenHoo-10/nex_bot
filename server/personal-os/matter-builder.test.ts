@@ -63,6 +63,7 @@ it('appends under the matching heading, replaces in place and keeps unrelated li
   expect(checked.page.body).toBe('## 已定的\r\n\r\n- 只做一次预演（记录 12-22）\r\n- 先备份（记录 12-22）\r\n- 备份配置（记录 12-22）\r\n\r\n## 注意\r\n- 慢 （12-20）  \r\n\r\n- 其余不变 （12-20）\r\n\r\n## 查明的\r\n- 未知性质（记录 12-22）');
   expect(checked.page).toMatchObject({ title: saved.title, conclusion: saved.conclusion, aliases: saved.aliases, ongoing: false, open: '待确认' });
   expect(() => validateMatter({ ...update, body: '整页改写' }, sources, saved)).toThrow('行操作');
+  expect(validateMatter({ ...update, open: '等用户定' }, sources, saved)).toMatchObject({ changed: true, page: { open: '等用户定', body: saved.body } });
 });
 
 it('cleans copied formatting, ignores invalid references and uses the latest cited date', () => {
@@ -289,6 +290,20 @@ it.each([false, true])('abandons writes and backoff when the settings version ch
   expect(complete).toHaveBeenCalledOnce();
   expect(state()).toMatchObject({ covered_until: 0, failures: 0 });
   expect(matterPages(db, 'demo')).toEqual([]);
+});
+
+it('reads split or badly closed answers page by page and retries the batch when a page is damaged', async () => {
+  const { db, memory, state } = fixture();
+  const second = { ...change, slug: 'restore', title: '备份恢复', aliases: [], facts: [{ ...fact, text: '先恢复 {"action":"x"} 再检查' }] };
+  const [a, b] = [change, second].map(page => JSON.stringify(page));
+  const answers = [`{"pages":[${a}]}\n\n{"pages":[${b.slice(0, -4)}`, `{"pages":[${a}]}]},${b}]}`];
+  const nex = new NexAgentMemory(db, memory, async () => answers.shift()!);
+  await nex.tick(undefined, at);
+  expect(matterPages(db, 'demo')).toEqual([]);
+  expect(state()).toMatchObject({ failures: 1, covered_until: 0 });
+  await nex.tick(undefined, at + 600_000);
+  expect(matterPages(db, 'demo').map(page => page.slug).sort()).toEqual(['backup', 'restore']);
+  expect(state()).toMatchObject({ covered_turn: 's0', failures: 0, last_error: null });
 });
 
 it('backs off three times then skips a corrupt turn and processes its neighbor', async () => {
