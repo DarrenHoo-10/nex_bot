@@ -439,7 +439,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
   // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
   const nexagentMemory = new NexAgentMemory(store, runtime.memory, undefined, cliHub);
-  runtime.memory.personal.external = async () => await nexagentMemory.tick();
+  runtime.memory.personal.external = async (signal) => await nexagentMemory.tick(signal);
   const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
   const cliNextStep = new CliNextStepService(cliHub, store);
   const autoApproval = new AutoApproval(store, cliHub, runtime, vault, callId => push?.approval(callId));

@@ -166,6 +166,9 @@ export function validateMatter(raw: unknown, sources: Map<string, Evidence>, old
 }
 
 const BACKOFF = [600_000, 3_600_000, 21_600_000];
+// The memory loop waits for this work: a backlog is spread over several rounds, and a slow model still gets time to answer.
+const BATCHES_PER_RUN = 3;
+const ANSWER_TIMEOUT_MS = 300_000;
 type Complete = (store: CoreStore, args: Parameters<typeof assistantCompletion>[1]) => Promise<string>;
 type Material = NonNullable<Awaited<ReturnType<typeof readMatterTurn>>>;
 
@@ -232,17 +235,20 @@ export class MatterBuilder {
       const book = matterBook(store, key);
       if (!book) continue;
       const current = () => enabled() && matterBook(store, key)?.id === book.id;
+      const embed = () => embedMatterPages(this.memory.retrieval, key, current, signal).catch(() => {});
+      // Imported and hand-written pages must be findable before the first batch looks for them.
+      await embed();
       if (bot && sessions.length) count += await this.process(key, sessions, String(book.id), String(bot), at, current, signal);
-      if (current()) await embedMatterPages(this.memory.retrieval, key, current, signal).catch(() => {});
+      if (count) await embed();
     }
     return count;
   }
 
   private async process(key: string, sessions: string[], book: string, botId: string, at: number, current: () => boolean, signal?: AbortSignal) {
     const { store } = this.memory;
-    let count = 0;
+    let count = 0, batches = 0;
     const sessionKeys = JSON.stringify(sessions);
-    while (current()) {
+    while (batches < BATCHES_PER_RUN && current()) {
       const state = store.get('SELECT * FROM matter_state WHERE project_key=?', key) ??
         { covered_until: 0, covered_turn: '', failures: 0, next_at: 0, retry_until: 0, retry_turn: '' };
       if (Number(state.next_at) > at) break;
@@ -313,8 +319,9 @@ export class MatterBuilder {
       });
       if (!stillVisible()) break;
       let changes: unknown[];
+      batches++;
       try {
-        const answer = await this.complete(store, { botId, purpose: MATTER_PURPOSE, ...models, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: Math.ceil(budget / 2) });
+        const answer = await this.complete(store, { botId, purpose: MATTER_PURPOSE, ...models, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: Math.ceil(budget / 2), timeoutMs: ANSWER_TIMEOUT_MS });
         const parsed = /^\s*\[\s*\]\s*$/.test(answer) ? { pages: [] } : jsonObject(answer);
         if (!Array.isArray(parsed.pages)) throw new Error('无效的整理结果');
         changes = parsed.pages;

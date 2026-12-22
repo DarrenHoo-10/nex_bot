@@ -478,7 +478,7 @@ describe('NexAgent decisions', () => {
         app.store.run(
           'UPDATE workspace_memories SET content=?, content_hash=?, updated_at=?, version=version+1 WHERE id=?',
           '并发改后规则D：日志保留三十天',
-          'concurrent-new-hash-d',
+          'd'.repeat(64),
           dec22,
           mLiveEdited.item.id,
         );
@@ -488,7 +488,7 @@ describe('NexAgent decisions', () => {
           title: mLiveEdited.item.title,
           content: '并发改后规则D：日志保留三十天',
           tags_json: '[]',
-          content_hash: 'concurrent-new-hash-d',
+          content_hash: 'd'.repeat(64),
           actor: 'owner',
           created_at: dec22,
         });

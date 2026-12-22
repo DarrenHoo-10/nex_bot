@@ -373,13 +373,14 @@ async function rankQueries(retrieval: Retrieval, key: string, queries: string[],
   const { store, config } = retrieval, { pagesOnly, signal } = options;
   const degraded: string[] = [];
   if (pagesOnly && !matterPages(store, key).length) return { rankings: [], vector: false, degraded, pages: [] };
-  const timeout = AbortSignal.timeout(600);
+  // A person waits for a lookup; the background builder embeds a whole batch at once.
+  const limit = pagesOnly ? 30_000 : 600, timeout = AbortSignal.timeout(limit);
   let dense: { model: string; vectors: Float32Array[] } | undefined;
   try {
     const cfg = config.embedding();
     if (cfg && queries.length && !queries.some(looksSecret)) {
       const input = pagesOnly ? queries : queries.map(q => q.slice(0, 3000));
-      const { vectors } = await withDeadline(vectorsFor(retrieval, cfg, input, signal ? AbortSignal.any([timeout, signal]) : timeout), 600);
+      const { vectors } = await withDeadline(vectorsFor(retrieval, cfg, input, signal ? AbortSignal.any([timeout, signal]) : timeout), limit);
       dense = { model: cfg.model, vectors };
     } else degraded.push('embedding_unavailable');
   } catch { degraded.push(timeout.aborted ? 'embedding_timeout' : 'embedding'); }
@@ -399,7 +400,7 @@ export async function rankMatters(retrieval: Retrieval, key: string, query: stri
 }
 
 export async function relatedMatters(retrieval: Retrieval, key: string, turns: { prompt: string; reply: string }[], signal?: AbortSignal) {
-  const queries = turns.map(t => [t.prompt, t.reply.slice(0, 300)].filter(Boolean).join('\n'));
+  const queries = turns.map(t => [t.prompt.slice(0, 600), t.reply.slice(0, 300)].filter(Boolean).join('\n'));
   const { pages, rankings } = await rankQueries(retrieval, key, queries, { pagesOnly: true, signal });
   // All first choices precede all second choices. The first occurrence is a page's best rank.
   const ids = new Set<string>();

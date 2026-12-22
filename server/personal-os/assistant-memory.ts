@@ -60,7 +60,8 @@ export class AssistantMemory {
   /** Memory health, wired by the app with the owner's todo inbox (memory-health.ts). */
   health?: MemoryHealth;
   /** Workspace-wide upkeep that is not one assistant's, run from the pump while memory is on and nothing runs: the NexAgent decisions (nexagent-memory.ts). */
-  external?: () => Promise<unknown>;
+  external?: (signal: AbortSignal) => Promise<unknown>;
+  private readonly externalStop = new AbortController();
   composeLibrary?: (settings: Row, signal: AbortSignal) => Promise<void>;
   constructor(readonly store: CoreStore, readonly changed: () => void = () => {}) {
     store.run("UPDATE assistant_usage SET status='unknown',finished_at=? WHERE status='running'", now());
@@ -295,7 +296,7 @@ export class AssistantMemory {
     if ((this.authorize && !await this.authorize()) || this.closing) return;
     await this.reviewDeletion();
     if (this.closing || !this.globalSettings().enabled || this.store.get("SELECT id FROM tasks WHERE status='running' AND ended_at IS NULL")) return;
-    try { await this.external?.(); } catch { /* it keeps its own backoff */ }
+    try { await this.external?.(this.externalStop.signal); } catch { /* it keeps its own backoff */ }
     if (this.closing) return;
     for (const candidate of this.store.all("SELECT s.* FROM assistant_memory_settings s JOIN bots b ON b.id=s.bot_id WHERE s.enabled=1 AND b.status='active' AND s.next_attempt<=? ORDER BY COALESCE(s.last_success,0)", now())) {
       const settings = this.settings(String(candidate.bot_id));
@@ -762,5 +763,5 @@ export class AssistantMemory {
     const stepStates=this.store.all('SELECT step,failures,next_at,error FROM assistant_memory_steps WHERE bot_id=?',botId);
     return {settings:{...settings,effective_daily_budget:effectiveDailyBudget(Number(settings.daily_budget))},steps:stepStates,totals,groups,trend,compression,historyRange,counts,calls:calls.slice(0,100),pending,imports:this.store.all('SELECT * FROM assistant_memory_imports WHERE bot_id=?',botId),memoryTokens:injected?.tokens??null,working:this.activeBot===botId,topics,migration,cost:null};
   }
-  async close(){this.closing=true;clearInterval(this.timer);this.pause();await Promise.allSettled([...this.requests.values()].map(request=>request.job));await this.pending;}
+  async close(){this.closing=true;clearInterval(this.timer);this.externalStop.abort();this.pause();await Promise.allSettled([...this.requests.values()].map(request=>request.job));await this.pending;}
 }
