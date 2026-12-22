@@ -890,7 +890,7 @@ struct DictationButton: View {
     private var pointerInput: some ViewModifier {
         #if os(macOS)
         let disabledPress: (@MainActor () -> Void)? = (disabled && !controller.isActive)
-            ? { onError("当前无法听写，请稍后重试") }
+            ? { @MainActor in onError("当前无法听写，请稍后重试") }
             : nil
         return MacHoldToTalk(
             isEnabled: !disabled && !controller.isActive,
