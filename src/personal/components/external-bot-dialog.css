@@ -62,6 +62,11 @@
   background: #ffffff;
 }
 
+.create-hub-external-avatar.is-dot {
+  border-radius: 50%;
+  background: #bbc1d3;
+}
+
 .create-hub-external-avatar:hover {
   transform: scale(1.06);
   border-color: var(--brand);
@@ -90,9 +95,26 @@
 
 .ext-bot-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  padding: 20px 22px 24px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 20px 18px 24px;
+}
+
+@media (max-width: 480px) {
+  .ext-bot-grid {
+    gap: 8px;
+    padding: 16px 14px 20px;
+  }
+  .ext-bot-card {
+    padding: 18px 8px 16px;
+  }
+  .ext-bot-avatar {
+    width: 56px;
+    height: 56px;
+  }
+  .ext-bot-card-name {
+    font-size: 14.5px;
+  }
 }
 
 .ext-bot-card {
@@ -148,6 +170,11 @@
 .ext-bot-avatar.is-muse {
   border-radius: 50%;
   background: #ffffff;
+}
+
+.ext-bot-avatar.is-dot {
+  border-radius: 50%;
+  background: #bbc1d3;
 }
 
 .ext-bot-avatar.is-lg {
@@ -350,13 +377,19 @@
   background: #ffffff;
 }
 
-.external-bot-avatar.is-muse .external-bot-avatar-frame::after {
+.external-bot-avatar.is-muse .external-bot-avatar-frame::after,
+.external-bot-avatar.is-dot .external-bot-avatar-frame::after {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
   border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
   pointer-events: none;
+}
+
+.external-bot-avatar.is-dot .external-bot-avatar-frame {
+  border-radius: 50%;
+  background: #bbc1d3;
 }
 
 /* Clickable message avatar for external bots with a linked cloud computer */

@@ -3451,7 +3451,7 @@ export function AgentDesktop() {
           const checkinEveryMinutes = typeof targetBot.external_checkin_every_minutes === "number" ? targetBot.external_checkin_every_minutes : null;
           return <ExternalDeviceMenu
             anchor={externalDeviceMenu.anchor}
-            botName={str(targetBot.name) || (targetPlatform === "muse" ? "Muse" : "Grok Bot")}
+            botName={str(targetBot.name) || (targetPlatform === "muse" ? "Muse" : targetPlatform === "dot" ? "Dot" : "Grok Bot")}
             hasLinkedDevice={Boolean(targetDeviceId)}
             deviceName={targetDeviceName}
             online={targetOnline}

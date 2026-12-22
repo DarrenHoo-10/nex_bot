@@ -36,7 +36,7 @@ import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
-import { externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
+import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { memorySharesSchema } from "./memory-shares-schema.ts";
 
 export type Row = Record<string, string | number | null>;
@@ -1246,6 +1246,30 @@ CREATE TABLE personal_connector_deliveries (
         this.insert("schema_migrations", { version: 121, checksum: hash(externalBotSignalMigration), applied_at: now() });
       }
     });
+    const dotPlatformReady = String(this.get("SELECT sql FROM sqlite_schema WHERE type='table' AND name='external_bots'")?.sql ?? "").includes("'dot'");
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=122") || !dotPlatformReady) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          if (!dotPlatformReady) {
+            const beforeBots = Number(this.get("SELECT COUNT(*) n FROM external_bots")?.n ?? 0);
+            const beforeCodes = Number(this.get("SELECT COUNT(*) n FROM external_bot_pairing_codes")?.n ?? 0);
+            this.db.exec(externalBotDotPlatformMigration);
+            const afterBots = Number(this.get("SELECT COUNT(*) n FROM external_bots")?.n ?? 0);
+            const afterCodes = Number(this.get("SELECT COUNT(*) n FROM external_bot_pairing_codes")?.n ?? 0);
+            if (beforeBots !== afterBots || beforeCodes !== afterCodes) {
+              throw new Error(`external_bots v122 rebuild lost rows (${beforeBots}->${afterBots}, ${beforeCodes}->${afterCodes})`);
+            }
+            if (this.get("PRAGMA foreign_key_check")) throw new Error("external_bots v122 foreign key check failed");
+          }
+          if (!this.get("SELECT version FROM schema_migrations WHERE version=122")) {
+            this.insert("schema_migrations", { version: 122, checksum: hash(externalBotDotPlatformMigration), applied_at: now() });
+          }
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
     if (!this.get("SELECT version FROM schema_migrations WHERE version=122")) this.transaction(() => {
       this.db.exec(memorySharesSchema);
       this.insert("schema_migrations", { version: 122, checksum: hash(memorySharesSchema), applied_at: now() });
