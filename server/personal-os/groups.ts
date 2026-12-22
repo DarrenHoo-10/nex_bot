@@ -844,9 +844,9 @@ export class GroupChats {
   /** An external bot posts like a bot task: it answers its oldest open delivery (same root and
    * quote), or continues the group's latest round. Mentions hand off under the usual limits, and
    * the op key is a group receipt so a retried request never posts twice. */
-  externalSend(botId: string, groupId: string, input: { content: string; mentions?: unknown; opKey: string; deliveryId?: string }) {
-    const actor: Actor = { session: "", bot: botId, callId: `ext:${groupId}:${input.opKey}` };
-    const payload = { groupId, content: input.content, mentions: ids(input.mentions), deliveryId: input.deliveryId ?? null };
+  externalSend(botId: string, groupId: string, input: { content: string; mentions?: unknown; opKey: string; deliveryId?: string; fileIds?: unknown }) {
+    const actor: Actor = { session: `ext-bot:${botId}`, bot: botId, callId: `ext:${groupId}:${input.opKey}` };
+    const payload = { groupId, content: input.content, mentions: ids(input.mentions), deliveryId: input.deliveryId ?? null, fileIds: ids(input.fileIds) };
     if (!this.store.isExternalBot(botId)) throw new IdentityError(403, "外部 Bot 不存在");
     if (this.access(groupId, actor).archived) throw new IdentityError(409, "群已归档");
     return this.receipt(actor, payload, "external-send", () => {
@@ -868,6 +868,20 @@ export class GroupChats {
       const seq = Number(this.store.get("SELECT seq FROM group_messages WHERE id=?", sent.id)!.seq);
       return { ...sent, seq };
     }) as { id: string; rootId: string; seq: number };
+  }
+
+  externalUploadFile(botId: string, groupId: string, input: Record<string, unknown>) {
+    const actor: Actor = { session: `ext-bot:${botId}`, bot: botId };
+    if (!this.store.isExternalBot(botId)) throw new IdentityError(403, "外部 Bot 不存在");
+    if (this.access(groupId, actor).archived) throw new IdentityError(409, "群已归档");
+    return this.files.upload(groupId, actor.session, input);
+  }
+
+  async externalReadFile(botId: string, groupId: string, fileId: string, download: boolean) {
+    const actor: Actor = { session: `ext-bot:${botId}`, bot: botId };
+    if (!this.store.isExternalBot(botId)) throw new IdentityError(403, "外部 Bot 不存在");
+    this.access(groupId, actor);
+    return this.files.read(groupId, text(fileId, 100), download);
   }
 
   /** External deliveries nobody answered within `maxAgeMs` fail so the round can be retried or summarized. */

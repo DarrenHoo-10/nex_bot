@@ -6,6 +6,7 @@ import { linuxInstallCommand } from "./linux-install.ts";
 import { assertPublicUrlSync, publicFetch } from "./net-guard.ts";
 import type { GroupChats } from "./groups.ts";
 import type { AgentModule } from "./agents.ts";
+import { chatAttachmentReference } from "../../shared/chat-attachments.ts";
 import {
   externalBotPlatformMeta,
   isExternalBotPlatform,
@@ -519,7 +520,7 @@ curl -sS -X POST "${origin}/api/ext/v1/device/link" \\
 > - 如果 \`mode\` 是 \`"hold"\`：先严格验证 leaseId 匹配 \`^[0-9a-f-]{36}$\`，leaseSeq、maxSec、idleSec 都是正整数（默认 maxSec=660、idleSec=180），无效立即停止。只把已验证的值拼入命令，调用一次 Shell 工具（超时设为 \`780000\` ms），前台运行：
 >   \`~/.local/bin/nexbot-node hold --lease "<leaseId>" --seq <leaseSeq> --max <maxSec 或 660> --idle <idleSec 或 180>\`
 >   命令结束后直接结束本次运行，不要多余回复。
-> - 如果 \`mode\` 是 \`"chat"\`（或未指定 mode）：用 \`~/.nexbot-ext/token\` 调用 \`GET ${origin}/api/ext/v1/inbox\`，逐个读取未读会话 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 并回复 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（JSON \`{"text":"...","opKey":"<唯一ID>"}\`）。分页读取到 hasMore 为 false；群聊回复带对应的 deliveryId，mentions 为成员 ID 数组。如果收到 \`401\` 立刻停止。
+> - 如果 \`mode\` 是 \`"chat"\`（或未指定 mode）：用 \`~/.nexbot-ext/token\` 调用 \`GET ${origin}/api/ext/v1/inbox\`，逐个读取未读会话 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\`（若消息含 \`attachments\`，用同一 Token 访问 \`${origin}<downloadPath>\` 下载原图/文件，或用 \`/read\` 解析）并回复 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（JSON \`{"text":"...","opKey":"<唯一ID>"}\`，可附 \`"attachments":["<id>"]\`）。分页读取到 hasMore 为 false；群聊回复带对应的 deliveryId，mentions 为成员 ID 数组。如果收到 \`401\` 立刻停止。
 
 ## 4. 注册 Webhook URL 并完成验收
 
@@ -575,7 +576,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
 > 读取 \`/workspace/shared/.nexbot-ext/token\`，用 \`Authorization: Bearer <token>\` 调用 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`。
 > - 如果返回 \`"idle": true\`：直接静默结束，无需向主人发送多余消息。
 > - 如果返回 \`401\`（凭据已失效或已解绑）：立刻停止不再重试，并分两次调用 \`automations.update\` 关闭本定时任务（先 \`is_enabled=false\`，再 \`status=completed\`）。
-> - 否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
+> - 否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`（若消息含 \`attachments\`，用同一 Token 访问 \`${origin}<downloadPath>\` 下载原图/文件），并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，可附 \`"attachments":["<id>"]\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
 
 建好后先调用一次 \`automations.run_now\` 确认后台执行能读取 \`/workspace/shared/.nexbot-ext/token\` 并正常访问 NexBot，随后调用 \`PUT ${origin}/api/ext/v1/checkin\`（Header \`Authorization: Bearer <token>\`，Body \`{"every": <实际分钟数>}\`）上报巡检间隔，最后简短告知主人已完成接入。
 
@@ -625,7 +626,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
 - \`script_timeout_secs\`: \`45\`
 - \`prompt\`:
 
-> 读取 \`~/.nexbot-ext/token\`，用 \`Authorization: Bearer <token>\` 调用 \`GET ${origin}/api/ext/v1/inbox\`。如果返回 \`"idle": true\` 直接结束；如果返回 \`401\` 立刻停止不再重试。否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
+> 读取 \`~/.nexbot-ext/token\`，用 \`Authorization: Bearer <token>\` 调用 \`GET ${origin}/api/ext/v1/inbox\`。如果返回 \`"idle": true\` 直接结束；如果返回 \`401\` 立刻停止不再重试。否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`（若消息含 \`attachments\`，用同一 Token 访问 \`${origin}<downloadPath>\` 下载原图/文件），并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，可附 \`"attachments":["<id>"]\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
 
 - \`script\`（纯 Bash 长轮询，无新消息时仅调用 \`silent\` 不唤醒大模型）：
 
@@ -974,7 +975,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
     if (chatId === "dm") {
       const prev = Number(this.store.get("SELECT inbox_read_seq FROM external_bots WHERE bot_id=?", botId)!.inbox_read_seq);
       const rows = this.store.all(
-        `SELECT seq,role,content,created_at FROM visible_agent_messages m
+        `SELECT id,seq,role,content,created_at FROM visible_agent_messages m
          WHERE bot_id=? AND seq>? AND role IN ('user','assistant')
          AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id)
          ORDER BY seq LIMIT ?`, botId, prev, count + 1,
@@ -983,10 +984,24 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
       if (page.length) this.store.run("UPDATE external_bots SET inbox_read_seq=MAX(inbox_read_seq,?) WHERE bot_id=?", page.at(-1)!.seq, botId);
       return {
         chatId, kind: "dm", hasMore: rows.length > count,
-        messages: page.map(row => ({
-          seq: Number(row.seq), text: String(row.content), createdAt: Number(row.created_at), new: row.role === "user",
-          author: row.role === "user" ? { role: "owner", human: true, yourOwner: true } : { role: "assistant", name: String(ext.bot_name), you: true },
-        })),
+        messages: page.map(row => {
+          const files = this.store.all(
+            "SELECT id,name,mime,size FROM chat_attachments WHERE message_id=? AND bot_id=? ORDER BY rowid ASC",
+            row.id,
+            botId,
+          ).map((f) => ({
+            id: String(f.id),
+            name: String(f.name),
+            mime: String(f.mime),
+            size: Number(f.size),
+            downloadPath: `/api/ext/v1/attachments/${encodeURIComponent(String(f.id))}`,
+          }));
+          return {
+            seq: Number(row.seq), text: String(row.content), createdAt: Number(row.created_at), new: row.role === "user",
+            ...(files.length ? { attachments: files } : {}),
+            author: row.role === "user" ? { role: "owner", human: true, yourOwner: true } : { role: "assistant", name: String(ext.bot_name), you: true },
+          };
+        }),
       };
     }
     if (!chatId.startsWith("group:")) throw new IdentityError(404, "会话不存在");
@@ -998,7 +1013,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
     );
     if (!member) throw new IdentityError(403, "无权访问此群聊");
     const rows = this.store.all(
-      `SELECT m.seq,m.sender_id,m.author,m.content,m.created_at,m.mentions,
+      `SELECT m.id,m.seq,m.sender_id,m.author,m.content,m.created_at,m.mentions,
         (SELECT id FROM group_deliveries WHERE message_id=m.id AND bot_id=? AND status='running' LIMIT 1) delivery_id
        FROM group_messages m WHERE m.group_id=? AND m.deleted_at IS NULL AND m.seq>? ORDER BY m.seq LIMIT ?`,
       botId, groupId, member.read_seq, count + 1,
@@ -1010,34 +1025,87 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
     );
     return {
       chatId, kind: "group", groupId, hasMore: rows.length > count,
-      messages: page.map(row => ({
-        seq: Number(row.seq), text: String(row.content), createdAt: Number(row.created_at), new: row.sender_id !== botId,
-        mentions: JSON.parse(String(row.mentions)), deliveryId: row.delivery_id,
-        author: row.sender_id ? { id: String(row.sender_id), name: String(row.author), human: false, you: row.sender_id === botId }
-          : { name: String(row.author), human: true, yourOwner: true },
-      })),
+      messages: page.map(row => {
+        const files = this.store.all(
+          "SELECT id,name,mime,size FROM group_files WHERE group_id=? AND message_id=? ORDER BY rowid ASC",
+          groupId,
+          row.id,
+        ).map((f) => ({
+          id: String(f.id),
+          name: String(f.name),
+          mime: String(f.mime),
+          size: Number(f.size),
+          downloadPath: `/api/ext/v1/groups/${encodeURIComponent(groupId)}/files/${encodeURIComponent(String(f.id))}`,
+        }));
+        return {
+          seq: Number(row.seq), text: String(row.content), createdAt: Number(row.created_at), new: row.sender_id !== botId,
+          mentions: JSON.parse(String(row.mentions)), deliveryId: row.delivery_id,
+          ...(files.length ? { attachments: files } : {}),
+          author: row.sender_id ? { id: String(row.sender_id), name: String(row.author), human: false, you: row.sender_id === botId }
+            : { name: String(row.author), human: true, yourOwner: true },
+        };
+      }),
     };
   }
 
   sendMessage(ext: Row, chatId: string, input: Record<string, unknown>) {
     const botId = String(ext.bot_id);
-    const content = text(input.text, 32_000);
+    const rawAttachments = input.attachments ?? input.fileIds;
+    const attachmentIds: string[] = [];
+    if (rawAttachments !== undefined) {
+      if (!Array.isArray(rawAttachments) || rawAttachments.length > 5) throw new IdentityError(400, "每条消息最多添加 5 个附件");
+      const seen = new Set<string>();
+      for (const item of rawAttachments) {
+        const fileId = text(item, 100);
+        if (seen.has(fileId)) throw new IdentityError(400, "附件列表不能重复");
+        seen.add(fileId);
+        attachmentIds.push(fileId);
+      }
+    }
+    const baseContent = attachmentIds.length ? optionalText(input.text, 32_000) : text(input.text, 32_000);
     const opKey = optionalText(input.opKey, 120) || id();
     if (chatId === "dm") {
       const source = `ext-bot-reply:${botId}:${opKey}`;
       const existing = this.store.get("SELECT id,seq FROM agent_messages WHERE source_key=?", source);
       if (existing) return { ok: true, chatId, messageId: existing.id, seq: existing.seq, duplicate: true };
-      const conversation = this.agents.mainConversation(botId);
-      const messageId = this.agents.publish(botId, "assistant", "message", content, source, null, botId, now(), conversation);
-      if (!messageId) throw new Error("消息未保存");
-      const seq = Number(this.store.get("SELECT seq FROM agent_messages WHERE id=?", messageId)!.seq);
-      this.notifyDmReply(botId, { messageId, seq, text: content });
+      const sessionTag = `ext-bot:${botId}`;
+      const published = this.store.transaction(() => {
+        const refs: string[] = [];
+        for (const fileId of attachmentIds) {
+          const row = this.store.get(
+            "SELECT id,name FROM chat_attachments WHERE id=? AND bot_id=? AND session_id=? AND message_id IS NULL",
+            fileId,
+            botId,
+            sessionTag,
+          );
+          if (!row) throw new IdentityError(400, "附件不可用或已绑定，请重新上传");
+          const ref = chatAttachmentReference(String(row.name), String(row.id));
+          if (!baseContent.includes(`/api/attachments/${String(row.id)}`)) refs.push(ref);
+        }
+        const content = [baseContent, ...refs].filter(Boolean).join("\n\n");
+        const conversation = this.agents.mainConversation(botId);
+        const messageId = this.agents.publish(botId, "assistant", "message", content, source, null, botId, now(), conversation);
+        if (!messageId) throw new Error("消息未保存");
+        for (const fileId of attachmentIds) {
+          this.store.run(
+            "UPDATE chat_attachments SET message_id=? WHERE id=? AND bot_id=? AND session_id=? AND message_id IS NULL",
+            messageId,
+            fileId,
+            botId,
+            sessionTag,
+          );
+        }
+        const seq = Number(this.store.get("SELECT seq FROM agent_messages WHERE id=?", messageId)!.seq);
+        return { messageId, seq, content };
+      });
+      this.notifyDmReply(botId, { messageId: published.messageId, seq: published.seq, text: published.content });
       this.changed();
-      return { ok: true, chatId, messageId, seq };
+      return { ok: true, chatId, messageId: published.messageId, seq: published.seq };
     }
     if (!chatId.startsWith("group:")) throw new IdentityError(404, "会话不存在");
     const sent = this.groups.externalSend(botId, chatId.slice(6), {
-      content, opKey, mentions: input.mentions, deliveryId: optionalText(input.deliveryId, 100) || undefined,
+      content: baseContent, opKey, mentions: input.mentions, deliveryId: optionalText(input.deliveryId, 100) || undefined,
+      ...(attachmentIds.length ? { fileIds: attachmentIds } : {}),
     });
     return { ok: true, chatId, messageId: sent.id, seq: sent.seq };
   }
