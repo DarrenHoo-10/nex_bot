@@ -17,13 +17,6 @@ export const CODEX_INPUT_HINTS = {
 
 export type CodexInputBlock = keyof typeof CODEX_INPUT_HINTS;
 
-const queueable = new Set<string>([CODEX_INPUT_HINTS.unrecognized, CODEX_INPUT_HINTS.footer, CODEX_INPUT_HINTS.unstable, CODEX_INPUT_HINTS.unavailable]);
-
-/** Only an asynchronous card reply may fall back after these definite pre-write failures. */
-export function canQueueCodexAnswer(message: string): boolean {
-  return queueable.has(message);
-}
-
 const allowed = new Set<string>(Object.values(CODEX_INPUT_HINTS));
 export function isCodexInputHint(value: unknown): value is string {
   return typeof value === "string" && allowed.has(value);

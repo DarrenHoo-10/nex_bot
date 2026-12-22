@@ -137,7 +137,7 @@ export function codexQuestionReply(callId: string, entries: readonly CodexQuesti
 export function parseCodexQuestionReply(text: string): CodexQuestionReplyEntry[] | null {
   const trimmed = text.trim();
   if (!trimmed.startsWith(REPLY_OPEN)) return null;
-  const end = trimmed.indexOf(REPLY_CLOSE);
+  const end = trimmed.lastIndexOf(REPLY_CLOSE);
   const body = trimmed.slice(REPLY_OPEN.length, end < 0 ? undefined : end).trim();
   let rows: unknown;
   try {
@@ -155,8 +155,9 @@ export function parseCodexQuestionReply(text: string): CodexQuestionReplyEntry[]
     } catch {
       id = undefined;
     }
-    const callId = Array.isArray(id) && typeof id[1] === "string" ? id[1] : "";
-    const index = Array.isArray(id) && typeof id[2] === "number" ? id[2] : 0;
+    if (!Array.isArray(id) || id[0] !== CODEX_ASYNC_QUESTION_TOOL || typeof id[1] !== "string" || !id[1].trim() ||
+        !Number.isSafeInteger(id[2]) || id[2] < 0 || !str(row.answer)) continue;
+    const [, callId, index] = id;
     out.push({ callId, index, question: typeof row.question === "string" ? row.question : "", answer: typeof row.answer === "string" ? row.answer : "" });
   }
   return out;
@@ -177,22 +178,34 @@ function timeOf(record: Rec): number {
 type QuestionChange = CodexAsyncQuestion | { answered: string[] } | "clear";
 
 function questionChange(line: string): QuestionChange | null {
-  if (!line.includes('"response_item"') || (!line.includes(CODEX_ASYNC_QUESTION_TOOL) && !line.includes('"user"'))) return null;
+  if (!line.includes(CODEX_ASYNC_QUESTION_TOOL) && !/"(?:user|user_message|UserMessage|turn_aborted|thread_rolled_back|task_started|turn_started)"/.test(line)) return null;
   let record: unknown;
   try { record = JSON.parse(line); } catch { return null; }
-  if (!isRec(record) || record.type !== "response_item" || !isRec(record.payload)) return null;
+  if (!isRec(record) || !isRec(record.payload)) return null;
   const payload = record.payload;
+  if (record.type === "event_msg") {
+    // Completion alone leaves an async question answerable. Cancellation or a new turn invalidates it.
+    if (["turn_aborted", "thread_rolled_back", "task_started", "turn_started"].includes(str(payload.type))) return "clear";
+    if (payload.type === "user_message") return userChange(str(payload.message));
+    if (payload.type === "item_completed" && isRec(payload.item) && payload.item.type === "UserMessage") return userChange(userText(payload.item));
+    return null;
+  }
+  if (record.type !== "response_item") return null;
   if (payload.type === "function_call" && payload.name === CODEX_ASYNC_QUESTION_TOOL) {
     const callId = str(payload.call_id);
     const entries = callId ? parseCodexAsyncQuestions(payload.arguments) : null;
     if (callId && entries) return { callId, ts: timeOf(record), entries };
   } else if (payload.type === "message" && payload.role === "user") {
-    const text = userText(payload);
-    const reply = parseCodexQuestionReply(text);
-    if (reply) return { answered: reply.map(row => row.callId) };
-    if (text.trim() && !NOT_THE_PERSON.test(text)) return "clear";
+    return userChange(userText(payload));
   }
   return null;
+}
+
+function userChange(text: string): QuestionChange | null {
+  if (text.trimStart().startsWith("<turn_aborted>")) return "clear";
+  const reply = parseCodexQuestionReply(text);
+  if (reply) return { answered: reply.map(row => row.callId) };
+  return text.trim() && !NOT_THE_PERSON.test(text) ? "clear" : null;
 }
 
 function applyChanges(previous: CodexAsyncQuestion[], changes: (QuestionChange | null)[]): CodexAsyncQuestion[] {
@@ -272,7 +285,7 @@ async function readChanges(file: string, oldest: number, previous?: QuestionCurs
       if (change) changes.push(change);
     }
     const cursor = { file, dev, ino, offset, anchor: await anchorAt(handle, offset) };
-    return { cursor, append, changes: changes.reverse() };
+    return { cursor, append, changes: changes.reverse(), complete: offset === size };
   } finally {
     await handle.close();
   }
@@ -305,7 +318,9 @@ interface OpenCard {
 
 /** The card id of one call: stable, so a re-read or a restart announces the same card and Core keeps one. */
 export function codexQuestionId(ref: CliSessionRef, callId: string): string {
-  return clipUnits(`codex-ask:${ref.slice(ref.indexOf(":") + 1)}:${callId}`, CLI_LIMITS.requestId);
+  const id = "codex-ask:" + ref.slice(ref.indexOf(":") + 1) + ":" + callId;
+  // Preserve existing IDs, but never collapse two long calls with the same prefix.
+  return id.length <= CLI_LIMITS.requestId ? id : "codex-ask:" + createHash("sha256").update(id).digest("hex");
 }
 
 export class CodexQuestions {
@@ -316,7 +331,7 @@ export class CodexQuestions {
   /** reads in flight per session, and whether another read was asked for meanwhile */
   private readonly reading = new Map<CliSessionRef, { again: boolean; file: string; done: Promise<boolean> }>();
   /** closes Core did not hear because the link was down; sent by relink() */
-  private readonly unsent: Array<{ id: string; by: "terminal" | "gone" }> = [];
+  private readonly unsent: Array<{ id: string; by: "terminal" | "gone" | "timeout" }> = [];
 
   constructor(private readonly options: CodexQuestionsOptions) {}
 
@@ -325,18 +340,23 @@ export class CodexQuestions {
   }
 
   owns(id: string): boolean {
-    return this.open.has(id);
+    const card = this.open.get(id);
+    if (!card) return false;
+    if (this.now() < card.message.expiresAt) return true;
+    this.close(card, "timeout");
+    this.remember(id);
+    return false;
   }
 
   hasPendingFor(ref: CliSessionRef): boolean {
-    for (const card of this.open.values()) if (card.ref === ref) return true;
+    for (const card of this.open.values()) if (card.ref === ref && this.owns(card.id)) return true;
     return false;
   }
 
   matches(ref: CliSessionRef, question: string): boolean {
     const normalized = question.replace(/\s+/g, "");
     for (const card of this.open.values()) {
-      if (card.ref === ref && card.question.entries.some(entry => entry.title.replace(/\s+/g, "") === normalized)) return true;
+      if (card.ref === ref && this.owns(card.id) && card.question.entries.some(entry => entry.title.replace(/\s+/g, "") === normalized)) return true;
     }
     return false;
   }
@@ -380,7 +400,7 @@ export class CodexQuestions {
     let batch;
     try {
       batch = this.options.readTail
-        ? { append: true, changes: (await this.options.readTail(file)).map(questionChange), cursor: undefined }
+        ? { append: true, complete: true, changes: (await this.options.readTail(file)).map(questionChange), cursor: undefined }
         : await readChanges(file, this.now() - CODEX_QUESTION_MAX_AGE_MS, this.cursors.get(ref));
     } catch (error) {
       this.options.log?.(`codex questions of ${ref}: ${String(error)}`);
@@ -412,7 +432,8 @@ export class CodexQuestions {
       this.open.set(id, { id, ref, question, message });
       if (this.options.linked()) this.options.emit(message);
     }
-    return true;
+    // A partial trailing record may be an answer or cancellation still being written.
+    return batch.complete;
   }
 
   /** The session left the list. */
@@ -422,7 +443,7 @@ export class CodexQuestions {
     for (const card of Array.from(this.open.values())) if (card.ref === ref) this.close(card, "gone");
   }
 
-  private close(card: OpenCard, by: "terminal" | "gone"): void {
+  private close(card: OpenCard, by: "terminal" | "gone" | "timeout"): void {
     if (this.open.get(card.id) !== card) return;
     this.open.delete(card.id);
     if (!this.options.emit({ type: "cli.request.resolved", id: card.id, by }) && this.unsent.length < 200) this.unsent.push({ id: card.id, by });
@@ -434,11 +455,11 @@ export class CodexQuestions {
   }
 
   /** What answering a card sends: the session and the reply text, or null when the card is dismissed (nothing is sent).
-   * The card stays open until `settle`, so a failed send can be tried again. Throws when the card is closed or the
+   * Only a definite pre-write refusal permits retry. Throws when the card is closed or the
    * answers do not cover every question. */
   reply(id: string, decision: "allow" | "deny", answers?: Readonly<Record<string, string>>): { ref: CliSessionRef; text: string } | null {
     const card = this.open.get(id);
-    if (!card) throw new CodexQuestionError("not_found", "request is closed");
+    if (!card || !this.owns(id)) throw new CodexQuestionError("not_found", "request is closed");
     if (decision === "deny") {
       this.settle(id);
       return null;
@@ -448,7 +469,7 @@ export class CodexQuestions {
     return { ref: card.ref, text: codexQuestionReply(card.question.callId, entries, answers) };
   }
 
-  /** The answer went out (or the card was dismissed): Core closes its copy itself. */
+  /** Close on dismissal, acceptance or ambiguous delivery. Core owns the durable receipt. */
   settle(id: string): void {
     this.open.delete(id);
     this.remember(id);
@@ -458,7 +479,7 @@ export class CodexQuestions {
   relink(): void {
     if (!this.options.linked()) return;
     for (const closed of this.unsent.splice(0)) this.options.emit({ type: "cli.request.resolved", ...closed });
-    for (const card of this.open.values()) this.options.emit(card.message);
+    for (const card of this.open.values()) if (this.owns(card.id)) this.options.emit(card.message);
   }
 
   /** Resolves all open Codex question cards as `gone` and returns closed request IDs (S2.35). */

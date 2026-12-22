@@ -179,6 +179,10 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     writeHandoffJournalAtomic(journalPath, valid);
     expect(readHandoffJournalStrict(journalPath)).toEqual(valid);
 
+    // The rollback cause is a stage code, never a raw exception or profile path.
+    writeHandoffJournalAtomic(journalPath, { ...valid, rollbackReason: "failed: /profile" });
+    expect(() => readHandoffJournalStrict(journalPath)).toThrow();
+
     // Corrupt JSON -> fail closed
     writeFileSync(journalPath, "{not-valid-json", "utf8");
     expect(() => readHandoffJournalStrict(journalPath)).toThrow();
@@ -237,6 +241,17 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     expect(directRes.directSwap).toBe(true);
     expect(directSwapped).toBe(true);
     expect(directConnects).toBe(0);
+
+    // A Windows direct swap has no active daemon to expose a failed install.
+    const stale = await completeSwappedUpdateHandoff({
+      journalPath: directJournal,
+      journal: { ...directRes.journal, phase: "swapping" },
+      installedVersion: "0.2.83",
+      connectIpc: async () => { throw new Error("unexpected IPC"); },
+      launchDaemon: async () => { throw new Error("unexpected launch"); },
+    });
+    expect(stale).toMatchObject({ ok: false, status: "failed", reason: "installed_version_mismatch" });
+    expect(readHandoffJournalStrict(directJournal)?.phase).toBe("failed");
 
     // 2. Profile A has NO GUI open, holds `runtime.lock` with an in-flight command; Profile B is idle and triggers update!
     const locksA = new ProfileLockManager(profileA);
@@ -970,7 +985,7 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     expect(epRes.reason).toBe("endpoints_not_reclaimed");
   });
 
-  it("coordinates Windows pre-installer handoff, preserves --profile & --origin + --auto-relaunch, and finalizes post-boot swapping journal via completeSwappedUpdateHandoff", async () => {
+  it.each(["0.2.84", "0.2.83"])("restores Windows profiles after Setup and commits only the target GUI (booted %s)", async (appVersion) => {
     // 1. Relaunch arg preservation
     expect(
       buildUpdateRelaunchArgs([
@@ -1105,7 +1120,8 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     expect(existsSync(persisted!.previousVersionPath)).toBe(true);
     expect(existsSync(persisted!.previousManifestPath)).toBe(true);
 
-    // 3. Post-boot finalization resumes the `"swapping"` journal, launches candidate, verifies local readiness, commits, and cleans up backup!
+    // Even failed Setup can relaunch a healthy old GUI with the same executable path.
+    const booted = appVersion === "0.2.84" ? cand : prev;
     let candLock: Awaited<ReturnType<ProfileLockManager["acquireRuntimeLock"]>> | null = null;
     cleanups.push(() => { candLock?.release(); });
     writeFileSync(path.join(profileDir, "client-instance-id"), "work-device\n");
@@ -1118,9 +1134,10 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
       defaultProfileDir: path.join(root, "default"),
       requireCodeSignature: true,
       guiExecutable: currentExe,
-      candidateRuntime: { runtimeDir: cand.runtimeDir, rootDigest: cand.rootDigest },
-      candidateManifestPath: cand.trustedManifestCopy,
-      candidateAnchorRootDigest: cand.rootDigest,
+      appVersion,
+      candidateRuntime: booted,
+      candidateManifestPath: booted.trustedManifestCopy,
+      candidateAnchorRootDigest: booted.rootDigest,
       connectIpc: async () => makeMockIpc(),
       spawnImpl: (command: string, args: string[], opts: { cwd: string }) => {
         launches.push({ command, args, cwd: opts.cwd });
@@ -1129,9 +1146,16 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
       verifyProcessExited: async () => "alive_or_unverified",
       pollIntervalMs: 10,
     });
+    expect(launches).toHaveLength(1);
+    if (booted === prev) {
+      expect(finalized).toMatchObject({ ok: false, status: "failed", reason: "installed_version_mismatch" });
+      expect(readHandoffJournalStrict(jPath)?.phase).toBe("failed");
+      expect(existsSync(persisted!.previousVersionPath)).toBe(true);
+      expect(existsSync(persisted!.previousManifestPath)).toBe(true);
+      return;
+    }
     expect(finalized.ok).toBe(true);
     expect(finalized.status).toBe("committed");
-    expect(launches).toHaveLength(1);
     expect(launches[0]?.command).toBe(path.join(cand.runtimeDir, "node.exe"));
     expect(launches[0]?.cwd).toBe(os.tmpdir());
     expect(launches[0]?.args[0]).toBe(path.join(cand.runtimeDir, "client-node", "desktop-daemon.js"));
@@ -1145,7 +1169,7 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     expect(existsSync(persisted!.previousVersionPath)).toBe(false);
   });
 
-  it("resumes on-disk swapping journal after main process exit and executes F03 rollback when candidate fails/hangs (S3.06)", async () => {
+  it.each([true, false])("keeps the original Windows failure when rollback readiness is %s (S3.06)", async (rollbackReady) => {
     const root = makeTempDir("nex-s3-win-post-exit-rb-");
     const installDir = path.join(root, "install");
     const localAppData = path.join(root, "local-appdata");
@@ -1219,11 +1243,13 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
       localAppData,
       profileDir,
       defaultProfileDir: profileDir,
+      appVersion: "0.2.84",
       candidateRuntime: { runtimeDir: cand.runtimeDir, rootDigest: cand.rootDigest },
       candidateManifestPath: cand.trustedManifestCopy,
       candidateAnchorRootDigest: cand.rootDigest,
       connectIpc: async () => {
         if (!rolledBack) throw new Error("candidate IPC unresponsive");
+        if (!rollbackReady) throw new Error("previous IPC unresponsive");
         return makeMockIpc();
       },
       spawnImpl: (command: string, args: string[]) => {
@@ -1243,10 +1269,19 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
       },
       verifyProcessExited: async (pid: number) => (pid === 8002 && !candAlive ? "exited" : "alive_or_unverified"),
       candidateReadyTimeoutMs: 70,
+      rollbackReadyTimeoutMs: rollbackReady ? 20_000 : 70,
       pollIntervalMs: 10,
     });
 
     expect(finalized.ok).toBe(false);
+    const jPath = resolveHandoffJournalPath({ installDir, localAppData });
+    expect(readHandoffJournalStrict(jPath)?.rollbackReason).toBe("candidate_ready_timeout");
+    if (!rollbackReady) {
+      expect(finalized).toMatchObject({ status: "failed", reason: "rollback_ready_timeout" });
+      expect(finalized.rollbackRuntime).toBeUndefined();
+      expect(readHandoffJournalStrict(jPath)?.phase).toBe("failed");
+      return;
+    }
     expect(finalized.status).toBe("rolled_back");
     expect(finalized.reason).toBe("candidate_ready_timeout");
     expect(terminated).toEqual([{ pid: 8002, createTime: "ct-8002" }]);
@@ -1256,7 +1291,6 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     expect(launches[1]?.args[0]).toBe(path.join(previous, "client-node", "desktop-daemon.js"));
     expect(launches[1]?.args).toContain("--profile=default");
     expect(finalized.rollbackRuntime?.nodePath).toBe(launches[1]?.command);
-    const jPath = resolveHandoffJournalPath({ installDir, localAppData });
     expect(readHandoffJournalStrict(jPath)?.phase).toBe("rolled_back");
 
     // Closing the window leaves a live rollback daemon. A stale journal must not revive it.

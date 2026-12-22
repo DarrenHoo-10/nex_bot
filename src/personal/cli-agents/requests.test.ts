@@ -23,6 +23,23 @@ describe("pending lists", () => {
     expect(shownCards(store.get(key)!, NOW).map(r => r.view.id)).toEqual(["approve", "menu", "async"]);
   });
 
+  it.each([["ok", "delivered"], ["queued", "queued"], ["unknown", "unconfirmed"]])("keeps the async receipt after an earlier close and reconnect: %s", (outcome, expected) => {
+    const key = "dev1:codex:s1";
+    const card = questionRequest({ key, id: "async", tool: "request_user_input_async" });
+    const open = setPending(EMPTY_STORE, key, [card]);
+    const pushed = resolveRequest(open, key, card.id, "nexbot");
+    const answered = markAnswered(pushed, key, card.id, "allow", false, outcome);
+    const records = setPending(answered, key, [card]).get(key)!;
+    expect(records).toHaveLength(1);
+    expect(cardState(records[0], NOW)).toBe(expected);
+    const reissued = { ...card, createdAt: card.createdAt + 1 };
+    for (const fresh of [setPending(answered, key, [reissued]), mergePending(answered, [reissued])]) {
+      expect(fresh.get(key)).toHaveLength(1);
+      expect(cardState(fresh.get(key)![0], NOW)).toBe(outcome === "unknown" ? "pending" : expected);
+    }
+    expect(cardState(markAnswered(resolveRequest(open, key, card.id, "terminal"), key, card.id, "allow", false, outcome).get(key)![0], NOW)).toBe("terminal");
+  });
+
   it("replaces the open cards of one session and leaves the others", () => {
     let store = setPending(EMPTY_STORE, KEY, [req("a"), req("b")]);
     store = setPending(store, "dev1:claude:s2", [permissionRequest({ id: "c", key: "dev1:claude:s2" })]);

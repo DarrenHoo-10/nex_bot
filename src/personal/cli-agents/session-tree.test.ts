@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 // The project tree in the session list: grouping by normalized project, fork nesting,
-// the earlier-history fold, search through the fold and which harnesses may fork.
+// the earlier-history fold, search through the fold and row menu actions.
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
+import * as clipboard from "../../lib/copy-text";
 import { device, session } from "./fixtures";
 import { groupSessions, partitionDirectorySessionsByDevice } from "./session-model";
 import { indexTeams, isRunLive, type CliTeamRunView, type TeamIndex } from "./team";
@@ -94,10 +95,84 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.restoreAllMocks();
   document.getSelection()?.removeAllRanges();
   container.remove();
   document.body.querySelectorAll('[role="menu"], .modal-backdrop').forEach((entry) => entry.remove());
   vi.unstubAllGlobals();
+});
+
+describe("copy session ID", () => {
+  const a = session({ nativeId: "alpha", title: "甲", lastActivityAt: recent(1) });
+  const b = session({ nativeId: "  native:beta/0123456789-0123456789-0123456789  ", title: "乙", lastActivityAt: recent(2) });
+  const copyItem = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(item => item.textContent === "复制会话 ID")!;
+
+  it("copies the context row verbatim without selecting it or opening a dialog, then clears the notice", async () => {
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    await mount([a, b], { selectedKey: a.key });
+    const row = container.querySelector(`[data-session-key="${b.key}"]`)!;
+    await act(async () => { row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await click(copyItem());
+      expect(write).toHaveBeenCalledExactlyOnceWith(b.nativeId);
+      expect(onSelect).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[role="menu"], [role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(row.querySelector(".na-more"));
+      expect(document.body.querySelector('[role="status"]')?.textContent).toBe("已复制会话 ID");
+      await act(async () => { vi.advanceTimersByTime(clipboard.COPY_FEEDBACK_MS); });
+      expect(document.body.textContent).not.toContain("已复制会话 ID");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("ignores late success after switching sessions, then reports the new row's failed copy", async () => {
+    let finish!: (result: clipboard.CopyResult) => void;
+    const copy = vi.spyOn(clipboard, "copyText").mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce("failed");
+    await mount([a, b], { selectedKey: a.key });
+    await openMenu("甲");
+    await click(copyItem());
+    await mount([a, b], { selectedKey: b.key });
+    await act(async () => { finish("copied"); });
+    expect(document.body.textContent).not.toContain("已复制会话 ID");
+    await openMenu("乙");
+    await click(copyItem());
+    expect(copy.mock.calls).toEqual([[a.nativeId], [b.nativeId]]);
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toBe("复制会话 ID 失败");
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("keeps another menu usable while an old clipboard write is pending or rejects", async () => {
+    let fail!: () => void;
+    vi.spyOn(clipboard, "copyText").mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    await mount([a, b]);
+    await openMenu("甲");
+    await click(copyItem());
+    const items = await openMenu("乙");
+    expect(copyItem().disabled).toBe(true);
+    expect(items.find(item => item.textContent === "重命名")?.disabled).toBe(false);
+    await act(async () => { fail(); });
+    expect(copyItem().disabled).toBe(false);
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("rejects a stale menu when its target is archived before the click", async () => {
+    const copy = vi.spyOn(clipboard, "copyText");
+    await mount([a, b], { selectedKey: a.key });
+    await openMenu("乙");
+    await mount([a, { ...b, archived: true }], { selectedKey: a.key });
+    await click(copyItem());
+    expect(copy).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toBe("会话 ID 不可用");
+  });
+
+  it.each(["", "   ", "launch-pending"])("does not write an unavailable ID %j", async nativeId => {
+    const copy = vi.spyOn(clipboard, "copyText");
+    await mount([session({ nativeId, title: "临时会话" })]);
+    await openMenu("临时会话");
+    await click(copyItem());
+    expect(copy).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toBe("会话 ID 不可用");
+  });
 });
 
 describe("directory text selection", () => {
@@ -292,7 +367,11 @@ describe("earlier history", () => {
     expect(titles()).toEqual(["今天", "旧一", "旧二", "旧三"]);
     expect(older()).toBeNull();
     const items = await openMenu("今天");
-    expect(items.map((item) => item.textContent)).toEqual(["恢复会话", "查看会话 ID", "删除会话"]);
+    expect(items.map((item) => item.textContent)).toEqual(["恢复会话", "复制会话 ID", "删除会话"]);
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    await click(items[1]);
+    expect(write).toHaveBeenCalledExactlyOnceWith(rows[0].nativeId);
+    expect(document.body.textContent).toContain("已复制会话 ID");
   });
 
   it("reads natively archived sessions into 已归档 and blocks archive/delete when the device is offline", async () => {

@@ -698,9 +698,9 @@ export class CodexDaemons {
   }
 
   /** Receipt for an explicit guide, including a guide that arrived after completion. */
-  async steer(home: string, threadId: string, text: string): Promise<{ accepted: boolean; started: boolean }> {
+  async steer(home: string, threadId: string, text: string, checkQuestion?: (running?: string) => void): Promise<{ accepted: boolean; started: boolean }> {
     try {
-      const { steered } = await this.send(home, threadId, text);
+      const { steered } = await this.submit(this.home(home), threadId, () => this.sendUnlocked(home, threadId, text, checkQuestion, true));
       return { accepted: true, started: !steered };
     } catch (error) {
       if (error instanceof DaemonError && error.code === "busy") throw new DaemonError("turn_changed", error.message);
@@ -828,11 +828,11 @@ export class CodexDaemons {
   }
 
   /** Puts a message into the thread: steers the running turn, or starts a new one. */
-  async send(home: string, threadId: string, text: string): Promise<{ steered: boolean }> {
-    return this.submit(this.home(home), threadId, () => this.sendUnlocked(home, threadId, text));
+  async send(home: string, threadId: string, text: string, checkQuestion?: () => void): Promise<{ steered: boolean }> {
+    return this.submit(this.home(home), threadId, () => this.sendUnlocked(home, threadId, text, checkQuestion));
   }
 
-  private async sendUnlocked(home: string, threadId: string, text: string): Promise<{ steered: boolean }> {
+  private async sendUnlocked(home: string, threadId: string, text: string, checkQuestion?: (running?: string) => void, steer = false): Promise<{ steered: boolean }> {
     await this.join(home, threadId);
     const { state, rpc } = await this.ready(home);
     const check = () => {
@@ -842,14 +842,20 @@ export class CodexDaemons {
     check();
     const input = [{ type: "text", text, text_elements: [] }];
     const running = state.active.get(threadId);
+    // A join can outlive a card or overlap a different turn. Ordinary follow-ups may start a new turn.
+    if (checkQuestion) {
+      checkQuestion(running);
+      if (state.submissions.get(threadId)?.changed || steer !== !!running) throw new DaemonError("turn_changed", "Codex 轮次已变更");
+    }
     if (running) {
       try {
-        await rpc.request("turn/steer", { threadId, expectedTurnId: running, input }, this.options.rpcTimeoutMs);
+        const ack = await rpc.request("turn/steer", { threadId, expectedTurnId: running, input }, this.options.rpcTimeoutMs);
+        if (ack?.turnId !== running) throw new DaemonError("unknown", "引导的投递结果待确认");
         return { steered: true };
       } catch (error) {
         // the turn may have ended in the meantime; a lost connection is not that
         if (!rpc.open) throw new DaemonError("unknown", "引导的投递结果待确认");
-        if (!(error instanceof DaemonError) || error.code !== "turn_changed") throw error;
+        if (checkQuestion || !(error instanceof DaemonError) || error.code !== "turn_changed") throw error;
         check();
         if (state.active.has(threadId) && state.active.get(threadId) !== running) {
           throw new DaemonError("read_only", "Codex 已进入另一轮，未发送");
@@ -860,7 +866,8 @@ export class CodexDaemons {
     }
     const started = await rpc.request<Rec>("turn/start", { threadId, input }, this.options.rpcTimeoutMs);
     const id = str(rec(started.turn)?.id);
-    if (id) state.active.set(threadId, id);
+    if (!id) throw new DaemonError("unknown", "Codex 未确认新轮次");
+    state.active.set(threadId, id);
     return { steered: false };
   }
 

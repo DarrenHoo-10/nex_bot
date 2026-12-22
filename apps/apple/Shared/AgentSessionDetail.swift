@@ -4416,6 +4416,7 @@ struct AgentGuide: Equatable {
         let active: Bool
         let running: Bool
         let pendingCodexTurn: Bool
+        let codex: Bool
         let direct: [AgentPendingSend]
         let guides: [AgentGuide]
         let entries: [CliQueuedEntry]
@@ -4434,7 +4435,7 @@ struct AgentGuide: Equatable {
                       guides: [AgentGuide], entries: [CliQueuedEntry], anchors: [String: CliAgentsModel.QueueAnchor],
                       runs: [CliTeamRunView] = []) -> Presentation {
         let input = Context(owner: owner, key: session.key, epoch: t.epoch, view: t.view, loaded: t.loaded,
-                            state: session.state, active: active, running: running, pendingCodexTurn: pendingCodexTurn,
+                            state: session.state, active: active, running: running, pendingCodexTurn: pendingCodexTurn, codex: session.engine == .codex,
                             direct: direct, guides: guides, entries: entries, anchors: anchors, more: t.more, runs: runs)
         if input == context, let cached {
             // Equal arrays normally share storage. Check the tail first on streaming frames.
@@ -4600,6 +4601,9 @@ struct AgentGuide: Equatable {
     }
 
     private func rowsWithQueue(_ rows: [DisplayRow], items: [CliItem], context: Context) -> [DisplayRow]? {
+        // A Codex question reply and a queued message may have the same text.
+        // Keep the keyed tray independent and render only native transcript rows.
+        guard !context.codex else { return nil }
         let anchors = context.anchors
         let entries = context.entries.filter {
             !$0.isHiddenInQueue && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
@@ -4844,7 +4848,17 @@ private struct AgentTranscript: View {
 
     var body: some View {
         let t = model.transcript(key)
-        let direct = pending.filter { !$0.queueSubmission }
+        // A queue push may overtake the send receipt. Match only this session's outbox IDs.
+        let qState = model.queueState(for: key)
+        let queue = qState.queue
+        let queueEntries = engine == .codex ? (queue?.entries ?? []) : []
+        let queueIDs = Set(queueEntries.filter {
+            !$0.isHiddenInQueue && ["pending", "claimed", "failed", "uncertain"].contains($0.status)
+                && !($0.status == "claimed" && $0.delivery == "send")
+        }.flatMap { [$0.id, $0.clientMessageId].compactMap { $0 } })
+        let direct = pending.filter {
+            !$0.queueSubmission && !queueIDs.contains($0.id.uuidString) && $0.outboxID.map(queueIDs.contains) != true
+        }
         let sent: [AgentPendingSend] = {
             var consumed = Set<String>()
             var waitingItems: [AgentPendingSend] = []
@@ -4859,8 +4873,6 @@ private struct AgentTranscript: View {
             }
             return waitingItems
         }()
-        let qState = model.queueState(for: key)
-        let queue = qState.queue
         let rawEcho = model.echo(for: key)
         let echo = rawEcho.flatMap { launch in
             let recorded = t.items.contains { $0.kind == .user || (launch.nativeQueued && AgentPendingSend.isAgentRecord($0)) }
@@ -5475,7 +5487,8 @@ private struct AgentTranscript: View {
                                tail: AgentGuide.capture(turn, id: entry.id, at: at, guides: guides))
         let questionId = steerQuestionId
         let interrupt = interruptWaiting
-        sessionGuides.append(guide)
+        // Codex projects the actual user record. Never insert a second bubble from the queued text.
+        if session.engine != .codex { sessionGuides.append(guide) }
         queueAction {
             do {
                 let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)
@@ -7856,7 +7869,7 @@ struct AgentRequestCard: View {
     }
 
     private func resolvedPill(_ state: CliCardState) -> some View {
-        let isOK = state == .allowed || state == .always || state == .answered
+        let isOK = state == .allowed || state == .always || state == .answered || state == .delivered
         let label = request.kind == .question
             ? (request.questions?.map(\.question).joined(separator: " / ") ?? (request.summary.isEmpty ? "提问" : request.summary))
             : request.tool
@@ -8474,7 +8487,7 @@ struct AgentRequestCard: View {
             } catch {
                 let message = CliAgentsModel.answerErrorText(error)
                 self.error = message
-                if (decision == .discuss || decision == .skip), CoreError.wrap(error).code == "unknown" {
+                if (decision == .discuss || decision == .skip || request.tool == "request_user_input_async"), CoreError.wrap(error).code == "unknown" {
                     onGuidanceError?(message)
                 }
             }
@@ -9207,7 +9220,7 @@ private struct AgentComposer: View {
         )
         let questionId = traySteerQuestionId
         let interrupt = trayInterruptWaiting
-        guides.append(guide)
+        if session.engine != .codex { guides.append(guide) }
         runQueueAction {
             do {
                 let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)

@@ -330,6 +330,23 @@ describe("sending through the daemon", () => {
     expect(server.find("turn/start")).toBeDefined();
   });
 
+  it.each(["ended", "wrong ack", "expired", "replaced"])("does not convert a guarded answer to a new turn: %s", async scenario => {
+    const { daemons, server } = track(setup(s => {
+      s.latestTurn = { id: "turn-7", status: "inProgress" };
+      if (scenario === "ended") s.failMethods.add("turn/steer");
+    }));
+    if (scenario === "wrong ack") server.events.once("turn/steer", ({ id }) => server.push({ id, result: { turnId: "turn-8" } }));
+    const check = (turn?: string) => {
+      if (scenario === "expired") throw new DaemonError("not_found", "closed");
+      if (scenario === "replaced" && turn !== "original") throw new DaemonError("turn_changed", "replaced");
+    };
+    await expect(daemons.steer(HOME, THREAD, "answer", check)).rejects.toMatchObject({
+      code: scenario === "wrong ack" ? "unknown" : scenario === "expired" ? "not_found" : "turn_changed",
+    });
+    expect(server.methods().filter(method => method === "turn/steer")).toHaveLength(scenario === "expired" || scenario === "replaced" ? 0 : 1);
+    expect(server.find("turn/start")).toBeUndefined();
+  });
+
   it("starts a turn when steering fails because the turn ended meanwhile", async () => {
     const { daemons, server } = track(
       setup((s) => {
