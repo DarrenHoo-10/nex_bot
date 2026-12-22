@@ -8,7 +8,7 @@ import { feishuTools } from './feishu/tools.ts';
 import { createPersonalApp } from './index.ts';
 import { documentShared, taskGroup } from './memory-scope.ts';
 import { setDocumentShare, sharedPrompt } from './memory-shares.ts';
-import { id, now } from './store.ts';
+import { CoreStore, id, now } from './store.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 
 // A document is private until the owner opens it to one group. The grant is read live, is only ever the owner's own
@@ -54,6 +54,22 @@ function said(app: App, bot: string, content: string, chatId?: string): string {
 const succeeded = (app: App, task: string) => wait(() => app.store.get('SELECT status FROM tasks WHERE id=?', task)?.status === 'succeeded');
 const phrases = { title: '经典语句', content: '包的兄弟：有人问能不能搞定时用。' };
 const share = (f: Fixture, documentId: string, chatId = GROUP, shared = true, confirmed = false) => setDocumentShare(f.app.store, { documentId, appId: APP, chatId, shared, confirmed }, 'app');
+
+describe('the share table', () => {
+  it('is created on a database whose migration 122 was the platform rebuild', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'nex-shares-')), key = randomBytes(32);
+    try {
+      let store = new CoreStore(root, key, 'synthetic');
+      store.db.exec("DROP TRIGGER memory_document_shares_removed; DROP TABLE memory_document_shares; DELETE FROM schema_migrations WHERE version=123;");
+      store.close();
+      store = new CoreStore(root, key, 'synthetic');
+      expect(store.get("SELECT 1 AS ok FROM sqlite_schema WHERE type='table' AND name='memory_document_shares'")?.ok).toBe(1);
+      expect(store.get("SELECT 1 AS ok FROM sqlite_schema WHERE type='trigger' AND name='memory_document_shares_removed'")?.ok).toBe(1);
+      expect(store.get('SELECT count(*) AS n FROM schema_migrations WHERE version IN (122,123)')?.n).toBe(2);
+      store.close();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
 
 describe('documents opened to a group', () => {
   it('are found, read and carried in the prompt of that group only, from the grant until it is withdrawn', async () => {
