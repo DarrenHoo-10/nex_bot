@@ -154,8 +154,12 @@ describe("rules", () => {
     expect(classifyError("API Error: 529 overloaded_error")).toBe("transient");
     expect(classifyError("429 Too Many Requests")).toBe("rate_limit");
     expect(classifyError("ECONNRESET")).toBe("transient");
+    expect(classifyError("Connection error.")).toBe("transient");
+    expect(classifyError("HTTP 500: boom")).toBe("transient");
     expect(classifyError("Claude AI usage limit reached|1760000000")).toBe("usage_limit");
     expect(classifyError("401 unauthorized: invalid api key")).toBe("other");
+    expect(classifyError("API Error: 400 invalid_request_error")).toBe("other");
+    expect(classifyError("API error")).toBe("other");
     expect(classifyError("prompt is too long: 250000 tokens")).toBe("other");
     expect(classifyError("something strange")).toBe("other");
     expect(classifyError(undefined)).toBe("other");
@@ -225,10 +229,10 @@ describe("transient retry", () => {
     expect(sent()).toHaveLength(1);
   });
 
-  it("backs off on repeated errors, quadruples rate limits, stops after five, and starts over once a turn ends well", async () => {
+  it("backs off on repeated errors, quadruples rate limits, stops after three, stays stopped until a clean turn, and starts over once recovered", async () => {
     const { clock, endTurn, actions, sent } = await ready();
     const delays: number[] = [];
-    for (let turn = 1; turn <= 5; turn += 1) {
+    for (let turn = 1; turn <= 3; turn += 1) {
       await endTurn(turn, "error", "overloaded");
       const row = actions()[turn - 1];
       expect(row).toMatchObject({ turn, attempt: turn, status: "pending" });
@@ -236,19 +240,22 @@ describe("transient retry", () => {
       clock.advance(HOUR);
       await until(() => sent().length === turn, "sent " + turn);
     }
-    expect(delays).toEqual([15_000, 30_000, 60_000, 120_000, 240_000]);
-    await endTurn(6, "error", "overloaded");
-    expect(actions()[5]).toMatchObject({ status: "skipped", reason: "max_attempts" });
+    expect(delays).toEqual([15_000, 30_000, 60_000]);
+    await endTurn(4, "error", "overloaded");
+    expect(actions()[3]).toMatchObject({ status: "skipped", reason: "max_attempts" });
+    // another error without an intervening clean turn stays circuit-broken instead of resetting to attempt 1
+    await endTurn(5, "error", "overloaded");
+    expect(actions()[4]).toMatchObject({ status: "skipped", reason: "max_attempts" });
     clock.advance(HOUR);
     await wait(50);
-    expect(sent()).toHaveLength(5);
+    expect(sent()).toHaveLength(3);
 
     // a turn that ends well closes the run; the next error is attempt one again
-    await endTurn(7, "end");
-    expect(actions().filter((row) => row.status === "recovered")).toHaveLength(5);
-    await endTurn(8, "error", "429 rate limit exceeded");
-    expect(actions()[6]).toMatchObject({ turn: 8, attempt: 1, status: "pending" });
-    expect(actions()[6].dueAt - clock.time).toBe(60_000);
+    await endTurn(6, "end");
+    expect(actions().filter((row) => row.status === "recovered")).toHaveLength(3);
+    await endTurn(7, "error", "429 rate limit exceeded");
+    expect(actions()[5]).toMatchObject({ turn: 7, attempt: 1, status: "pending" });
+    expect(actions()[5].dueAt - clock.time).toBe(60_000);
   });
 
   it("records a skip for an error that is not transient, and nothing when the switch is off", async () => {

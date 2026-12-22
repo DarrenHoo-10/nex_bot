@@ -171,4 +171,17 @@ describe("conversation and execution are separate feeds", () => {
     expect(running.items[0].turnInfo?.preview).toBe(longCommentary);
     expect(parseCliItems(running.items)).toEqual(running.items);
   });
+
+  it("moves recovered mid-turn errors into details and keeps at most one unrecovered error per segment", () => {
+    const err = (id: string, ts: number, text = "HTTP 529: overloaded"): CliItem => ({ kind: "notice", id, level: "error", text, ts, seq: ts });
+    const [recovered] = projectConversation([user(1), err("e1", 2), err("e2", 3), action(4), answer(5)], false);
+    expect(recovered.items.map(i => i.id)).toEqual(["u1", "a5"]);
+    expect(recovered.items[0].turnInfo).toMatchObject({ state: "ended", hasDetails: true });
+    expect(recovered.details.map(i => i.id)).toEqual(["e1", "e2", "t4"]);
+
+    const [failed] = projectConversation([user(1), err("e1", 2), action(3), err("e2", 4), err("e3", 5, "Connection error.")], false);
+    expect(failed.items.map(i => i.id)).toEqual(["u1", "e3"]);
+    expect(failed.items[0].turnInfo).toMatchObject({ state: "failed", hasDetails: true });
+    expect(failed.details.map(i => i.id)).toEqual(["e1", "t3", "e2"]);
+  });
 });

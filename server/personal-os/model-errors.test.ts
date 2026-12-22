@@ -40,4 +40,10 @@ describe("model transport errors", () => {
     expect(modelConnectionError(new DOMException("private", "TimeoutError"), url).message).toContain("超时");
     expect(modelConnectionError("private", url).message).not.toContain("private");
   });
+  it("classifies bare transport and server CLI errors into readable causes instead of generic fallback", () => {
+    expect(publicCliItem({ id: "c1", ts: 1, kind: "notice", level: "error", text: "Connection error." })).toMatchObject({ text: "模型调用失败：连接不上模型服务" });
+    expect(publicCliItem({ id: "c2", ts: 2, kind: "notice", level: "error", text: "HTTP 500: boom" })).toMatchObject({ text: "模型调用失败：模型服务暂时不可用" });
+    expect(publicCliItem({ id: "c3", ts: 3, kind: "notice", level: "error", text: "Request timed out" })).toMatchObject({ text: "模型调用失败：模型服务响应超时" });
+    expect(publicCliItem({ id: "c4", ts: 4, kind: "notice", level: "error", text: "Premature close" })).toMatchObject({ text: "模型调用失败：连接不上模型服务" });
+  });
 });
