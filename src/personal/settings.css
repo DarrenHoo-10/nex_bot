@@ -115,23 +115,47 @@
 .rk-workspace .preferences-secret-input button { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; background: transparent; color: var(--muted-foreground); }
 .rk-workspace .preferences-secret-input button:hover { color: var(--foreground); background: var(--muted); }
 
-/* General settings grouped preference cards */
-.preferences-panel-general .pref-groups { display: flex; flex-direction: column; gap: 22px; padding-top: 22px; }
-.preferences-panel-general .pref-group { display: flex; flex-direction: column; gap: 8px; }
-.preferences-panel-general .pref-group-label { margin: 0; padding-left: 4px; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
-.preferences-panel-general .pref-card { border-radius: 14px; border: 1px solid var(--border, var(--input)); background: var(--card); overflow: hidden; }
-.preferences-panel-general .pref-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 58px; padding: 13px 16px; }
-.preferences-panel-general .pref-row + .pref-row { border-top: 1px solid var(--border, var(--input)); }
-.preferences-panel-general .pref-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.preferences-panel-general .pref-copy strong { font-size: 13.5px; font-weight: 550; color: var(--foreground); }
-.preferences-panel-general .pref-copy small { font-size: 12px; color: var(--muted-foreground); line-height: 1.45; }
-.preferences-panel-general .pref-row-right { display: inline-flex; align-items: center; gap: 10px; flex: none; }
-.preferences-panel-general .pref-mini-pets { display: inline-flex; align-items: flex-end; gap: 2px; transition: opacity 0.18s ease, filter 0.18s ease; }
-.preferences-panel-general .pref-mini-pets[data-off="true"] { opacity: 0.3; filter: grayscale(0.9); }
-.preferences-panel-general .pref-mini-pets img { width: 20px; height: 20px; object-fit: contain; display: block; }
+/* Grouped preference cards: label on the left, one control or value on the right */
+.pref-groups { display: flex; flex-direction: column; gap: 34px; }
+.pref-group { display: flex; flex-direction: column; gap: 12px; }
+.pref-group-label { margin: 0; padding-left: 4px; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
+.pref-card { border-radius: 14px; border: 1px solid var(--border, var(--input)); background: var(--card); overflow: hidden; }
+.pref-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 58px; padding: 13px 16px; }
+.pref-row + .pref-row { border-top: 1px solid var(--border, var(--input)); }
+.pref-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pref-copy strong { font-size: 13.5px; font-weight: 550; color: var(--foreground); }
+.pref-copy small { font-size: 12px; color: var(--muted-foreground); line-height: 1.45; }
+.pref-group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 18px; }
+dl.pref-card { margin: 0; }
+.pref-card dd { margin: 0; }
+.rk-workspace .preferences-page .pref-row-link { color: var(--foreground); text-decoration: none; }
+.pref-row-link > svg { flex: none; color: var(--muted-foreground); }
+.pref-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.rk-workspace .preferences-page .pref-choice { display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 4px; padding: 18px; border: 0; border-radius: 20px; background: var(--settings-surface, var(--card)); color: var(--foreground); text-align: left; cursor: pointer; transition: box-shadow .15s ease, background-color .15s ease; }
+.pref-choice-art { display: flex; align-items: flex-end; height: 60px; margin-bottom: 12px; }
+.pref-choice-art > * + * { margin-left: -9px; }
+.rk-workspace .preferences-page .pref-choice[aria-checked="false"] .pref-choice-art { opacity: .55; }
+.pref-choice strong { font-size: 14.5px; font-weight: 620; }
+.pref-choice small { font-size: 12.5px; line-height: 1.55; color: var(--muted-foreground); }
+.rk-workspace .preferences-page .pref-choice[aria-checked="true"] { background: light-dark(#e9efff, #232c47); box-shadow: inset 0 0 0 2px light-dark(#3569e8, #6e95ff); }
+.rk-workspace .preferences-page .pref-choice:hover:not(:disabled)[aria-checked="false"] { background: light-dark(#f0ede6, #2c2c2a); }
+@media (max-width: 720px) { .pref-choices { grid-template-columns: 1fr; } .rk-workspace .preferences-page .pref-choice { display: grid; grid-template-columns: 116px minmax(0, 1fr); column-gap: 14px; align-items: center; padding: 14px 16px; } .pref-choice-art { grid-row: 1 / 3; margin: 0; } .pref-choice strong { align-self: end; } .pref-choice small { align-self: start; } }
+.pref-stepper { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.pref-stepper output { min-width: 34px; text-align: center; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rk-workspace .preferences-page .pref-stepper button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: light-dark(#ffffff, #333331); color: var(--foreground); }
+.rk-workspace .preferences-page .pref-stepper button:hover:not(:disabled) { background: light-dark(#ebe7de, #3d3d3a); }
+.rk-workspace .preferences-page .pref-row-link:hover { background: var(--wash, var(--secondary)); }
+.rk-workspace .preferences-page .pref-row-link:focus-visible { outline-offset: -2px; }
+.pref-value { min-width: 0; font-size: 13px; color: var(--muted-foreground); text-align: right; overflow-wrap: anywhere; }
+.pref-row-right { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.pref-mini-pets { display: inline-flex; align-items: flex-end; gap: 2px; transition: opacity 0.18s ease, filter 0.18s ease; }
+.pref-mini-pets[data-off="true"] { opacity: 0.3; filter: grayscale(0.9); }
+.pref-mini-pets img { width: 20px; height: 20px; object-fit: contain; display: block; }
 @media (max-width: 540px) {
-  .preferences-panel-general .pref-row-theme { flex-direction: column; align-items: stretch; gap: 10px; }
-  .preferences-panel-general .pref-mini-pets { display: none; }
+  .pref-mini-pets { display: none; }
+}
+@media (max-width: 350px) {
+  .pref-row-theme, .pref-row-wrap { flex-direction: column; align-items: stretch; gap: 10px; }
 }
 
 .signed-in-devices { display: grid; }

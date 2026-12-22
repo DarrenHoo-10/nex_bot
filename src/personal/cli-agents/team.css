@@ -1049,42 +1049,6 @@
 }
 
 /* --- Settings page: 协作偏好 --- */
-.team-mode-group {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-  margin-bottom: 24px;
-}
-.rk-workspace .preferences-page .team-mode-option {
-  display: grid;
-  gap: 4px;
-  align-content: start;
-  justify-content: start;
-  justify-items: start;
-  padding: 12px 13px;
-  border: 1px solid var(--input);
-  border-radius: 10px;
-  background: var(--card);
-  color: var(--foreground);
-  text-align: left;
-  cursor: pointer;
-}
-.rk-workspace .preferences-page .team-mode-option:hover {
-  background: var(--secondary);
-}
-.rk-workspace .preferences-page .team-mode-option[aria-checked="true"] {
-  border-color: #3569e8;
-  background: color-mix(in srgb, #5086ff 10%, var(--card));
-}
-.team-mode-option strong {
-  font-size: 13px;
-  font-weight: 600;
-}
-.team-mode-option small {
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--muted-foreground);
-}
 .team-script-meta {
   display: inline-flex;
   align-items: center;
@@ -1113,19 +1077,6 @@
   color: var(--muted-foreground);
   opacity: .8;
 }
-.team-engine-list {
-  display: grid;
-  gap: 10px;
-}
-.team-engine-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--input);
-  border-radius: 10px;
-  background: var(--card);
-}
 .team-engine-info {
   flex: 1;
   min-width: 0;
@@ -1140,20 +1091,6 @@
 .team-engine-installed {
   font-size: 11.5px;
   color: var(--muted-foreground);
-}
-.rk-workspace .preferences-page .team-engine-row select {
-  width: 144px;
-  height: 34px;
-  padding: 4px 8px;
-  border: 1px solid var(--input);
-  border-radius: 7px;
-  background: var(--card);
-  color: var(--foreground);
-  font-size: 12px;
-}
-@media (max-width: 640px) {
-  .team-mode-group { grid-template-columns: 1fr; }
-  .team-engine-row { flex-wrap: wrap; }
 }
 @media (max-width: 480px) {
   .na-team-card-head { flex-wrap: wrap; padding: 9px 12px; }

@@ -1,7 +1,8 @@
 import { userErrorText } from "../lib/http-errors";
 import { useEffect, useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
 import { desktop, type ClientUpdateState } from "./api";
-import { BrandMark } from "./components/BrandMark";
+import { AgentAvatar } from "./components/AgentAvatar";
 import { privacyPolicyUrl } from "./privacy-url";
 import { webUpdates } from "./web-updates";
 
@@ -55,31 +56,29 @@ export function AboutSettings() {
   const alertError = error || (ready && update?.error ? `检查更新失败：${update.error}` : "");
   return <>
     <div className="preferences-panel-heading"><h2>关于</h2></div>
-    <section className="preferences-section">
-      <div className="about-brand-card">
-        <div className="about-brand-head">
-          <BrandMark size={42}/>
-          <div className="about-brand-meta">
-            <h3>NexBot</h3>
-            <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div><div><dt>字体</dt><dd>Inter · MiSans（小米）</dd></div><div><dt>隐私</dt><dd><a href={privacyUrl} target="_blank" rel="noopener noreferrer" onClick={(event) => {
-              if (desktop?.openExternal) {
-                event.preventDefault();
-                void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));
-              }
-            }}>隐私政策</a></dd></div></dl>
-          </div>
-          <div className="preferences-actions">
-            {ready && updater.installUpdate ? <>
-              <button type="button" className="primary" disabled={busy} onClick={() => void perform(true)}>{pendingAction === "install" ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button>
-              {desktop && updater.checkUpdate ? <button type="button" disabled={busy} onClick={() => void perform(false)}>检查更新</button> : null}
-            </>
-              : updater.checkUpdate && update?.status !== "unsupported" ? <button type="button" disabled={busy} onClick={() => void perform(false)}>{update?.status === "downloading" ? "正在下载…" : busy ? "检查中…" : "检查更新"}</button> : null}
-          </div>
-        </div>
-        {message && <p className="about-status" role="status">{message}</p>}
-        {!updater.checkUpdate && update?.status !== "unsupported" && <p className="about-status" role="status">此版本暂不支持手动检查更新</p>}
-        {alertError && <p role="alert" className="model-error">{alertError}</p>}
+    <div className="about-hero">
+      <h3>NexBot</h3>
+      <p><span>当前版本</span><span>{update?.current || "—"}</span></p>
+      {message ? <p role="status">{message}</p>
+        : !updater.checkUpdate && update?.status !== "unsupported" ? <p role="status">此版本暂不支持手动检查更新</p> : null}
+      {alertError ? <p role="alert" className="model-error">{alertError}</p> : null}
+      <div className="preferences-actions">
+        {ready && updater.installUpdate ? <>
+          <button type="button" className="primary" disabled={busy} onClick={() => void perform(true)}>{pendingAction === "install" ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button>
+          {desktop && updater.checkUpdate ? <button type="button" disabled={busy} onClick={() => void perform(false)}>检查更新</button> : null}
+        </>
+          : updater.checkUpdate && update?.status !== "unsupported" ? <button type="button" disabled={busy} onClick={() => void perform(false)}>{update?.status === "downloading" ? "正在下载…" : busy ? "检查中…" : "检查更新"}</button> : null}
       </div>
-    </section>
+      <AgentAvatar appearance={{ kind: "plush", id: "blue" }} size={228} state={update?.status === "current" ? "done" : "idle"} showBadge={false}/>
+    </div>
+    <div className="pref-card">
+      <div className="pref-row"><div className="pref-copy"><strong>字体</strong></div><span className="pref-value">Inter · MiSans（小米）</span></div>
+      <a className="pref-row pref-row-link" href={privacyUrl} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+        if (desktop?.openExternal) {
+          event.preventDefault();
+          void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));
+        }
+      }}><span className="pref-copy"><strong>隐私政策</strong></span><ArrowUpRight size={16} aria-hidden="true"/></a>
+    </div>
   </>;
 }

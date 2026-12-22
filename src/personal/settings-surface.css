@@ -1,0 +1,110 @@
+/* Settings draws its groups as soft fills. Every outlined card of the shared components is flattened here, in one
+   place, so a new settings page only has to use the shared card and row classes. */
+@media (min-width: 721px) {
+  /* The back button lines up with the rail below it. */
+  .rk-workspace[data-page="settings"] > main > header,
+  .na-stage .cli-app[data-page="settings"] .cli-main > header {
+    padding: 8px max(32px, calc((100% - var(--settings-width)) / 2)) 0;
+  }
+}
+.rk-workspace[data-page="settings"] .preferences-page :is(
+  .pref-card, .ms-card, .connector-group-card, .nb-client-list, .nb-dev-card, .nb-dev-phone-access,
+  .preferences-account, .ds-session-list
+) {
+  border: 0;
+  border-radius: 20px;
+  background: var(--settings-surface);
+  box-shadow: none;
+}
+.rk-workspace[data-page="settings"] .preferences-page .preferences-account { padding: 20px; }
+.rk-workspace[data-page="settings"] .preferences-page .ds-session-item { padding: 14px 20px; }
+.rk-workspace[data-page="settings"] .preferences-page :is(.preferences-section-heading h3, .connector-section-head h2) {
+  color: var(--foreground);
+  font-size: 15px;
+  font-weight: 620;
+  letter-spacing: -0.005em;
+}
+.rk-workspace[data-page="settings"] .preferences-page :is(.preferences-section-heading, .connector-section-head) {
+  margin: 0 0 12px;
+  padding: 0;
+}
+.rk-workspace[data-page="settings"] .preferences-page .team-script-input {
+  padding: 16px 20px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--settings-surface);
+}
+.rk-workspace[data-page="settings"] .preferences-page .account-delete-button {
+  border: 0;
+  border-radius: 12px;
+}
+
+/* Usage statistics */
+.preferences-page .na-stats.is-embedded {
+  --na-paper: var(--settings-surface);
+  --na-inset: light-dark(#ebe7de, #363634);
+  --na-card-shadow: none;
+}
+.preferences-page .na-stats.is-embedded :is(.na-stats-head, .na-stats-tabbar) { border: 0; }
+.preferences-page .na-stats.is-embedded .na-stats-tabbar { padding: 10px 0 0; }
+.preferences-page .na-stats.is-embedded :is(.na-kpi-card, .na-insight, .na-stats-card, .na-tcal) {
+  border: 0;
+  border-radius: 20px;
+}
+.preferences-page .na-stats.is-embedded :is(.na-stats-card, .na-tcal) { padding: 20px; }
+.preferences-page .na-stats.is-embedded :is(.na-struct-block, .na-tcal-footer) { border-top-color: var(--settings-line); }
+.preferences-page .na-stats.is-embedded :is(.na-mshare-row, .na-sync-device) {
+  border: 0;
+  padding-inline: 0;
+  background: transparent;
+}
+.preferences-page .na-stats.is-embedded :is(.na-stats-seg, .na-stats-select-trigger, .na-stats-refresh, .na-stats-date-pill) {
+  border-color: transparent;
+  background: var(--settings-surface);
+}
+@container stats-dashboard (min-width: 42.01rem) {
+  /* The token card carries two figures under its total. */
+  .preferences-page .na-stats.is-embedded .na-kpi-grid { grid-template-columns: 1.4fr 1fr 1fr 1fr; }
+}
+.preferences-page .na-stats.is-embedded .na-stats-tabs button {
+  border-radius: 999px;
+  padding: 8px 14px;
+}
+.preferences-page .na-stats.is-embedded .na-stats-tabs button[aria-selected="true"] {
+  background: var(--settings-surface);
+  color: var(--foreground);
+}
+.preferences-page .na-stats.is-embedded .na-stats-tabs button[aria-selected="true"]::after { display: none; }
+/* Rows alone carry a table, columns need no rules. */
+.preferences-page .na-stats.is-embedded .na-table-wrap { border: 0; box-shadow: none; background: transparent; }
+.preferences-page .na-stats.is-embedded .records-table :is(th, td) { border-color: var(--settings-line); }
+.preferences-page .na-stats.is-embedded .records-table :is(th, td) + :is(th, td) { border-left: 0; }
+.preferences-page .na-stats.is-embedded .records-table :is(thead th, .na-model-identity) { background: var(--settings-surface); }
+.preferences-page .na-stats.is-embedded .records-table :is(th, td):first-child { padding-left: 0; }
+.preferences-page .na-stats.is-embedded .na-stats-empty { border: 0; border-radius: 20px; }
+
+/* Model providers: the list and the selected provider are two soft panes. */
+.preferences-page .provider-layout {
+  gap: 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+.preferences-page .provider-layout > * {
+  border: 0;
+  border-radius: 20px;
+  background: var(--settings-surface);
+}
+.preferences-page .provider-layout .provider-default { border-bottom: 0; }
+.preferences-page .provider-layout .provider-models { border-top: 0; }
+.preferences-page .provider-layout .provider-model-rows { border: 0; border-radius: 0; background: transparent; }
+.preferences-page .provider-layout .provider-model-rows > li { border-color: var(--settings-line); }
+.preferences-page .provider-layout :is(.model-picker-trigger, input:not([type="checkbox"])) {
+  border-color: transparent;
+  background: light-dark(#ffffff, #333331);
+}
+@media (max-width: 720px) {
+  .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="index"] .preferences-nav { border: 0; border-radius: 20px; box-shadow: none; }
+}

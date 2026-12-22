@@ -59,6 +59,7 @@
 @import "./tool-steps.css" layer(tone);
 @import "./credentials.css" layer(tone);
 @import "./cli-agents/insights.css" layer(tone);
+@import "./settings-surface.css" layer(tone);
 @import "./plush.css" layer(plush);
 @import "./cli-agents/phone-sessions.css" layer(plush);
 
@@ -1408,31 +1409,36 @@
       padding-bottom: 0;
     }
     .rk-workspace[data-page="settings"] > main > header {
-      height: 44px;
-      min-height: 44px;
-      padding: 0 16px;
+      height: 48px;
+      min-height: 48px;
     }
     .rk-workspace[data-page="settings"] > main > header .contact-heading.who {
       display: none;
     }
   }
+  /* Back button, rail and content form one centered block. Every tab shares its width, so switching tabs
+     never moves anything. Regions are separated by space and soft fills, never by rules or outlines. */
+  .rk-workspace[data-page="settings"] {
+    --settings-width: 1040px;
+    --settings-surface: light-dark(#f7f5f1, #252524);
+    --settings-line: light-dark(rgba(26, 26, 23, 0.07), rgba(240, 240, 236, 0.07));
+  }
   .rk-workspace[data-page="settings"] .preferences-page {
-    padding: 12px clamp(24px, 4.5vw, 56px) 56px;
+    padding: 20px 32px 72px;
+    /* Tabs with and without overflow must not shift sideways on classic scrollbars. */
+    scrollbar-gutter: stable both-edges;
   }
   .rk-workspace .preferences-layout {
-    grid-template-columns: 196px minmax(0, 1fr);
-    gap: 40px;
+    grid-template-columns: 184px minmax(0, 1fr);
+    gap: 48px;
+    max-width: var(--settings-width);
+    margin: 0 auto;
   }
   .rk-workspace .preferences-nav {
-    gap: 4px;
+    gap: 2px;
   }
   .rk-workspace .preferences-nav-title {
-    padding: 0 12px 14px;
-    font-size: 22px;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-    line-height: 1.3;
-    color: var(--foreground);
+    display: none;
   }
   .rk-workspace .preferences-nav-icon {
     display: inline-flex;
@@ -1452,7 +1458,7 @@
   @media (min-width: 721px) and (max-width: 900px) {
     .rk-workspace .preferences-layout {
       display: grid;
-      grid-template-columns: 164px minmax(0, 1fr);
+      grid-template-columns: 160px minmax(0, 1fr);
       gap: 24px;
     }
     .rk-workspace .preferences-nav {
@@ -1464,8 +1470,8 @@
     }
   }
   @media (max-width: 720px) {
-    .rk-workspace .preferences-nav-title {
-      display: none;
+    .rk-workspace[data-page="settings"] {
+      --settings-surface: var(--card);
     }
     .rk-workspace .preferences-layout {
       display: block;
@@ -1491,6 +1497,7 @@
       flex-direction: column;
       gap: 0;
       margin: 0;
+      padding: 0;
       border: 1px solid var(--border);
       border-radius: 16px;
       background: var(--card);
@@ -1555,8 +1562,8 @@
     }
   }
   .rk-workspace .preferences-nav button {
-    border-radius: var(--radius-md);
-    font-size: 13.5px;
+    border-radius: 12px;
+    font-size: 14px;
     font-weight: 500;
     min-height: 40px;
     padding: 9px 12px;
@@ -1575,26 +1582,33 @@
     color: var(--brand);
   }
 
-  .rk-workspace .preferences-panel-heading {
+  /* One heading row for every tab. Its fixed height keeps the title still when a tab has actions. */
+  .rk-workspace .preferences-panel-heading,
+  .rk-workspace .preferences-panel .connector-catalog-heading {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 16px;
-    padding: 0 0 18px;
-    border-bottom: 1px solid var(--border);
+    min-height: 40px;
+    margin: 0 0 22px;
+    padding: 0;
+    border-bottom: 0;
   }
-  .rk-workspace .preferences-panel-heading h2 {
+  .rk-workspace .preferences-panel-heading h2,
+  .rk-workspace .preferences-panel .connector-catalog-heading h1,
+  .rk-workspace .preferences-panel .na-stats-title-row h2 {
     margin: 0;
-    font-size: 20px;
-    font-weight: 660;
+    font-size: 26px;
+    font-weight: 700;
     letter-spacing: -0.02em;
+    line-height: 1.3;
   }
   .rk-workspace .preferences-section {
-    padding: 24px 0;
-    border-bottom: 1px solid var(--border);
+    padding: 0 0 32px;
+    border-bottom: 0;
   }
   .rk-workspace .preferences-section:last-child {
-    border-bottom: 0;
+    padding-bottom: 0;
   }
   .rk-workspace .preferences-section-heading {
     margin-bottom: 16px;
@@ -1607,6 +1621,42 @@
   .rk-workspace .preferences-page h4 {
     font-size: 13.5px;
     font-weight: 620;
+  }
+  .rk-workspace .preferences-page :is(.pref-group-label, .ms-group-label) {
+    padding: 0;
+    font-size: 15px;
+    font-weight: 620;
+    letter-spacing: -0.005em;
+    line-height: 1.4;
+    color: var(--foreground);
+  }
+  .rk-workspace .preferences-page .pref-card > .pref-row {
+    position: relative;
+    min-height: 60px;
+    padding: 14px 20px;
+  }
+  .rk-workspace .preferences-page .pref-card > .pref-row + .pref-row {
+    border-top: 0;
+  }
+  .rk-workspace .preferences-page .pref-card > .pref-row + .pref-row::before {
+    content: "";
+    position: absolute;
+    inset: 0 20px auto;
+    height: 1px;
+    background: var(--settings-line);
+  }
+  .rk-workspace .preferences-page .pref-row .nb-select-trigger {
+    border-color: transparent;
+    background: light-dark(#ffffff, #333331);
+  }
+  .rk-workspace .pref-group .preferences-actions {
+    margin-top: 4px;
+  }
+  .rk-workspace .preferences-page .pref-group > .field {
+    margin: 0;
+  }
+  .rk-workspace .preferences-page .pref-group > .field > textarea {
+    display: block;
   }
   .rk-workspace .preferences-status {
     display: inline-flex;
@@ -2300,58 +2350,63 @@
     transform: translateX(15px);
   }
 
-  /* Tab 6: About Card */
-  .rk-workspace .about-brand-card {
-    display: grid;
-    gap: 14px;
-    padding: 20px 22px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--background);
-  }
-  .rk-workspace .about-brand-head {
+  /* Tab 6: About. Same composition as the phone's Lock Screen card: words left, plush leaning in. */
+  .rk-workspace .about-hero {
+    position: relative;
     display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: flex-start;
+    min-height: 208px;
+    padding: 28px 28px 26px;
+    padding-right: 260px;
+    border-radius: 24px;
+    overflow: hidden;
+    background: radial-gradient(420px 320px at 86% 100%, light-dark(rgba(96, 140, 255, 0.42), rgba(62, 107, 255, 0.38)), transparent), var(--settings-surface);
   }
-  .rk-workspace .about-brand-meta {
-    flex: 1;
-    min-width: 160px;
-  }
-  .rk-workspace .about-brand-meta h3 {
+  .rk-workspace .about-hero h3 {
     margin: 0;
-    font-size: 16.5px;
-    font-weight: 680;
+    font-size: 28px;
+    font-weight: 700;
     letter-spacing: -0.02em;
+    line-height: 1.25;
   }
-  .rk-workspace .about-brand-meta .preferences-facts {
+  .rk-workspace .about-hero p {
     margin: 4px 0 0;
-  }
-  .rk-workspace .about-brand-meta .preferences-facts > div {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 0;
-  }
-  .rk-workspace .about-brand-meta .preferences-facts dd {
-    font-family: var(--font-mono);
-    font-size: 12px;
-    font-weight: 550;
-    padding: 1px 8px;
-    border-radius: 9999px;
-    background: var(--brand-soft);
-    color: var(--brand-ink);
-  }
-  .rk-workspace .about-brand-head .preferences-actions {
-    margin: 0 0 0 auto;
-  }
-  .rk-workspace .about-status {
-    margin: 0;
-    padding-top: 12px;
-    border-top: 1px solid var(--border);
-    font-size: 12.5px;
+    font-size: 14px;
+    line-height: 1.55;
+    font-variant-numeric: tabular-nums;
     color: var(--muted-foreground);
+  }
+  .rk-workspace .about-hero p > span + span {
+    margin-left: 6px;
+    color: var(--foreground);
+  }
+  .rk-workspace .about-hero .model-error {
+    color: var(--destructive);
+  }
+  .rk-workspace .about-hero .preferences-actions {
+    margin: auto 0 0;
+    padding-top: 18px;
+  }
+  .rk-workspace .about-hero .preferences-actions button:not(.primary) {
+    border: 0;
+    background: light-dark(#ffffff, #333331);
+  }
+  .rk-workspace .about-hero > .plush-avatar {
+    position: absolute;
+    right: 8px;
+    bottom: -54px;
+  }
+  .rk-workspace .about-hero + .pref-card {
+    margin-top: 16px;
+  }
+  @media (max-width: 560px) {
+    .rk-workspace .about-hero {
+      padding: 22px 150px 22px 20px;
+    }
+    .rk-workspace .about-hero > .plush-avatar {
+      right: -44px;
+    }
   }
 
   /* Global Modals, Policy Grid & ModeSwitcher */
