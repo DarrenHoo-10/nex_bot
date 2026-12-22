@@ -89,7 +89,7 @@ async function enter(options: KeyboardEventInit = {}) {
   return event;
 }
 
-it("keeps the chat mounted across a Core restart and call expiry, but drops it on a privacy change", async () => {
+it("keeps the chat mounted across a Core restart, call expiry and withdrawn messages, but not across another Core", async () => {
   vi.useFakeTimers();
   try {
     const field = composer();
@@ -122,8 +122,22 @@ it("keeps the chat mounted across a Core restart and call expiry, but drops it o
     expect(document.activeElement).toBe(field);
     expect(container.querySelector(".transcript")).toBe(transcript);
     expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    // A memory edit names no message: the reply stays while the window is read again.
     await change({ ...sync, bootId: "second", privacyEpoch: 3 });
-    expect(container.textContent).not.toContain("已保存的回答");
+    expect(container.textContent).toContain("已保存的回答");
+    rows = [{ ...rows[0], content: "更新后的回答" }];
+    await settle();
+    expect(container.textContent).toContain("更新后的回答");
+    expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    // A withdrawn message leaves before the reload answers.
+    rows = [];
+    await change({ ...sync, bootId: "second", privacyEpoch: 4, removed: [{ epoch: 3, ids: ["other"] }, { epoch: 4, ids: ["reply"] }] });
+    expect(container.textContent).not.toContain("更新后的回答");
+    await settle();
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(composer()).toBe(field);
+    expect(composer().value).toBe("未发送草稿");
+    await change({ ...sync, coreId: "another", bootId: "third", privacyEpoch: 5 });
     expect(composer()).not.toBe(field);
   } finally { vi.useRealTimers(); }
 });

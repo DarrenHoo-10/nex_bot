@@ -1,3 +1,5 @@
+import { MATTER_PURPOSE, matterProjects, matterState } from './matter-builder.ts';
+import { visibleTurn } from './matters.ts';
 import { now, type CoreStore } from './store.ts';
 
 // Memory health (docs/plans/memory-v2.md section 7). On 2026-12-06 three failures had gone unnoticed for days or weeks: the
@@ -39,30 +41,26 @@ export function memoryAlerts(store: CoreStore, at = now()): MemoryAlert[] {
       const last = Number(store.get("SELECT COALESCE(MAX(created_at),0) n FROM assistant_usage WHERE bot_id=? AND purpose='retain' AND status='succeeded'", settings.bot_id)!.n);
       if (at - last >= DAY) alerts.push({ key: `stalled:${settings.bot_id}`, title: `记忆提取停滞：${name(settings.bot_id)}`, detail: '有超过一天的新对话还没有提取成长期记忆，最近一天也没有成功的提取。请检查记忆模型配置与服务状态。' });
     }
-    // NexAgent decisions: consecutive failures, or oldest pending turn waiting over 24h without a succeeded call in 6h.
-    const cliState = store.get('SELECT covered_until,covered_turn,failures FROM cli_memory_state WHERE id=1') ?? { covered_until: 0, covered_turn: '', failures: 0 };
-    const cliFailures = Number(cliState.failures ?? 0);
-    if (cliFailures >= STEP_FAILURES) {
+    // Matter pages of the coding sessions: a project failing in a row, or a turn waiting over 24h without a succeeded call in 6h.
+    const projects = [...matterProjects(store)].filter(([, sessions]) => sessions.length).map(([key, sessions]) => ({ key, sessions, state: matterState(store, key) }));
+    const failing = projects.filter(({ state }) => Number(state.failures) >= STEP_FAILURES).map(({ key }) => key);
+    if (failing.length) {
       alerts.push({
         key: 'nexagent:failures',
-        title: 'NexAgent 决定提取连续失败',
-        detail: `NexAgent 决定提取已连续失败 ${cliFailures} 次，新会话决定暂未写入记忆。请检查默认模型配置与服务状态。`,
+        title: '编码会话整理连续失败',
+        detail: `以下项目的编码会话已连续 ${STEP_FAILURES} 次没有整理成功：${failing.join('、')}。请检查记忆模型配置与服务状态。`,
       });
     }
-    const oldestCli = store.get(
-      'SELECT MIN(t.ended_at) n FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key WHERE t.ended_at IS NOT NULL AND s.hidden=0 AND (t.ended_at,t.turn_id)>(?,?)',
-      Number(cliState.covered_until ?? 0),
-      String(cliState.covered_turn ?? ''),
-    )?.n;
-    if (oldestCli !== null && oldestCli !== undefined && at - Number(oldestCli) >= DAY) {
-      const lastCli = Number(store.get("SELECT COALESCE(MAX(created_at),0) n FROM assistant_usage WHERE purpose='nexagent-decisions' AND status='succeeded'")!.n);
-      if (at - lastCli >= 6 * HOUR) {
-        alerts.push({
-          key: 'nexagent:stalled',
-          title: 'NexAgent 决定提取停滞',
-          detail: '有超过一天的编码会话轮次尚未提取决定，且最近 6 小时没有成功的提取调用。请检查模型配置与服务状态。',
-        });
-      }
+    const lastMatter = Number(store.get("SELECT COALESCE(MAX(created_at),0) n FROM assistant_usage WHERE purpose=? AND status='succeeded'", MATTER_PURPOSE)!.n);
+    const stalled = at - lastMatter < 6 * HOUR ? [] : projects.filter(({ sessions, state }) => store.get(`SELECT 1 FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key
+      WHERE ${visibleTurn} AND t.session_key IN (SELECT value FROM json_each(?)) AND (t.ended_at,t.turn_id)>(?,?) AND t.ended_at<=? LIMIT 1`,
+      JSON.stringify(sessions), state.covered_until, state.covered_turn, at - DAY)).map(({ key }) => key);
+    if (stalled.length) {
+      alerts.push({
+        key: 'nexagent:stalled',
+        title: '编码会话整理停滞',
+        detail: `以下项目有超过一天的编码会话还没有整理，且最近 6 小时没有成功的整理：${stalled.join('、')}。请检查记忆模型配置与服务状态。`,
+      });
     }
   }
   // Session summaries that mostly end without a usable answer.

@@ -12,7 +12,8 @@ export type ReadingTarget = {
   preferChange?: boolean;
   query?: string;
   notice?: string;
-  restore?: { position?: LibraryPosition; focused: boolean; collapsed: boolean };
+  /** `still`: the page was replaced under the reader, so the keyboard focus stays where it is. */
+  restore?: { position?: LibraryPosition; focused: boolean; collapsed: boolean; still?: boolean };
 };
 export type UpdateReading = (update: LibraryReadingUpdate) => Promise<boolean>;
 export type LibraryControls = RefObject<{ back(): boolean; find(): void } | undefined>;

@@ -5,6 +5,8 @@ type Sync = State["sync"];
 export type HistoryWindow = {
   botId: string; key: string; messages: RecordRow[]; sync: Sync;
   olderEnd?: boolean; incomplete?: boolean; refreshFrom?: number;
+  /** Kept through a privacy update and not read again yet. */
+  unverified?: boolean;
 };
 
 export function sameDurableHistory(first: Sync | undefined, second: Sync) {
@@ -13,6 +15,14 @@ export function sameDurableHistory(first: Sync | undefined, second: Sync) {
 
 export function sameHistory(first: Sync | undefined, second: Sync) {
   return sameDurableHistory(first, second) && first?.bootId === second.bootId;
+}
+
+/** Sent on `window` when content was withdrawn; `detail` lists the message IDs known to be gone. */
+export const PRIVACY_CHANGE = "nex-privacy-change";
+
+/** The same Core withdrew some content: refresh in place. Anything else that breaks the history rebuilds the workspace. */
+export function isPrivacyUpdate(previous: Sync, next: Sync) {
+  return previous.coreId === next.coreId && previous.privacyEpoch < next.privacyEpoch;
 }
 
 // Workspace rows are flat except for small records such as a job's latest report.
@@ -87,4 +97,20 @@ export function expireCallDetails(previous: Sync, next: Sync) {
     return { ...entry, messages, refreshFrom, sync: { ...entry.sync, privacyEpoch: next.privacyEpoch } };
   };
   return { scrub, update };
+}
+
+/** Hides withdrawn messages at once and marks the rest of each window for a quiet reload, since any row may have changed. */
+export function refreshHistory(previous: Sync, next: Sync) {
+  const removed = new Set((next.removed ?? []).filter(entry => entry.epoch > previous.privacyEpoch).flatMap(entry => entry.ids));
+  const scrub = (messages: RecordRow[]) =>
+    messages.some(row => removed.has(String(row.id))) ? messages.filter(row => !removed.has(String(row.id))) : messages;
+  const update = (entry: HistoryWindow): HistoryWindow => {
+    const first = entry.messages[0]?.seq;
+    const refreshFrom = first === undefined ? entry.refreshFrom : Math.min(entry.refreshFrom ?? Infinity, Number(first));
+    const messages = scrub(entry.messages);
+    // A short window that lost rows is filled from the latest page: its old epoch asks for one.
+    const short = messages.length < entry.messages.length && messages.length < 40 && !entry.olderEnd;
+    return { ...entry, messages, refreshFrom, unverified: true, sync: short ? entry.sync : { ...entry.sync, privacyEpoch: next.privacyEpoch } };
+  };
+  return { scrub, update, removed: [...removed] };
 }

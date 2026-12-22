@@ -38,6 +38,18 @@ struct LibraryBookView: View {
             guard let book = document?.book, summary.map({ compatible(book, $0) }) != true else { return }
             document = nil; error = "文档已变化"
         }
+        .onChange(of: model.workspace.sync?.privacyEpoch) { Task { await renew() } }
+    }
+
+    /// The open book may quote withdrawn memory: replace it at the same place, but never under an unsaved edit.
+    private func renew() async {
+        guard let shown = document?.book, !route.editing,
+              let book = try? await model.workspace.memoryBook(id: route.bookID),
+              book.id == route.bookID, book.revision != shown.revision else { return }
+        await model.refresh()
+        guard model.current, !route.editing, let summary, compatible(book, summary) else { return }
+        error = nil
+        document = LibraryDocument(book)
     }
 
     /// An ordinary addition can wait for the reader to choose “有更新”. Never keep
@@ -158,6 +170,7 @@ private struct LibraryReader: View {
         .background(Theme.card).tint(Theme.brandInk)
         .sheet(isPresented: $showingEditor) { editorSheet }
         .sheet(item: $sharing) { LibraryShareView(documentID: $0.id, model: model) }
+        .onChange(of: showingEditor || sharing != nil) { _, open in route.editing = open }
         .libraryBack(stepBack)
         .libraryFind(enabled: panel == nil && !findFocused) { finding = true; findFocused = true }
         .onAppear {
@@ -168,7 +181,7 @@ private struct LibraryReader: View {
             }
         }
         .onChange(of: scenePhase) { _, next in if next != .active { position.flush() } }
-        .onDisappear { position.flush() }
+        .onDisappear { position.flush(); route.editing = false }
         .task(id: dwell) { [dwell] in await position.acknowledge(dwell) }
         .task(id: position.flash) {
             guard position.flash != nil else { return }

@@ -81,11 +81,23 @@ final class SearchTests: XCTestCase {
 
     func testChangedGenerationDiscardsResults() async throws {
         let core = StubCore(), fake = Fake(); core.handle(fake.handler)
-        fake.pages = [page([30], sync: syncJSON(epoch: 1))]
+        fake.pages = [page([30], sync: syncJSON(boot: "boot-2"))]
         let store = makeStore(core); store.select("b1"); await store.refresh()
         let search = ConversationSearch(query: "hit", workspace: store)
         await search.load(before: nil)
         XCTAssertEqual(search.error, "会话记录已变化，请重新搜索"); XCTAssertTrue(search.results.isEmpty); XCTAssertFalse(search.isEmpty)
+    }
+
+    func testWithdrawnMessagesLeaveOnAQuietRefreshAndPagesAreNeverJoined() async throws {
+        let core = StubCore(), fake = Fake(); core.handle(fake.handler)
+        fake.pages = [page([30, 20], next: 20), page([10], sync: syncJSON(epoch: 1)), page([30], sync: syncJSON(epoch: 1)), page([25], sync: syncJSON(epoch: 2))]
+        let store = makeStore(core); store.select("b1"); await store.refresh()
+        let search = ConversationSearch(query: "hit", workspace: store)
+        await search.load(before: nil)
+        await search.loadMore()
+        XCTAssertNil(search.error); XCTAssertEqual(search.results.map(\.id), ["m30"])
+        await search.refresh()
+        XCTAssertEqual(search.results.map(\.id), ["m25"])
     }
 
     func testOpenResultLoadsWindowAroundMessageAndSkipsReadReceipts() async throws {

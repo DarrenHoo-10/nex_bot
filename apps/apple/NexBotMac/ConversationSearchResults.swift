@@ -126,6 +126,7 @@ struct ConversationSearchResults: View {
             }
         }
         .task { await search.start() }
+        .onChange(of: workspace.sync?.privacyEpoch) { Task { await search.refresh() } }
     }
 
     private func open(_ match: ConversationMatch) {

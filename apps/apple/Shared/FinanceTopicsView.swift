@@ -386,8 +386,12 @@ struct FinanceTopicsView: View {
                 return
             }
             if previous.privacyEpoch != next.privacyEpoch {
-                messages = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
+                messages = messages.keeping(from: previous, to: next)
             }
+        }
+        .onChange(of: workspace.expiredTopics) {
+            messages = []; taskRows = []
+            Task { await loadSelected() }
         }
         .task(id: workspace.topicRecovery) { await loadSelected() }
         .task(id: scenePhase) { if scenePhase == .active { await reload() } }
@@ -905,7 +909,7 @@ struct FinanceTopicsView: View {
                     $0.seq > baseline && $0.role != "user" && !($0.row.string("source_key")?.hasPrefix("stock-history:") ?? false)
                 }?.id
             }
-            messages = history; taskRows = tasks; hasOlder = feed.hasOlder ?? false
+            messages = history; taskRows = tasks; hasOlder = feed.hasOlder ?? hasOlder
             if pendingTopicScroll {
                 pendingTopicScroll = false
                 topicScrollRevision += 1

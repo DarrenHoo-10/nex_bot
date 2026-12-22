@@ -242,6 +242,7 @@ private struct MemoryWorkbench: View {
                 action("预览遗忘范围", disabled: empty || busy, action: previewForgetScope)
             }
         }
+        .onChange(of: workspace.sync?.privacyEpoch) { facts = []; answers = []; expanded = [:] }
         .alert("确认遗忘这些记录？", isPresented: Binding(get: { forgetPreview != nil }, set: { if !$0 { forgetPreview = nil } })) {
             Button("取消", role: .cancel) { forgetPreview = nil }.keyboardShortcut(.cancelAction)
             Button("确认", role: .destructive) { if let preview = forgetPreview { forget(preview) }; forgetPreview = nil }

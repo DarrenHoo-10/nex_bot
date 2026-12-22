@@ -5,6 +5,7 @@ import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { LibraryReader } from "./LibraryReader";
 import { LibraryShelf } from "./LibraryShelf";
+import { PRIVACY_CHANGE } from "./workspace-sync";
 import {
   fullDate, Highlight, LibraryStatus, origins, postLibrary, shortDate, statusOf, useLibraryControls, useLibrarySettings,
   type LibraryControls, type ReadingTarget,
@@ -27,7 +28,7 @@ interface Props {
 /** `fromReply`: opened from a reply's reference card, so going back returns to the conversation. */
 interface MemoryTarget { pending?: boolean; itemId?: string; query?: string; fromReply?: boolean }
 
-// The entire tree is keyed by workspace, boot and privacy epoch in AgentDesktop.
+// The entire tree is keyed by session and Core in AgentDesktop. Withdrawn memory is read again in place.
 export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSettings, initialItem }: Props) {
   const [shelf, setShelf] = useState<MemoryShelf | null>(); // null: pre-shelf Core
   const [failure, setFailure] = useState("");
@@ -56,10 +57,12 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       if (!document.hidden) timer = setTimeout(refresh, 120);
     };
     window.addEventListener("focus", foreground);
+    window.addEventListener(PRIVACY_CHANGE, foreground);
     document.addEventListener("visibilitychange", foreground);
     return () => {
       clearTimeout(timer);
       window.removeEventListener("focus", foreground);
+      window.removeEventListener(PRIVACY_CHANGE, foreground);
       document.removeEventListener("visibilitychange", foreground);
     };
   }, [refresh]);

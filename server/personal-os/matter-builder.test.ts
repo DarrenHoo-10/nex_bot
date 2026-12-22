@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { botSenderHeader, promptSpeaker, SUPERVISOR_SENDER_HEADER, TEAM_REPORT_HEADER, TEAM_SENDER_HEADER } from './cli-agents/sender-label.ts';
 import { MATTER_PURPOSE, validateMatter } from './matter-builder.ts';
-import { embedMatterPages, importMatters, matterPages, type SavedMatter } from './matters.ts';
+import { embedMatterPages, importMatters, matterBook, matterPages, type SavedMatter } from './matters.ts';
 import { MemoryModule } from './memory.ts';
-import { NexAgentMemory, NEXAGENT_PURPOSE } from './nexagent-memory.ts';
+import { NexAgentMemory } from './nexagent-memory.ts';
 import { CoreStore } from './store.ts';
 
 const at = Date.parse('2026-12-22T03:00:00Z');
@@ -253,20 +253,15 @@ it('labels model inputs, skips empty notifications and logs only counts outside 
   } finally { log.mockRestore(); }
 });
 
-it('drains backlog in one tick, excluding hidden and worker sessions, while other projects keep legacy extraction', async () => {
+it('drains backlog in one tick, excluding hidden and worker sessions', async () => {
   const { db, memory, add, state } = fixture(23);
   add('worker', 'demo', 1);
   add('hidden', 'demo', 1, 1);
-  add('legacy', 'other', 1);
   db.run("INSERT INTO cli_team_runs(id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at) VALUES('r','s','dev','test','demo','{}','active',1,1)");
   db.run("INSERT INTO cli_team_workers(id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at) VALUES('w','r','w','claude','dev','worker','demo','full','active',1,1)");
   const calls: string[][] = [];
   const nex = new NexAgentMemory(db, memory, async (_, args) => {
     const { turns } = JSON.parse(args.content);
-    if (args.purpose === NEXAGENT_PURPOSE) {
-      expect(turns.map((t: { project: string }) => t.project)).toEqual(['other']);
-      return '{"items":[]}';
-    }
     expect(args.purpose).toBe(MATTER_PURPOSE);
     calls.push(turns.map((t: { prompt: string }) => t.prompt));
     return '{"pages":[]}';
@@ -275,6 +270,54 @@ it('drains backlog in one tick, excluding hidden and worker sessions, while othe
   expect(calls.map(batch => batch.length)).toEqual([12, 11]);
   expect(calls.flat().every(s => s.startsWith('s迁移'))).toBe(true);
   expect(state()?.covered_turn).toBe('s22');
+});
+
+it('gives any other project its book with its first page, starting where the former extraction stopped', async () => {
+  const { db, memory, add } = fixture(0);
+  add('o', 'other', 3);
+  db.run('INSERT INTO cli_memory_state(id,covered_until,covered_turn,failures,next_at) VALUES(1,?,?,3,?)', at, 'o0', at + 86_400_000);
+  const seen: string[][] = [];
+  let pages: unknown[] = [];
+  const nex = new NexAgentMemory(db, memory, async (_, args) => {
+    seen.push(JSON.parse(args.content).turns.map((t: { prompt: string }) => t.prompt));
+    return JSON.stringify({ pages });
+  });
+  const covered = () => db.get("SELECT covered_turn,failures FROM matter_state WHERE project_key='other'");
+  await nex.tick(undefined, at);
+  // Nothing worth a page: the turns are read, no empty book appears.
+  expect(seen).toEqual([['o迁移预演1', 'o迁移预演2']]);
+  expect(covered()).toEqual({ covered_turn: 'o2', failures: 0 });
+  expect(matterBook(db, 'other')).toBeUndefined();
+  add('p', 'other', 4);
+  pages = [{ ...change, slug: 'bad', facts: [] }];
+  await nex.tick(undefined, at + 600_000);
+  expect(matterBook(db, 'other')).toBeUndefined();
+  add('q', 'other', 5);
+  pages = [change, { ...change, slug: 'restore', title: '备份恢复' }];
+  await nex.tick(undefined, at + 1_200_000);
+  expect(matterBook(db, 'other')?.slug).toBe('matters-other');
+  expect(matterPages(db, 'other').map(page => page.slug).sort()).toEqual(['backup', 'restore']);
+  expect(matterPages(db, 'demo')).toEqual([]);
+});
+
+it('does not build a deleted book again and keeps projects with the same plain slug apart', async () => {
+  const { db, memory, add } = fixture(0);
+  const complete = vi.fn(async () => JSON.stringify({ pages: [change] }));
+  const nex = new NexAgentMemory(db, memory, complete);
+  add('upper', 'Test', 1);
+  add('lower', 'test', 1);
+  await nex.tick(undefined, at);
+  const books = ['Test', 'test'].map(key => String(matterBook(db, key)?.slug));
+  expect(new Set(books).size).toBe(2);
+  expect(books).toContain('matters-test');
+  for (const key of ['Test', 'test']) expect(matterPages(db, key)).toHaveLength(1);
+  complete.mockClear();
+  db.run("UPDATE kb_books SET status='deleted' WHERE id=?", matterBook(db, 'Test')!.id);
+  add('upper2', 'Test', 2);
+  await nex.tick(undefined, at + 600_000);
+  expect(complete).not.toHaveBeenCalled();
+  expect(matterBook(db, 'Test')).toBeUndefined();
+  expect(matterPages(db, 'test')).toHaveLength(1);
 });
 
 it.each([false, true])('abandons writes and backoff when the settings version changes (throw=%s)', async fail => {

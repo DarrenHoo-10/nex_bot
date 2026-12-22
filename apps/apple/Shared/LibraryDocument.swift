@@ -27,6 +27,8 @@ struct LibraryBookmark {
     var resume: LibraryBookmark?
     var focus = false
     var outline = true
+    /// A page editor or sharing sheet is open over the book.
+    var editing = false
 
     init(bookID: String, chapterID: String? = nil, blockID: String? = nil, sourceID: String? = nil,
          preferChange: Bool = false, fromSearch: Bool = false) {

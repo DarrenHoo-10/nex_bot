@@ -117,6 +117,9 @@ data class SyncState(
 @Serializable
 data class CallRetention(val since: Long, val tasks: List<String>)
 
+@Serializable
+data class RemovedMessages(val epoch: Long, val ids: List<String>)
+
 /** The `data` of an SSE `change` frame. */
 @Serializable
 data class SyncEvent(
@@ -127,6 +130,7 @@ data class SyncEvent(
     val reset: Boolean = false,
     val revision: Long? = null,
     val callRetention: CallRetention? = null,
+    val removed: List<RemovedMessages>? = null,
 )
 
 @Serializable

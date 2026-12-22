@@ -1,6 +1,6 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
 import { useEventCallback } from "./use-event-callback";
-import { expireCallDetails, isCallRetention, reuseWorkspaceRows, sameDurableHistory, sameHistory, type HistoryWindow } from "./workspace-sync";
+import { expireCallDetails, isCallRetention, isPrivacyUpdate, PRIVACY_CHANGE, refreshHistory, reuseWorkspaceRows, sameDurableHistory, sameHistory, type HistoryWindow } from "./workspace-sync";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
@@ -1254,6 +1254,22 @@ export function AgentDesktop() {
     } catch { /* Ignore storage failures in restricted contexts. */ }
   }, [dark, themePreference]);
 
+  // Content that may have been withdrawn must not outlive a quiet reload that never succeeds.
+  const refreshDeadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(refreshDeadline.current), []);
+  const expireUnrefreshed = useCallback(() => {
+    clearTimeout(refreshDeadline.current);
+    refreshDeadline.current = setTimeout(() => {
+      for (const [key, entry] of localHistory.current) if (entry.unverified) localHistory.current.delete(key);
+      if (!loaded.current?.unverified) return;
+      if (document.visibilityState === "hidden" || !chatInViewRef.current) { expireUnrefreshed(); return; }
+      loaded.current = undefined;
+      setMessages(shown => withPendingOptimistic([], shown));
+      setHistoryLoading(true);
+      reloadOnEntry.current?.();
+    }, 10_000);
+  }, [setMessages, setHistoryLoading]);
+
   const changeGeneration = useCallback((next: State["sync"], rewind = false) => {
     const previous = historySync.current;
     historySync.current = next;
@@ -1261,12 +1277,20 @@ export function AgentDesktop() {
     lastSavedStateSig.current = undefined;
     lastCacheWrite.current = undefined;
     prefetchedBots.current.clear();
-    if (!rewind && previous && isCallRetention(previous, next)) {
+    if (!rewind && previous && isPrivacyUpdate(previous, next)) {
       authorizeLocalCache(next, sessionIdRef.current);
-      const { update, scrub } = expireCallDetails(previous, next);
-      if (loaded.current) loaded.current = update(loaded.current);
+      const refreshed = isCallRetention(previous, next) ? undefined : refreshHistory(previous, next);
+      const { update, scrub } = refreshed ?? expireCallDetails(previous, next);
+      const shown = loaded.current;
+      if (shown) loaded.current = update(shown);
       for (const [key, entry] of localHistory.current) localHistory.current.set(key, update(entry));
       setMessages(scrub);
+      if (refreshed) {
+        const gone = shown?.messages.filter(row => refreshed.removed.includes(String(row.id))) ?? [];
+        setPreview(open => open?.attachmentId && gone.some(row => String(row.content).includes(open.attachmentId!)) ? undefined : open);
+        expireUnrefreshed();
+        window.dispatchEvent(new CustomEvent(PRIVACY_CHANGE, { detail: refreshed.removed }));
+      }
       return;
     }
     clearLocalCache();
@@ -1278,7 +1302,7 @@ export function AgentDesktop() {
     setTopicCatalog({ scope: "", botId: "", syncKey: "", topics: EMPTY_TOPICS });
     setServerStateLoaded(false);
     setState(undefined); setMessages([]); setPreview(undefined);
-  }, [clearStreaming, setMessages]);
+  }, [clearStreaming, setMessages, expireUnrefreshed]);
 
   const reload = useCallback(async (forceHistory = false, signal?: AbortSignal) => {
     if (destination.current !== draftKey || selected.current !== botId) return;
