@@ -1,8 +1,7 @@
 .create-hub-external {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: center;
   width: 100%;
   margin-top: 10px;
   padding: 10px 14px;
@@ -15,27 +14,11 @@
 
 .create-hub-external:hover { border-color: var(--hub-hair-strong); }
 
-.create-hub-external-title {
-  flex: 1;
-  min-width: 0;
-  padding: 4px 2px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.create-hub-external-title strong {
-  font-size: 14.5px;
-  font-weight: 600;
-}
-
 .create-hub-external-marks {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: center;
+  gap: 16px;
   flex: none;
 }
 
@@ -77,11 +60,9 @@
   transform: scale(0.96);
 }
 
-.create-hub-external-avatar:focus-visible,
-.create-hub-external-title:focus-visible {
+.create-hub-external-avatar:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
-  border-radius: 8px;
 }
 
 .create-hub-external-avatar img {
