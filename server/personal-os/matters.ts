@@ -46,7 +46,7 @@ export interface MatterPage {
   concludedAt: number; body: string; turns: MatterTurn[]; absorbed: string[];
 }
 export interface SavedMatter extends MatterPage {
-  id: string; version: number; updatedAt: number; autoVersion: number; edits: { kept?: string[]; deleted?: string[] };
+  id: string; version: number; updatedAt: number; autoVersion: number; edits: { kept?: string[]; deleted?: string[]; overflow?: number };
 }
 
 export function matterPages(store: CoreStore, key: string): SavedMatter[] {
@@ -78,7 +78,7 @@ export function writeMatter(kb: WikiKnowledgeService, key: string, book: string,
     throw new Error('事项已存在或被删除');
   }
   const input = { book, targetKind: 'book' as const, requiredScope: 'workspace' as const, title, summary: conclusion, content: body, actor: 'nexagent-matters' };
-  const { page: doc } = old ? kb.updatePageSync({ ...input, page: old.id, expectedVersion: old.version }) : kb.createPageSync({ ...input, slug });
+  const { page: doc } = old ? kb.updatePageSync({ ...input, page: old.id, expectedVersion: old.version, preserveWhitespace: true }) : kb.createPageSync({ ...input, slug });
   store.run(`INSERT INTO matter_pages(document_id,project_key,aliases_json,open,ongoing,concluded_at,turns_json,absorbed_json,auto_version,edits_json,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(document_id) DO UPDATE SET aliases_json=excluded.aliases_json,open=excluded.open,
     ongoing=excluded.ongoing,concluded_at=excluded.concluded_at,turns_json=excluded.turns_json,absorbed_json=excluded.absorbed_json,

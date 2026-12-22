@@ -639,6 +639,7 @@ export class WikiKnowledgeService {
     summary?: string;
     order?: number;
     expectedVersion?: number;
+    preserveWhitespace?: boolean;
     requiredScope?: "workspace" | "bot";
     actor?: string;
     syncEmbed?: boolean;
@@ -657,7 +658,11 @@ export class WikiKnowledgeService {
       throw new Error("当前入口仅允许修改工作区共享知识库（scope=workspace）");
     }
     const oldContent = String(resolved.doc.content ?? "");
-    const nextContent = input.content !== undefined ? text(input.content, MEMORY_DOC_MAX_CHARS) : oldContent;
+    let nextContent = oldContent;
+    if (input.content !== undefined) {
+      const trimmed = text(input.content, MEMORY_DOC_MAX_CHARS);
+      nextContent = input.preserveWhitespace ? input.content : trimmed;
+    }
     const nextTitle = input.title !== undefined ? text(input.title, 200) : String(resolved.doc.title);
     const nextSummary = input.summary !== undefined ? input.summary.trim().slice(0, 300) : String(resolved.doc.summary ?? "");
     const nextOrder = input.order !== undefined && Number.isFinite(input.order) ? Math.round(input.order) : Number(resolved.doc.page_order ?? 0);
