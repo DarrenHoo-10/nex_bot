@@ -390,7 +390,8 @@ public enum CliSessions {
 
     /// Why a new session cannot start on this computer, or nil when it can.
     public static func deviceBlocker(_ device: CliDevice?, engine: CliEngine? = nil) -> String? {
-        guard let device, device.online else { return "电脑离线" }
+        guard let device else { return "电脑离线" }
+        if !device.online { return device.wakeable ? nil : "电脑离线" }
         guard let agents = device.cliAgents else { return "未开启 Agent 会话" }
         if engine == .agy { return agents.engines.contains(.agy) ? nil : (agents.agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI") }
         if engine == .zcode { return agents.engines.contains(.zcode) ? nil : "找不到 ZCode" }

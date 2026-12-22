@@ -60,6 +60,7 @@ export function summarizeForTopic(items: readonly CliItem[], limit = FORK_SUMMAR
 
 /** The slice of the agent module a fork needs. */
 export interface ForkAgents {
+  requireLocalBot?(botId: string): void;
   createTopic(botId: string, options: { title: string; audience: "private" | "public"; sourceContext?: Record<string, unknown>; branchContext?: string }): { conversationId: string };
   send(
     botId: string,
@@ -76,6 +77,7 @@ export interface ForkResult {
 }
 
 export async function forkToTopic(hub: CliAgentHub, agents: ForkAgents, actor: string, key: string, botId: string, itemId?: string): Promise<ForkResult> {
+  agents.requireLocalBot?.(botId);
   const session = hub.session(key);
   if (!session) throw new CliOpError("not_found");
   // up to a few pages, newest first, until the digest has all it can hold

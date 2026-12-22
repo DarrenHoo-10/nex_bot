@@ -50,8 +50,23 @@ const CLAUDE_COMPACT_HINTS = new Set([
   "无法核对压缩记录，请稍后重试",
 ]);
 
+const ALLOWED_FAILED_SEND_HINTS = new Set([
+  "图片不可用，请重新上传",
+  "最多添加 5 张图片",
+  "Antigravity CLI 无法读取媒体文件，请重新上传",
+  "当前 Antigravity CLI 模型不支持图片",
+  "请先在该电脑登录该 Antigravity 账号",
+  "请先退出电脑上打开此会话的 Antigravity CLI",
+  "请先在 Antigravity 桌面端结束并关闭此会话",
+  "消息过长，无法附带跨账号上下文交接摘要，请先缩短首条消息",
+]);
+
 function isAllowedReadOnlyHint(message: unknown): message is string {
   return typeof message === "string" && (isCodexInputHint(message) || message === CLAUDE_SETTING_HINT || CLAUDE_COMPACT_HINTS.has(message));
+}
+
+function isAllowedFailedSendHint(message: unknown): message is string {
+  return typeof message === "string" && ALLOWED_FAILED_SEND_HINTS.has(message);
 }
 
 function isCompactBusyHint(message: unknown): message is string {
@@ -95,6 +110,8 @@ export interface WorkbenchSubmitResult {
   waiting?: boolean;
   /** an idle Claude session outside nex_bot's terminals did not take it in: Claude holds it for approval on that computer */
   held?: boolean;
+  errorCode?: CliErrorCode;
+  errorMessage?: string;
 }
 
 export interface WorkbenchEntryInput {
@@ -2011,6 +2028,10 @@ export class CliAgentWorkbench {
   // Submitting: send, queue, steer, edit-and-resend
 
   async submit(actor: string, key: string, input: WorkbenchSubmitInput): Promise<WorkbenchSubmitResult> {
+    return this.submitEntry(actor, key, input, false);
+  }
+
+  private async submitEntry(actor: string, key: string, input: WorkbenchSubmitInput, woke: boolean): Promise<WorkbenchSubmitResult> {
     const shape = fingerprintOf({ key, ...input });
     // Check requestId dedup BEFORE ensureSession so retries on a folded old key return the original receipt.
     const request = this.store.get("SELECT * FROM cli_agent_send_requests WHERE request_id=?", input.requestId);
@@ -2033,6 +2054,12 @@ export class CliAgentWorkbench {
         if (!body.regenerate || body.text !== input.text || duplicate.revises_message_id !== input.revisesMessageId) throw new CliOpError("conflict");
       }
       return this.submitResult(duplicate, null);
+    }
+    const deviceId = parseCliKey(activeKey)?.deviceId;
+    if (!woke && deviceId && this.hub.onWakeDevice && !this.hub.isDeviceOnline(deviceId) && this.hub.wakeableDevicesProvider?.().has(deviceId)) {
+      await this.hub.ensureAwake(deviceId, "send");
+      // Another submit may have claimed this request or changed the active key during wake.
+      return this.submitEntry(actor, key, input, true);
     }
     const pendingCount = Number(this.store.get(
       "SELECT COUNT(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='pending'", workbenchId,
@@ -2196,6 +2223,7 @@ export class CliAgentWorkbench {
 
   private submitResult(entry: Row, operationId: string | null): WorkbenchSubmitResult {
     const receipt = entry.status === "sent" ? this.entryBody(entry) : undefined;
+    const failed = entry.status === "failed" ? this.entryView(entry) : undefined;
     return {
       messageId: String(entry.id),
       operationId,
@@ -2205,6 +2233,8 @@ export class CliAgentWorkbench {
       ...(receipt?.delivery === "unconfirmed" || receipt?.nativeQueued === true ? { delivery: "unconfirmed" as const } : {}),
       ...(receipt?.nativeQueued === true ? { nativeQueued: true } : {}),
       ...(receipt?.held === true ? { held: true } : {}),
+      ...(failed?.errorCode ? { errorCode: failed.errorCode } : {}),
+      ...(failed?.errorMessage ? { errorMessage: failed.errorMessage } : {}),
     };
   }
 
@@ -2351,10 +2381,14 @@ export class CliAgentWorkbench {
       if (error instanceof TrackedOpError) {
         const { code, message } = error.error;
         const allowed = (code === "read_only" && ((ref.startsWith("codex:") && isCodexInputHint(message)) ||
-          (ref.startsWith("claude:") && message === CLAUDE_SETTING_HINT) || (compact && isAllowedReadOnlyHint(message)))) || (compact && code === "busy" && isCompactBusyHint(message));
+          (ref.startsWith("claude:") && message === CLAUDE_SETTING_HINT) || (compact && isAllowedReadOnlyHint(message))))
+          || (compact && code === "busy" && isCompactBusyHint(message))
+          || (!compact && isAllowedFailedSendHint(message));
         return new DispatchFailure(error.opId, code, allowed ? message : undefined);
       }
-      if (error instanceof CliOpError) return new DispatchFailure(null, error.code);
+      if (error instanceof CliOpError) {
+        return new DispatchFailure(null, error.code, !compact && isAllowedFailedSendHint(error.message) ? error.message : undefined);
+      }
       return new DispatchFailure(null, "unknown");
     } finally {
       if (interruptWaiting || regenerate) this.replacingTurn.delete(key);
@@ -2754,7 +2788,10 @@ export class CliAgentWorkbench {
       ...(isCompact(row) ? { command: "compact" as const } : {}),
       delivery: row.delivery as CliQueueEntryView["delivery"],
       text: typeof body.text === "string" ? body.text : "",
-      ...(row.status === "failed" && row.error_code === "read_only" && isAllowedReadOnlyHint(body.errorMessage) ? { errorMessage: body.errorMessage } : {}),
+      ...(row.status === "failed" && (
+        (row.error_code === "read_only" && isAllowedReadOnlyHint(body.errorMessage))
+        || (!isCompact(row) && isAllowedFailedSendHint(body.errorMessage))
+      ) ? { errorMessage: body.errorMessage } : {}),
       status: String(row.status) as CliQueueStatus,
       version: Number(row.version),
       createdAt: Number(row.created_at),

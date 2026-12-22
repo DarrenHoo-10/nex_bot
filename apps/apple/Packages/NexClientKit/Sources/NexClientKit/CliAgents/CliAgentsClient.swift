@@ -390,7 +390,7 @@ extension CoreClient {
 
     /// `GET /api/cli-agents/dirs`: the sub-folders of an absolute folder on the computer; "" lists its drives and home folder.
     public func cliDirs(deviceId: String, path: String) async throws -> CliDirListing {
-        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)])
+        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)], timeout: 60)
     }
 
     /// `POST /api/cli-agents/probe`: the computer looks for its CLIs again (one installed since it connected shows up).

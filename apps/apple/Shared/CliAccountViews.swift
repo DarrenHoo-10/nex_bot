@@ -209,22 +209,16 @@ struct AgentHarnessPicker: View {
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
 
-            let listStack = VStack(alignment: .leading, spacing: 2) {
-                ForEach(startable, id: \.self) { e in
-                    engineRow(e)
+            PopoverAdaptiveScroll(maxHeight: 300) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(startable, id: \.self) { e in
+                        engineRow(e)
+                    }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-            ViewThatFits(in: .vertical) {
-                listStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { listStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 300)
-            }
-            .frame(maxHeight: 300)
 
             if supportsAccounts {
                 Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
@@ -371,25 +365,19 @@ struct CliAccountSwitchPopover: View {
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
 
-            let listStack = VStack(alignment: .leading, spacing: 2) {
-                ForEach(accounts) { acc in
-                    CliAccountOptionRow(account: acc, selected: activeAccountId == acc.id) {
-                        dismiss()
-                        onSelect(acc)
+            PopoverAdaptiveScroll(maxHeight: 300) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(accounts) { acc in
+                        CliAccountOptionRow(account: acc, selected: activeAccountId == acc.id) {
+                            dismiss()
+                            onSelect(acc)
+                        }
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-            ViewThatFits(in: .vertical) {
-                listStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { listStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 300)
-            }
-            .frame(maxHeight: 300)
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
             Button {

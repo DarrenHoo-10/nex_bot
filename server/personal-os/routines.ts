@@ -87,6 +87,7 @@ export class RoutineModule {
   }
   save(data: Record<string, unknown>) {
     const botId = text(data.botId, 100), name = text(data.name, 100), prompt = text(data.prompt, 16_000);
+    this.store.requireLocalBot(botId);
     this.agents.ensure(botId);
     const routineId = typeof data.id === "string" ? text(data.id, 100) : id();
     const old = this.store.get("SELECT * FROM agent_routines WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND id=?", routineId);
@@ -146,7 +147,7 @@ export class RoutineModule {
     const row = this.store.get("SELECT * FROM agent_routines WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND id=?", routineId);
     if (!row) throw new Error("例行任务不存在");
     if (row.deleted_at !== null) throw new Error("例行任务已删除");
-    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", row.bot_id)) throw new Error("助手已归档");
+    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND id NOT IN (SELECT bot_id FROM external_bots)", row.bot_id)) throw new Error("助手已归档");
     this.store.transaction(() => {
       const occurrenceId = `manual:${routineId}:${text(clientId, 100)}`;
       if (this.store.get("SELECT id FROM routine_occurrences WHERE id=?", occurrenceId)) return;
@@ -185,7 +186,7 @@ export class RoutineModule {
       for (const occurrence of this.store.all("SELECT o.id,t.status,t.ended_at FROM routine_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.status='running' AND t.ended_at IS NOT NULL")) this.store.run("UPDATE routine_occurrences SET status=?,finished_at=? WHERE id=?", occurrence.status === "succeeded" ? "succeeded" : occurrence.status === "cancelled" ? "cancelled" : "failed", occurrence.ended_at, occurrence.id);
       if (!this.store.config()?.configured) return;
       // One background child per assistant; a blocked assistant never occupies another's slot.
-      for (const occurrence of this.store.all("SELECT o.*,r.bot_id FROM routine_occurrences o JOIN agent_routines r ON r.id=o.routine_id JOIN bots b ON b.id=r.bot_id WHERE o.status='pending' AND r.deleted_at IS NULL AND b.status='active' ORDER BY o.scheduled_at,o.rowid")) {
+      for (const occurrence of this.store.all("SELECT o.*,r.bot_id FROM routine_occurrences o JOIN agent_routines r ON r.id=o.routine_id JOIN bots b ON b.id=r.bot_id WHERE o.status='pending' AND r.deleted_at IS NULL AND b.status='active' AND b.id NOT IN (SELECT bot_id FROM external_bots) ORDER BY o.scheduled_at,o.rowid")) {
         if (this.store.get("SELECT t.id FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE l.bot_id=? AND l.origin='routine' AND t.ended_at IS NULL", occurrence.bot_id)) continue;
         this.store.db.exec("SAVEPOINT routine_dispatch");
         try {

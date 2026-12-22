@@ -170,6 +170,8 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // Installer-image and translocated launches resolve here before normal startup may begin.
+        MacLaunchGate.shared.start()
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification,
             object: nil,
@@ -178,6 +180,13 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 TerminationCoordinator.shared.pendingReason = .systemLogout
             }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard !LaunchOptions.current.daemonAgent else { return }
+        Task { @MainActor in
+            await AppUpdater.shared.installPendingLocalUpdateIfNeeded()
         }
     }
 
@@ -302,6 +311,7 @@ struct NexBotMacApp: App {
                 .preferredColorScheme(preferredScheme)
                 .task {
                     guard !LaunchOptions.current.daemonAgent else { return }
+                    guard await MacLaunchGate.shared.waitForNormalLaunch() else { return }
                     // S3.07 / S3.34: Strictly recover any pending/interrupted update handoff BEFORE normal `device.attach` / `model.start`.
                     _ = await AppUpdater.shared.runStartupHandoffGate(forceRetry: false) {
                         device.attach(model)
@@ -311,6 +321,7 @@ struct NexBotMacApp: App {
                         #endif
                         await model.start()
                     }
+                    await AppUpdater.shared.installPendingLocalUpdateIfNeeded()
                 }
         }
         .windowStyle(.hiddenTitleBar)

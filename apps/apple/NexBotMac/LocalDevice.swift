@@ -148,7 +148,8 @@ final class LocalDeviceController {
         profile = (try? options.validatedProfile()) ?? options.effectiveProfile
         pendingAutoRelaunch = options.autoRelaunch
         signal(SIGPIPE, SIG_IGN)
-        if !isFixture && !options.daemonAgent, let dir = try? profileDirectory(createDevicesDir: false) {
+        if !isFixture && !options.daemonAgent && !MacInstallCoordinator.defersNormalLaunch,
+           let dir = try? profileDirectory(createDevicesDir: false) {
             try? InstallProfileRegistry.register(profileDir: dir)
         }
         refreshLaunchAgentStatus()

@@ -6,6 +6,7 @@ import { api, str, type RecordRow } from "../api";
 import { plushIds, type Appearance } from "../avatars/appearance";
 import { AgentAvatar } from "./AgentAvatar";
 import { uploadCustomAvatar } from "./AvatarPicker";
+import { EXTERNAL_BOT_AVATARS } from "./external-bot-avatars";
 
 export type CreateHubMode = "menu" | "bot" | "group";
 
@@ -15,6 +16,7 @@ export interface CreateHubDialogProps {
   onClose(): void;
   onBotCreated(bot: { id: string; name: string; instructions: string; appearance_json: string }): void;
   onGroupCreated(id: string): void;
+  onConnectExternal?(): void;
 }
 
 function hexRgba(hex: string, alpha: number): string {
@@ -28,6 +30,7 @@ export function CreateHubDialog({
   onClose,
   onBotCreated,
   onGroupCreated,
+  onConnectExternal,
 }: CreateHubDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -276,6 +279,16 @@ export function CreateHubDialog({
                 <span className="create-hub-sub">多助手协作</span>
               </button>
             </div>
+            {onConnectExternal ? (
+              <button type="button" className="create-hub-external" onClick={onConnectExternal}>
+                <span className="create-hub-external-marks" aria-hidden="true">
+                  <img src={EXTERNAL_BOT_AVATARS.grok} alt="" draggable={false} />
+                  <img src={EXTERNAL_BOT_AVATARS.muse} alt="" draggable={false} />
+                </span>
+                <strong>外部 Bot</strong>
+                <span className="create-hub-sub">Grok Bot · Muse</span>
+              </button>
+            ) : null}
           </div>
         ) : mode === "bot" ? (
           <form className="create-hub-form" key="bot" onSubmit={(event) => void submitBot(event)}>

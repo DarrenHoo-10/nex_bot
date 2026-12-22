@@ -61,6 +61,9 @@ export class GroupChats {
   private scheduled = false;
   private closed = false;
   private resumeAt = 0;
+  /** External bots answer from outside Core: their deliveries wait for `externalSend` instead of a model task. */
+  isExternalBot?: (botId: string) => boolean;
+  onExternalDelivery?: (botId: string, groupId: string, preview: string) => void;
   constructor(
     readonly store: CoreStore,
     private runtime: Pick<TaskRuntime, "kick" | "cancel" | "resume">,
@@ -452,7 +455,7 @@ export class GroupChats {
     const members = new Set(this.members(group).map((m) => String(m.id)));
     if (targets.some((target) => !members.has(target))) throw new IdentityError(409, "被点名的助手已离群，请重新选择");
   }
-  private send(group: string, input: Input, actor: Actor) {
+  private send(group: string, input: Input, actor: Actor, external?: { root: string; source?: string }) {
     const targets = ids(input.mentions),
       summary = input.summaryBotId ? text(input.summaryBotId, 100) : null;
     this.candidates(group, summary ? [...targets, summary] : targets);
@@ -463,8 +466,8 @@ export class GroupChats {
     const fileIds = ids(input.fileIds);
     const content = fileIds.length ? optionalText(input.content, 16000) : text(input.content, 16000);
     const source = actor.task ? this.taskOrigin(actor.task) : undefined;
-    const root = source?.root_id ? String(source.root_id) : id();
-    if (!source?.root_id) {
+    const root = source?.root_id ? String(source.root_id) : external?.root ?? id();
+    if (!source?.root_id && !external) {
       this.store.insert("group_roots", { id: root, session_id: actor.session });
       if (actor.task)
         this.store.insert("group_task_origins", {
@@ -501,7 +504,7 @@ export class GroupChats {
             )?.message_id ?? null)
           : null),
       route,
-      source_task: actor.task ?? null,
+      source_task: actor.task ?? external?.source ?? null,
       created_at: now(),
     });
     if (fileIds.length) this.files.bind(group, actor.session, messageId, fileIds);
@@ -676,7 +679,7 @@ export class GroupChats {
       "UPDATE group_deliveries SET status='stopped' WHERE " + filter + " AND status IN ('queued','running','waiting')",
       ...args,
     );
-    for (const row of pending) if (row.task_id) this.runtime.cancel(String(row.task_id), "群任务已停止");
+    for (const row of pending) if (row.task_id && !String(row.task_id).startsWith("ext:")) this.runtime.cancel(String(row.task_id), "群任务已停止");
   }
   private interrupt(group: string, bot?: string) {
     this.cancelWhere(bot ? "group_id=? AND bot_id=?" : "group_id=?", bot ? [group, bot] : [group]);
@@ -774,6 +777,7 @@ export class GroupChats {
 
   private start(d: Row) {
     let task: string | undefined;
+    let external: { bot: string; group: string; preview: string } | undefined;
     try {
       task = this.store.transaction(() => {
         const claim = this.store.run(
@@ -786,6 +790,13 @@ export class GroupChats {
         const root = this.store.get("SELECT * FROM group_roots WHERE id=? AND stopped=0", d.root_id);
         if (!root) throw new Error("本轮已停止");
         const message = this.store.get("SELECT * FROM group_messages WHERE id=?", d.message_id)!;
+        if (this.isExternalBot?.(String(d.bot_id))) {
+          // Keep the delivery open for opinion/summary ordering, but never create a local task.
+          // This correlation key also lets the normal summary query find external opinions.
+          this.store.run("UPDATE group_deliveries SET task_id=? WHERE id=?", `ext:${now()}:${d.id}`, d.id);
+          external = { bot: String(d.bot_id), group: String(group.id), preview: String(message.content ?? "") };
+          return undefined;
+        }
         const context = this.snapshot(String(group.id), String(d.message_id));
         const answers =
           d.stage === "summary"
@@ -826,7 +837,51 @@ export class GroupChats {
       );
     }
     if (task) this.runtime.kick(task);
+    if (external) this.onExternalDelivery?.(external.bot, external.group, external.preview);
     this.changed();
+  }
+
+  /** An external bot posts like a bot task: it answers its oldest open delivery (same root and
+   * quote), or continues the group's latest round. Mentions hand off under the usual limits, and
+   * the op key is a group receipt so a retried request never posts twice. */
+  externalSend(botId: string, groupId: string, input: { content: string; mentions?: unknown; opKey: string; deliveryId?: string }) {
+    const actor: Actor = { session: "", bot: botId, callId: `ext:${groupId}:${input.opKey}` };
+    const payload = { groupId, content: input.content, mentions: ids(input.mentions), deliveryId: input.deliveryId ?? null };
+    if (!this.store.isExternalBot(botId)) throw new IdentityError(403, "外部 Bot 不存在");
+    if (this.access(groupId, actor).archived) throw new IdentityError(409, "群已归档");
+    return this.receipt(actor, payload, "external-send", () => {
+      const delivery = this.store.get(
+        `SELECT d.id,d.task_id,d.root_id,d.message_id FROM group_deliveries d JOIN group_messages m ON m.id=d.message_id
+         WHERE d.group_id=? AND d.bot_id=? AND d.status='running' AND d.task_id LIKE 'ext:%' AND m.deleted_at IS NULL
+           AND (? IS NULL OR d.id=?) ORDER BY d.rowid LIMIT 1`,
+        groupId, botId, payload.deliveryId, payload.deliveryId,
+      );
+      if (input.deliveryId && !delivery) throw new IdentityError(409, "投递已结束");
+      const root = delivery?.root_id ?? this.store.get(
+        "SELECT root_id FROM group_messages WHERE group_id=? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1", groupId,
+      )?.root_id;
+      if (!root) throw new IdentityError(409, "群里还没有可回复的消息");
+      const sent = this.send(groupId, { ...payload, quoteId: delivery?.message_id }, actor, {
+        root: String(root), source: delivery ? String(delivery.task_id) : undefined,
+      });
+      if (delivery) this.store.run("UPDATE group_deliveries SET status='done',detail='' WHERE id=?", delivery.id);
+      const seq = Number(this.store.get("SELECT seq FROM group_messages WHERE id=?", sent.id)!.seq);
+      return { ...sent, seq };
+    }) as { id: string; rootId: string; seq: number };
+  }
+
+  /** External deliveries nobody answered within `maxAgeMs` fail so the round can be retried or summarized. */
+  expireExternalDeliveries(maxAgeMs: number) {
+    const changed = this.store.run(
+      `UPDATE group_deliveries SET status='failed',detail='外部 Bot 未回复'
+      WHERE status='running' AND task_id LIKE 'ext:%'
+        AND CAST(substr(task_id,5) AS INTEGER)<?`,
+      now() - maxAgeMs,
+    ).changes;
+    if (changed) {
+      this.changed();
+      this.schedule();
+    }
   }
 
   isExecution(taskId: string) {

@@ -718,6 +718,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           void refreshed.finally(() => {
             setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
           });
+        } else if (outcome.status === "failed") {
+          await refreshed;
         }
         if (!optimisticQueueId) setAwaiting(current => current?.known === known ? null : current);
       } else if (optimisticQueueId) {
@@ -827,10 +829,51 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     }
     await onSideOpen("", entry.text);
   }
+  async function retryQueued(id: string, version: number, text: string, errorCode?: string) {
+    setQueueError("");
+    let targetKey = replacementKey.current ?? session.key;
+    try {
+      if (shown.state === "stopped" || errorCode === "stopped") {
+        const continued = await continueSession(targetKey);
+        targetKey = continued.key;
+        if (targetKey !== session.key) {
+          replacementKey.current = targetKey;
+          transferGoal(session.key, targetKey);
+          onKeyChange(targetKey);
+        }
+      }
+      await editQueued(id, version, text);
+      await resumeQueue(targetKey);
+    } finally {
+      await refreshQueue();
+    }
+  }
   async function resume() {
     setQueueError("");
-    try { await resumeQueue(session.key); await refreshQueue(); }
-    catch (cause) { setQueueError(cliErrorText(cause)); }
+    const failedOnly = effectiveQueue?.pauseReason === "failed"
+      && !trayEntries.some((entry) => entry.status === "pending");
+    const headFailed = failedOnly ? trayEntries.find((entry) => entry.status === "failed" && entry.version > 0) : undefined;
+    if (headFailed) {
+      try { await retryQueued(headFailed.id, headFailed.version, headFailed.text, headFailed.errorCode); }
+      catch (cause) { setQueueError(cliErrorText(cause)); }
+      return;
+    }
+    let targetKey = replacementKey.current ?? session.key;
+    try {
+      if (shown.state === "stopped") {
+        const continued = await continueSession(targetKey);
+        targetKey = continued.key;
+        if (targetKey !== session.key) {
+          replacementKey.current = targetKey;
+          transferGoal(session.key, targetKey);
+          onKeyChange(targetKey);
+        }
+      }
+      await resumeQueue(targetKey);
+      await refreshQueue();
+    } catch (cause) {
+      setQueueError(cliErrorText(cause));
+    }
   }
   const activeTeamRun = teamRuns?.find((run) => isRunLive(run.status));
   const visibleActiveWorkers = activeTeamRun ? visibleTeamWorkers(activeTeamRun.workers) : [];
@@ -966,6 +1009,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           onDismissError={() => setQueueError("")}
           onResume={resume}
           onSteer={review ? undefined : guideEntry}
+          onRetry={review ? undefined : (id, version, text) => retryQueued(id, version, text, trayEntries.find((entry) => entry.id === id)?.errorCode)}
           onEdit={review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } }}
           onWithdraw={review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } }}
           onOpenInSide={!compact && onSideOpen ? openQueuedInSide : undefined}

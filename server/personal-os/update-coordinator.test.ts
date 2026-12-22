@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -51,6 +52,7 @@ import {
   WIN_AUTOSTART_VALUE_NAME,
 } from "../../electron/win-autostart.mjs";
 import { registerInstallProfile } from "../../electron/nex-client-daemon.mjs";
+import { requiredRuntimeFilesForPlatform } from "../../electron/runtime-manifest-verify.mjs";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -72,14 +74,21 @@ function makeTestIpcEndpoint(dir: string, name: string): string {
   return path.join(dir, `${name}.sock`);
 }
 
+// Intercept only the OS process boundary. Keep the production launcher, paths, args and lock checks.
+function mockDaemonSpawn(pid: number, ready: () => Promise<void>) {
+  const child = Object.assign(new EventEmitter(), { pid });
+  void ready().then(() => child.emit("spawn"), (error) => child.emit("error", error));
+  return child;
+}
+
 function makeRuntimeFixture(
   rootDir: string,
   name: string,
   appVersion: string,
-  files: Record<string, string> = {
-    "daemon/desktop-daemon.js": `export const version = ${JSON.stringify(appVersion)};\n`,
-    "client-node/client-node.js": `export const client = true;\n`,
-  },
+  // Use the full installer layout even on non-Windows runners. Runtime backups verify every entry.
+  files: Record<string, string> = Object.fromEntries(
+    requiredRuntimeFilesForPlatform("win32").map((file) => [file, `${appVersion}: ${file}\n`]),
+  ),
 ): {
   runtimeDir: string;
   manifestPath: string;
@@ -1099,23 +1108,39 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     // 3. Post-boot finalization resumes the `"swapping"` journal, launches candidate, verifies local readiness, commits, and cleans up backup!
     let candLock: Awaited<ReturnType<ProfileLockManager["acquireRuntimeLock"]>> | null = null;
     cleanups.push(() => { candLock?.release(); });
+    writeFileSync(path.join(profileDir, "client-instance-id"), "work-device\n");
+    const launches: Array<{ command: string; args: string[]; cwd: string }> = [];
     const finalized = await finalizeWindowsUpdateHandoffAfterBoot({
       daemonModule: daemonMod,
       installDir,
       localAppData,
+      profileDir,
+      defaultProfileDir: path.join(root, "default"),
+      requireCodeSignature: true,
+      guiExecutable: currentExe,
       candidateRuntime: { runtimeDir: cand.runtimeDir, rootDigest: cand.rootDigest },
       candidateManifestPath: cand.trustedManifestCopy,
       candidateAnchorRootDigest: cand.rootDigest,
       connectIpc: async () => makeMockIpc(),
-      launchDaemon: async () => {
-        candLock = await locks.acquireRuntimeLock();
-        return { pid: 7002, processCreateTime: "ct-win-cand" };
+      spawnImpl: (command: string, args: string[], opts: { cwd: string }) => {
+        launches.push({ command, args, cwd: opts.cwd });
+        return mockDaemonSpawn(7002, async () => { candLock = await locks.acquireRuntimeLock(); });
       },
       verifyProcessExited: async () => "alive_or_unverified",
       pollIntervalMs: 10,
     });
     expect(finalized.ok).toBe(true);
     expect(finalized.status).toBe("committed");
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.command).toBe(path.join(cand.runtimeDir, "node.exe"));
+    expect(launches[0]?.cwd).toBe(os.tmpdir());
+    expect(launches[0]?.args[0]).toBe(path.join(cand.runtimeDir, "client-node", "desktop-daemon.js"));
+    expect(launches[0]?.args).toEqual(expect.arrayContaining([
+      `--profile-dir=${profileDir}`, `--profile=${profileDir}`, "--machine-id=work-device",
+      `--win-ipc-helper=${path.join(cand.runtimeDir, "win-helper", "nexbot-win-ipc.exe")}`,
+      `--gui-exe=${currentExe}`, "--auto-relaunch", "--require-signature",
+    ]));
+    expect(finalized.rollbackRuntime).toBeUndefined();
     expect(readHandoffJournalStrict(jPath)?.phase).toBe("committed");
     expect(existsSync(persisted!.previousVersionPath)).toBe(false);
   });
@@ -1182,15 +1207,18 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     cleanups.push(() => { hungCandLock?.release(); });
     cleanups.push(() => { restoredPrevLock?.release(); });
 
-    const launchKinds: Array<{ kind: string; runtimePath: string }> = [];
+    const launches: Array<{ command: string; args: string[] }> = [];
     const terminated: Array<{ pid: number; createTime: string | null }> = [];
     let candAlive = true;
     let rolledBack = false;
 
     const finalized = await finalizeWindowsUpdateHandoffAfterBoot({
-      daemonModule: daemonMod,
+      daemonModule: { ...daemonMod, readProcessCreateTime: async (pid: number) =>
+        pid === 8002 ? "ct-8002" : (await locks.inspectRuntimeLock()).owner?.processCreateTime },
       installDir,
       localAppData,
+      profileDir,
+      defaultProfileDir: profileDir,
       candidateRuntime: { runtimeDir: cand.runtimeDir, rootDigest: cand.rootDigest },
       candidateManifestPath: cand.trustedManifestCopy,
       candidateAnchorRootDigest: cand.rootDigest,
@@ -1198,15 +1226,13 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
         if (!rolledBack) throw new Error("candidate IPC unresponsive");
         return makeMockIpc();
       },
-      launchDaemon: async (req: LaunchDaemonRequest) => {
-        launchKinds.push({ kind: req.kind, runtimePath: req.runtimePath });
-        if (req.kind === "candidate") {
-          hungCandLock = await locks.acquireRuntimeLock();
-          return { pid: 8002, processCreateTime: "ct-cand-hung-8002" };
+      spawnImpl: (command: string, args: string[]) => {
+        launches.push({ command, args });
+        if (launches.length === 1) {
+          return mockDaemonSpawn(8002, async () => { hungCandLock = await locks.acquireRuntimeLock(); });
         }
         rolledBack = true;
-        restoredPrevLock = await locks.acquireRuntimeLock();
-        return { pid: 8003, processCreateTime: "ct-prev-restored-8003" };
+        return mockDaemonSpawn(process.pid, async () => { restoredPrevLock = await locks.acquireRuntimeLock(); });
       },
       terminateProcessVerified: async (pid: number, createTime: string | null) => {
         terminated.push({ pid, createTime });
@@ -1223,11 +1249,23 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
     expect(finalized.ok).toBe(false);
     expect(finalized.status).toBe("rolled_back");
     expect(finalized.reason).toBe("candidate_ready_timeout");
-    expect(terminated).toEqual([{ pid: 8002, createTime: "ct-cand-hung-8002" }]);
-    expect(launchKinds.map((l) => l.kind)).toEqual(["candidate", "previous"]);
-    expect(launchKinds[1]!.runtimePath).toContain("runtime-backup");
+    expect(terminated).toEqual([{ pid: 8002, createTime: "ct-8002" }]);
+    const previous = prep.journal.previousVersionPath as string;
+    expect(previous).toContain("runtime-backup");
+    expect(launches.map((item) => item.command)).toEqual([cand.runtimeDir, previous].map((dir) => path.join(dir, "node.exe")));
+    expect(launches[1]?.args[0]).toBe(path.join(previous, "client-node", "desktop-daemon.js"));
+    expect(launches[1]?.args).toContain("--profile=default");
+    expect(finalized.rollbackRuntime?.nodePath).toBe(launches[1]?.command);
     const jPath = resolveHandoffJournalPath({ installDir, localAppData });
     expect(readHandoffJournalStrict(jPath)?.phase).toBe("rolled_back");
+
+    // Closing the window leaves a live rollback daemon. A stale journal must not revive it.
+    const reopen = () => finalizeWindowsUpdateHandoffAfterBoot({
+      daemonModule: daemonMod, installDir, localAppData, profileDir, candidateRuntime: cand,
+    });
+    expect((await reopen()).rollbackRuntime?.nodePath).toBe(launches[1]?.command);
+    (restoredPrevLock as Awaited<ReturnType<ProfileLockManager["acquireRuntimeLock"]>> | null)?.release();
+    expect((await reopen()).rollbackRuntime).toBeUndefined();
   });
 
   it("refuses to revive stopped_by_user, logged_out, or revoked on --auto-relaunch, and enforces Windows HKCU Run autostart isolation", async () => {

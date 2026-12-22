@@ -2757,6 +2757,7 @@ struct AgentSessionDetail: View {
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
                 hideCompanions: companionsHidden,
+                floating: compact,
                 notes: $notes,
                 guides: $guides,
                 editingQueue: $editingQueue,
@@ -8552,6 +8553,7 @@ private struct AgentComposer: View {
     let celebrateNonce: Int
     var autoFocus: Bool = false
     var hideCompanions: Bool = false
+    var floating: Bool = false
     @Binding var notes: [CliNote]
     @Binding var guides: [AgentGuide]
     @Binding var editingQueue: CliQueuedEntry?
@@ -9204,6 +9206,65 @@ private struct AgentComposer: View {
         }
     }
 
+    private func retryQueuedFromTray(_ entry: CliQueuedEntry) {
+        guard !sending, session.online, !entry.isHiddenInQueue else { return }
+        let sourceKey = session.key
+        let requestedKey = canonicalSessionKey
+        let shouldContinue = session.state == .stopped || entry.errorCode == "stopped"
+        runQueueAction {
+            AgentSendStore.shared.existingState(for: requestedKey)?.error = ""
+            var targetKey = requestedKey
+            if shouldContinue {
+                let nextKey = try await model.continueSession(requestedKey)
+                let postCanonical = AgentSendStore.shared.canonicalKey(for: requestedKey)
+                if postCanonical == requestedKey && nextKey != requestedKey {
+                    AgentDrafts.adopt(from: requestedKey, to: nextKey)
+                    targetKey = AgentSendStore.shared.canonicalKey(for: nextKey)
+                } else {
+                    targetKey = postCanonical
+                }
+            }
+            try await model.editQueued(entry, text: entry.text)
+            if editingQueue?.id == entry.id { editingQueue = nil }
+            try await model.resumeQueue(targetKey)
+            _ = await model.refreshQueueAuthoritative(targetKey)
+            if targetKey != sourceKey && (shouldFollowRekey(sourceKey) || shouldFollowRekey(requestedKey)) {
+                onKeyChange(targetKey)
+            }
+        }
+    }
+
+    private func resumeQueueFromTray() {
+        let failedOnly = queueSnapshot?.pauseReason == "failed"
+            && !trayMessages.contains { $0.entry == nil || $0.entry?.status == "pending" }
+        if failedOnly, let headFailed = queueSnapshot?.entries.first(where: { !$0.isHiddenInQueue && $0.status == "failed" }) {
+            retryQueuedFromTray(headFailed)
+            return
+        }
+        let sourceKey = session.key
+        let requestedKey = canonicalSessionKey
+        let shouldContinue = session.state == .stopped
+        runQueueAction {
+            AgentSendStore.shared.existingState(for: requestedKey)?.error = ""
+            var targetKey = requestedKey
+            if shouldContinue {
+                let nextKey = try await model.continueSession(requestedKey)
+                let postCanonical = AgentSendStore.shared.canonicalKey(for: requestedKey)
+                if postCanonical == requestedKey && nextKey != requestedKey {
+                    AgentDrafts.adopt(from: requestedKey, to: nextKey)
+                    targetKey = AgentSendStore.shared.canonicalKey(for: nextKey)
+                } else {
+                    targetKey = postCanonical
+                }
+            }
+            try await model.resumeQueue(targetKey)
+            _ = await model.refreshQueueAuthoritative(targetKey)
+            if targetKey != sourceKey && (shouldFollowRekey(sourceKey) || shouldFollowRekey(requestedKey)) {
+                onKeyChange(targetKey)
+            }
+        }
+    }
+
     private var composerMainStack: some View {
         let state = evaluateComposer()
         return VStack(alignment: .leading, spacing: 6) {
@@ -9222,6 +9283,7 @@ private struct AgentComposer: View {
                         queueError: $queueError,
                         steerLabel: traySteerLabel,
                         onSteer: { steerQueuedFromTray($0) },
+                        onRetry: { retryQueuedFromTray($0) },
                         onSaveEdit: {
                             guard let original = editingQueue else { return }
                             let value = AgentQueuedMessage.composeEdit(draft: editedQueueText, original: original.text)
@@ -9251,7 +9313,7 @@ private struct AgentComposer: View {
                             }
                         },
                         onResume: {
-                            runQueueAction { try await model.resumeQueue(session.key) }
+                            resumeQueueFromTray()
                         }
                     )
                     .padding(.horizontal, 10)
@@ -9924,7 +9986,7 @@ private struct AgentComposer: View {
             }
 
             // Text input + action bar (morphs inline during voice dictation)
-            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !state.tooLong) {
+            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !state.tooLong, floating: floating) {
                 VStack(spacing: 0) {
                     #if os(iOS)
                     IOSComposerTextView(
@@ -10116,6 +10178,7 @@ private struct AgentComposer: View {
                         )
                         .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || state.hasCompact,
+                                        floating: floating,
                                         onSend: { triggerSend() },
                                         onInsert: markProgrammaticDraftInsert, onError: dictationFailed)
                             .id(session.key)
@@ -10682,7 +10745,11 @@ private struct AgentComposer: View {
             // Terminal or non-dispatched/non-enqueued receipt (e.g. failed, withdrawn, uncertain, or Codex rejection).
             sendState.pending.removeAll { $0.id == entryId }
             if sendState.error.isEmpty {
-                sendState.error = engine == .codex ? "消息未能投递，请查看会话状态" : "消息未能投递，请查看队列或会话状态"
+                if let detail = receipt.failureMessage {
+                    sendState.error = "发送失败：\(detail)"
+                } else {
+                    sendState.error = engine == .codex ? "消息未能投递，请查看会话状态" : "消息未能投递，请查看队列或会话状态"
+                }
             }
         }
     }
@@ -11702,7 +11769,8 @@ private struct AgentComposer: View {
                 in: activeSendState
             )
             if receipt?.dispatched == false {
-                model.refreshQueue(targetKey)
+                _ = await model.refreshQueueAuthoritative(targetKey)
+                guard isAttemptAlive() else { return }
             }
             if targetKey != sourceKey {
                 followRekeyIfMounted(from: sourceKey, to: targetKey)
