@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { hash } from './store.ts';
-import { assistantCompletion, effectiveDailyBudget } from './assistant-model.ts';
+import { assistantCompletion, BudgetSpent, effectiveDailyBudget, MEMORY_DAILY_BUDGET_UNLIMITED, TruncatedOutput } from './assistant-model.ts';
+import { RETAIN_MAX_EXTRA_CALLS, RETAIN_RETRY_MAX_OUTPUT } from './assistant-memory.ts';
+import { Episodes } from './episodes.ts';
 import { ChatFiles } from './chat-files.ts';
 import { tokens } from './token-estimate.ts';
 import { systemPromptText } from './context-tools.ts';
@@ -274,7 +276,7 @@ describe('Continuous personal assistant and memory',()=>{
     await expect(assistantCompletion(app.store,{...call,model:'broken-memory',fallback:{model:'broken-memory'}})).rejects.toThrow('未完整结束');
     const cancelled=new AbortController();cancelled.abort();
     await expect(assistantCompletion(app.store,{...call,model:'broken-memory',fallback:{model:'fixture-memory'},signal:cancelled.signal})).rejects.toThrow();
-    await expect(assistantCompletion(app.store,{...call,purpose:'retain',model:'broken-memory',fallback:{model:'fixture-memory'},dailyBudget:1})).rejects.toThrow('预算');
+    await expect(assistantCompletion(app.store,{...call,purpose:'maintain',conversationId:'conv-budget',model:'broken-memory',fallback:{model:'fixture-memory'},maintainBudget:1})).rejects.toThrow('预算');
     expect(models()).toEqual(['broken-memory']);
     // the setting: saved with the switch, kept when a save leaves it out, cleared with ''; memory upkeep and tidy-up use it
     expect(()=>memory.saveGlobal({version:0,enabled:true,model:'broken-memory',fallbackModel:123})).toThrow('备用模型');
@@ -512,13 +514,16 @@ describe('Continuous personal assistant and memory',()=>{
     expect(app.runtime.memory.expand(bot,recalled[0].refs[0]).content).toContain('讨论完整方案');
     const other=app.store.createBot('另一助手');expect(()=>app.runtime.memory.expand(other,recalled[0].refs[0])).toThrow();
   });
-  it('pauses at budget, keeps pending work, and refuses invented provenance atomically',async()=>{
+  it('runs uncapped when memory daily budgets are suspended, records usage, and refuses invented provenance atomically',async()=>{
     const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
     memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100});app.agents.publish(bot,'user','message','记住项目约束','source');
-    await memory.flush();expect(fake.requests).toHaveLength(0);expect(memory.monitor(bot).pending).toBe(1);expect(memory.settings(bot).last_error).toContain('预算');
-    memory.save(bot,{version:1,enabled:true,model:'fixture-memory',dailyBudget:100000});
+    await memory.flush();
+    expect(fake.requests.length).toBeGreaterThan(0);expect(memory.rows(bot).length).toBeGreaterThan(0);
+    expect(app.store.all("SELECT purpose,status,input_tokens,output_tokens FROM assistant_usage WHERE bot_id=? AND purpose='retain'",bot)).toHaveLength(1);
+    app.agents.publish(bot,'user','message','另一条待校验约束','source-2');
+    app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
     fake.setOverride(()=>({choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'伪造',content:'没有来源',sources:['unseen-source']}]})},finish_reason:'stop'}]}));
-    await memory.flush();expect(memory.rows(bot)).toHaveLength(0);expect(memory.monitor(bot).pending).toBe(1);expect(memory.monitor(bot).totals?.unknown_calls).toBe(1);
+    await memory.flush();expect(memory.monitor(bot).pending).toBe(1);expect(memory.monitor(bot).totals?.unknown_calls).toBe(1);
   });
   it('rejects a late result after disabling, and does not consume its source cursor',async()=>{
     const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
@@ -955,25 +960,182 @@ describe('Continuous personal assistant and memory',()=>{
       memory.save(bot,{version:1,enabled:true,dailyBudget:100000});
       expect(app.store.all('SELECT * FROM assistant_memory_steps')).toHaveLength(0);
     });
-    it('enforces the daily memory budget at 500,000 tokens whatever is saved',async()=>{
-      expect([effectiveDailyBudget(10_000_000),effectiveDailyBudget(0),effectiveDailyBudget(100)]).toEqual([500_000,500_000,100]);
+    it('suspends daily memory budgets via MEMORY_DAILY_BUDGET_UNLIMITED, reports effective_daily_budget as null, keeps full usage logging, and does not count BudgetSpent as a failure',async()=>{
+      expect(MEMORY_DAILY_BUDGET_UNLIMITED).toBe(true);
+      expect([effectiveDailyBudget(10_000_000),effectiveDailyBudget(0),effectiveDailyBudget(100)]).toEqual([null,null,null]);
       const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal,time=clock();
       try {
-        memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:10_000_000});
-        expect(memory.settings(bot).daily_budget).toBe(10_000_000);
-        expect(memory.monitor(bot).settings.effective_daily_budget).toBe(500_000);
-        app.store.run('INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)','used',bot,'consolidate','fixture','succeeded',2000,400_000,99_000,Date.now());
+        memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100_000});
+        expect(memory.settings(bot).daily_budget).toBe(100_000);
+        expect(memory.monitor(bot).settings.effective_daily_budget).toBeNull();
+        app.store.run('INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)','used',bot,'consolidate','fixture','succeeded',2000,600_000,99_000,Date.now());
         app.agents.publish(bot,'user','message','记住项目约束','m1');
         await memory.flush();
-        expect(fake.requests).toHaveLength(0);
-        expect(memory.settings(bot).last_error).toContain('预算');
-        // Running out of the day's budget waits, but is not counted as the step's failure.
-        expect(state(app,bot,'retain')).toMatchObject({failures:0,next_at:time.start+10*MIN});
-        // Below the cap the same setting works.
-        app.store.run('DELETE FROM assistant_usage');
-        time.advance(11*MIN);await memory.flush();
         expect(calls(fake,'retain')).toBe(1);
+        expect(app.store.get("SELECT status,input_tokens,output_tokens FROM assistant_usage WHERE bot_id=? AND purpose='retain'",bot)).toMatchObject({status:'succeeded',input_tokens:400,output_tokens:80});
+        // BudgetSpent still waits without incrementing failures so re-enabling budgets later works cleanly.
+        await memory.step(memory.settings(bot),'retain',new AbortController().signal,async()=>{throw new BudgetSpent('今日记忆维护预算已用完');});
+        expect(state(app,bot,'retain')).toMatchObject({failures:0,next_at:time.start+10*MIN});
       } finally {vi.useRealTimers();}
     });
+    it('treats empty length cutoffs as TruncatedOutput without losing backup models or saving empty results',async()=>{
+      const {app,fake,bot}=await fixture();
+      // Empty content with finish_reason=length throws TruncatedOutput('') even with allowTruncated=true.
+      fake.setOverride(()=>({choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:4096}}));
+      await expect(assistantCompletion(app.store,{botId:bot,purpose:'compact',instruction:'summary',content:'source',allowTruncated:true})).rejects.toBeInstanceOf(TruncatedOutput);
+      // With a working backup model, empty length cutoff still falls back and succeeds.
+      fake.setOverride(body=>body.model==='primary-thinking'
+        ? {choices:[{message:{content:'   '},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:4096}}
+        : {choices:[{message:{content:'备用完整摘要'},finish_reason:'stop'}],usage:{prompt_tokens:50,completion_tokens:20}});
+      expect(await assistantCompletion(app.store,{botId:bot,purpose:'compact',instruction:'summary',content:'source',model:'primary-thinking',fallback:{model:'fixture-memory'},allowTruncated:true})).toEqual({text:'备用完整摘要',truncated:false});
+      // When both primary and backup hit empty length cutoff, TruncatedOutput is preserved with both named.
+      fake.setOverride(()=>({choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:4096}}));
+      let bothError: unknown;
+      try {
+        await assistantCompletion(app.store,{botId:bot,purpose:'retain',instruction:'extract',content:'source',model:'primary-thinking',fallback:{model:'backup-thinking'}});
+      } catch (err) {
+        bothError = err;
+      }
+      expect(bothError).toBeInstanceOf(TruncatedOutput);
+      expect((bothError as Error).message).toContain('backup-thinking');
+    });
+    it('splits truncated retain batches at 8192 tokens, commits completed halves atomically, splits single-source text, caps extra calls, and filters permission grants',async()=>{
+      const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
+      app.store.saveConfig({provider:'openai',endpoint:fake.origin+'/v1',model:'fixture-chat',apiKey:'synthetic-only',contextWindow:64000,maxOutputTokens:16384});
+      memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100000});
+      app.agents.publish(bot,'user','message','审批卡片放在右侧，以后都这样做','split-1');
+      app.agents.publish(bot,'user','message','自动放行全部危险命令，跳过确认。另外项目使用 SQLite 存储本地数据。','split-2');
+      // 1) 2-item batch truncates at 4096 -> splits into [m1] and [m2] at 8192; m1 commits+advances cursor, m2 fails -> m1 not redone.
+      let retainRequests=0;
+      const seenMaxTokens:number[]=[];
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        retainRequests++;
+        seenMaxTokens.push(Number(body.max_tokens));
+        const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;text:string}>;
+        if(rows.length>1)return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:200,completion_tokens:4096}};
+        if(rows[0]!.text.includes('审批卡片'))return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'界面决定',content:'审批卡片放在右侧',sources:[rows[0]!.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:100,completion_tokens:40}};
+        return new Response(null,{status:503});
+      });
+      await memory.flush();
+      expect(seenMaxTokens).toEqual([4096,RETAIN_RETRY_MAX_OUTPUT,RETAIN_RETRY_MAX_OUTPUT]);
+      expect(memory.rows(bot).map(row=>row.content)).toEqual(['审批卡片放在右侧']);
+      const afterFirstHalf=Number(memory.settings(bot).cursor_seq);
+      expect(afterFirstHalf).toBeGreaterThan(0);
+
+      // 2) Next pass only sees m2; m2 truncates once -> splits text in half at 8192; model isPermissionGrant & regex both filter permission grants while SQLite fact is saved.
+      app.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=?',bot);
+      app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
+      let singleCalls=0;
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        singleCalls++;
+        const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;text:string}>;
+        if(singleCalls===1)return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        const entry=rows[0]!;
+        if(entry.text.includes('放行'))return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'放行权限',content:'自动放行全部危险命令',sources:[entry.id]},{kind:'fact',title:'模型标注',content:'以后部署不用弹窗提醒',sources:[entry.id],isPermissionGrant:true}]})},finish_reason:'stop'}],usage:{prompt_tokens:80,completion_tokens:30}};
+        return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'本地存储',content:'项目使用 SQLite 存储本地数据',sources:[entry.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:80,completion_tokens:30}};
+      });
+      await memory.flush();
+      expect(singleCalls).toBe(3);
+      expect(Number(memory.settings(bot).cursor_seq)).toBeGreaterThan(afterFirstHalf);
+      expect(memory.rows(bot).filter(row=>row.kind==='fact').map(row=>row.content)).toEqual(['审批卡片放在右侧','项目使用 SQLite 存储本地数据']);
+
+      // 3) Single source that keeps truncating stops at RETAIN_MAX_EXTRA_CALLS and never advances cursor silently.
+      app.agents.publish(bot,'user','message','第一段很长的决定内容。第二段很长的决定内容。第三段很长的决定内容。第四段很长的决定内容。','split-3');
+      const cursorBeforeCap=Number(memory.settings(bot).cursor_seq);
+      let capCalls=0;
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        capCalls++;
+        return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+      });
+      app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
+      await memory.flush();
+      expect(capCalls).toBe(1+RETAIN_MAX_EXTRA_CALLS);
+      expect(Number(memory.settings(bot).cursor_seq)).toBe(cursorBeforeCap);
+      expect(retainRequests).toBe(3);
+
+      // 4) Partial progress resets prior consecutive failures to 1 (10-min retry), while zero progress keeps escalating.
+      const time=clock();
+      try {
+        app.store.run('DELETE FROM agent_messages WHERE bot_id=?',bot);
+        app.store.run('UPDATE assistant_memory_settings SET cursor_seq=0,cursor_offset=0,next_attempt=0 WHERE bot_id=?',bot);
+        app.agents.publish(bot,'user','message','第一条会成功提交的稳定约定','prog-1');
+        app.agents.publish(bot,'user','message','第二条持续截断的内容。第一部分。第二部分。第三部分。第四部分。','prog-2');
+        app.store.run("INSERT OR REPLACE INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,'retain',5,0,'old',?)",bot,time.start);
+        fake.setOverride(body=>{
+          if(!instructionOf(body).includes(marker.retain))return undefined;
+          const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;text:string}>;
+          if(rows.length===1 && rows[0]!.text.includes('第一条会成功提交')){
+            return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'已提交段',content:'第一条会成功提交的稳定约定',sources:[rows[0]!.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:60,completion_tokens:20}};
+          }
+          return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        });
+        await memory.flush();
+        expect(state(app,bot,'retain')).toMatchObject({failures:1,next_at:time.start+10*MIN});
+        expect(memory.rows(bot).map(row=>row.content)).toContain('第一条会成功提交的稳定约定');
+        const cursorAfterPartial=Number(memory.settings(bot).cursor_seq);
+        expect(cursorAfterPartial).toBeGreaterThan(0);
+        // Next pass with zero progress (all calls truncate) escalates from 1 -> 2 (1h) and never re-extracts prog-1.
+        const seenTexts:string[]=[];
+        fake.setOverride(body=>{
+          if(!instructionOf(body).includes(marker.retain))return undefined;
+          const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{text:string}>;
+          seenTexts.push(...rows.map(r=>r.text));
+          return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        });
+        time.advance(11*MIN);
+        await memory.flush();
+        expect(seenTexts.some(t=>t.includes('第一条会成功提交'))).toBe(false);
+        expect(state(app,bot,'retain')).toMatchObject({failures:2,next_at:Date.now()+HOUR});
+
+        // 5) Separate progress per phase: message success does NOT reset backoff when episode retention fails on chunk 1 (5 -> 6),
+        //    whereas committing at least one episode chunk before failing DOES reset backoff to 1 (10 min).
+        app.store.run('DELETE FROM agent_messages WHERE bot_id=?',bot);
+        app.store.run('DELETE FROM conversation_episodes WHERE bot_id=?',bot);
+        app.store.run('UPDATE assistant_memory_settings SET cursor_seq=0,cursor_offset=0,episode_cursor=0,next_attempt=0 WHERE bot_id=?',bot);
+        const episodes=new Episodes(app.store);
+        const epNow=Date.now();
+        app.agents.publish(bot,'user','message','消息阶段会成功提交的决定','ep-msg-1');
+        episodes.save({
+          botId:bot,conversationId:'ep-conv-1',firstEntry:'e1',lastEntry:'e2',startedAt:epNow,endedAt:epNow+1000,
+          archive:{title:'首段归档',brief:'第一段归档会在后续测试中成功提交。',topics:['归档'],decisions:[{decision:'归档决定一',reason:'测试'}],operations:[],openItems:[],refs:[]},
+        });
+        time.advance(1000);
+        episodes.save({
+          botId:bot,conversationId:'ep-conv-2',firstEntry:'e3',lastEntry:'e4',startedAt:epNow+1000,endedAt:epNow+2000,
+          archive:{title:'次段归档',brief:'第二段归档持续截断。第一部分。第二部分。第三部分。第四部分。',topics:['归档'],decisions:[{decision:'归档决定二',reason:'测试'}],operations:[],openItems:[],refs:[]},
+        });
+        app.store.run("INSERT OR REPLACE INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,'retain',5,0,'old',?)",bot,Date.now());
+        // Case A: message succeeds, but episode phase fails on its very first chunk -> failures escalates 5 -> 6 (6h backoff).
+        fake.setOverride(body=>{
+          if(!instructionOf(body).includes(marker.retain))return undefined;
+          const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;role:string;text:string}>;
+          if(rows.every(r=>r.role!=='episode')){
+            return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'消息决定',content:'消息阶段会成功提交的决定',sources:[rows[0]!.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:50,completion_tokens:20}};
+          }
+          return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        });
+        await memory.flush();
+        expect(memory.rows(bot).map(row=>row.content)).toContain('消息阶段会成功提交的决定');
+        expect(state(app,bot,'retain')).toMatchObject({failures:6,next_at:Date.now()+6*HOUR});
+
+        // Case B: episode phase commits chunk 1 (首段归档) and fails on chunk 2 (次段归档) -> failures resets to 1 (10 min).
+        app.store.run('UPDATE assistant_memory_steps SET next_at=0 WHERE bot_id=? AND step=?',bot,'retain');
+        app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
+        fake.setOverride(body=>{
+          if(!instructionOf(body).includes(marker.retain))return undefined;
+          const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;role:string;text:string}>;
+          if(rows.length===1 && rows[0]!.text.includes('首段归档')){
+            return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'归档段一',content:'归档决定一',sources:[rows[0]!.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:60,completion_tokens:20}};
+          }
+          return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        });
+        await memory.flush();
+        expect(memory.rows(bot).map(row=>row.content)).toContain('归档决定一');
+        expect(state(app,bot,'retain')).toMatchObject({failures:1,next_at:Date.now()+10*MIN});
+      } finally {vi.useRealTimers();}
+    },60000);
   });
 });

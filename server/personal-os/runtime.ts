@@ -647,7 +647,7 @@ export class TaskRuntime {
       if(kind==='result'){
         // A digest cut off at its cap is still a digest when it is short against the original; the pointer says it is partial.
         if(done.truncated){
-          if(done.text.length>source.length*TRUNCATED_DIGEST_SHARE)throw new TruncatedOutput(done.text);
+          if(!done.text.trim()||done.text.length>source.length*TRUNCATED_DIGEST_SHARE)throw new TruncatedOutput(done.text);
           summary=done.text.trimEnd()+`（摘要不完整，原文 entry:${lastEntry}）`;
         }
         // A digest that does not shrink the result would be selected again and again.

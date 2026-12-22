@@ -439,7 +439,8 @@ export class CliAgentHub {
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
   private autoContextProvider: ((cwd: string, prompt: string, signal: AbortSignal) => Promise<string>) | null = null;
-  private readonly freshAutoContextKeys = new Set<string>();
+  /** Newly started sessions eligible for first-turn auto-context, mapped to their start cwd as a fallback before `cli.sessions` lands. */
+  private readonly freshAutoContextKeys = new Map<string, string>();
   /** Per-session lock held while awaiting first-turn automatic memory recall, preventing concurrent sends from overtaking or double-injecting. */
   private readonly firstTurnInFlight = new Set<string>();
   /** Active syncProtocol=2 reconciliation state per device until Core marks the connection `synced`. */
@@ -867,7 +868,7 @@ export class CliAgentHub {
     this.releaseHeldTodoCalls(deviceId, false);
     this.releaseHeldMemoryCalls(deviceId, false);
     this.releaseHeldKbCalls(deviceId, false);
-    for (const key of [...this.freshAutoContextKeys]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
+    for (const key of [...this.freshAutoContextKeys.keys()]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
     for (const row of this.store.all(
       "SELECT id, session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending' AND (tool LIKE 'nexbot:memory:%' OR tool LIKE 'nexbot:kb:%')",
       deviceId.length + 1,
@@ -2689,7 +2690,8 @@ export class CliAgentHub {
       if (continued.key !== sessionKey || this.linkGens.get(deviceId) !== link) throw new CliOpError("stopped");
     }
     // Inject automatic memory context only on the first plain user send of a new session.
-    if (!this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
+    const provider = this.autoContextProvider;
+    if (!provider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
     const origText = rec.text;
     const trimmedStart = origText.trimStart();
     // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
@@ -2716,21 +2718,51 @@ export class CliAgentHub {
     const envelopeOverhead = Buffer.byteLength("<nexbot-memory-context>\n\n</nexbot-memory-context>\n\n", "utf8");
     const remainingBytes = MAX_SEND_TEXT - origBytes - envelopeOverhead;
     if (remainingBytes < 120) {
+      console.warn(`[memory-auto-context] skipped reason=prompt_too_large session=${sessionKey}`);
       return { args, consumedFreshKey: sessionKey };
     }
     const row = this.sessionRow(sessionKey);
-    const cwd = typeof row?.cwd === "string" ? row.cwd : "";
-    if (!cwd) return { args, consumedFreshKey: sessionKey };
+    const rowCwd = typeof row?.cwd === "string" ? row.cwd.trim() : "";
+    const cwd = rowCwd || (this.freshAutoContextKeys.get(sessionKey) ?? "").trim();
+    if (!cwd) {
+      console.warn(`[memory-auto-context] skipped reason=missing_cwd session=${sessionKey}`);
+      return { args, consumedFreshKey: sessionKey };
+    }
 
     const startLinkGen = this.linkGens.get(deviceId);
     const startSessionGen = this.sessionLiveGens.get(sessionKey);
     this.firstTurnInFlight.add(sessionKey);
+    const startedAt = Date.now();
+    const cancelController = new AbortController();
+    let timedOut = false;
+    let providerError: unknown;
+    let timer: NodeJS.Timeout | undefined;
     let ctx = "";
     try {
-      ctx = (await this.autoContextProvider(cwd, origText, AbortSignal.timeout(1500))).trim();
-    } catch {
-      ctx = "";
+      const providerPromise = Promise.resolve()
+        .then(() => provider(cwd, origText, cancelController.signal))
+        .catch((error) => {
+          providerError = error;
+          return "";
+        });
+      const timeoutPromise = new Promise<string>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          cancelController.abort();
+          resolve("");
+        }, 1500);
+        timer.unref?.();
+      });
+      const result = await Promise.race([providerPromise, timeoutPromise]);
+      ctx = (typeof result === "string" ? result : "").trim();
+      if (timedOut) {
+        console.warn(`[memory-auto-context] timeout session=${sessionKey} elapsedMs=${Date.now() - startedAt}`);
+      } else if (providerError !== undefined) {
+        const msg = providerError instanceof Error ? providerError.message.replace(/\s+/g, " ").slice(0, 120) : "unknown";
+        console.warn(`[memory-auto-context] error session=${sessionKey} elapsedMs=${Date.now() - startedAt} error=${msg}`);
+      }
     } finally {
+      clearTimeout(timer);
       this.firstTurnInFlight.delete(sessionKey);
     }
 
@@ -2747,9 +2779,13 @@ export class CliAgentHub {
     if (!ctx) return { args, consumedFreshKey: sessionKey };
     const safeCtx = ctx.replace(/<\/nexbot-memory-context\b/gi, "<\\/nexbot-memory-context");
     const clipped = this.clipUtf8(safeCtx, Math.min(remainingBytes, 1800)).trim();
-    if (!clipped) return { args, consumedFreshKey: sessionKey };
+    if (!clipped) {
+      console.warn(`[memory-auto-context] skipped reason=oversize session=${sessionKey}`);
+      return { args, consumedFreshKey: sessionKey };
+    }
     const combined = `<nexbot-memory-context>\n${clipped}\n</nexbot-memory-context>\n\n${origText}`;
     if (Buffer.byteLength(combined, "utf8") > MAX_SEND_TEXT) {
+      console.warn(`[memory-auto-context] skipped reason=oversize session=${sessionKey}`);
       return { args, consumedFreshKey: sessionKey };
     }
     return { args: { ...rec, text: combined }, consumedFreshKey: sessionKey };
@@ -2942,7 +2978,7 @@ export class CliAgentHub {
     const options = this.launchOptions(deviceId, effectiveLaunch);
     const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(forkFrom && forkAt ? { forkAt } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...(accountId ? { accountId } : {}), ...(handoffContext ? { handoffContext } : {}), ...options }, onOpId).promise;
     const startedKey = cliKey(deviceId, result.ref);
-    if (!forkFrom && !team) this.freshAutoContextKeys.add(startedKey);
+    if (!forkFrom && !team) this.freshAutoContextKeys.set(startedKey, result.cwd || cwd);
     return { key: startedKey, terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
   }
 
@@ -2976,7 +3012,7 @@ export class CliAgentHub {
     }, onOpId).promise
       .then((result) => {
         const started = { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
-        if (!team) this.freshAutoContextKeys.add(started.key);
+        if (!team) this.freshAutoContextKeys.set(started.key, started.cwd || cwd);
         this.startRequests.set(dedupKey, { fingerprint, result: started, expiresAt: now() + START_DEDUP_MS });
         return started;
       })

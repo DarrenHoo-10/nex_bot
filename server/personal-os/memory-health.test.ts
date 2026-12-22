@@ -112,4 +112,47 @@ describe('memory health', () => {
     expect(health.check(start + EXTERNAL_INTERVAL_MS)).toEqual([]);
     expect(app.store.get('SELECT cleared_at FROM memory_alerts WHERE key=?', 'hindsight:nex_bot')?.cleared_at).toBe(start + EXTERNAL_INTERVAL_MS);
   }, 60000);
+
+  it('alerts on NexAgent decision failures or >24h backlog without recent success, only when memory is on', async () => {
+    const { app, bot } = await fixture();
+    const nowAt = Date.now();
+    app.store.run('INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,hidden,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+      'dev:claude:s1', 'dev', 'claude', 's1', 'c', '/proj/nex_bot', '可见会话', 'idle', nowAt, 0, nowAt, nowAt);
+    app.store.run('INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,hidden,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+      'dev:claude:hidden', 'dev', 'claude', 'hidden', 'c', '/proj/nex_bot', '隐藏会话', 'idle', nowAt, 1, nowAt, nowAt);
+    // Hidden turn and unfinished turn must not trigger stalled alert.
+    app.store.run('INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,?,?,?)',
+      'dev:claude:hidden', 't-hidden', nowAt - 2 * DAY, nowAt - 2 * DAY, 'end', app.store.encrypt('{}'), nowAt);
+    app.store.run('INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,?,?,?)',
+      'dev:claude:s1', 't-open', nowAt - 2 * DAY, null, 'open', app.store.encrypt('{}'), nowAt);
+    app.store.run('INSERT INTO cli_memory_state(id,covered_until,covered_turn,failures,next_at) VALUES(1,0,\'\',3,0)');
+    // Memory off: no NexAgent alerts.
+    expect(keys(app, nowAt)).toEqual([]);
+
+    // Turn memory on: failures>=3 triggers nexagent:failures, hidden/open turns still do not trigger nexagent:stalled.
+    app.store.saveConfig({ provider: 'openai', endpoint: 'http://127.0.0.1:9/v1', model: 'fixture-chat', apiKey: 'synthetic-only', contextWindow: 64000, maxOutputTokens: 4096 });
+    const settings = app.runtime.memory.personal.settings(bot);
+    app.runtime.memory.personal.save(bot, { version: settings.version, enabled: true, model: 'fixture-memory', dailyBudget: 100000 });
+    expect(keys(app, nowAt)).toEqual(['nexagent:failures']);
+
+    // Two failures is below threshold; add a >24h ended visible turn -> triggers nexagent:stalled without mentioning daily budget.
+    app.store.run('UPDATE cli_memory_state SET failures=2 WHERE id=1');
+    app.store.run('INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,?,?,?)',
+      'dev:claude:s1', 't-old', nowAt - 2 * DAY, nowAt - 25 * 3_600_000, 'end', app.store.encrypt('{}'), nowAt);
+    const stalledAlerts = memoryAlerts(app.store, nowAt);
+    expect(stalledAlerts.map((a) => a.key)).toEqual(['nexagent:stalled']);
+    expect(stalledAlerts[0]!.detail).not.toContain('每日预算');
+
+    // A succeeded nexagent-decisions call within 6 hours means backlog is draining -> no alert.
+    usage(app, bot, 'nexagent-decisions', 'succeeded', 1, null, nowAt - 2 * 3_600_000);
+    expect(keys(app, nowAt)).toEqual([]);
+
+    // Older than 6 hours without success -> alerts again.
+    app.store.run("UPDATE assistant_usage SET created_at=? WHERE purpose='nexagent-decisions'", nowAt - 7 * 3_600_000);
+    expect(keys(app, nowAt)).toEqual(['nexagent:stalled']);
+
+    // Advancing covered_until past the old turn clears the alert.
+    app.store.run("UPDATE cli_memory_state SET covered_until=?,covered_turn='t-old' WHERE id=1", nowAt - 25 * 3_600_000);
+    expect(keys(app, nowAt)).toEqual([]);
+  }, 60000);
 });

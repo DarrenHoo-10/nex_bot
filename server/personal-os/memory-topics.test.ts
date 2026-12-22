@@ -177,16 +177,19 @@ describe('topic merge', () => {
     expect(topics(app, bot)).toHaveLength(2); expect(String(personal(app).settings(bot).last_error)).toContain('consolidate');
   }, 60000);
 
-  it('waits for the day\'s budget without counting a failure, and its failures back off like any other step', async () => {
+  it('runs consolidate uncapped while MEMORY_DAILY_BUDGET_UNLIMITED is enabled and still avoids counting BudgetSpent as a failure', async () => {
     const { app, chat, bot } = await fixture();
     enable(app, bot); personal(app).save(bot, { version: personal(app).settings(bot).version, enabled: true, model: 'fixture-memory', dailyBudget: 100 });
     // The migration of an empty memory finished at once; a fact of its own is merged by the regular step.
     await pump(app);
     legacy(app, bot, 'fact', '甲', '喜欢拿铁咖啡');
     await pump(app);
-    expect(chat.requests).toHaveLength(0);
+    expect(chat.requests.length).toBeGreaterThan(0);
+    expect(topics(app, bot)).toHaveLength(1);
+    await personal(app).step(personal(app).settings(bot), 'consolidate', new AbortController().signal, async () => {
+      throw new Error('今日记忆维护预算已用完');
+    });
     expect(app.store.get("SELECT failures FROM assistant_memory_steps WHERE bot_id=? AND step='consolidate'", bot)).toMatchObject({ failures: 0 });
-    expect(personal(app).settings(bot).last_error).toContain('预算');
   }, 60000);
 });
 

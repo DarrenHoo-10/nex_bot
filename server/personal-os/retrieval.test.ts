@@ -10,7 +10,7 @@ import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { queryTerms } from './retrieval-index.ts';
 import { retrievalDefaultsFromEnvironment, type RetrievalDefaults } from './retrieval-config.ts';
 import { RERANK_DOC_TOKENS, RERANK_THRESHOLD, VECTOR_ONLY_MIN_SIMILARITY } from './retrieval.ts';
-import { EMBED_BUDGET_EXHAUSTED, EMBED_DAILY_TOKENS } from './assistant-memory.ts';
+import { EMBED_DAILY_TOKENS } from './assistant-memory.ts';
 import { assistantCompletion } from './assistant-model.ts';
 import { tokens } from './token-estimate.ts';
 
@@ -285,14 +285,14 @@ describe('degradation', () => {
     expect(rows.every((row) => row.output_tokens === 0 || row.status !== 'succeeded')).toBe(true);
     expect(app.runtime.memory.personal.summary().incomplete).toBe(false);
   });
-  it('does not count embedding or rerank usage against the memory model’s daily budget', async () => {
+  it('keeps memory model calls uncapped while MEMORY_DAILY_BUDGET_UNLIMITED is enabled and still records usage', async () => {
     const { app, bot } = await fixture();
     const chat = await startFakePersonalMemory(); extra.push(chat);
     app.store.saveConfig({ provider: 'openai', endpoint: chat.origin + '/v1', model: 'fixture-chat', apiKey: 'synthetic-only', contextWindow: 64000, maxOutputTokens: 4096 });
     for (const purpose of ['embed', 'rerank']) app.store.run("INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", id(), bot, purpose, 'x', 'succeeded', 9_000_000, 9_000_000, 0, now());
     await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', dailyBudget: 100_000, instruction: 'x', content: 'y' })).resolves.toBeTypeOf('string');
     app.store.run("INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", id(), bot, 'retain', 'x', 'succeeded', 600_000, 600_000, 0, now());
-    await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', dailyBudget: 100_000, instruction: 'x', content: 'y' })).rejects.toThrow('预算');
+    await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', dailyBudget: 100_000, instruction: 'x', content: 'y' })).resolves.toBeTypeOf('string');
   });
 });
 
@@ -571,13 +571,13 @@ describe('vectors and their consistency', () => {
     expect(app.store.get("SELECT COUNT(*) n FROM assistant_memory_steps WHERE step='embed'")!.n).toBe(0);
     await pump(app);
     expect(app.store.get('SELECT COUNT(*) n FROM memory_vectors')!.n).toBe(1);
-    // The cap.
+    // With MEMORY_DAILY_BUDGET_UNLIMITED, heavy prior embedding usage does not block new embeddings.
     remember(app, bot, '乙', '另一条记录');
     app.store.run("INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", id(), bot, 'embed', 'x', 'succeeded', 10, EMBED_DAILY_TOKENS, 0, now());
     const before = fake.count('/embeddings');
     await pump(app);
-    expect(fake.count('/embeddings')).toBe(before);
-    expect(app.store.get("SELECT error,failures FROM assistant_memory_steps WHERE bot_id=? AND step='embed'", bot)).toMatchObject({ error: 'embed: ' + EMBED_BUDGET_EXHAUSTED, failures: 0 });
+    expect(fake.count('/embeddings')).toBe(before + 1);
+    expect(app.store.get('SELECT COUNT(*) n FROM memory_vectors')!.n).toBe(2);
     void personal;
   });
 });
