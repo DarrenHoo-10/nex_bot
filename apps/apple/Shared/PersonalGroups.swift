@@ -57,7 +57,7 @@ struct NativeGroupTarget: Identifiable {
 
 struct NativeGroupAck: Decodable, Sendable { let id: String }
 private struct GroupListing: Decodable, Sendable { let groups: [NativeGroup] }
-private struct GroupHit: Decodable, Identifiable, Sendable { let id, groupId, name, content: String; let seq: Int }
+private struct GroupHit: Decodable, Identifiable, Equatable, Sendable { let id, groupId, name, content: String; let seq: Int }
 
 typealias GroupFields = [String: JSONValue]
 
@@ -97,7 +97,7 @@ struct NativeGroupAvatar: View {
                 HStack(spacing: 1) {
                     ForEach(rows[index], id: \.self) { id in
                         if let id, let bot = workspace.bots.first(where: { $0.id == id }) {
-                            AgentAvatar(appearance: .of(bot, in: workspace.bots), size: cell)
+                            AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: cell)
                         } else if id == nil {
                             UserAvatar(workspace: workspace, size: cell, animated: false)
                         } else {
@@ -124,6 +124,9 @@ struct NativeGroupRows: View {
     let select: (NativeGroupTarget) -> Void
     @State private var groups: [NativeGroup] = []
     @State private var hits: [GroupHit] = []
+    @State private var listedCore: String?
+
+    private struct SearchKey: Equatable { let core: String?, query: String }
 
     private var visible: [NativeGroup] { groups.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) } }
 
@@ -185,18 +188,31 @@ struct NativeGroupRows: View {
                 }
             } else { rows }
         }
-        .task(id: "\(workspace.sync?.coreId ?? "")|\(query)") {
-            groups = []; hits = []
+        .task(id: workspace.sync?.coreId) {
+            // Coming back from a chat restarts this task; only another Core makes the rows on screen wrong.
+            guard let core = workspace.sync?.coreId else { return }
+            if listedCore != core { groups = []; listedCore = core }
             repeat {
                 do {
-                    let result = try await groupRequest(workspace, "list", [:], as: GroupListing.self)
-                    let found = query.isEmpty ? [] : try await groupRequest(workspace, "search", ["query": .string(query)], as: [GroupHit].self)
+                    let next = try await groupRequest(workspace, "list", [:], as: GroupListing.self).groups
                     try Task.checkCancellation()
-                    groups = result.groups
-                    hits = found
+                    if groups != next { groups = next }
                 } catch { if Task.isCancelled { return } }
                 try? await Task.sleep(for: .seconds(5))
             } while !Task.isCancelled
+        }
+        .task(id: SearchKey(core: workspace.sync?.coreId, query: query)) {
+            if !hits.isEmpty { hits = [] }
+            guard !query.isEmpty else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            while !Task.isCancelled {
+                do {
+                    let next = try await groupRequest(workspace, "search", ["query": .string(query)], as: [GroupHit].self)
+                    try Task.checkCancellation()
+                    if hits != next { hits = next }
+                } catch { if Task.isCancelled { return } }
+                try? await Task.sleep(for: .seconds(5))
+            }
         }
     }
 }
@@ -251,7 +267,7 @@ struct NativeGroupEditor: View {
                 ForEach(workspace.bots) { bot in
                     GroupMemberRosterRow(
                         bot: bot,
-                        appearance: .of(bot, in: workspace.bots),
+                        appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                         selected: members.contains(bot.id),
                         isManager: members.contains(bot.id) && managers.contains(bot.id),
                         disabled: busy,

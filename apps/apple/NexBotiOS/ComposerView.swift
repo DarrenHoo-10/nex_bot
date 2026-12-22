@@ -97,16 +97,29 @@ struct ComposerView: View {
 
     private var errorText: String? { conversation.sendError ?? actionError }
 
-    /// The `@fragment` at the end of the draft (`(?:^|\s)@([^\s@]*)$`).
+    /// The `@fragment` at the end of the draft (`(?:^|\s)@([^\s@]*)$`). Every keystroke asks, so read back from the end
+    /// instead of matching a pattern against the whole text.
     private var mentionFragment: String? {
-        conversation.draft.firstMatch(of: /(?:^|\s)@([^\s@]*)$/).map { String($0.output.1) }
+        let draft = conversation.draft
+        var start = draft.endIndex
+        while start > draft.startIndex {
+            let index = draft.index(before: start)
+            if draft[index] == "@" {
+                guard index == draft.startIndex || draft[draft.index(before: index)].isWhitespace else { return nil }
+                return String(draft[start...])
+            }
+            if draft[index].isWhitespace { return nil }
+            start = index
+        }
+        return nil
     }
     private var mentionCandidates: [Bot] {
         guard let fragment = mentionFragment, !showMentionsDismissed else { return [] }
-        return workspace.bots.filter { $0.id != botID && (fragment.isEmpty || $0.name.localizedCaseInsensitiveContains(fragment)) }
+        return Array(workspace.bots.lazy.filter { $0.id != botID && (fragment.isEmpty || $0.name.localizedCaseInsensitiveContains(fragment)) }.prefix(5))
     }
 
     var body: some View {
+        let mentions = mentionCandidates
         VStack(spacing: 6) {
             if let error = errorText {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -124,7 +137,7 @@ struct ComposerView: View {
                     }
                 }
             }
-            if !mentionCandidates.isEmpty { mentionList }
+            if !mentions.isEmpty { mentionList(mentions) }
             if let job = conversation.replyJob { replyBar(job) }
             if let quote { quoteBar(quote) }
             if menu == .add { addMenu.transition(menuTransition) }
@@ -459,9 +472,9 @@ struct ComposerView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var mentionList: some View {
+    private func mentionList(_ mentions: [Bot]) -> some View {
         VStack(spacing: 0) {
-            ForEach(mentionCandidates.prefix(5)) { bot in
+            ForEach(mentions) { bot in
                 Button { insert(bot) } label: {
                     HStack(spacing: 10) {
                         workspace.avatar(of: bot, size: 26)
@@ -700,8 +713,12 @@ struct ComposerView: View {
     }
 
     private func composerPicture(_ file: PendingAttachment) -> some View {
+        DraftThumbnail(id: file.id, data: file.preview) { image in pictureTile(file, image: image) }
+    }
+
+    private func pictureTile(_ file: PendingAttachment, image: UIImage?) -> some View {
         ZStack(alignment: .topTrailing) {
-            if let preview = file.preview, let image = UIImage(data: preview) {
+            if let preview = file.preview, let image {
                 Button {
                     if file.canRetry {
                         Task { await conversation.retryAttachment(file) }
@@ -721,7 +738,7 @@ struct ComposerView: View {
                         if !items.isEmpty {
                             draftImage = ImagePreview(items: items, initialIndex: idx)
                         } else {
-                            draftImage = ImagePreview(image: image, animationData: preview, onDelete: { conversation.removeAttachment(file) })
+                            draftImage = ImagePreview(image: UIImage(data: preview) ?? image, animationData: preview, onDelete: { conversation.removeAttachment(file) })
                         }
                     }
                 } label: {
@@ -1002,5 +1019,36 @@ private struct ComposerImagePlaceholder: View {
             .opacity(uploading && pulse && !reduceMotion ? 0.45 : 1)
             .animation(uploading && !reduceMotion ? .easeInOut(duration: 1.05).repeatForever(autoreverses: true) : nil, value: pulse)
             .onAppear { if uploading && !reduceMotion { pulse = true } }
+    }
+}
+
+/// Decodes a draft picture once, at tile size and off the main thread. The composer is rebuilt for every typed character;
+/// creating the picture from its bytes there decoded a full camera photo each time.
+private struct DraftThumbnail<Content: View>: View {
+    let id: String
+    let data: Data?
+    @ViewBuilder let content: (UIImage?) -> Content
+    @State private var image: UIImage?
+
+    var body: some View {
+        content(image)
+            .task(id: id) {
+                guard image == nil, let data else { return }
+                image = await DraftThumbnailDecoder.decode(data)
+            }
+    }
+}
+
+private enum DraftThumbnailDecoder {
+    /// 96 pt at 3x.
+    nonisolated static func decode(_ data: Data) async -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 288,
+                  kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
     }
 }

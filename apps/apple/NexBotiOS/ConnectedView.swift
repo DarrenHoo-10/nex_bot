@@ -207,6 +207,10 @@ private struct ConnectedWorkspace: View {
             notifier.disconnect()
         }
         notifier.connectedWorkspace = workspace
+        workspace.prepareMessages = { messages in
+            await ReplyPresentation.prepare(messages.reversed().lazy.filter { !$0.isFromUser }.map(\.content))
+        }
+        agents.prepareReplies = { await ReplyPresentation.prepareMarkdown($0) }
         // Only mount the observer after retiring the previous workspace's activity.
         activityReady = true
         agents.installNotifier()

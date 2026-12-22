@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api, desktop } from "./api";
-import { registerUrl } from "./HomePage";
+import { registerUrl } from "./privacy-url";
 
 export interface LoginSession { token: string; coreId: string; sessionId: string; expiresAt: number }
 interface LoginTransaction { transactionId: string; bindingToken: string; stepId: string }

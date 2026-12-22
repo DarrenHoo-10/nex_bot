@@ -41,7 +41,7 @@ extension Navigation {
             .navigationBarBackButtonHidden()
             .toolbar(.hidden, for: .navigationBar)
         case .agentSessions:
-            AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }
+            AgentSessionsView(model: agents, workspace: workspace, directoryCache: agentDirectory, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }
                 .navigationTitle("NexAgent")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar(.visible, for: .navigationBar)

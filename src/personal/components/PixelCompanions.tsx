@@ -432,7 +432,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
         onContextMenu={handleContextMenu}
         aria-hidden="true"
       >
-        {PLUSH_ROSTER.map(({ id, slot }) => {
+        {wideEnough && PLUSH_ROSTER.map(({ id, slot }) => {
           const art = plushArt[id];
           const burst = bursts[id];
           const eyeWidth = PET_SIZE <= 36 ? art.width * 1.11 : art.width;

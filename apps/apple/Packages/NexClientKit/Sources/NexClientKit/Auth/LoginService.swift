@@ -273,6 +273,16 @@ public actor LoginService {
         }
     }
 
+    /// The saved login as a ready connection, without a request. Core checks the token on every call, so the first sync
+    /// proves it just as ``resume()`` would. Nil when only ``resume()`` is safe or useful: a repointed or plain-HTTP origin
+    /// must show its identity before it sees the token, and an expired record needs Core's current expiry.
+    public func savedConnection(now: Date = Date()) -> Connection? {
+        guard !repointed, let saved, !saved.token.isEmpty, !saved.coreId.isEmpty,
+              saved.expiresAt > now.timeIntervalSince1970 * 1000,
+              let origin = try? CoreOrigin(saved.origin), origin.isHTTPS else { return nil }
+        return Connection(credential: saved, client: client(origin, token: saved.token))
+    }
+
     /// Stores a refreshed session (`/api/auth/refresh`) in place of the saved one: new token, session id and expiry,
     /// same origin, device name and Core id. Returns the updated record even when the keychain write fails (the error
     /// is thrown afterwards), because the old token is already dead on Core.

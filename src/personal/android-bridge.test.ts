@@ -41,6 +41,53 @@ it('ignores a child-frame port before the native handshake and queues requests',
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it("drops pre-aborted and queued reads before handshake without dropping their neighbours", async () => {
+  const controller = new AbortController();
+  const first = host.fetch("/api/first");
+  const read = host.fetch("/api/old", { signal: controller.signal });
+  const last = host.fetch("/api/last");
+  controller.abort();
+  await expect(read).rejects.toMatchObject({ name: "AbortError" });
+  await expect(host.fetch("/api/other", { method: "HEAD", signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+  connectNative();
+  expect(native.request.mock.calls.map(([, path]) => path)).toEqual(["/api/first", "/api/last"]);
+  for (const [id] of native.request.mock.calls) host.__nexReply(id, { status: 200 });
+  await Promise.all([first, last]);
+});
+
+it("aborts a sent Request, ignores its late reply and removes abort listeners on settlement", async () => {
+  connectNative();
+  const controller = new AbortController();
+  const request = new Request(location.origin + "/api/state", { signal: controller.signal });
+  const remove = vi.spyOn(request.signal, "removeEventListener");
+  const read = host.fetch(request);
+  const [id] = native.request.mock.calls[0];
+  controller.abort();
+  await expect(read).rejects.toMatchObject({ name: "AbortError" });
+  expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+  const next = new AbortController();
+  const removeNext = vi.spyOn(next.signal, "removeEventListener");
+  const current = host.fetch(request, { signal: next.signal });
+  sendFromNative({ k: "r", i: id, v: { body: "stale" } });
+  sendFromNative({ k: "r", i: native.request.mock.calls[1][0], v: { body: "fresh" } });
+  expect(await (await current).text()).toBe("fresh");
+  expect(removeNext).toHaveBeenCalledWith("abort", expect.any(Function));
+});
+
+it("keeps queued and sent writes live when a shared signal is aborted", async () => {
+  const controller = new AbortController();
+  const queued = host.fetch("/api/config", { method: "POST", body: "{}", signal: controller.signal });
+  controller.abort();
+  connectNative();
+  const second = new AbortController();
+  const sent = host.fetch("/api/config", { method: "PUT", body: "{}", signal: second.signal });
+  second.abort();
+  expect(native.request.mock.calls.map(([, , method]) => method)).toEqual(["POST", "PUT"]);
+  for (const [id] of native.request.mock.calls) host.__nexReply(id, { status: 200, body: "{}" });
+  expect((await queued).ok).toBe(true);
+  expect((await sent).ok).toBe(true);
+});
+
 it("sends settings JSON to the native transport and preserves conflict errors", async () => {
   connectNative();
   const result = host.fetch("/api/config", { method: "POST", body: '{"model":"test"}' });

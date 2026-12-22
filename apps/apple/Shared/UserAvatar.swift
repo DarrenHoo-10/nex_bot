@@ -14,6 +14,11 @@ enum PortraitTheme {
 private struct PortraitMotion: View {
     let preset: UserAvatarPreset
     let size: CGFloat
+    #if os(iOS)
+    var body: some View {
+        if let loop = PhonePortraitLoop(preset: preset, size: size) { loop.frame(width: size, height: size) }
+    }
+    #else
     @State private var frame = 0
 
     var body: some View {
@@ -40,6 +45,7 @@ private struct PortraitMotion: View {
                 }
         }
     }
+    #endif
 }
 
 private struct PresetPortrait: View {

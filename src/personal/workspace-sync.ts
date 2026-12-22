@@ -15,6 +15,46 @@ export function sameHistory(first: Sync | undefined, second: Sync) {
   return sameDurableHistory(first, second) && first?.bootId === second.bootId;
 }
 
+// Workspace rows are flat except for small records such as a job's latest report.
+function sameFields(a: unknown, b: unknown, depth = 1): boolean {
+  if (a === b) return true;
+  if (!depth || !a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  for (const key of keys) {
+    if (left[key] !== right[key] && !sameFields(left[key], right[key], depth - 1)) return false;
+    if (left[key] === undefined && !Object.hasOwn(right, key)) return false;
+  }
+  return true;
+}
+
+function reuseRows<T extends unknown[] | undefined>(previous: T, next: T): T {
+  if (previous === next || !previous || !next || previous.length !== next.length) return next;
+  for (let i = 0; i < next.length; i++) {
+    if (!sameFields(previous[i], next[i], 2)) return next;
+  }
+  return previous;
+}
+
+export function reuseWorkspaceRows(previous: State | undefined, next: State): State {
+  if (!previous || previous === next || !sameHistory(previous.sync, next.sync)) return next;
+  return {
+    ...next,
+    bots: reuseRows(previous.bots, next.bots),
+    tasks: reuseRows(previous.tasks, next.tasks),
+    jobs: reuseRows(previous.jobs, next.jobs),
+    approvals: reuseRows(previous.approvals, next.approvals),
+    approvalRules: reuseRows(previous.approvalRules, next.approvalRules),
+    onlineDevices: reuseRows(previous.onlineDevices, next.onlineDevices),
+    routines: reuseRows(previous.routines, next.routines),
+    occurrences: reuseRows(previous.occurrences, next.occurrences),
+    todoSummary: sameFields(previous.todoSummary, next.todoSummary) ? previous.todoSummary : next.todoSummary,
+    userProfile: sameFields(previous.userProfile, next.userProfile, 2) ? previous.userProfile : next.userProfile,
+    userAvatar: sameFields(previous.userAvatar, next.userAvatar, 2) ? previous.userAvatar : next.userAvatar,
+  };
+}
+
 export function isCallRetention(previous: Sync, next: Sync) {
   const batch = next.callRetention;
   return previous.coreId === next.coreId && previous.privacyEpoch < next.privacyEpoch && !!batch

@@ -3,7 +3,7 @@ import NexClientKit
 
 /// Shared look of the iOS screens, following the narrow layout of the web UI.
 extension WorkspaceStore {
-    func appearance(of bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
+    func appearance(of bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, firstID: firstCreatedBotID) }
 
     func companionState(of botID: String) -> CompanionState {
         if let bot = bot(botID), bot.isExternalBot {
