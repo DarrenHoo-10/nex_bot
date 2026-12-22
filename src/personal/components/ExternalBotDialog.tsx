@@ -3,6 +3,7 @@ import { Check, ChevronLeft, Copy, RefreshCw } from "lucide-react";
 import {
   EXTERNAL_BOT_PLATFORMS,
   externalBotPlatformMeta,
+  isExternalSignalLive,
   type ExternalBotPairingStart,
   type ExternalBotPairingStatus,
   type ExternalBotPlatform,
@@ -83,7 +84,10 @@ export function ExternalBotDialog({
         setStatus(next);
         if (next.status === "expired") return;
         if (next.status === "paired") {
-          if (next.linkedDeviceId || !externalBotPlatformMeta(next.platform)?.supportsCloudComputer) return;
+          const nextMeta = externalBotPlatformMeta(next.platform);
+          const waitingDevice = Boolean(nextMeta?.supportsCloudComputer && !next.linkedDeviceId);
+          const waitingSignal = Boolean(nextMeta?.supportsSignalHooks && !isExternalSignalLive(next.signalLastSeenAt) && !next.checkinEveryMinutes);
+          if (!waitingDevice && !waitingSignal) return;
           deadline ||= Date.now() + 60_000;
         }
       } catch { /* retry transient errors until the pairing or linking window closes */ }
@@ -104,7 +108,7 @@ export function ExternalBotDialog({
       onClose={onClose}
       title={meta ? `接入 ${meta.name}` : "外部 Bot"}
       headerStart={
-        platform && !initialPlatform ? (
+        platform && !rebindBotId ? (
           <Button
             variant="icon"
             size="md"
@@ -171,7 +175,17 @@ export function ExternalBotDialog({
                 <span className="ext-bot-status-label">
                   <i className="ext-bot-dot is-online" aria-hidden="true" />
                   <span>
-                    {status?.linkedDeviceId ? "已连接 · 已关联云电脑" : "已连接"}
+                    {status?.linkedDeviceId
+                      ? "已连接 · 已关联云电脑"
+                      : meta?.supportsSignalHooks
+                        ? isExternalSignalLive(status?.signalLastSeenAt)
+                          ? "已连接 · 实时监听中"
+                          : status?.checkinEveryMinutes
+                            ? `已连接 · 每 ${status.checkinEveryMinutes} 分钟巡检`
+                            : "已配对 · 等待监听就绪…"
+                        : meta?.supportsCloudComputer
+                          ? "已配对 · 等待关联云电脑…"
+                          : "已连接"}
                   </span>
                 </span>
                 <button

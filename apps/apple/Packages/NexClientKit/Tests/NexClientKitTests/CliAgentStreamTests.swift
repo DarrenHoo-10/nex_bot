@@ -639,6 +639,30 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertEqual(r.model.queues[key]?.entries, [])
     }
 
+    func testRetriedDirectSendMovesIntoTheConversation() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        r.model.openSession(key)
+        await eventually { r.socket.sentTypes().contains("sub.session") }
+        func push(_ status: String, version: Int) {
+            let retried: [String: Any] = ["id": "retried", "version": version, "text": "继续", "delivery": "send", "status": status]
+            let mail: [String: Any] = ["id": "mail", "version": version, "text": "<!-- nexagent-team:{} -->\n完成", "delivery": "send", "status": status]
+            let direct: [String: Any] = ["id": "direct", "version": 1, "text": "直接发送", "delivery": "send", "status": "claimed"]
+            let entries = status == "failed" ? [retried, mail] : [retried, mail, direct]
+            r.socket.push(["type": "queue", "queue": ["sessionKey": key, "entries": entries, "paused": false]])
+        }
+        push("failed", version: 1)
+        await eventually { r.model.queues[key]?.entries.count == 2 }
+        XCTAssertNil(r.model.queueAnchors[key]?["retried"])
+        push("claimed", version: 2)
+        await eventually { r.model.queueAnchors[key]?["retried"] != nil }
+        XCTAssertNil(r.model.queueAnchors[key]?["mail"])
+        XCTAssertNil(r.model.queueAnchors[key]?["direct"])
+        push("failed", version: 3)
+        await eventually { r.model.queueAnchors[key]?["retried"] == nil }
+    }
+
     func testQuickReturnReusesStreamAndMemoryDoesNotSuppressFallback() async {
         let r = await rig { _ in .json(["sessions": [cliSessionJSON()], "teams": []]) }
         defer { r.model.stop() }

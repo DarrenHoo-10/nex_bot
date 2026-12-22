@@ -1,42 +1,51 @@
 import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { Image as ImageIcon, Loader2, Monitor, Moon, Power } from "lucide-react";
+import { Image as ImageIcon, Loader2, Monitor, Moon, Power, RefreshCw } from "lucide-react";
 import { useAnchoredPopover } from "./anchored-popover";
 
 export interface ExternalDeviceMenuProps {
   anchor: HTMLElement | null;
   botName: string;
-  deviceName: string;
-  online: boolean;
-  busy: boolean;
+  /** When set, shows cloud-computer wake/sleep controls; otherwise shows external bot connection status. */
+  hasLinkedDevice: boolean;
+  deviceName?: string;
+  online?: boolean;
+  busy?: boolean;
   connected: boolean;
-  wakeFailed: boolean;
+  wakeFailed?: boolean;
+  signalLive?: boolean;
+  checkinEveryMinutes?: number | null;
   errorMessage?: string;
   allowAvatarEdit?: boolean;
-  onWake(): void;
-  onSleep(): void;
-  onOpenDevices(): void;
+  onWake?(): void;
+  onSleep?(): void;
+  onOpenDevices?(): void;
+  onRebind?(): void;
   onEditAvatar?(): void;
   onClose(): void;
 }
 
 /**
- * Lightweight anchored popover menu for an external bot's linked cloud computer.
+ * Lightweight anchored popover menu for an external bot's avatar.
  * Reuses the `.na-menu` visual grammar from the Agent session list — no modal
  * backdrop or heavy card header.
  */
 export function ExternalDeviceMenu({
   anchor,
   botName,
-  deviceName,
-  online,
-  busy,
+  hasLinkedDevice,
+  deviceName = "Grok 云电脑",
+  online = false,
+  busy = false,
   connected,
-  wakeFailed,
+  wakeFailed = false,
+  signalLive = false,
+  checkinEveryMinutes = null,
   errorMessage,
   allowAvatarEdit,
   onWake,
   onSleep,
   onOpenDevices,
+  onRebind,
   onEditAvatar,
   onClose,
 }: ExternalDeviceMenuProps) {
@@ -49,7 +58,7 @@ export function ExternalDeviceMenu({
     () => anchor,
     () => [anchor],
     onClose,
-    194,
+    196,
     "start",
     true,
     "anchored",
@@ -71,20 +80,33 @@ export function ExternalDeviceMenu({
 
   if (!open) return null;
 
-  const statusLabel = busy
-    ? (online ? "正在休眠…" : "唤醒中…")
-    : online
-      ? "在线"
-      : wakeFailed
-        ? "唤醒失效"
-        : "休眠";
-  const dotTone = busy
-    ? "is-waiting"
-    : online
-      ? "is-online"
-      : wakeFailed
-        ? "is-error"
-        : "is-sleep";
+  const headSubject = hasLinkedDevice ? deviceName : botName;
+  const statusLabel = hasLinkedDevice
+    ? (busy
+        ? (online ? "正在休眠…" : "唤醒中…")
+        : online
+          ? "在线"
+          : wakeFailed
+            ? "唤醒失效"
+            : "休眠")
+    : (signalLive
+        ? "实时监听"
+        : checkinEveryMinutes
+          ? `每 ${checkinEveryMinutes} 分钟巡检`
+          : "未在监听");
+  const dotTone = hasLinkedDevice
+    ? (busy
+        ? "is-waiting"
+        : online
+          ? "is-online"
+          : wakeFailed
+            ? "is-error"
+            : "is-sleep")
+    : (signalLive
+        ? "is-online"
+        : checkinEveryMinutes
+          ? "is-online"
+          : "is-sleep");
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
@@ -115,50 +137,68 @@ export function ExternalDeviceMenu({
       popover="manual"
       className="na-menu ext-device-menu"
       role="menu"
-      aria-label={`${botName} 设备操作`}
+      aria-label={hasLinkedDevice ? `${botName} 设备操作` : `${botName} 连接状态`}
       tabIndex={-1}
       onKeyDown={onKeyDown}
     >
-      <small className="ext-device-menu-head" title={`${deviceName} · ${statusLabel}`}>
+      <small className="ext-device-menu-head" title={`${headSubject} · ${statusLabel}`}>
         <span className={`ext-device-menu-dot ${dotTone}`} aria-hidden="true" />
-        <span className="ext-device-menu-head-text">{`${deviceName} · ${statusLabel}`}</span>
+        <span className="ext-device-menu-head-text">{`${headSubject} · ${statusLabel}`}</span>
       </small>
-      {online ? (
+      {hasLinkedDevice ? (
+        <>
+          {online ? (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={busy || !connected}
+              onClick={onSleep}
+            >
+              {busy
+                ? <Loader2 size={14} className="ext-device-menu-spin" aria-hidden="true" />
+                : <Moon size={14} aria-hidden="true" />}
+              <span>{busy ? "正在休眠…" : "休眠设备"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={busy || !connected}
+              onClick={onWake}
+            >
+              {busy
+                ? <Loader2 size={14} className="ext-device-menu-spin" aria-hidden="true" />
+                : <Power size={14} aria-hidden="true" />}
+              <span>{busy ? "唤醒中…" : wakeFailed ? "重新唤醒" : "唤醒设备"}</span>
+            </button>
+          )}
+          {onOpenDevices ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose();
+                onOpenDevices();
+              }}
+            >
+              <Monitor size={14} aria-hidden="true" />
+              <span>查看设备</span>
+            </button>
+          ) : null}
+        </>
+      ) : onRebind ? (
         <button
           type="button"
           role="menuitem"
-          disabled={busy || !connected}
-          onClick={onSleep}
+          onClick={() => {
+            onClose();
+            onRebind();
+          }}
         >
-          {busy
-            ? <Loader2 size={14} className="ext-device-menu-spin" aria-hidden="true" />
-            : <Moon size={14} aria-hidden="true" />}
-          <span>{busy ? "正在休眠…" : "休眠设备"}</span>
+          <RefreshCw size={14} aria-hidden="true" />
+          <span>重新配对</span>
         </button>
-      ) : (
-        <button
-          type="button"
-          role="menuitem"
-          disabled={busy || !connected}
-          onClick={onWake}
-        >
-          {busy
-            ? <Loader2 size={14} className="ext-device-menu-spin" aria-hidden="true" />
-            : <Power size={14} aria-hidden="true" />}
-          <span>{busy ? "唤醒中…" : wakeFailed ? "重新唤醒" : "唤醒设备"}</span>
-        </button>
-      )}
-      <button
-        type="button"
-        role="menuitem"
-        onClick={() => {
-          onClose();
-          onOpenDevices();
-        }}
-      >
-        <Monitor size={14} aria-hidden="true" />
-        <span>查看设备</span>
-      </button>
+      ) : null}
       {allowAvatarEdit && onEditAvatar ? (
         <>
           <div className="ext-device-menu-sep" role="separator" />

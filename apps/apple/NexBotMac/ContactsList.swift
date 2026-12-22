@@ -453,7 +453,7 @@ struct ContactsList: View {
                 }
                 .buttonStyle(TonePressStyle(.row))
                 .overlay(alignment: .leading) {
-                    if !collapsed, bot.externalLinkedDeviceID != nil {
+                    if !collapsed, bot.isExternalBot {
                         ExternalBotListAvatarButton(workspace: workspace, bot: bot) { ui.openSettings(.devices) }
                     }
                 }
@@ -905,7 +905,7 @@ private struct ExternalBotListAvatarButton: View {
             Color.clear.frame(width: 48, height: 48).contentShape(Rectangle())
         }
         .padding(.leading, 4)
-        .help("唤醒或管理云电脑")
+        .help(bot.externalLinkedDeviceID != nil ? "唤醒或管理云电脑" : "查看连接状态")
     }
 }
 

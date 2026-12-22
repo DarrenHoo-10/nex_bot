@@ -92,7 +92,7 @@ describe("APNs", () => {
     const clients = new ClientIdentity(store);
     const cli = clients.login(clients.invite("Old iPhone").code, "Old iPhone");
     store.db.exec(`ALTER TABLE apns_devices DROP COLUMN appearance;
-      DELETE FROM schema_migrations WHERE version=122;
+      DELETE FROM schema_migrations WHERE version=123;
       ALTER TABLE apns_devices DROP COLUMN activity_cli_enabled;
       ALTER TABLE apns_devices DROP COLUMN muted_bot_ids;
       ALTER TABLE apns_devices DROP COLUMN reply_all_bots;

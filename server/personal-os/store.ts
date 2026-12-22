@@ -36,7 +36,8 @@ import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
-import { externalBotSchema } from "./external-bot-schema.ts";
+import { externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
+import { memorySharesSchema } from "./memory-shares-schema.ts";
 
 export type Row = Record<string, string | number | null>;
 export class NicknameRateLimitError extends Error {
@@ -1238,10 +1239,21 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(externalBotSchema);
       this.insert("schema_migrations", { version: 120, checksum: hash(externalBotSchema), applied_at: now() });
     });
+    const signalReady = Boolean(this.get("SELECT 1 FROM pragma_table_info('external_bots') WHERE name='signal_key_hash'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=121") || !signalReady) this.transaction(() => {
+      if (!signalReady) this.db.exec(externalBotSignalMigration);
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=121")) {
+        this.insert("schema_migrations", { version: 121, checksum: hash(externalBotSignalMigration), applied_at: now() });
+      }
+    });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=122")) this.transaction(() => {
+      this.db.exec(memorySharesSchema);
+      this.insert("schema_migrations", { version: 122, checksum: hash(memorySharesSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=123")) this.transaction(() => {
       const schema = "ALTER TABLE apns_devices ADD COLUMN appearance TEXT NOT NULL DEFAULT 'system' CHECK (appearance IN ('system','light','dark'));";
       applyCliAdditions(schema);
-      this.insert("schema_migrations", { version: 122, checksum: hash(schema), applied_at: now() });
+      this.insert("schema_migrations", { version: 123, checksum: hash(schema), applied_at: now() });
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

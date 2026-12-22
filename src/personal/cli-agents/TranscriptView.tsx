@@ -660,7 +660,7 @@ export function EchoMessage({ text, images, messageKey, pasteRanges }: MessageEc
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop, onScrollPillChange }: { onStop?(): Promise<unknown>; onScrollPillChange?(visible: boolean): void; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop, onScrollPillChange }: { onStop?(): Promise<unknown>; onScrollPillChange?(visible: boolean): void; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string>; /** a queued message is on its way to the CLI */ handingOver?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): index touched paths lazily on bare-name click.
@@ -1566,7 +1566,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const awaitingCodex = engine === "codex" && known && !hasNewAgentItem(transcript.items, known, engine);
   const tail = transcript.items.at(-1);
   const pendingTurn = awaitingCodex && tail && !known.has(tail.id) ? latestTurn : undefined;
-  const showWorking = displayWorking && (awaitingCodex || directEcho || (!hasFinal && (
+  const showWorking = displayWorking && (displayWorking.handingOver || awaitingCodex || directEcho || (!hasFinal && (
     (engine !== "codex" && known) || liveTurn || !latestTurn || preview !== null
   )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
@@ -1732,8 +1732,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const autoCore = hasCore && translationAuto;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
     const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
-    const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" ? "待确认"
-      : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : "正在引导";
+    const guideStatus = !guide ? undefined : status === "failed" || status === "uncertain" ? "发送失败"
+      : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : undefined;
     // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
     const conclusion = complete && block.id === turn.conclusion && (keptClosed || block.id !== turn.info.provisionalId);
     const isFindHit = findOpen && findMatchedIds.has(block.id);
