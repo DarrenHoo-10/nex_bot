@@ -336,7 +336,7 @@ describe("request timeouts", () => {
       const error = await settled;
       expect(error).toBeInstanceOf(CliApiError);
       expect(error).toMatchObject({ status: 408, code: "unknown", retry: { key, text: "hi", options: { clientMessageId: "c1", requestId: "r1", delivery: "queue" } } });
-      expect(cliErrorText(error)).toBe("发送结果待确认");
+      expect(cliErrorText(error)).toBe("发送失败，请重试");
     } finally {
       vi.useRealTimers();
     }

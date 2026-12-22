@@ -827,7 +827,7 @@ private struct AgentSideChatsPane: View {
                 selectedSideKey = targetKey
             } else {
                 pendingSendIds[targetKey] = nil
-                self.error = "发送结果待确认，可重试发送"
+                self.error = "发送失败，请重试"
             }
         } catch {
             if let status = CoreError.wrap(error).status, (400..<500).contains(status) {

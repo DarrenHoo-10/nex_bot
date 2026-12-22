@@ -1903,9 +1903,7 @@ struct AgentSessionDetail: View {
 
     private static func launchStatus(_ launch: CliLaunch) -> String? {
         switch launch.phase {
-        case .starting: "正在启动"
-        case .sending: launch.request.engine == .codex ? nil : "正在发送"
-        case .sent: launch.request.engine == .codex ? nil : "等待回复"
+        case .starting, .sending, .sent: nil
         case .failed: launch.target == nil ? "未启动" : "发送失败"
         }
     }
@@ -2661,7 +2659,7 @@ struct AgentSessionDetail: View {
                 engine: session.engine,
                 active: session.state == .running || session.state == .waiting,
                 running: session.state == .running,
-                working: launchFailure == nil && session.online && session.state == .running ? "执行中" : nil,
+                working: launchFailure == nil && session.online && session.state == .running ? "输出中" : nil,
                 suppressWaiting: launchFailure != nil || !pendingCards.isEmpty,
                 pending: pendingBinding,
                 revision: $revision,
@@ -4611,6 +4609,7 @@ struct AgentGuide: Equatable {
             $0.delivery == nil && ($0.status == "sent" || $0.status == "confirmed")
         }) else { return nil }
         let guided = Set(context.guides.map(\.id))
+        let local = Set(context.direct.map(\.id.uuidString))
         var matchedEchoes = Set<String>()
         var replacedRows = Set<String>()
         var messages: [AgentQueuedMessage] = []
@@ -4630,12 +4629,15 @@ struct AgentGuide: Equatable {
             guard !guided.contains(entry.id) else { continue }
             let anchor = anchors[entry.id]
             // Older queue snapshots have no delivery kind. For typed entries only
-            // render a queue handoff observed here, never direct sends or team mail.
-            if let delivery = entry.delivery, delivery != "queue" || anchor == nil { continue }
-            let detached = !liveIDs.contains(entry.id)
-            let delivered = entry.status == "sent" || entry.status == "confirmed" || (detached && anchor != nil && entry.status == "claimed")
+            // render a handoff observed here; a direct send from this page keeps its own bubble.
+            if entry.delivery != nil, anchor == nil { continue }
+            if let client = entry.clientMessageId, local.contains(client) { continue }
+            // Applying settings, resuming and delivering all count as output, so a claimed entry is already here.
+            let delivered = entry.status == "sent" || entry.status == "confirmed" || (anchor != nil && entry.status == "claimed")
             guard delivered else { continue }
-            deliveredCandidates.append((entry: entry, anchor: anchor, message: AgentQueuedMessage(entry)))
+            var message = AgentQueuedMessage(entry)
+            if let handedOverAt = anchor?.observedDeliveredAt { message.at = handedOverAt }
+            deliveredCandidates.append((entry: entry, anchor: anchor, message: message))
         }
 
         // Pass 1a: exact ID matches across all delivered entries first so boundary-less earlier entries cannot steal them.
@@ -4736,22 +4738,27 @@ struct AgentGuide: Equatable {
         }
         guard !messages.isEmpty else { return nil }
         messages.sort { ($0.at, $0.entry?.seq ?? Int.max) < ($1.at, $1.entry?.seq ?? Int.max) }
+        // A recorded message takes its record's place; the others follow what was there when they were handed over.
+        var recorded: [String: AgentQueuedMessage] = [:]
+        for message in messages {
+            if let block = deliveredBlocks[message.id] { recorded[block.id] = message }
+        }
+        let unrecorded = messages.filter { deliveredBlocks[$0.id] == nil }
         var result: [DisplayRow] = []
         var cursor = 0
         func appendMessages(before ts: Int?) {
-            while cursor < messages.count, ts.map({ messages[cursor].at < $0 }) ?? true {
-                let message = messages[cursor]
-                let block = deliveredBlocks[message.id]
-                let row = DisplayRow(id: message.id, byline: false, ts: message.at,
-                                     block: block, queuedEntry: block == nil ? message.entry : nil)
-                result.append(row)
+            while cursor < unrecorded.count, ts.map({ unrecorded[cursor].at < $0 }) ?? true {
+                let message = unrecorded[cursor]
+                result.append(DisplayRow(id: message.id, byline: false, ts: message.at, block: nil, queuedEntry: message.entry))
                 cursor += 1
             }
         }
         let noticeTimes = Dictionary(items.filter { $0.kind == .notice || $0.kind == .turn }.map { ($0.id, $0.ts) }, uniquingKeysWith: { _, last in last })
         for row in rows {
-            if !replacedRows.contains(row.id) {
-                if let ts = row.ts ?? noticeTimes[row.id] { appendMessages(before: ts) }
+            if let ts = row.ts ?? noticeTimes[row.id] { appendMessages(before: ts) }
+            if let message = recorded[row.id] {
+                result.append(DisplayRow(id: message.id, byline: false, ts: row.ts ?? message.at, block: deliveredBlocks[message.id]))
+            } else if !replacedRows.contains(row.id) {
                 result.append(row)
             }
         }
@@ -4883,9 +4890,17 @@ private struct AgentTranscript: View {
         let timelineTurns = display.turns
         let translatable = display.translatable
         let awaiting = waiting && live == nil
+        // A message Core is handing over is output to the person who sent it, whatever happens underneath.
+        let handed: CliQueuedEntry? = displayList.last(where: { $0.queuedEntry != nil })?.queuedEntry
+        let handingOver: Bool = {
+            guard let handed, !suppressWaiting, session.online, session.state != .waiting, pendingRequests.isEmpty else { return false }
+            // An entry that already left the queue keeps its last status here, so ask the queue itself.
+            return session.state == .running || queue?.entries.contains { $0.id == handed.id && $0.status == "claimed" } == true
+        }()
         let working: String? = { () -> String? in
+            if handingOver { return "输出中" }
             guard !suspended, !uploading, queue?.compactEntry?.status != "claimed" else { return nil }
-            if awaiting { return engine == .codex ? "输出中" : "等待回复" }
+            if awaiting { return "输出中" }
             guard session.state != .stopped else { return nil }
             if let live {
                 if let activity = live.info.activity, !activity.isEmpty { return activity }
@@ -4894,14 +4909,13 @@ private struct AgentTranscript: View {
                    let tool = details.last(where: { (item: CliItem) in item.kind == .tool && item.status == .running }) {
                     return AgentToolKind.classify(tool.name).liveLabel
                 }
-                return engine == .codex ? "输出中" : "正在思考"
+                return "输出中"
             }
-            guard display.last == nil, let label = self.working else { return nil }
-            return engine == .codex ? "输出中" : label
+            return display.last == nil ? self.working : nil
         }()
         let liveTarget = live.map { CliAgentsModel.ExecutionTarget(key: key, turnId: $0.id, epoch: t.epoch) }
         let progress = working.map { label in
-            AgentWorkingRow(engine: engine, label: label, byline: awaiting || !display.seenAssistant,
+            AgentWorkingRow(engine: engine, label: label, byline: awaiting || handingOver || !display.seenAssistant,
                             preview: AgentGuide.preview(live, guides), openDetails: liveTarget.map { target in
                                 { openExecution(target) }
                             })
@@ -5638,8 +5652,7 @@ private struct AgentTranscript: View {
     private func pausedQueue(_ queue: CliSessionQueue) -> some View {
         let reason = switch queue.pauseReason {
         case "stopped": "会话已停止，队列已暂停"
-        case "uncertain": "投递结果待确认，队列已暂停"
-        case "failed": "投递失败，队列已暂停"
+        case "uncertain", "failed": "发送失败，队列已暂停"
         case "device_offline": "电脑离线，队列已暂停"
         default: "队列已暂停"
         }
@@ -5783,11 +5796,10 @@ private struct AgentTranscript: View {
     private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, loaded: Bool,
                               translate: Bool, autoTranslate: Bool, target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
-        let guideStatus: String? = guide.map { guide in
+        let guideStatus: String? = guide.flatMap { guide -> String? in
             let state = model.queueState(for: key).queue?.entries.first { $0.id == guide.id }?.status
-            if state == "failed" { return "发送失败" }
-            if state == "uncertain" || guide.deliveryStatus == "uncertain" { return "待确认" }
-            return ["sent", "confirmed"].contains(guide.deliveryStatus) ? "已引导本轮" : "投递中"
+            if state == "failed" || state == "uncertain" || guide.deliveryStatus == "uncertain" { return "发送失败" }
+            return ["sent", "confirmed"].contains(guide.deliveryStatus) ? "已引导本轮" : nil
         }
         let startRevision: (() -> Void)?
         if let target, case .user(let item) = block, !item.queued, item.id == target.messageID,
@@ -6227,29 +6239,24 @@ private struct AgentGuideMessageCard: View {
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
 
     private var isFailed: Bool { status == "发送失败" }
-    private var isUncertain: Bool { status == "待确认" }
 
     private var accentColor: Color {
         if isFailed { return Theme.danger }
-        if isUncertain { return Theme.nexAgentWarn }
         return Theme.nexAgentAccent
     }
 
     private var statusColor: Color {
         if isFailed { return Theme.danger }
-        if isUncertain { return Theme.nexAgentWarn }
         return Theme.nexAgentMuted
     }
 
     private var borderColor: Color {
         if isFailed { return Theme.danger.opacity(0.32) }
-        if isUncertain { return Theme.nexAgentWarn.opacity(0.36) }
         return Theme.nexAgentBorderStrong
     }
 
     private var symbol: String {
         if isFailed { return "exclamationmark.triangle.fill" }
-        if isUncertain { return "exclamationmark.circle" }
         return "arrow.turn.down.right"
     }
 
@@ -8499,7 +8506,7 @@ struct AgentCompactStatus: View {
                 action("重试", retry: true).disabled(!model.supportsCompact(session))
                 action("取消")
             case "uncertain":
-                Text("压缩结果待确认")
+                Text("压缩失败")
                 action("关闭")
             default: EmptyView()
             }
@@ -9111,10 +9118,8 @@ private struct AgentComposer: View {
         let guided = Set(guides.filter { $0.key == session.key }.map(\.id))
         let liveEntries = (queueSnapshot?.entries ?? []).filter {
             !$0.isHiddenInQueue
-                && ($0.revisesMessageId == nil || $0.status != "claimed")
-                && ["pending", "claimed", "uncertain", "failed"].contains($0.status)
-                // Same as Web `isVisibleQueueEntry`: an in-flight direct send or team mail is not a queued message.
-                && ($0.status != "claimed" || $0.delivery != "send")
+                // Same as Web `isVisibleQueueEntry`: once Core takes a message it sits in the conversation.
+                && ["pending", "uncertain", "failed"].contains($0.status)
                 && !guided.contains($0.id)
         }
         var items = liveEntries.map(AgentQueuedMessage.init)
@@ -9122,12 +9127,17 @@ private struct AgentComposer: View {
             items.append(AgentQueuedMessage(editingQueue))
         }
         let localQueue = pending.filter(\.queueSubmission)
-        let matchedIDs = Set(liveEntries.compactMap(\.clientMessageId) + liveEntries.map(\.id))
+        let known = queueSnapshot?.entries ?? []
+        let matchedIDs = Set(known.compactMap(\.clientMessageId) + known.map(\.id))
         for local in localQueue {
             if matchedIDs.contains(local.id.uuidString) || (local.outboxID.map(matchedIDs.contains) == true) { continue }
             items.append(AgentQueuedMessage(local))
         }
         return items.sorted { ($0.at, $0.entry?.seq ?? Int.max) < ($1.at, $1.entry?.seq ?? Int.max) }
+    }
+    /// Core is delivering a message, so the next one queues behind it.
+    private var handingOver: Bool {
+        (queueSnapshot?.entries ?? []).contains { !$0.isHiddenInQueue && $0.status == "claimed" }
     }
     private var queuePausedNotice: Bool {
         guard let queue = queueSnapshot, queue.paused else { return false }
@@ -11055,7 +11065,7 @@ private struct AgentComposer: View {
         AgentSendStore.shared.pruneSettledDirect(for: sourceKey, in: sendState, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let hasActiveDirect = AgentPendingSend.hasActiveDirectSend(in: sendState.pending, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let queued = canDispatchQueued && !wasStopped
-            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || hasActiveDirect)
+            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || handingOver || hasActiveDirect)
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
         let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages, preserveWhitespace: preserveWS)]
@@ -11170,7 +11180,7 @@ private struct AgentComposer: View {
         AgentSendStore.shared.pruneSettledDirect(for: sourceKey, in: sendState, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let hasActiveDirect = AgentPendingSend.hasActiveDirectSend(in: sendState.pending, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let queued = canDispatchQueued && !wasStopped
-            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || hasActiveDirect)
+            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || handingOver || hasActiveDirect)
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
         let reuse = failed.canReuseIdempotency
