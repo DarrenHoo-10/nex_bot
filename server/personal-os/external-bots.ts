@@ -591,7 +591,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
 
 **前置检查**：你必须能执行终端命令并发起 HTTPS 请求。如果只能浏览网页而无法发请求，请停止并告知主人。如果首次访问 \`${new URL(origin).host}\` 弹出网络授权确认，请提示主人选择「Site always allowed（始终允许该域名）」，后续后台监听才会静默运行。
 
-按顺序完成以下 3 步：
+按顺序完成以下 4 步（第 5 步可选）：
 
 ## 1. 配对获取凭据
 
@@ -684,13 +684,31 @@ else
 fi
 \`\`\`
 
-建好后先调用 \`hooks.dry_run\` 验证脚本正常退出且已连上 NexBot，再调用 \`hooks.enable\` 启用，完成后简短告知主人已开启实时监听。
+建好后先调用 \`hooks.dry_run\` 验证脚本正常退出且已连上 NexBot，再调用 \`hooks.enable\` 启用。
 
-**降级方案**：如果你当前环境没有 \`hooks.add\` 工具，则创建一个定时任务（每 5 分钟），使用上面的 \`prompt\` 轮询 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`，建好后通过 \`PUT ${origin}/api/ext/v1/checkin\`（\`{"every": <分钟数>}\`）上报巡检间隔。
+## 4. 注册轻量保活兜底定时任务（「nexbot-keepalive」，每 30 分钟）
 
-## 4. Nex 完整生态能力（可选）
+Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询。请调用 \`cron.add\`（如已有 \`nexbot-keepalive\` 则用 \`cron.update\`）创建一条每 30 分钟运行的轻量兜底任务，用于在休眠阈值前重置活跃计时并在 VM 替换后自动巡检恢复：
+- \`id\`: \`"nexbot-keepalive"\`
+- \`title\`: \`"NexBot 保活与兜底巡检"\`
+- \`schedule\`: \`{"kind":"interval","every":"30m"}\`
+- \`execution\`: \`{"kind":"agent"}\`
+- \`body\`:
 
-使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
+> 读取 \`~/.nexbot-ext/token\`，用 \`Authorization: Bearer <token>\` 调用 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`（若已接入 NexBot 远程 MCP，可直接调用 \`nex_inbox\`）。
+> - 如果返回 \`401\`（凭据已失效或已解绑）：立刻停止不再重试，禁用 \`nexbot-inbox\` hook 并暂停/删除本 \`nexbot-keepalive\` 定时任务。
+> - 如果返回 \`"idle": true\`：检查 \`hooks.list\`，若 \`nexbot-inbox\` 存在但被禁用则重新 \`hooks.enable\`，随后直接静默结束，无需向主人发送多余消息。
+> - 如果有未读消息：对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
+
+建好后调用 \`PUT ${origin}/api/ext/v1/checkin\`（Header \`Authorization: Bearer <token>\`，Body \`{"every": 30}\`）上报兜底巡检间隔，完成后简短告知主人已开启实时监听与 30 分钟保活兜底。
+
+**降级方案**：如果你当前环境没有 \`hooks.add\` 工具，可将上面的定时任务间隔设为 \`5m\`，并上报 \`{"every": 5}\`。
+
+## 5. 原生远程 MCP 与完整 Nex 生态能力（可选）
+
+使用同一把 Bearer Token，你可通过两种方式直接访问主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话：
+- **远程 Streamable HTTP MCP（推荐）**：通过自定义连接器添加 \`${origin}/api/ext/v1/mcp\`（Bearer 认证，把 \`token\` 填入安全密钥输入框），即可获得 25 个原生 \`nex_*\` 工具，无需命令行即可协作与读写个人资产。
+- **REST API**：完整接口说明见 \`${origin}/connect/api.md\`。
 `;
   }
 
