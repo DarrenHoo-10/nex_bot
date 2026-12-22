@@ -86,7 +86,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   } else if (action === "agent.delegate") {
     text(args.message, 16_000);
     if (args.topic !== undefined) text(args.topic, 200);
-    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", text(args.botId, 100), store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
+    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", text(args.botId, 100), store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
   } else if (action === 'agent.feishuDelivery') {
     if(!['list','upsert'].includes(String(args.operation))) throw new Error('投递操作无效');
     if(args.operation==='upsert') {text(args.appId,200);text(args.chatId,200);text(args.instanceId,200);}
@@ -297,12 +297,38 @@ function validateSecretReferences(store: CoreStore, action: string, args: Record
 }
 export function directory(store: CoreStore) {
   const grantVersions = store.all("SELECT g.device_id,g.policy_version,g.status,g.scope_json,d.status device_status FROM device_local_grants g JOIN devices d ON d.id=g.device_id ORDER BY g.device_id");
-  const bots = store.all("SELECT b.id,b.name,b.instructions,b.version,p.version policy_version,p.policy_json,x.expertise_json FROM bots b JOIN bot_policies p ON p.bot_id=b.id JOIN bot_public_profiles x ON x.bot_id=b.id WHERE b.status='active' AND b.id NOT IN (SELECT bot_id FROM external_bots) AND b.workspace_id=? AND b.owner_user_id=? ORDER BY b.created_at,b.id", store.workspace, store.owner);
+  const bots = store.all(
+    `SELECT b.id,b.name,COALESCE(NULLIF(e.intro,''),b.instructions) instructions,b.version,p.version policy_version,p.policy_json,x.expertise_json,e.platform external_platform
+     FROM bots b
+     JOIN bot_policies p ON p.bot_id=b.id
+     JOIN bot_public_profiles x ON x.bot_id=b.id
+     LEFT JOIN external_bots e ON e.bot_id=b.id
+     WHERE b.status='active' AND b.workspace_id=? AND b.owner_user_id=?
+     ORDER BY b.created_at,b.id`,
+    store.workspace,
+    store.owner,
+  );
   // What each assistant looks after (section 7): the names of the top-level user topics it is steward of, nothing below them.
   const access = new TopicAccess(store), duties = new Map(bots.map((bot) => [String(bot.id), access.responsibilities(String(bot.id))]));
   const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties] }));
-  return bots.map((bot) => ({ id: bot.id, bot_id: bot.id, name: bot.name, instructions: bot.instructions, description: bot.instructions, version: bot.version,
-    expertise: JSON.parse(String(bot.expertise_json)), capabilities: policyTools(bot),
-    ...(duties.get(String(bot.id))?.length ? { responsibilities: duties.get(String(bot.id)) } : {}),
-    availability: store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot.id) ? "busy" : "ready", profile_version: bot.version, capability_version: bot.policy_version, directory_version: revision }));
+  return bots.map((bot) => {
+    const externalPlatform = bot.external_platform ? String(bot.external_platform) : null;
+    const isExternal = Boolean(externalPlatform);
+    return {
+      id: bot.id,
+      bot_id: bot.id,
+      name: bot.name,
+      instructions: bot.instructions,
+      description: bot.instructions,
+      version: bot.version,
+      expertise: JSON.parse(String(bot.expertise_json)),
+      capabilities: isExternal ? ["external_chat", "group", "memory", "kb", "todo", "cli"] : policyTools(bot),
+      ...(isExternal ? { external: true, platform: externalPlatform, reply_mode: externalPlatform === "dot" ? "scheduled" : "realtime" } : {}),
+      ...(duties.get(String(bot.id))?.length ? { responsibilities: duties.get(String(bot.id)) } : {}),
+      availability: isExternal ? "ready" : (store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot.id) ? "busy" : "ready"),
+      profile_version: bot.version,
+      capability_version: bot.policy_version,
+      directory_version: revision,
+    };
+  });
 }

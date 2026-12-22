@@ -313,6 +313,14 @@ export class TaskRuntime {
   allowPrivateWebFetch = false;
   /** Identifies tasks originating from external channels (e.g. Feishu) where secret cards are blocked. */
   externalChannel?: (taskId: string) => "feishu" | "wecom" | undefined;
+  /** Delivers an `agent.delegate` call to an external bot (Grok Bot / Muse / Dot) asynchronously. */
+  delegateExternal?: (request: {
+    callId: string;
+    senderBotId: string;
+    targetBotId: string;
+    message: string;
+    signal?: AbortSignal;
+  }) => Promise<Record<string, unknown>>;
   isExternalTask(taskId: string) { return !!this.externalChannel?.(taskId); }
   private readonly starting = new Set<string>();
   private readonly modelJobs = new Set<Promise<unknown>>();
@@ -2037,6 +2045,34 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       let ancestor = parent;
       while (ancestor) { ancestry.add(String(ancestor.sender_bot_id)); ancestor = this.store.get("SELECT * FROM a2a_messages WHERE child_task_id=?", ancestor.parent_task_id); }
       if (depth > 3 || ancestry.has(target)) { this.resolveCall(call, { error: "委派深度超限或形成循环" }, true, worker); return; }
+      if (this.store.isExternalBot(target)) {
+        if (!this.delegateExternal) { this.resolveCall(call, { error: "外部助手通信未启用" }, true, worker); return; }
+        this.store.transaction(() => {
+          this.store.run("UPDATE tool_calls SET status='executing',version=version+1 WHERE id=? AND status IN ('ready','executing')", call.id);
+          this.store.run("UPDATE approvals SET status='consumed',consumed_at=? WHERE tool_call_id=? AND status='approved'", now(), call.id);
+        });
+        worker.waitingCalls.add(String(call.id));
+        this.syncWait(worker);
+        try {
+          const result = await this.delegateExternal({
+            callId: String(call.id),
+            senderBotId: String(call.bot_id),
+            targetBotId: target,
+            message,
+            signal: worker.controller.signal,
+          });
+          worker.waitingCalls.delete(String(call.id));
+          this.syncWait(worker);
+          if (worker.finished || worker.child.killed) return;
+          this.resolveCall(call, result, false, worker);
+        } catch (error) {
+          worker.waitingCalls.delete(String(call.id));
+          this.syncWait(worker);
+          if (worker.finished || worker.child.killed) return;
+          this.resolveCall(call, { error: error instanceof Error ? error.message : "发送到外部助手失败" }, true, worker);
+        }
+        return;
+      }
       this.store.transaction(() => {
         const conversation = this.store.createConversation(target, `来自 ${this.store.get("SELECT name FROM bots WHERE id=?", call.bot_id)!.name} 的委派`);
         this.inheritTopic(String(call.task_id),conversation);

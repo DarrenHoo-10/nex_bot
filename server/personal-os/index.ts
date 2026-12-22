@@ -95,6 +95,7 @@ import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vaul
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
 import { ExternalBotModule } from "./external-bots.ts";
+import { ExternalBotEcosystem } from "./external-bot-ecosystem.ts";
 import { isExternalBotPlatform } from "../../shared/external-bots.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import { GroupChats } from "./groups.ts";
@@ -394,8 +395,10 @@ export async function createPersonalApp(options: AppOptions) {
   const cliInputGuard = new CliInputGuard(inputGuard);
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
   const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
+  const externalEcosystem = new ExternalBotEcosystem(store, externalBots, agents, gateway, runtime.memory, todos, cliHub, changed);
   externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
+  runtime.delegateExternal = (req) => externalBots.delegateFromAssistant(req);
   lifecycle.onExternalDeleted = (botId, deviceId) => {
     externalBots.notifySignal(botId);
     if (deviceId) externalBots.forgetDevice(deviceId);
@@ -1058,9 +1061,15 @@ export async function createPersonalApp(options: AppOptions) {
     }
     const connectGuide = /^\/connect\/([a-z0-9-]+)\.md$/.exec(url.pathname);
     if (connectGuide && (request.method === "GET" || request.method === "HEAD")) {
-      const platform = connectGuide[1];
-      if (!isExternalBotPlatform(platform)) { json(response, 404, { error: "Not found" }); return; }
-      const doc = externalBots.guideMarkdown(platform, options.publicOrigin ?? requestOrigin);
+      const target = connectGuide[1];
+      if (target === "api") {
+        const doc = externalEcosystem.apiGuideMarkdown(options.publicOrigin ?? requestOrigin);
+        response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" });
+        response.end(request.method === "HEAD" ? undefined : doc);
+        return;
+      }
+      if (!isExternalBotPlatform(target)) { json(response, 404, { error: "Not found" }); return; }
+      const doc = externalBots.guideMarkdown(target, options.publicOrigin ?? requestOrigin);
       response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" });
       response.end(request.method === "HEAD" ? undefined : doc);
       return;
@@ -1101,29 +1110,149 @@ export async function createPersonalApp(options: AppOptions) {
       }
       const extToken = /^Bearer (nbext_[A-Za-z0-9_-]+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
       if (!extToken || !externalBots.ownsToken(extToken)) throw new IdentityError(401, "无效的外部 Bot 令牌");
-      const input = mutating && url.pathname !== "/api/ext/v1/wake/signing-secret" ? await body(request) : {};
+      const skipBody = url.pathname === "/api/ext/v1/wake/signing-secret" || url.pathname.endsWith("/interrupt");
+      const input = mutating && !skipBody ? await body(request) : {};
       const ext = externalBots.authenticateToken(extToken);
-      if (url.pathname === "/api/ext/v1/me" && request.method === "GET") { json(response, 200, externalBots.me(ext)); return; }
-      if (url.pathname === "/api/ext/v1/me" && request.method === "PATCH") { json(response, 200, externalBots.updateMe(ext, input)); return; }
-      if (url.pathname === "/api/ext/v1/wake/signing-secret" && request.method === "POST") { json(response, 200, externalBots.rotateSigningSecret(ext)); return; }
-      if (url.pathname === "/api/ext/v1/wake" && request.method === "PUT") { json(response, 200, await externalBots.setWake(ext, input)); return; }
-      if (url.pathname === "/api/ext/v1/device/link" && request.method === "POST") { json(response, 200, externalBots.linkDevice(ext, input)); return; }
-      if (url.pathname === "/api/ext/v1/checkin" && request.method === "PUT") { json(response, 200, externalBots.setCheckin(ext, input)); return; }
-      if (url.pathname === "/api/ext/v1/inbox" && request.method === "GET") { json(response, 200, externalBots.inbox(ext)); return; }
-      const chatMatch = /^\/api\/ext\/v1\/chats\/([^/]+)\/messages$/.exec(url.pathname);
-      if (chatMatch) {
-        const chatId = decodeURIComponent(chatMatch[1]!);
-        if (request.method === "GET") {
-          const limit = Number(url.searchParams.get("limit") ?? 30);
-          json(response, 200, externalBots.readMessages(ext, chatId, Number.isFinite(limit) ? limit : 30));
+      const ac = new AbortController();
+      const abort = () => ac.abort();
+      const seg = (raw: string) => {
+        try { return decodeURIComponent(raw); }
+        catch { throw new IdentityError(400, "路径参数无效"); }
+      };
+      request.once("close", abort);
+      try {
+        if (url.pathname === "/api/ext/v1/me" && request.method === "GET") { json(response, 200, externalBots.me(ext)); return; }
+        if (url.pathname === "/api/ext/v1/me" && request.method === "PATCH") { json(response, 200, externalBots.updateMe(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/wake/signing-secret" && request.method === "POST") { json(response, 200, externalBots.rotateSigningSecret(ext)); return; }
+        if (url.pathname === "/api/ext/v1/wake" && request.method === "PUT") { json(response, 200, await externalBots.setWake(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/device/link" && request.method === "POST") { json(response, 200, externalBots.linkDevice(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/checkin" && request.method === "PUT") { json(response, 200, externalBots.setCheckin(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/inbox" && request.method === "GET") { json(response, 200, externalBots.inbox(ext)); return; }
+        const chatMatch = /^\/api\/ext\/v1\/chats\/([^/]+)\/messages$/.exec(url.pathname);
+        if (chatMatch) {
+          const chatId = seg(chatMatch[1]!);
+          if (request.method === "GET") {
+            const limit = Number(url.searchParams.get("limit") ?? 30);
+            json(response, 200, externalBots.readMessages(ext, chatId, Number.isFinite(limit) ? limit : 30));
+            return;
+          }
+          if (request.method === "POST") {
+            json(response, 200, externalBots.sendMessage(ext, chatId, input));
+            return;
+          }
+        }
+        // Full Nex ecosystem endpoints (bots, groups, unified memory, wiki KB, todos, devices, NexAgent CLI, MCP)
+        if (url.pathname === "/api/ext/v1/mcp" && request.method === "POST") {
+          const reply = await externalEcosystem.handleMcp(ext, input, ac.signal);
+          if (response.writableEnded) return;
+          if (reply === null) { response.writeHead(202); response.end(); return; }
+          json(response, 200, reply);
           return;
         }
-        if (request.method === "POST") {
-          json(response, 200, externalBots.sendMessage(ext, chatId, input));
+        if (url.pathname === "/api/ext/v1/bots" && request.method === "GET") { json(response, 200, externalEcosystem.listBots(ext)); return; }
+        const botMsgMatch = /^\/api\/ext\/v1\/bots\/([^/]+)\/message$/.exec(url.pathname);
+        if (botMsgMatch && request.method === "POST") {
+          const result = await externalEcosystem.sendBotMessage(ext, seg(botMsgMatch[1]!), input, ac.signal);
+          if (!response.writableEnded) json(response, 200, result);
           return;
         }
+        const taskMatch = /^\/api\/ext\/v1\/tasks\/([^/]+)$/.exec(url.pathname);
+        if (taskMatch && request.method === "GET") { json(response, 200, externalEcosystem.getTask(seg(taskMatch[1]!))); return; }
+        if (url.pathname === "/api/ext/v1/groups" && request.method === "GET") { json(response, 200, externalEcosystem.listGroups(ext)); return; }
+        if (url.pathname === "/api/ext/v1/memory/recall" && request.method === "GET") {
+          const q = url.searchParams.get("q") ?? "";
+          const result = await externalEcosystem.recallMemory(q, {
+            project: url.searchParams.get("project") ?? undefined,
+            includeKb: url.searchParams.get("includeKb") === "1" || url.searchParams.get("includeKb") === "true",
+            limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            signal: ac.signal,
+          });
+          if (!response.writableEnded) json(response, 200, result);
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/memory") {
+          if (request.method === "GET") {
+            json(response, 200, externalEcosystem.listMemory({
+              scope: url.searchParams.get("scope") ?? undefined,
+              project: url.searchParams.get("project") ?? undefined,
+              kind: url.searchParams.get("kind") ?? undefined,
+              limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            }));
+            return;
+          }
+          if (request.method === "POST") { json(response, 200, await externalEcosystem.createMemory(ext, input)); return; }
+        }
+        const memMatch = /^\/api\/ext\/v1\/memory\/([^/]+)$/.exec(url.pathname);
+        if (memMatch) {
+          const memId = seg(memMatch[1]!);
+          if (request.method === "GET") { json(response, 200, externalEcosystem.getMemory(memId)); return; }
+          if (request.method === "PATCH") { json(response, 200, await externalEcosystem.updateMemory(ext, memId, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/kb/books") {
+          if (request.method === "GET") { json(response, 200, externalEcosystem.listKbBooks(url.searchParams.get("q") ?? undefined)); return; }
+          if (request.method === "POST") { json(response, 200, await externalEcosystem.createKbBook(ext, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/kb/search" && request.method === "GET") {
+          const result = await externalEcosystem.searchKb(url.searchParams.get("q") ?? "", {
+            book: url.searchParams.get("book") ?? undefined,
+            limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            signal: ac.signal,
+          });
+          if (!response.writableEnded) json(response, 200, result);
+          return;
+        }
+        const kbTocMatch = /^\/api\/ext\/v1\/kb\/books\/([^/]+)\/toc$/.exec(url.pathname);
+        if (kbTocMatch && request.method === "GET") { json(response, 200, externalEcosystem.getKbToc(seg(kbTocMatch[1]!))); return; }
+        const kbPagesMatch = /^\/api\/ext\/v1\/kb\/books\/([^/]+)\/pages$/.exec(url.pathname);
+        if (kbPagesMatch && request.method === "POST") {
+          json(response, 200, await externalEcosystem.createKbPage(ext, seg(kbPagesMatch[1]!), input));
+          return;
+        }
+        const kbPageMatch = /^\/api\/ext\/v1\/kb\/books\/([^/]+)\/pages\/([^/]+)$/.exec(url.pathname);
+        if (kbPageMatch) {
+          const bookRef = seg(kbPageMatch[1]!);
+          const pageRef = seg(kbPageMatch[2]!);
+          if (request.method === "GET") { json(response, 200, externalEcosystem.readKbPage(bookRef, pageRef)); return; }
+          if (request.method === "PATCH") { json(response, 200, await externalEcosystem.updateKbPage(ext, bookRef, pageRef, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/todos") {
+          if (request.method === "GET") { json(response, 200, externalEcosystem.listTodos(url.searchParams.get("status") ?? undefined)); return; }
+          if (request.method === "POST") { json(response, 200, externalEcosystem.createTodo(ext, input)); return; }
+        }
+        const todoMatch = /^\/api\/ext\/v1\/todos\/([^/]+)$/.exec(url.pathname);
+        if (todoMatch) {
+          const todoId = seg(todoMatch[1]!);
+          if (request.method === "GET") { json(response, 200, externalEcosystem.getTodo(todoId)); return; }
+          if (request.method === "PATCH") { json(response, 200, externalEcosystem.updateTodo(ext, todoId, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/devices" && request.method === "GET") { json(response, 200, externalEcosystem.listDevices()); return; }
+        if (url.pathname === "/api/ext/v1/cli/sessions" && request.method === "GET") {
+          json(response, 200, externalEcosystem.listCliSessions(url.searchParams.get("deviceId") ?? undefined));
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/cli/sessions/start" && request.method === "POST") {
+          json(response, 200, await externalEcosystem.startCliSession(ext, input));
+          return;
+        }
+        const cliSendMatch = /^\/api\/ext\/v1\/cli\/sessions\/([^/]+)\/send$/.exec(url.pathname);
+        if (cliSendMatch && request.method === "POST") {
+          json(response, 200, await externalEcosystem.sendCliSession(ext, seg(cliSendMatch[1]!), input));
+          return;
+        }
+        const cliIntMatch = /^\/api\/ext\/v1\/cli\/sessions\/([^/]+)\/interrupt$/.exec(url.pathname);
+        if (cliIntMatch && request.method === "POST") {
+          json(response, 200, await externalEcosystem.interruptCliSession(ext, seg(cliIntMatch[1]!)));
+          return;
+        }
+        const cliReadMatch = /^\/api\/ext\/v1\/cli\/sessions\/([^/]+)$/.exec(url.pathname);
+        if (cliReadMatch && request.method === "GET") {
+          json(response, 200, await externalEcosystem.readCliSession(ext, seg(cliReadMatch[1]!), url.searchParams.get("before") ?? undefined));
+          return;
+        }
+        json(response, 404, { error: "Not found" });
+      } finally {
+        request.off("close", abort);
       }
-      json(response, 404, { error: "Not found" });
       return;
     }
     if (url.pathname === "/api/devices/claim" && request.method === "POST") {
