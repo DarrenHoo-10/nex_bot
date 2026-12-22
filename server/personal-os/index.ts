@@ -2122,7 +2122,7 @@ export async function createPersonalApp(options: AppOptions) {
         const deviceId = optionalText(data.deviceId, 100);
         const botId = optionalText(data.botId, 100);
         if (deviceId) {
-          const waitOnlineMs = typeof data.waitOnlineMs === "number" && Number.isFinite(data.waitOnlineMs) ? Math.min(30_000, Math.max(0, data.waitOnlineMs)) : 0;
+          const waitOnlineMs = typeof data.waitOnlineMs === "number" && Number.isFinite(data.waitOnlineMs) ? Math.min(60_000, Math.max(0, data.waitOnlineMs)) : 0;
           json(response, 200, await externalBots.wakeDevice(deviceId, { waitOnlineMs, force: true }));
           return;
         }

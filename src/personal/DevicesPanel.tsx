@@ -445,13 +445,14 @@ export function Devices({
     setPendingId(device.id);
     setError("");
     try {
-      const res = await api<{ ok?: boolean; detail?: string }>("external-bots/wake", {
+      const res = await api<{ ok?: boolean; detail?: string; online?: boolean }>("external-bots/wake", {
         deviceId: device.deviceId,
-        waitOnlineMs: 20_000,
+        waitOnlineMs: 45_000,
       });
       await fetchDevices();
-      if (res && res.ok === false) setError(res.detail || "唤醒失败");
+      if (res && res.ok === false && !res.online) setError(res.detail || "唤醒失败");
     } catch (e) {
+      await fetchDevices().catch(() => {});
       setError(userErrorText(e, "唤醒失败"));
     } finally {
       setPendingId(undefined);
