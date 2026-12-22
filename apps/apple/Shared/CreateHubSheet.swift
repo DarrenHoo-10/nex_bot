@@ -22,7 +22,7 @@ struct CreateHubSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var mode: CreateHubMode
-    @State private var showExternal = false
+    @State private var externalLaunch: ExternalBotLaunchTarget?
     @State private var connectedBotID: String?
     // Bot draft
     @State private var appearance: AgentAppearance = .plush(.blue)
@@ -111,18 +111,40 @@ struct CreateHubSheet: View {
                 switch mode {
                 case .menu:
                     entryBody
-                    Button { showExternal = true } label: {
-                        HStack(spacing: 8) {
-                            AgentAvatar(appearance: .external("grok"), size: 24)
-                            AgentAvatar(appearance: .external("muse"), size: 24)
-                            Text("外部 Bot").font(Theme.font(14, weight: .medium))
-                            Spacer()
-                            Text("Grok Bot · Muse").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                    HStack(spacing: 12) {
+                        Button {
+                            externalLaunch = ExternalBotLaunchTarget(platform: nil)
+                        } label: {
+                            Text("外部 Bot")
+                                .font(Theme.font(14.5, weight: .semibold))
+                                .foregroundStyle(Theme.foreground)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
-                        .padding(12)
-                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 14))
+                        .buttonStyle(.plain)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                externalLaunch = ExternalBotLaunchTarget(platform: "grok")
+                            } label: {
+                                AgentAvatar(appearance: .external("grok"), size: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("接入 Grok Bot")
+
+                            Button {
+                                externalLaunch = ExternalBotLaunchTarget(platform: "muse")
+                            } label: {
+                                AgentAvatar(appearance: .external("muse"), size: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("接入 Muse")
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
                     .padding(.horizontal, 18)
                     .padding(.bottom, 16)
                 case .bot:
@@ -138,12 +160,12 @@ struct CreateHubSheet: View {
                 }
             }
         }
-        .sheet(isPresented: $showExternal, onDismiss: {
+        .sheet(item: $externalLaunch, onDismiss: {
             guard let id = connectedBotID else { return }
             onBotCreated(id)
             dismiss()
-        }) {
-            ExternalBotSheet(workspace: workspace) { connectedBotID = $0 }
+        }) { target in
+            ExternalBotSheet(workspace: workspace, initialPlatform: target.platform) { connectedBotID = $0 }
         }
         .environment(workspace)
         .interactiveDismissDisabled(busy)
@@ -840,4 +862,9 @@ struct GroupMemberRosterRow: View {
                 .strokeBorder(selected ? Theme.brand.opacity(0.42) : Theme.border, lineWidth: 1)
         )
     }
+}
+
+private struct ExternalBotLaunchTarget: Identifiable {
+    let id = UUID()
+    let platform: String?
 }

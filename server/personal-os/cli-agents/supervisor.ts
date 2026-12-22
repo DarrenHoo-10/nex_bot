@@ -2,7 +2,7 @@
 // turn on a device and, only where the user turned it on for that workspace,
 // sends one fixed message, "继续", to the session. Three cases are handled:
 //   retry        a transient error (overload, rate limit, network): backoff
-//                15 s doubling, at most 5 in a row, rate limits wait 4x as
+//                15 s doubling, at most 3 in a row, rate limits wait 4x as
 //                long, never longer than 30 minutes. On by default.
 //   usage_limit  the error names a reset time: continue shortly after it. Off.
 //   wakeup       the assistant's last text explicitly says it is waiting for a
@@ -58,7 +58,7 @@ export const DEFAULT_SUPERVISION: Readonly<SupervisionSettings> = { transientRet
 export const SUPERVISION_KEYS = ["transientRetry", "usageLimit", "wakeup", "triage", "decide", "wake"] as const;
 
 export const RETRY_BASE_MS = 15_000;
-export const RETRY_MAX = 5;
+export const RETRY_MAX = 3;
 export const RATE_LIMIT_FACTOR = 4;
 export const RETRY_CAP_MS = 30 * 60_000;
 /** After a usage-limit reset, wait this long before continuing. */
@@ -124,9 +124,9 @@ export const BOUNDARY_RE =
   /push|deploy|部署|发布|上线|merge|合并|发消息|回复|评论|发送|删除|购买|付费|续费|充值|生产|production|publish|release|delete|purchase|payment|\bprod\b/i;
 
 const NON_TRANSIENT_RE =
-  /unauthori[sz]ed|\b40[123]\b|invalid[\s_-]?api[\s_-]?key|authentication|credit balance|billing|insufficient|prompt is too long|context (?:length|window)|content policy|permission denied|余额|欠费|鉴权|认证|无效|上下文/i;
+  /unauthori[sz]ed|\b40[01234]\b|invalid[\s_-]?api[\s_-]?key|invalid[\s_-]?request(?:_error)?|bad request|model[\s_-]?not[\s_-]?found|authentication|credit balance|billing|insufficient|prompt is too long|context (?:length|window)|content policy|permission denied|余额|欠费|鉴权|认证|无效|上下文/i;
 const TRANSIENT_RE =
-  /overloaded|rate[\s_-]?limit|too many requests|\b429\b|\b5\d\d\b|timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|network|socket|connection (?:error|reset|closed|lost)|temporar|unavailable|service error|api error|internal server error|server error|限流|频率|超时|网络|连接|暂时|繁忙|过载/i;
+  /overloaded|rate[\s_-]?limit|too many requests|\b429\b|\b5\d\d\b|timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|EAI_AGAIN|network|socket|fetch failed|premature close|stream disconnected|\bterminated\b|connection (?:error|reset|closed|lost)|temporar|unavailable|bad gateway|gateway timeout|service error|internal server error|server error|限流|频率|超时|网络|连接|暂时|繁忙|过载/i;
 const RATE_LIMIT_RE = /rate[\s_-]?limit|too many requests|\b429\b|限流|频率/i;
 const USAGE_LIMIT_RE =
   /usage limit|limit reached|(?:reached|hit) your .{0,30}limit|quota|(?:5|five)[\s-]hour limit|weekly limit|额度|用量|使用上限|次数上限/i;
@@ -554,8 +554,17 @@ export class CliAgentSupervisor {
   private nextAttempt(key: string): number {
     // only an unbroken run counts: the latest row must itself be a sent continue, and not one of triage's wakeups
     const latest = this.store.get("SELECT attempt,status,reason FROM cli_agent_supervision_actions WHERE session_key=? ORDER BY created_at DESC,rowid DESC LIMIT 1", key);
-    if (!latest || latest.status !== "sent" || this.isTriageRow(latest)) return 1;
-    return Number(latest.attempt) + 1;
+    if (!latest || this.isTriageRow(latest)) return 1;
+    if (latest.status === "sent") return Number(latest.attempt) + 1;
+    if (latest.status === "skipped" && latest.reason === "max_attempts") {
+      // Keep the circuit open until a turn ends cleanly (which turns the preceding sent rows into recovered).
+      const prior = this.store.get(
+        "SELECT status,reason FROM cli_agent_supervision_actions WHERE session_key=? AND NOT (status='skipped' AND reason='max_attempts') ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        key,
+      );
+      if (prior && prior.status === "sent" && !this.isTriageRow(prior)) return RETRY_MAX + 1;
+    }
+    return 1;
   }
 
   private record(event: CliTurnEvent, kind: ActionKind, attempt: number, dueAt: number, status: ActionStatus, reason?: string): string | null {

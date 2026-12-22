@@ -3925,15 +3925,19 @@ export function summarizeUserMessage(text: string): string {
  * Null for any other notice. The provider's raw wording is never shown. */
 export function modelFailureReason(text: string): string | null {
   const raw = text.trim();
-  if (!/^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b/i.test(raw)) return null;
+  if (!raw) return null;
+  const apiPrefixed = /^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b/i.test(raw);
+  const bareTransportOrServer = !raw.startsWith("{") && /\b(?:connection (?:error|reset|closed|lost|refused|timed out)|fetch failed|premature close|stream disconnected|socket hang up|terminated|internal server error|bad gateway|service unavailable|gateway timeout|too many requests|rate[\s_-]?limit(?:ed| exceeded)?|request timed out|timed out|overloaded|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b/i.test(raw);
+  if (!apiPrefixed && !bareTransportOrServer) return null;
   const status = Number(/\((\d{3})\)|HTTP (\d{3})|\b(\d{3})\b/.exec(raw)?.slice(1).find(Boolean) ?? 0);
   if (/credit|quota|usage limit|billing|balance|insufficient|余额|额度/i.test(raw)) return "模型服务的额度已用完";
   if (status === 429 || /rate.?limit|too many requests/i.test(raw)) return "模型服务请求太频繁，被限流了";
   if (status === 401 || status === 403 || /authentication|api key|unauthori[sz]ed|forbidden|permission/i.test(raw)) return "模型服务的密钥无效或没有权限";
   if (/context|too long|maximum.*tokens|prompt is too long/i.test(raw)) return "对话内容超出了模型的上下文长度";
   if (status === 404 || /model.*not.*(found|exist|available)/i.test(raw)) return "找不到这个模型，请换一个模型";
-  if (status === 529 || status >= 500 || /overloaded|unavailable|internal server/i.test(raw)) return "模型服务暂时不可用";
-  if (/timeout|timed out|ECONN|ENOTFOUND|network|fetch failed|socket/i.test(raw)) return "连接不上模型服务";
+  if (status === 408 || status === 504 || /gateway timeout|request timed out|timed out|ETIMEDOUT/i.test(raw)) return "模型服务响应超时";
+  if (status === 529 || status >= 500 || /overloaded|unavailable|internal server|bad gateway/i.test(raw)) return "模型服务暂时不可用";
+  if (/timeout|ECONN|ENOTFOUND|EAI_AGAIN|EPIPE|network|fetch failed|socket|connection (?:error|reset|closed|lost|refused)|premature close|stream disconnected|\bterminated\b/i.test(raw)) return "连接不上模型服务";
   return "模型服务返回了错误";
 }
 
