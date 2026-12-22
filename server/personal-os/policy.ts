@@ -29,6 +29,7 @@ import { validatePlanProposal, validatePlanUpdate } from "./task-plans.ts";
 import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
 import { matchApprovalRule } from "./approval-rules.ts";
 import { avatarRequest } from "./user-avatar.ts";
+import { shareNeedsConfirmation } from "./memory-shares.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
@@ -174,8 +175,10 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   dangerousEffect(args, connectorTool);
 
   const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
+  // Opening a document to a group chat is the user's own decision, asked once: not again while it is open.
+  const opening = shareNeedsConfirmation(store, args);
   // A proposed plan is the user's go-ahead, so it waits for them whatever the mode.
-  let approvalRequired = action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete" || action === "user.avatar") && approvalMode === "standard");
+  let approvalRequired = opening || action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete" || action === "user.avatar") && approvalMode === "standard");
   let secretOriginMismatch = false;
   const secretMismatchScenes: string[] = [];
   const secretRefs = validateSecretReferences(store, action, args);

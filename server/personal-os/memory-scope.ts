@@ -6,7 +6,8 @@ import type { CoreStore, Row } from './store.ts';
 //   public item  what a public task may see: a memory every source of which was said in a public conversation (a topic
 //                rests on all the sources of its evidence), an archive of a public conversation, a document an assistant
 //                wrote while working for a public conversation. What came from the owner's private chats never reaches a
-//                group, whoever asks and however (recall, memory.search, an exact reference, the core memory).
+//                group, whoever asks and however (recall, memory.search, an exact reference, the core memory), except a
+//                document the owner opened to that one group (memory-shares.ts).
 //   restricted   facts about health, financial accounts, identity documents and credentials, or family: their topics are read
 //                only by the assistants the user named (memory.topic grants); every other user topic is read by all of them.
 
@@ -21,29 +22,64 @@ export const RESTRICTED_CATEGORIES: ReadonlySet<string> = new Set(['health', 'fi
  */
 const RESTRICTED_WORDS = /过敏|病史|诊断|确诊|用药|药物|处方|体检|血压|血糖|怀孕|抑郁|焦虑症|手术|住院|身份证|护照|驾驶证|社保号|证件号|密码|口令|验证码|私钥|助记词|银行卡|卡号|信用卡|账户余额|存款|贷款|工资|薪资|年薪|月薪/;
 
+/** The words that make a text restricted, each once: the owner is shown them before opening a document to a group. */
+export function restrictedWords(text: string): string[] {
+  return [...new Set(text.match(new RegExp(RESTRICTED_WORDS, 'g')) ?? [])];
+}
+
 export function sensitivityOf(category: unknown, text: string): Sensitivity {
   return (typeof category === 'string' && RESTRICTED_CATEGORIES.has(category)) || RESTRICTED_WORDS.test(text) ? 'restricted' : 'normal';
 }
 
-/** The audience of a conversation: its own topic's, or that of the topic it was started from (agent_topic_children). */
-export function conversationAudience(store: CoreStore, conversationId: unknown): Audience {
-  if (typeof conversationId !== 'string' || !conversationId) return 'private';
-  const own = store.get('SELECT audience FROM agent_topics WHERE conversation_id=?', conversationId)?.audience;
-  if (own !== undefined) return own === 'public' ? 'public' : 'private';
+/** A conversation's topic: its own, or the one it was started from (agent_topic_children). */
+function conversationTopic(store: CoreStore, conversationId: unknown): Row | undefined {
+  if (typeof conversationId !== 'string' || !conversationId) return;
+  const topic = (conversation: string) => store.get('SELECT audience,source_context FROM agent_topics WHERE conversation_id=?', conversation);
+  const own = topic(conversationId);
+  if (own) return own;
   const root = store.get('SELECT root_conversation_id FROM agent_topic_children WHERE conversation_id=?', conversationId)?.root_conversation_id;
-  return root ? (store.get('SELECT audience FROM agent_topics WHERE conversation_id=?', String(root))?.audience === 'public' ? 'public' : 'private') : 'private';
+  return root ? topic(String(root)) : undefined;
 }
 
-/** The audience of a task: public when its conversation is, or when the task that asked it (a2a) is. */
-export function taskAudience(store: CoreStore, taskId: unknown): Audience {
+/** The audience of a conversation: its own topic's, or that of the topic it was started from. */
+export function conversationAudience(store: CoreStore, conversationId: unknown): Audience {
+  return conversationTopic(store, conversationId)?.audience === 'public' ? 'public' : 'private';
+}
+
+/** The public topic a task works for: its conversation's, or that of the task that asked it (a2a). */
+function publicTopic(store: CoreStore, taskId: unknown): Row | undefined {
   let current = typeof taskId === 'string' && taskId ? store.get('SELECT id,conversation_id FROM tasks WHERE id=?', taskId) : undefined;
   for (let depth = 0; current && depth < 4; depth++) {
-    if (conversationAudience(store, current.conversation_id) === 'public') return 'public';
+    const topic = conversationTopic(store, current.conversation_id);
+    if (topic?.audience === 'public') return topic;
     const parent = store.get('SELECT parent_task_id FROM a2a_messages WHERE child_task_id=?', String(current.id))?.parent_task_id;
     if (!parent) break;
     current = store.get('SELECT id,conversation_id FROM tasks WHERE id=?', String(parent));
   }
-  return 'private';
+}
+
+/** The audience of a task: public when its conversation is, or when the task that asked it (a2a) is. */
+export function taskAudience(store: CoreStore, taskId: unknown): Audience {
+  return publicTopic(store, taskId) ? 'public' : 'private';
+}
+
+/** A group chat of an outside platform, by the platform's own ids. */
+export interface ChatGroup { channel: string; appId: string; chatId: string }
+
+/** The group chat a public task works for; undefined for any other public topic. */
+export function taskGroup(store: CoreStore, taskId: unknown): ChatGroup | undefined {
+  const topic = publicTopic(store, taskId);
+  if (!topic) return;
+  try {
+    const { channel, appId, chatId, chatType } = JSON.parse(String(topic.source_context)) as Record<string, unknown>;
+    if (typeof channel === 'string' && typeof appId === 'string' && typeof chatId === 'string' && appId && chatId && chatType !== 'p2p') return { channel, appId, chatId };
+  } catch { /* no usable source: not a group */ }
+}
+
+/** Whether the owner opened a document to a group. Read live, so a grant and its removal count from the next request. */
+export function documentShared(store: CoreStore, documentId: string, group: ChatGroup): boolean {
+  return !!store.get(`SELECT 1 AS ok FROM memory_document_shares s JOIN memory_documents d ON d.id=s.document_id
+    WHERE s.document_id=? AND s.channel=? AND s.app_id=? AND s.chat_id=? AND d.status='active'`, documentId, group.channel, group.appId, group.chatId);
 }
 
 /** Whether a memory source (a message id, or `episode:<id>`) was said in a public conversation. */
@@ -60,11 +96,12 @@ const refsOf = (row: Row): string[] => {
   try { const refs = JSON.parse(String(row.refs_json)) as Array<{ id?: unknown }>; return Array.isArray(refs) ? refs.map((ref) => String(ref?.id ?? '')) : []; } catch { return []; }
 };
 
-/** Whether a pool row ('memory', 'episode' or 'document') may be shown in a public task. */
-export function publicItem(store: CoreStore, kind: string, row: Row): boolean {
+/** Whether a pool row ('memory', 'episode' or 'document') may be shown in a public task; `group` also admits what the owner opened to it. */
+export function publicItem(store: CoreStore, kind: string, row: Row, group?: ChatGroup): boolean {
   if (kind === 'memory') { const refs = refsOf(row); return refs.length > 0 && refs.every((ref) => !!ref && publicSource(store, ref)); }
   if (kind === 'episode') return conversationAudience(store, row.conversation_id) === 'public';
   if (kind === 'document') {
+    if (group && documentShared(store, String(row.id ?? ''), group)) return true;
     let call: unknown;
     try { call = (JSON.parse(String(row.source_json ?? '{}')) as { callId?: unknown }).callId; } catch { return false; }
     if (typeof call !== 'string' || !call) return false;

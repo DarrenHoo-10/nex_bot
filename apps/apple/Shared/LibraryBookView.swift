@@ -96,6 +96,7 @@ private struct LibraryReader: View {
     @State private var confirmDelete = false
     @State private var submitting = false
     @State private var editorError: String?
+    @State private var sharing: LibraryShareTarget?
     @FocusState private var findFocused: Bool
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -156,6 +157,7 @@ private struct LibraryReader: View {
         }
         .background(Theme.card).tint(Theme.brandInk)
         .sheet(isPresented: $showingEditor) { editorSheet }
+        .sheet(item: $sharing) { LibraryShareView(documentID: $0.id, model: model) }
         .libraryBack(stepBack)
         .libraryFind(enabled: panel == nil && !findFocused) { finding = true; findFocused = true }
         .onAppear {
@@ -211,6 +213,9 @@ private struct LibraryReader: View {
             if book.editable == true {
                 control("新建专题页", "doc.badge.plus") { openCreatePage() }
                 control("编辑当前页", "pencil") { openEditPage() }
+            }
+            if let documentID = activeChapter?.documentId ?? book.chapters.compactMap(\.documentId).first {
+                control("可用范围", "person.2") { sharing = LibraryShareTarget(id: documentID) }
             }
             control("文内查找", "magnifyingglass") { finding = true }
             Button { panel = .sources(nil) } label: {

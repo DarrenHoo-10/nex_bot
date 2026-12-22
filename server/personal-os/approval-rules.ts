@@ -1,5 +1,6 @@
 import { id, now, text, type CoreStore } from "./store.ts";
 import { Vault } from "./vault.ts";
+import { opensDocument } from "./memory-shares.ts";
 
 const DISPLAY_REF_RE = /\{\{secret:(sec_[a-z2-7]{12})\.([a-z][a-z0-9_]{0,31})\}\}|(?<![a-z0-9_])(sec_[a-z2-7]{12})\.([a-z][a-z0-9_]{0,31})(?![a-z0-9_])/g;
 
@@ -77,7 +78,7 @@ export function matchApprovalRule(
   options?: { secretOriginMismatch?: boolean },
 ): { id: string; scope: ReturnType<typeof approvalRuleScope> } | undefined {
   const scope = approvalRuleScope(args);
-  if (isApprovalRememberDisabled(scope.action, options)) return undefined;
+  if (isApprovalRememberDisabled(scope.action, options) || opensDocument(args)) return undefined;
   const row = store.get(
     "SELECT id FROM agent_approval_rules WHERE bot_id=? AND action=? AND target_id=? AND operation=? AND policy_version=? AND resource_version=?",
     botId, scope.action, scope.target, scope.operation, policyVersion, resourceVersion,
@@ -100,6 +101,7 @@ export function rememberApproval(
   if (action === "plan.propose") {
     throw new Error("计划每次单独确认，不能记住授权");
   }
+  if (opensDocument(args)) throw new Error("开放文档每次单独确认，不能记住授权");
   store.run(`INSERT INTO agent_approval_rules(id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot_id,action,target_id,operation) DO UPDATE SET
     policy_version=excluded.policy_version,resource_version=excluded.resource_version,created_at=excluded.created_at`,
