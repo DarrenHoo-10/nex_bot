@@ -105,7 +105,7 @@ struct AgentDetailView: View {
     private var header: some View {
         VStack(spacing: 4) {
             if let bot {
-                if bot.externalLinkedDeviceID != nil {
+                if bot.isExternalBot {
                     ExternalBotDeviceMenu(workspace: workspace, botID: botID, onOpenDevices: { nav.openDevices() }, onEditAvatar: { sheet = .avatar }) {
                         if case .plush = workspace.appearance(of: bot) {
                             workspace.avatar(of: bot, size: 144, animated: true)
