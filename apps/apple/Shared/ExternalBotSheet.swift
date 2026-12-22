@@ -18,6 +18,7 @@ private struct ExternalBotOption: Identifiable {
     static let all: [ExternalBotOption] = [
         .init(id: "grok", name: "Grok Bot", vendor: "xAI", subtitle: "xAI · 自动关联云电脑", assetName: "external-grok", isCircular: false),
         .init(id: "muse", name: "Muse", vendor: "Meta", subtitle: "Meta · 实时监听助手", assetName: "external-muse", isCircular: true),
+        .init(id: "dot", name: "Dot", vendor: "OpenAI", subtitle: "OpenAI · 定时巡检助手", assetName: "external-dot", isCircular: true),
     ]
 }
 
@@ -87,7 +88,8 @@ struct ExternalBotSheet: View {
                     let waitingGrokDevice = selectedPlatform == "grok" && next.linkedDeviceId == nil
                     let signalLive = next.signalLastSeenAt.map { Date().timeIntervalSince1970 * 1000 - $0 < 120_000 } ?? false
                     let waitingMuseSignal = selectedPlatform == "muse" && !signalLive && next.checkinEveryMinutes == nil
-                    guard waitingGrokDevice || waitingMuseSignal else { return }
+                    let waitingDotCheckin = selectedPlatform == "dot" && next.checkinEveryMinutes == nil
+                    guard waitingGrokDevice || waitingMuseSignal || waitingDotCheckin else { return }
                     if linkedDeadline == nil { linkedDeadline = Date().addingTimeInterval(60) }
                 }
             }
@@ -132,33 +134,33 @@ struct ExternalBotSheet: View {
     }
 
     private var pickerBody: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
             ForEach(ExternalBotOption.all) { item in
                 Button {
                     selectedPlatform = item.id
                 } label: {
-                    VStack(spacing: 12) {
-                        avatarView(item, size: 74)
+                    VStack(spacing: 10) {
+                        avatarView(item, size: 60)
                         VStack(spacing: 4) {
                             Text(item.name)
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Theme.foreground)
                             Text(item.subtitle)
-                                .font(.system(size: 12))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(Theme.muted)
                                 .multilineTextAlignment(.center)
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
-                    .padding(.horizontal, 12)
-                    .background(Theme.foreground.opacity(0.05), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.foreground.opacity(0.09), lineWidth: 1))
+                    .padding(.vertical, 20)
+                    .padding(.horizontal, 8)
+                    .background(Theme.foreground.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.foreground.opacity(0.09), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(20)
+        .padding(16)
     }
 
     private func setupBody(_ option: ExternalBotOption) -> some View {
@@ -230,6 +232,10 @@ struct ExternalBotSheet: View {
                         }
                     } else if option.id == "grok" {
                         "已配对 · 等待关联云电脑…"
+                    } else if let mins = status?.checkinEveryMinutes {
+                        "已连接 · 每 \(mins) 分钟巡检"
+                    } else if option.id == "dot" {
+                        "已配对 · 等待巡检就绪…"
                     } else {
                         "已连接"
                     }
@@ -366,7 +372,7 @@ struct ExternalBotDeviceMenu<MenuLabel: View>: View {
         if deviceID != nil {
             return "\(deviceName) · \(deviceStatusText)"
         }
-        return "\(bot?.name ?? "Muse") · \(signalStatusText)"
+        return "\(bot?.name ?? "外部 Bot") · \(signalStatusText)"
     }
 
     var body: some View {

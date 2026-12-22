@@ -139,6 +139,14 @@ struct CreateHubSheet: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("接入 Muse")
+
+                            Button {
+                                externalLaunch = ExternalBotLaunchTarget(platform: "dot")
+                            } label: {
+                                AgentAvatar(appearance: .external("dot"), size: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("接入 Dot")
                         }
                     }
                     .padding(.horizontal, 14)

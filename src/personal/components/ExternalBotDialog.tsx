@@ -87,7 +87,8 @@ export function ExternalBotDialog({
           const nextMeta = externalBotPlatformMeta(next.platform);
           const waitingDevice = Boolean(nextMeta?.supportsCloudComputer && !next.linkedDeviceId);
           const waitingSignal = Boolean(nextMeta?.supportsSignalHooks && !isExternalSignalLive(next.signalLastSeenAt) && !next.checkinEveryMinutes);
-          if (!waitingDevice && !waitingSignal) return;
+          const waitingCheckin = Boolean(!nextMeta?.supportsCloudComputer && !nextMeta?.supportsSignalHooks && !next.checkinEveryMinutes);
+          if (!waitingDevice && !waitingSignal && !waitingCheckin) return;
           deadline ||= Date.now() + 60_000;
         }
       } catch { /* retry transient errors until the pairing or linking window closes */ }
@@ -185,7 +186,9 @@ export function ExternalBotDialog({
                             : "已配对 · 等待监听就绪…"
                         : meta?.supportsCloudComputer
                           ? "已配对 · 等待关联云电脑…"
-                          : "已连接"}
+                          : status?.checkinEveryMinutes
+                            ? `已连接 · 每 ${status.checkinEveryMinutes} 分钟巡检`
+                            : "已配对 · 等待巡检就绪…"}
                   </span>
                 </span>
                 <button
