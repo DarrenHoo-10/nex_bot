@@ -1083,6 +1083,9 @@ describe("Unified Memory & LLM Wiki KB", () => {
       expect(isPermissionMemory(sample), sample).toBe(true);
     }
     const mustKeep = [
+      "群主可以给群成员授予文档读取权限",
+      "点击建议卡片可以直接执行任务",
+      "权限选择器默认显示完全访问",
       "删除待办无需二次确认",
       "归档会话不需要确认，支持撤销",
       "退出登录无需确认",
@@ -1277,6 +1280,31 @@ describe("Unified Memory & LLM Wiki KB", () => {
 
     const manualWithVec = await unified.recall("deploy 配置清单", { projectKey: "proj_guard" });
     expect(manualWithVec.hits.map((h) => h.id)).toContain(weakBm25Only.item.id);
+
+    // Tighter vector+BM25 threshold: a low-similarity (< VECTOR_ONLY_MIN_SIMILARITY) candidate that lands in top-50 vector
+    // scan AND matches only 1 BM25 term is dropped under strictUnranked, while >= 2 distinct terms is kept.
+    const lowVecOneTerm = await unified.create({
+      scope: "project",
+      projectKey: "proj_guard_tight",
+      kind: "fact",
+      content: "拿铁菜单包含流量切换说明",
+    });
+    const lowVecTwoTerms = await unified.create({
+      scope: "project",
+      projectKey: "proj_guard_tight",
+      kind: "decision",
+      content: "拿铁系统支持灰度回滚与流量切换",
+    });
+    const strictTight = await unified.recall("deploy 灰度回滚 流量切换", {
+      projectKey: "proj_guard_tight",
+      strictUnranked: true,
+    });
+    expect(strictTight.vector).toBe(true);
+    expect(strictTight.reranked).toBe(false);
+    expect(strictTight.hits.map((h) => h.id)).toEqual([lowVecTwoTerms.item.id]);
+    const manualTight = await unified.recall("deploy 灰度回滚 流量切换", { projectKey: "proj_guard_tight" });
+    expect(manualTight.hits.map((h) => h.id)).toContain(lowVecOneTerm.item.id);
+    expect(manualTight.hits.map((h) => h.id)).toContain(lowVecTwoTerms.item.id);
 
     // No qualified hit when vector is enabled -> empty auto-context
     const loneWeak = await unified.create({

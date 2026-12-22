@@ -377,6 +377,155 @@ describe('NexAgent decisions', () => {
     expect(docContent).not.toContain('跳过静态检查');
   }, 60000);
 
+  it('uses the start of the latest contiguous content_hash run for in-place edited session_auto memories while keeping turn time on title/tag-only edits', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const dec19 = Date.parse('2026-12-19T10:00:00+08:00');
+      const dec20 = Date.parse('2026-12-20T11:20:00+08:00');
+      const dec21 = Date.parse('2026-12-21T14:00:00+08:00');
+      const dec22 = Date.parse('2026-12-22T15:00:00+08:00');
+      const dec23 = Date.parse('2026-12-23T09:00:00+08:00');
+      vi.setSystemTime(dec19);
+
+      const { app, chat, bot } = await fixture();
+      enable(app, bot);
+      const docId = nexagentDocument('nex_bot');
+      const origSessKey = 'dev1:claude:orig19';
+      app.store.run(
+        'INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,hidden,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+        origSessKey, 'dev1', 'claude', 'orig19', 'c', 'D:/ProgrammingProjects/nex_bot', '十九日会话', 'idle', dec19, 1, dec19, dec19,
+      );
+      const insertTurn = (turnId: string, prompt: string) => {
+        const digest: TurnDigest = {
+          turnId, startedAt: dec19 - 500, endedAt: dec19, outcome: 'end', prompt, reply: 'ok',
+          plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+        };
+        app.store.run(
+          'INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,?,?,?)',
+          origSessKey, turnId, dec19 - 500, dec19, 'end', app.store.encrypt(JSON.stringify(digest)), dec19,
+        );
+      };
+      insertTurn('t1', '原规则A');
+      insertTurn('t2', '原规则B');
+      insertTurn('t3', '原规则C');
+      insertTurn('t4', '并发改前规则D');
+
+      const mTitleOnly = await app.runtime.memory.unified.create({
+        scope: 'project',
+        projectKey: 'nex_bot',
+        kind: 'decision',
+        content: '原规则A：按钮放左侧',
+        sourceKind: 'session_auto',
+        sourceRef: `doc:${docId}:cli:${origSessKey}:t1`,
+        createdAt: dec19,
+      });
+      const mContentEdited = await app.runtime.memory.unified.create({
+        scope: 'project',
+        projectKey: 'nex_bot',
+        kind: 'decision',
+        content: '原规则B：默认缓存五分钟',
+        sourceKind: 'session_auto',
+        sourceRef: `doc:${docId}:cli:${origSessKey}:t2`,
+        createdAt: dec19,
+      });
+      const mReverted = await app.runtime.memory.unified.create({
+        scope: 'project',
+        projectKey: 'nex_bot',
+        kind: 'decision',
+        content: '原规则C：构建前清理 dist',
+        sourceKind: 'session_auto',
+        sourceRef: `doc:${docId}:cli:${origSessKey}:t3`,
+        createdAt: dec19,
+      });
+      const mLiveEdited = await app.runtime.memory.unified.create({
+        scope: 'project',
+        projectKey: 'nex_bot',
+        kind: 'decision',
+        content: '并发改前规则D：日志保留三天',
+        sourceKind: 'session_auto',
+        sourceRef: `doc:${docId}:cli:${origSessKey}:t4`,
+        createdAt: dec19,
+      });
+
+      // Dec 21: in-place content edits on mContentEdited (A -> B) and mReverted (A -> B)
+      vi.setSystemTime(dec21);
+      await app.runtime.memory.unified.update({ id: mContentEdited.item.id, content: '用户改后规则B：默认缓存十五分钟' });
+      await app.runtime.memory.unified.update({ id: mReverted.item.id, content: '临时规则C2：构建前不清理 dist' });
+
+      // Dec 22:
+      // - mTitleOnly: title + tags only -> content_hash unchanged across all versions -> keeps dec19 turn time
+      // - mContentEdited: title-only follow-up edit -> keeps dec21 (start of contiguous B run, NOT dec22)
+      // - mReverted: reverted back to original content (A -> B -> A) -> takes dec22 (start of last contiguous A run)
+      vi.setSystemTime(dec22);
+      await app.runtime.memory.unified.update({ id: mTitleOnly.item.id, title: '重命名后的标题A', tags: ['ui'] });
+      await app.runtime.memory.unified.update({ id: mContentEdited.item.id, title: '重命名后的标题B' });
+      await app.runtime.memory.unified.update({ id: mReverted.item.id, content: '原规则C：构建前清理 dist' });
+
+      // Backlogged Dec 20 turn arrives on Dec 23.
+      vi.setSystemTime(dec23);
+      session(app, 'backlog-edit-s1', 'D:/ProgrammingProjects/nex_bot', '积压补跑', ['把按钮改到右侧并覆盖其余规则'], 0, dec20);
+
+      let capturedPayload: { existing?: Array<{ id: string; date?: string }> } = {};
+      chat.setOverride((body) => {
+        const instruction = String((body.messages as Array<{ role: string; content: string }>).find((m) => m.role === 'system')?.content ?? '');
+        if (!instruction.includes('从编码会话的轮次里提取')) return undefined;
+        capturedPayload = JSON.parse(String((body.messages as Array<{ role: string; content: string }>).at(-1)?.content ?? '{}')) as typeof capturedPayload;
+        const input = JSON.parse(String((body.messages as Array<{ role: string; content: string }>).at(-1)?.content ?? '{}')) as { turns?: Array<{ ref: string }> };
+        const ref = input.turns?.[0]?.ref;
+        // Simulate a concurrent in-place content edit on mLiveEdited while the model call is in flight
+        // so we prove the in-transaction secondary check uses the exact same version-history logic.
+        vi.setSystemTime(dec22);
+        app.store.run(
+          'UPDATE workspace_memories SET content=?, content_hash=?, updated_at=?, version=version+1 WHERE id=?',
+          '并发改后规则D：日志保留三十天',
+          'concurrent-new-hash-d',
+          dec22,
+          mLiveEdited.item.id,
+        );
+        app.store.insert('workspace_memory_versions', {
+          memory_id: mLiveEdited.item.id,
+          version: 2,
+          title: mLiveEdited.item.title,
+          content: '并发改后规则D：日志保留三十天',
+          tags_json: '[]',
+          content_hash: 'concurrent-new-hash-d',
+          actor: 'owner',
+          created_at: dec22,
+        });
+        vi.setSystemTime(dec23);
+        return {
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ items: [
+            { ref, statement: '新规则A：按钮放右侧', action: 'replace', replaces: [mTitleOnly.item.id], isPermissionGrant: false },
+            { ref, statement: '旧覆盖B：缓存改回一分钟', action: 'replace', replaces: [mContentEdited.item.id], isPermissionGrant: false },
+            { ref, statement: '旧覆盖C：跳过清理 dist', action: 'replace', replaces: [mReverted.item.id], isPermissionGrant: false },
+            { ref, statement: '旧覆盖D：日志只留一天', action: 'replace', replaces: [mLiveEdited.item.id], isPermissionGrant: false },
+          ] }) } }],
+          usage: { prompt_tokens: 300, completion_tokens: 80 },
+        };
+      });
+
+      const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
+      expect(await nexagent.process(undefined, dec23)).toBe(1);
+
+      // Verify dates sent to model reflect content_hash history precisely.
+      expect(capturedPayload.existing?.find((e) => e.id === mTitleOnly.item.id)?.date).toBe('2026-12-19');
+      expect(capturedPayload.existing?.find((e) => e.id === mContentEdited.item.id)?.date).toBe('2026-12-21');
+      expect(capturedPayload.existing?.find((e) => e.id === mReverted.item.id)?.date).toBe('2026-12-22');
+
+      // Title/tag-only edit kept dec19 turn time -> superseded by dec20 turn.
+      expect(app.runtime.memory.unified.get(mTitleOnly.item.id).status).toBe('superseded');
+      // In-place content edit, A->B->A revert, and concurrent live edit all stay active and protected.
+      expect(app.runtime.memory.unified.get(mContentEdited.item.id).status).toBe('active');
+      expect(app.runtime.memory.unified.get(mReverted.item.id).status).toBe('active');
+      expect(app.runtime.memory.unified.get(mLiveEdited.item.id).status).toBe('active');
+      const allMemories = app.runtime.memory.unified.list({ projectKey: 'nex_bot', status: 'all' });
+      expect(allMemories.some((m) => m.content === '新规则A：按钮放右侧')).toBe(true);
+      expect(allMemories.some((m) => m.content.includes('旧覆盖'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 60000);
+
   it('logs a sanitized info line on successful autoContext injection without prompt or memory text', async () => {
     const { app, bot } = await fixture();
     enable(app, bot);

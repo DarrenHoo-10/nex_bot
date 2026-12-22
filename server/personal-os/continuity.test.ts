@@ -8,6 +8,7 @@ import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { hash } from './store.ts';
 import { assistantCompletion, BudgetSpent, effectiveDailyBudget, MEMORY_DAILY_BUDGET_UNLIMITED, TruncatedOutput } from './assistant-model.ts';
 import { RETAIN_MAX_EXTRA_CALLS, RETAIN_RETRY_MAX_OUTPUT } from './assistant-memory.ts';
+import { Episodes } from './episodes.ts';
 import { ChatFiles } from './chat-files.ts';
 import { tokens } from './token-estimate.ts';
 import { systemPromptText } from './context-tools.ts';
@@ -1088,6 +1089,52 @@ describe('Continuous personal assistant and memory',()=>{
         await memory.flush();
         expect(seenTexts.some(t=>t.includes('第一条会成功提交'))).toBe(false);
         expect(state(app,bot,'retain')).toMatchObject({failures:2,next_at:Date.now()+HOUR});
+
+        // 5) Separate progress per phase: message success does NOT reset backoff when episode retention fails on chunk 1 (5 -> 6),
+        //    whereas committing at least one episode chunk before failing DOES reset backoff to 1 (10 min).
+        app.store.run('DELETE FROM agent_messages WHERE bot_id=?',bot);
+        app.store.run('DELETE FROM conversation_episodes WHERE bot_id=?',bot);
+        app.store.run('UPDATE assistant_memory_settings SET cursor_seq=0,cursor_offset=0,episode_cursor=0,next_attempt=0 WHERE bot_id=?',bot);
+        const episodes=new Episodes(app.store);
+        const epNow=Date.now();
+        app.agents.publish(bot,'user','message','消息阶段会成功提交的决定','ep-msg-1');
+        episodes.save({
+          botId:bot,conversationId:'ep-conv-1',firstEntry:'e1',lastEntry:'e2',startedAt:epNow,endedAt:epNow+1000,
+          archive:{title:'首段归档',brief:'第一段归档会在后续测试中成功提交。',topics:['归档'],decisions:[{decision:'归档决定一',reason:'测试'}],operations:[],openItems:[],refs:[]},
+        });
+        time.advance(1000);
+        episodes.save({
+          botId:bot,conversationId:'ep-conv-2',firstEntry:'e3',lastEntry:'e4',startedAt:epNow+1000,endedAt:epNow+2000,
+          archive:{title:'次段归档',brief:'第二段归档持续截断。第一部分。第二部分。第三部分。第四部分。',topics:['归档'],decisions:[{decision:'归档决定二',reason:'测试'}],operations:[],openItems:[],refs:[]},
+        });
+        app.store.run("INSERT OR REPLACE INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,'retain',5,0,'old',?)",bot,Date.now());
+        // Case A: message succeeds, but episode phase fails on its very first chunk -> failures escalates 5 -> 6 (6h backoff).
+        fake.setOverride(body=>{
+          if(!instructionOf(body).includes(marker.retain))return undefined;
+          const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;role:string;text:string}>;
+          if(rows.every(r=>r.role!=='episode')){
+            return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'消息决定',content:'消息阶段会成功提交的决定',sources:[rows[0]!.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:50,completion_tokens:20}};
+          }
+          return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        });
+        await memory.flush();
+        expect(memory.rows(bot).map(row=>row.content)).toContain('消息阶段会成功提交的决定');
+        expect(state(app,bot,'retain')).toMatchObject({failures:6,next_at:Date.now()+6*HOUR});
+
+        // Case B: episode phase commits chunk 1 (首段归档) and fails on chunk 2 (次段归档) -> failures resets to 1 (10 min).
+        app.store.run('UPDATE assistant_memory_steps SET next_at=0 WHERE bot_id=? AND step=?',bot,'retain');
+        app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
+        fake.setOverride(body=>{
+          if(!instructionOf(body).includes(marker.retain))return undefined;
+          const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;role:string;text:string}>;
+          if(rows.length===1 && rows[0]!.text.includes('首段归档')){
+            return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'归档段一',content:'归档决定一',sources:[rows[0]!.id]}]})},finish_reason:'stop'}],usage:{prompt_tokens:60,completion_tokens:20}};
+          }
+          return {choices:[{message:{content:''},finish_reason:'length'}],usage:{prompt_tokens:100,completion_tokens:4096}};
+        });
+        await memory.flush();
+        expect(memory.rows(bot).map(row=>row.content)).toContain('归档决定一');
+        expect(state(app,bot,'retain')).toMatchObject({failures:1,next_at:Date.now()+10*MIN});
       } finally {vi.useRealTimers();}
     },60000);
   });

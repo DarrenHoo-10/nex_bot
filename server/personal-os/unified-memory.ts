@@ -1562,8 +1562,10 @@ export class UnifiedMemoryService {
         finalList = finalList.filter((c) => {
           if (vectorUsed) {
             return (
-              (c.stages.has("bm25") && c.stages.has("vector")) ||
-              (c.similarity !== undefined && c.similarity >= VECTOR_ONLY_MIN_SIMILARITY)
+              (c.similarity !== undefined && c.similarity >= VECTOR_ONLY_MIN_SIMILARITY) ||
+              (c.stages.has("bm25") &&
+                c.stages.has("vector") &&
+                countDistinctMatchedTerms(`${c.title}\n${c.content}`, cleanQuery) >= 2)
             );
           }
           return countDistinctMatchedTerms(`${c.title}\n${c.content}`, cleanQuery) >= 2;

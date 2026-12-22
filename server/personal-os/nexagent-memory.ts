@@ -50,9 +50,27 @@ export class NexAgentMemory {
     private complete: NexAgentComplete = assistantCompletion,
   ) {}
 
-  /** Resolves when an existing memory was originally spoken: for `session_auto` looks up `(session_key, turn_id)` in `cli_agent_turns` first, falling back to `created_at`; other sources use `updated_at`. */
-  private memorySpokenAt(item: { sourceKind: string; sourceRef: string; createdAt: number; updatedAt: number }): number {
+  /**
+   * Resolves when an existing memory's current content was established:
+   * - Non-`session_auto` sources use `updated_at`.
+   * - `session_auto` checks `workspace_memory_versions` by `content_hash`: if content was edited in place, uses the
+   *   `created_at` of the start of the latest contiguous run of the current `content_hash` (so A→B→A takes the second A,
+   *   while title/tag-only edits keep the original turn time); otherwise queries `(session_key, turn_id)` in
+   *   `cli_agent_turns.ended_at` and falls back to `created_at`.
+   */
+  private memorySpokenAt(item: { id: string; sourceKind: string; sourceRef: string; contentHash: string; createdAt: number; updatedAt: number }): number {
     if (item.sourceKind !== 'session_auto') return item.updatedAt;
+    const versions = this.store.all(
+      'SELECT content_hash, created_at FROM workspace_memory_versions WHERE memory_id=? ORDER BY version ASC',
+      item.id,
+    );
+    if (versions.length) {
+      const last = versions.at(-1)!;
+      if (String(last.content_hash ?? '') !== item.contentHash) return item.updatedAt;
+      let idx = versions.length - 1;
+      while (idx > 0 && String(versions[idx - 1]!.content_hash ?? '') === item.contentHash) idx--;
+      if (idx > 0) return Number(versions[idx]!.created_at ?? item.updatedAt);
+    }
     const ref = item.sourceRef;
     const cliIdx = ref.indexOf(':cli:');
     const tail = cliIdx >= 0 ? ref.slice(cliIdx + 5) : ref.startsWith('cli:') ? ref.slice(4) : '';
@@ -214,15 +232,17 @@ export class NexAgentMemory {
         // completely before computing `replacedText` or touching the summary doc.
         const validEntries = entries.filter((one) => !one.replaces.some((oldId) => {
           const live = this.store.get(
-            'SELECT source_kind, source_ref, created_at, updated_at FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?',
+            'SELECT id, source_kind, source_ref, content_hash, created_at, updated_at FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?',
             oldId,
             this.store.workspace,
             this.store.owner,
           );
           if (!live) return false;
           const liveSpokenAt = this.memorySpokenAt({
+            id: String(live.id),
             sourceKind: String(live.source_kind ?? ''),
             sourceRef: String(live.source_ref ?? ''),
+            contentHash: String(live.content_hash ?? ''),
             createdAt: Number(live.created_at ?? 0),
             updatedAt: Number(live.updated_at ?? 0),
           });

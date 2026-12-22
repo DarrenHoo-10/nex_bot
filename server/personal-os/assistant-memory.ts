@@ -437,11 +437,11 @@ export class AssistantMemory {
    * the step waits 10 min, then 1 h, then 6 h per further consecutive failure; a success forgets the failures.
    * Other steps are unaffected. Cancellation or changed settings are not failures and propagate to the pump.
    */
-  async step(settings: Row, name: Step, signal: AbortSignal, run: (markProgress: () => void) => Promise<void>) {
+  async step(settings: Row, name: Step, signal: AbortSignal, run: (markProgress: () => void, resetProgress: () => void) => Promise<void>) {
     const botId = String(settings.bot_id), prior = this.store.get('SELECT * FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, name);
     if (Number(prior?.next_at ?? 0) > now()) return;
     let progressed = false;
-    try { await run(() => { progressed = true; }); this.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, name); }
+    try { await run(() => { progressed = true; }, () => { progressed = false; }); this.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, name); }
     catch (error) {
       if (signal.aborted || this.closing || this.settings(botId).version !== settings.version) throw error;
       const message = (error instanceof Error ? error.message : '记忆整理失败').slice(0, 300);
@@ -471,7 +471,7 @@ export class AssistantMemory {
     await this.step(settings, 'migrate', signal, () => this.topics.migrate(settings, signal));
     // The cleanup of rows from before memory v2 waits for the move to topics and runs only while there is some left.
     if (this.topics.migrated(botId) && this.cleanup.pending(botId)) await this.step(settings, 'cleanup', signal, () => this.cleanup.run(settings, signal));
-    await this.step(settings, 'retain', signal, (markProgress) => this.retainPending(settings, signal, markProgress));
+    await this.step(settings, 'retain', signal, (markProgress, resetProgress) => this.retainPending(settings, signal, markProgress, resetProgress));
     // New facts get their vectors first: the closest topic is found by them.
     await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
     // The regular merge waits for the assistant's one-time migration.
@@ -508,7 +508,7 @@ export class AssistantMemory {
       if (controller.signal.aborted) throw new Error('记忆请求已取消');
     }
   }
-  async retainPending(settings: Row, signal: AbortSignal, onProgress?: () => void) {
+  async retainPending(settings: Row, signal: AbortSignal, onProgress?: () => void, resetProgress?: () => void) {
     const botId = String(settings.bot_id);
     const imported = this.store.get('SELECT * FROM assistant_memory_imports WHERE bot_id=? ORDER BY rowid LIMIT 1', botId);
     const cursor = imported ? Number(imported.from_seq)-1 : Number(settings.cursor_seq), offset = imported ? Number(imported.offset) : Number(settings.cursor_offset);
@@ -538,6 +538,8 @@ export class AssistantMemory {
     if (batch.length) await this.retain(settings, signal, batch, refs, done, advanceTo, onProgress);
     else if (messages.length) { done(); onProgress?.(); }
     else if (imported) this.store.run('DELETE FROM assistant_memory_imports WHERE id=?', imported.id);
+    // Reset progress before episode retention so committing messages never resets backoff when episodes fail on chunk 1.
+    resetProgress?.();
     await this.retainEpisodes(settings, signal, onProgress);
   }
   /**
