@@ -389,7 +389,7 @@ struct ChatComposerCompanions: ViewModifier {
     }
 }
 
-private struct PlushCompanionSlot: Identifiable, Sendable {
+struct PlushCompanionSlot: Identifiable, Equatable, Sendable {
     let avatar: PlushAvatar
     let index: Int
     let idlePhase: Double
@@ -398,7 +398,7 @@ private struct PlushCompanionSlot: Identifiable, Sendable {
     var id: PlushAvatar { avatar }
 }
 
-private struct PlushCompanionPose {
+struct PlushCompanionPose {
     var lift: CGFloat = 0
     var scaleX: CGFloat = 1
     var scaleY: CGFloat = 1
@@ -409,6 +409,7 @@ private struct PlushCompanionPose {
     var sparkleScale: CGFloat = 0.7
 
     static let neutral = Self()
+    static let idlePeriod = 4.2, hopPeriod = 1.05
 
     private static func smoothPulse(_ x: Double, center: Double, halfWidth: Double) -> Double {
         let u = max(0, 1 - abs(x - center) / halfWidth)
@@ -463,15 +464,15 @@ private struct PlushCompanionPose {
         pose.eyeScaleY = CGFloat(1.0 - 0.91 * blinkPulse)
 
         if running && !isBursting {
-            let raw = (now - slot.hopPhase).truncatingRemainder(dividingBy: 1.05)
-            let phase = (raw < 0 ? raw + 1.05 : raw) / 1.05
+            let raw = (now - slot.hopPhase).truncatingRemainder(dividingBy: hopPeriod)
+            let phase = (raw < 0 ? raw + hopPeriod : raw) / hopPeriod
             let hop = smoothPulse(phase, center: 0.35, halfWidth: 0.24)
             let squash = smoothPulse(phase, center: 0.72, halfWidth: 0.16)
             pose.lift = CGFloat(5.0 * hop)
             pose.scaleX = CGFloat(1.0 - 0.04 * hop + 0.04 * squash)
             pose.scaleY = CGFloat(1.0 + 0.05 * hop - 0.05 * squash)
         } else {
-            let angle = (now + slot.idlePhase) * 2.0 * .pi / 4.2
+            let angle = (now + slot.idlePhase) * 2.0 * .pi / idlePeriod
             let wave = 0.5 - 0.5 * cos(angle)
             pose.lift = CGFloat(1.8 * wave)
             pose.scaleX = CGFloat(1.0 - 0.008 * wave)
@@ -497,6 +498,10 @@ struct AgentPixelCompanions: View {
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var epoch = Date().timeIntervalSinceReferenceDate
     @State private var burstStarts: [PlushAvatar: TimeInterval] = [:]
+    @State private var burst = 0
+    #if os(iOS)
+    @State private var bursting = false
+    #endif
     @State private var hoveredAvatar: PlushAvatar?
     @State private var pointerLocation: CGPoint?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -504,9 +509,19 @@ struct AgentPixelCompanions: View {
 
     private var animate: Bool { !reduceMotion && scenePhase == .active }
 
+    /// The phone plays the steady bob, hop and blink in the render server (`PhonePlushLoop`). A per-frame clock runs only
+    /// for the short jump after a tap, or while a pointer leads their eyes.
+    private var needsClock: Bool {
+        #if os(iOS)
+        bursting || pointerLocation != nil
+        #else
+        true
+        #endif
+    }
+
     var body: some View {
         Group {
-            if animate {
+            if animate && needsClock {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
                     companionsRow(at: max(0, context.date.timeIntervalSinceReferenceDate - epoch))
                 }
@@ -544,7 +559,16 @@ struct AgentPixelCompanions: View {
             for slot in Self.roster {
                 burstStarts[slot.avatar] = base + Double(slot.index) * 0.09
             }
+            burst += 1
         }
+        #if os(iOS)
+        .task(id: burst) {
+            guard burst > 0 else { return }
+            bursting = true
+            // The last companion starts 0.27 s in and its jump lasts 1.1 s.
+            do { try await Task.sleep(for: .seconds(1.45)); bursting = false } catch { /* Another jump took over. */ }
+        }
+        #endif
         .onChange(of: animate) { _, active in
             if !active {
                 pointerLocation = nil
@@ -557,6 +581,7 @@ struct AgentPixelCompanions: View {
     private func poke(_ avatar: PlushAvatar) {
         guard !reduceMotion else { return }
         burstStarts[avatar] = max(0, Date().timeIntervalSinceReferenceDate - epoch)
+        burst += 1
     }
 
     private func companionsRow(at now: TimeInterval?) -> some View {
@@ -618,7 +643,21 @@ struct AgentPixelCompanions: View {
         }
     }
 
-    private func plushSprite(slot: PlushCompanionSlot, pose: PlushCompanionPose) -> some View {
+    @ViewBuilder private func plushSprite(slot: PlushCompanionSlot, pose: PlushCompanionPose) -> some View {
+        #if os(iOS)
+        if animate, !needsClock,
+           let loop = PhonePlushLoop(avatar: slot.avatar, motion: .perched(slot, running: running, epoch: epoch), size: Self.petSize) {
+            loop.allowsHitTesting(false)
+                .shadow(color: .black.opacity(0.14), radius: 2, y: 1.5)
+        } else {
+            posedSprite(slot: slot, pose: pose)
+        }
+        #else
+        posedSprite(slot: slot, pose: pose)
+        #endif
+    }
+
+    private func posedSprite(slot: PlushCompanionSlot, pose: PlushCompanionPose) -> some View {
         let avatar = slot.avatar
         let size = Self.petSize
         let face = avatar.face

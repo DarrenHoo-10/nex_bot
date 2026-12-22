@@ -580,7 +580,7 @@ struct CreateHubSheet: View {
                     } else {
                         HStack(spacing: -12) {
                             ForEach(pickedBots.prefix(5)) { bot in
-                                AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 42)
+                                AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: 42)
                                     .padding(4)
                                     .background(Theme.card, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.border, lineWidth: 1))
@@ -615,7 +615,7 @@ struct CreateHubSheet: View {
                         ForEach(workspace.bots) { bot in
                             GroupMemberRosterRow(
                                 bot: bot,
-                                appearance: .of(bot, in: workspace.bots),
+                                appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                                 selected: members.contains(bot.id),
                                 isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,

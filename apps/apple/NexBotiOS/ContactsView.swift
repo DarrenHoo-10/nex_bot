@@ -41,7 +41,7 @@ struct ContactsView: View {
                             .background(Theme.sidebar.ignoresSafeArea())
                             .toolbar(.hidden, for: .navigationBar)
                             .safeAreaInset(edge: .top, spacing: 0) {
-                                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+                                if hasDirectory, let notice = workspace.notice { NoticeBanner(text: notice) }
                             }
                     } detail: {
                         NavigationStack(path: $nav.path) {
@@ -203,7 +203,8 @@ struct ContactsView: View {
                         agentBoard = true
                     },
                     boardSelected: agentBoard && agentComposing == nil,
-                    shortcutsEnabled: agentComposing == nil && nav.path.isEmpty
+                    shortcutsEnabled: agentComposing == nil && nav.path.isEmpty,
+                    directoryCache: nav.agentDirectory
                 )
             } else {
                 botDirectoryBody
@@ -316,7 +317,7 @@ struct ContactsView: View {
                     .toolbar(.hidden, for: .tabBar)
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+                if hasDirectory, let notice = workspace.notice { NoticeBanner(text: notice) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if tab != .me && !nav.showMenu && !searchOpen {
@@ -349,7 +350,7 @@ struct ContactsView: View {
             MeView(model: model, workspace: workspace, agents: agents)
         case .agent:
             VStack(spacing: 0) {
-                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
+                AgentSessionsView(model: agents, workspace: workspace, directoryCache: nav.agentDirectory, openModelSettings: { nav.openSettings(.model) }) { id in
                     workspace.select(id)
                     preferences.selectedAgentID = id
                     nav.openChat(id)
@@ -466,8 +467,11 @@ struct ContactsView: View {
         .toolbar(.visible, for: .navigationBar)
     }
 
+    /// The live snapshot, or the list saved by the last visit while the first snapshot is on its way.
+    private var hasDirectory: Bool { workspace.state != nil || !workspace.bots.isEmpty }
+
     @ViewBuilder private var content: some View {
-        if workspace.state == nil {
+        if !hasDirectory {
             VStack(spacing: 12) {
                 ProgressView()
                 Text(workspace.notice ?? "正在连接…").font(.footnote).foregroundStyle(Theme.muted)
@@ -479,7 +483,7 @@ struct ContactsView: View {
     }
 
     private var list: some View {
-        let groups = groups
+        let groups = searching ? (pinned: [], rest: []) : groups
         let labelInset = WorkspaceDirectory.inset + WorkspaceDirectory.labelInset
         return List {
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
@@ -642,7 +646,7 @@ struct ContactsView: View {
     private var agentWaitingCount: Int {
         // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
         let summary = workspace.state?.cliAgents
-        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+        return agents.attentionNeedsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
     private var phoneBotToolbar: some View {
@@ -779,9 +783,8 @@ struct ContactRow: View {
     let bot: Bot
     let workspace: WorkspaceStore
 
-    private var phrase: String { workspace.state?.workingPhrase(botID: bot.id) ?? "" }
-
     var body: some View {
+        let phrase = workspace.state?.workingPhrase(botID: bot.id) ?? ""
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: 46)
             VStack(alignment: .leading, spacing: 3) {
@@ -791,7 +794,7 @@ struct ContactRow: View {
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }
                 HStack(alignment: .center) {
-                    Text(preview).font(.footnote).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                    Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(.footnote).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
                     Spacer(minLength: 4)
                     if let date = bot.lastMessageAt {
                         Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
@@ -811,11 +814,22 @@ struct ContactRow: View {
         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
-    /// Task phrase, else the last message, else the instructions, else 开始一段对话.
-    private var preview: String {
-        if !phrase.isEmpty { return phrase }
+    // A snapshot re-evaluates every row; the last message rarely changed and stripping its Markdown takes nine regexes.
+    private static let previews = BoundedValueCache<UTF8StringKey, String>(
+        countLimit: 128, maxEntryCost: 16_384, maxTotalCost: 256_000
+    )
+
+    /// The last message, else the instructions, else 开始一段对话. A task phrase takes precedence.
+    private static func preview(_ bot: Bot) -> String {
         if let last = bot.lastMessage, !last.isEmpty {
-            let flat = AttachmentLink.preview(last)
+            let key = UTF8StringKey(last)
+            let flat: String
+            if let hit = previews.get(key) {
+                flat = hit
+            } else {
+                flat = AttachmentLink.preview(last)
+                previews.set(flat, for: key, cost: last.utf8.count)
+            }
             if !flat.isEmpty { return flat }
         }
         let instructions = bot.instructions.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)

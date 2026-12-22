@@ -4,13 +4,18 @@ import NexClientKit
 @main
 struct NexBotApp: App {
     @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var appDelegate
-    @State private var model = AppModel()
+    @State private var model: AppModel
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
         Self.migrateLegacyAppearanceIfNeeded()
         AppFonts.register()
+        PlushArtwork.preload(["user-shades", "motion-shades", "blue-eyes", "green-eyes"] + PlushAvatar.allCases.map(\.rawValue), small: true)
+        let model = AppModel()
+        model.resumesFromSavedLogin = true
+        model.opensOnDirectory = UIDevice.current.userInterfaceIdiom == .phone
+        _model = State(initialValue: model)
     }
 
     var body: some Scene {

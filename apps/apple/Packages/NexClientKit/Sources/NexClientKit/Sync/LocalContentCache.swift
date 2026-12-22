@@ -64,9 +64,12 @@ actor LocalContentCache {
         return active
     }
 
-    func setProtectedSessions(scope: String, keys: [String]) {
-        guard active == scope || retainedAgentScope == scope else { return }
+    /// False when `scope` is not (or not yet) the authorized one and nothing was stored.
+    @discardableResult
+    func setProtectedSessions(scope: String, keys: [String]) -> Bool {
+        guard active == scope || retainedAgentScope == scope else { return false }
         protectedSessions = Set(keys.map(Self.digest))
+        return true
     }
 
     func clear(_ scope: String) {

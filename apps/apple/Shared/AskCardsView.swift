@@ -56,21 +56,6 @@ struct AskCardsView: View {
     }
 }
 
-/// Resolves the owner's next message after `message`, settling any ask cards once the user has replied.
-func nextUserAnswer(
-    after message: AgentMessage,
-    in messages: [AgentMessage],
-    optimistic: [OptimisticMessage]
-) -> String? {
-    guard !message.asks.isEmpty else { return nil }
-    if let index = messages.firstIndex(where: { $0.id == message.id }) {
-        if let reply = messages[(index + 1)...].first(where: \.isFromUser) {
-            return reply.content
-        }
-    }
-    return optimistic.first?.text
-}
-
 private enum AskPalette {
     static let done = Theme.done
     static let inkPrimary = Theme.ink

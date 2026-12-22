@@ -47,6 +47,12 @@ public final class AppModel {
     /// Explicit callback invoked ONLY when Core/Daemon confirms the active login was invalidated (S2.01 / S2.21).
     /// Carries the exact invalidated `StoredCredential` so stale workspace A callbacks NEVER stop workspace B!
     @ObservationIgnored public var onSessionConfirmedInvalidated: (@MainActor (StoredCredential) async -> Void)?
+    /// Opens the workspace with the saved login at launch instead of first waiting for `POST /api/session`; the first sync
+    /// verifies the token. Set by the phone app, where that extra round trip kept the launch screen up. The Mac keeps the
+    /// explicit check because its background Daemon owns the session.
+    @ObservationIgnored public var resumesFromSavedLogin = false
+    /// The app opens on the contact list, so the first snapshot is not asked for a chat that nobody sees yet.
+    @ObservationIgnored public var opensOnDirectory = false
     /// True ONLY when the current session came from an explicit interactive password login (never inferred from legacy missing `loginGeneration`, S2.24).
     public private(set) var lastLoginWasInteractive = false
     /// True when macOS cold start hit locked Keychain (`-25308`) and is awaiting screen unlock retry (S2.20).
@@ -123,6 +129,13 @@ public final class AppModel {
     /// Resumes the saved login (also the retry after a network failure).
     public func retryResume() async {
         attempt?.cancel()
+        if resumesFromSavedLogin, !externalSessionAuthority, let connection = await service.savedConnection() {
+            // A login or an account switch may have finished while the actor answered.
+            guard phase != .connected, workspace == nil else { return }
+            lastLoginWasInteractive = false
+            connect(connection, expectingCore: connection.credential.coreId)
+            return
+        }
         phase = .resuming
         let task = Task {
             do {
@@ -407,9 +420,10 @@ public final class AppModel {
         } else { workspace?.stop() }
     }
 
-    private func connect(_ connection: Connection) {
+    private func connect(_ connection: Connection, expectingCore coreID: String? = nil) {
         workspace?.invalidateForTeardown()
-        let store = WorkspaceStore(client: connection.client, timing: timing)
+        let store = WorkspaceStore(client: connection.client, timing: timing, chatVisible: !opensOnDirectory)
+        store.unverifiedCoreID = coreID
         store.cacheSessionID = connection.credential.sessionId
         store.restoreDiskCacheScope()
         store.externalSessionAuthority = externalSessionAuthority

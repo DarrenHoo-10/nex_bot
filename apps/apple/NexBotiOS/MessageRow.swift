@@ -21,7 +21,7 @@ struct ChatMarkdown: View {
     static let fileScheme = ChatLinks.scheme
 
     var body: some View {
-        MarkdownText(source: source, fontSize: fontSize, pending: pending, hug: hug)
+        MarkdownText(source: source, fontSize: fontSize, pending: pending, hug: hug).equatable()
     }
 }
 
@@ -229,10 +229,10 @@ struct MessageRow: View {
                 }
             }
             let conversation = workspace.conversation(for: message.botID)
-            let pictures = AttachmentLink.embeddedImages(message.content)
-            let body = AttachmentLink.stripped(message.content)
-            if !body.isEmpty {
-                reply(body).environment(\.agentAnnotationMessageID, message.id)
+            let presentation = ReplyPresentation.of(message.content)
+            let pictures = presentation.pictures
+            if !presentation.body.isEmpty {
+                reply(presentation).environment(\.agentAnnotationMessageID, message.id)
             }
             if !pictures.isEmpty {
                 AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id, onOpenImage: onOpenImage)
@@ -258,7 +258,8 @@ struct MessageRow: View {
         }
     }
 
-    @ViewBuilder private func reply(_ content: String) -> some View {
+    @ViewBuilder private func reply(_ presentation: ReplyPresentation) -> some View {
+        let content = presentation.body
         let tail = groupEnd && message.role == "assistant"
         let shape = IOSToneBubble.assistant(tail: tail)
         if message.kind == "error" {
@@ -270,8 +271,8 @@ struct MessageRow: View {
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Theme.assistantBubble, in: shape)
             }
-        } else if message.role == "assistant", ReplyLayout.of(content).document {
-            DocumentCard(outline: ReplyLayout.outline(content), tail: tail) { ChatMarkdown(source: content) }
+        } else if message.role == "assistant", presentation.document {
+            DocumentCard(outline: presentation.outline, tail: tail) { ChatMarkdown(source: content) }
         } else {
             ChatMarkdown(source: content, hug: true)
                 .padding(.horizontal, 16).padding(.vertical, 10)

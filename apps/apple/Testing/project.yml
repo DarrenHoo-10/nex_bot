@@ -142,6 +142,7 @@ targets:
       - path: ../NexBotiOS/FormParts.swift
       - path: ../NexBotiOS/Navigation.swift
       - path: ../NexBotiOS/ParitySupport.swift
+      - path: ../NexBotiOS/PhoneLoops.swift
       - path: ../NexBotiOS/PhoneTaskList.swift
       - path: ../Shared/PlushTabIcon.swift
       - path: ../NexBotiOS/Support.swift

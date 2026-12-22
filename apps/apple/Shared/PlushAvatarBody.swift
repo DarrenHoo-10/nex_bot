@@ -39,6 +39,27 @@ extension PlushAvatar {
     static func image(_ name: String, small: Bool) -> CGImage? {
         let key = small ? name + "-small" : name
         if let cached = images[key] { return cached }
+        let image = decode(name, small: small)
+        images[key] = image
+        return image
+    }
+
+    #if os(iOS)
+    /// Decodes in the background what the first screen is about to draw; together these cost several frames there.
+    static func preload(_ names: [String], small: Bool) {
+        Task.detached(priority: .userInitiated) {
+            for name in names {
+                guard let image = decode(name, small: small) else { continue }
+                await MainActor.run {
+                    let key = small ? name + "-small" : name
+                    if images[key] == nil { images[key] = image }
+                }
+            }
+        }
+    }
+    #endif
+
+    nonisolated private static func decode(_ name: String, small: Bool) -> CGImage? {
         guard let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "companions/plush"),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         // Motion sheets pack eight cels across, so the thumbnail limit applies to the entire row.
@@ -48,10 +69,8 @@ extension PlushAvatar {
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
             ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
-        images[key] = image
-        return image
     }
 }
 
@@ -60,10 +79,11 @@ struct PlushMotion: Equatable {
 
     static let blinkPeriod = 4.8, blinkCenter = 2.3, blinkRadius = 0.11
     static let idlePeriod = 4.6, thinkingPeriod = 3.7, workingPeriod = 1.5, approvalPeriod = 3.8
+    static let launchPeriod = 2.8
 
     /// Eyes lead the turn. A short blink bridges the two glances.
     static func launch(elapsed: Double) -> Self {
-        let t = max(0, elapsed).truncatingRemainder(dividingBy: 2.8) / 2.8
+        let t = max(0, elapsed).truncatingRemainder(dividingBy: launchPeriod) / launchPeriod
         func ease(_ start: Double, _ end: Double) -> Double {
             let u = min(1, max(0, (t - start) / (end - start)))
             return u * u * (3 - 2 * u)
@@ -167,7 +187,11 @@ struct PlushAvatarBody: View {
             timelineArtwork
         }
         #else
-        timelineArtwork
+        if !onKey, let loop = PhonePlushLoop(avatar: avatar, motion: launchMotion ? .launch : .state(state), size: size) {
+            loop.allowsHitTesting(false)
+        } else {
+            timelineArtwork
+        }
         #endif
     }
 
@@ -231,6 +255,10 @@ struct LaunchSurface<Content: View>: View {
         case .loggedOut: return false
         case .connected:
             guard let workspace = model.workspace else { return true }
+            #if os(iOS)
+            // The saved list is on disk; the first snapshot refreshes it in place.
+            if !workspace.bots.isEmpty { return false }
+            #endif
             return workspace.connection == .connecting && workspace.state == nil && workspace.notice == nil
         }
     }

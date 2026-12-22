@@ -73,10 +73,12 @@ struct AgentSessionsView: View {
     @State private var autoFocusKey: CliSessionKey?
     @State private var externalPeek: AgentPeekTarget?
     private let isActive: Bool
-    init(model: CliAgentsModel, workspace: WorkspaceStore, isActive: Bool = true, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+    private let directoryCache: AgentSessionList.DirectoryCache
+    init(model: CliAgentsModel, workspace: WorkspaceStore, directoryCache: AgentSessionList.DirectoryCache, isActive: Bool = true, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
         self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
+        self.directoryCache = directoryCache
         self.isActive = isActive
         self.openAssistant = openAssistant
     }
@@ -176,7 +178,8 @@ struct AgentSessionsView: View {
             timelineSelected: canViewTimeline && timelineOpen && composing == nil,
             onBoard: { composing = nil; pushed = nil; timelineOpen = false; boardOpen = true },
             boardSelected: boardOpen && composing == nil,
-            shortcutsEnabled: isActive && pushed == nil && composing == nil && !timelineOpen && !boardOpen
+            shortcutsEnabled: isActive && pushed == nil && composing == nil && !timelineOpen && !boardOpen,
+            directoryCache: directoryCache
         )
     }
     #endif
@@ -497,11 +500,8 @@ struct AgentSessionList: View {
     var onBoard: (() -> Void)? = nil
     var boardSelected = false
     var shortcutsEnabled = true
-    #if os(macOS)
+    /// Owned by the screen that outlives this list, so returning to it does not group and sort every session again.
     var directoryCache = DirectoryCache()
-    #else
-    @State private var directoryCache = DirectoryCache()
-    #endif
 
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @Environment(\.agentPinSession) private var pinSession

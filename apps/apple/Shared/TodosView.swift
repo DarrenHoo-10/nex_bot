@@ -1148,7 +1148,7 @@ struct TodosView: View {
         if owner == "me" {
             UserAvatar(workspace: workspace, size: size, animated: false)
         } else if let bot = workspace.bot(owner) {
-            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: size)
+            AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.firstCreatedBotID), size: size)
         } else {
             Image(systemName: "person.fill").font(.system(size: size * 0.48)).foregroundStyle(Theme.muted)
                 .frame(width: size, height: size).background(Theme.secondary, in: Circle())

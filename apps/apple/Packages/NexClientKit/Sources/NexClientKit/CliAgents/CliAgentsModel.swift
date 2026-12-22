@@ -253,6 +253,9 @@ public final class CliAgentsModel {
     public var onWorkspaceCleared: (@MainActor () -> Void)?
     /// Called when a session is removed/deleted from the workspace so app-level send/draft state drops it.
     public var onSessionDeleted: (@MainActor (_ key: CliSessionKey) -> Void)?
+    /// Parses the newest replies of a stored session off the main thread before they are shown, so opening it does not do
+    /// that inside the push animation. Set by the phone app.
+    @ObservationIgnored public var prepareReplies: (@Sendable ([String]) async -> Void)?
     /// True while the app is in front; notifications are only for when it is not.
     public var isForeground: @MainActor () -> Bool = { true }
     /// Optional per-session suppression predicate (used on iOS so foreground notifications still surface outside the active session).
@@ -343,6 +346,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var authorizedScope: String?
     @ObservationIgnored private var awaitingCacheAuthorization = false
     @ObservationIgnored private var hasServerList = false
+    @ObservationIgnored private var protectedSessions: (scope: String, keys: [CliSessionKey])?
     @ObservationIgnored private var directorySaveTask: Task<Void, Never>?
     @ObservationIgnored private var directorySaveDirty = false
     @ObservationIgnored private var directorySaveScope: String?
@@ -1477,6 +1481,10 @@ public final class CliAgentsModel {
             cachedTails[key] = cached
             if let cursors = cached?.olderCursors, !cursors.isEmpty {
                 olderPageCursors[key, default: []].formUnion(cursors)
+            }
+            if let cached, !cached.items.isEmpty, transcripts[key] == nil, let prepareReplies {
+                await prepareReplies(cached.items.reversed().lazy.filter { $0.kind == .assistant }.prefix(12).map(\.text))
+                guard openGeneration[key] == generation, authorized, stream === openingStream else { return }
             }
             if let cached, !cached.items.isEmpty, transcripts[key] == nil {
                 var preview = Transcript()
@@ -3521,28 +3529,36 @@ public final class CliAgentsModel {
         return Array(cursors)
     }
 
-    private func hotSessions() -> [CliSession] {
-        let eligible = sessions.filter { !$0.archived && !$0.hidden }
-        let sorted = eligible.sorted { lhs, rhs in
+    /// The `limit` most recent sessions that pass, newest first. The directory changes every few seconds on the main
+    /// actor, so keep the best few in one pass instead of sorting all of it.
+    static func mostRecent(_ sessions: [CliSession], limit: Int, where eligible: (CliSession) -> Bool) -> [CliSession] {
+        func newer(_ lhs: CliSession, _ rhs: CliSession) -> Bool {
             if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
             return lhs.key < rhs.key
         }
-        return Array(sorted.prefix(Self.hotSessionLimit))
+        var best: [CliSession] = []
+        best.reserveCapacity(limit + 1)
+        for session in sessions {
+            if best.count == limit, let last = best.last, !newer(session, last) { continue }
+            guard eligible(session) else { continue }
+            best.insert(session, at: best.firstIndex { newer(session, $0) } ?? best.endIndex)
+            if best.count > limit { best.removeLast() }
+        }
+        return best
+    }
+
+    private func hotSessions() -> [CliSession] {
+        Self.mostRecent(sessions, limit: Self.hotSessionLimit) { !$0.archived && !$0.hidden }
     }
 
     private func prefetchHotWindow() -> [CliSession] {
-        let eligible = sessions.filter {
+        Self.mostRecent(sessions, limit: Self.hotSessionLimit) {
             !$0.archived
                 && !$0.hidden
                 && subscribed[$0.key] == nil
                 && !CliLaunches.isLaunchKey($0.key)
                 && $0.state != .running
         }
-        let sorted = eligible.sorted { lhs, rhs in
-            if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
-            return lhs.key < rhs.key
-        }
-        return Array(sorted.prefix(Self.hotSessionLimit))
     }
 
     private func restoreCachedDirectory(scope: String) async {
@@ -3557,7 +3573,10 @@ public final class CliAgentsModel {
     private func directoryDidUpdate(fromServer: Bool) {
         if let scope = authorizedScope {
             let protected = hotSessions().map(\.key)
-            Task { await contentCache.setProtectedSessions(scope: scope, keys: protected) }
+            if protectedSessions?.scope != scope || protectedSessions?.keys != protected {
+                protectedSessions = (scope, protected)
+                Task { if await !contentCache.setProtectedSessions(scope: scope, keys: protected) { protectedSessions = nil } }
+            }
             if fromServer {
                 hasServerList = true
                 if directorySaveDirty, let prevScope = directorySaveScope, prevScope != scope {
