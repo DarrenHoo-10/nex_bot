@@ -329,7 +329,12 @@ export async function deleteAgyConversation(dir: string, id: string): Promise<vo
   }
 }
 
-export interface AgyWriters { sessions: Set<string>; unknown: boolean }
+export interface AgyWriters {
+  sessions: Set<string>;
+  unknown: boolean;
+  /** Explicit CLI writer PIDs keyed by lowercase conversation id (device-only, never sent to Core). */
+  pidsBySession?: Map<string, number[]>;
+}
 
 /** Presence files can outlive their owner. Windows denies a read while the App
  * holds the lock. On macOS lsof lists open handles in the presence directory. */
@@ -373,20 +378,29 @@ export async function agyWriters(platform: NodeJS.Platform, ownedPids: ReadonlyS
   const args = platform === "win32" ? ["-NoProfile", "-NonInteractive", "-Command", script] : ["-axo", "pid=,ppid=,command="];
   const result = await run(file, args, { timeoutMs: 3500 });
   const sessions = new Set<string>();
+  const pidsBySession = new Map<string, number[]>();
   let unknown = result.code !== 0;
   for (const line of result.stdout.split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(\d+)\s*(.*)$/.exec(line);
     if (!match || ownedPids.has(Number(match[1])) || ownedPids.has(Number(match[2]))) continue;
+    const pid = Number(match[1]);
     const command = match[3];
     const argv = /^(?:"[^"]*(?:[/\\])?agy(?:\.exe)?"|(?:[^"]*[/\\])?agy(?:\.exe)?)(?:\s+(.*))?$/i.exec(command);
     if (!argv && platform !== "win32") continue;
     const tail = argv?.[1]?.trim() ?? "";
     if (NON_WRITERS.has(tail.split(/\s+/, 1)[0])) continue;
     const id = /(?:^|\s)(?:--conversation|--resume|-r)(?:\s+|=)["']?([\w-]+)/.exec(tail)?.[1];
-    if (isAgyId(id)) sessions.add(id.toLowerCase());
-    else unknown = true;
+    if (isAgyId(id)) {
+      const key = id.toLowerCase();
+      sessions.add(key);
+      if (Number.isInteger(pid) && pid > 1) {
+        const list = pidsBySession.get(key) ?? [];
+        if (!list.includes(pid)) list.push(pid);
+        pidsBySession.set(key, list);
+      }
+    } else unknown = true;
   }
-  return { sessions, unknown };
+  return { sessions, unknown, pidsBySession };
 }
 
 const AGY_QUOTE_MARKER = /@\[Quote\]/gi;

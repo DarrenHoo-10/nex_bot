@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
-import { groupSessions } from "./session-model";
+import { groupSessions, partitionDirectorySessionsByDevice } from "./session-model";
 import { indexTeams, type CliTeamRunView, type TeamIndex } from "./team";
 import type { AttentionSnapshot, CliAttentionView } from "./attention";
 import { SessionList, type WorkbenchActions, type WorkbenchMeta } from "./SessionList";
@@ -980,5 +980,262 @@ describe("project manager dialog", () => {
 
     const saved = JSON.parse(localStorage.getItem("nexagent.projectOrder")!);
     expect(saved[device().id].slice(0, 3)).toEqual(["d:/work/beta", "d:/work/gamma", "d:/work/alpha"]);
+  });
+});
+
+describe("cross-device directory session tree", () => {
+  const dev1 = device({ id: "dev1", name: "办公室电脑" });
+  const dev2 = device({ id: "dev2", name: "Mac Air" });
+
+  async function mountMulti(
+    devices: ReturnType<typeof device>[],
+    sessions: Row[],
+    options: {
+      teams?: TeamIndex;
+      workbench?: Map<CliSessionKey, WorkbenchMeta>;
+      onHideProjectSessions?: (deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>;
+      onVisibleOrder?: (keys: CliSessionKey[]) => void;
+    } = {},
+  ) {
+    await act(async () => {
+      root.render(createElement(SessionList, {
+        groups: groupSessions(devices, sessions, true),
+        selectedKey: null,
+        teams: options.teams,
+        workbench: options.workbench,
+        onWorkbenchAction: actions,
+        onSelect,
+        onNew,
+        onHideProjectSessions: options.onHideProjectSessions,
+        onVisibleOrder: options.onVisibleOrder,
+        reloadSessions: async () => {},
+      }));
+    });
+  }
+
+  it("nests cross-device workers under a visible native lead without duplication or cross-device action leaks", async () => {
+    const lead = session({
+      deviceId: "dev1",
+      engine: "codex",
+      nativeId: "native-lead",
+      title: "原生终端主会话",
+      liveIn: "terminal",
+      cwd: String.raw`D:\work\alpha`,
+      lastActivityAt: recent(2),
+    });
+    const localWorker = session({
+      deviceId: "dev1",
+      engine: "agy",
+      nativeId: "w-local",
+      title: "本机实现",
+      cwd: String.raw`D:\work\alpha-wt`,
+      lastActivityAt: recent(1),
+    });
+    const remoteWorker = session({
+      deviceId: "dev2",
+      engine: "codex",
+      nativeId: "w-remote",
+      title: "远端审查",
+      cwd: "/Users/me/beta",
+      lastActivityAt: recent(1),
+    });
+    const run: CliTeamRunView = {
+      id: "run-xdev",
+      leadKey: lead.key,
+      title: "跨设备协作",
+      status: "active",
+      limit: 5,
+      createdAt: recent(5),
+      updatedAt: recent(1),
+      workers: [
+        {
+          id: "wl",
+          runId: "run-xdev",
+          name: "agy-1",
+          engine: "agy",
+          sessionKey: localWorker.key,
+          cwd: localWorker.cwd,
+          role: "实现",
+          title: localWorker.title,
+          permissions: "full",
+          status: "running",
+          createdAt: recent(4),
+          updatedAt: recent(1),
+        },
+        {
+          id: "wr",
+          runId: "run-xdev",
+          name: "codex-1",
+          engine: "codex",
+          deviceId: "dev2",
+          sessionKey: remoteWorker.key,
+          cwd: remoteWorker.cwd,
+          role: "审查",
+          title: remoteWorker.title,
+          permissions: "readonly",
+          status: "running",
+          createdAt: recent(3),
+          updatedAt: recent(1),
+        },
+      ],
+    };
+    const onHideProjectSessions = vi.fn<(deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>>(async () => {});
+    const onVisibleOrder = vi.fn();
+
+    await mountMulti([dev1, dev2], [lead, localWorker, remoteWorker], {
+      teams: indexTeams([run]),
+      onHideProjectSessions,
+      onVisibleOrder,
+    });
+
+    // Only dev1's project renders; dev2 does not duplicate beta or show a bogus empty notice.
+    expect(folders()).toEqual(["alpha"]);
+    expect(container.querySelector(".cli-empty")).toBeNull();
+    expect(onVisibleOrder).toHaveBeenLastCalledWith([lead.key]);
+
+    // Expand lead's child branch and confirm both local & remote workers nest under lead without duplication.
+    const pill = container.querySelector<HTMLButtonElement>('.na-project .cli-row[data-parent="1"] button.na-child-count');
+    expect(pill?.textContent).toBe("2");
+    await click(pill);
+
+    expect(container.querySelectorAll(`[data-session-key="${remoteWorker.key}"]`)).toHaveLength(1);
+    const remoteRow = container.querySelector<HTMLElement>(`[data-session-key="${remoteWorker.key}"]`)!;
+    const localRow = container.querySelector<HTMLElement>(`[data-session-key="${localWorker.key}"]`)!;
+    expect(remoteRow.getAttribute("data-level")).toBe("1");
+    expect(remoteRow.querySelector(".na-worker-line")?.textContent).toContain("Mac Air");
+    expect(localRow.querySelector(".na-worker-line")?.textContent).not.toContain("办公室电脑");
+    // Cross-device sibling group must not allow HTML5 session drag/reorder.
+    expect(remoteRow.getAttribute("draggable")).toBeNull();
+    expect(localRow.getAttribute("draggable")).toBeNull();
+
+    // Project "+" uses dev1 and dev1's cwd, never dev2's cwd.
+    await click(container.querySelector('[aria-label="在 alpha 中新建会话"]'));
+    expect(onNew).toHaveBeenCalledWith("dev1", String.raw`D:\work\alpha`);
+
+    // Project hide passes only dev1's sessions, excluding the hosted dev2 worker.
+    await click(container.querySelector('[aria-label="alpha 的项目操作"]'));
+    const hideItem = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] button[role="menuitem"]')].find((el) => el.textContent?.includes("隐藏项目"))!;
+    await click(hideItem);
+    expect(onHideProjectSessions).toHaveBeenCalledTimes(1);
+    const [hideDeviceId, hideRows, hiddenFlag] = onHideProjectSessions.mock.calls[0]!;
+    expect(hideDeviceId).toBe("dev1");
+    expect(hiddenFlag).toBe(true);
+    expect(hideRows.map((entry: Row) => entry.key).sort()).toEqual([lead.key, localWorker.key].sort());
+  });
+
+  it("keeps remote worker reachable on its real device when filtered or when lead is invisible, and respects archived/deleted/failed filters", async () => {
+    const lead = session({
+      deviceId: "dev1",
+      engine: "claude",
+      nativeId: "lead-1",
+      title: "主控任务",
+      cwd: String.raw`D:\work\alpha`,
+      lastActivityAt: recent(2),
+    });
+    const remoteWorker = session({
+      deviceId: "dev2",
+      engine: "codex",
+      nativeId: "w-remote",
+      title: "远端工人",
+      cwd: "/Users/me/beta",
+      lastActivityAt: recent(1),
+    });
+    const makeRun = (status: CliTeamRunView["workers"][number]["status"] = "running"): CliTeamRunView => ({
+      id: "run-xdev-2",
+      leadKey: lead.key,
+      title: "跨设备协作",
+      status: "active",
+      limit: 5,
+      createdAt: recent(5),
+      updatedAt: recent(1),
+      workers: [{
+        id: "wr",
+        runId: "run-xdev-2",
+        name: "codex-1",
+        engine: "codex",
+        deviceId: "dev2",
+        sessionKey: remoteWorker.key,
+        cwd: remoteWorker.cwd,
+        role: "审查",
+        title: remoteWorker.title,
+        permissions: "readonly",
+        status,
+        createdAt: recent(3),
+        updatedAt: recent(1),
+      }],
+    });
+
+    // Filtering to dev2 shows remoteWorker in dev2's own beta folder.
+    await mountMulti([dev1, dev2], [lead, remoteWorker], { teams: indexTeams([makeRun()]) });
+    const pills = () => [...container.querySelectorAll<HTMLButtonElement>(".na-device-pills button")];
+    const dev2Pill = pills().find((btn) => btn.textContent?.includes("Mac Air"))!;
+    await click(dev2Pill);
+    expect(folders()).toEqual(["beta"]);
+    expect(titles(project("beta"))).toEqual(["远端工人"]);
+
+    // Back to all devices with lead archived: remoteWorker stays findable on dev2 under beta.
+    await click(pills()[0]!);
+    await mountMulti([dev1, dev2], [{ ...lead, archived: true }, remoteWorker], { teams: indexTeams([makeRun()]) });
+    expect(folders()).toEqual(["beta"]);
+    expect(titles(project("beta"))).toEqual(["远端工人"]);
+
+    // With lead visible, archived / deleted / failed worker stays hidden and never bypasses visibility filters.
+    await mountMulti([dev1, dev2], [lead, { ...remoteWorker, archived: true }], { teams: indexTeams([makeRun()]) });
+    expect(container.querySelector(`[data-session-key="${remoteWorker.key}"]`)).toBeNull();
+    expect(container.querySelector(".na-child-count")).toBeNull();
+
+    const deletedMeta = new Map<CliSessionKey, WorkbenchMeta>([[remoteWorker.key, { title: remoteWorker.title, deleted: true }]]);
+    await mountMulti([dev1, dev2], [lead, remoteWorker], { teams: indexTeams([makeRun()]), workbench: deletedMeta });
+    expect(container.querySelector(`[data-session-key="${remoteWorker.key}"]`)).toBeNull();
+
+    await mountMulti([dev1, dev2], [lead, remoteWorker], { teams: indexTeams([makeRun("failed")]) });
+    expect(container.querySelector(`[data-session-key="${remoteWorker.key}"]`)).toBeNull();
+  });
+
+  it("partitions multi-hop worker chains cleanly and keeps cross-device cycles on their own devices", () => {
+    const d1Lead = session({ deviceId: "dev1", nativeId: "l1", cwd: "/a" });
+    const d2Mid = session({ deviceId: "dev2", nativeId: "m2", cwd: "/b" });
+    const d3Leaf = session({ deviceId: "dev3", nativeId: "w3", cwd: "/c" });
+    const parents = new Map<CliSessionKey, CliSessionKey>([
+      [d2Mid.key, d1Lead.key],
+      [d3Leaf.key, d2Mid.key],
+    ]);
+    const chain = partitionDirectorySessionsByDevice(
+      ["dev1", "dev2", "dev3"],
+      [d1Lead, d2Mid, d3Leaf],
+      true,
+      (s) => parents.has(s.key),
+      (s) => parents.get(s.key),
+    );
+    expect(chain.get("dev1")?.map((s) => s.key)).toEqual([d1Lead.key, d2Mid.key, d3Leaf.key]);
+    expect(chain.get("dev2")).toEqual([]);
+    expect(chain.get("dev3")).toEqual([]);
+
+    const cycA = session({ deviceId: "dev1", nativeId: "ca", cwd: "/a" });
+    const cycB = session({ deviceId: "dev2", nativeId: "cb", cwd: "/b" });
+    const cycleParents = new Map<CliSessionKey, CliSessionKey>([
+      [cycA.key, cycB.key],
+      [cycB.key, cycA.key],
+    ]);
+    const cycle = partitionDirectorySessionsByDevice(
+      ["dev1", "dev2"],
+      [cycA, cycB],
+      true,
+      () => true,
+      (s) => cycleParents.get(s.key),
+    );
+    expect(cycle.get("dev1")?.map((s) => s.key)).toEqual([cycA.key]);
+    expect(cycle.get("dev2")?.map((s) => s.key)).toEqual([cycB.key]);
+
+    const isolated = partitionDirectorySessionsByDevice(
+      ["dev1", "dev2", "dev3"],
+      [d1Lead, d2Mid, d3Leaf],
+      false,
+      (s) => parents.has(s.key),
+      (s) => parents.get(s.key),
+    );
+    expect(isolated.get("dev1")?.map((s) => s.key)).toEqual([d1Lead.key]);
+    expect(isolated.get("dev2")?.map((s) => s.key)).toEqual([d2Mid.key]);
+    expect(isolated.get("dev3")?.map((s) => s.key)).toEqual([d3Leaf.key]);
   });
 });

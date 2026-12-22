@@ -708,7 +708,8 @@ describe("parseDeviceCliMessage", () => {
     const maxId = "r".repeat(CLI_LIMITS.requestId);
     const validCalls = [
       { type: "cli.team.call", callId: "c1", requestId: "req-team-1", ref, command: "start", args: { title: "t" } },
-      { type: "cli.team.call", callId: "c2", requestId: maxId, ref: null, command: "open", args: { sourceCwd: "C:/repo", agent: "codex" } },
+      { type: "cli.team.call", callId: "c1n", requestId: "req-team-1n", ref, command: "devices", args: {}, native: true },
+      { type: "cli.team.call", callId: "c2", requestId: maxId, ref: null, command: "open", args: {} },
       { type: "cli.secret.call", callId: "c3", requestId: "req-sec-1", ref, command: "request", args: { scene: "api" } },
       { type: "cli.todo.call", callId: "c4", requestId: "req-todo-1", ref, command: "list", args: {} },
       { type: "cli.memory.call", callId: "c5", requestId: "req-mem-1", ref, command: "search", args: { query: "q" } },
@@ -722,6 +723,52 @@ describe("parseDeviceCliMessage", () => {
         expect(parsed, `${msg.type}:${JSON.stringify(badReqId)}`).not.toBeNull();
         expect(parsed).not.toHaveProperty("requestId");
       }
+    }
+  });
+
+  it("validates top-level native flag on cli.team.call, limits ref:null to legacy open refusal, and never promotes args.native", () => {
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "n-1", ref, command: "pull", args: {}, native: true,
+    })).toEqual({
+      type: "cli.team.call", callId: "n-1", ref, command: "pull", args: {}, native: true,
+    });
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "n-2", ref, command: "pull", args: { native: true }, native: false,
+    })).toEqual({
+      type: "cli.team.call", callId: "n-2", ref, command: "pull", args: { native: true },
+    });
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "n-3", ref, command: "pull", args: { native: true },
+    })).toEqual({
+      type: "cli.team.call", callId: "n-3", ref, command: "pull", args: { native: true },
+    });
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "o-legacy", ref: null, command: "open", args: { agent: "codex", sourceCwd: "C:/repo" },
+    })).toEqual({
+      type: "cli.team.call", callId: "o-legacy", ref: null, command: "open", args: { agent: "codex", sourceCwd: "C:/repo" },
+    });
+
+    for (const bad of [
+      { type: "cli.team.call", callId: "b-1", ref, command: "pull", args: {}, native: "true" },
+      { type: "cli.team.call", callId: "b-2", ref, command: "pull", args: {}, native: 1 },
+      { type: "cli.team.call", callId: "b-3", ref, command: "pull", args: {}, native: null },
+      { type: "cli.team.call", callId: "b-4", ref: null, command: "devices", args: {} },
+      { type: "cli.team.call", callId: "b-5", ref: null, command: "start", args: {} },
+      { type: "cli.team.call", callId: "b-6", ref: null, command: "pull", args: {} },
+      { type: "cli.team.call", callId: "b-7", ref: null, command: "open", args: {}, native: true },
+      { type: "cli.secret.call", callId: "s-1", ref: null, command: "list", args: {} },
+      { type: "cli.memory.call", callId: "m-1", ref: null, command: "list", args: {} },
+      { type: "cli.todo.call", callId: "t-1", ref: null, command: "list", args: {} },
+      { type: "cli.kb.call", callId: "k-1", ref: null, command: "list", args: {} },
+    ]) {
+      expect(parseDeviceCliMessage(bad), JSON.stringify(bad)).toBeNull();
+    }
+
+    // Non-team calls drop any unknown top-level `native` key and remain strictly managed-only.
+    for (const type of ["cli.secret.call", "cli.todo.call", "cli.memory.call", "cli.kb.call"] as const) {
+      const parsed = parseDeviceCliMessage({ type, callId: "x-1", ref, command: "list", args: {}, native: true });
+      expect(parsed).toEqual({ type, callId: "x-1", ref, command: "list", args: {} });
+      expect(parsed).not.toHaveProperty("native");
     }
   });
 

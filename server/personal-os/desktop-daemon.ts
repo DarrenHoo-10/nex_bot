@@ -639,6 +639,11 @@ export class NexBotDesktopDaemon {
     return this.resolvedAgentEnv;
   }
 
+  private cliAgentsNodeOptions(agentEnv: NodeJS.ProcessEnv | undefined): boolean | Record<string, unknown> {
+    if (this.options.fixtureMode) return true;
+    return agentEnv ? { env: agentEnv, nativeNex: true } : { nativeNex: true };
+  }
+
   private assertOriginAllowed(origin: string): void {
     if (this.options.fixtureMode && !isPrivateOrigin(origin)) {
       throw new Error("Fixture mode only allows loopback or private-network Core origins");
@@ -3593,7 +3598,7 @@ export class NexBotDesktopDaemon {
 
       const nodeOptions: { autoConnect?: boolean; cliAgents?: boolean | Record<string, unknown> } & DeviceNodeRuntimeOptions = {
         autoConnect: false,
-        cliAgents: agentEnv && !this.options.fixtureMode ? { env: agentEnv } : true,
+        cliAgents: this.cliAgentsNodeOptions(agentEnv),
         computer: {
           getProtectedIdentities: () => this.collectProtectedIdentities(),
         },
@@ -3770,7 +3775,7 @@ export class NexBotDesktopDaemon {
       if (this.closed || !this.acceptingWork || this.runtime) return;
       const nodeOptions: { autoConnect?: boolean; cliAgents?: boolean | Record<string, unknown> } & DeviceNodeRuntimeOptions = {
         autoConnect: false,
-        cliAgents: agentEnv && !this.options.fixtureMode ? { env: agentEnv } : true,
+        cliAgents: this.cliAgentsNodeOptions(agentEnv),
         computer: {
           getProtectedIdentities: () => this.collectProtectedIdentities(),
         },

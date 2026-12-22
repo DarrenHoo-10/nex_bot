@@ -3226,6 +3226,7 @@ struct AgentSessionDetail: View {
             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
             permissionDetail: { model.permissionDetail($0, $1) },
             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
+            deviceName: { model.device($0)?.name },
             embedded: embedded
         )
     }
@@ -3465,7 +3466,8 @@ struct AgentSessionDetail: View {
                             onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
                             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
                             permissionDetail: { model.permissionDetail($0, $1) },
-                            onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) }
+                            onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
+                            deviceName: { model.device($0)?.name }
                         )
                         .frame(width: 360, height: 420)
                     }

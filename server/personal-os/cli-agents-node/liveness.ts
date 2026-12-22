@@ -200,6 +200,21 @@ export function codexWriter(home: string, threadId: string, options: CodexWriter
   return existsSync(locks) ? "no" : "unknown";
 }
 
+/** Best-effort live owner PID from `thread-writer-locks/<id>.lock`, or null when absent,
+ * exclusively locked (Windows EBUSY), unreadable, or dead. Device-only; never sent to Core. */
+export function codexWriterPid(home: string, threadId: string): number | null {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(threadId)) return null;
+  const lock = path.join(home, "thread-writer-locks", `${threadId}.lock`);
+  try {
+    if (!existsSync(lock)) return null;
+    const pid = lockPid(lock);
+    if (pid === null || !Number.isInteger(pid) || pid <= 1) return null;
+    return isPidAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
 function lockPid(file: string): number | null {
   // owner pid is a small JSON or plain number; anything else is "no pid"
   const text = readSmall(file);

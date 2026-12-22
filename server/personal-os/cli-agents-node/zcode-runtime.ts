@@ -512,6 +512,11 @@ export class ZcodeRuntime {
     return this.sessions.has(id);
   }
 
+  /** Live OS PIDs of NexBot-managed ZCode app-server processes (device-only). */
+  ownedPids(): ReadonlySet<number> {
+    return this.ownPids();
+  }
+
   private ownPids(): ReadonlySet<number> {
     const pids = new Set<number>();
     for (const proc of this.processes) if (proc.pid) pids.add(proc.pid);
@@ -599,6 +604,7 @@ export class ZcodeRuntime {
         ...(row.timeCreated > 0 ? { createdAt: row.timeCreated } : {}),
         lastActivityAt: row.timeUpdated,
         transcript: "",
+        ...(row.pids?.length ? { localProcess: { pids: [...row.pids], ...(row.sharedPid ? { sharedPid: true } : {}) } } : {}),
         ...(row.version ? { cliVersion: row.version } : {}),
         ...(row.model ? { model: row.model } : {}),
         ...(context ? { context } : {}),

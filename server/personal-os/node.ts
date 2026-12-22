@@ -1551,6 +1551,7 @@ export class DeviceNode {
       const fixtureAgentOverrides: Partial<CliAgentBridgeOptions> = this.fixtureMode
         ? {
             // Isolate fixture runs from real user CLI transcripts, accounts, desktop queues, proxies and sweep (P1.12).
+            nativeNex: false,
             claudeDirs: this.agent?.claudeDirs ?? [path.join(nodeDir, "fixture-claude")],
             codexHomes: this.agent?.codexHomes ?? [path.join(nodeDir, "fixture-codex")],
             zcodeHomes: this.agent?.zcodeHomes ?? [path.join(nodeDir, "fixture-zcode")],

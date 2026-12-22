@@ -129,11 +129,14 @@ function isTailTurnRunning(items: readonly CliItem[]): boolean {
 
 /** Live team runs (with volatile elapsedMs/tokens/context stats) consumed only while TeamPanel is open. */
 export const TeamLiveRunsContext = createContext<ReadonlyMap<CliSessionKey, readonly CliTeamRunView[]> | null>(null);
+/** All connected/known devices consumed only while TeamPanel is open so remote workers resolve their own target device. */
+export const TeamDevicesContext = createContext<readonly CliDeviceView[] | null>(null);
 
 function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessionKey; fallbackRuns: readonly CliTeamRunView[] } & Omit<TeamPanelProps, "runs">) {
   const liveMap = useContext(TeamLiveRunsContext);
+  const liveDevices = useContext(TeamDevicesContext);
   const runs = liveMap?.get(leadKey) ?? fallbackRuns;
-  return <TeamPanel runs={runs} {...props} />;
+  return <TeamPanel runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
 function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
