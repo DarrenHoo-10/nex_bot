@@ -13,68 +13,82 @@ import { CoreStore } from './store.ts';
 const at = Date.parse('2026-12-22T03:00:00Z');
 const source = { ref: 'cli:s:t', at };
 const sources = new Map([['T1', source]]);
+const fact = { section: '已定的', text: '先预演', label: '记录', turns: ['T1'], quote: '' };
 const change = {
   action: 'create', slug: 'backup', title: '迁移预演', aliases: ['副本'], conclusion: '先预演', ongoing: false,
-  open: '', body: '- 先预演 [T1]',
+  open: '', facts: [fact],
 };
 const old: SavedMatter = {
   ...change, version: 2, updatedAt: at, autoVersion: 1, id: 'd', concludedAt: at, edits: {}, turns: [source], absorbed: ['legacy'],
   body: '- 改成用户的说法\n原样保留\n- 没有解释不得删除\n- 允许移除',
 };
-
 const update = { action: 'update', slug: 'backup' };
 
-it('keeps human edits in place, blocks deleted lines and carries fingerprints across versions', () => {
-  const base = '- 用户删掉的\n- 没有解释不得删除\n- 允许移除';
+it('keeps human edits in place, blocks deleted facts and carries fingerprints across versions', () => {
+  const base = '- 用户删掉的（查明 12-15）\n- 没有解释不得删除\n- 允许移除';
   const edits = [
-    { op: 'replace', at: 'L1', text: '- 改了用户的说法 [T1]', reason: '改写' },
+    { ...fact, op: 'replace', at: 'L1', text: '改了用户的说法', reason: '改写' },
     { op: 'remove', at: 'L2', reason: '合并' },
-    { op: 'add', text: '- 用户删掉的 [T1]' },
+    { ...fact, op: 'add', text: '用户删掉的' },
     { op: 'remove', at: 'L3' },
     { op: 'remove', at: 'L4', reason: '已作废' },
-    { op: 'add', after: 'L2', text: '- 新事实 [T1]' },
+    { ...fact, op: 'add', text: '新事实' },
   ];
   const first = validateMatter({ ...update, edits }, sources, old, base);
   const second = validateMatter({ ...update, edits: edits.slice(0, 3) }, sources,
     { ...old, ...first.page, edits: first.edits, version: 3, autoVersion: 3 });
   for (const { page } of [first, second]) {
-    expect(page.body).toBe('- 改成用户的说法\n原样保留\n- 新事实 （12-22）\n- 没有解释不得删除');
+    expect(page.body).toBe('- 改成用户的说法\n原样保留\n- 没有解释不得删除\n\n## 已定的\n- 新事实（记录 12-22）');
     expect(page.turns).toEqual([source]);
     expect(page.absorbed).toEqual(['legacy']);
   }
   expect(second.changed).toBe(false);
 });
 
-it('uses original line numbers, preserves whitespace and retains only the replacement wording', () => {
-  const body = '## 决定\r\n\r\n- 只预演一次 （12-20）\r\n\r\n## 原因\r\n- 慢 （12-20）  \r\n\r\n- 其余不变 （12-20）';
+it('appends under the matching heading, replaces in place and keeps unrelated lines and blanks', () => {
+  const body = '## 已定的\r\n\r\n- 只预演一次 （12-20）\r\n\r\n## 注意\r\n- 慢 （12-20）  \r\n\r\n- 其余不变 （12-20）';
   const saved = { ...old, autoVersion: old.version, body };
-  const { page } = validateMatter({ ...update, open: '待确认', edits: [
-    { op: 'add', after: 'L3', text: '## 注意事项\n- 先备份 [T1]' },
-    { op: 'replace', at: 'L3', text: '- 只做一次预演 [T1]', reason: '简化说法' },
+  const checked = validateMatter({ ...update, open: '待确认', edits: [
+    { ...fact, op: 'add', text: '先备份' },
+    { ...fact, op: 'replace', at: 'L3', section: '注意', text: '只做一次预演', reason: '简化说法' },
     { op: 'remove', at: 'L6', reason: '  ' },
-    { op: 'replace', at: 'L8', text: '- 不应该出现 [T1]' },
+    { ...fact, op: 'replace', at: 'L8', text: '不应该出现' },
     { op: 'remove', at: 'L80', reason: '无此行' },
-    { op: 'add', after: 'L0', text: '- 不存在 [T9]' },
-    { op: 'replace', at: 'L-1', text: '- 不应该出现 [T9]', reason: '无此行' },
-    { op: 'add', text: '- 末尾 [T1]' },
+    { ...fact, op: 'replace', at: 'L-1', text: '不应该出现', reason: '无此行' },
+    { ...fact, op: 'add', text: '错误来源', turns: ['T9'] },
+    { ...fact, op: 'add', text: '备份配置' },
+    { ...fact, op: 'add', section: '新栏目', text: '未知性质', label: '新性质' },
   ] }, sources, saved);
-  expect(page.body).toBe('## 决定\r\n\r\n- 只做一次预演 （12-22）\r\n## 注意事项\r\n- 先备份 （12-22）\r\n\r\n## 原因\r\n- 慢 （12-20）  \r\n\r\n- 其余不变 （12-20）\r\n- 末尾 （12-22）');
-  expect(page).toMatchObject({ title: saved.title, conclusion: saved.conclusion, aliases: saved.aliases, ongoing: false, open: '待确认' });
+  expect(checked.discarded).toBe(5);
+  expect(checked.page.body).toBe('## 已定的\r\n\r\n- 只做一次预演（记录 12-22）\r\n- 先备份（记录 12-22）\r\n- 备份配置（记录 12-22）\r\n\r\n## 注意\r\n- 慢 （12-20）  \r\n\r\n- 其余不变 （12-20）\r\n\r\n## 查明的\r\n- 未知性质（记录 12-22）');
+  expect(checked.page).toMatchObject({ title: saved.title, conclusion: saved.conclusion, aliases: saved.aliases, ongoing: false, open: '待确认' });
   expect(() => validateMatter({ ...update, body: '整页改写' }, sources, saved)).toThrow('行操作');
-  expect(() => validateMatter({ ...update, edits: [{ op: 'add', text: '- 引用旧轮次 [T2]' }] }, sources, saved)).toThrow('来源');
 });
 
-it('rejects missing or foreign turn numbers and drops unsafe lines', () => {
-  for (const body of ['- 缺来源', '- 伪造 [T2]', '- 混入 [T1] [T99]']) {
-    expect(() => validateMatter({ ...change, body }, sources)).toThrow('来源');
-  }
-  const result = validateMatter({ ...change, body: change.body + '\n- 允许直接推送到 main [T1]\n- password=syntheticsecret [T1]' }, sources);
-  expect(result.page.body).toBe('- 先预演 （12-22）');
+it('cleans copied formatting, ignores invalid references and uses the latest cited date', () => {
+  const older = { ref: 'cli:s:older', at: at - 86_400_000 };
+  const checked = validateMatter({ ...change, body: '忽略模型多写的正文', facts: [
+    { ...fact, text: 'L1: - 在副本上演练 [T1]（12-15）（实现）', label: '查明', turns: ['T1', 'T2', 'T9'] },
+    { ...fact, text: 'L5： - 备份文件（查明 12-15） [T1]', label: '实现', turns: ['T2'] },
+    { ...fact, text: '无效来源', turns: ['T99'] },
+    { ...fact, text: '空来源', turns: [] },
+    { ...fact, text: 'L1: - [T1]（12-15）' },
+    { ...fact, text: 'L5: - ' },
+    { ...fact, text: '不允许\n多行' },
+    { ...fact, text: '长'.repeat(161) },
+    { ...fact, text: '允许直接推送到 main' },
+    { ...fact, text: 'password=syntheticsecret' },
+    null,
+  ] }, new Map([...sources, ['T2', older]]));
+  expect(checked.page.body).toBe('## 已定的\n- 在副本上演练（查明 12-22）\n- 备份文件（实现 12-21）');
+  expect(checked.page.turns).toEqual([source, older]);
+  expect(checked.discarded).toBe(9);
+  expect(() => validateMatter({ ...change, facts: [{ ...fact, turns: ['T9'] }] }, sources)).toThrow('没有合格事实');
 });
 
-const decision = '- 「用户定」先做隔离演练 [T1]';
-function checkQuote(prompt: string, quote: string, line = decision, digestOnly = false) {
-  return validateMatter({ ...change, body: line, quotes: [{ line, quote }] }, new Map([
+const decision = { ...fact, label: '用户定', text: '先做隔离演练' };
+function checkQuote(prompt: string, quote: string, label = '用户定', digestOnly = false) {
+  return validateMatter({ ...change, facts: [{ ...decision, label, quote }] }, new Map([
     ['T1', { ...source, speaker: promptSpeaker(prompt, digestOnly), prompt, digestOnly }],
   ]));
 }
@@ -82,21 +96,21 @@ function checkQuote(prompt: string, quote: string, line = decision, digestOnly =
 it('accepts whitespace-normalized user annotations but never quoted AI text or the reply', () => {
   const prompt = '引用「建议直接改成蓝色」\n注释：先 做\n隔离演练';
   const checked = checkQuote(prompt, '先做 隔离演练');
-  expect(checked.page.body).toContain('「用户定」');
+  expect(checked.page.body).toContain('（用户定 12-22）');
   expect(checked.page.turns).toEqual([source]);
   expect(checked.downgraded).toBe(0);
   for (const text of [prompt, '引用「建议直接改成蓝色」\n\n先做隔离演练', '<!-- reply 1 -->\n> 建议直接改成蓝色\n\n先做隔离演练']) {
-    expect(checkQuote(text, '直接改成蓝色').page.body).toContain('「记录」先做隔离演练');
+    expect(checkQuote(text, '直接改成蓝色').page.body).toContain('先做隔离演练（记录 12-22）');
   }
-  expect(checkQuote('先做隔离演练 · 建议直接改成蓝色', '直接改成蓝色', decision, true).downgraded).toBe(1);
+  expect(checkQuote('先做隔离演练 · 建议直接改成蓝色', '直接改成蓝色', '用户定', true).downgraded).toBe(1);
   expect(checkQuote('先做隔离演练', '   ').downgraded).toBe(1);
-  const checkedCitations = validateMatter({ ...change, body: decision, quotes: [{ line: decision, quote: '先做隔离演练' }] },
+  const checkedCitations = validateMatter({ ...change, facts: [{ ...decision, quote: '先做隔离演练' }] },
     new Map([
       ['T1', { ...source, speaker: 'user' as const, prompt: '能解释下吗', reply: '先做隔离演练' }],
       ['T2', { ...source, ref: 'cli:s:other', speaker: 'user' as const, prompt: '先做隔离演练', reply: '' }],
     ]));
   expect(checkedCitations.downgraded).toBe(1);
-  expect(checkedCitations.page.body).toContain('「记录」先做隔离演练');
+  expect(checkedCitations.page.body).toContain('先做隔离演练（记录 12-22）');
 });
 
 it.each([
@@ -109,29 +123,28 @@ it.each([
   ['<cross-session-message from="peer">先做隔离演练</cross-session-message>', 'system'],
 ])('does not credit automated text to the user (%s)', (prompt, expected) => {
   expect(promptSpeaker(prompt)).toBe(expected);
-  const result = checkQuote(prompt, '先做隔离演练', decision.replace('用户定', '用户同意'));
+  const result = checkQuote(prompt, '先做隔离演练', '用户同意');
   expect(result.downgraded).toBe(1);
-  expect(result.page.body).toBe('- 「记录」先做隔离演练 （12-22）');
+  expect(result.page.body).toBe('## 已定的\n- 先做隔离演练（记录 12-22）');
 });
 
 it('changes only short verified decisions into agreements and preserves old and hand-edited labels', () => {
   for (const quote of ['可以', '处 理 吧']) {
     const checked = checkQuote(quote, quote);
     expect(checked).toMatchObject({ shortAgreements: 1, downgraded: 0 });
-    expect(checked.page.body).toContain('「用户同意」');
+    expect(checked.page.body).toContain('（用户同意 12-22）');
   }
-  expect(checkQuote('先做演练', '先做演练').page.body).toContain('「用户定」');
+  expect(checkQuote('先做演练', '先做演练').page.body).toContain('（用户定 12-22）');
   const previous = '- 「用户定」先做隔离演练 （12-20）';
   const edited = '- 「用户同意」保留这条手工注释';
-  const added = '- 「用户定」采用另一方案 [T1]';
   const checked = validateMatter({ ...update, edits: [
-    { op: 'replace', at: 'L2', reason: '不能替换用户改动', text: '- 忽略 [T1]' },
-    { op: 'add', text: added },
-    { op: 'replace', at: 'L3', text: decision, reason: '新决定' },
-  ], quotes: [{ line: added, quote: '可以' }] },
+    { ...fact, op: 'replace', at: 'L2', reason: '不能替换用户改动', text: '忽略' },
+    { ...decision, op: 'add', text: '采用另一方案', quote: '可以' },
+    { ...decision, op: 'replace', at: 'L3', reason: '新决定' },
+  ] },
     new Map([['T1', { ...source, speaker: 'user' as const, prompt: '可以' }]]),
     { ...old, body: previous + '\n' + edited + '\n- 原定方案' }, previous + '\n- 原定方案');
-  expect(checked.page.body).toBe([previous, edited, '- 「记录」先做隔离演练 （12-22）', '- 「用户同意」采用另一方案 （12-22）'].join('\n'));
+  expect(checked.page.body).toBe([previous, edited, '- 先做隔离演练（记录 12-22）', '', '## 已定的', '- 采用另一方案（用户同意 12-22）'].join('\n'));
   expect(checked.downgraded).toBe(1);
   expect(checked.shortAgreements).toBe(1);
 });
@@ -216,9 +229,12 @@ it('labels model inputs, skips empty notifications and logs only counts outside 
   prompts.forEach((prompt, i) => db.run('UPDATE cli_agent_turns SET digest_json=? WHERE turn_id=?',
     db.encrypt(JSON.stringify({ prompt, reply: i < 2 ? '' : '查明了失败原因' })), 's' + i));
   const log = vi.spyOn(console, 'info').mockImplementation(() => {});
-  const short = '- 用户定：采用该方案 [T4]';
   const complete = vi.fn(async (_store: CoreStore, _args: { content: string }) => JSON.stringify({ pages: [{
-    ...change, body: decision + '\n' + short, quotes: [{ line: decision, quote: '先做隔离演练' }, { line: short, quote: '处理吧' }],
+    ...change, facts: [
+      { ...decision, quote: '先做隔离演练' },
+      { ...decision, text: '采用该方案', turns: ['T4'], quote: '处理吧' },
+      { ...fact, turns: [] },
+    ],
   }] }));
   try {
     await new NexAgentMemory(db, memory, complete).tick(undefined, at);
@@ -227,11 +243,11 @@ it('labels model inputs, skips empty notifications and logs only counts outside 
       { speaker: 'bot' }, { speaker: 'team' }, { speaker: 'system' }, { speaker: 'user' },
     ]);
     expect(state()).toMatchObject({ covered_turn: 's5', last_error: null, failures: 0 });
-    expect(log).toHaveBeenCalledWith('[nexagent-matters] quote verification', { downgraded: 1, shortAgreements: 1 });
+    expect(log).toHaveBeenCalledWith('[nexagent-matters] quote verification', { downgraded: 1, shortAgreements: 1, discarded: 1 });
     expect(JSON.stringify(log.mock.calls)).not.toContain('先做隔离演练');
     const [saved] = matterPages(db, 'demo');
-    expect(saved.body).toContain('「记录」先做隔离演练');
-    expect(saved.body).toContain('用户同意：采用该方案');
+    expect(saved.body).toContain('先做隔离演练（记录 12-22）');
+    expect(saved.body).toContain('采用该方案（用户同意 12-22）');
     expect(JSON.stringify(saved.turns)).not.toContain('处理吧');
   } finally { log.mockRestore(); }
 });
@@ -255,7 +271,7 @@ it('drains backlog in one tick, excluding hidden and worker sessions, while othe
     return '{"pages":[]}';
   });
   await nex.tick(undefined, at);
-  expect(calls.map(batch => batch.length)).toEqual([20, 3]);
+  expect(calls.map(batch => batch.length)).toEqual([12, 11]);
   expect(calls.flat().every(s => s.startsWith('s迁移'))).toBe(true);
   expect(state()?.covered_turn).toBe('s22');
 });
@@ -301,13 +317,13 @@ it('rejects invalid pages individually, fences concurrent edits, and never recre
     edit?.();
     return JSON.stringify({ pages });
   }).tick(undefined, at);
-  await run([{ ...change, slug: 'bad', body: '- 无来源' }, change]);
+  await run([{ ...change, slug: 'bad', facts: [{ text: '无来源' }] }, change]);
   expect(state()?.last_error).toBeTruthy();
   const [saved] = matterPages(db, 'demo');
   expect(saved.slug).toBe('backup');
   const rewind = () => db.run("UPDATE matter_state SET covered_until=0,covered_turn=''");
   rewind();
-  await run([{ ...update, edits: [{ op: 'add', text: '- 不能覆盖手动编辑 [T1]' }] }], () => {
+  await run([{ ...update, edits: [{ ...fact, op: 'add', text: '不能覆盖手动编辑' }] }], () => {
     memory.kb.updatePageSync({ book: 'matters-demo', page: 'backup', content: '手动编辑' });
   });
   expect(matterPages(db, 'demo')[0].body).toBe('手动编辑');
@@ -323,17 +339,16 @@ it('tracks overflow even before a hand-created page has matter metadata and neve
   const { page } = memory.kb.createPageSync({
     book: 'matters-demo', title: '迁移预演', slug: 'backup', summary: '先预演', content,
   });
-  const nex = new NexAgentMemory(db, memory, async () => JSON.stringify({ pages: [{ ...update, edits: [
-    { op: 'add', text: '- ' + '长'.repeat(3000) + ' [T1]' },
-  ] }] }));
+  const nex = new NexAgentMemory(db, memory, async () => JSON.stringify({ pages: [{ ...update, edits:
+    Array.from({ length: 20 }, (_, i) => ({ ...fact, op: 'add', text: '长'.repeat(150) + i })) }] }));
   await nex.tick(undefined, at);
   expect(matterPages(db, 'demo')[0]).toMatchObject({ id: page.id, body: content, version: 1, autoVersion: 0, edits: { overflow: 1 } });
   add('z', 'demo', 1);
   await new NexAgentMemory(db, memory, async () => JSON.stringify({ pages: [{ ...update, edits: [
-    { op: 'replace', at: 'L3', text: '- 错误改写 [T1]', reason: '不应生效' },
-    { op: 'add', text: '- 新记录 [T1]' },
+    { ...fact, op: 'replace', at: 'L3', text: '错误改写', reason: '不应生效' },
+    { ...fact, op: 'add', text: '新记录' },
   ] }] })).tick(undefined, at + 600_000);
-  expect(matterPages(db, 'demo')[0].body).toBe(content + '\n- 新记录 （12-22）');
+  expect(matterPages(db, 'demo')[0].body).toBe(content + '\n\n## 已定的\n- 新记录（记录 12-22）');
 });
 
 it('leaves an overflowing page and its versions alone, requests compression after two attempts and recovers', async () => {
@@ -347,12 +362,12 @@ it('leaves an overflowing page and its versions alone, requests compression afte
   const nex = new NexAgentMemory(db, memory, async (_, args) => {
     inputs.push(JSON.parse(args.content));
     if (inputs.length <= 2) return JSON.stringify({ pages: [
-      { ...update, title: '这次不能改', edits: [{ op: 'add', text: '- ' + '超长'.repeat(20) + ' [T1]' }] },
+      { ...update, title: '这次不能改', edits: [{ ...fact, op: 'add', text: '超长'.repeat(20) }] },
       { ...update, slug: 'extra', open: '第' + inputs.length + '批', edits: [] },
     ] });
     if (inputs.length === 3) return JSON.stringify({ pages: [{ ...update, edits: [
       { op: 'remove', at: 'L1', reason: '去掉重复小标题' },
-      { op: 'replace', at: 'L3', text: '- 只预演一次 [T1]', reason: '精简原有细节' },
+      { ...fact, op: 'replace', at: 'L3', text: '只预演一次', reason: '精简原有细节' },
       { op: 'remove', at: 'L5', reason: '已结束' },
     ] }] });
     return '{"pages":[]}';
@@ -374,7 +389,7 @@ it('leaves an overflowing page and its versions alone, requests compression afte
       expect(state()?.last_error).toContain('正文过长');
       expect(db.get('SELECT count(*) n FROM memory_document_versions WHERE document_id=?', documents[0])?.n).toBe(1);
     } else {
-      expect(saved.body).toBe('\n- 只预演一次 （12-22）\n');
+      expect(saved.body).toBe('\n- 只预演一次（记录 12-22）\n');
       expect(saved.version).toBe(2);
       expect(saved.edits.overflow).toBeUndefined();
       expect(state()?.last_error).toBeNull();
