@@ -1263,7 +1263,11 @@ public final class WorkspaceStore {
                 guard seq > (notifiedBotSeqs[bot.id] ?? 0) else { continue }
                 notifiedBotSeqs[bot.id] = seq
             }
-            notify(reply.title, reply.body, bot.id, reply.kind)
+            if reply.kind == .knowledgeReminder {
+                notify(reply.title, "有新的主动提醒，打开 NexBot 查看", bot.id, .knowledgeReminder)
+            } else {
+                notify(reply.title, reply.body, bot.id, reply.kind)
+            }
             #else
             guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
             if bot.lastMessageIsKnowledgeReminder {

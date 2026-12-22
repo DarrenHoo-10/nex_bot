@@ -980,6 +980,7 @@ export class AgentModule {
             const message = unreadBotMessage(this.store, { botId: String(row.id) });
             const preview = message && botMessagePreview(this.runtime.vault, message);
             row.notification_seq = message?.seq ?? 0;
+            row.notification_is_knowledge_reminder = String(message?.source_key).startsWith("knowledge-reminder:") ? 1 : 0;
             row.notification_preview = preview?.body ?? null;
             row.notification_urgent = preview?.urgent ? 1 : 0;
             row.notification_report = preview?.report ? 1 : 0;

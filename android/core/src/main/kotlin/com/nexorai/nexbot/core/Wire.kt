@@ -151,6 +151,8 @@ data class BotRow(
     @SerialName("notification_urgent") val notificationUrgent: Boolean? = null,
     @SerialName("notification_report") val notificationReport: Boolean? = null,
     @SerialName("notification_report_title") val notificationReportTitle: String? = null,
+    @SerialName("appearance_json") val appearanceJson: String? = null,
+    @SerialName("created_at") val createdAt: Long? = null,
 )
 
 @Serializable

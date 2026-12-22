@@ -30,6 +30,7 @@ final class RemoteNotifications {
         let bundleID: String
         let token: String
         let liveToken: String?
+        let appearance: String
         let payload: MobileNotificationPreference.RegistrationPayload
     }
 
@@ -429,6 +430,9 @@ final class RemoteNotifications {
         sync(automatic: false)
     }
 
+    /// Pushed Live Activity updates carry the app's appearance, so Core has to know about a change.
+    func appearanceChanged() { sync(automatic: false) }
+
     func toggleBotReply(_ botID: String) {
         guard !coreID.isEmpty else { return }
         authGuard.recordMutation()
@@ -450,6 +454,7 @@ final class RemoteNotifications {
             bundleID: bundleID,
             token: token,
             liveToken: liveToken,
+            appearance: AppAppearance.current.rawValue,
             payload: payload
         )
         let job: MobilePushSyncState<UploadTarget>.Job
@@ -491,7 +496,8 @@ final class RemoteNotifications {
                         activityCliEnabled: t.payload.activityCliEnabled,
                         notificationsEnabled: t.payload.notificationsEnabled,
                         replyMode: t.payload.replyMode,
-                        mutedBotIDs: t.payload.mutedBotIDs
+                        mutedBotIDs: t.payload.mutedBotIDs,
+                        appearance: t.appearance
                     )
                 } catch {
                     registered = nil

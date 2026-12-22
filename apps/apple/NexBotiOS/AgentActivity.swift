@@ -9,6 +9,7 @@ struct AgentActivityObserver: View {
     let session: String?
     @Environment(\.scenePhase) private var phase
     @AppStorage("nexbot.liveActivity") private var enabled = true
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
 
     private struct Candidate {
         let key: String
@@ -63,7 +64,8 @@ struct AgentActivityObserver: View {
                         phase: item.phase.rawValue,
                         rank: item.rank,
                         title: CliNotify.mobileTitle(item.mobileTitle),
-                        preview: item.phase == .working ? "" : (item.mobilePreview ?? ""),
+                        // Core sets a working preview only for collaboration progress.
+                        preview: item.mobilePreview ?? "",
                         since: item.since,
                         source: "agent",
                         botId: nil
@@ -110,6 +112,7 @@ struct AgentActivityObserver: View {
                     }
                 }
                 summary.items = details
+                summary.theme = appearance == AppAppearance.system.rawValue ? nil : appearance
                 state = summary
             }
         }
@@ -118,6 +121,7 @@ struct AgentActivityObserver: View {
 
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
+            .onChange(of: appearance) { _, _ in RemoteNotifications.shared.appearanceChanged() }
             .onChange(of: input, initial: true) { _, next in
                 guard AgentNotifier.shared.connectedWorkspace === workspace else { return }
                 AgentActivity.shared.apply(scope: next.scope, foreground: next.foreground, state: next.state)

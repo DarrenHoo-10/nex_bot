@@ -140,7 +140,13 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(report.kind.passive)
         XCTAssertFalse(report.kind.silentActive)
         XCTAssertTrue(BotNotificationKind.reply.requiresReplyOptIn)
-        XCTAssertTrue(BotNotificationKind.reply.passive)
+        XCTAssertFalse(BotNotificationKind.reply.passive)
+        XCTAssertTrue(BotNotificationKind.reply.silentActive)
+        let reminder = try decode(Bot.self, """
+        {"id":"b","unread_count":1,"notification_seq":2,"notification_is_knowledge_reminder":1,
+         "last_message_is_knowledge_reminder":0,"notification_preview":"有新的主动提醒"}
+        """)
+        XCTAssertEqual(reminder.mobileReply(after: prior)?.kind, .knowledgeReminder)
         XCTAssertTrue(BotNotificationKind.report.requiresReplyOptIn)
         XCTAssertFalse(BotNotificationKind.report.passive)
         XCTAssertTrue(BotNotificationKind.report.silentActive)
@@ -725,15 +731,15 @@ final class ProtocolTests: XCTestCase {
             ),
             .present(banner: true, list: true, sound: true)
         )
-        // Throttled urgent alert downgraded to .passive stays quietly in Notification Center (.list only, no banner).
+        // A second approval in cooldown still shows a silent banner.
         XCTAssertEqual(
             MobileForegroundNotificationPolicy.decide(
                 activeSessionID: "sess-a", payloadSessionID: "sess-a",
                 cliSessionKey: "d:claude:s1", botID: nil, botKind: nil,
-                interruptionLevel: .passive, hasSound: false,
+                interruptionLevel: .active, hasSound: false,
                 isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
             ),
-            .present(banner: false, list: true, sound: false)
+            .present(banner: true, list: true, sound: false)
         )
         // Viewing the exact same CLI session suppresses the notification.
         XCTAssertEqual(
@@ -745,13 +751,12 @@ final class ProtocolTests: XCTestCase {
             ),
             .suppress
         )
-        // Ordinary .passive Bot reply suppressed when actively viewing that Bot;
-        // on Bot list (activeBotID == nil) or another tab it enters .list quietly WITHOUT forcing a banner.
+        // Ordinary replies show a silent banner outside the active chat.
         XCTAssertEqual(
             MobileForegroundNotificationPolicy.decide(
                 activeSessionID: "sess-a", payloadSessionID: "sess-a",
                 cliSessionKey: nil, botID: "bot-1", botKind: "reply",
-                interruptionLevel: .passive, hasSound: false,
+                interruptionLevel: .active, hasSound: false,
                 isViewingCliSession: { _ in false }, activeBotID: "bot-1", preference: allOn
             ),
             .suppress
@@ -760,10 +765,10 @@ final class ProtocolTests: XCTestCase {
             MobileForegroundNotificationPolicy.decide(
                 activeSessionID: "sess-a", payloadSessionID: "sess-a",
                 cliSessionKey: nil, botID: "bot-1", botKind: "reply",
-                interruptionLevel: .passive, hasSound: false,
+                interruptionLevel: .active, hasSound: false,
                 isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
             ),
-            .present(banner: false, list: true, sound: false)
+            .present(banner: true, list: true, sound: false)
         )
         // Bot task completion report (.active, no sound) shows silent banner + list when not viewing that Bot.
         XCTAssertEqual(
@@ -780,7 +785,7 @@ final class ProtocolTests: XCTestCase {
             MobileForegroundNotificationPolicy.decide(
                 activeSessionID: "sess-a", payloadSessionID: "sess-a",
                 cliSessionKey: nil, botID: "muted-bot", botKind: "reply",
-                interruptionLevel: .passive, hasSound: false,
+                interruptionLevel: .active, hasSound: false,
                 isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
             ),
             .suppress

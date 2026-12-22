@@ -14,9 +14,15 @@ import { ClientIdentity } from "../clients.ts";
 import { CoreStore, hash } from "../store.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
 import { parseServerMessage, type CliRequestView, type CliSessionKey } from "../../../shared/cli-agents.ts";
-import type { CliAgentHub } from "./hub.ts";
+import { BotLinks } from "./bot-links.ts";
+import { notificationText } from "../notification-preview.ts";
+import { activityState } from "../live-activity.ts";
+import { WorkspacePush } from "../push.ts";
+import { Vault } from "../vault.ts";
+import { CliAgentHub } from "./hub.ts";
 import {
   ATTENTION_GRACE_MS,
+  TEAM_PROGRESS_GRACE_MS,
   CliAttention,
   CliInputGuard,
   DRAFT_TTL_MS,
@@ -439,6 +445,206 @@ describe("isCliReplyQuestion", () => {
     "let me know" + "x".repeat(400),
   ])("ignores statements, earlier paragraphs and code %#", text => {
     expect(isCliReplyQuestion(text)).toBe(false);
+  });
+});
+
+describe("collaboration attention", () => {
+  function team() {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-attention-team-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new CoreStore(dir, randomBytes(32), OWNER);
+    cleanups.push(() => store.close());
+    const hub = new CliAgentHub(store, { sendCli() {}, sendCliBinary() {} }, () => {});
+    cleanups.push(() => hub.close());
+    const vault = new Vault(store);
+    hub.notificationText = (...args) => notificationText(vault, ...args);
+    const links = new BotLinks(store, hub, { systemInput: () => null, mainConversation: () => "", publish() {}, changed() {} });
+    cleanups.push(() => links.close());
+    const attention = new CliAttention(store, hub, links, () => {}, { debounceMs: 10 });
+    cleanups.push(() => attention.close());
+    const lead: CliSessionKey = "main:claude:lead", worker: CliSessionKey = "other:claude:worker";
+    for (const [device, name] of [["main", "lead"], ["other", "worker"]]) {
+      hub.deviceOnline(device, { version: 1, engines: ["claude"], terminal: { name: "herdr-core", version: "1", ready: true } });
+      hub.fromDevice(device, { type: "cli.sessions", full: true, seq: ++seq, removes: [],
+        upserts: [wire(name, "/work", { state: name === "lead" ? "idle" : "running" })] });
+    }
+    fakeTime(attention);
+    const times = { created_at: Date.now(), updated_at: Date.now() };
+    store.insert("cli_team_runs", { id: "run", lead_key: lead, device_id: "main", title: "协作", cwd: "/work",
+      status: "active", limits_json: "{}", ...times });
+    store.insert("cli_team_workers", { id: "w", run_id: "run", name: "api", engine: "claude", device_id: "other",
+      session_key: worker, cwd: "/work", permissions: "ask", status: "active", ...times });
+    store.insert("cli_team_tasks", { id: "task", run_id: "run", worker_id: "w", title: "检查", spec: store.encrypt("检查"),
+      status: "running", ...times });
+    store.insert("cli_team_dispatches", { id: "dispatch", task_id: "task", worker_id: "w", status: "running", ...times });
+    const view = () => attention.snapshot().sessions.find(v => v.key === lead);
+    function finish(turn: number, text: string, actor = "team:run:lead", error = false) {
+      store.insert("cli_agent_ops", { id: "op" + turn, device_id: "main", session_key: lead, op: "send",
+        args_json: "{}", status: "succeeded", created_by: actor, created_at: Date.now() });
+      hub.fromDevice("main", { type: "cli.items", ref: "claude:lead",
+        items: [{ kind: "assistant", id: "msg" + turn, ts: turn * 1000 - 1, text, replyPhase: "final" }] });
+      hub.fromDevice("main", { type: "cli.turn", ref: "claude:lead", turn, endedAt: turn * 1000,
+        reason: error ? "error" : "end", ...(error ? { error: text } : {}) });
+      vi.advanceTimersByTime(15);
+    }
+    return { store, lead, worker, attention, hub, view, finish, links, vault };
+  }
+
+  it("defers user and intermediate wakeups, then shows only the final reply even after nex done", () => {
+    const { store, attention, view, finish } = team();
+    const results: string[] = [];
+    attention.onChange(s => { for (const v of s.sessions) if (v.phase === "done") results.push(v.mobilePreview!); });
+    finish(1, "派发检查", "owner");
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    expect(view()).toMatchObject({ phase: "working", mobilePreview: "1 个工人，0 个已完成" });
+    finish(2, "继续等其他报告");
+    vi.advanceTimersByTime(TEAM_PROGRESS_GRACE_MS);
+    expect(view()?.phase).toBe("working");
+    store.run("UPDATE cli_team_runs SET status='finished',finished_at=?", Date.now());
+    finish(3, "接口检查通过");
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    expect(results).toEqual(["接口检查通过"]);
+    expect(attention.counts()).toEqual({ unread: 1, needsYou: 0 });
+    attention.flush();
+    expect(results).toHaveLength(1);
+  });
+
+  it("sends only the lead reply after worker questions, failures and an automatic summary", async () => {
+    const { store, lead, hub, attention, finish, vault } = team();
+    const sent: string[] = [];
+    const push = new WorkspacePush(store, { topic: "ios.test", send: async request => {
+      sent.push(request.payload);
+      return { status: 200 };
+    } }, vault, async () => true);
+    cleanups.push(() => push.close());
+    const clients = new ClientIdentity(store);
+    const client = clients.login(clients.invite("phone").code, "phone");
+    push.register(client.sessionId, { platform: "ios", bundleId: "ios.test", environment: "sandbox",
+      token: "ab".repeat(32), cliEnabled: true, replyBotIds: [] });
+    push.observe(hub, attention);
+    finish(1, "已派发", "owner");
+    hub.fromDevice("other", { type: "cli.sessions", full: false, seq: ++seq, removes: [], upserts: [wire("worker", "/work")] });
+    hub.fromDevice("other", { type: "cli.items", ref: "claude:worker",
+      items: [{ kind: "assistant", id: "q", ts: 999, text: "请主会话检查？", replyPhase: "final" }] });
+    hub.fromDevice("other", { type: "cli.turn", ref: "claude:worker", turn: 1, endedAt: 1000, reason: "end" });
+    await vi.advanceTimersByTimeAsync(ATTENTION_GRACE_MS);
+    hub.fromDevice("other", { type: "cli.turn", ref: "claude:worker", turn: 2, endedAt: 2000, reason: "error", error: "检查失败" });
+    await vi.advanceTimersByTimeAsync(ATTENTION_GRACE_MS);
+    expect(sent).toEqual([]);
+    store.run("UPDATE cli_team_dispatches SET status='reported'");
+    finish(2, "接口检查结果已汇总");
+    await vi.advanceTimersByTimeAsync(ATTENTION_GRACE_MS);
+    hub.notifyTeam({});
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0])).toMatchObject({ cliSessionKey: lead,
+      aps: { alert: { body: "接口检查结果已汇总" }, "interruption-level": "active" } });
+  });
+
+  it("keeps a pre-restart deferred reply in the list without replaying an alert", () => {
+    const { store, attention, hub, links, finish, lead } = team();
+    finish(1, "已分配检查");
+    attention.close();
+    const restarted = new CliAttention(store, hub, links, () => {});
+    cleanups.push(() => restarted.close());
+    expect(restarted.snapshot().sessions.find(s => s.key === lead)?.phase).toBe("working");
+    hub.deviceOffline("other");
+    vi.advanceTimersByTime(TEAM_PROGRESS_GRACE_MS);
+    expect(restarted.snapshot().sessions.find(s => s.key === lead)).toMatchObject({ phase: "done", mobileSilent: true });
+  });
+
+  it("does not promote a mismatched run, worker, or stale actor after finish", () => {
+    const { store, view, finish } = team();
+    store.run("UPDATE cli_team_runs SET status='finished',finished_at=?", Date.now() - 1);
+    for (const [index, actor] of ["team:other:lead", "team:run:worker", "team:run:lead", "secret:req", "supervisor"].entries()) {
+      finish(index + 1, "继续吗？", actor);
+      vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+      expect(view()).toBeUndefined();
+    }
+  });
+
+  it("surfaces lead questions and failures immediately except while supervised", () => {
+    const { store, lead, view, finish } = team();
+    finish(1, "现在发布吗？");
+    expect(view()?.phase).toBe("asked");
+    finish(2, "连接中断", "team:run:lead", true);
+    expect(view()?.phase).toBe("error");
+    store.insert("cli_agent_supervision_actions", { id: "retry", session_key: lead, ended_at: 3000, turn: 3,
+      kind: "retry", attempt: 1, due_at: Date.now(), status: "pending", created_at: Date.now() });
+    finish(3, "自动重试", "owner", true);
+    expect(view()?.phase).toBe("working");
+    store.run("UPDATE cli_team_runs SET status='finished',finished_at=?", Date.now());
+    finish(4, "汇总失败", "team:run:lead", true);
+    expect(view()?.phase).toBe("error");
+  });
+
+  it("releases an offline worker by timer and never delays an offline lead", () => {
+    const { attention, hub, view, finish } = team();
+    finish(1, "检查已派发");
+    hub.deviceOffline("other");
+    const phases: string[] = [];
+    attention.onChange(s => phases.push(...s.sessions.map(v => v.phase)));
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    expect(view()?.phase).toBe("working");
+    vi.advanceTimersByTime(TEAM_PROGRESS_GRACE_MS - ATTENTION_GRACE_MS);
+    expect(phases).toContain("done");
+    expect(view()?.phase).toBe("done");
+    hub.deviceOnline("other", { version: 1, engines: ["claude"], terminal: { name: "herdr-core", version: "1", ready: true } });
+    hub.deviceOffline("main");
+    expect(view()?.phase).toBe("done");
+  });
+
+  it("recomputes on pending or queued lead mail, held mail, ready tasks and pause", () => {
+    const { store, hub, view, finish } = team();
+    finish(1, "检查已派发", "owner");
+    vi.advanceTimersByTime(ATTENTION_GRACE_MS);
+    store.run("UPDATE cli_team_dispatches SET status='reported'");
+    store.insert("cli_team_mail", { id: "mail", run_id: "run", seq: 1, sender: "worker:w", recipient: "lead",
+      type: "report", subject: "报告", body: "ok", status: "pending", created_at: Date.now() });
+    hub.notifyTeam({});
+    expect(view()?.mobilePreview).toBe("1 个工人，1 个已完成");
+    store.run("UPDATE cli_team_mail SET hold_reason='pull'");
+    hub.notifyTeam({});
+    expect(view()?.phase).toBe("done");
+    store.run("UPDATE cli_team_mail SET hold_reason=NULL");
+    for (const status of ["queued", "held"]) {
+      store.run("UPDATE cli_team_mail SET status=?", status);
+      hub.notifyTeam({});
+      expect(view()?.phase).toBe(status === "held" ? "done" : "working");
+    }
+    store.run("UPDATE cli_team_tasks SET status='ready',updated_at=?", Date.now());
+    store.run("UPDATE cli_team_workers SET status='starting'");
+    hub.notifyTeam({});
+    expect(view()?.phase).toBe("working");
+    store.run("UPDATE cli_team_runs SET status='paused'");
+    hub.notifyTeam({});
+    expect(view()?.phase).toBe("done");
+  });
+
+  it("keeps held cards silent and counts released approvals, questions and secrets only on the lead", () => {
+    const { hub, worker, lead, attention, view, finish } = team();
+    finish(1, "检查已派发");
+    const release = hub.addRequestHider(card => card.id === "approval");
+    const expiresAt = Date.now() + 60_000;
+    hub.fromDevice("other", { type: "cli.request", ref: "claude:worker", id: "approval", kind: "permission",
+      tool: "Bash", summary: "private command", expiresAt });
+    expect(view()?.phase).toBe("working");
+    release();
+    hub.notifyRequestsChanged(worker);
+    expect(view()?.phase).toBe("needs_you");
+    hub.fromDevice("other", { type: "cli.request", ref: "claude:worker", id: "question", kind: "question",
+      tool: "Ask", summary: "确认时间？", expiresAt });
+    hub.secretRequestsProvider = key => key && key !== worker ? [] : [{ id: "secret", key: worker, kind: "secret-fill",
+      tool: "secret", summary: "private", createdAt: Date.now(), expiresAt }];
+    hub.notifyRequestsChanged(worker);
+    expect(view()?.workerCards?.map(c => c.preview)).toEqual([
+      "工人 api：需要执行终端命令，允许吗？", "工人 api：确认时间？", "工人 api：请填写密钥",
+    ]);
+    const snapshot = attention.snapshot();
+    expect(snapshot.needsYou).toBe(1);
+    expect(snapshot.sessions.find(v => v.key === worker)).toMatchObject({ phase: "needs_you", counted: false });
+    expect(activityState(snapshot.sessions.filter(v => v.mobileTitle)).items.map(v => v.key)).toEqual([lead]);
+    expect(parseServerMessage({ type: "attention", ...snapshot })).toMatchObject({ sessions: snapshot.sessions });
   });
 });
 

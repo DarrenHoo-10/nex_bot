@@ -1085,6 +1085,32 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertEqual(r.notes.sent.map { $0.title }, ["安全标题", "Agent 会话", "Agent 会话"])
     }
 
+    func testWorkerCardsNotifyOnceOnIdleLeadWithoutReplayingTheBaseline() async throws {
+        let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "idle")], "requests": []]) }
+        defer { r.model.stop() }
+        await eventually { r.model.sessions.count == 1 }
+        r.model.setNotifications(true, persist: false)
+        r.model.isForeground = { false }
+        var lead = cliSession(state: .idle)
+        lead.mobileNotify = true
+        r.model.handle(.message(.list(devices: [], sessions: [lead])))
+        let data = Data("""
+        {"key":"d1:claude:s1","phase":"needs_you","since":1,"rank":10,"counted":true,
+         "mobileTitle":"主会话","workerCards":[{"id":"seed","preview":"旧卡片"}]}
+        """.utf8)
+        var view = try JSONDecoder().decode(CliAttentionView.self, from: data)
+        XCTAssertEqual(view.workerCards.first?.id, "seed")
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 1, unread: 0)))
+        for id in ["1", "2"] {
+            view.workerCards.append(.init(id: id, preview: "工人 api：确认" + id))
+            r.model.handle(.message(.attention(sessions: [view], needsYou: 1, unread: 0)))
+        }
+        view.workerCards.removeFirst()
+        r.model.handle(.message(.attention(sessions: [view], needsYou: 1, unread: 0)))
+        XCTAssertEqual(r.notes.sent.map { $0.body }, ["工人 api：确认1", "工人 api：确认2"])
+        XCTAssertTrue(r.notes.sent.allSatisfy { $0.key == lead.key && $0.title == "主会话" })
+    }
+
     func testAttentionCompletionDeduplicatesReplayedSnapshots() async {
         let r = await rig { _ in .json(["devices": [], "sessions": [cliSessionJSON(state: "idle")], "requests": []]) }
         defer { r.model.stop() }
@@ -1097,6 +1123,10 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.handle(.message(.list(devices: [], sessions: [root])))
         // Seed initial snapshot silently.
         r.model.handle(.message(.attention(sessions: [], needsYou: 0, unread: 0)))
+        var restored = CliAttentionView(key: key, phase: .done, rank: 20, counted: false, since: 10)
+        restored.mobileSilent = true
+        r.model.handle(.message(.attention(sessions: [restored], needsYou: 0, unread: 1)))
+        XCTAssertTrue(r.notes.sent.isEmpty)
         var done = CliAttentionView(key: key, phase: .done, rank: 20, counted: false, since: 42)
         done.mobileTitle = "通知重构"
         done.mobilePreview = "结论：已完成"

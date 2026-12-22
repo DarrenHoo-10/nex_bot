@@ -35,6 +35,9 @@ struct NexActivityAttributes: ActivityAttributes, Sendable {
         var source: String?
         var botId: String?
         var items: [Item]?
+        /// `light` or `dark` when the app overrides the system appearance. The widget cannot read the
+        /// app's settings, so both local updates and Core pushes carry it here.
+        var theme: String?
 
         /// Only task changes should replay the island animation. Keep private text out of the view ID.
         struct IslandUpdate: Hashable, Sendable {

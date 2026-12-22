@@ -97,6 +97,12 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var mobileTitle: String?
     public var mobileSubtitle: String?
     public var mobilePreview: String?
+    public struct WorkerCard: Sendable, Hashable, Decodable {
+        public let id: String
+        public let preview: String
+    }
+    public var workerCards: [WorkerCard] = []
+    public var mobileSilent = false
     /// Last turn's error text, only kept when `phase == .error`.
     public var error: String?
 
@@ -123,7 +129,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, mobileTitle, mobileSubtitle, mobilePreview
+        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, mobileTitle, mobileSubtitle, mobilePreview, workerCards, mobileSilent
     }
 
     public init(from decoder: Decoder) throws {
@@ -150,6 +156,8 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.mobileTitle = try? c.decodeIfPresent(String.self, forKey: .mobileTitle)
         self.mobileSubtitle = try? c.decodeIfPresent(String.self, forKey: .mobileSubtitle)
         self.mobilePreview = try? c.decodeIfPresent(String.self, forKey: .mobilePreview)
+        self.mobileSilent = (try? c.decode(Bool.self, forKey: .mobileSilent)) ?? false
+        self.workerCards = (try? c.decode([WorkerCard].self, forKey: .workerCards)) ?? []
         let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
         self.error = phase == .error ? rawError : nil
     }

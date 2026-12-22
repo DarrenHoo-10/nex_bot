@@ -10,7 +10,8 @@ import { createPersonalApp } from "./index.ts";
 import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
 import { formatErrorLine, mobileDeviceSubtitle, mobileSessionTitle, notificationText, requestPreview } from "./notification-preview.ts";
 import { activityState, botActivityItems, type LiveActivityItem } from "./live-activity.ts";
-import { pushLine } from "./push.ts";
+import { Vault } from "./vault.ts";
+import { WorkspacePush, pushLine } from "./push.ts";
 import { CoreStore, hash, id } from "./store.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -37,6 +38,22 @@ async function fixture(provider?: ApnsProvider) {
   });
   const devices = () => app.store.all("SELECT * FROM apns_devices");
   return { app, client, login, post, devices, clients };
+}
+
+function isolatedPush() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "nex-push-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new CoreStore(dir, randomBytes(32), "synthetic");
+  cleanup.push(() => store.close());
+  const clients = new ClientIdentity(store);
+  const login = () => clients.login(clients.invite("iPhone").code, "iPhone");
+  const sent: ApnsRequest[] = [];
+  const push = new WorkspacePush(store, { topic, send: async request => {
+    sent.push(request);
+    return { status: 200 };
+  } }, new Vault(store), async () => true);
+  cleanup.push(() => push.close());
+  return { push, sent, login, store };
 }
 
 describe("APNs", () => {
@@ -74,7 +91,9 @@ describe("APNs", () => {
     cleanup.push(() => store.close());
     const clients = new ClientIdentity(store);
     const cli = clients.login(clients.invite("Old iPhone").code, "Old iPhone");
-    store.db.exec(`ALTER TABLE apns_devices DROP COLUMN activity_cli_enabled;
+    store.db.exec(`ALTER TABLE apns_devices DROP COLUMN appearance;
+      DELETE FROM schema_migrations WHERE version=122;
+      ALTER TABLE apns_devices DROP COLUMN activity_cli_enabled;
       ALTER TABLE apns_devices DROP COLUMN muted_bot_ids;
       ALTER TABLE apns_devices DROP COLUMN reply_all_bots;
       ALTER TABLE apns_devices DROP COLUMN alerts_enabled;
@@ -86,6 +105,7 @@ describe("APNs", () => {
     store.close();
 
     store = new CoreStore(dir, key, "synthetic");
+    expect(store.get("SELECT appearance FROM apns_devices")?.appearance).toBe("system");
     const row = store.get("SELECT alerts_enabled,cli_enabled,reply_all_bots,reply_bot_ids,muted_bot_ids,activity_cli_enabled,activity_bot_enabled FROM apns_devices");
     expect(row).toEqual({
       alerts_enabled: 1,
@@ -140,6 +160,10 @@ describe("APNs", () => {
     expect((await post("register", { ...registration, bundleId: "other" })).status).toBe(400);
     expect((await post("register", registration)).status).toBe(200);
     const created = devices()[0].created_at;
+    expect(devices()[0].appearance).toBe("system");
+    for (const appearance of ["auto", null, 1, true]) {
+      expect((await post("register", { ...registration, appearance })).status).toBe(400);
+    }
     await post("register", { ...registration, cliEnabled: false });
     expect(devices()).toMatchObject([{ created_at: created, cli_enabled: 0 }]);
     await post("register", { ...registration, token: "cd".repeat(32) });
@@ -436,7 +460,7 @@ describe("APNs", () => {
     expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
     expect(JSON.parse(sent[0].payload).aps["interruption-level"]).toBe("active");
     expect(JSON.parse(sent[1].payload).aps["interruption-level"]).toBe("active");
-    expect(JSON.parse(sent[2].payload).aps["interruption-level"]).toBe("passive");
+    expect(JSON.parse(sent[2].payload).aps["interruption-level"]).toBe("active");
   });
 
   it("skips the initial snapshot and deduplicates waiting, repeated cards and unchanged attention", async () => {
@@ -471,6 +495,75 @@ describe("APNs", () => {
     await vi.waitFor(() => expect(sent).toHaveLength(5));
     expect(new Set(sent.map(r => r.collapseId)).size).toBe(1);
     expect(sent.map(r => JSON.parse(r.payload).aps.alert.body)).toEqual(["需要你确认一下", "允许使用 tool：确认", "请填写密钥", "需要你拍板决定", "运行出错"]);
+  });
+
+  it("coalesces silent active Bot answers and keeps knowledge reminders passive", async () => {
+    const { push, sent, store, login } = isolatedPush();
+    const bot = store.createBot("助手");
+    push.register(login().sessionId, { ...registration, replyBotIds: [bot] });
+    push.allowReminder = () => true;
+    for (const [i, source] of ["answer:first", "answer:second", "knowledge-reminder:today"].entries()) {
+      const message = id();
+      store.insert("agent_messages", { ...store.scope(), id: message, bot_id: bot, seq: i + 1,
+        role: i === 2 ? "system" : "assistant", kind: "message", content: "消息", source_key: source, created_at: Date.now() });
+      push.published(message);
+    }
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
+    const payloads = sent.map(r => JSON.parse(r.payload).aps);
+    expect(payloads.map(aps => aps["interruption-level"])).toEqual(["active", "active", "passive"]);
+    expect(payloads.every(aps => !aps.sound)).toBe(true);
+    expect(sent[0].collapseId).toBe(sent[1].collapseId);
+  });
+
+  it("routes each visible worker card once through the lead, including a second silent active approval", async () => {
+    const { push, sent, login } = isolatedPush();
+    push.register(login().sessionId, registration);
+    const session: CliSessionView = { key: "d:codex:lead", title: "主会话", deviceId: "d", engine: "codex",
+      nativeId: "lead", cwd: "/", configDir: "/", state: "idle", hidden: false, online: true, lastActivityAt: 1 };
+    const snapshot = (...ids: string[]) => ({
+      sessions: [{ key: session.key, phase: "needs_you" as const, rank: 10, counted: true, since: 1,
+        mobileTitle: "主会话", workerCards: ids.map(id => ({ id, preview: `工人 api：审批 ${id}` })) }],
+      needsYou: 1, unread: 0,
+    });
+    let emit!: (state: ReturnType<typeof snapshot>) => void;
+    push.observe({
+      mobileRoots: () => new Set([session.key]), session: () => session, requests: () => [], onRequests: () => () => {},
+    }, { snapshot: () => snapshot("old"), onChange: fn => { emit = fn; return () => {}; } });
+    emit(snapshot("old", "a"));
+    emit(snapshot("old", "a", "b"));
+    emit(snapshot("a"));
+    emit(snapshot("old", "b"));
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    const alerts = sent.map(r => JSON.parse(r.payload));
+    expect(alerts.map(a => [a.cliSessionKey, a.aps.alert.title, a.aps.alert.body, a.aps["interruption-level"], a.aps.sound]))
+      .toEqual([[session.key, "主会话", "工人 api：审批 a", "active", "default"],
+        [session.key, "主会话", "工人 api：审批 b", "active", undefined]]);
+  });
+
+  it("fingerprints per-device themes and only exposes numeric progress while working", async () => {
+    const { push, sent, login } = isolatedPush();
+    const client = login();
+    expect(() => push.register(client.sessionId, { ...registration, appearance: null })).toThrow("推送设备参数无效");
+    const other = login();
+    const view: CliAttentionView = { key: "d:codex:lead", phase: "working", rank: 30, counted: false, since: 1,
+      mobilePreview: "3 个工人，2 个已完成" };
+    expect(activityState([{ ...view, mobilePreview: "private" }]).items[0].preview).toBe("");
+    push.observe({
+      mobileRoots: () => new Set([view.key]), session: () => null, requests: () => [], onRequests: () => () => {},
+    }, { snapshot: () => ({ sessions: [view], needsYou: 0, unread: 0 }), onChange: () => () => {} });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    const config = { ...registration, activityToken: "de".repeat(32) };
+    push.register(other.sessionId, { ...registration, token: "cd".repeat(32), activityToken: "ef".repeat(32) });
+    for (const appearance of ["dark", "dark", "light", undefined]) {
+      push.register(client.sessionId, { ...config, appearance });
+      await vi.advanceTimersByTimeAsync(1500);
+    }
+    const states = (token: string) => sent.filter(s => s.token === token).map(s => JSON.parse(s.payload).aps["content-state"]);
+    expect(states("ef".repeat(32))).toHaveLength(1);
+    expect(states("ef".repeat(32))[0]).not.toHaveProperty("theme");
+    expect(states(config.activityToken).map(s => s.theme)).toEqual(["dark", "light", undefined]);
+    expect(states(config.activityToken)[0].items[0].preview).toBe(view.mobilePreview);
   });
 
   it("supports standalone Bot Live Activity without cliEnabled while keeping old clients compatible", async () => {
@@ -515,7 +608,7 @@ describe("APNs", () => {
     app.agents.publish(mutedBot, "assistant", "message", "这条应被单 Bot 静音", "answer:muted-bot-1");
     await vi.waitFor(() => expect(sent.filter(r => !r.activity)).toHaveLength(1));
     expect(sent.filter(r => !r.activity).map(r => ({ token: r.token, body: JSON.parse(r.payload).aps.alert.body, level: JSON.parse(r.payload).aps["interruption-level"] })))
-      .toEqual([{ token: registration.token, body: "刚建好就能收到回复", level: "passive" }]);
+      .toEqual([{ token: registration.token, body: "刚建好就能收到回复", level: "active" }]);
 
     // Approvals still arrive for a muted bot while master switch is ON.
     await app.push!.deliver({ event: "approval:muted", title: "低频助手", body: "有一项操作待你批准", botID: mutedBot, kind: "approval" });
@@ -758,7 +851,7 @@ describe("APNs", () => {
     expect(afterRead.map(b => b.phase)).toEqual(["needs_you", "working"]);
   });
 
-  it("delivers system/error job reports with sound, ready job reports as active silent lock-screen alerts alongside Live Activity, and ordinary chat as passive", async () => {
+  it("delivers system/error job reports with sound, ready job reports as active silent lock-screen alerts alongside Live Activity, and ordinary chat as silent active", async () => {
     const sent: ApnsRequest[] = [];
     const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
     app.store.saveConfig({ provider: "openai", endpoint: "https://fixture.invalid/v1", model: "fake", apiKey: "synthetic" });
@@ -811,7 +904,7 @@ describe("APNs", () => {
       summary: "本月 18 笔账单已全部核对一致。", question: null, waiting_for: null, automatic: 0,
       message_id: okMsg, created_at: Date.now(),
     });
-    // Ordinary chat (`answer:*`) stays passive and off Live Activity.
+    // Ordinary chat (`answer:*`) stays silent active and off Live Activity.
     app.agents.publish(botId, "assistant", "message", "好的，有需要随时叫我。", "answer:chat-after");
     await vi.waitFor(() => expect(sent.some(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "好的，有需要随时叫我。")).toBe(true));
     await vi.waitFor(() => expect(sent.some(r => r.activity && JSON.parse(r.payload).aps["content-state"].items
@@ -824,7 +917,7 @@ describe("APNs", () => {
     });
     expect(JSON.parse(okAlerts[0].payload).aps.sound).toBeUndefined();
     const chatAlert = sent.find(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "好的，有需要随时叫我。")!;
-    expect(JSON.parse(chatAlert.payload).aps["interruption-level"]).toBe("passive");
+    expect(JSON.parse(chatAlert.payload).aps["interruption-level"]).toBe("active");
     expect(okAlerts[0].collapseId).not.toBe(chatAlert.collapseId);
   });
 
@@ -1019,7 +1112,7 @@ describe("APNs", () => {
         { key: unsafeKey, phase: "error", rank: 0, counted: true, since: 120, mobileTitle: "部署检查", mobilePreview: "HTTP 502", error: "HTTP 502" },
       ],
     });
-    // 2. Bot ordinary reply (passive, quiet Notification Center card) and routine completion report (active silent, separate collapseId).
+    // 2. Bot ordinary reply (active without sound) and routine completion report (active silent, separate collapseId).
     const chatMsg = app.agents.publish(botId, "assistant", "message", "好的，已经帮你记下了。", "answer:card-chat-1")!;
     app.push!.published(chatMsg);
     const reportMsg = app.agents.publish(botId, "assistant", "result", "定时任务「早报整理」\n今天有 3 条重要进展。", "routine-report:card-rep-1")!;
@@ -1062,7 +1155,7 @@ describe("APNs", () => {
       kind: "reply",
       aps: {
         alert: { title: "产品助手", body: "好的，已经帮你记下了。" },
-        "interruption-level": "passive",
+        "interruption-level": "active",
       },
     });
     expect(JSON.parse(chatCard.payload).aps.sound).toBeUndefined();
