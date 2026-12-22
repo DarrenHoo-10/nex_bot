@@ -367,7 +367,8 @@ export class TopicTree {
   async organize(settings: Row, signal: AbortSignal): Promise<number> {
     const botId = String(settings.bot_id);
     if (!this.topics.migrated(botId)) return 0;
-    if (memoryUsage(this.store, botId) >= effectiveDailyBudget(Number(settings.daily_budget))) return 0;
+    const budgetLimit = effectiveDailyBudget(Number(settings.daily_budget));
+    if (budgetLimit !== null && memoryUsage(this.store, botId) >= budgetLimit) return 0;
     this.memory.check(settings, signal);
     this.store.transaction(() => { this.promote(botId); this.inherit(botId); this.members(botId); this.join(botId); });
     let calls = await this.create(settings, signal);

@@ -11,11 +11,18 @@ export function jsonObject(value: string): Record<string, unknown> {
   if (!result || Array.isArray(result) || typeof result !== 'object') throw new Error('模型未返回有效结构');
   return result;
 }
-/** Hard cap on the tokens one assistant's background memory work may use per day, whatever its setting says. */
+/**
+ * Daily token limits for memory work are suspended (user decision, 2026-12-22: run uncapped for a while
+ * to observe real token spend before tuning limits). Flip this single constant to `false` to re-enable
+ * per-assistant daily memory budgets, library compose room checks, topic-tree budget checks, and daily embedding caps.
+ */
+export const MEMORY_DAILY_BUDGET_UNLIMITED = true;
+/** Hard cap on the tokens one assistant's background memory work may use per day when daily memory budgets are enforced. */
 export const MEMORY_DAILY_TOKENS = 500_000;
 export const MEMORY_BUDGET_EXHAUSTED = '今日记忆维护预算已用完';
-/** The budget enforced for a saved setting: "0 = unlimited" and anything above the hard cap both mean the cap. */
-export const effectiveDailyBudget = (setting: number) => setting > 0 ? Math.min(setting, MEMORY_DAILY_TOKENS) : MEMORY_DAILY_TOKENS;
+/** The budget enforced for a saved setting: returns `null` when MEMORY_DAILY_BUDGET_UNLIMITED is true; otherwise caps "0 = unlimited" and larger settings at MEMORY_DAILY_TOKENS. */
+export const effectiveDailyBudget = (setting: number): number | null =>
+  MEMORY_DAILY_BUDGET_UNLIMITED ? null : (setting > 0 ? Math.min(setting, MEMORY_DAILY_TOKENS) : MEMORY_DAILY_TOKENS);
 /** Tokens (actual when known, else reserved) a day of background context maintenance may use per conversation. */
 export const MAINTAIN_DAILY_TOKENS = 500_000;
 const spent = "COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN input_tokens+output_tokens ELSE reserved_tokens END),0)";
@@ -35,12 +42,6 @@ export function checkSummaryBudget(store: CoreStore, reserve: number) {
   const usage = store.get(`SELECT count(*) calls, ${spent} n FROM assistant_usage
     WHERE purpose='cli-session-summary' AND created_at>=?`, dayStart(shanghaiDate(now())))!;
   if (Number(usage.calls) >= 600 || Number(usage.n) + reserve > 400_000) throw new BudgetSpent('今日会话摘要预算已用完');
-}
-export const NEXAGENT_DECISIONS_DAILY_TOKENS = 400_000;
-export function checkNexAgentDecisionsBudget(store: CoreStore, reserve: number) {
-  const usage = store.get(`SELECT ${spent} n FROM assistant_usage
-    WHERE purpose='nexagent-decisions' AND created_at>=?`, dayStart(shanghaiDate(now())))!;
-  if (Number(usage.n) + reserve > NEXAGENT_DECISIONS_DAILY_TOKENS) throw new BudgetSpent('今日 NexAgent 决定提取预算已用完');
 }
 export const NEXT_STEP_DAILY_CALLS = 600;
 export const NEXT_STEP_DAILY_TOKENS = 400_000;
@@ -320,14 +321,14 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     // Memory work (task_id IS NULL) is budgeted per assistant per day; background context maintenance has no task
     // either but has its own per-conversation cap, so it neither consumes nor is blocked by the memory budget.
     // Embedding and rerank calls (retrieval.ts) are tracked in the same table but have their own, separate cap.
-    if (args.botId && args.dailyBudget !== undefined) {
+    if (!MEMORY_DAILY_BUDGET_UNLIMITED && args.botId && args.dailyBudget !== undefined) {
+      const cap = effectiveDailyBudget(args.dailyBudget);
       const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${MEMORY_BUDGET_EXCLUDED_SQL}) AND created_at>=?`, args.botId, start.getTime())!.n);
-      if (used + reserved > effectiveDailyBudget(args.dailyBudget)) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
+      if (cap !== null && used + reserved > cap) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
     }
     if (args.maintainBudget !== undefined && maintainUsage(store, args.conversationId ?? '') + reserved > args.maintainBudget) throw new BudgetSpent('今日后台整理预算已用完');
     if (args.purpose === 'cli-session-summary') checkSummaryBudget(store, reserved);
     if (args.purpose === 'cli-next-step') checkNextStepBudget(store, reserved);
-    if (args.purpose === 'nexagent-decisions') checkNexAgentDecisionsBudget(store, reserved);
     if (!args.botId) {
       store.insert(usageTable, { id: invoice, purpose: args.purpose, model: model.model, status: 'running', reserved_tokens: reserved, created_at: now() });
     } else {

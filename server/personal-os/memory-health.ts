@@ -37,7 +37,7 @@ export function memoryAlerts(store: CoreStore, at = now()): MemoryAlert[] {
       const first = store.get("SELECT MIN(created_at) n FROM visible_agent_messages WHERE bot_id=? AND seq>? AND role IN ('user','assistant','peer') AND source_key NOT LIKE 'stock-history:%'", settings.bot_id, settings.cursor_seq)?.n;
       if (first === null || first === undefined || at - Number(first) < DAY) continue;
       const last = Number(store.get("SELECT COALESCE(MAX(created_at),0) n FROM assistant_usage WHERE bot_id=? AND purpose='retain' AND status='succeeded'", settings.bot_id)!.n);
-      if (at - last >= DAY) alerts.push({ key: `stalled:${settings.bot_id}`, title: `记忆提取停滞：${name(settings.bot_id)}`, detail: '有超过一天的新对话还没有提取成长期记忆，最近一天也没有成功的提取。请检查记忆模型与每日预算。' });
+      if (at - last >= DAY) alerts.push({ key: `stalled:${settings.bot_id}`, title: `记忆提取停滞：${name(settings.bot_id)}`, detail: '有超过一天的新对话还没有提取成长期记忆，最近一天也没有成功的提取。请检查记忆模型配置与服务状态。' });
     }
     // NexAgent decisions: consecutive failures, or oldest pending turn waiting over 24h without a succeeded call in 6h.
     const cliState = store.get('SELECT covered_until,covered_turn,failures FROM cli_memory_state WHERE id=1') ?? { covered_until: 0, covered_turn: '', failures: 0 };
@@ -60,7 +60,7 @@ export function memoryAlerts(store: CoreStore, at = now()): MemoryAlert[] {
         alerts.push({
           key: 'nexagent:stalled',
           title: 'NexAgent 决定提取停滞',
-          detail: '有超过一天的编码会话轮次尚未提取决定，且最近 6 小时没有成功的提取调用。请检查模型服务与每日预算。',
+          detail: '有超过一天的编码会话轮次尚未提取决定，且最近 6 小时没有成功的提取调用。请检查模型配置与服务状态。',
         });
       }
     }

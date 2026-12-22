@@ -282,7 +282,8 @@ export function assistantModelCaller(
       if (!bot) throw new Error("没有可用的助手");
       if (triageUsage(store) >= TRIAGE_DAILY_TOKENS) throw new Error("今日 Agent 监督的模型用量已用完");
       const botId = String(bot.id);
-      // dailyBudget 0 means the hard cap on all background model work of an assistant
+      // dailyBudget 0 means the assistant hard cap when daily memory budgets are enforced
+      // (currently suspended by MEMORY_DAILY_BUDGET_UNLIMITED; triage still enforces TRIAGE_DAILY_TOKENS above)
       return complete(store, { botId, purpose: TRIAGE_PURPOSE, ...resolve(botId), dailyBudget: 0, instruction: request.instruction, content: request.content, maxOutput: request.maxOutput, signal: request.signal });
     },
   };

@@ -135,11 +135,13 @@ describe('memory health', () => {
     app.runtime.memory.personal.save(bot, { version: settings.version, enabled: true, model: 'fixture-memory', dailyBudget: 100000 });
     expect(keys(app, nowAt)).toEqual(['nexagent:failures']);
 
-    // Two failures is below threshold; add a >24h ended visible turn -> triggers nexagent:stalled.
+    // Two failures is below threshold; add a >24h ended visible turn -> triggers nexagent:stalled without mentioning daily budget.
     app.store.run('UPDATE cli_memory_state SET failures=2 WHERE id=1');
     app.store.run('INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,?,?,?)',
       'dev:claude:s1', 't-old', nowAt - 2 * DAY, nowAt - 25 * 3_600_000, 'end', app.store.encrypt('{}'), nowAt);
-    expect(keys(app, nowAt)).toEqual(['nexagent:stalled']);
+    const stalledAlerts = memoryAlerts(app.store, nowAt);
+    expect(stalledAlerts.map((a) => a.key)).toEqual(['nexagent:stalled']);
+    expect(stalledAlerts[0]!.detail).not.toContain('每日预算');
 
     // A succeeded nexagent-decisions call within 6 hours means backlog is draining -> no alert.
     usage(app, bot, 'nexagent-decisions', 'succeeded', 1, null, nowAt - 2 * 3_600_000);

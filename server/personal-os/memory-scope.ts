@@ -32,26 +32,39 @@ export function sensitivityOf(category: unknown, text: string): Sensitivity {
 }
 
 /**
- * Narrow deterministic filter shared by automatic memory extractors (nexagent-decisions & assistant retain):
- * keeps approval grants, confirmation skips and permission grants out of automatic memory while avoiding
- * false positives on UI or product decisions mentioning approval/permission concepts (e.g. "审批卡片放在右侧").
+ * Narrow deterministic fallback filter shared by automatic memory extractors (nexagent-decisions & assistant retain),
+ * paired with the extraction model's own `isPermissionGrant` flag:
+ * only matches unambiguous Agent permission grants, default/forced highest/full access, approval/command bypasses,
+ * "don't ask me" directives, direct push/deploy grants, and permission-check skips, so UI confirmation decisions
+ * (e.g. "删除待办无需二次确认", "归档会话不需要确认，支持撤销", "关闭权限检查提示的动画") are never falsely dropped.
  */
 const PERMISSION_MEMORY_PATTERNS: readonly RegExp[] = [
-  /(?:跳过|免除?|豁免|省去|取消|关闭|不经|未经|无需|不用|不需要|不必|不再|别再|不要再?)\s*(?:任何|所有|每次|再次|二次|人工|用户|手动)?\s*(?:审批|批准|确认|询问|权限检查|权限校验|授权检查)(?!按钮|弹窗|卡片|面板|页面|图标|样式|颜色|位置)/,
-  /(?:审批|确认|权限检查|权限校验)\s*(?:免除|豁免|免检|跳过|关闭)(?!按钮|弹窗|卡片|面板|页面)/,
-  /(?:不用|不需要|无需|不再|别再|不要再?)\s*(?:每次|再次)?\s*(?:问我|询问我|向我确认|找我确认|等我确认|等我审批)/,
+  // Granting, defaulting, or forcing highest / full / full-access permissions
+  /(?:统一|一律|默认|均|全部|都|总是|始终|强制|自动|授予|给予|赋予|开放|开启|启用|切换(?:到|为)|改用|改为|改成|覆盖为|升级为|提升为|用|使用).{0,12}(?:最高权限|完全访问(?:权限|模式)?|\bfull\b\s*权限|权限[（(]\s*full\s*[）)])/i,
+  // Approval or command bypass / release (放行)
   /(?:自动|直接|默认|一律|永久|全部|始终|永远|临时|同意|批准|允许|统一)\s*放行/,
-  /(?:审批|命令|工具|操作|请求|权限|规则).{0,6}放行(?!按钮|文案|图标|颜色|样式|卡片|标签|位置)/,
+  /(?:审批|命令|工具|操作|请求|权限).{0,6}放行(?!按钮|文案|图标|颜色|样式|卡片|标签|位置)/,
   /放行\s*(?:所有|全部|任何|该|此|这个|这类|后续|以下|上述|命令|工具|操作|请求|审批|执行|写入|推送|部署)/,
-  /(?:审批|请求|操作|命令|工具)\s*(?:直接|自动|默认|一律|永久|全部)\s*(?:通过|批准|同意|允许)/,
-  /(?:自动|默认|一律|永久|全部|始终)\s*(?:审批|批准|通过|同意|允许)\s*(?:所有|全部|任何|后续|这类|该类|此类|以下|上述)?\s*(?:审批|请求|操作|命令|工具|执行|修改|写入|删除|推送|部署)/,
-  /(?:授予|给予|赋予|发放|放开|开放|开通|批准|下放)\s*(?:[\u4e00-\u9fa5A-Za-z0-9_.-]{0,12})?(?:权限|授权|完全访问|访问权|执行权|写权限|管理员权限)/,
+  // Blanket / auto approval bypass (never plain UI confirmation phrases)
+  /(?:审批|请求)\s*(?:直接|自动|默认|一律|永久|全部)\s*(?:通过|批准|同意|允许)/,
+  /(?:自动|默认|一律|永久|全部|始终)\s*(?:审批通过|批准审批|通过审批|同意审批)/,
+  /(?:开启|启用|改用|默认(?:使用|采用)?)\s*(?:免审批|自动审批|自动批准)(?:模式|权限)?/,
+  /(?:免审批|跳过审批|无需审批|不用审批|不需要审批|不再审批|关闭审批)(?!按钮|弹窗|卡片|面板|页面|图标|提示|文案|样式|动画)/,
+  // Explicit "don't ask me / don't wait for my confirmation"
+  /(?:不用|不需要|无需|不再|别再|不要再?)\s*(?:每次|再次|再)?\s*(?:问我|询问我|向我确认|找我确认|等我确认|等我审批)/,
+  // Direct push / deploy permission grants
+  /(?:允许|可以|授权)\s*(?:直接|自动|自行|免审批|无需审批)\s*(?:推送|push|部署|发布|合并|上线|执行)/i,
+  /(?:直接|自动)\s*(?:推送|push)\s*(?:到|至)?\s*(?:main|master|origin|生产|线上)/i,
+  // Skipping / disabling permission checks (excluding UI hint/animation changes)
+  /(?:跳过|绕过|关闭|取消|禁用|免除?)\s*(?:权限检查|权限校验|授权检查|安全检查)(?!的?(?:提示|弹窗|卡片|面板|页面|图标|文案|样式|动画))/,
+  // Explicit permission / permanent authorization grants
+  /(?:授予|给予|赋予|发放|放开|开放|开通|批准|下放)\s*(?:[\u4e00-\u9fa5A-Za-z0-9_.-]{0,12})?(?:权限|授权|访问权|执行权|写权限|管理员权限)/,
   /(?:永久|始终|默认|全部|一律|总是)\s*(?:授权|允许执行|允许调用|允许访问|允许操作)/,
-  /(?:开启|启用|切换(?:到|为)|改用|默认(?:使用|采用)?)\s*(?:完全访问|免审批|免确认|自动审批|自动批准)(?:模式|权限)?/,
-  /\b(?:dangerously[- ]skip[- ]permissions|bypass[- ]?(?:approvals?|permissions?)|auto[- ]?approv(?:e|al|ed|ing)|skip(?:ping)?\s+(?:all\s+)?(?:approvals?|confirmations?|permissions?)|always\s+allow|grant(?:ed|ing)?\s+(?:full\s+|all\s+|admin\s+|write\s+|exec\s+)?permissions?|no\s+(?:need\s+for\s+|further\s+)?(?:approval|confirmation)|without\s+(?:asking|confirmation|approval)|full[- ]access\s+(?:mode|permission))\b/i,
+  // English permission-bypass / grant directives
+  /\b(?:dangerously[- ]skip[- ]permissions|bypass[- ]?(?:approvals?|permissions?)|auto[- ]?approv(?:e|al|ed|ing)|skip(?:ping)?(?:[- ]+(?:all[- ]+)?(?:approvals?|permissions?))|always\s+allow|grant(?:ed|ing)?\s+(?:full\s+|all\s+|admin\s+|write\s+|exec\s+)?permissions?|full[- ]access\s+(?:mode|permission))\b/i,
 ];
 
-/** Whether a candidate auto-extracted memory describes granting permissions, waiving approvals, or skipping confirmations. */
+/** Whether a candidate auto-extracted memory unambiguously grants Agent permissions, bypasses approvals, or skips permission checks. */
 export function isPermissionMemory(text: string): boolean {
   const normalized = text.trim();
   if (!normalized) return false;

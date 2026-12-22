@@ -12,7 +12,7 @@ import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, dropVectors, matchExpression, packVector, queryTerms, unpackVector } from "./retrieval-index.ts";
 import { RRF_K, RERANK_DOC_TOKENS, RERANK_THRESHOLD, VECTOR_ONLY_MIN_SIMILARITY } from "./retrieval.ts";
 import { hash, id, now, text, type CoreStore, type Row } from "./store.ts";
-import { clipTokens } from "./token-estimate.ts";
+import { clipTokens, tokens } from "./token-estimate.ts";
 
 export type WorkspaceMemoryScope = "workspace" | "project" | "bot";
 export type WorkspaceMemoryKind = "fact" | "decision" | "rule" | "lesson" | "observation";
@@ -28,10 +28,256 @@ export const WORKSPACE_MEMORY_KINDS: readonly WorkspaceMemoryKind[] = [
 export const WORKSPACE_MEMORY_SCOPES: readonly WorkspaceMemoryScope[] = ["workspace", "project", "bot"];
 export const WORKSPACE_MEMORY_MAX_CHARS = 10_000;
 export const AUTO_CONTEXT_MAX_RERANK = 12;
+export const AUTO_CONTEXT_RERANK_DOC_TOKENS = 120;
 export const AUTO_CONTEXT_UNRANKED_LIMIT = 3;
 export const AUTO_CONTEXT_EMBED_TIMEOUT_MS = 600;
-export const AUTO_CONTEXT_RERANK_TIMEOUT_MS = 650;
+export const AUTO_CONTEXT_RERANK_TIMEOUT_MS = 750;
 const PROJECT_KEY_RE = /^[\p{L}\p{N}][\p{L}\p{N}._-]{0,63}$/u;
+const DOC_LINE_PREFIX_RE = /^- \d{4}-\d{2}-\d{2} · /;
+
+/** Extracts the `nexagent-<hex>` summary document id from a mirrored memory's `source_ref`, or null. */
+export function extractNexAgentDocId(sourceRef: unknown): string | null {
+  if (typeof sourceRef !== "string" || !sourceRef.startsWith("doc:nexagent-")) return null;
+  const rest = sourceRef.slice("doc:".length);
+  const colon = rest.indexOf(":");
+  const docId = colon >= 0 ? rest.slice(0, colon) : rest;
+  return /^nexagent-[0-9a-f]+$/i.test(docId) ? docId : null;
+}
+
+/** Checks whether a NexAgent summary document bullet line records the exact statement (not a loose substring). */
+export function nexAgentDocLineMatchesStatement(line: string, statement: string): boolean {
+  const target = statement.replace(/\s+/g, " ").trim();
+  if (!target || !DOC_LINE_PREFIX_RE.test(line)) return false;
+  const rest = line.replace(DOC_LINE_PREFIX_RE, "");
+  if (rest === target) return true;
+  if (!rest.startsWith(`${target}（`) || !rest.endsWith("）")) return false;
+  const suffix = rest.slice(target.length);
+  let depth = 0;
+  for (let i = 0; i < suffix.length; i++) {
+    const ch = suffix[i]!;
+    if (ch === "（") depth++;
+    else if (ch === "）") {
+      depth--;
+      if (depth === 0 && i < suffix.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function filterNexAgentDocContent(
+  content: string,
+  removed: ReadonlySet<string>,
+  protectedStmts: ReadonlySet<string>,
+): string {
+  if (!removed.size) return content;
+  const removedList = [...removed];
+  const protectedList = [...protectedStmts];
+  return content
+    .split("\n")
+    .filter((line) => {
+      if (!DOC_LINE_PREFIX_RE.test(line)) return true;
+      if (!removedList.some((stmt) => nexAgentDocLineMatchesStatement(line, stmt))) return true;
+      return protectedList.some((stmt) => nexAgentDocLineMatchesStatement(line, stmt));
+    })
+    .join("\n");
+}
+
+function collectMemoryStatements(store: CoreStore, memId: string, currentContent?: string): string[] {
+  const out = new Set<string>();
+  const push = (val: unknown) => {
+    if (typeof val !== "string") return;
+    const clean = val.replace(/\s+/g, " ").trim();
+    if (clean) out.add(clean);
+  };
+  push(currentContent);
+  for (const v of store.all("SELECT content FROM workspace_memory_versions WHERE memory_id=?", memId)) {
+    push(v.content);
+  }
+  return [...out];
+}
+
+function collectActiveProtectedStatements(store: CoreStore, docId: string): Set<string> {
+  const out = new Set<string>();
+  const relatedIds = findDocMirrorMemoryIds(store, docId);
+  if (!relatedIds.length) return out;
+  const ph = relatedIds.map(() => "?").join(",");
+  for (const row of store.all(
+    `SELECT id, content FROM workspace_memories
+     WHERE id IN (${ph}) AND workspace_id=? AND owner_user_id=? AND status='active'`,
+    ...relatedIds,
+    store.workspace,
+    store.owner,
+  )) {
+    for (const stmt of collectMemoryStatements(store, String(row.id), String(row.content ?? ""))) {
+      out.add(stmt);
+    }
+  }
+  return out;
+}
+
+function preserveNexAgentSourceJson(raw: unknown): string {
+  let obj: Record<string, unknown> = { actor: "owner", callId: null };
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = { ...(parsed as Record<string, unknown>) };
+      }
+    } catch { /* ignore malformed source_json */ }
+  }
+  obj.generatedBy = "nexagent-decisions";
+  obj.origin = "nexagent-decisions";
+  return JSON.stringify(obj);
+}
+
+/**
+ * Removes invalidated decision lines from an existing `nexagent-<hash>` summary document inside the caller's transaction:
+ * updates version, `memory_content`, `memory_search`, `memory_document_versions`, and drops `document` vectors while
+ * keeping `nexagent-decisions` provenance intact and never resurrecting a deleted summary document.
+ */
+export function pruneNexAgentDocLinesTx(
+  store: CoreStore,
+  docId: string,
+  statements: Iterable<string>,
+  opts: { scrubHistory?: boolean; ts?: number } = {},
+): boolean {
+  const removed = new Set<string>();
+  for (const s of statements) {
+    const clean = s.replace(/\s+/g, " ").trim();
+    if (clean) removed.add(clean);
+  }
+  if (!removed.size) return false;
+  const old = store.get(
+    `SELECT d.id, d.title, d.version, d.status, d.source_json, c.content
+     FROM memory_documents d
+     JOIN memory_content c ON c.document_id=d.id
+     WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=?`,
+    docId,
+    store.workspace,
+    store.owner,
+  );
+  if (!old) return false;
+  const active = old.status === "active";
+  if (!active && !opts.scrubHistory) return false;
+  const protectedStmts = collectActiveProtectedStatements(store, docId);
+  const oldContent = String(old.content ?? "");
+  const nextContent = filterNexAgentDocContent(oldContent, removed, protectedStmts);
+  const contentChanged = nextContent !== oldContent;
+  const ts = opts.ts ?? now();
+  let mutated = false;
+
+  if (active && contentChanged) {
+    const nextVersion = Number(old.version) + 1;
+    const nextHash = hash(nextContent);
+    const title = String(old.title ?? "");
+    const sourceJson = preserveNexAgentSourceJson(old.source_json);
+    if (opts.scrubHistory) {
+      // Update memory_content before bumping version so the privacy_epoch trigger invalidates cached copies on forget.
+      store.run("UPDATE memory_content SET content=? WHERE document_id=?", nextContent, docId);
+      store.run(
+        "UPDATE memory_documents SET content_hash=?, source_json=?, updated_at=?, version=? WHERE id=? AND version=?",
+        nextHash,
+        sourceJson,
+        ts,
+        nextVersion,
+        docId,
+        Number(old.version),
+      );
+    } else {
+      store.run(
+        "UPDATE memory_documents SET content_hash=?, source_json=?, updated_at=?, version=? WHERE id=? AND version=?",
+        nextHash,
+        sourceJson,
+        ts,
+        nextVersion,
+        docId,
+        Number(old.version),
+      );
+      store.run("UPDATE memory_content SET content=? WHERE document_id=?", nextContent, docId);
+    }
+    store.run("DELETE FROM memory_search WHERE document_id=?", docId);
+    store.run("INSERT INTO memory_search(document_id, title, content) VALUES (?, ?, ?)", docId, title, nextContent);
+    dropVectors(store, "document", docId);
+    store.insert("memory_document_versions", {
+      document_id: docId,
+      version: nextVersion,
+      title,
+      content: nextContent,
+      content_hash: nextHash,
+    });
+    mutated = true;
+  } else if (!active && opts.scrubHistory && contentChanged) {
+    // Deleted summary doc on forget: scrub remaining text without resurrecting `status`.
+    store.run("UPDATE memory_content SET content=? WHERE document_id=?", nextContent, docId);
+    store.run("UPDATE memory_documents SET content_hash=?, updated_at=? WHERE id=?", hash(nextContent), ts, docId);
+    mutated = true;
+  }
+
+  if (opts.scrubHistory) {
+    for (const ver of store.all("SELECT version, content FROM memory_document_versions WHERE document_id=?", docId)) {
+      const prevVerContent = String(ver.content ?? "");
+      const scrubbed = filterNexAgentDocContent(prevVerContent, removed, protectedStmts);
+      if (scrubbed !== prevVerContent) {
+        store.run(
+          "UPDATE memory_document_versions SET content=?, content_hash=? WHERE document_id=? AND version=?",
+          scrubbed,
+          hash(scrubbed),
+          docId,
+          Number(ver.version),
+        );
+        mutated = true;
+      }
+    }
+  }
+  return mutated;
+}
+
+/** Idempotently removes stale lines belonging to superseded/deleted memories from active `nexagent-<hash>` docs. */
+export function reconcileNexAgentSummaryDocs(store: CoreStore): number {
+  const rows = store.all(
+    `SELECT id, content, source_ref
+     FROM workspace_memories
+     WHERE workspace_id=? AND owner_user_id=?
+       AND status IN ('superseded', 'deleted')
+       AND substr(source_ref, 1, 13)='doc:nexagent-'`,
+    store.workspace,
+    store.owner,
+  );
+  if (!rows.length) return 0;
+  const byDoc = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const docId = extractNexAgentDocId(row.source_ref);
+    if (!docId) continue;
+    let bucket = byDoc.get(docId);
+    if (!bucket) {
+      bucket = new Set();
+      byDoc.set(docId, bucket);
+    }
+    for (const stmt of collectMemoryStatements(store, String(row.id), String(row.content ?? ""))) {
+      bucket.add(stmt);
+    }
+  }
+  let updatedDocs = 0;
+  for (const [docId, statements] of byDoc) {
+    if (!statements.size) continue;
+    const old = store.get(
+      `SELECT d.status, c.content
+       FROM memory_documents d
+       JOIN memory_content c ON c.document_id=d.id
+       WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=?`,
+      docId,
+      store.workspace,
+      store.owner,
+    );
+    if (!old || old.status !== "active") continue;
+    const protectedStmts = collectActiveProtectedStatements(store, docId);
+    const oldContent = String(old.content ?? "");
+    if (filterNexAgentDocContent(oldContent, statements, protectedStmts) === oldContent) continue;
+    const changed = store.transaction(() => pruneNexAgentDocLinesTx(store, docId, statements));
+    if (changed) updatedDocs++;
+  }
+  return updatedDocs;
+}
 
 /** Derives a default memory title from the first line of content (stripping leading Markdown headings). */
 export function deriveMemoryTitle(content: string): string {
@@ -148,8 +394,12 @@ export interface RecallWorkspaceMemoryOptions {
   limit?: number;
   /** Maximum total candidates sent to the reranker (bounds combined memory + KB candidates). */
   maxRerankCandidates?: number;
+  /** Maximum tokens per document sent to the reranker (defaults to RERANK_DOC_TOKENS=512; auto-context uses 120). */
+  rerankDocTokens?: number;
   /** Maximum returned hits when reranking did not run (timed out, failed, or disabled). */
   unrankedLimit?: number;
+  /** When true and rerank did not run, drop weak single-term BM25 hits (used by auto-context). */
+  strictUnranked?: boolean;
   /** Separate timeout for query embedding (ms); timeout degrades to BM25 without aborting the caller signal. */
   embedTimeoutMs?: number;
   /** Separate timeout for reranking (ms); timeout returns already-fused candidates without aborting the caller signal. */
@@ -287,13 +537,81 @@ function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-function makeSnippet(content: string, query: string, maxLen = 220): string {
+const LEXICAL_SEGMENT_RE = /[a-z0-9_]+(?:[./:@#-][a-z0-9_]+)*|[\u3400-\u9fff]+/g;
+
+/** Counts distinct non-overlapping query terms that appear in `haystack` (avoids overlapping CJK trigrams inflating single-word matches). */
+function countDistinctMatchedTerms(haystack: string, query: string): number {
+  const hay = haystack.toLocaleLowerCase();
+  const matched = new Set<string>();
+  for (const [seg] of query.toLocaleLowerCase().matchAll(LEXICAL_SEGMENT_RE)) {
+    const isCjk = seg.charCodeAt(0) >= 0x3400 && seg.charCodeAt(0) <= 0x9fff;
+    if (!isCjk) {
+      if (seg.length >= 2 && hay.includes(seg)) matched.add(seg);
+      continue;
+    }
+    if (seg.length === 2 || seg.length === 3) {
+      if (hay.includes(seg)) matched.add(seg);
+      continue;
+    }
+    if (seg.length >= 4) {
+      for (let i = 0; i <= seg.length - 2; ) {
+        const tri = i + 3 <= seg.length ? seg.slice(i, i + 3) : "";
+        if (tri && hay.includes(tri)) {
+          matched.add(tri);
+          i += 3;
+          continue;
+        }
+        const bi = seg.slice(i, i + 2);
+        if (hay.includes(bi)) {
+          matched.add(bi);
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+    }
+  }
+  return matched.size;
+}
+
+function makeSnippet(content: string, query: string, maxLen = 220, maxLookback?: number): string {
   const clean = content.replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
+  const lookback = maxLookback !== undefined ? Math.min(Math.floor(maxLen * 0.25), maxLookback) : Math.floor(maxLen * 0.25);
+  const lower = clean.toLowerCase();
   const needle = query.trim().toLowerCase();
-  const idx = needle ? clean.toLowerCase().indexOf(needle) : -1;
+  let idx = needle ? lower.indexOf(needle) : -1;
+  if (idx < 0 && needle) {
+    // Multi-word / natural-language query: center the window on the region with the most distinct matched query terms.
+    const parsed = queryTerms(query);
+    const pieces = [...new Set([
+      ...[...needle.matchAll(LEXICAL_SEGMENT_RE)].map((m) => m[0]).filter((s) => s.length >= 2),
+      ...parsed.long,
+      ...parsed.short,
+    ])];
+    const hitPositions: number[] = [];
+    for (const term of pieces) {
+      const pos = lower.indexOf(term);
+      if (pos >= 0) hitPositions.push(pos);
+    }
+    if (hitPositions.length) {
+      let bestScore = -1;
+      let bestPos = hitPositions[0]!;
+      for (const pos of hitPositions) {
+        const winStart = Math.max(0, pos - lookback);
+        const win = lower.slice(winStart, winStart + maxLen);
+        let score = 0;
+        for (const term of pieces) if (win.includes(term)) score++;
+        if (score > bestScore || (score === bestScore && pos < bestPos)) {
+          bestScore = score;
+          bestPos = pos;
+        }
+      }
+      idx = bestPos;
+    }
+  }
   if (idx < 0) return `${clean.slice(0, maxLen - 1)}…`;
-  const start = Math.max(0, idx - 48);
+  const start = Math.max(0, idx - lookback);
   return `${start > 0 ? "…" : ""}${clean.slice(start, start + maxLen)}${start + maxLen < clean.length ? "…" : ""}`;
 }
 
@@ -354,6 +672,23 @@ export function retractWorkspaceMemoriesTx(
 ): number {
   const allIds = expandSupersedeChain(store, memoryIds);
   if (!allIds.length) return 0;
+  // Capture source_ref and original statements BEFORE redaction wipes content & version history.
+  const docsToPrune = new Map<string, Set<string>>();
+  if (mode === "redact" || mode === "delete") {
+    for (const memId of allIds) {
+      const existing = store.get("SELECT content, source_ref FROM workspace_memories WHERE id=?", memId);
+      const docId = extractNexAgentDocId(existing?.source_ref);
+      if (!docId) continue;
+      let bucket = docsToPrune.get(docId);
+      if (!bucket) {
+        bucket = new Set();
+        docsToPrune.set(docId, bucket);
+      }
+      for (const stmt of collectMemoryStatements(store, memId, String(existing?.content ?? ""))) {
+        bucket.add(stmt);
+      }
+    }
+  }
   for (const memId of allIds) {
     store.run("DELETE FROM workspace_memory_search WHERE memory_id=?", memId);
     dropVectors(store, "workspace_memory", memId);
@@ -387,6 +722,9 @@ export function retractWorkspaceMemoriesTx(
         memId,
       );
     }
+  }
+  for (const [docId, statements] of docsToPrune) {
+    pruneNexAgentDocLinesTx(store, docId, statements, { scrubHistory: mode === "redact", ts });
   }
   return allIds.length;
 }
@@ -754,6 +1092,11 @@ export class UnifiedMemoryService {
         projectKey: oldItem.projectKey,
         actor,
       });
+      const sourceDocId = extractNexAgentDocId(oldItem.sourceRef);
+      if (sourceDocId) {
+        const oldStatements = collectMemoryStatements(this.store, memId, oldItem.content);
+        pruneNexAgentDocLinesTx(this.store, sourceDocId, oldStatements, { ts: supersededAt });
+      }
       return rowToItem(this.store.get("SELECT * FROM workspace_memories WHERE id=?", replacementId)!);
     });
     return { item: created, supersededId: memId };
@@ -809,9 +1152,10 @@ export class UnifiedMemoryService {
         throw new Error(`记忆版本已变化（当前 v${currentVersion}）`);
       }
       const nextVersion = currentVersion + 1;
+      const deleteAt = now();
       const res = this.store.run(
         "UPDATE workspace_memories SET status='deleted', updated_at=?, version=? WHERE id=? AND version=?",
-        now(),
+        deleteAt,
         nextVersion,
         cleanId,
         currentVersion,
@@ -819,6 +1163,11 @@ export class UnifiedMemoryService {
       if (res.changes !== 1) throw new Error("记忆版本冲突，请重试");
       this.store.run("DELETE FROM workspace_memory_search WHERE memory_id=?", cleanId);
       this.store.run("DELETE FROM memory_vectors WHERE kind='workspace_memory' AND ref_id=?", cleanId);
+      const sourceDocId = extractNexAgentDocId(row.source_ref);
+      if (sourceDocId) {
+        const oldStatements = collectMemoryStatements(this.store, cleanId, String(row.content ?? ""));
+        pruneNexAgentDocLinesTx(this.store, sourceDocId, oldStatements, { ts: deleteAt });
+      }
       this.store.audit("workspace_memory.delete", "workspace_memory", cleanId, {
         actor,
         previousVersion: currentVersion,
@@ -1055,6 +1404,7 @@ export class UnifiedMemoryService {
       stages: Set<string>;
       version: number;
       updatedAt: number;
+      similarity?: number;
       vectorOnlySimilarity?: number;
       bookSlug?: string;
       pageSlug?: string;
@@ -1078,6 +1428,7 @@ export class UnifiedMemoryService {
           stages,
           version: item.version,
           updatedAt: item.updatedAt,
+          ...(similarity !== undefined ? { similarity } : {}),
           ...(!stages.has("bm25") && similarity !== undefined ? { vectorOnlySimilarity: similarity } : {}),
         };
       });
@@ -1169,8 +1520,18 @@ export class UnifiedMemoryService {
     let finalList = liveCandidates;
     if (rerankCfg && rerankPool.length > 0) {
       const rerankStage = stageSignal(options.signal, options.rerankTimeoutMs);
+      const docTokens =
+        options.rerankDocTokens !== undefined ? Math.max(16, Math.round(options.rerankDocTokens)) : RERANK_DOC_TOKENS;
       try {
-        const docs = rerankPool.map((c) => clipTokens(`${c.title}\n${c.content}`, RERANK_DOC_TOKENS));
+        const docs = rerankPool.map((c) => {
+          if (c.source !== "kb") return clipTokens(`${c.title}\n${c.content}`, docTokens);
+          const title = clipTokens(c.title, Math.floor(docTokens * 0.35));
+          const bodyTokens = Math.max(24, docTokens - tokens(`${title}\n`));
+          const avgTokensPerChar = Math.max(1 / 3, Math.min(1.5, tokens(c.content) / Math.max(1, c.content.length)));
+          const snippetChars = Math.max(48, Math.floor(bodyTokens / avgTokensPerChar));
+          const body = makeSnippet(c.content, cleanQuery, snippetChars, Math.floor(bodyTokens * 0.25));
+          return clipTokens(`${title}\n${body}`, docTokens);
+        });
         const { scores } = await rerankDocuments(rerankCfg, cleanQuery, docs, rerankStage.signal);
         if (options.signal?.aborted || options.shouldContinue?.() === false) {
           return { hits: [], vector: vectorUsed, reranked: false, degraded };
@@ -1197,9 +1558,21 @@ export class UnifiedMemoryService {
       return { hits: [], vector: vectorUsed, reranked, degraded };
     }
     if (!reranked) {
-      finalList = finalList.filter(
-        (c) => c.vectorOnlySimilarity === undefined || c.vectorOnlySimilarity >= VECTOR_ONLY_MIN_SIMILARITY,
-      );
+      if (options.strictUnranked) {
+        finalList = finalList.filter((c) => {
+          if (vectorUsed) {
+            return (
+              (c.stages.has("bm25") && c.stages.has("vector")) ||
+              (c.similarity !== undefined && c.similarity >= VECTOR_ONLY_MIN_SIMILARITY)
+            );
+          }
+          return countDistinctMatchedTerms(`${c.title}\n${c.content}`, cleanQuery) >= 2;
+        });
+      } else {
+        finalList = finalList.filter(
+          (c) => c.vectorOnlySimilarity === undefined || c.vectorOnlySimilarity >= VECTOR_ONLY_MIN_SIMILARITY,
+        );
+      }
     }
     const effectiveLimit =
       !reranked && options.unrankedLimit !== undefined
@@ -1484,7 +1857,9 @@ export class UnifiedMemoryService {
         includeKb: true,
         limit: 6,
         maxRerankCandidates: AUTO_CONTEXT_MAX_RERANK,
+        rerankDocTokens: AUTO_CONTEXT_RERANK_DOC_TOKENS,
         unrankedLimit: AUTO_CONTEXT_UNRANKED_LIMIT,
+        strictUnranked: true,
         embedTimeoutMs: opts?.embedTimeoutMs ?? AUTO_CONTEXT_EMBED_TIMEOUT_MS,
         rerankTimeoutMs: opts?.rerankTimeoutMs ?? AUTO_CONTEXT_RERANK_TIMEOUT_MS,
         signal,
