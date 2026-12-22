@@ -4,7 +4,7 @@ import { isTeamPointerLine } from '../../shared/cli-team.ts';
 import { TEAM_REPORT_HEADER, type PromptSpeaker } from './cli-agents/sender-label.ts';
 import { assistantCompletion, jsonObject } from './assistant-model.ts';
 import {
-  embedMatterPages, matterBook, matterBot, projectKeyOf, rankMatters, readMatterTurn, unsafeMatter, visibleTurn, writeMatter,
+  embedMatterPages, matterBook, matterBot, projectKeyOf, relatedMatters, readMatterTurn, unsafeMatter, visibleTurn, writeMatter,
   type MatterHub, type MatterPage, type MatterTurn, type SavedMatter,
 } from './matters.ts';
 import type { MemoryModule } from './memory.ts';
@@ -170,7 +170,9 @@ type Complete = (store: CoreStore, args: Parameters<typeof assistantCompletion>[
 type Material = NonNullable<Awaited<ReturnType<typeof readMatterTurn>>>;
 
 function hasMaterial(turn: Material) {
-  if (turn.speaker === 'user' || replyText(turn.reply)) return true;
+  if (turn.speaker === 'user') return true;
+  if (!turn.reply.trim()) return false;
+  if (replyText(turn.reply)) return true;
   if (turn.speaker !== 'team' || isTeamPointerLine(turn.prompt)) return false;
   const request = requestText(turn.prompt);
   return !!request && !ROUTINE_REQUESTS.has(request) && request !== '接到任务';
@@ -186,12 +188,11 @@ function modelInput(turns: Material[], pages: SavedMatter[], relevant: SavedMatt
     ...((page.edits.overflow ?? 0) >= 2 ? { requirement: '先精简这一页' } : {}),
   }));
   const input = { turns: turns.map(({ speaker, prompt, reply, at }, i) => ({ speaker, ref: 'T' + (i + 1), date: shanghaiDate(at), prompt, reply })), index, details };
-  // Prefer fewer new turns over losing the page index or a relevant old body.
+  while (tokens(input) > budget && details.length) details.pop();
   while (tokens(input) > budget && input.turns.length > 1) {
     const removed = input.turns.pop()!;
     batch.delete(removed.ref);
   }
-  while (tokens(input) > budget && details.length) details.pop();
   while (tokens(input) > budget && index.length) index.pop();
   const first = input.turns[0];
   while (tokens(input) > budget && (first.reply || first.prompt)) {
@@ -300,10 +301,9 @@ export class MatterBuilder {
         store.transaction(() => { if (live()) save(null, false); });
         continue;
       }
-      const { pages, ranked } = await rankMatters(this.memory.retrieval, key, turns.map(t => t.prompt).join('\n'), { pagesOnly: true, signal });
+      const { pages, related } = await relatedMatters(this.memory.retrieval, key, turns, signal);
       if (!live()) break;
       const bySlug = new Map(pages.map(p => [p.slug, p]));
-      const related = ranked.slice(0, 8).map(({ doc }) => bySlug.get(doc.slug)!);
       const { batch, content, shown } = modelInput(turns, pages, related, budget);
       if (batch.size < turns.length) last = consumed[batch.size - 1];
       const stillVisible = () => consumed.slice(0, batch.size).every(row => {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { botSenderHeader, promptSpeaker, SUPERVISOR_SENDER_HEADER, TEAM_REPORT_HEADER, TEAM_SENDER_HEADER } from './cli-agents/sender-label.ts';
 import { MATTER_PURPOSE, validateMatter } from './matter-builder.ts';
-import { importMatters, matterPages, type SavedMatter } from './matters.ts';
+import { embedMatterPages, importMatters, matterPages, type SavedMatter } from './matters.ts';
 import { MemoryModule } from './memory.ts';
 import { NexAgentMemory, NEXAGENT_PURPOSE } from './nexagent-memory.ts';
 import { CoreStore } from './store.ts';
@@ -160,6 +160,48 @@ function fixture(count = 1) {
   const state = () => db.get("SELECT * FROM matter_state WHERE project_key='demo'");
   return { db, memory, add, state };
 }
+
+it('batches distinct turn queries and includes numbered pages for both topics, even after a short agreement', async () => {
+  const { db, memory, state } = fixture(3);
+  const prompt = '迁移预演', reply = '使用数据库副本' + '。'.repeat(300) + '不进入查询';
+  const turns = [
+    { prompt, reply },
+    { prompt: '可以的', reply: '自动亮度随环境调节' },
+    { prompt: TEAM_SENDER_HEADER + '\n工人汇报', reply: '  ' },
+  ];
+  turns.forEach((turn, i) => db.run('UPDATE cli_agent_turns SET digest_json=? WHERE turn_id=?',
+    db.encrypt(JSON.stringify(turn)), 's' + i));
+  const seed = { ...change, body: '## 决定\n- 使用副本', concludedAt: at - 1, turns: [], absorbed: [] };
+  importMatters(db, { projectKey: 'demo', coveredUntil: 0, pages: [
+    seed,
+    { ...seed, slug: 'screen', title: '自动亮度', aliases: [], conclusion: '随环境调节', body: '## 屏幕\n- 自动亮度随环境调节' },
+    ...Array.from({ length: 8 }, (_, i) => ({ ...seed, slug: 'other-' + i, title: '其他事项' + i, aliases: [], conclusion: '其他结论', body: '其他内容' })),
+  ] });
+  memory.retrieval.config.defaults = { embedding: { baseUrl: 'http://localhost', model: 'fixture' } };
+  const requests: string[][] = [];
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const input: string[] = JSON.parse(String(init.body)).input;
+    requests.push(input);
+    return Response.json({ data: input.map(text => ({ embedding: text.includes('自动亮度') ? [0, 1] : text.startsWith('其他') ? [-1, 0] : [1, 0] })) });
+  });
+  try {
+    await embedMatterPages(memory.retrieval, 'demo', () => true);
+    requests.length = 0;
+    const complete = vi.fn(async (_store: CoreStore, _args: { content: string }) => '{"pages":[]}');
+    await new NexAgentMemory(db, memory, complete).tick(undefined, at);
+    expect(requests).toEqual([[prompt + '\n' + reply.slice(0, 300), '可以的\n自动亮度随环境调节']]);
+    expect(complete).toHaveBeenCalledOnce();
+    const { details, turns: material } = JSON.parse(complete.mock.calls[0][1].content);
+    expect(material).toHaveLength(2);
+    expect(details.slice(0, 2)).toMatchObject([
+      { slug: 'backup', body: 'L1: ## 决定\nL2: - 使用副本' },
+      { slug: 'screen', body: 'L1: ## 屏幕\nL2: - 自动亮度随环境调节' },
+    ]);
+    expect(new Set(details.map((d: { slug: string }) => d.slug)).size).toBe(details.length);
+    expect(details.length).toBeLessThanOrEqual(6);
+    expect(state()?.covered_turn).toBe('s2');
+  } finally { vi.unstubAllGlobals(); }
+});
 
 it('labels model inputs, skips empty notifications and logs only counts outside last_error', async () => {
   const { db, memory, state } = fixture(6);

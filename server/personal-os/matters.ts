@@ -318,8 +318,9 @@ export async function embedMatterPages(retrieval: Retrieval, key: string, curren
   }
 }
 
-function denseRanks(store: CoreStore, docs: Candidate[], model: string, query: Float32Array) {
-  const joint = new Map<string, number>(), best = new Map<string, number>();
+function denseRanks(store: CoreStore, docs: Candidate[], model: string, queries: Float32Array[]) {
+  const dims = queries[0].length;
+  const scores = queries.map(() => ({ joint: new Map<string, number>(), best: new Map<string, number>() }));
   const expected = new Map(docs.map(doc => [doc.id, pieces(doc).map(hash)]));
   const legacy = new Map(docs.map(doc => [doc.id, doc.vectorHash]));
   const ids = JSON.stringify([...expected.keys()]);
@@ -327,36 +328,25 @@ function denseRanks(store: CoreStore, docs: Candidate[], model: string, query: F
     WHERE document_id IN (SELECT value FROM json_each(?)) AND model=? AND dims=?
     UNION ALL SELECT ref_id,-1,vector,content_hash FROM memory_vectors
     WHERE kind IN ('workspace_memory','document') AND ref_id IN (SELECT value FROM json_each(?)) AND model=? AND dims=?`,
-    ids, model, query.length, ids, model, query.length);
+    ids, model, dims, ids, model, dims);
   for (const row of rows) {
     const id = String(row.document_id), piece = Number(row.piece);
-    if (piece < 0 ? joint.has(id) || legacy.get(id) !== row.content_hash : expected.get(id)?.[piece] !== row.content_hash) continue;
-    const v = unpackVector(row.vector, query.length);
+    if (piece < 0 ? scores[0].joint.has(id) || legacy.get(id) !== row.content_hash : expected.get(id)?.[piece] !== row.content_hash) continue;
+    const v = unpackVector(row.vector, dims);
     if (!v) continue;
-    let dot = 0;
-    for (let i = 0; i < v.length; i++) dot += v[i] * query[i];
-    if (piece <= 0) joint.set(id, dot);
-    else best.set(id, Math.max(best.get(id) ?? -Infinity, dot));
+    // Read each stored piece once, then compare it to every turn in the batch.
+    queries.forEach((query, index) => {
+      const { joint, best } = scores[index];
+      let dot = 0;
+      for (let i = 0; i < v.length; i++) dot += v[i] * query[i];
+      if (piece <= 0) joint.set(id, dot);
+      else best.set(id, Math.max(best.get(id) ?? -Infinity, dot));
+    });
   }
-  return { joint, best };
+  return scores;
 }
 
-export async function rankMatters(retrieval: Retrieval, key: string, query: string, options: { pagesOnly?: boolean; projectOnly?: boolean; signal?: AbortSignal } = {}) {
-  const { store, config } = retrieval, { pagesOnly, signal } = options;
-  const degraded: string[] = [];
-  if (pagesOnly && !matterPages(store, key).length) return { ranked: [], vector: false, degraded, pages: [] };
-  const timeout = AbortSignal.timeout(600);
-  let dense: { model: string; query: Float32Array } | undefined;
-  try {
-    const cfg = config.embedding();
-    if (cfg && !looksSecret(query)) {
-      const { vectors } = await withDeadline(vectorsFor(retrieval, cfg, [query.slice(0, 3000)], signal ? AbortSignal.any([timeout, signal]) : timeout), 600);
-      dense = { model: cfg.model, query: vectors[0] };
-    } else degraded.push('embedding_unavailable');
-  } catch { degraded.push(timeout.aborted ? 'embedding_timeout' : 'embedding'); }
-  // Resolve visibility and versions after the network wait.
-  const pages = matterPages(store, key);
-  const docs: Candidate[] = pagesOnly ? pages : [...pages, ...otherCandidates(store, key, options.projectOnly)];
+function scoreMatters(store: CoreStore, docs: Candidate[], query: string, dense?: ReturnType<typeof denseRanks>[number]) {
   const ranks = new Map<string, { score: number; stages: string[] }>();
   function fuse(scores: Map<string, number>, stage: string) {
     [...scores].sort((a, b) => b[1] - a[1]).slice(0, 20).forEach(([id], i) => {
@@ -367,19 +357,60 @@ export async function rankMatters(retrieval: Retrieval, key: string, query: stri
     });
   }
   fuse(bm25(store, docs, query), 'bm25');
-  let vector = false;
   if (dense) {
-    const { joint, best } = denseRanks(store, docs, dense.model, dense.query);
-    fuse(joint, 'vector');
-    fuse(best, 'best');
-    vector = joint.size + best.size > 0;
-    if (!vector) degraded.push('embedding_pending');
+    fuse(dense.joint, 'vector');
+    fuse(dense.best, 'best');
   }
-  const ranked = docs.flatMap(doc => {
+  return docs.flatMap(doc => {
     const rank = ranks.get(doc.id);
     return rank ? [{ doc, ...rank }] : [];
   }).sort((a, b) => b.score - a.score);
-  return { ranked, vector, degraded, pages };
+}
+
+interface RankOptions { pagesOnly?: boolean; projectOnly?: boolean; signal?: AbortSignal }
+
+async function rankQueries(retrieval: Retrieval, key: string, queries: string[], options: RankOptions) {
+  const { store, config } = retrieval, { pagesOnly, signal } = options;
+  const degraded: string[] = [];
+  if (pagesOnly && !matterPages(store, key).length) return { rankings: [], vector: false, degraded, pages: [] };
+  const timeout = AbortSignal.timeout(600);
+  let dense: { model: string; vectors: Float32Array[] } | undefined;
+  try {
+    const cfg = config.embedding();
+    if (cfg && queries.length && !queries.some(looksSecret)) {
+      const input = pagesOnly ? queries : queries.map(q => q.slice(0, 3000));
+      const { vectors } = await withDeadline(vectorsFor(retrieval, cfg, input, signal ? AbortSignal.any([timeout, signal]) : timeout), 600);
+      dense = { model: cfg.model, vectors };
+    } else degraded.push('embedding_unavailable');
+  } catch { degraded.push(timeout.aborted ? 'embedding_timeout' : 'embedding'); }
+  // Resolve visibility and versions after the network wait.
+  const pages = matterPages(store, key);
+  const docs: Candidate[] = pagesOnly ? pages : [...pages, ...otherCandidates(store, key, options.projectOnly)];
+  const scores = dense ? denseRanks(store, docs, dense.model, dense.vectors) : [];
+  const vector = scores.some(({ joint, best }) => joint.size + best.size > 0);
+  if (dense && !vector) degraded.push('embedding_pending');
+  const rankings = queries.map((query, i) => scoreMatters(store, docs, query, scores[i]));
+  return { rankings, vector, degraded, pages };
+}
+
+export async function rankMatters(retrieval: Retrieval, key: string, query: string, options: RankOptions = {}) {
+  const { rankings, ...result } = await rankQueries(retrieval, key, [query], options);
+  return { ...result, ranked: rankings[0] ?? [] };
+}
+
+export async function relatedMatters(retrieval: Retrieval, key: string, turns: { prompt: string; reply: string }[], signal?: AbortSignal) {
+  const queries = turns.map(t => [t.prompt, t.reply.slice(0, 300)].filter(Boolean).join('\n'));
+  const { pages, rankings } = await rankQueries(retrieval, key, queries, { pagesOnly: true, signal });
+  // All first choices precede all second choices. The first occurrence is a page's best rank.
+  const ids = new Set<string>();
+  for (let rank = 0; rank < 3; rank++) {
+    for (const hits of rankings) {
+      const hit = hits[rank];
+      if (hit) ids.add(hit.doc.id);
+    }
+  }
+  const byId = new Map(pages.map(page => [page.id, page]));
+  return { pages, related: [...ids].slice(0, 12).map(id => byId.get(id)!) };
 }
 
 export class Matters {
