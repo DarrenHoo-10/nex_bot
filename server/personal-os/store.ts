@@ -1270,9 +1270,13 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=122")) this.transaction(() => {
+    // Two features merged with the number 122: a database that took it from the platform rebuild above never got the share table.
+    const sharesReady = Boolean(this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_document_shares'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=123") || !sharesReady) this.transaction(() => {
       this.db.exec(memorySharesSchema);
-      this.insert("schema_migrations", { version: 122, checksum: hash(memorySharesSchema), applied_at: now() });
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=123")) {
+        this.insert("schema_migrations", { version: 123, checksum: hash(memorySharesSchema), applied_at: now() });
+      }
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
