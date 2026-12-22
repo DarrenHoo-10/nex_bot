@@ -15,8 +15,12 @@ struct FloatingAgentView: View {
     private static let maxVisibleList = 10
 
     private var sessions: [CliSession] { controller.visibleSessions() }
-    private var waiting: [CliSession] { sessions.filter { CliSessions.tone($0) == .waiting } }
-    private var running: [CliSession] { sessions.filter { CliSessions.tone($0) == .running } }
+    private var waiting: [CliSession] {
+        sessions.filter { CliSessions.tone($0) == .waiting }.sorted(by: CliSessions.fixedOrderPrecedes)
+    }
+    private var running: [CliSession] {
+        sessions.filter { CliSessions.tone($0) == .running }.sorted(by: CliSessions.fixedOrderPrecedes)
+    }
     private var recent: [CliSession] {
         sessions.filter {
             let tone = CliSessions.tone($0)

@@ -16,6 +16,7 @@ import {
   createWindowsLogoutCoordinator,
   createWindowsQuitCoordinator,
   hasAnyActiveProfileForInstall,
+  repairDefaultInstallProfile,
   resolveClientInstallEntry,
   resolveRequireCodeSignature,
   runUninstallStopHeadless,
@@ -639,7 +640,7 @@ else {
       resourceRoot,
       version: app.getVersion(),
     });
-    const resolvedDaemonRuntime = guiEntry.action === "start_gui" ? guiEntry.runtime : null;
+    let resolvedDaemonRuntime = guiEntry.action === "start_gui" ? guiEntry.runtime : null;
     if (resolvedDaemonRuntime) {
       daemonModule = await import(pathToFileURL(resolvedDaemonRuntime.daemonScript).href);
     }
@@ -654,16 +655,20 @@ else {
         winIpcHelper: resolvedDaemonRuntime.winIpcHelper,
         exePath: process.execPath,
       });
-      await finalizeWindowsUpdateHandoffAfterBoot({
+      const handoff = await finalizeWindowsUpdateHandoffAfterBoot({
         daemonModule,
         installDir,
+        profileDir: effectiveUserData,
+        defaultProfileDir: productionUserData,
         candidateRuntime: resolvedDaemonRuntime,
         appVersion: app.getVersion(),
         guiExecutable: process.execPath,
         uninstallerExecutable: uninstaller,
         requireCodeSignature: bootRequireCodeSignature,
         fixtureMode: false,
-      }).catch(() => {});
+      }).catch(() => null);
+      // IPC authenticates the exact node.exe path, including a verified rollback for this profile.
+      if (handoff?.rollbackRuntime) resolvedDaemonRuntime = handoff.rollbackRuntime;
     }
 
     const overrideOrigin = process.argv.find((a) => a.startsWith("--origin="))?.slice(9) ?? process.env.NEX_CORE_ORIGIN;
@@ -1220,6 +1225,38 @@ else {
       }
       try {
         if (daemonModule && resolvedDaemonRuntime) {
+          // Only an explicit install from the default profile may repair a lost registration.
+          if (process.platform === "win32" && app.isPackaged && !fixtureMode && !profile && effectiveUserData === productionUserData) {
+            let confirmedRepair;
+            await repairDefaultInstallProfile({
+              installDir,
+              profileDir: effectiveUserData,
+              confirm: async () => {
+                const { response } = await dialog.showMessageBox(window, {
+                  type: "question",
+                  title: "修复更新登记",
+                  message: "这台电脑上的 NexBot 是否只使用过默认数据目录？",
+                  detail: "安装登记不完整。若使用过 --profile 指定其他目录或不确定，请取消更新。",
+                  buttons: ["仅使用默认目录，修复并更新", "取消"],
+                  defaultId: 1,
+                  cancelId: 1,
+                  noLink: true,
+                });
+                confirmedRepair = response === 0;
+                return confirmedRepair;
+              },
+            });
+            if (confirmedRepair === false) {
+              installing = false;
+              updater.restoreReady();
+              return;
+            }
+            // A confirmation dialog can outlive the package verified by prepareInstall().
+            if (confirmedRepair && !(await updater.matchesFile(prepared.file, prepared.offer))) {
+              updater.clearReady();
+              throw new Error("更新文件已丢失或损坏，请重新检查更新");
+            }
+          }
           const requireCodeSignature = resolveRequireCodeSignature({
             isPackaged: app.isPackaged,
             fixtureMode,
@@ -1265,7 +1302,7 @@ else {
       } catch (error) {
         installing = false;
         const message = error instanceof Error ? error.message : "无法启动安装程序";
-        if (!existsSync(prepared.file)) {
+        if (!existsSync(prepared.file) || !updater.hasReadyFile()) {
           updater.clearReady();
           updater.set("error", { error: message, progress: undefined });
         } else {

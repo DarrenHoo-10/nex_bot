@@ -69,6 +69,38 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
 
 final class AgentRenderingTests: XCTestCase {
     #if os(iOS)
+    func testIslandReactionTracksWorkButIgnoresTextEdits() throws {
+        var state = NexActivityAttributes.ContentState()
+        XCTAssertNil(state.islandUpdate)
+        state.working = 1
+        state.phase = "working"
+        state.key = "agent"
+        state.items = [.init(key: "agent", phase: "working", title: "助手", preview: "", since: 1)]
+        let first = try XCTUnwrap(state.islandUpdate)
+        state.items = [.init(key: "agent", phase: "working", title: "新标题", preview: "更新", since: 1)]
+        XCTAssertEqual(state.islandUpdate, first)
+        state.working = 2
+        XCTAssertNotEqual(state.islandUpdate, first)
+        state.working = 1
+        state.items = [.init(key: "agent", phase: "working", title: "助手", preview: "", since: 2)]
+        XCTAssertNotEqual(state.islandUpdate, first)
+
+        // APNs may drop the detail rows when the payload is too large.
+        state.items = []
+        state.working = 0
+        state.waiting = 1
+        state.phase = "needs_you"
+        let waiting = try XCTUnwrap(state.islandUpdate)
+        state.key = "other"
+        XCTAssertNotEqual(state.islandUpdate, waiting)
+        state.phase = "error"
+        XCTAssertNil(state.islandUpdate)
+        state.waiting = 0
+        state.unread = 1
+        state.phase = "done"
+        XCTAssertNotNil(state.islandUpdate)
+    }
+
     func testLiveActivityEndTimerTracksNewWorkAndReplacementReports() {
         var state = NexActivityAttributes.ContentState()
         let empty = state.ending

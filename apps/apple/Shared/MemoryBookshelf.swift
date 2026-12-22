@@ -1,10 +1,5 @@
 import SwiftUI
 import NexClientKit
-#if os(macOS)
-import AppKit
-#else
-import UIKit
-#endif
 
 private enum ShelfSection: Hashable {
     case books, recent, favorites, contributor(String), all, pending
@@ -63,6 +58,9 @@ struct LibraryNotice: View {
 }
 
 struct MemoryBookshelf: View {
+    private static let shelfSurface = Theme.dynamic(light: 0xFFFEFA, dark: 0x1C1C1B)
+    private static let freshInk = Theme.dynamic(light: 0x117855, dark: 0x64D6B0)
+
     let model: LibraryModel
     let shelf: MemoryShelf
     let visible: Bool
@@ -127,6 +125,7 @@ struct MemoryBookshelf: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(Self.shelfSurface)
             }
         }
         .libraryBack(back)
@@ -216,6 +215,8 @@ struct MemoryBookshelf: View {
                         }
                         .font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.brandInk)
                         .frame(width: 26, height: 26).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
+                    } else if value == .books {
+                        FeltLibraryMark(size: 23).frame(width: 26)
                     } else { Image(systemName: value.icon).frame(width: 26) }
                     Text(verbatim: value.title).lineLimit(1)
                     Spacer(minLength: 4)
@@ -307,21 +308,37 @@ struct MemoryBookshelf: View {
                         .buttonStyle(.plain).accessibilityLabel("返回")
                     navigationMenu
                 }
-                Text(verbatim: section == .books ? "知识库" : section.title)
+                let heading = Text(verbatim: section == .books ? "知识库" : section.title)
                     .font(Theme.font(compact ? 20 : 26, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
                 if section == .books, !browsing {
-                    Text("\(books.count) 本书 · \(chapters.count) 章").font(.subheadline)
+                    let count = Text("\(books.count) 本书 · \(chapters.count) 章")
                         .foregroundStyle(Theme.muted).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { heading; count.font(.subheadline) }
+                        VStack(alignment: .leading, spacing: 1) { heading; count.font(.caption2) }
+                    }.layoutPriority(1)
+                } else {
+                    heading
                 }
                 Spacer(minLength: 0)
-                if !browsing && !compact { searchBox.frame(minWidth: 150, idealWidth: 250, maxWidth: 300) }
+                if !browsing && !compact { searchBox.frame(minWidth: 130, idealWidth: 230, maxWidth: 300) }
+                if (!compact || browsing) && shelf.remindersAvailable == true {
+                    KnowledgeReminderLink(workspace: model.workspace, fromShelf: true)
+                }
                 Button {
                     newBookTitle = ""; newBookDesc = ""; newBookContent = ""; createBookError = nil; showingCreateBook = true
                 } label: { Image(systemName: "plus").frame(width: 35, height: 40).contentShape(Rectangle()) }
                 .buttonStyle(.plain).help("新建知识库").accessibilityLabel("新建知识库")
                 if section == .books && !browsing && term.isEmpty { viewOptions }
             }
-            if !browsing && compact { searchBox }
+            if !browsing && compact {
+                HStack(spacing: 8) {
+                    searchBox
+                    if shelf.remindersAvailable == true {
+                        KnowledgeReminderLink(workspace: model.workspace, fromShelf: true)
+                    }
+                }
+            }
         }
         .padding(.horizontal, compact ? 12 : 30).padding(.top, compact ? 6 : 20).padding(.bottom, compact ? 14 : 20)
     }
@@ -391,36 +408,22 @@ struct MemoryBookshelf: View {
     }
 
     private func bookGrid(width: CGFloat) -> some View {
-        let columns = width > 680 ? 4 : 2
-        let gap: CGFloat = width > 680 ? min(64, width * 0.048) : 26
-        let side: CGFloat = width > 680 ? min(60, width * 0.05) : 25
-        let sorted = books
-        return LazyVStack(spacing: width > 680 ? 36 : 26) {
-            ForEach(Array(stride(from: 0, to: sorted.count, by: columns)), id: \.self) { start in
-                HStack(alignment: .top, spacing: gap) {
-                    ForEach(0..<columns, id: \.self) { index in
-                        if sorted.indices.contains(start + index) {
-                            let book = sorted[start + index]
-                            Button { read(LibraryRoute(bookID: book.id)) } label: {
-                                VStack(spacing: 0) {
-                                    BookCover(book: book)
-                                    BookCaption(book: book).frame(height: 38)
-                                }.contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain).accessibilityElement(children: .combine).help(book.title)
-                        } else { Color.clear.frame(maxWidth: .infinity, maxHeight: 1) }
-                    }
-                }
-                .padding(.horizontal, side)
-                .background(alignment: .bottom) {
-                    Rectangle().fill(Theme.card).frame(height: 8)
-                        .overlay(alignment: .bottom) { Divider() }
-                        .shadow(color: Theme.shadowInk.opacity(0.19), radius: 5, y: 4)
-                        .padding(.bottom, 30).padding(.horizontal, 8)
+        let compact = width <= 680
+        let columns = compact ? 2 : 4
+        let colGap: CGFloat = compact ? 10 : 16
+        let rowGap: CGFloat = compact ? 22 : 28
+        let side: CGFloat = compact ? 16 : min(56, width * 0.048)
+        let markSize: CGFloat = compact ? 102 : 104
+        let gridColumns = Array(repeating: GridItem(.flexible(), spacing: colGap, alignment: .top), count: columns)
+        return LazyVGrid(columns: gridColumns, spacing: rowGap) {
+            ForEach(books) { book in
+                FeltBookTile(book: book, markSize: markSize, compact: compact) {
+                    read(LibraryRoute(bookID: book.id))
                 }
             }
         }
-        .padding(.top, 12)
+        .padding(.horizontal, side)
+        .padding(.top, compact ? 8 : 14)
     }
 
     private var bookList: some View {
@@ -433,9 +436,9 @@ struct MemoryBookshelf: View {
             ForEach(books) { book in
                 Divider()
                 Button { read(LibraryRoute(bookID: book.id)) } label: {
-                    HStack(spacing: 18) {
-                        BookCover(book: book).frame(width: 52).accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 14) {
+                        FeltLibraryMark(cover: book.cover, size: 46)
+                        VStack(alignment: .leading, spacing: 6) {
                             Text(verbatim: book.title).font(.headline).lineLimit(2)
                             BookCaption(book: book)
                         }
@@ -460,18 +463,42 @@ struct MemoryBookshelf: View {
             ForEach(rows) { entry in
                 let chapter = entry.chapter
                 let date = Date(timeIntervalSince1970: chapter.updatedAt / 1000).formatted(date: .abbreviated, time: .omitted)
-                resultRow(chapter.title, caption: entry.book.title + " · " + date, unread: chapter.unread, restricted: entry.book.scope == .restricted) {
+                resultRow(
+                    chapter.title,
+                    caption: entry.book.title + " · " + date,
+                    cover: entry.book.cover,
+                    unread: chapter.unread,
+                    restricted: entry.book.scope == .restricted
+                ) {
                     read(LibraryRoute(bookID: entry.book.id, chapterID: chapter.id, preferChange: section == .recent && chapter.unread))
                 }
             }
         }.padding(.horizontal, 22)
     }
 
-    private func resultRow(_ title: String, caption: String, unread: Bool = false, restricted: Bool = false, action: @escaping () -> Void) -> some View {
+    private func resultRow(
+        _ title: String,
+        caption: String,
+        cover: LibraryCover? = nil,
+        looseMemory: Bool = false,
+        unread: Bool = false,
+        restricted: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         VStack(spacing: 0) {
             Button(action: action) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 14) {
+                    if let cover {
+                        FeltLibraryMark(cover: cover, size: 42)
+                    } else if looseMemory {
+                        Image(systemName: "square.3.layers.3d")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(Theme.brandInk)
+                            .frame(width: 42, height: 42)
+                            .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .accessibilityHidden(true)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 5) {
                             if restricted { Image(systemName: "lock.fill").font(.caption).accessibilityLabel("受限") }
                             Text(verbatim: title).font(.headline).lineLimit(2)
@@ -479,9 +506,16 @@ struct MemoryBookshelf: View {
                         Text(verbatim: caption).font(.subheadline).foregroundStyle(Theme.muted).lineLimit(3)
                     }
                     Spacer()
-                    if unread { Image(systemName: "bookmark.fill").foregroundStyle(Theme.danger).accessibilityLabel("有更新") }
+                    if unread {
+                        HStack(spacing: 4) {
+                            Circle().fill(Self.freshInk).frame(width: 5.5, height: 5.5).accessibilityHidden(true)
+                            Text("有更新").font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(Self.freshInk)
+                        .fixedSize()
+                    }
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
-                }.multilineTextAlignment(.leading).padding(.vertical, 16).contentShape(Rectangle())
+                }.multilineTextAlignment(.leading).padding(.vertical, 14).contentShape(Rectangle())
             }.buttonStyle(.plain)
             Divider()
         }
@@ -501,7 +535,13 @@ struct MemoryBookshelf: View {
                     let hit = hits[i]
                     let book = shelf.books.first { $0.id == hit.bookId }
                     let label = hit.itemId != nil ? "记忆" : (book?.title ?? "")
-                    resultRow(hit.title, caption: [label, hit.snippet].filter { !$0.isEmpty }.joined(separator: " · "), restricted: book?.scope == .restricted) {
+                    resultRow(
+                        hit.title,
+                        caption: [label, hit.snippet].filter { !$0.isEmpty }.joined(separator: " · "),
+                        cover: hit.itemId == nil ? book?.cover : nil,
+                        looseMemory: hit.itemId != nil,
+                        restricted: book?.scope == .restricted
+                    ) {
                         if let id = hit.itemId { searching = false; selection = ShelfItem(id: id) }
                         else if let id = hit.bookId {
                             read(LibraryRoute(bookID: id, chapterID: hit.chapterId, blockID: hit.blockId, sourceID: hit.sourceId, fromSearch: true))
@@ -524,71 +564,71 @@ struct MemoryBookshelf: View {
     }
 }
 
-private struct BookCaption: View {
+private struct FeltBookTile: View {
     let book: LibraryBookSummary
+    let markSize: CGFloat
+    let compact: Bool
+    let action: () -> Void
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        HStack(spacing: 4) {
-            if book.scope == .restricted { Image(systemName: "lock.fill").font(.caption).accessibilityLabel("受限") }
-            Text("\(book.chapters.count) 章").monospacedDigit()
-            if book.chapters.contains(where: \.unread) { Text("· 有更新").foregroundStyle(Theme.brandInk) }
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        Button(action: action) {
+            VStack(spacing: 0) {
+                FeltLibraryMark(cover: book.cover, size: markSize)
+                    .offset(y: hovered && !reduceMotion ? -3 : 0)
+                    .rotationEffect(.degrees(hovered && !reduceMotion ? -3 : 0))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovered)
+                Text(verbatim: book.title)
+                    .font(Theme.font(compact ? 15 : 16, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 11)
+                BookCaption(book: book)
+                    .padding(.top, 5)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .top)
+            .background(hovered ? Theme.wash : .clear, in: shape)
+            .contentShape(shape)
         }
-        .foregroundStyle(Theme.muted).font(.subheadline).lineLimit(1).minimumScaleFactor(0.7)
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityElement(children: .combine)
+        .help(book.title)
     }
 }
 
-@MainActor private struct BookCover: View {
-    let book: LibraryBookSummary
-    @State private var hovered = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    // The only cache is immutable bundled artwork, never a titled cover or private response.
-    private static var artwork: [LibraryCover: Image] = [:]
-    private static func image(_ cover: LibraryCover) -> Image? {
-        if let image = artwork[cover] { return image }
-        guard let url = Bundle.main.url(forResource: "nxb-library-" + cover.rawValue, withExtension: "jpg") else { return nil }
-        #if os(macOS)
-        guard let local = NSImage(contentsOf: url) else { return nil }
-        let image = Image(nsImage: local)
-        #else
-        guard let local = UIImage(contentsOfFile: url.path) else { return nil }
-        let image = Image(uiImage: local)
-        #endif
-        artwork[cover] = image
-        return image
-    }
+private struct BookCaption: View {
+    private static let freshInk = Theme.dynamic(light: 0x117855, dark: 0x64D6B0)
 
+    let book: LibraryBookSummary
     var body: some View {
-        let darkInk = [LibraryCover.me, .travel, .notes].contains(book.cover)
-        let ink = Color(hex: darkInk ? 0x173B3B : 0xFFF5DC)
-        let unread = book.chapters.contains(where: \.unread)
-        Rectangle().fill(Color(hex: darkInk ? 0xEAE1C9 : 0x193442)).aspectRatio(200.0 / 282, contentMode: .fit)
-            .overlay { Self.image(book.cover)?.resizable().scaledToFill() }
-            .overlay {
-                GeometryReader { geo in
-                    let width = geo.size.width
-                    let height = geo.size.height
-                    Text(verbatim: book.title)
-                        .font(.system(size: width * 0.15, weight: .bold, design: book.cover == .nex ? .default : .serif))
-                        .multilineTextAlignment(.center).foregroundStyle(ink).minimumScaleFactor(0.48).lineLimit(2)
-                        .frame(width: width * 0.79, height: height * 0.205)
-                        .position(x: width * 0.515, y: height * 0.195)
-                    if unread {
-                        Path { path in
-                            let left = width * 0.82, right = width * 0.906, end = height * 0.126
-                            path.move(to: CGPoint(x: left, y: 0)); path.addLine(to: CGPoint(x: right, y: 0))
-                            path.addLine(to: CGPoint(x: right, y: end)); path.addLine(to: CGPoint(x: (left + right) / 2, y: end * 0.83))
-                            path.addLine(to: CGPoint(x: left, y: end)); path.closeSubpath()
-                        }.fill(Color(hex: 0xDA3933)).shadow(color: .black.opacity(0.2), radius: 1, y: 1)
-                    }
+        HStack(spacing: 6) {
+            if book.scope == .restricted {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .accessibilityLabel("受限")
+            }
+            Text("\(book.chapters.count) 章").monospacedDigit()
+            if book.chapters.contains(where: \.unread) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Self.freshInk)
+                        .frame(width: 5.5, height: 5.5)
+                        .accessibilityHidden(true)
+                    Text("有更新").fontWeight(.medium)
                 }
+                .foregroundStyle(Self.freshInk)
             }
-            .overlay(alignment: .leading) {
-                LinearGradient(colors: [.black.opacity(0.22), .white.opacity(0.13), .black.opacity(0.1), .clear], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: 10)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            .shadow(color: Theme.shadowInk.opacity(0.24), radius: 5, x: 2, y: 4)
-            .offset(y: hovered && !reduceMotion ? -3 : 0).animation(.easeOut(duration: 0.16), value: hovered)
-            .onHover { hovered = $0 }
-            .accessibilityElement(children: .ignore).accessibilityLabel(Text(verbatim: book.title))
+        }
+        .foregroundStyle(Theme.muted)
+        .font(.caption)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
 }

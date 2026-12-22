@@ -8,6 +8,13 @@ public enum CliNotificationKind: Sendable {
 /// Shows a local notification. The app supplies the implementation.
 public protocol CliNotifying: AnyObject {
     @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind)
+    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind)
+}
+
+public extension CliNotifying {
+    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+        notify(title: title, body: body, key: key, kind: kind)
+    }
 }
 
 /// What the Agent section shows: computers, sessions, transcripts, pending requests and the live link. One HTTP snapshot, then
@@ -116,6 +123,7 @@ public final class CliAgentsModel {
     public private(set) var attentionNeedsYou: Int?
     public private(set) var attentionUnread = 0
     public private(set) var attentionCountedKeys: Set<CliSessionKey> = []
+    public private(set) var attentionUnreadKeys: Set<CliSessionKey> = []
     public private(set) var publishedWaitingCount = 0
     public private(set) var publishedOpenTaskCount = 0
     public private(set) var publishedPendingCounts: [CliSessionKey: Int] = [:]
@@ -247,6 +255,8 @@ public final class CliAgentsModel {
     public var onSessionDeleted: (@MainActor (_ key: CliSessionKey) -> Void)?
     /// True while the app is in front; notifications are only for when it is not.
     public var isForeground: @MainActor () -> Bool = { true }
+    /// Optional per-session suppression predicate (used on iOS so foreground notifications still surface outside the active session).
+    public var suppressesNotification: (@MainActor (CliSessionKey) -> Bool)?
 
     @ObservationIgnored private let clientProvider: @MainActor () -> CoreClient
     @ObservationIgnored private let defaults: UserDefaults
@@ -686,6 +696,8 @@ public final class CliAgentsModel {
         if attentionUnread != nextUnread { attentionUnread = nextUnread }
         let nextCounted = Set(nextByKey.values.filter(\.counted).map(\.key))
         if attentionCountedKeys != nextCounted { attentionCountedKeys = nextCounted }
+        let nextUnreadKeys = Set(nextByKey.values.filter { $0.phase.isUnreadResult }.map(\.key))
+        if attentionUnreadKeys != nextUnreadKeys { attentionUnreadKeys = nextUnreadKeys }
         for (key, box) in attentionBoxes {
             let next = nextByKey[key]
             if box.value != next { box.value = next }
@@ -1349,16 +1361,17 @@ public final class CliAgentsModel {
 
     // MARK: Attention
 
-    /// Sends `POST /api/cli-agents/seen { key }` once per `(key, since)` for pending results, replies and errors.
+    /// Sends `POST /api/cli-agents/seen { key, source? }` once per `(key, since)` for pending results, replies and errors.
     /// Rolls back on failure so the next focus / foreground transition retries silently.
     @discardableResult
-    public func markSeenIfNeeded(_ view: CliAttentionView) -> Task<Void, Never>? {
-        guard authorized, !CliLaunches.isLaunchKey(view.key), let token = seenTracker.begin(view) else { return nil }
+    public func markSeenIfNeeded(_ view: CliAttentionView, source: CliSeenSource? = nil) -> Task<Void, Never>? {
+        guard authorized, !CliLaunches.isLaunchKey(view.key),
+              let token = seenTracker.begin(view, source: source ?? .explicit) else { return nil }
         let gen = seenGeneration
         let client = clientProvider()
         return Task { [weak self] in
             do {
-                try await client.markSeen(key: token.key)
+                try await client.markSeen(key: token.key, source: source)
             } catch {
                 guard let self, self.seenGeneration == gen else { return }
                 self.seenTracker.rollback(token)
@@ -2498,7 +2511,7 @@ public final class CliAgentsModel {
     /// The sub-folders of a folder on a computer ("" for its drives and home folder). An executor without `dirs` lists nothing and
     /// takes a typed path as it is.
     public func dirs(deviceId: String, path: String) async throws -> CliDirListing {
-        guard device(deviceId)?.cliAgents?.features.contains("dirs") == true else {
+        guard let host = device(deviceId), host.wakeable || host.cliAgents?.features.contains("dirs") == true else {
             return CliDirListing(path: path, parent: path.isEmpty ? nil : CliPaths.parent(path), exists: true, entries: [])
         }
         return try await clientProvider().cliDirs(deviceId: deviceId, path: path)
@@ -3040,6 +3053,10 @@ public final class CliAgentsModel {
         return row
     }
 
+    private func isNotificationSuppressed(for key: CliSessionKey) -> Bool {
+        suppressesNotification?(key) ?? isForeground()
+    }
+
     private func evaluateNotifications() {
         let shown = displaySessions
         let pending = requests.pendingViews(now: now)
@@ -3047,30 +3064,37 @@ public final class CliAgentsModel {
         let newlyWaiting = CliNotify.newlyWaiting(previous: previousStates, sessions: shown)
         previousRequestIds = Set(pending.map(\.id))
         previousStates = CliNotify.states(shown)
-        guard notificationsOn, !isForeground(), let notifier else { return }
+        guard notificationsOn, let notifier else { return }
         var notified = Set<CliSessionKey>()
         for request in newRequests {
+            guard !isNotificationSuppressed(for: request.key) else { continue }
             #if os(iOS)
             guard mobileRoot(request.key)?.online == true, !notified.contains(request.key) else { continue }
             let title = CliNotify.mobileTitle(request.mobileTitle)
+            let subtitle = CliNotify.mobileSubtitle(request.mobileSubtitle)
             let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
+            notifier.notify(title: title, subtitle: subtitle, body: body, key: request.key, kind: .request)
             #else
             let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
             let body = CliNotify.requestBody(request)
-            #endif
             notifier.notify(title: title, body: body, key: request.key, kind: .request)
+            #endif
             notified.insert(request.key)
         }
         for session in newlyWaiting where !notified.contains(session.key) {
+            guard !isNotificationSuppressed(for: session.key) else { continue }
             #if os(iOS)
             guard mobileRoot(session.key) != nil else { continue }
-            let title = CliNotify.mobileTitle(attention(for: session.key)?.mobileTitle)
+            let att = attention(for: session.key)
+            let title = CliNotify.mobileTitle(att?.mobileTitle)
+            let subtitle = CliNotify.mobileSubtitle(att?.mobileSubtitle)
             let waitingBody = "需要你确认一下"
+            notifier.notify(title: title, subtitle: subtitle, body: waitingBody, key: session.key, kind: .waiting)
             #else
             let title = CliSessions.title(session)
             let waitingBody = "等你处理"
-            #endif
             notifier.notify(title: title, body: waitingBody, key: session.key, kind: .waiting)
+            #endif
         }
     }
 
@@ -3408,7 +3432,7 @@ public final class CliAgentsModel {
             if requests != before {
                 scheduleBoardRefresh()
             }
-        case .attention(let views, let needsYou, let unread):
+        case .attention(let views, let needsYou, let unread, let mobileCompletions):
             let prevSig = Self.boardAttentionSignature(of: attention)
             let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
             #if os(iOS)
@@ -3420,23 +3444,37 @@ public final class CliAgentsModel {
                 for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
                     _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
                 }
+                for view in mobileCompletions where view.phase == .done || view.phase == .error {
+                    _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
+                }
             }
-            if notificationsOn, !isForeground(), let previous, let notifier {
+            if notificationsOn, let previous, let notifier {
                 let errorReasonCues = ["未完成", "未能", "出错", "失败", "异常", "中断", "超时", "不足", "无效", "拒绝", "断开", "过期", "受限", "无法"]
-                for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
-                    let old = previous.byKey[view.key]
+                let notifyView: (CliAttentionView, Bool) -> Void = { view, checkPrevious in
                     let eventID = "\(view.key):\(view.phase.rawValue):\(view.since)"
-                    guard old?.phase != view.phase || old?.since != view.since,
-                          let row = mobileRoot(view.key),
-                          rememberAttentionEvent(eventID) else { continue }
+                    if checkPrevious {
+                        let old = previous.byKey[view.key]
+                        guard old?.phase != view.phase || old?.since != view.since else { return }
+                    }
+                    guard let row = self.mobileRoot(view.key),
+                          self.rememberAttentionEvent(eventID),
+                          !self.isNotificationSuppressed(for: row.key) else { return }
                     let text = view.phase == .error ? "运行出错" : view.phase == .asked ? "有个问题等你确认" : "查看最新回复"
                     let detail = view.mobilePreview.map { preview -> String in
                         guard view.phase == .error else { return preview }
                         let hasCue = errorReasonCues.contains { preview.contains($0) }
                         return hasCue ? preview : "出错：" + preview
                     }
-                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle), body: detail ?? text, key: row.key,
+                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle),
+                                    subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
+                                    body: detail ?? text, key: row.key,
                                     kind: view.phase == .done ? .reply : view.phase == .asked ? .question : .error)
+                }
+                for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
+                    notifyView(view, true)
+                }
+                for view in mobileCompletions where view.phase == .done || view.phase == .error {
+                    notifyView(view, false)
                 }
             }
             #endif

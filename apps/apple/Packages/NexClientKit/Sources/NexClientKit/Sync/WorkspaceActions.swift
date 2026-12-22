@@ -499,6 +499,15 @@ extension WorkspaceStore {
     public func setLibraryComposition(enabled: Bool) async throws {
         try await act(refresh: false) { try await client.setLibraryComposition(enabled: enabled) }
     }
+    public func knowledgeReminders() async throws -> KnowledgeRemindersView {
+        try await act(refresh: false) { try await client.knowledgeReminders() }
+    }
+    public func saveKnowledgeReminders(_ options: KnowledgeReminderOptions) async throws -> KnowledgeRemindersView {
+        try await act(refresh: false) { try await client.saveKnowledgeReminders(options) }
+    }
+    public func actOnKnowledgeReminder(version: Int, key: String, action: KnowledgeReminderAction) async throws -> KnowledgeRemindersView {
+        try await act(refresh: false) { try await client.actOnKnowledgeReminder(version: version, key: key, action: action) }
+    }
 
     /// Adds (`existing == nil`) or edits a memory. For an existing one the scope cannot change and its version is echoed.
     @discardableResult

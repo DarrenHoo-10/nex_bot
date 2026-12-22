@@ -209,22 +209,16 @@ struct AgentHarnessPicker: View {
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
 
-            let listStack = VStack(alignment: .leading, spacing: 2) {
-                ForEach(startable, id: \.self) { e in
-                    engineRow(e)
+            PopoverAdaptiveScroll(maxHeight: 300) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(startable, id: \.self) { e in
+                        engineRow(e)
+                    }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-            ViewThatFits(in: .vertical) {
-                listStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { listStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 300)
-            }
-            .frame(maxHeight: 300)
 
             if supportsAccounts {
                 Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
@@ -371,25 +365,19 @@ struct CliAccountSwitchPopover: View {
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
 
-            let listStack = VStack(alignment: .leading, spacing: 2) {
-                ForEach(accounts) { acc in
-                    CliAccountOptionRow(account: acc, selected: activeAccountId == acc.id) {
-                        dismiss()
-                        onSelect(acc)
+            PopoverAdaptiveScroll(maxHeight: 300) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(accounts) { acc in
+                        CliAccountOptionRow(account: acc, selected: activeAccountId == acc.id) {
+                            dismiss()
+                            onSelect(acc)
+                        }
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-            ViewThatFits(in: .vertical) {
-                listStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { listStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 300)
-            }
-            .frame(maxHeight: 300)
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
             Button {
@@ -1206,7 +1194,8 @@ struct DeviceManageSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private enum HarnessNotice: Equatable {
-        case latest
+        case unchanged
+        case installed
         case upgraded(version: String?)
         case error(message: String, output: String?)
     }
@@ -1216,6 +1205,8 @@ struct DeviceManageSheet: View {
     @State private var harnessLoaded = false
     @State private var harnessLoading = false
     @State private var harnessError: String?
+    @State private var confirmInstall: CliEngine?
+    @State private var installing: CliEngine?
     @State private var upgrading: Set<CliEngine> = []
     @State private var notices: [CliEngine: HarnessNotice] = [:]
     @State private var expandedLogs: Set<CliEngine> = []
@@ -1237,7 +1228,7 @@ struct DeviceManageSheet: View {
         _tab = State(initialValue: initialTab)
     }
 
-    private var anyUpgrading: Bool { !upgrading.isEmpty }
+    private var harnessBusy: Bool { installing != nil || !upgrading.isEmpty }
     private var upgradingWithRunning: Bool {
         harnesses.contains { upgrading.contains($0.engine) && $0.running > 0 }
     }
@@ -1277,7 +1268,7 @@ struct DeviceManageSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
-                        .disabled(anyUpgrading)
+                        .disabled(harnessBusy)
                 }
                 if !accountInSub {
                     ToolbarItem(placement: .primaryAction) {
@@ -1290,7 +1281,7 @@ struct DeviceManageSheet: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
-                        .disabled(tab == .harnesses && (harnessLoading || anyUpgrading))
+                        .disabled(tab == .harnesses && (harnessLoading || harnessBusy))
                     }
                 }
             }
@@ -1298,7 +1289,17 @@ struct DeviceManageSheet: View {
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 480)
         #endif
-        .interactiveDismissDisabled(anyUpgrading)
+        .interactiveDismissDisabled(harnessBusy)
+        .alert(
+            "安装运行工具",
+            isPresented: Binding(get: { confirmInstall != nil }, set: { if !$0 { confirmInstall = nil } }),
+            presenting: confirmInstall
+        ) { engine in
+            Button("取消", role: .cancel) {}
+            Button("确认安装") { Task { await performInstall(engine) } }
+        } message: { engine in
+            Text("在「\(deviceName)」上安装 \(cliAccountEngineLabel(engine))？")
+        }
         .task {
             if tab == .harnesses && !harnessLoaded {
                 await loadHarnesses(refresh: false)
@@ -1370,10 +1371,29 @@ struct DeviceManageSheet: View {
                         .foregroundStyle(Theme.muted)
                 }
                 Spacer()
-                if !item.installed {
-                    Text("未安装")
+                if installing == item.engine {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("安装中…").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                } else if !item.installed && item.canInstall == true {
+                    let isRetry: Bool = if case .error = notice { true } else { false }
+                    Button { confirmInstall = item.engine } label: {
+                        Label(isRetry ? "重试" : "安装", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(harnessBusy || harnessLoading)
+                } else if !item.installed && item.engine == .zcode, let url = URL(string: "https://zcode.z.ai/cn/docs/install") {
+                    Link("手动安装", destination: url).font(.caption)
+                } else if !item.installed {
+                    Text(item.canInstall == nil ? "请更新设备端" : "手动安装")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
+                } else if case .installed = notice {
+                    Label("已安装", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.success)
                 } else if !item.canUpgrade {
                     Text("手动更新")
                         .font(.caption)
@@ -1385,20 +1405,23 @@ struct DeviceManageSheet: View {
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
                     }
-                } else if case .latest = notice {
-                    Label("已是最新", systemImage: "checkmark")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.success)
+                } else if case .unchanged = notice {
+                    Text("版本未变").font(.caption).foregroundStyle(Theme.muted)
                 } else if case .upgraded(let v) = notice {
                     let label = v.flatMap { $0.isEmpty ? nil : ($0.lowercased().hasPrefix("v") ? $0 : "v\($0)") }
                     Label(label.map { "已升级至 \($0)" } ?? "已升级", systemImage: "checkmark")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.success)
+                } else if item.updateAvailable == false {
+                    Label("已是最新", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.success)
                 } else {
                     let isRetry: Bool = if case .error = notice { true } else { false }
-                    Button(isRetry ? "重试" : "升级") {
+                    Button(isRetry ? "重试" : (item.updateAvailable == true ? "升级" : "检查并升级")) {
                         Task { await performUpgrade(item.engine) }
                     }
+                    .disabled(installing != nil || harnessLoading)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
@@ -1454,27 +1477,47 @@ struct DeviceManageSheet: View {
         }
     }
 
+    private func performInstall(_ engine: CliEngine) async {
+        guard !harnessBusy, !harnessLoading else { return }
+        installing = engine
+        notices.removeValue(forKey: engine)
+        defer { installing = nil }
+        do {
+            let installed = try await client.cliInstallHarness(deviceId: deviceId, engine: engine)
+            harnesses = harnesses.map { $0.engine == engine ? installed : $0 }
+            notices[engine] = .installed
+        } catch {
+            notices[engine] = .error(message: error.localizedDescription, output: nil)
+        }
+    }
+
     private func performUpgrade(_ engine: CliEngine) async {
-        guard !upgrading.contains(engine) else { return }
+        guard installing == nil, !upgrading.contains(engine) else { return }
         upgrading.insert(engine)
         notices.removeValue(forKey: engine)
         defer { upgrading.remove(engine) }
         do {
             let res = try await client.cliUpgradeHarness(deviceId: deviceId, engine: engine)
-            if res.ok {
+            if let version = res.version {
                 harnesses = harnesses.map { item in
                     guard item.engine == engine else { return item }
                     return CliHarnessStatus(
                         engine: item.engine,
                         installed: true,
-                        version: res.version ?? item.version,
+                        version: version,
+                        canInstall: item.canInstall,
                         canUpgrade: item.canUpgrade,
+                        updateAvailable: res.current == true ? false : nil,
                         running: item.running
                     )
                 }
-                notices[engine] = res.upgraded ? .upgraded(version: res.version) : .latest
-            } else {
+            }
+            if !res.ok {
                 notices[engine] = .error(message: res.error ?? "升级失败", output: res.output)
+            } else if res.upgraded, let previous = res.previousVersion, let version = res.version, previous != version {
+                notices[engine] = .upgraded(version: version)
+            } else if res.current != true {
+                notices[engine] = .unchanged
             }
         } catch let err as CoreError {
             notices[engine] = .error(message: err.message, output: nil)

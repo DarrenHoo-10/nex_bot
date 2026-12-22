@@ -1640,3 +1640,132 @@ struct ComposerModelTriggerLabel: View {
     }
 }
 #endif
+
+/// Multi-line plain text editor that hides its placeholder as soon as IME marked text begins.
+struct MultilinePlaceholderEditor: View {
+    let placeholder: String
+    @Binding var text: String
+    var fontSize: CGFloat = 13.5
+    var placeholderColor: Color = Theme.muted.opacity(0.65)
+    var horizontalInset: CGFloat = 14
+    var verticalInset: CGFloat = 11
+    var accessibilityLabelText: String? = nil
+    @State private var composing = false
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty && !composing {
+                Text(placeholder)
+                    .font(Theme.font(fontSize))
+                    .foregroundStyle(placeholderColor)
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.vertical, verticalInset)
+                    .allowsHitTesting(false)
+            }
+            #if os(macOS)
+            MacPlainTextEditor(
+                text: $text,
+                font: AppFonts.platformFont(fontSize),
+                horizontalInset: horizontalInset,
+                verticalInset: verticalInset,
+                accessibilityLabel: accessibilityLabelText ?? placeholder,
+                onComposing: { composing = $0 }
+            )
+            #else
+            TextEditor(text: $text)
+                .font(Theme.font(fontSize))
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, max(0, horizontalInset - 4))
+                .padding(.vertical, max(0, verticalInset - 5))
+                .accessibilityLabel(accessibilityLabelText ?? placeholder)
+            #endif
+        }
+    }
+}
+
+#if os(macOS)
+private struct MacPlainTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    var font: NSFont
+    var horizontalInset: CGFloat
+    var verticalInset: CGFloat
+    var accessibilityLabel: String
+    var onComposing: (Bool) -> Void
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.focusRingType = .none
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let editor = MacPlainNSTextView()
+        editor.isRichText = false
+        editor.drawsBackground = false
+        editor.focusRingType = .none
+        editor.allowsUndo = true
+        editor.font = font
+        editor.textColor = .labelColor
+        editor.insertionPointColor = .labelColor
+        editor.isVerticallyResizable = true
+        editor.isHorizontallyResizable = false
+        editor.autoresizingMask = [.width]
+        editor.textContainer?.widthTracksTextView = true
+        editor.textContainer?.lineFragmentPadding = 0
+        editor.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        editor.textContainerInset = NSSize(width: horizontalInset, height: verticalInset)
+        editor.setAccessibilityLabel(accessibilityLabel)
+        editor.delegate = context.coordinator
+        editor.onComposing = onComposing
+        editor.string = text
+        scroll.documentView = editor
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let editor = scroll.documentView as? MacPlainNSTextView else { return }
+        if editor.font != font { editor.font = font }
+        let targetInset = NSSize(width: horizontalInset, height: verticalInset)
+        if editor.textContainerInset != targetInset { editor.textContainerInset = targetInset }
+        editor.setAccessibilityLabel(accessibilityLabel)
+        editor.onComposing = onComposing
+        if editor.string != text && !editor.hasMarkedText() {
+            editor.string = text
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: MacPlainTextEditor
+        init(parent: MacPlainTextEditor) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let editor = notification.object as? NSTextView else { return }
+            parent.onComposing(editor.hasMarkedText())
+            if !editor.hasMarkedText() {
+                parent.text = editor.string
+            }
+        }
+    }
+}
+
+private final class MacPlainNSTextView: NSTextView {
+    var onComposing: (Bool) -> Void = { _ in }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onComposing(hasMarkedText())
+    }
+
+    override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        super.insertText(insertString, replacementRange: replacementRange)
+        onComposing(hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onComposing(false)
+    }
+}
+#endif

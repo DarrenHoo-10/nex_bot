@@ -1848,19 +1848,39 @@ struct AgentSessionDetail: View {
     @State private var minimizedRequestID: String?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var actionError = ""
+    #if os(iOS)
+    @State private var visibilityToken = UUID()
+    #endif
+
+    private var isVisiblyViewingSession: Bool {
+        guard detailVisible, scenePhase == .active, model.selectedKey == key,
+              !CliLaunches.isLaunchKey(key), session != nil else { return false }
+        #if os(macOS)
+        guard controlActiveState == .key else { return false }
+        #else
+        guard phoneNavigation == nil
+                || (!phoneNavigation!.showMenu
+                    && ((phoneNavigation!.rootTab == .agent && phoneNavigation!.path.isEmpty)
+                        || phoneNavigation!.path.last == .agentSessions)),
+              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
+              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return false }
+        #endif
+        return true
+    }
 
     private var visibleAttention: CliAttentionView? {
-        guard detailVisible, scenePhase == .active, model.selectedKey == key,
-              !CliLaunches.isLaunchKey(key), session != nil else { return nil }
-        #if os(macOS)
-        guard controlActiveState == .key else { return nil }
-        #else
-        guard phoneNavigation == nil || phoneNavigation?.rootTab == .agent || phoneNavigation?.path.last == .agentSessions,
-              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
-              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return nil }
-        #endif
+        guard isVisiblyViewingSession else { return nil }
         return model.attention(for: key)
     }
+
+    #if os(iOS)
+    private var visibleSessionKeysForNotifications: Set<CliSessionKey> {
+        guard isVisiblyViewingSession else { return [] }
+        var keys: Set<CliSessionKey> = [key]
+        if resolvedKey != key { keys.insert(resolvedKey) }
+        return keys
+    }
+    #endif
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var resolvedKey: CliSessionKey { model.resolvedRekeyTarget(for: key) }
@@ -2057,6 +2077,7 @@ struct AgentSessionDetail: View {
             #if os(iOS)
             contextPanelOpen = false
             composerFocusBridge.overlayOpen = false
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: [])
             #endif
             if let session {
                 let t = model.transcript(key)
@@ -2065,8 +2086,19 @@ struct AgentSessionDetail: View {
             model.closeSession(key)
         }
         .onChange(of: visibleAttention, initial: true) { _, view in
-            if let view { model.markSeenIfNeeded(view) }
+            if let view {
+                #if os(macOS)
+                model.markSeenIfNeeded(view, source: .desktopAuto)
+                #else
+                model.markSeenIfNeeded(view, source: .mobile)
+                #endif
+            }
         }
+        #if os(iOS)
+        .onChange(of: visibleSessionKeysForNotifications, initial: true) { _, keys in
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: keys)
+        }
+        #endif
         .onChange(of: key, initial: true) { _, nextKey in
             mountState.activeKey = nextKey
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
@@ -2725,6 +2757,7 @@ struct AgentSessionDetail: View {
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
                 hideCompanions: companionsHidden,
+                floating: compact,
                 notes: $notes,
                 guides: $guides,
                 editingQueue: $editingQueue,
@@ -8522,6 +8555,7 @@ private struct AgentComposer: View {
     let celebrateNonce: Int
     var autoFocus: Bool = false
     var hideCompanions: Bool = false
+    var floating: Bool = false
     @Binding var notes: [CliNote]
     @Binding var guides: [AgentGuide]
     @Binding var editingQueue: CliQueuedEntry?
@@ -8870,11 +8904,7 @@ private struct AgentComposer: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        #if os(iOS)
-        .minimal
-        #else
-        .detailed
-        #endif
+        .compact
     }
 
     private func skillPrefix() -> String? {
@@ -9178,6 +9208,65 @@ private struct AgentComposer: View {
         }
     }
 
+    private func retryQueuedFromTray(_ entry: CliQueuedEntry) {
+        guard !sending, session.online, !entry.isHiddenInQueue else { return }
+        let sourceKey = session.key
+        let requestedKey = canonicalSessionKey
+        let shouldContinue = session.state == .stopped || entry.errorCode == "stopped"
+        runQueueAction {
+            AgentSendStore.shared.existingState(for: requestedKey)?.error = ""
+            var targetKey = requestedKey
+            if shouldContinue {
+                let nextKey = try await model.continueSession(requestedKey)
+                let postCanonical = AgentSendStore.shared.canonicalKey(for: requestedKey)
+                if postCanonical == requestedKey && nextKey != requestedKey {
+                    AgentDrafts.adopt(from: requestedKey, to: nextKey)
+                    targetKey = AgentSendStore.shared.canonicalKey(for: nextKey)
+                } else {
+                    targetKey = postCanonical
+                }
+            }
+            try await model.editQueued(entry, text: entry.text)
+            if editingQueue?.id == entry.id { editingQueue = nil }
+            try await model.resumeQueue(targetKey)
+            _ = await model.refreshQueueAuthoritative(targetKey)
+            if targetKey != sourceKey && (shouldFollowRekey(sourceKey) || shouldFollowRekey(requestedKey)) {
+                onKeyChange(targetKey)
+            }
+        }
+    }
+
+    private func resumeQueueFromTray() {
+        let failedOnly = queueSnapshot?.pauseReason == "failed"
+            && !trayMessages.contains { $0.entry == nil || $0.entry?.status == "pending" }
+        if failedOnly, let headFailed = queueSnapshot?.entries.first(where: { !$0.isHiddenInQueue && $0.status == "failed" }) {
+            retryQueuedFromTray(headFailed)
+            return
+        }
+        let sourceKey = session.key
+        let requestedKey = canonicalSessionKey
+        let shouldContinue = session.state == .stopped
+        runQueueAction {
+            AgentSendStore.shared.existingState(for: requestedKey)?.error = ""
+            var targetKey = requestedKey
+            if shouldContinue {
+                let nextKey = try await model.continueSession(requestedKey)
+                let postCanonical = AgentSendStore.shared.canonicalKey(for: requestedKey)
+                if postCanonical == requestedKey && nextKey != requestedKey {
+                    AgentDrafts.adopt(from: requestedKey, to: nextKey)
+                    targetKey = AgentSendStore.shared.canonicalKey(for: nextKey)
+                } else {
+                    targetKey = postCanonical
+                }
+            }
+            try await model.resumeQueue(targetKey)
+            _ = await model.refreshQueueAuthoritative(targetKey)
+            if targetKey != sourceKey && (shouldFollowRekey(sourceKey) || shouldFollowRekey(requestedKey)) {
+                onKeyChange(targetKey)
+            }
+        }
+    }
+
     private var composerMainStack: some View {
         let state = evaluateComposer()
         return VStack(alignment: .leading, spacing: 6) {
@@ -9196,6 +9285,7 @@ private struct AgentComposer: View {
                         queueError: $queueError,
                         steerLabel: traySteerLabel,
                         onSteer: { steerQueuedFromTray($0) },
+                        onRetry: { retryQueuedFromTray($0) },
                         onSaveEdit: {
                             guard let original = editingQueue else { return }
                             let value = AgentQueuedMessage.composeEdit(draft: editedQueueText, original: original.text)
@@ -9225,11 +9315,15 @@ private struct AgentComposer: View {
                             }
                         },
                         onResume: {
-                            runQueueAction { try await model.resumeQueue(session.key) }
+                            resumeQueueFromTray()
                         }
                     )
                     .padding(.horizontal, 10)
+                    #if os(macOS)
+                    .padding(.bottom, -18)
+                    #else
                     .padding(.bottom, -14)
+                    #endif
                     .zIndex(1)
                 }
                 composerCard(running: canStop, stopped: session.state == .stopped, state: state)
@@ -9894,7 +9988,7 @@ private struct AgentComposer: View {
             }
 
             // Text input + action bar (morphs inline during voice dictation)
-            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !state.tooLong) {
+            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !state.tooLong, floating: floating) {
                 VStack(spacing: 0) {
                     #if os(iOS)
                     IOSComposerTextView(
@@ -10086,6 +10180,7 @@ private struct AgentComposer: View {
                         )
                         .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || state.hasCompact,
+                                        floating: floating,
                                         onSend: { triggerSend() },
                                         onInsert: markProgrammaticDraftInsert, onError: dictationFailed)
                             .id(session.key)
@@ -10455,15 +10550,19 @@ private struct AgentComposer: View {
         HStack(spacing: 4) {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
-            // Web shows the effort beside the model on wide screens and only the name on phones.
-            if !modelPickerDisabled && interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
-                Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+            // Keep the selected effort visible on iPhone and iPad, matching Mac and Web.
+            if !modelPickerDisabled && interactive && canChangeEffort && !selectedEffort.isEmpty {
+                Text(CliLaunches.effortLabel(selectedEffort))
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
             if !AgentSessionLayout.isPhone && interactive && (canSetOnResume || canSetOnSend || sessionAccounts.count > 1) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
         }
-        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
+        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 180, alignment: .leading)
         .padding(.horizontal, 8)
         .frame(height: 34)
         .background(showingModels ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
@@ -10648,7 +10747,11 @@ private struct AgentComposer: View {
             // Terminal or non-dispatched/non-enqueued receipt (e.g. failed, withdrawn, uncertain, or Codex rejection).
             sendState.pending.removeAll { $0.id == entryId }
             if sendState.error.isEmpty {
-                sendState.error = engine == .codex ? "消息未能投递，请查看会话状态" : "消息未能投递，请查看队列或会话状态"
+                if let detail = receipt.failureMessage {
+                    sendState.error = "发送失败：\(detail)"
+                } else {
+                    sendState.error = engine == .codex ? "消息未能投递，请查看会话状态" : "消息未能投递，请查看队列或会话状态"
+                }
             }
         }
     }
@@ -11668,7 +11771,8 @@ private struct AgentComposer: View {
                 in: activeSendState
             )
             if receipt?.dispatched == false {
-                model.refreshQueue(targetKey)
+                _ = await model.refreshQueueAuthoritative(targetKey)
+                guard isAttemptAlive() else { return }
             }
             if targetKey != sourceKey {
                 followRekeyIfMounted(from: sourceKey, to: targetKey)

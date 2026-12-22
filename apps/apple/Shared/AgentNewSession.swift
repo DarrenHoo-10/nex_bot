@@ -488,7 +488,11 @@ struct AgentNewSessionPage: View {
     private var supportsAccounts: Bool {
         device?.cliAgents?.features.contains("accounts") == true
     }
-    private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
+    private var engines: [CliEngine] {
+        let known = startable.filter { device?.cliAgents?.engines.contains($0) == true }
+        if device?.online == false && device?.wakeable == true { return known.isEmpty ? startable : known }
+        return known.filter { CliSessions.deviceBlocker(device, engine: $0) == nil }
+    }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
     private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
     private func isReprobable(status: String?) -> Bool {
@@ -754,6 +758,7 @@ struct AgentNewSessionPage: View {
                     card: card,
                     surface: .nexAgent,
                     onShowInInput: { expandPastedCardToInput(card) },
+                    onRemove: { removePastedCard(card) },
                     onClose: { previewingPastedCard = nil }
                 )
                 .frame(width: 360)
@@ -1095,8 +1100,11 @@ struct AgentNewSessionPage: View {
 
     private func setUp() {
         guard deviceId.isEmpty else { return }
-        let preferred = target.deviceId.flatMap { model.device($0) }
-            ?? model.devices.first { CliSessions.deviceBlocker($0) == nil }
+        let initial = target.deviceId.flatMap { model.device($0) }
+        let usable = model.devices.filter { $0.online && CliSessions.deviceBlocker($0) == nil }
+        let preferred = usable.first { $0.id == target.deviceId } ?? usable.first
+            ?? initial.flatMap { $0.wakeable ? $0 : nil }
+            ?? model.devices.first { $0.wakeable }
             ?? model.devices.first { $0.online }
             ?? model.devices.first
         guard let preferred else { return }
@@ -1125,7 +1133,7 @@ struct AgentNewSessionPage: View {
         selectedBranch = ""
         baseBranch = ""
         dirtyAction = nil
-        guard let dir, !dir.create else { return }
+        guard deviceOnline, let dir, !dir.create else { return }
         let listing = try? await model.dirs(deviceId: deviceId, path: dir.path)
         guard !Task.isCancelled else { return }
         if listing?.git == true { git = true }
@@ -1281,7 +1289,7 @@ struct AgentNewSessionPage: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(device?.online != true || device?.cliAgents == nil)
+                .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
                 .accessibilityLabel("运行工具")
                 .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
                     harnessPickerPopover(width: 296)
@@ -1461,7 +1469,7 @@ struct AgentNewSessionPage: View {
                 AgentEngineIcon(engine: engine, tone: .idle, size: 28, showStatusDot: false)
             }
             .buttonStyle(.plain)
-            .disabled(device?.online != true || device?.cliAgents == nil)
+            .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
             .accessibilityLabel("切换运行工具")
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1476,7 +1484,7 @@ struct AgentNewSessionPage: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(device?.online != true || device?.cliAgents == nil)
+                    .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
                     .layoutPriority(2)
                     .accessibilityLabel("运行工具")
                     .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
@@ -2102,11 +2110,7 @@ struct AgentNewSessionPage: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        #if os(iOS)
-        .minimal
-        #else
-        .detailed
-        #endif
+        .compact
     }
 
     private func box(canStart: Bool) -> some View {
@@ -2260,14 +2264,18 @@ struct AgentNewSessionPage: View {
                         .accessibilityValue(modelPickerNote)
                     }
                     #else
-                    // model beside the add button, as on Web, Windows and Android; phones show the name only
+                    // model and effort beside the add button, as on Web, Windows, Android and Mac
                     let regular = horizontalSizeClass == .regular
                     Button { picker = .model } label: {
                         HStack(spacing: 4) {
                             Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
                                 .foregroundStyle(canChoose ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.45))
-                            if canChoose && regular && !effortLevels.isEmpty && !selectedEffort.isEmpty {
-                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            if canChoose && !effortLevels.isEmpty && !selectedEffort.isEmpty {
+                                Text(CliLaunches.effortLabel(selectedEffort))
+                                    .font(Theme.font(12.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(1)
                             }
                             if canChoose {
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
@@ -2691,25 +2699,19 @@ struct AgentMacModelPopover: View {
             }
 
             if pickingAccount && showAccountSwitcher {
-                let accountStack = VStack(alignment: .leading, spacing: 2) {
-                    ForEach(accounts) { acc in
-                        CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
-                            pickingAccount = false
-                            onDismiss()
-                            onSwitchAccount?(acc)
+                PopoverAdaptiveScroll(maxHeight: 280) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(accounts) { acc in
+                            CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
+                                pickingAccount = false
+                                onDismiss()
+                                onSwitchAccount?(acc)
+                            }
                         }
                     }
+                    .padding(.horizontal, 2)
+                    .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
                 }
-                .padding(.horizontal, 2)
-                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-                ViewThatFits(in: .vertical) {
-                    accountStack.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { accountStack }
-                        .scrollBounceBehavior(.basedOnSize)
-                        .frame(height: 280)
-                }
-                .frame(maxHeight: 280)
 
                 if let onManageAccounts {
                     Divider()
@@ -3306,16 +3308,11 @@ struct AgentComposerModelOptions: View {
     }
 
     @ViewBuilder private func adaptiveList<Content: View>(_ content: Content) -> some View {
-        let eagerStack = VStack(alignment: .leading, spacing: 2) { content }
-            .padding(.horizontal, 6)
         if isPopover {
-            ViewThatFits(in: .vertical) {
-                eagerStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { eagerStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 320)
+            PopoverAdaptiveScroll(maxHeight: 320) {
+                VStack(alignment: .leading, spacing: 2) { content }
+                    .padding(.horizontal, 6)
             }
-            .frame(maxHeight: 320)
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) { content }
@@ -3671,13 +3668,13 @@ struct AgentDirectoryBrowser: View {
                 HStack(spacing: 6) {
                     ForEach(model.devices) { d in
                         Button { deviceId = d.id; go("") } label: {
-                            Label(d.name + (d.online ? "" : "（离线）"), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
+                            Label(d.name + (d.online ? "" : (d.wakeable ? "（休眠）" : "（离线）")), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
                                 .foregroundStyle(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                 .padding(.horizontal, 10).padding(.vertical, 5)
                                 .background(d.id == deviceId ? Theme.nexAgentSoft : .clear, in: Capsule())
                                 .overlay(Capsule().strokeBorder(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentBorder))
                         }
-                        .buttonStyle(.plain).disabled(!d.online)
+                        .buttonStyle(.plain).disabled(!d.online && !d.wakeable)
                     }
                 }
             }

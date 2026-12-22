@@ -549,6 +549,45 @@ struct MaxWidthCap: Layout {
     }
 }
 
+/// Vertical popover list container that hugs its content up to `maxHeight` and scrolls only when taller.
+/// Avoids fixed-height `ScrollView` fallbacks inside `ViewThatFits`, which inflate macOS `NSPopover`
+/// min-size probing to `maxHeight` and leave blank space around short lists.
+struct PopoverAdaptiveScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    let content: Content
+
+    init(maxHeight: CGFloat, @ViewBuilder content: () -> Content) {
+        self.maxHeight = maxHeight
+        self.content = content()
+    }
+
+    var body: some View {
+        PopoverVerticalCapLayout(maxHeight: maxHeight) {
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView { content }
+                    .scrollBounceBehavior(.basedOnSize)
+            }
+        }
+    }
+}
+
+private struct PopoverVerticalCapLayout: Layout {
+    let maxHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let limit = proposal.height.map { min($0, maxHeight) } ?? maxHeight
+        let size = child.sizeThatFits(ProposedViewSize(width: proposal.width, height: limit))
+        return CGSize(width: size.width, height: min(size.height, limit))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 // MARK: - Tool capsule
 
 struct ToolCodeBlock: View {

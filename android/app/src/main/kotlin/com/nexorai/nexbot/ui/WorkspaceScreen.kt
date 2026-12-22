@@ -70,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -198,6 +199,14 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     // Use imeAnimationTarget instead of per-frame animated ime insets: resizing a Chromium WebView
     // on every frame of the keyboard slide animation causes severe layout lag and visual jitter.
     val steadyInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime).union(WindowInsets.imeAnimationTarget)
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var wasImeVisible by remember(workspace) { mutableStateOf(false) }
+    LaunchedEffect(imeVisible, renderFailed, workspace) {
+        if (wasImeVisible && !imeVisible && !renderFailed) {
+            workspace.blurFocusedInputOnImeHide()
+        }
+        wasImeVisible = imeVisible
+    }
     if (renderFailed) {
         NexTheme(darkTheme = workspace.darkTheme) {
             Column(
@@ -312,6 +321,7 @@ internal class AndroidWorkspace(
     private var microphoneRequest: PermissionRequest? = null
     private var pendingGrantedMicrophone = false
     private var microphonePromptInFlight = false
+    private var microphonePromptRecoveryJob: Job? = null
     private var microphoneRationaleBefore = false
     private val microphoneActions = mutableListOf<PendingAction>()
     var pickFiles: () -> Unit = {}
@@ -1592,6 +1602,8 @@ internal class AndroidWorkspace(
     }
 
     fun microphonePermissionResult(granted: Boolean) {
+        microphonePromptRecoveryJob?.cancel()
+        microphonePromptRecoveryJob = null
         microphonePromptInFlight = false
         val allowed = granted || context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val actions = microphoneActions.toList()
@@ -1630,10 +1642,22 @@ internal class AndroidWorkspace(
         pendingGrantedMicrophone = false
     }
 
+    /** Android WebView keeps document.activeElement focused after the soft keyboard closes;
+     * blur regular inputs on IME hide so idle touch-to-dictate on the empty field arms again. */
+    fun blurFocusedInputOnImeHide() {
+        if (closed || !active || !loaded || webDestroyed) return
+        web.evaluateJavascript(
+            "(function(){var el=document.activeElement;if(el&&(el.tagName==='TEXTAREA'||el.tagName==='INPUT')&&!el.closest('.dictation-backdrop')&&typeof el.blur==='function'){el.blur();}})()",
+            null,
+        )
+    }
+
     fun pause() {
         active = false
         repository.setActiveNotificationTarget(null)
         cancelBridgeReattach(resetAttempts = false)
+        microphonePromptRecoveryJob?.cancel()
+        microphonePromptRecoveryJob = null
         if (!microphonePromptInFlight) discardMicrophoneRequest()
         pauseStreamsForRefresh()
         synchronized(frameLock) { deferFrameFlush = true }
@@ -1641,6 +1665,9 @@ internal class AndroidWorkspace(
             cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true)
         } finally {
             flushFramesOnPause()
+        }
+        if (!closed && loaded && !webDestroyed) {
+            runCatching { web.evaluateJavascript("window.dispatchEvent(new Event('nex-android-pause'))", null) }
         }
         web.onPause(); web.pauseTimers()
     }
@@ -1655,8 +1682,19 @@ internal class AndroidWorkspace(
                 if (eligibleMicrophoneRequest(request)) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                 else request.deny()
             }
-        } else if (microphonePromptInFlight && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            microphonePermissionResult(true)
+        } else if (microphonePromptInFlight) {
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                microphonePermissionResult(true)
+            } else if (microphonePromptRecoveryJob?.isActive != true) {
+                // If the system permission sheet was dismissed without invoking ActivityResult,
+                // unblock pending ensureMicrophone() calls shortly after returning to foreground.
+                microphonePromptRecoveryJob = scope.launch {
+                    delay(600L)
+                    if (!closed && active && microphonePromptInFlight) {
+                        microphonePermissionResult(false)
+                    }
+                }
+            }
         }
         if (!closed && loaded && bridgePort == null) {
             scheduleBridgeReattach()
@@ -1676,6 +1714,8 @@ internal class AndroidWorkspace(
         val (_, previousPort, previousFlushJob) = resetBridgeFrames(advanceGeneration = true, markClosed = true, newPort = null)
         previousFlushJob?.cancel()
         clearPageSessionState()
+        microphonePromptRecoveryJob?.cancel()
+        microphonePromptRecoveryJob = null
         microphonePromptInFlight = false
         discardMicrophoneRequest()
         setContentProtection(false)

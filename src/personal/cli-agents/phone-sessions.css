@@ -24,7 +24,7 @@
   .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: .8125rem; line-height: 1.45; color: var(--na-muted); }
   .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: .8125rem; height: auto; }
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
-    position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 3px 8px; overflow: visible; flex: none; font-size: .8125rem;
+    position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 0; overflow: visible; flex: none; font-size: .8125rem;
   }
   .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more) {
     width: 44px; min-width: 44px; height: 44px; opacity: 1;
@@ -163,26 +163,37 @@
     -webkit-line-clamp: 2;
     overflow-wrap: anywhere;
   }
+  .na-stage .cli-app .cli-list .cli-row[data-parent] :is(.na-row-bottom, .na-worker-line) {
+    padding-inline-end: 50px;
+  }
+  .na-stage .cli-app .cli-list .na-row-bottom {
+    min-height: 20px;
+  }
   .na-stage .cli-app .cli-list .na-child-count {
+    position: absolute;
+    inset-inline-end: 6px;
+    bottom: 2px;
+    z-index: 2;
     display: grid;
-    place-items: center;
+    place-items: end;
     min-width: 44px;
-    min-height: 44px;
+    min-height: 36px;
     flex: none;
     background: transparent;
     border: 0;
-    padding: 0;
+    padding: 0 4px 6px 8px;
     color: var(--na-ink);
   }
   .na-stage .cli-app .cli-list .na-child-count span {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 5px 8px;
+    gap: 3px;
+    padding: 2px 7px;
     background: color-mix(in srgb, var(--na-ink) 6%, transparent);
     border-radius: 18px;
-    font-size: .8125rem;
+    font-size: .78125rem;
     font-weight: 600;
+    line-height: 1.25;
     font-variant-numeric: tabular-nums;
   }
   .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--success, #16a34a); }

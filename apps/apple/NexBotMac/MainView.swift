@@ -33,6 +33,12 @@ struct MainView: View {
         ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
     }
 
+    private var railPeekAnimation: Animation {
+        reduceMotion
+            ? .linear(duration: 0.10)
+            : .timingCurve(0.20, 0.92, 0.25, 1.0, duration: 0.24)
+    }
+
     private var totalBotUnread: Int {
         workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) }
     }
@@ -97,6 +103,13 @@ struct MainView: View {
         }
     }
 
+    private func setRailPeeking(_ peeking: Bool) {
+        guard railPeeking != peeking else { return }
+        withAnimation(railPeekAnimation) {
+            railPeeking = peeking
+        }
+    }
+
     private func handleRailHover(_ inside: Bool) {
         railHoverInside = inside
         railHoverTask?.cancel()
@@ -106,7 +119,7 @@ struct MainView: View {
             railHoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(110))
                 guard !Task.isCancelled, railHoverInside, !ui.railOpen, !railSuppressHoverUntilLeave else { return }
-                railPeeking = true
+                setRailPeeking(true)
             }
         } else {
             railSuppressHoverUntilLeave = false
@@ -114,7 +127,7 @@ struct MainView: View {
             railHoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, !railHoverInside, !ui.railOpen, !ui.accountMenuOpen else { return }
-                railPeeking = false
+                setRailPeeking(false)
             }
         }
     }
@@ -329,6 +342,10 @@ struct MainView: View {
                         AgentUI.shared.pastedTextPreview = nil
                         ui.composerFocusTick += 1
                     },
+                    onRemove: {
+                        AgentUI.shared.pastedTextCards[botID]?.removeAll { $0.id == previewingCard.id }
+                        AgentUI.shared.pastedTextPreview = nil
+                    },
                     onClose: { AgentUI.shared.pastedTextPreview = nil }
                 )
                 .id(previewingCard.id)
@@ -377,7 +394,7 @@ struct MainView: View {
                     .onTapGesture {
                         railHoverTask?.cancel()
                         railHoverTask = nil
-                        railPeeking = false
+                        setRailPeeking(false)
                     }
                     .zIndex(15)
             }
@@ -400,7 +417,6 @@ struct MainView: View {
         .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
-        .animation(motion, value: railPeeking)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
         .onChange(of: ui.railOpen) { _, open in
@@ -413,7 +429,7 @@ struct MainView: View {
         }
         .onChange(of: ui.accountMenuOpen) { _, open in
             if !open && !ui.railOpen && railPeeking && !railHoverInside {
-                railPeeking = false
+                setRailPeeking(false)
             }
         }
         .onChange(of: pinnedScope, initial: true) { _, scope in

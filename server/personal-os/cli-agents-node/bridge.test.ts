@@ -151,6 +151,90 @@ function claudeWritesTranscript(): void {
   };
 }
 
+describe("Harness upgrades", () => {
+  it("refreshes the actual release status and skips the updater when already current", async () => {
+    let version = "2.1.99";
+    let calls = 0;
+    const t = setup({
+      resolveCli: async (engine) => engine === "claude" ? "/fixture/claude" : null,
+      cliVersion: async () => `${version} (Claude Code)`,
+      latestHarnessVersion: async () => "2.1.100",
+      updateHarness: async () => { calls++; version = "2.1.100"; return { ok: true }; },
+    });
+    await t.start();
+    const status = async (refresh: boolean) => (await t.call("harness_status", { refresh })).result;
+    expect(await status(false)).toMatchObject({ harnesses: expect.arrayContaining([
+      expect.objectContaining({ engine: "claude", version: "2.1.99", updateAvailable: true }),
+    ]) });
+    expect(await t.call("harness_upgrade", { engine: "claude" })).toMatchObject({
+      result: { ok: true, upgraded: true, current: true, previousVersion: "2.1.99", version: "2.1.100" },
+    });
+    expect(await status(true)).toMatchObject({ harnesses: expect.arrayContaining([
+      expect.objectContaining({ engine: "claude", version: "2.1.100", updateAvailable: false }),
+    ]) });
+    expect(await t.call("harness_upgrade", { engine: "claude" })).toMatchObject({ result: { ok: true, upgraded: false, current: true } });
+    expect(calls).toBe(1);
+  });
+
+  it.each(["1.2.4", undefined])("does not claim an unchanged version is current after exit 0 (channel: %s)", async (latest) => {
+    const t = setup({
+      cliVersion: async () => "codex-cli 1.2.3",
+      latestHarnessVersion: async () => latest,
+      updateHarness: async () => ({ ok: true }),
+    });
+    await t.start();
+    expect(await t.call("harness_upgrade", { engine: "codex" })).toMatchObject({
+      result: { ok: false, upgraded: false, previousVersion: "1.2.3", version: "1.2.3", error: expect.any(String) },
+    });
+  });
+});
+
+describe("Harness installation", () => {
+  it("installs only a missing tool, verifies its version and reports the new capability", async () => {
+    let calls = 0;
+    const t = setup({
+      platform: "linux",
+      resolveCli: async (engine) => engine === "codex" && calls ? "/fixture/codex" : null,
+      cliVersion: async () => "codex-cli 1.2.3",
+      installHarness: async (engine) => { expect(engine).toBe("codex"); calls++; },
+    });
+    await t.start();
+    const status = await t.call("harness_status", {});
+    expect(status.result).toMatchObject({ harnesses: expect.arrayContaining([
+      expect.objectContaining({ engine: "codex", installed: false, canInstall: true }),
+      expect.objectContaining({ engine: "zcode", canInstall: false }),
+    ]) });
+    expect(await t.call("harness_install", { engine: "zcode" })).toMatchObject({ ok: false, error: { code: "invalid" } });
+    for (let i = 0; i < 2; i++) {
+      expect(await t.call("harness_install", { engine: "codex" })).toMatchObject({
+        ok: true, result: {
+          harness: { engine: "codex", installed: true, canInstall: false, version: "1.2.3" },
+          capability: { engines: ["codex"] },
+        },
+      });
+    }
+    expect(calls).toBe(1);
+  });
+
+  it("blocks concurrent mutations and does not report a successful exit as an installed tool", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const t = setup({
+      resolveCli: async () => null,
+      installHarness: async () => { started = true; await gate; },
+    });
+    await t.start();
+    const pending = t.call("harness_install", { engine: "claude" });
+    await until(() => started);
+    for (const op of ["harness_install", "harness_upgrade"] as const) {
+      expect(await t.call(op, { engine: "codex" })).toMatchObject({ ok: false, error: { code: "busy" } });
+    }
+    release();
+    expect(await pending).toMatchObject({ ok: false, error: { code: "cli_missing" } });
+  });
+});
+
 describe("network: follow the system proxy", () => {
   const proxyEnv = {
     HTTP_PROXY: "http://127.0.0.1:12012", http_proxy: "http://127.0.0.1:12012",
@@ -2040,7 +2124,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall"]);
   });
 
   it.each([["effort,xhigh_effort", "xhigh"], ["effort", "high"]])("reports the Claude launch flag after resolving %s", async (capabilities, expected) => {

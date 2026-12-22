@@ -8,7 +8,7 @@ import { apnsFromEnvironment, providerToken, type ApnsProvider, type ApnsRequest
 import { ClientIdentity } from "./clients.ts";
 import { createPersonalApp } from "./index.ts";
 import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
-import { formatErrorLine, mobileSessionTitle, notificationText, requestPreview } from "./notification-preview.ts";
+import { formatErrorLine, mobileDeviceSubtitle, mobileSessionTitle, notificationText, requestPreview } from "./notification-preview.ts";
 import { activityState, botActivityItems, type LiveActivityItem } from "./live-activity.ts";
 import { pushLine } from "./push.ts";
 import { CoreStore, hash, id } from "./store.ts";
@@ -826,5 +826,257 @@ describe("APNs", () => {
     const chatAlert = sent.find(r => !r.activity && JSON.parse(r.payload).aps?.alert?.body === "好的，有需要随时叫我。")!;
     expect(JSON.parse(chatAlert.payload).aps["interruption-level"]).toBe("passive");
     expect(okAlerts[0].collapseId).not.toBe(chatAlert.collapseId);
+  });
+
+  it("reports truthful session APNs registration and delivery issue booleans in /api/state without leaking errors", async () => {
+    let nextStatus: { status: number; reason?: string } = { status: 429, reason: "TooManyRequests" };
+    const { app, client, login, post, devices } = await fixture({ topic, send: async () => nextStatus });
+    const sessionRow = { id: client.sessionId, user_id: app.store.owner, client_name: "iPhone" };
+
+    // Before registration: topic is present, apnsRegistered is false, no delivery issue.
+    const before = app.stateBody(sessionRow, "summary", app.origin);
+    expect(before.apnsTopic).toBe(topic);
+    expect(before.apnsRegistered).toBe(false);
+    expect(before.apnsDeliveryIssue).toBeUndefined();
+
+    // After registration: apnsRegistered becomes true.
+    expect((await post("register", registration)).status).toBe(200);
+    const registeredState = app.stateBody(sessionRow, "summary", app.origin);
+    expect(registeredState.apnsRegistered).toBe(true);
+    expect(registeredState.apnsDeliveryIssue).toBeUndefined();
+
+    // Transient APNs failure marks apnsDeliveryIssue=true without exposing raw reason text.
+    await app.push!.deliver(reply);
+    const failingState = app.stateBody(sessionRow, "summary", app.origin);
+    expect(failingState.apnsRegistered).toBe(true);
+    expect(failingState.apnsDeliveryIssue).toBe(true);
+    expect(JSON.stringify(failingState)).not.toContain("TooManyRequests");
+
+    // Switching to a fresh session with the same device token clears stale last_error / retry_after.
+    const nextLogin = login();
+    expect((await post("register", registration, nextLogin.token)).status).toBe(200);
+    expect(devices()[0].last_error).toBeNull();
+    expect(devices()[0].retry_after).toBe(0);
+    const refreshedState = app.stateBody({ id: nextLogin.sessionId, user_id: app.store.owner, client_name: "iPhone" }, "summary", app.origin);
+    expect(refreshedState.apnsRegistered).toBe(true);
+    expect(refreshedState.apnsDeliveryIssue).toBeUndefined();
+
+    // After APNs 410 deletes the row, /api/state immediately reflects apnsRegistered=false.
+    nextStatus = { status: 410, reason: "Unregistered" };
+    await app.push!.deliver({ ...reply, event: "reply:410" });
+    const after410 = app.stateBody({ id: nextLogin.sessionId, user_id: app.store.owner, client_name: "iPhone" }, "summary", app.origin);
+    expect(after410.apnsRegistered).toBe(false);
+    expect(after410.apnsDeliveryIssue).toBeUndefined();
+  });
+
+  it("delivers one silent main-session APNs completion despite desktop-auto seen and suppresses on mobile seen or restart", async () => {
+    const sent: ApnsRequest[] = [];
+    const { app, post } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    await post("register", {
+      ...registration,
+      notificationsEnabled: true,
+      cliEnabled: true,
+      replyMode: "all",
+    });
+    const key = "d:codex:main";
+    const session: CliSessionView = {
+      key, title: "主会话", deviceId: "d", engine: "codex", nativeId: "main",
+      cwd: "/", configDir: "/", state: "idle", hidden: false, online: true, lastActivityAt: 1,
+    };
+    type Snap = { sessions: CliAttentionView[]; needsYou: number; unread: number; mobileCompletions?: CliAttentionView[] };
+    let emit!: (snap: Snap) => void;
+    const seededDone: CliAttentionView = {
+      key, phase: "done", rank: 20, counted: false, since: 100,
+      mobileTitle: "主会话", mobilePreview: "启动前已完成的旧结论",
+    };
+    app.push!.observe({
+      mobileRoots: () => new Set([key]),
+      session: () => session,
+      requests: () => [],
+      onRequests: () => () => {},
+    }, {
+      // Seed with an already-matured mobileCompletion to verify restart never replays stale alerts.
+      snapshot: () => ({ sessions: [], needsYou: 0, unread: 0, mobileCompletions: [seededDone] }),
+      onChange: fn => { emit = fn; return () => {}; },
+    });
+
+    // Replaying the seeded completion does not send a stale alert.
+    emit({ sessions: [], needsYou: 0, unread: 0, mobileCompletions: [seededDone] });
+    await Promise.resolve();
+    expect(sent).toHaveLength(0);
+
+    // Desktop auto-seen transitions to idle during grace, then emits one silent mobileCompletion at 20s.
+    emit({ sessions: [{ key, phase: "idle", rank: 40, counted: false, since: 200, mobilePendingResult: true }], needsYou: 0, unread: 0 });
+    const nextDone: CliAttentionView = {
+      key, phase: "done", rank: 20, counted: false, since: 200,
+      mobileTitle: "主会话", mobilePreview: "结论：电脑挂着自动已读时手机仍可收到一次静默完成提醒。",
+    };
+    emit({ sessions: [], needsYou: 0, unread: 0, mobileCompletions: [nextDone] });
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(JSON.parse(sent[0].payload)).toMatchObject({
+      cliSessionKey: key,
+      aps: {
+        alert: { title: "主会话", body: "结论：电脑挂着自动已读时手机仍可收到一次静默完成提醒。" },
+        "interruption-level": "active",
+      },
+    });
+    expect(JSON.parse(sent[0].payload).aps.sound).toBeUndefined();
+
+    // Duplicate emission of the same (key, done, since=200) must not send a second push.
+    emit({ sessions: [], needsYou: 0, unread: 0 });
+    emit({ sessions: [nextDone], needsYou: 0, unread: 1 });
+    await Promise.resolve();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("sanitizes safe device display names as main-session card subtitles and omits technical IDs, paths, or secrets", () => {
+    const vault = { allMaskEntries: () => [{ value: "private-host-secret", label: "host" }] };
+    const clean = (value: string) => notificationText(vault, value);
+    expect(mobileDeviceSubtitle("Studio Mac", clean, "dev-1")).toBe("Studio Mac");
+    expect(mobileDeviceSubtitle("公司台式机", clean, "dev-1")).toBe("公司台式机");
+    expect(mobileDeviceSubtitle("MacBook-Pro.local", clean, "dev-1")).toBe("MacBook-Pro");
+    expect(mobileDeviceSubtitle("550e8400-e29b-41d4-a716-446655440000", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("dev_abcdef123456", clean, "dev_abcdef123456")).toBeUndefined();
+    expect(mobileDeviceSubtitle("a1b2c3d4e5f60718", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("/Users/alice/Mac", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("C:\\Users\\bob", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("192.168.1.42", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("alice@corp.example", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("build-01.prod.internal", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("d:codex:main", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("private-host-secret", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("验证码：123456", clean)).toBeUndefined();
+    expect(mobileDeviceSubtitle("", clean)).toBeUndefined();
+  });
+
+  it.each([
+    { label: "with Live Activity ON and updating", liveOn: true },
+    { label: "with Live Activity OFF", liveOn: false },
+  ])("delivers independent alert notification cards ($label) for main Agent and Bot with safe subtitle routing", async ({ liveOn }) => {
+    const sent: ApnsRequest[] = [];
+    const { app, client } = await fixture({ topic, send: async request => { sent.push(request); return { status: 200 }; } });
+    const botId = app.store.createBot("产品助手");
+    const safeDeviceId = "dev-safe-mac";
+    const unsafeDeviceId = "550e8400-e29b-41d4-a716-446655440000";
+    app.store.insert("devices", {
+      id: safeDeviceId, ...app.store.scope(), name: "家里 MacBook", platform: "macos",
+      protocol_version: "dcp/1", status: "bound", capabilities_json: "{}", created_at: Date.now(),
+    });
+    app.store.insert("devices", {
+      id: unsafeDeviceId, ...app.store.scope(), name: unsafeDeviceId, platform: "macos",
+      protocol_version: "dcp/1", status: "bound", capabilities_json: "{}", created_at: Date.now(),
+    });
+
+    const safeKey = `${safeDeviceId}:codex:main` as const;
+    const unsafeKey = `${unsafeDeviceId}:codex:err` as const;
+    const sessionsByKey = new Map<string, CliSessionView>([
+      [safeKey, {
+        key: safeKey, title: "通知卡片核查", deviceId: safeDeviceId, engine: "codex", nativeId: "main",
+        cwd: "/", configDir: "/", state: "idle", hidden: false, online: true, lastActivityAt: 1,
+      }],
+      [unsafeKey, {
+        key: unsafeKey, title: "部署检查", deviceId: unsafeDeviceId, engine: "codex", nativeId: "err",
+        cwd: "/", configDir: "/", state: "idle", hidden: false, online: true, lastActivityAt: 1,
+      }],
+    ]);
+    type Snap = { sessions: CliAttentionView[]; needsYou: number; unread: number; mobileCompletions?: CliAttentionView[] };
+    let currentSnap: Snap = { sessions: [], needsYou: 0, unread: 0 };
+    let emitListener!: (snap: Snap) => void;
+    const emit = (snap: Snap) => {
+      currentSnap = snap;
+      emitListener(snap);
+    };
+    app.push!.observe({
+      mobileRoots: () => new Set([safeKey, unsafeKey]),
+      session: key => sessionsByKey.get(key) ?? null,
+      requests: () => [],
+      onRequests: () => () => {},
+    }, {
+      snapshot: () => currentSnap,
+      onChange: fn => { emitListener = fn; return () => {}; },
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+    app.push!.register(client.sessionId, {
+      ...registration,
+      notificationsEnabled: true,
+      cliEnabled: true,
+      replyMode: "all",
+      activityBotEnabled: liveOn,
+      activityCliEnabled: liveOn,
+      ...(liveOn ? { activityToken: "de".repeat(32) } : {}),
+    });
+
+    // 1. Main Agent completion (active silent) with safe device subtitle + desktop-auto main Agent error (timely sound) with unsafe device name omitted.
+    emit({
+      sessions: [
+        { key: safeKey, phase: "done", rank: 20, counted: false, since: 100, mobileTitle: "通知卡片核查", mobilePreview: "结论：通知中心独立卡片已生效。" },
+      ],
+      needsYou: 0,
+      unread: 1,
+      mobileCompletions: [
+        { key: unsafeKey, phase: "error", rank: 0, counted: true, since: 120, mobileTitle: "部署检查", mobilePreview: "HTTP 502", error: "HTTP 502" },
+      ],
+    });
+    // 2. Bot ordinary reply (passive, quiet Notification Center card) and routine completion report (active silent, separate collapseId).
+    const chatMsg = app.agents.publish(botId, "assistant", "message", "好的，已经帮你记下了。", "answer:card-chat-1")!;
+    app.push!.published(chatMsg);
+    const reportMsg = app.agents.publish(botId, "assistant", "result", "定时任务「早报整理」\n今天有 3 条重要进展。", "routine-report:card-rep-1")!;
+    app.push!.published(reportMsg);
+    await vi.advanceTimersByTimeAsync(1600);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const alerts = sent.filter(r => !r.activity);
+    const activities = sent.filter(r => r.activity);
+    expect(activities.length > 0).toBe(liveOn);
+    expect(alerts).toHaveLength(4);
+
+    const byBody = (body: string) => alerts.find(r => JSON.parse(r.payload).aps?.alert?.body === body);
+    const doneCard = byBody("结论：通知中心独立卡片已生效。")!;
+    const errCard = byBody("出错：HTTP 502")!;
+    const chatCard = byBody("好的，已经帮你记下了。")!;
+    const reportCard = byBody("今天有 3 条重要进展。")!;
+
+    expect(JSON.parse(doneCard.payload)).toMatchObject({
+      cliSessionKey: safeKey,
+      aps: {
+        alert: { title: "通知卡片核查", subtitle: "家里 MacBook", body: "结论：通知中心独立卡片已生效。" },
+        "interruption-level": "active",
+      },
+    });
+    expect(JSON.parse(doneCard.payload).aps.sound).toBeUndefined();
+
+    expect(JSON.parse(errCard.payload)).toMatchObject({
+      cliSessionKey: unsafeKey,
+      aps: {
+        alert: { title: "部署检查", body: "出错：HTTP 502" },
+        "interruption-level": "active",
+        sound: "default",
+      },
+    });
+    expect(JSON.parse(errCard.payload).aps.alert.subtitle).toBeUndefined();
+
+    expect(JSON.parse(chatCard.payload)).toMatchObject({
+      botID: botId,
+      kind: "reply",
+      aps: {
+        alert: { title: "产品助手", body: "好的，已经帮你记下了。" },
+        "interruption-level": "passive",
+      },
+    });
+    expect(JSON.parse(chatCard.payload).aps.sound).toBeUndefined();
+
+    expect(JSON.parse(reportCard.payload)).toMatchObject({
+      botID: botId,
+      kind: "reply",
+      aps: {
+        alert: { title: "产品助手 · 早报整理", body: "今天有 3 条重要进展。" },
+        "interruption-level": "active",
+      },
+    });
+    expect(JSON.parse(reportCard.payload).aps.sound).toBeUndefined();
+    expect(reportCard.collapseId).not.toBe(chatCard.collapseId);
+    expect(doneCard.collapseId).not.toBe(errCard.collapseId);
   });
 });

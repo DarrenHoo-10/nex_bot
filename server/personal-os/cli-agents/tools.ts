@@ -214,7 +214,7 @@ export function cliToolExecutor(
             continue;
           }
           const device = knownDevices.find((entry) => entry.id === deviceId);
-          if (device && device.online === false) {
+          if (device && device.online === false && !device.wakeable) {
             reasons.push(`${device.name || deviceId} 当前离线`);
             continue;
           }

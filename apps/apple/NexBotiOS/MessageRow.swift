@@ -49,6 +49,9 @@ struct MessageRow: View {
     var onOpenPeer: (String) -> Void = { _ in }
     var onOpenJob: (String) -> Void = { _ in }
     var onReplyJob: (Job) -> Void = { _ in }
+    var onOpenSecretVault: ((String?) -> Void)? = nil
+    var onInlineInputFocusChange: ((Bool) -> Void)? = nil
+    var onAvatarTap: (() -> Void)? = nil
     @State private var folded = true
 
     private var peerID: String? { message.a2aPeerID ?? message.senderBotID }
@@ -113,9 +116,13 @@ struct MessageRow: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22) }
                     VStack(alignment: .leading, spacing: 4) {
-                        SecretCardPanel(card: secretCard, client: workspace.client) {
-                            Task { await workspace.refresh() }
-                        }
+                        SecretCardPanel(
+                            card: secretCard,
+                            client: workspace.client,
+                            onChanged: { Task { await workspace.refresh() } },
+                            onOpenVault: onOpenSecretVault,
+                            onInputFocusChange: onInlineInputFocusChange
+                        )
                         time.padding(.horizontal, 4)
                     }
                 }
@@ -127,6 +134,9 @@ struct MessageRow: View {
                         FailureNotice(text: message.content).frame(maxWidth: .infinity)
                     } else {
                         Text(message.content).font(.caption).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                        if message.sourceKey.hasPrefix("knowledge-reminder:"), message.content != "[已遗忘]" {
+                            KnowledgeReminderLink(workspace: workspace)
+                        }
                     }
                 }
             } else if message.isFromUser {
@@ -134,7 +144,16 @@ struct MessageRow: View {
             } else if message.role == "assistant" {
                 HStack(alignment: .bottom, spacing: 8) {
                     if groupEnd, let bot {
-                        AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22)
+                        if let onAvatarTap, bot.externalLinkedDeviceID != nil {
+                            Button(action: onAvatarTap) {
+                                AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(bot.name) 设备操作")
+                            .padding(.bottom, 22)
+                        } else {
+                            AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22)
+                        }
                     } else {
                         Color.clear.frame(width: 26, height: 1)
                     }

@@ -36,6 +36,7 @@ import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
 import { groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
+import { externalBotSchema } from "./external-bot-schema.ts";
 
 export type Row = Record<string, string | number | null>;
 export class NicknameRateLimitError extends Error {
@@ -1221,6 +1222,22 @@ CREATE TABLE personal_connector_deliveries (
         this.insert("schema_migrations", { version: 118, checksum: hash(apnsPreferenceSchema), applied_at: now() });
       }
     });
+    const mobileSeenSchema = "ALTER TABLE cli_session_attention ADD COLUMN mobile_seen_at INTEGER NOT NULL DEFAULT 0;";
+    const mobileSeenReady = Boolean(this.get("SELECT 1 FROM pragma_table_info('cli_session_attention') WHERE name='mobile_seen_at'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=119") || !mobileSeenReady) this.transaction(() => {
+      if (!mobileSeenReady) {
+        applyCliAdditions(mobileSeenSchema);
+        // Existing seen sessions must not replay stale mobile notifications after upgrade.
+        this.run("UPDATE cli_session_attention SET mobile_seen_at = seen_at");
+      }
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=119")) {
+        this.insert("schema_migrations", { version: 119, checksum: hash(mobileSeenSchema), applied_at: now() });
+      }
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=120")) this.transaction(() => {
+      this.db.exec(externalBotSchema);
+      this.insert("schema_migrations", { version: 120, checksum: hash(externalBotSchema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();
@@ -1378,7 +1395,7 @@ CREATE TABLE personal_connector_deliveries (
       const order = Number(this.get("SELECT COALESCE(MAX(sort_order),0)+1 next FROM model_connections")?.next ?? 1);
       this.run("INSERT INTO model_connections(id,workspace_id,owner_user_id,display_name,provider_id,endpoint,credential_ref,default_model,status,created_at,enabled,is_default,sort_order) VALUES(?,?,?,?,?,?,?,?,'active',?,?,?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,provider_id=excluded.provider_id,endpoint=excluded.endpoint,credential_ref=excluded.credential_ref,default_model=excluded.default_model,status='active',enabled=excluded.enabled,is_default=excluded.is_default,version=version+1", connectionId, this.workspace, this.owner, value.name, value.provider, value.endpoint, credential, defaultModel, now(), value.enabled ? 1 : 0, fresh ? 1 : 0, order);
     }
-    if (fresh) this.run("UPDATE bots SET model_connection_id=? WHERE model_connection_id IS NULL AND status='active'", connectionId);
+    if (fresh) this.run("UPDATE bots SET model_connection_id=? WHERE model_connection_id IS NULL AND status='active' AND id NOT IN (SELECT bot_id FROM external_bots)", connectionId);
     return connectionId;
   }
   /** Makes a provider the default: new assistants and the legacy single-connection API use it. */
@@ -1472,6 +1489,7 @@ CREATE TABLE personal_connector_deliveries (
   }
   /** The provider an assistant uses: its own choice while that one is usable, otherwise the default provider. */
   botConnection(botId: string): Row | undefined {
+    if (this.isExternalBot(botId)) return undefined;
     const chosen = this.get("SELECT c.* FROM bots b JOIN model_connections c ON c.id=b.model_connection_id WHERE b.id=? AND c.status='active' AND c.enabled=1", botId);
     return chosen ?? this.defaultConnection();
   }
@@ -1501,6 +1519,7 @@ CREATE TABLE personal_connector_deliveries (
   private resolveModel(botId?: string, use: { connectionId?: string; model?: string } = {}):
     | { ready: false; status: ModelStatus }
     | { ready: true; status: ModelStatus; usable: Row; secret: Row; selection: Row | undefined; model: string } {
+    if (botId && use.connectionId && this.isExternalBot(botId)) return { ready: false, status: { ready: false, reason: "no_provider" } };
     const row = use.connectionId ? this.connection(use.connectionId) : botId ? this.botConnection(botId) : this.defaultConnection();
     const usable = row && row.status === "active" ? row : undefined;
     if (!usable) return { ready: false, status: { ready: false, reason: "no_provider" } };
@@ -1755,18 +1774,25 @@ CREATE TABLE personal_connector_deliveries (
     });
     return { id: avatarId, mime, size: bytes.length, url: customAvatarUrl(avatarId) };
   }
-  createBot(name: string, instructions?: unknown, initialAppearance?: unknown) {
+  isExternalBot(botId: string): boolean {
+    return !!this.get("SELECT 1 FROM external_bots WHERE bot_id=?", botId);
+  }
+  requireLocalBot(botId: string) {
+    if (this.isExternalBot(botId)) throw new Error("外部 Bot 不支持此操作");
+  }
+  createBot(name: string, instructions?: unknown, initialAppearance?: unknown, external = false) {
     const botId = id();
     const appearance = initialAppearance === undefined ? undefined : parseAppearance(initialAppearance);
+    if (!external && appearance?.kind === "external") throw new Error("请选择有效的头像");
     this.transaction(() => {
       if (appearance?.kind === "custom" && !this.hasCustomAvatar(appearance.id)) throw new Error("自定义头像不存在或已过期，请重新上传");
-      this.insert("bots", { id: botId, ...this.scope(), name: text(name, 80), instructions: optionalText(instructions), model_connection_id: this.defaultConnection()?.id ?? null, status: "active", created_at: now() });
+      this.insert("bots", { id: botId, ...this.scope(), name: text(name, 80), instructions: optionalText(instructions), model_connection_id: external ? null : this.defaultConnection()?.id ?? null, status: "active", created_at: now() });
       if (appearance) this.insert("bot_appearance", { bot_id: botId, appearance_json: JSON.stringify(appearance), version: 1 });
-      this.insert("bot_policies", { bot_id: botId, ...this.scope(), policy_json: JSON.stringify({ tools: basicActions, inheritDefaults: true }), approval_mode: "allow_scoped" });
-      this.run("INSERT OR IGNORE INTO agent_approval_settings(bot_id,mode,version) VALUES(?,'full',1)", botId);
+      this.insert("bot_policies", { bot_id: botId, ...this.scope(), policy_json: JSON.stringify(external ? { tools: [], inheritDefaults: false } : { tools: basicActions, inheritDefaults: true }), approval_mode: external ? "ask" : "allow_scoped" });
+      if (!external) this.run("INSERT OR IGNORE INTO agent_approval_settings(bot_id,mode,version) VALUES(?,'full',1)", botId);
       this.run("INSERT INTO agent_inboxes(bot_id,workspace_id,owner_user_id) VALUES(?,?,?)", botId, this.workspace, this.owner);
       this.insert("bot_public_profiles", { bot_id: botId, ...this.scope() });
-      if (this.get('SELECT enabled FROM workspace_memory_settings WHERE id=1')?.enabled) {
+      if (!external && this.get('SELECT enabled FROM workspace_memory_settings WHERE id=1')?.enabled) {
         this.run('INSERT INTO assistant_memory_settings(bot_id,enabled,updated_at) VALUES(?,1,?)', botId, now());
       }
     });
@@ -1786,6 +1812,7 @@ CREATE TABLE personal_connector_deliveries (
     const requestHash = hash(content);
     const conv = this.get("SELECT * FROM conversations WHERE id=? AND status='open' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", conversationId);
     if (!conv) throw new Error("对话不存在");
+    this.requireLocalBot(String(conv.bot_id));
     const old = this.get("SELECT * FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", conversationId, clientId);
     if (old) { if (old.request_hash !== requestHash) throw new Error("消息标识已用于不同内容"); return String(old.task_id); }
     return this.transaction(() => {
@@ -1827,7 +1854,8 @@ CREATE TABLE personal_connector_deliveries (
   state(includeMemoryBodies = true) {
     const bots = this.all("SELECT id,name,instructions,version FROM bots WHERE status='active'");
     const modelStatus: Record<string, ModelStatus> = Object.fromEntries(
-      bots.map((bot) => [String(bot.id), this.modelStatus(String(bot.id))]),
+      // Chat clients use ready as the send gate. External chats never need a local provider.
+      bots.map((bot) => [String(bot.id), this.isExternalBot(String(bot.id)) ? { ready: true } : this.modelStatus(String(bot.id))]),
     );
     return {
       config: this.config(),

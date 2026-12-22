@@ -17,6 +17,7 @@ struct ContactsView: View {
     @State private var pendingCreatedBotID: String?
     @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
+    @State private var externalDeviceTarget: ExternalDeviceSheetTarget?
     @State private var errorText: String?
     @State private var agentComposing: AgentNewTarget?
     @State private var agentTimeline = false
@@ -118,6 +119,12 @@ struct ContactsView: View {
             } else {
                 MeView(model: model, workspace: workspace, agents: agents, asSheet: true)
             }
+        }
+        .sheet(item: $externalDeviceTarget) { target in
+            ExternalBotDeviceSheet(workspace: workspace, botID: target.id) { externalDeviceTarget = nil }
+                .presentationDetents([.height(220)])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(IOSToneRadius.xl)
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreateHub, onDismiss: {
@@ -271,10 +278,13 @@ struct ContactsView: View {
             }
             Divider().overlay(Theme.hairline).padding(.horizontal, 12)
             Button { nav.push(.library) } label: {
-                Label("知识库", systemImage: "books.vertical")
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
-                    .contentShape(Rectangle())
+                HStack(spacing: 8) {
+                    FeltLibraryMark(size: 23)
+                    Text("知识库")
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                .contentShape(Rectangle())
             }
         }
         .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
@@ -528,6 +538,15 @@ struct ContactsView: View {
                 ContactRow(bot: bot, workspace: workspace)
             }
             .iosTonePress(.row)
+            .overlay(alignment: .leading) {
+                if bot.externalLinkedDeviceID != nil {
+                    Button { externalDeviceTarget = ExternalDeviceSheetTarget(id: bot.id) } label: {
+                        Color.clear.frame(width: 56, height: 56).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(bot.name) 设备操作")
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if bot.row.int("memory_epoch") != nil { AssistantActionsMenu(workspace: workspace, bot: bot).padding(.trailing, 6) }
             }
@@ -688,13 +707,13 @@ struct ContactsView: View {
 
                     Button { nav.push(.library) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "books.vertical").accessibilityHidden(true)
+                            FeltLibraryMark(size: 23)
                             Text("知识库").fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
                         .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
-                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .padding(.leading, 9).padding(.trailing, 12).padding(.vertical, 5)
                         .background(Theme.secondary, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
@@ -749,6 +768,10 @@ struct ContactsView: View {
         }
         .iosTonePress(.row)
     }
+}
+
+private struct ExternalDeviceSheetTarget: Identifiable {
+    let id: String
 }
 
 /// A new search starts when the text changes or the account's history generation does (Core restarted, privacy reset).

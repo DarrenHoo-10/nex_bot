@@ -31,6 +31,12 @@ export interface ManagedDeviceView {
   activeSessions: number;
   engines: string[];
   telemetry?: DeviceTelemetry;
+  wakeable?: boolean;
+  wakeState?: "idle" | "waking" | "failed";
+  wakeError?: string;
+  externalBotId?: string;
+  externalBotPlatform?: string;
+  externalBotName?: string;
 }
 
 const finite = (value: unknown): number | undefined =>

@@ -606,7 +606,7 @@ export class BotLinks {
 
   /** cli.list: every session, with its open dispatch (who sent it, title, status, reworks). */
   listFor(sessions: CliSessionView[]) {
-    const names = new Map(this.store.all("SELECT id,name FROM bots WHERE status='active'").map((row) => [String(row.id), String(row.name)]));
+    const names = new Map(this.store.all("SELECT id,name FROM bots WHERE status='active' AND id NOT IN (SELECT bot_id FROM external_bots)").map((row) => [String(row.id), String(row.name)]));
     const open = new Map<string, Row>();
     for (const row of this.store.all(`SELECT id,bot_id,session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
     return sessions.map((session) => {
@@ -930,7 +930,7 @@ export class BotLinks {
         return;
       }
       const activeBot = this.store.get(
-        "SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'",
+        "SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots) AND status='active'",
         adHoc.botId, this.store.workspace, this.store.owner,
       );
       if (!activeBot) {

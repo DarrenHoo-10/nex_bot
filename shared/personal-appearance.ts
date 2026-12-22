@@ -1,5 +1,8 @@
 export const plushIds = ["blue", "green", "apricot", "iris", "petal", "slate"] as const;
 export type PlushId = typeof plushIds[number];
+/** Official marks of connected external bots; assigned when pairing, never offered as a choice. */
+export const externalAvatarIds = ["grok", "muse"] as const;
+export type ExternalAvatarId = typeof externalAvatarIds[number];
 
 export const CUSTOM_AVATAR_MAX_BYTES = 10 * 1024 * 1024;
 export const CUSTOM_AVATAR_PREFIX = "/api/bots/avatars/";
@@ -25,7 +28,7 @@ export function customAvatarId(pathname: string): string | undefined {
   return CUSTOM_AVATAR_ID_PATTERN.test(raw) ? raw : undefined;
 }
 
-export type Appearance = { kind: "plush"; id: PlushId } | { kind: "custom"; id: string };
+export type Appearance = { kind: "plush"; id: PlushId } | { kind: "external"; id: ExternalAvatarId } | { kind: "custom"; id: string };
 
 export const userPortraits = [
   { id: "shades", name: "墨镜" },
@@ -104,6 +107,7 @@ export function parseAppearance(value: unknown): Appearance {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("头像配置无效");
   const data = value as Record<string, unknown>;
   if (data.kind === "plush" && plushIds.some(id => id === data.id)) return { kind: "plush", id: data.id as PlushId };
+  if (data.kind === "external" && externalAvatarIds.some(id => id === data.id)) return { kind: "external", id: data.id as ExternalAvatarId };
   if (data.kind === "custom" && typeof data.id === "string" && CUSTOM_AVATAR_ID_PATTERN.test(data.id)) return { kind: "custom", id: data.id };
   throw new Error("请选择有效的头像");
 }

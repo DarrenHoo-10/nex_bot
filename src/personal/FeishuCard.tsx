@@ -9,6 +9,7 @@ import { SegmentedControl } from "./ui/motion";
 import { FeishuDeliverySettings } from "./FeishuDeliverySettings";
 import { FeishuStickersPanel } from "./FeishuStickersPanel";
 import { api, type FeishuAppView, type FeishuState, type State } from "./api";
+import feishuLogo from "./assets/feishu-logo.png";
 
 const NO_CREDS: Record<FeishuField, string> = { appId: "", appSecret: "" };
 const FEISHU_BRANDS = [{ value: "feishu", label: "飞书" }, { value: "lark", label: "Lark" }] as const;
@@ -16,7 +17,7 @@ const FEISHU_BRANDS = [{ value: "feishu", label: "飞书" }, { value: "lark", la
 export const feishuStatusText: Record<string, string> = { idle: "未连接", preparing: "正在生成二维码", qr: "等待扫码", connected: "已连接", busy: "已在其他位置连接", disabled: "已停用", error: "连接异常" };
 
 export function FeishuLogo() {
-  return <span className="connector-icon feishu-icon" aria-hidden="true"><img src="./feishu-logo.png" alt=""/></span>;
+  return <span className="connector-icon feishu-icon" aria-hidden="true"><img src={feishuLogo} alt=""/></span>;
 }
 
 export function FeishuAvatar({ app }: { app: FeishuAppView }) {

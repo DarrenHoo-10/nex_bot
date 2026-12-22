@@ -1,4 +1,4 @@
-import type { CliAttentionView, CliRequestView } from "../../shared/cli-agents.ts";
+import { parseCliKey, type CliAttentionView, type CliRequestView } from "../../shared/cli-agents.ts";
 import { looksSecret } from "../../shared/secrets.ts";
 import type { ApnsProvider } from "./apns.ts";
 import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
@@ -6,13 +6,13 @@ import type { CliAttention } from "./cli-agents/attention.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 import { hash, isExternalGroupConversationSql, now, type CoreStore, type Row } from "./store.ts";
 import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
-import { formatApprovalLine, formatErrorLine, notificationText, requestPreview } from "./notification-preview.ts";
+import { formatApprovalLine, formatErrorLine, mobileDeviceSubtitle, notificationText, requestPreview } from "./notification-preview.ts";
 import { LiveActivities, type LiveActivityItem } from "./live-activity.ts";
 import type { Vault } from "./vault.ts";
 
-type Alert = { title: string; body: string; event: string } & (
+type Alert = { title: string; subtitle?: string; body: string; event: string } & (
   | { cliSessionKey: string; completedAt?: number }
-  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; report?: boolean }
+  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; report?: boolean; reminderMessageId?: string }
 );
 
 function parseIdList(raw: unknown): string[] {
@@ -43,6 +43,7 @@ export function pushLine(value: string, fallback: string) {
 }
 
 export class WorkspacePush {
+  allowReminder?: (botId: string, source: string) => boolean;
   otherWorkspaces?: () => CoreStore[];
   private closed = false;
   private readonly live: LiveActivities;
@@ -113,7 +114,10 @@ export class WorkspacePush {
         VALUES(?,?,?,?,?,?,'ios',?,?,?,?,?,?)
         ON CONFLICT(token_hash) DO UPDATE SET token_ciphertext=excluded.token_ciphertext,session_id=excluded.session_id,
         device_id=excluded.device_id,environment=excluded.environment,bundle_id=excluded.bundle_id,
-        cli_enabled=excluded.cli_enabled,reply_bot_ids=excluded.reply_bot_ids,updated_at=MAX(updated_at+1,excluded.updated_at)`,
+        cli_enabled=excluded.cli_enabled,reply_bot_ids=excluded.reply_bot_ids,
+        last_error=CASE WHEN apns_devices.session_id<>excluded.session_id OR apns_devices.environment<>excluded.environment THEN NULL ELSE apns_devices.last_error END,
+        retry_after=CASE WHEN apns_devices.session_id<>excluded.session_id OR apns_devices.environment<>excluded.environment THEN 0 ELSE apns_devices.retry_after END,
+        updated_at=MAX(updated_at+1,excluded.updated_at)`,
         tokenHash, this.store.encrypt(token.toLowerCase()), this.store.workspace, this.store.owner, sessionId, deviceId,
         environment, bundleId, Number(effectiveCli), JSON.stringify(storedReplyBots), at, at);
       if (liveHash) this.store.run("UPDATE apns_devices SET activity_token=NULL,activity_hash=NULL WHERE activity_hash=? AND token_hash<>?", liveHash, tokenHash);
@@ -157,13 +161,28 @@ export class WorkspacePush {
     // Seed both snapshots so a Core restart never replays the pending queue.
     const phase = (view: CliAttentionView) => view.phase === "decide" ? "decide:" + view.dispatch?.id
       : ["done", "asked", "error"].includes(view.phase) ? view.phase + ":" + view.since : view.phase;
+    const allViews = (snapshot: { sessions: CliAttentionView[]; mobileCompletions?: CliAttentionView[] }) => {
+      if (!snapshot.mobileCompletions?.length) return snapshot.sessions;
+      const seen = new Set(snapshot.sessions.map(s => s.key));
+      return [...snapshot.sessions, ...snapshot.mobileCompletions.filter(v => !seen.has(v.key))];
+    };
     const phases = (sessions: CliAttentionView[]) => new Map(sessions.map(s => [s.key, phase(s)]));
-    let previous = phases(attention.snapshot().sessions);
+    let previous = phases(allViews(attention.snapshot()));
     for (const card of hub.requests()) this.remember("card:" + card.id);
+    const deviceSubtitle = (deviceId: string | undefined) => {
+      if (!deviceId) return undefined;
+      const row = this.store.get(
+        "SELECT name FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='revoked'",
+        deviceId, this.store.workspace, this.store.owner,
+      );
+      return mobileDeviceSubtitle(row?.name, text => notificationText(this.vault, text), deviceId);
+    };
     const newCards = (cards: CliRequestView[]) => {
       for (const card of cards) {
         if (card.expiresAt <= now()) continue;
+        const subtitle = card.mobileSubtitle ?? deviceSubtitle(parseCliKey(card.key)?.deviceId);
         this.enqueue({ event: "card:" + card.id, cliSessionKey: card.key, title: card.mobileTitle || "Agent 会话",
+          ...(subtitle ? { subtitle } : {}),
           body: requestPreview(card, text => notificationText(this.vault, text)) });
       }
     };
@@ -172,11 +191,12 @@ export class WorkspacePush {
       const session = root(message.key);
       if (session?.online && !session.hidden && !session.archived) newCards(message.requests.filter(c => c.key === message.key));
     });
-    attention.onChange(({ sessions }) => {
+    attention.onChange((snapshot) => {
       this.live.changed();
+      const views = allViews(snapshot);
       const before = previous;
-      previous = phases(sessions);
-      for (const view of sessions) {
+      previous = phases(views);
+      for (const view of views) {
         if (view.dispatch || (!view.counted && view.phase !== "asked" && view.phase !== "done") || before.get(view.key) === phase(view)) continue;
         const session = root(view.key);
         if (!session || session.hidden || session.archived) continue;
@@ -192,8 +212,10 @@ export class WorkspacePush {
         const body = view.phase === "error"
           ? formatErrorLine(view.mobilePreview, fallback)
           : view.mobilePreview || fallback;
+        const subtitle = view.mobileSubtitle ?? deviceSubtitle(session.deviceId);
         this.enqueue({ event: [view.key, phase(view), view.since].join(":"), cliSessionKey: view.key,
-          title: view.mobileTitle || "Agent 会话", body, completedAt: view.phase === "done" ? view.since : undefined });
+          title: view.mobileTitle || "Agent 会话", ...(subtitle ? { subtitle } : {}),
+          body, completedAt: view.phase === "done" ? view.since : undefined });
       }
     });
   }
@@ -213,6 +235,7 @@ export class WorkspacePush {
     const { report, urgent, title, body } = botMessagePreview(this.vault, row);
     if (report) this.live.changed();
     this.enqueue({ event: "reply:" + messageId, title, body, botID: String(row.bot_id),
+      reminderMessageId: String(row.source_key).startsWith("knowledge-reminder:") ? messageId : undefined,
       kind: "reply", urgent, report });
   }
 
@@ -258,6 +281,10 @@ export class WorkspacePush {
       // the current row so a one-shot publication does not lose the alert at this race window.
       return retryPreflight ? this.send(device, alert, thread, false) : false;
     }
+    if ("botID" in alert && alert.reminderMessageId) {
+      const row = unreadBotMessage(this.store, { messageId: alert.reminderMessageId });
+      if (row?.bot_id !== alert.botID || !this.allowReminder?.(alert.botID, String(row.source_key))) return false;
+    }
     const binding = [device.token_hash, device.session_id, device.updated_at];
     const where = "token_hash=? AND session_id=? AND updated_at=?";
     const at = now();
@@ -279,7 +306,9 @@ export class WorkspacePush {
       for (const [key, time] of this.lastSound) if (at - time >= 30_000) this.lastSound.delete(key);
       delivery = { "interruption-level": "active", sound: "default" };
     }
+    const subtitle = mobileDeviceSubtitle(alert.subtitle, text => notificationText(this.vault, text));
     const aps = { alert: { title: pushLine(notificationText(this.vault, alert.title), "NexBot"),
+      ...(subtitle ? { subtitle } : {}),
       body: pushLine(notificationText(this.vault, alert.body), "有新消息") },
       "thread-id": thread, ...delivery };
     const link = "cliSessionKey" in alert ? { cliSessionKey: alert.cliSessionKey } : { botID: alert.botID, kind: alert.kind };

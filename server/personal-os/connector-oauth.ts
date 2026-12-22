@@ -20,6 +20,15 @@ interface Attempt extends ConnectorOAuthView {
 const safeError = (provider: "gmail" | "github", error: unknown) => provider === "github"
   ? error instanceof GithubProviderError ? error.message : "GitHub 连接失败，请重试"
   : error instanceof GmailProviderError ? error.message : "Gmail 连接失败，请重试";
+function logOAuthFailure(provider: "gmail" | "github", stage: "begin" | "poll" | "callback" | "request", error: unknown) {
+  const record = error && typeof error === "object" ? error as { name?: unknown; code?: unknown; status?: unknown; cause?: unknown } : undefined;
+  const cause = record?.cause && typeof record.cause === "object" ? record.cause as { name?: unknown; code?: unknown } : undefined;
+  const name = typeof record?.name === "string" ? record.name : typeof error;
+  const code = typeof cause?.code === "string" ? cause.code : typeof record?.code === "string" ? record.code : undefined;
+  const status = typeof record?.status === "number" ? record.status : undefined;
+  const detail = [name, status !== undefined ? `status=${status}` : "", code ? `code=${code}` : ""].filter(Boolean).join(" ");
+  console.warn(`[connector-oauth] ${provider} ${stage} failed: ${detail}`);
+}
 const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
   const timer = setTimeout(resolve, ms);
   signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
@@ -131,11 +140,12 @@ export class ConnectorOAuth {
             if (result.slowDownMs) wait = Math.min(wait + result.slowDownMs, 30_000);
           }
         }, Math.max(attempt.expiresAt - now() + 5_000, 1_000)).catch((error) => {
-          if ((attempt.status as string) !== "cancelled") { attempt.status = "error"; attempt.error = safeError("github", error); }
+          if ((attempt.status as string) !== "cancelled") { logOAuthFailure("github", "poll", error); attempt.status = "error"; attempt.error = safeError("github", error); }
         });
         return { id: attemptId, expiresAt: attempt.expiresAt, userCode: device.userCode, verificationUri: device.verificationUri };
       } catch (error) {
         this.attempts.delete(attemptId);
+        logOAuthFailure("github", "begin", error);
         throw error instanceof GithubProviderError ? error : new Error("GitHub 连接失败，请重试");
       }
     }
@@ -175,7 +185,7 @@ export class ConnectorOAuth {
         return await this.commit(attempt, provider, credential, signal);
       });
     } catch (error) {
-      if ((attempt.status as string) !== "cancelled") { attempt.status = "error"; attempt.error = safeError(attempt.provider, error); }
+      if ((attempt.status as string) !== "cancelled") { logOAuthFailure(attempt.provider, "callback", error); attempt.status = "error"; attempt.error = safeError(attempt.provider, error); }
       throw new Error(attempt.error ?? "连接已取消，请返回 NexBot");
     } finally { attempt.verifier = ""; }
   }
@@ -215,6 +225,7 @@ export class ConnectorOAuth {
         await authorize(); signal.throwIfAborted(); this.current(row, providerId);
         return result;
       } catch (error) {
+        if (!signal.aborted && !this.closed) logOAuthFailure(providerId, "request", error);
         if ((error instanceof GmailAuthorizationError || error instanceof GithubAuthorizationError) && !signal.aborted && !this.closed) {
           const updated = this.store.run("UPDATE personal_connectors SET credential=NULL,error=?,version=version+1 WHERE id=? AND version=?", error.message, row.id, row.version);
           if (updated.changes) { this.abortConnector(String(row.id)); this.changed(); }

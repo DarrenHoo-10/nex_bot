@@ -9,12 +9,12 @@ import { openSync, closeSync, readFileSync, writeFileSync, mkdirSync, existsSync
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import type { createPersonalApp } from "./index.ts";
+import type { AppOptions, createPersonalApp } from "./index.ts";
 
-export interface ServiceOptions { command: "start" | "init"; dir: string; host: string; port: number; publicOrigin?: string; trustProxy?: boolean; accountWorkspaces?: boolean; jsonInput: boolean; fixtureOrigin?: string }
+export interface ServiceOptions { command: "start" | "init"; dir: string; host: string; port: number; publicOrigin?: string; trustProxy?: boolean; accountWorkspaces?: boolean; headless: boolean; jsonInput: boolean; fixtureOrigin?: string }
 export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.env): ServiceOptions {
   const command = args[0] && !args[0].startsWith("--") ? args[0] : "start";
-  if (command !== "start" && command !== "init") throw new Error("用法：service.js start|init [--data-dir=目录] [--host=127.0.0.1] [--port=8799]");
+  if (command !== "start" && command !== "init") throw new Error("用法：service.js start|init [--data-dir=目录] [--host=127.0.0.1] [--port=8799] [--headless]");
   const value = (name: string) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
   const dir = path.resolve(value("data-dir") ?? env.NEX_CORE_DATA_DIR ?? path.join(os.homedir(), ".nexbot", "core"));
   const host = value("host") ?? env.NEX_CORE_HOST ?? "127.0.0.1";
@@ -24,7 +24,7 @@ export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.
   if (args.includes("--fixture")) {
     if (realpathSync(path.dirname(dir)) !== realpathSync(os.tmpdir()) || !path.basename(dir).startsWith("nex-service-fixture-") || !fixtureOrigin) throw new Error("测试身份只能用于明确创建的临时服务目录");
   } else if (env.NEX_IDENTITY_FIXTURE_URL) throw new Error("生产后端不能覆盖内置用户中心");
-  return { command, dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
+  return { command, dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", headless: args.includes("--headless") || env.NEX_CORE_HEADLESS === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
 }
 /** Shared with the user center (USER_SERVICE_NEXBOT_CORE_SECRET there); signs client addresses and enables phone login. */
 export function userServiceSecretFromEnvironment(env = process.env) {
@@ -91,6 +91,38 @@ async function initialCredentials(jsonInput: boolean) {
   if (prompts.isCancel(password)) throw new Error("初始化已取消");
   return { account: String(account), password: String(password) };
 }
+export function serviceAppOptions(
+  options: ServiceOptions,
+  runtime: {
+    resources: string;
+    key: Buffer;
+    token: string;
+    apns?: AppOptions["apns"];
+    env?: NodeJS.ProcessEnv;
+  },
+): AppOptions {
+  const env = runtime.env ?? process.env;
+  return {
+    apns: runtime.apns,
+    userServiceSecret: userServiceSecretFromEnvironment(env),
+    maxWorkspaces: maxWorkspacesFromEnvironment(env),
+    retrieval: retrievalDefaultsFromEnvironment(env),
+    gmail: gmailFromEnvironment(env),
+    github: githubFromEnvironment(env),
+    attachmentObjects: OssAttachmentObjects.fromEnvironment(env),
+    releaseMirror: OssReleaseMirror.fromEnvironment(env),
+    dir: options.dir,
+    key: runtime.key,
+    token: runtime.token,
+    strictPort: true,
+    host: options.command === "init" ? "127.0.0.1" : options.host,
+    port: options.command === "init" ? 0 : options.port,
+    publicOrigin: options.command === "init" ? undefined : options.publicOrigin,
+    trustProxy: options.command === "init" ? false : options.trustProxy,
+    ...(options.headless ? { hostComputer: false as const } : { uiDir: path.join(runtime.resources, "ui") }),
+    ...(options.fixtureOrigin ? { identity: { fixtureOrigin: options.fixtureOrigin } } : {}),
+  };
+}
 export async function runService(options: ServiceOptions) {
   const key = serviceVault(options.dir), release = serviceLock(options.dir);
   const apns = options.command === "start" ? apnsFromEnvironment() : undefined;
@@ -109,8 +141,7 @@ export async function runService(options: ServiceOptions) {
       ? (await import(new URL("./workspaces" + extension, import.meta.url).href) as typeof import("./workspaces.ts")).createWorkspaceService
       : (await import(new URL("./index" + extension, import.meta.url).href) as { createPersonalApp: typeof createPersonalApp }).createPersonalApp;
     const resources = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    app = await start({ apns, userServiceSecret: userServiceSecretFromEnvironment(), maxWorkspaces: maxWorkspacesFromEnvironment(), retrieval: retrievalDefaultsFromEnvironment(), gmail: gmailFromEnvironment(), github: githubFromEnvironment(), attachmentObjects: OssAttachmentObjects.fromEnvironment(), releaseMirror: OssReleaseMirror.fromEnvironment(), dir: options.dir, key, token: randomBytes(32).toString("base64url"), strictPort: true, host: options.command === "init" ? "127.0.0.1" : options.host, port: options.command === "init" ? 0 : options.port,
-      publicOrigin: options.command === "init" ? undefined : options.publicOrigin, trustProxy: options.command === "init" ? false : options.trustProxy, uiDir: path.join(resources, "ui"), ...(options.fixtureOrigin ? { identity: { fixtureOrigin: options.fixtureOrigin } } : {}) });
+    app = await start(serviceAppOptions(options, { resources, key, token: randomBytes(32).toString("base64url"), apns }));
     if (stopping) return;
     if (options.command === "init") {
       if (!app.identity || app.identity.connected()) throw new Error("此后端已关联账号，客户端可直接登录");

@@ -45,7 +45,7 @@ struct SettingsConnectorsPane: View {
                             } else if let c = selected {
                                 detail(c).modifier(ConnectorCatalogCard())
                             } else {
-                                ConnectorCatalog(workspace: workspace, search: $search) { target in
+                                ConnectorCatalog(workspace: workspace, search: $search, onAddMCP: { editor = Editor(id: "new", existing: nil) }) { target in
                                     feedback = nil; selection = target
                                 }
                             }

@@ -30,6 +30,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createClientNode } from "./client-node.ts";
+import { matchesMacHandoffProbe } from "./mac-handoff-probe.ts";
 import { CliAgentBridge, type BridgeEndpointStatus, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
 import { currentOsUser, deriveScopeKey, endVerifiedProcessTreeWithOutcome, readProcessCreateTime } from "./cli-agents-node/ownership.ts";
 import {
@@ -746,10 +747,31 @@ export class NexBotDesktopDaemon {
       return { mode: "stopped", verified: true, ledger };
     }
 
+    const bootedFromHandoffDrain = ledger.desiredState === "draining";
+    const policy = { ...this.options.ipcPolicy };
+    if (this.platform === "darwin" && bootedFromHandoffDrain && this.options.autoRelaunch && !policy.fixtureMode) {
+      const parentPid = process.ppid;
+      const parentCreateTime = await readProcessCreateTime(parentPid).catch(() => null);
+      const createTime = this.selfProcessCreateTime;
+      const appVersion = this.options.appVersion;
+      if (parentCreateTime && createTime && appVersion) {
+        policy.verifyMacHandoffProbe = (peer) =>
+          process.ppid === parentPid && matchesMacHandoffProbe(peer, {
+            profileDir: this.profileDir,
+            appVersion,
+            nodePath: process.execPath,
+            pid: process.pid,
+            createTime,
+            parentPid,
+            parentCreateTime,
+          });
+      }
+    }
+
     // 4. Start four-tier OS-authenticated private IPC server BEFORE network connect so GUI attaches instantly.
     this.ipc = new DaemonIpcServer({
       endpoint: this.options.ipcEndpoint,
-      policy: this.options.ipcPolicy,
+      policy,
       winIpcHelperPath: this.options.winIpcHelperPath,
       inspectSocketPeer: this.options.inspectSocketPeer,
       onRequest: (conn, op, params) => {
@@ -779,7 +801,6 @@ export class NexBotDesktopDaemon {
 
     // 6. Load existing authoritative session (or migrate legacy `connection.bin` if unexpired & active).
     // Rejects `revokeOnly` credentials (S2.19) and stale credentials whose `(loginGeneration, tokenVersion)` lags the ledger (S2.16).
-    const bootedFromHandoffDrain = ledger.desiredState === "draining";
     if (bootedFromHandoffDrain && this.runtimeLock?.isHeld()) {
       // Transition `draining -> active` atomically under `control.lock` (stop intents always preempt, F03).
       const clearedDrain = await this.locks.setDraining(this.runtimeLock, false, "daemon_handoff_boot_active");
@@ -4911,8 +4932,9 @@ export class NexBotDesktopDaemon {
     const local = this.runtime?.node.publicState();
     const ledgerRes = this.locks.tryReadDesiredState();
     const activeCommands = this.runtime?.node.commands.size ?? 0;
-    const activeCliSessions = this.runtime?.node.bridge?.activeSessionCount() ?? 0;
-    const pendingApprovals = this.runtime?.node.bridge?.pendingApprovalCount() ?? 0;
+    const bridge = this.runtime?.node.bridge;
+    const activeCliSessions = bridge ? (typeof bridge.handoffActiveSessionCount === "function" ? bridge.handoffActiveSessionCount() : bridge.activeSessionCount()) : 0;
+    const pendingApprovals = bridge ? (typeof bridge.handoffPendingApprovalCount === "function" ? bridge.handoffPendingApprovalCount() : bridge.pendingApprovalCount()) : 0;
     const unknownCalls = Array.isArray(local?.unknownCalls) ? local.unknownCalls : [];
     return {
       available: true,
@@ -4947,8 +4969,9 @@ export class NexBotDesktopDaemon {
     const local = this.runtime?.node.publicState();
     const ledgerRes = this.locks.tryReadDesiredState();
     const activeCommands = this.runtime?.node.commands.size ?? 0;
-    const activeCliSessions = this.runtime?.node.bridge?.activeSessionCount() ?? 0;
-    const pendingApprovals = this.runtime?.node.bridge?.pendingApprovalCount() ?? 0;
+    const bridge = this.runtime?.node.bridge;
+    const activeCliSessions = bridge ? (typeof bridge.handoffActiveSessionCount === "function" ? bridge.handoffActiveSessionCount() : bridge.activeSessionCount()) : 0;
+    const pendingApprovals = bridge ? (typeof bridge.handoffPendingApprovalCount === "function" ? bridge.handoffPendingApprovalCount() : bridge.pendingApprovalCount()) : 0;
     const sanitizedUnknownCalls = Array.isArray(local?.unknownCalls)
       ? (local.unknownCalls as Array<Record<string, unknown>>).map((row) => ({
           call_id: row.call_id,

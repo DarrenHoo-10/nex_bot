@@ -388,18 +388,22 @@ public enum CliSessions {
         }
     }
 
-    /// Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+    /// Fixed order predicate: user `sortOrder ?? createdAt` descending, `createdAt` descending,
+    /// then UTF-16 code-unit order on `key` to match Web identically. Never falls back to mutable `lastActivityAt`.
+    public static func fixedOrderPrecedes(_ a: CliSession, _ b: CliSession) -> Bool {
+        let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
+        let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
+        if sa != sb { return sa > sb }
+        let ca = a.createdAt ?? 0
+        let cb = b.createdAt ?? 0
+        if ca != cb { return ca > cb }
+        return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
+    }
+
+    /// Fixed sibling order for Recent view children and live pinned roots: never falls back to mutable `lastActivityAt`,
     /// breaking ties by UTF-16 code-unit order on `key` to match Web identically.
     public static func orderRecentChildren(_ sessions: [CliSession]) -> [CliSession] {
-        sessions.sorted { a, b in
-            let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
-            let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
-            if sa != sb { return sa > sb }
-            let ca = a.createdAt ?? 0
-            let cb = b.createdAt ?? 0
-            if ca != cb { return ca > cb }
-            return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
-        }
+        sessions.sorted(by: fixedOrderPrecedes)
     }
 
     /// Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`.
@@ -473,7 +477,8 @@ public enum CliSessions {
 
     /// Why a new session cannot start on this computer, or nil when it can.
     public static func deviceBlocker(_ device: CliDevice?, engine: CliEngine? = nil) -> String? {
-        guard let device, device.online else { return "电脑离线" }
+        guard let device else { return "电脑离线" }
+        if !device.online { return device.wakeable ? nil : "电脑离线" }
         guard let agents = device.cliAgents else { return "未开启 Agent 会话" }
         if engine == .agy { return agents.engines.contains(.agy) ? nil : (agents.agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI") }
         if engine == .zcode { return agents.engines.contains(.zcode) ? nil : "找不到 ZCode" }
@@ -2087,6 +2092,12 @@ public enum CliNotify {
     public static func mobileTitle(_ value: String?) -> String {
         guard let title = value?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return "Agent 会话" }
         return title
+    }
+
+    /// Lock-screen device subtitle must come from Core's sanitized projection; omit when unavailable.
+    public static func mobileSubtitle(_ value: String?) -> String? {
+        guard let subtitle = value?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty else { return nil }
+        return subtitle
     }
 
     /// Sessions waiting now that were not before. Nothing on the first list (`previous` nil).

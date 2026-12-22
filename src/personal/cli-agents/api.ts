@@ -15,6 +15,7 @@ import {
   parseCliAccountView,
   parseCliAccountViews,
   parseCliAuthFlowView,
+  parseCliHarnessStatus,
   parseCliHarnessStatuses,
   parseCliHarnessUpgradeResult,
   parseCliKey,
@@ -92,7 +93,7 @@ import type {
 
 import { httpErrorText, readJson, userErrorText } from "../../lib/http-errors";
 
-export function markSeen(target: { key: CliSessionKey } | { all: true }) {
+export function markSeen(target: { key: CliSessionKey; source?: import("../../../shared/cli-agents").CliSeenSource } | { all: true }) {
   return call<{ ok: true }>("/seen", target);
 }
 
@@ -556,7 +557,16 @@ export async function probeAccounts(deviceId: string, id?: string, includeQuota 
 
 export async function fetchHarnessStatus(deviceId: string, refresh = false): Promise<CliHarnessStatus[]> {
   const data = await call<{ harnesses?: unknown }>("/harnesses/status", { deviceId, ...(refresh ? { refresh: true } : {}) });
+  if (refresh) forgetModels(deviceId);
   return parseCliHarnessStatuses(data.harnesses) ?? [];
+}
+
+export async function installHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessStatus> {
+  const data = await call<unknown>("/harnesses/install", { deviceId, engine });
+  const harness = parseCliHarnessStatus(data);
+  if (!harness?.installed || harness.engine !== engine) throw new CliApiError("安装结果格式不对");
+  forgetModels(deviceId);
+  return harness;
 }
 
 export async function upgradeHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessUpgradeResult> {
@@ -716,7 +726,15 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
 /** `delivery` and `waiting` come only from a session outside nex_bot's terminals; the
  * workbench contract answers with the outbox entry instead. */
 export interface SendResult { turn: number; started?: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean }
-export interface WorkbenchSendResult { messageId: string; operationId?: string; status: string; version: number; queued: boolean }
+export interface WorkbenchSendResult {
+  messageId: string;
+  operationId?: string;
+  status: string;
+  version: number;
+  queued: boolean;
+  errorCode?: CliErrorCode;
+  errorMessage?: string;
+}
 export type SendOutcome = SendResult & Partial<WorkbenchSendResult>;
 
 export interface SendOptions {
@@ -780,6 +798,8 @@ export async function sendMessage(key: CliSessionKey, text: string, options: Sen
     ...(typeof data.version === "number" ? { version: data.version } : {}),
     ...(data.queued === true ? { queued: true } : {}),
     ...(typeof data.operationId === "string" ? { operationId: data.operationId } : {}),
+    ...(isCliErrorCode(data.errorCode) ? { errorCode: data.errorCode } : {}),
+    ...(typeof data.errorMessage === "string" && data.errorMessage.trim() ? { errorMessage: data.errorMessage } : {}),
   };
 }
 

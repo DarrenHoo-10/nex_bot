@@ -110,6 +110,17 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(s.activityItems)
     }
 
+    func testLibraryReminderShortcutAndMinimalTogglePayload() throws {
+        let legacy = try decode(MemoryShelf.self, #"{"enabled":true,"composeEnabled":false,"revision":"r","pendingCount":0,"books":[]}"#)
+        XCTAssertNil(legacy.remindersAvailable)
+        let current = try decode(MemoryShelf.self, #"{"enabled":false,"composeEnabled":false,"revision":"r","pendingCount":0,"books":[],"remindersAvailable":true}"#)
+        XCTAssertEqual(current.remindersAvailable, true)
+        let toggle = KnowledgeReminderOptions(version: 4, enabled: true, botId: "b", hour: 10, timeZone: "Asia/Shanghai", days: 7)
+        let data = try JSONEncoder().encode(toggle)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["version", "enabled", "botId", "hour", "timeZone", "days"])
+    }
+
     func testMobileBotReportsKeepOptInAndUseOnlyNotificationFields() throws {
         let prior = Bot(row: ["id": "b", "unread_count": 0])
         let old = try decode(Bot.self, #"{"id":"b","name":"raw name","unread_count":1,"last_message":"raw reply"}"#)
@@ -134,6 +145,14 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(BotNotificationKind.report.passive)
         XCTAssertTrue(BotNotificationKind.report.silentActive)
         XCTAssertFalse(BotNotificationKind.approval.requiresReplyOptIn)
+        XCTAssertTrue(BotNotificationKind.knowledgeReminder.requiresReplyOptIn)
+        XCTAssertTrue(BotNotificationKind.knowledgeReminder.passive)
+        XCTAssertFalse(BotNotificationKind.knowledgeReminder.silentActive)
+        XCTAssertFalse(old.lastMessageIsKnowledgeReminder)
+        XCTAssertTrue(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":1}"#).lastMessageIsKnowledgeReminder)
+        XCTAssertFalse(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":0}"#).lastMessageIsKnowledgeReminder)
+        XCTAssertTrue(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":true}"#).lastMessageIsKnowledgeReminder)
+        XCTAssertFalse(try decode(Bot.self, #"{"id":"b","last_message_is_knowledge_reminder":false}"#).lastMessageIsKnowledgeReminder)
         XCTAssertNil(bot.mobileReply(after: bot), "an unchanged eligible seq is not a new reply")
 
         // Normal job/routine completion report carries report title and uses silentActive delivery.
@@ -456,6 +475,354 @@ final class ProtocolTests: XCTestCase {
         let stableRaw = try decode(ClientSessionList.self, #"{"sessions":[{"session_id":"a","name":"Mac A","created_at":1000,"expires_at":4102444800000,"last_seen_at":1759999990000,"revoked_at":null},{"session_id":"b","name":"Mac B","created_at":2000,"expires_at":4102444800000,"last_seen_at":1760000000000,"revoked_at":null}],"currentSessionId":"other"}"#)
         let stable = ManagedDevice.synthesize(from: stableRaw.sessions, currentSessionID: stableRaw.currentSessionId, now: Date(timeIntervalSince1970: 1_760_000_000))
         XCTAssertEqual(stable.map(\.id), ["session:a", "session:b"])
+    }
+
+    func testMobilePushSyncStatePlanSyncCoversABAEntryLogicAndCooldown() throws {
+        var state = MobilePushSyncState<String>()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        // 1. Confirm initial target A.
+        guard case .start(let jobA1) = state.planSync("A", automatic: false, now: t0) else {
+            return XCTFail("expected initial start for A")
+        }
+        XCTAssertTrue(state.complete(jobA1, registered: true, now: t0).accepted)
+        XCTAssertEqual(state.acknowledged, "A")
+        // Idle sync for already-acknowledged A returns .alreadyAcknowledged without starting network work.
+        XCTAssertEqual(state.planSync("A", automatic: true, now: t0.addingTimeInterval(1)), .alreadyAcknowledged)
+
+        // 2. Regression A -> B (inFlight) -> A:
+        // Turning notifications OFF (B) starts upload while acknowledged is still A.
+        guard case .start(let jobB) = state.planSync("B", automatic: false, now: t0.addingTimeInterval(2)) else {
+            return XCTFail("expected start for B")
+        }
+        XCTAssertEqual(state.inFlight, "B")
+        XCTAssertEqual(state.acknowledged, "A")
+        // Quickly turning notifications back ON (A) while B is in flight MUST NOT early-return as
+        // alreadyAcknowledged; it must coalesce in-flight and update desired back to A!
+        XCTAssertEqual(state.planSync("A", automatic: false, now: t0.addingTimeInterval(3)), .coalescedInFlight)
+        XCTAssertEqual(state.desired, "A")
+        // An automatic sync arriving while B is in flight also keeps desired == A.
+        XCTAssertEqual(state.planSync("A", automatic: true, now: t0.addingTimeInterval(3.5)), .coalescedInFlight)
+        XCTAssertEqual(state.desired, "A")
+        // When B lands on the server, complete() MUST immediately schedule a follow-up upload for A!
+        let doneB = state.complete(jobB, registered: true, now: t0.addingTimeInterval(4))
+        XCTAssertTrue(doneB.accepted)
+        let jobA2 = try XCTUnwrap(doneB.next)
+        XCTAssertEqual(jobA2.target, "A")
+        XCTAssertEqual(state.inFlight, "A")
+        let doneA2 = state.complete(jobA2, registered: true, now: t0.addingTimeInterval(5))
+        XCTAssertTrue(doneA2.accepted)
+        XCTAssertNil(doneA2.next)
+        XCTAssertEqual(state.acknowledged, "A")
+        XCTAssertEqual(state.planSync("A", automatic: false, now: t0.addingTimeInterval(6)), .alreadyAcknowledged)
+
+        // 3. A -> B (inFlight, fails) -> A also converges to A immediately.
+        guard case .start(let jobB2) = state.planSync("B", automatic: false, now: t0.addingTimeInterval(7)) else {
+            return XCTFail("expected start for B2")
+        }
+        XCTAssertEqual(state.planSync("A", automatic: false, now: t0.addingTimeInterval(8)), .coalescedInFlight)
+        let failedB2 = state.complete(jobB2, registered: nil, now: t0.addingTimeInterval(9))
+        XCTAssertTrue(failedB2.accepted)
+        let jobA3 = try XCTUnwrap(failedB2.next)
+        XCTAssertEqual(jobA3.target, "A")
+        XCTAssertTrue(state.complete(jobA3, registered: true, now: t0.addingTimeInterval(10)).accepted)
+        XCTAssertEqual(state.acknowledged, "A")
+
+        // 4. Failure triggers automatic cooldown without busy-looping; manual sync or cooldown expiry retries.
+        guard case .start(let jobC1) = state.planSync("C", automatic: false, now: t0.addingTimeInterval(11)) else {
+            return XCTFail("expected start for C")
+        }
+        let failedC = state.complete(jobC1, registered: nil, now: t0.addingTimeInterval(12))
+        XCTAssertTrue(failedC.accepted)
+        XCTAssertNil(failedC.next)
+        XCTAssertEqual(state.planSync("C", automatic: true, now: t0.addingTimeInterval(17), failureCooldown: 10), .deferredByCooldown)
+        guard case .start(let jobC2) = state.planSync("C", automatic: true, now: t0.addingTimeInterval(22), failureCooldown: 10) else {
+            return XCTFail("expected start after cooldown")
+        }
+        XCTAssertTrue(state.complete(jobC2, registered: true, now: t0.addingTimeInterval(23)).accepted)
+
+        // 5. Healthy ack is NOT invalidated before maxAge, IS invalidated once stale.
+        XCTAssertFalse(state.invalidateAcknowledgedIfStale(now: t0.addingTimeInterval(50), maxAge: 60))
+        XCTAssertEqual(state.acknowledged, "C")
+        XCTAssertTrue(state.invalidateAcknowledgedIfStale(now: t0.addingTimeInterval(83), maxAge: 60))
+        XCTAssertNil(state.acknowledged)
+
+        // 6. Server mismatch invalidates acknowledged with cooldown so a broken server cannot loop.
+        let job3 = try XCTUnwrap(state.enqueue("C"))
+        XCTAssertTrue(state.complete(job3, registered: true, now: t0.addingTimeInterval(84)).accepted)
+        XCTAssertTrue(state.invalidateAcknowledgedForServerMismatch(now: t0.addingTimeInterval(85), cooldown: 15))
+        XCTAssertNil(state.acknowledged)
+        let job4 = try XCTUnwrap(state.enqueue("C"))
+        XCTAssertTrue(state.complete(job4, registered: true, now: t0.addingTimeInterval(86)).accepted)
+        XCTAssertFalse(state.invalidateAcknowledgedForServerMismatch(now: t0.addingTimeInterval(90), cooldown: 15))
+        XCTAssertTrue(state.invalidateAcknowledgedForServerMismatch(now: t0.addingTimeInterval(100), cooldown: 15))
+    }
+
+    func testMobilePushActiveServerRegistrationPreventsDoubleFallbackOnTransientUploadFailure() {
+        // Server already holds a valid alert registration; syncing liveToken transiently fails
+        // (registrationConfirmed becomes false) -> must still suppress local fallback to avoid double delivery.
+        XCTAssertTrue(MobilePushReadiness.hasActiveServerRegistration(
+            enabled: true, authorized: true, serverRejectedDisabled: false, deviceTokenFailed: false,
+            registrationConfirmed: false, serverRegistered: true, lastConfirmedAlertsEnabled: true
+        ))
+        // Fresh app launch where Core /api/state already reports apnsRegistered=true before local confirmation.
+        XCTAssertTrue(MobilePushReadiness.hasActiveServerRegistration(
+            enabled: true, authorized: true, serverRejectedDisabled: false, deviceTokenFailed: false,
+            registrationConfirmed: false, serverRegistered: true, lastConfirmedAlertsEnabled: nil
+        ))
+        // First-ever registration failed (serverRegistered is false or nil) -> allow local fallback.
+        XCTAssertFalse(MobilePushReadiness.hasActiveServerRegistration(
+            enabled: true, authorized: true, serverRejectedDisabled: false, deviceTokenFailed: false,
+            registrationConfirmed: false, serverRegistered: false, lastConfirmedAlertsEnabled: nil
+        ))
+        XCTAssertFalse(MobilePushReadiness.hasActiveServerRegistration(
+            enabled: true, authorized: true, serverRejectedDisabled: false, deviceTokenFailed: false,
+            registrationConfirmed: false, serverRegistered: nil, lastConfirmedAlertsEnabled: nil
+        ))
+        // Previous confirmed registration had alerts disabled on Core; turning alerts ON failed -> local fallback allowed.
+        XCTAssertFalse(MobilePushReadiness.hasActiveServerRegistration(
+            enabled: true, authorized: true, serverRejectedDisabled: false, deviceTokenFailed: false,
+            registrationConfirmed: false, serverRegistered: true, lastConfirmedAlertsEnabled: false
+        ))
+        // Server disabled APNs or device token failed -> local fallback allowed.
+        XCTAssertFalse(MobilePushReadiness.hasActiveServerRegistration(
+            enabled: true, authorized: true, serverRejectedDisabled: true, deviceTokenFailed: false,
+            registrationConfirmed: false, serverRegistered: true, lastConfirmedAlertsEnabled: true
+        ))
+        XCTAssertFalse(MobilePushReadiness.hasActiveServerRegistration(
+            enabled: true, authorized: true, serverRejectedDisabled: false, deviceTokenFailed: true,
+            registrationConfirmed: false, serverRegistered: true, lastConfirmedAlertsEnabled: true
+        ))
+    }
+
+    func testMobilePushReadinessNeverReportsUnconfirmedOrUnavailableAsReady() {
+        let base = MobilePushReadiness.Input(
+            masterEnabled: true,
+            system: .init(authorization: .authorized, lockScreen: .enabled, alert: .enabled, notificationCenter: .enabled),
+            hasWorkspaceState: true,
+            isConnected: true,
+            serverApnsTopic: "cn.nexorai.nexbot.ios",
+            appBundleID: "cn.nexorai.nexbot.ios",
+            hasValidApnsEnvironment: true,
+            serverRejectedDisabled: false,
+            deviceTokenFailed: false,
+            uploadFailed: false,
+            hasDeviceToken: true,
+            isSyncing: false,
+            registrationConfirmed: true,
+            serverRegistered: true,
+            serverDeliveryIssue: false
+        )
+        XCTAssertEqual(MobilePushReadiness.resolve(base), .ready)
+        XCTAssertNil(MobilePushReadiness.resolve(base).statusText)
+
+        var off = base; off.masterEnabled = false
+        XCTAssertEqual(MobilePushReadiness.resolve(off), .disabled)
+
+        var denied = base; denied.system.authorization = .denied
+        XCTAssertEqual(MobilePushReadiness.resolve(denied), .permissionDenied)
+        XCTAssertEqual(MobilePushReadiness.resolve(denied).action, .openSettings)
+
+        var notDetermined = base; notDetermined.system.authorization = .notDetermined
+        XCTAssertEqual(MobilePushReadiness.resolve(notDetermined), .permissionNotDetermined)
+        XCTAssertEqual(MobilePushReadiness.resolve(notDetermined).action, .requestPermission)
+
+        var noServer = base; noServer.serverApnsTopic = nil
+        XCTAssertEqual(MobilePushReadiness.resolve(noServer), .serverUnconfigured)
+        XCTAssertTrue(MobilePushReadiness.resolve(noServer).isWarning)
+
+        var mismatch = base; mismatch.serverApnsTopic = "other.bundle"
+        XCTAssertEqual(MobilePushReadiness.resolve(mismatch), .bundleMismatch)
+
+        var noEnv = base; noEnv.hasValidApnsEnvironment = false
+        XCTAssertEqual(MobilePushReadiness.resolve(noEnv), .environmentMissing)
+
+        var tokenFailed = base; tokenFailed.deviceTokenFailed = true
+        XCTAssertEqual(MobilePushReadiness.resolve(tokenFailed), .deviceTokenFailed)
+        XCTAssertEqual(MobilePushReadiness.resolve(tokenFailed).action, .retry)
+
+        var uploadFailed = base; uploadFailed.uploadFailed = true
+        XCTAssertEqual(MobilePushReadiness.resolve(uploadFailed), .uploadFailed)
+        XCTAssertEqual(MobilePushReadiness.resolve(uploadFailed).action, .retry)
+
+        var unconfirmed = base; unconfirmed.registrationConfirmed = false
+        XCTAssertEqual(MobilePushReadiness.resolve(unconfirmed), .confirming)
+        XCTAssertNotNil(MobilePushReadiness.resolve(unconfirmed).statusText)
+
+        var serverMissing = base; serverMissing.serverRegistered = false
+        XCTAssertEqual(MobilePushReadiness.resolve(serverMissing), .confirming)
+
+        var ncOffOnly = base; ncOffOnly.system.notificationCenter = .disabled
+        XCTAssertEqual(MobilePushReadiness.resolve(ncOffOnly), .notificationCenterDisabled)
+        XCTAssertTrue(MobilePushReadiness.resolve(ncOffOnly).isWarning)
+        XCTAssertEqual(MobilePushReadiness.resolve(ncOffOnly).action, .openSettings)
+        XCTAssertEqual(MobilePushReadiness.resolve(ncOffOnly).statusText?.contains("通知中心"), true)
+
+        var lockAndNcOffBannerOn = base
+        lockAndNcOffBannerOn.system = .init(authorization: .authorized, lockScreen: .disabled, alert: .enabled, notificationCenter: .disabled)
+        XCTAssertEqual(MobilePushReadiness.resolve(lockAndNcOffBannerOn), .lockScreenAndNotificationCenterDisabled)
+        XCTAssertTrue(MobilePushReadiness.resolve(lockAndNcOffBannerOn).isWarning)
+        XCTAssertEqual(MobilePushReadiness.resolve(lockAndNcOffBannerOn).action, .openSettings)
+        XCTAssertEqual(MobilePushReadiness.resolve(lockAndNcOffBannerOn).statusText?.contains("锁屏"), true)
+        XCTAssertEqual(MobilePushReadiness.resolve(lockAndNcOffBannerOn).statusText?.contains("通知中心"), true)
+
+        var lockOff = base; lockOff.system.lockScreen = .disabled
+        XCTAssertEqual(MobilePushReadiness.resolve(lockOff), .lockScreenDisabled)
+        XCTAssertEqual(MobilePushReadiness.resolve(lockOff).action, .openSettings)
+
+        var allDisplaysOff = base
+        allDisplaysOff.system = .init(authorization: .authorized, lockScreen: .disabled, alert: .disabled, notificationCenter: .disabled)
+        XCTAssertEqual(MobilePushReadiness.resolve(allDisplaysOff), .alertsDisabled)
+        XCTAssertEqual(MobilePushReadiness.resolve(allDisplaysOff).action, .openSettings)
+
+        var deliveryIssue = base; deliveryIssue.serverDeliveryIssue = true
+        XCTAssertEqual(MobilePushReadiness.resolve(deliveryIssue), .deliveryIssue)
+        XCTAssertEqual(MobilePushReadiness.resolve(deliveryIssue).action, .retry)
+
+        var disconnected = base; disconnected.isConnected = false
+        XCTAssertEqual(MobilePushReadiness.resolve(disconnected), .disconnected)
+    }
+
+    func testMobileForegroundNotificationPolicyRespectsIsolationVisibilitySilenceAndMute() {
+        let allOn = MobileNotificationPreference(enabled: true, cliEnabled: true, replyScope: .all, mutedBotIDs: ["muted-bot"])
+        let masterOff = MobileNotificationPreference(enabled: false, cliEnabled: true, replyScope: .all)
+
+        // Account / session isolation fails closed.
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-b",
+                cliSessionKey: "d:claude:s1", botID: nil, botKind: nil, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
+            ),
+            .suppress
+        )
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: nil, payloadSessionID: "sess-a",
+                cliSessionKey: "d:claude:s1", botID: nil, botKind: nil, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
+            ),
+            .suppress
+        )
+
+        // Foreground on Agent list / Bot tab / another CLI session shows silent active completion (.banner + .list, no sound).
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: "d:claude:s1", botID: nil, botKind: nil,
+                interruptionLevel: .active, hasSound: false,
+                isViewingCliSession: { $0 == "d:claude:other" }, activeBotID: "bot-1", preference: allOn
+            ),
+            .present(banner: true, list: true, sound: false)
+        )
+        // Timely Agent error / approval with sound surfaces with banner + list + sound.
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: "d:claude:s1", botID: nil, botKind: nil,
+                interruptionLevel: .active, hasSound: true,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
+            ),
+            .present(banner: true, list: true, sound: true)
+        )
+        // Throttled urgent alert downgraded to .passive stays quietly in Notification Center (.list only, no banner).
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: "d:claude:s1", botID: nil, botKind: nil,
+                interruptionLevel: .passive, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
+            ),
+            .present(banner: false, list: true, sound: false)
+        )
+        // Viewing the exact same CLI session suppresses the notification.
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: "d:claude:s1", botID: nil, botKind: nil,
+                interruptionLevel: .active, hasSound: true,
+                isViewingCliSession: { $0 == "d:claude:s1" }, activeBotID: nil, preference: allOn
+            ),
+            .suppress
+        )
+        // Ordinary .passive Bot reply suppressed when actively viewing that Bot;
+        // on Bot list (activeBotID == nil) or another tab it enters .list quietly WITHOUT forcing a banner.
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: nil, botID: "bot-1", botKind: "reply",
+                interruptionLevel: .passive, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: "bot-1", preference: allOn
+            ),
+            .suppress
+        )
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: nil, botID: "bot-1", botKind: "reply",
+                interruptionLevel: .passive, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
+            ),
+            .present(banner: false, list: true, sound: false)
+        )
+        // Bot task completion report (.active, no sound) shows silent banner + list when not viewing that Bot.
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: nil, botID: "bot-1", botKind: "report",
+                interruptionLevel: .active, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
+            ),
+            .present(banner: true, list: true, sound: false)
+        )
+        // Muted Bot reply suppressed, while approval still surfaces with banner + list + sound.
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: nil, botID: "muted-bot", botKind: "reply",
+                interruptionLevel: .passive, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: allOn
+            ),
+            .suppress
+        )
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: nil, botID: "muted-bot", botKind: "approval",
+                interruptionLevel: .active, hasSound: true,
+                isViewingCliSession: { _ in false }, activeBotID: "muted-bot", preference: allOn
+            ),
+            .present(banner: true, list: true, sound: true)
+        )
+        // Master switch OFF silences CLI completions and Bot approvals alike.
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: "d:claude:s1", botID: nil, botKind: nil, hasSound: false,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: masterOff
+            ),
+            .suppress
+        )
+        XCTAssertEqual(
+            MobileForegroundNotificationPolicy.decide(
+                activeSessionID: "sess-a", payloadSessionID: "sess-a",
+                cliSessionKey: nil, botID: "bot-1", botKind: "approval", hasSound: true,
+                isViewingCliSession: { _ in false }, activeBotID: nil, preference: masterOff
+            ),
+            .suppress
+        )
+    }
+
+    func testWorkspaceStateDecodesOptionalApnsStatusFlags() throws {
+        let withStatus = try decode(WorkspaceState.self, #"{"sync":{"coreId":"c1","bootId":"b1","revision":1},"apnsTopic":"cn.nexorai.nexbot.ios","apnsRegistered":true,"apnsDeliveryIssue":true}"#)
+        XCTAssertEqual(withStatus.apnsTopic, "cn.nexorai.nexbot.ios")
+        XCTAssertEqual(withStatus.apnsRegistered, true)
+        XCTAssertEqual(withStatus.apnsDeliveryIssue, true)
+
+        let legacy = try decode(WorkspaceState.self, #"{"sync":{"coreId":"c1","bootId":"b1","revision":1},"apnsTopic":"cn.nexorai.nexbot.ios"}"#)
+        XCTAssertEqual(legacy.apnsTopic, "cn.nexorai.nexbot.ios")
+        XCTAssertNil(legacy.apnsRegistered)
+        XCTAssertNil(legacy.apnsDeliveryIssue)
     }
 }
 

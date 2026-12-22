@@ -61,6 +61,7 @@ import { MessageActions } from "./message-actions.ts";
 import { AgentModule, isScreenImage } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
+import { KnowledgeReminders } from "./knowledge-reminders.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
 import { NexAgentMemory, projectOf } from "./nexagent-memory.ts";
 import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
@@ -92,6 +93,8 @@ import { notificationText } from "./notification-preview.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
+import { ExternalBotModule } from "./external-bots.ts";
+import { isExternalBotPlatform } from "../../shared/external-bots.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import { GroupChats } from "./groups.ts";
 import type { GroupJudge } from "./group-routing.ts";
@@ -109,7 +112,7 @@ export interface AppOptions {
   dictationGlobalLimit?: DictationConcurrencyLimit;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; hostComputer?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -289,6 +292,8 @@ export async function createPersonalApp(options: AppOptions) {
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
   runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const bookshelf = new MemoryBookshelf(runtime.memory);
+  const reminders = new KnowledgeReminders(store, bookshelf, agents);
+  if (push) push.allowReminder = (botId, source) => reminders.canNotify(botId, source);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
   // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
   // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
@@ -387,6 +392,16 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.cli = cliHub;
   const cliInputGuard = new CliInputGuard(inputGuard);
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
+  const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
+  externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
+  agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
+  lifecycle.onExternalDeleted = deviceId => externalBots.forgetDevice(deviceId);
+  gateway.wakeInfo = deviceId => externalBots.deviceWakeInfo(deviceId);
+  gateway.onWakeDevice = (deviceId, waitOnlineMs) => externalBots.wakeDevice(deviceId, { waitOnlineMs });
+  cliHub.wakeableDevicesProvider = () => externalBots.wakeableDevices();
+  cliHub.onWakeDevice = gateway.onWakeDevice;
+  groups.isExternalBot = botId => store.isExternalBot(botId);
+  groups.onExternalDelivery = (botId, groupId, preview) => externalBots.notifyGroupActivity(botId, groupId, preview);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
   // The work Agents hand to Agent sessions (bot-links.ts).
@@ -401,7 +416,11 @@ export async function createPersonalApp(options: AppOptions) {
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
   cliSupervisor.onActionChange = notifyAttention;
-  gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
+  gateway.onDeviceRevoked = (deviceId) => {
+    externalBots.forgetDevice(deviceId);
+    store.run("UPDATE external_bots SET linked_device_id=NULL WHERE linked_device_id=?", deviceId);
+    botLinks.retireDevice(deviceId);
+  };
   agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
   const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
   const cliImages = new CliImages(store, options.key);
@@ -472,7 +491,7 @@ export async function createPersonalApp(options: AppOptions) {
           continue;
         }
         try {
-          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id));
+          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id), null);
           if (delivered) vault.markWakeupDelivered(requestId);
           else vault.markWakeupDead(requestId);
         } catch {
@@ -647,6 +666,10 @@ export async function createPersonalApp(options: AppOptions) {
   const linuxCommand = () => { const pairing = gateway.createPairingCode(); return { command: linuxInstallCommand(options.publicOrigin ?? origin, pairing.code), expiresAt: pairing.expiresAt }; };
   runtime.linuxCommand = linuxCommand;
   const node = new DeviceNode(store, changed, options.hostDevice !== false);
+  if (options.hostComputer === false) {
+    node.computer.available = () => false;
+    if (node.config?.computer) node.config.computer = false;
+  }
   function json(response: ServerResponse, status: number, value: unknown) {
     if (status >= 400 && value && typeof value === "object" && "error" in value) {
       const control = "code" in value && value.code === "busy" && typeof value.error === "string" && isSwitchSignal(value.error);
@@ -672,6 +695,12 @@ export async function createPersonalApp(options: AppOptions) {
       ...base.tasks.filter(task => task.ended_at == null),
       ...base.tasks.filter(task => task.ended_at != null && task.bot_id === botId && task.origin === "owner").slice(0, 12),
     ] : []) : base.tasks;
+    const apnsRow = options.apns && session.client_name && session.user_id === store.owner
+      ? store.get(
+        "SELECT last_error, retry_after FROM apns_devices WHERE session_id=? AND workspace_id=? AND owner_user_id=? AND bundle_id=? LIMIT 1",
+        String(session.id), store.workspace, store.owner, options.apns.topic,
+      )
+      : undefined;
     return {
       ...base,
       tasks: tasks.map(publicTask),
@@ -693,7 +722,7 @@ export async function createPersonalApp(options: AppOptions) {
       // builds as they were. Newer clients ignore it.
       memoryEngine: { provider: "native", status: "not_installed", revision: "native" },
       bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1, notification_report: bot.notification_report === 1,
-        ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+        ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), ...externalBots.botMetadata(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -718,7 +747,11 @@ export async function createPersonalApp(options: AppOptions) {
       onlineDevices: [...gateway.sockets.keys()],
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
-      ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
+      ...(options.apns && session.client_name && session.user_id === store.owner ? {
+        apnsTopic: options.apns.topic,
+        apnsRegistered: Boolean(apnsRow),
+        ...(apnsRow && (apnsRow.last_error != null || Number(apnsRow.retry_after ?? 0) > Date.now()) ? { apnsDeliveryIssue: true } : {}),
+      } : {}),
       ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), userProfile: store.userProfile(), activityItems: botActivityItems(store, vault) } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: options.isAdmin === false ? "" : store.dir,
@@ -1019,6 +1052,58 @@ export async function createPersonalApp(options: AppOptions) {
       response.end(request.method === "HEAD" ? undefined : script);
       return;
     }
+    const connectGuide = /^\/connect\/([a-z0-9-]+)\.md$/.exec(url.pathname);
+    if (connectGuide && (request.method === "GET" || request.method === "HEAD")) {
+      const platform = connectGuide[1];
+      if (!isExternalBotPlatform(platform)) { json(response, 404, { error: "Not found" }); return; }
+      const doc = externalBots.guideMarkdown(platform, options.publicOrigin ?? requestOrigin);
+      response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" });
+      response.end(request.method === "HEAD" ? undefined : doc);
+      return;
+    }
+    if (url.pathname === "/api/devices/hold-status" && request.method === "GET") {
+      const devToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
+      const deviceId = gateway.authenticateDeviceToken(devToken);
+      if (!deviceId) { json(response, 401, { error: "Unauthorized" }); return; }
+      const leaseId = url.searchParams.get("lease") ?? undefined;
+      json(response, 200, externalBots.holdStatusForDevice(deviceId, leaseId, Number(url.searchParams.get("startedAt")), Number(url.searchParams.get("seq"))));
+      return;
+    }
+    if (url.pathname.startsWith("/api/ext/v1/")) {
+      response.setHeader("Cache-Control", "no-store");
+      if (url.pathname === "/api/ext/v1/pair" && request.method === "POST") {
+        throttleLogin(remoteAddress);
+        const data = await body(request);
+        json(response, 200, externalBots.pair(data, options.publicOrigin ?? requestOrigin));
+        return;
+      }
+      const extToken = /^Bearer (nbext_[A-Za-z0-9_-]+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
+      if (!extToken || !externalBots.ownsToken(extToken)) throw new IdentityError(401, "无效的外部 Bot 令牌");
+      const input = mutating && url.pathname !== "/api/ext/v1/wake/signing-secret" ? await body(request) : {};
+      const ext = externalBots.authenticateToken(extToken);
+      if (url.pathname === "/api/ext/v1/me" && request.method === "GET") { json(response, 200, externalBots.me(ext)); return; }
+      if (url.pathname === "/api/ext/v1/me" && request.method === "PATCH") { json(response, 200, externalBots.updateMe(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/wake/signing-secret" && request.method === "POST") { json(response, 200, externalBots.rotateSigningSecret(ext)); return; }
+      if (url.pathname === "/api/ext/v1/wake" && request.method === "PUT") { json(response, 200, await externalBots.setWake(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/device/link" && request.method === "POST") { json(response, 200, externalBots.linkDevice(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/checkin" && request.method === "PUT") { json(response, 200, externalBots.setCheckin(ext, input)); return; }
+      if (url.pathname === "/api/ext/v1/inbox" && request.method === "GET") { json(response, 200, externalBots.inbox(ext)); return; }
+      const chatMatch = /^\/api\/ext\/v1\/chats\/([^/]+)\/messages$/.exec(url.pathname);
+      if (chatMatch) {
+        const chatId = decodeURIComponent(chatMatch[1]!);
+        if (request.method === "GET") {
+          const limit = Number(url.searchParams.get("limit") ?? 30);
+          json(response, 200, externalBots.readMessages(ext, chatId, Number.isFinite(limit) ? limit : 30));
+          return;
+        }
+        if (request.method === "POST") {
+          json(response, 200, externalBots.sendMessage(ext, chatId, input));
+          return;
+        }
+      }
+      json(response, 404, { error: "Not found" });
+      return;
+    }
     if (url.pathname === "/api/devices/claim" && request.method === "POST") {
       // A Linux node exchanges the one-time code from the 设备 page for its own device credential.
       if (request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
@@ -1028,6 +1113,14 @@ export async function createPersonalApp(options: AppOptions) {
       const pair = gateway.claimPairingCode(data.code, name, normalizeMachineId(data.machineId));
       if (!pair) { json(response, 404, { error: "配对码无效或已过期，请在 NexBot「设备」里重新生成" }); return; }
       json(response, 200, { ...pair, coreId: clients.coreId() }); return;
+    }
+    const downloadRedirect = /^\/api\/client\/installer\/(windows|mac)\/latest$/.exec(url.pathname);
+    if (downloadRedirect && (request.method === "GET" || request.method === "HEAD")) {
+      const location = await updates.downloadRedirect(downloadRedirect[1]);
+      if (!location) { json(response, 404, { error: "安装包不存在" }); return; }
+      response.writeHead(302, { Location: location, "Cache-Control": "no-store" });
+      response.end();
+      return;
     }
     const installer = /^\/api\/client\/installer\/(android|ios|linux-x64|linux-arm64)\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
     if (installer && request.method === "GET") {
@@ -1251,6 +1344,11 @@ export async function createPersonalApp(options: AppOptions) {
         else push.register(String(session.id), data);
         json(response, 200, { enabled: true }); return;
       }
+      if (url.pathname === "/api/external-bots/pair/status" && request.method === "GET") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权查看外部 Bot 状态" }); return; }
+        json(response, 200, externalBots.pairingStatus(url.searchParams.get("code") ?? ""));
+        return;
+      }
       if (url.pathname === "/api/clients" && request.method === "GET") {
         const list = clients.list();
         const sessions = list.map(({ client_instance_hash: _instanceHash, ...rest }) => rest);
@@ -1276,6 +1374,14 @@ export async function createPersonalApp(options: AppOptions) {
         const data = request.method === "POST" ? await body(request) : {};
         if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
         const path = url.pathname.slice("/api/memory/library/".length);
+        if (path === "reminders") {
+          if (request.method === "GET") { json(response, 200, reminders.view()); return; }
+          if (request.method !== "POST") throw new IdentityError(405, "请求方法无效");
+          const view = reminders.update(data);
+          changed();
+          json(response, 200, view);
+          return;
+        }
         const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
         if (written !== undefined) { changed(); json(response, 200, written); return; }
         json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
@@ -2006,6 +2112,40 @@ export async function createPersonalApp(options: AppOptions) {
         protectRunningConnection(store.defaultConnection(), data);
         store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return;
       }
+      if (url.pathname === "/api/external-bots/pair/start") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有接入外部 Bot 的权限" }); return; }
+        json(response, 200, externalBots.startPairing(data, options.publicOrigin ?? requestOrigin));
+        return;
+      }
+      if (url.pathname === "/api/external-bots/wake") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权唤醒设备" }); return; }
+        const deviceId = optionalText(data.deviceId, 100);
+        const botId = optionalText(data.botId, 100);
+        if (deviceId) {
+          const waitOnlineMs = typeof data.waitOnlineMs === "number" && Number.isFinite(data.waitOnlineMs) ? Math.min(30_000, Math.max(0, data.waitOnlineMs)) : 0;
+          json(response, 200, await externalBots.wakeDevice(deviceId, { waitOnlineMs, force: true }));
+          return;
+        }
+        if (botId) {
+          json(response, 200, await externalBots.sendWebhook(botId, { mode: "chat", chatId: "dm", botId }));
+          return;
+        }
+        throw new Error("请指定 deviceId 或 botId");
+      }
+      if (url.pathname === "/api/external-bots/sleep") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权休眠设备" }); return; }
+        json(response, 200, externalBots.requestDeviceSleep(text(data.deviceId, 100)));
+        return;
+      }
+      if (url.pathname === "/api/external-bots/remove") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权删除外部 Bot" }); return; }
+        const botId = text(data.botId, 100);
+        if (!store.isExternalBot(botId)) throw new IdentityError(404, "外部 Bot 不存在");
+        const { previewId } = lifecycle.preview({ botId, action: "delete" });
+        lifecycle.execute({ requestId: id(), previewId });
+        json(response, 200, { ok: true });
+        return;
+      }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
       if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
@@ -2168,7 +2308,7 @@ export async function createPersonalApp(options: AppOptions) {
         const managed = gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads());
         let removed = 0;
         for (const item of managed) {
-          if (item.online || item.isCurrent || item.isHost) continue;
+          if (item.online || item.isCurrent || item.isHost || item.wakeable) continue;
           if (item.deviceId) {
             try { gateway.revoke(item.deviceId); } catch { /* ignore */ }
           }
@@ -2224,7 +2364,7 @@ export async function createPersonalApp(options: AppOptions) {
     const pair = hostPair && store.get("SELECT id FROM devices WHERE id=? AND status='bound'", hostPair.deviceId) ? hostPair : gateway.pair(os.hostname());
     gateway.hostDeviceId = pair.deviceId;
     store.run("INSERT INTO secrets VALUES('host-node-pair',?) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext", store.encrypt(JSON.stringify(pair)));
-    node.configure({ origin, token: pair.token, root: node.config?.root || os.homedir(), exec: true, computer: node.computer.available() });
+    node.configure({ origin, token: pair.token, root: node.config?.root || os.homedir(), exec: true, computer: options.hostComputer === false ? false : node.computer.available() });
   }
   runtime.memory.personal.start();
   jobs.recover();
@@ -2247,6 +2387,20 @@ export async function createPersonalApp(options: AppOptions) {
   void drainVaultWakeups();
   botLinks.recover();
   runtime.scheduleStartupMaintenance();
+  let reminderJob: Promise<void> | undefined;
+  const checkReminders = () => {
+    if (closing || reminderJob) return;
+    reminderJob = reminders.tick(async () => {
+      const allowed = await (runtime.memory.personal.authorize?.() ?? true);
+      return allowed && !closing;
+    }).then(sent => {
+      if (sent && !closing) changed();
+    }).catch(() => { console.warn("Knowledge reminder check will retry"); })
+      .finally(() => { reminderJob = undefined; });
+  };
+  const reminderTimer = setInterval(checkReminders, 5 * 60_000);
+  reminderTimer.unref();
+  checkReminders();
   routines.start();
   monitors.start();
   let archiveJob: Promise<unknown> | undefined;
@@ -2266,9 +2420,10 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, push, runtime, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    closing = true; externalBots.close(); clearInterval(reminderTimer); autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    await reminderJob;
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

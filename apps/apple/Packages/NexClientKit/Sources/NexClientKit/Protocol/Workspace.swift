@@ -12,10 +12,10 @@ extension RowBacked {
 }
 
 public enum BotNotificationKind: String, Sendable {
-    case approval, reply, report, urgentReply
+    case approval, reply, report, urgentReply, knowledgeReminder
 
     public var requiresReplyOptIn: Bool { self != .approval }
-    public var passive: Bool { self == .reply }
+    public var passive: Bool { self == .reply || self == .knowledgeReminder }
     public var silentActive: Bool { self == .report }
 }
 
@@ -24,6 +24,20 @@ public struct Bot: RowBacked {
     public let row: Row
     public init(row: Row) { self.row = row }
     public var name: String { row.string("name") ?? id }
+    public var externalPlatform: String? { row.string("external_platform") }
+    public var isExternalBot: Bool { externalPlatform != nil }
+    public var externalLinkedDeviceID: String? {
+        row.string("external_linked_device_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    public var externalWakeStatus: String? { row.string("external_wake_status") }
+    public var externalWakeError: String? {
+        row.string("external_wake_error").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+    public var externalWakeNotice: String? {
+        guard isExternalBot, externalWakeStatus == "failed" else { return nil }
+        if let error = externalWakeError { return "唤醒失败：\(error)" }
+        return "唤醒已失效，请重新绑定"
+    }
     /// Unlike `name`, this is safe to put on the lock screen. Older Cores omit it.
     var notificationTitle: String {
         guard case .string(let value) = row["notification_title"] else { return "助手" }
@@ -68,6 +82,10 @@ public struct Bot: RowBacked {
     public var lastMessage: String? {
         guard let text = row.string("last_message") else { return nil }
         return FailureText.preview(text, kind: row.string("last_message_kind"))
+    }
+    /// True when `last_message` is a proactive knowledge reminder digest (1/0 or Bool; false on older Cores).
+    public var lastMessageIsKnowledgeReminder: Bool {
+        row.int("last_message_is_knowledge_reminder") == 1 || row.bool("last_message_is_knowledge_reminder") == true
     }
     public var lastMessageAt: Date? { dateFromMilliseconds(row.double("last_message_at")) }
     /// Optimistic-concurrency version of the name and instructions (`bots/update`, `bots/archive`).
@@ -298,6 +316,10 @@ public struct WorkspaceState: Codable, Sendable {
     public var activityItems: [LiveActivityItem]?
     /// Present only when this Core can send iOS alerts.
     public var apnsTopic: String?
+    /// Whether this login session currently has an active APNs device row on Core. Nil on older Cores.
+    public var apnsRegistered: Bool?
+    /// Whether Core recently recorded an APNs delivery error or backoff for this login session. Nil when healthy or on older Cores.
+    public var apnsDeliveryIssue: Bool?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
     public var userAvatar: UserAvatarPreference?
@@ -365,6 +387,8 @@ public struct WorkspaceState: Codable, Sendable {
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
         activityItems = try? c.decodeIfPresent([LiveActivityItem].self, forKey: .init("activityItems"))
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
+        apnsRegistered = c.lenient(.init("apnsRegistered"))?.boolValue
+        apnsDeliveryIssue = c.lenient(.init("apnsDeliveryIssue"))?.boolValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
         userProfile = try? c.decodeIfPresent(UserProfile.self, forKey: .init("userProfile"))
@@ -741,6 +765,12 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
     public var activeSessions: Int
     public var engines: [String]
     public var telemetry: DeviceTelemetry?
+    public var wakeable: Bool
+    public var wakeState: String?
+    public var wakeError: String?
+    public var externalBotId: String?
+    public var externalBotPlatform: String?
+    public var externalBotName: String?
 
     public init(
         id: String,
@@ -757,7 +787,13 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         lastSeenAt: Double? = nil,
         activeSessions: Int = 0,
         engines: [String] = [],
-        telemetry: DeviceTelemetry? = nil
+        telemetry: DeviceTelemetry? = nil,
+        wakeable: Bool = false,
+        wakeState: String? = nil,
+        wakeError: String? = nil,
+        externalBotId: String? = nil,
+        externalBotPlatform: String? = nil,
+        externalBotName: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -774,11 +810,18 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         self.activeSessions = activeSessions
         self.engines = engines
         self.telemetry = telemetry
+        self.wakeable = wakeable
+        self.wakeState = wakeState
+        self.wakeError = wakeError
+        self.externalBotId = externalBotId
+        self.externalBotPlatform = externalBotPlatform
+        self.externalBotName = externalBotName
     }
 
     enum CodingKeys: String, CodingKey {
         case id, kind, deviceId, sessionId, name, platform, osLabel, hostname
         case online, isCurrent, isHost, lastSeenAt, activeSessions, engines, telemetry
+        case wakeable, wakeState, wakeError, externalBotId, externalBotPlatform, externalBotName
     }
 
     public init(from decoder: Decoder) throws {
@@ -798,6 +841,12 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         activeSessions = (try? c.decodeIfPresent(Int.self, forKey: .activeSessions)) ?? 0
         engines = (try? c.decodeIfPresent([String].self, forKey: .engines)) ?? []
         telemetry = try? c.decodeIfPresent(DeviceTelemetry.self, forKey: .telemetry)
+        wakeable = (try? c.decodeIfPresent(Bool.self, forKey: .wakeable)) ?? false
+        wakeState = try? c.decodeIfPresent(String.self, forKey: .wakeState)
+        wakeError = try? c.decodeIfPresent(String.self, forKey: .wakeError)
+        externalBotId = try? c.decodeIfPresent(String.self, forKey: .externalBotId)
+        externalBotPlatform = try? c.decodeIfPresent(String.self, forKey: .externalBotPlatform)
+        externalBotName = try? c.decodeIfPresent(String.self, forKey: .externalBotName)
     }
 
     public var isComputer: Bool { kind == "computer" }

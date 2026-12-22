@@ -70,6 +70,7 @@ export interface MemoryShelf {
   enabled: boolean;
   composeEnabled: boolean;
   needsBaseline?: boolean;
+  remindersAvailable?: boolean;
   revision: string;
   pendingCount: number;
   books: LibraryBookSummary[];

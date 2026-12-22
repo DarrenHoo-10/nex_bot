@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { Check, Search } from "lucide-react";
+import { Check, Power, Search } from "lucide-react";
 import { str, type RecordRow } from "../api";
 import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 import { useAnchoredPopover } from "./anchored-popover";
@@ -13,10 +13,19 @@ const panelClearance = 28; // Viewport margin, anchor gap and panel border/paddi
 const phoneMenuSize = { maxHeight: 292, followVisualViewport: true } as const;
 const wrap = (index: number, count: number) => (index % count + count) % count;
 
+interface SwitcherHeaderAction {
+  label: string;
+  status: string;
+  busy?: boolean;
+  online?: boolean;
+  onClick(): void;
+}
+
 interface SwitcherProps {
   assistants: RecordRow[];
   activeId: string;
   onSelect(id: string): void;
+  headerAction?: SwitcherHeaderAction;
   children: ReactNode;
   phone?: boolean;
 }
@@ -25,7 +34,7 @@ export function AssistantSwitcher(props: SwitcherProps) {
   return props.phone ? <PhoneSwitcher {...props}/> : <DesktopSwitcher {...props}/>;
 }
 
-function PhoneSwitcher({ assistants, activeId, onSelect, children }: SwitcherProps) {
+function PhoneSwitcher({ assistants, activeId, onSelect, headerAction, children }: SwitcherProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
@@ -93,6 +102,12 @@ function PhoneSwitcher({ assistants, activeId, onSelect, children }: SwitcherPro
       }}>{children}</button>
     {open && <div ref={panel} id={id} className="assistant-switch-panel assistant-switch-phone"
       data-searchable={searchable || undefined} popover="manual" role="menu" aria-label="切换助手" onKeyDown={onKeyDown}>
+      {headerAction && <button type="button" className="assistant-switch-action" role="menuitem" disabled={headerAction.busy}
+        onClick={() => { close(); headerAction.onClick(); }}>
+        <Power size={15} aria-hidden="true"/>
+        <span className="assistant-switch-action-label">{headerAction.label}</span>
+        <small className={`assistant-switch-action-status ${headerAction.online ? "is-online" : ""}`}>{headerAction.status}</small>
+      </button>}
       {searchable && <label className="assistant-switch-search">
         <Search size={15} aria-hidden="true"/>
         <input type="search" placeholder="搜索助手" aria-label="搜索助手" value={query} onChange={event => setQuery(event.target.value)}/>
@@ -117,7 +132,7 @@ function PhoneSwitcher({ assistants, activeId, onSelect, children }: SwitcherPro
   </>;
 }
 
-function DesktopSwitcher({ assistants, activeId, onSelect, children }: SwitcherProps) {
+function DesktopSwitcher({ assistants, activeId, onSelect, headerAction, children }: SwitcherProps) {
   const [open, setOpen] = useState(false);
   const [center, setCenter] = useState(0);
   const [availableRows, setAvailableRows] = useState(1);
@@ -197,6 +212,12 @@ function DesktopSwitcher({ assistants, activeId, onSelect, children }: SwitcherP
       {children}
     </button>
     {open && <div className="assistant-switch-panel" popover="manual" ref={panel}>
+      {headerAction && <button type="button" className="assistant-switch-action" disabled={headerAction.busy}
+        onClick={() => { close(true); headerAction.onClick(); }}>
+        <Power size={15} aria-hidden="true"/>
+        <span className="assistant-switch-action-label">{headerAction.label}</span>
+        <small className={`assistant-switch-action-status ${headerAction.online ? "is-online" : ""}`}>{headerAction.status}</small>
+      </button>}
       <div id={id} ref={list} className="assistant-switch-list" data-loop={loop} role="listbox" aria-label="切换助手" tabIndex={0}
         aria-activedescendant={`${id}-${center}`} onScroll={onScroll} onKeyDown={onKeyDown}
         style={{

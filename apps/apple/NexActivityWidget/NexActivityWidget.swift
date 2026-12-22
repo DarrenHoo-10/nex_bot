@@ -99,10 +99,14 @@ private struct CurvedEyesShape: Shape {
 }
 
 private struct PlushActivityFace: View {
-    enum Mood { case idle, working, waiting, result, error, stale }
+    enum Mood: Equatable { case idle, working, waiting, result, error, stale }
 
     var size: CGFloat
     var mood: Mood = .idle
+    var islandUpdate: Status.IslandUpdate? = nil
+
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Exact Bot eye placement and tilt from `apps/apple/Shared/PlushTabIcon.swift`.
     private static let eyeX: CGFloat = 0.414
@@ -110,6 +114,24 @@ private struct PlushActivityFace: View {
     private static let eyeWidth: CGFloat = 0.466
     private static let eyeAspect: CGFloat = 134.0 / 220.0
     private static let eyeTilt: Double = -9.4
+
+    private var allowMotion: Bool { !isLuminanceReduced && !reduceMotion }
+
+    private var reaction: Status.IslandUpdate? {
+        allowMotion && mood != .stale ? islandUpdate : nil
+    }
+
+    // WidgetKit animates snapshot changes. Remove the old layer immediately to avoid double eyes.
+    private func arrival(_ effect: AnyTransition, _ animation: Animation) -> AnyTransition {
+        guard reaction != nil else { return .identity }
+        return .asymmetric(insertion: effect.animation(animation), removal: .identity)
+    }
+
+    private var hop: AnyTransition {
+        // The overshoot lifts the coat about 6% of its height before it settles.
+        arrival(.offset(y: size * 0.045).combined(with: .scale(scale: 0.98)),
+                .timingCurve(0.22, 0.3, 0.43, 4.55, duration: 0.56))
+    }
 
     private var bodyPose: (tilt: Double, saturation: Double, opacity: Double) {
         switch mood {
@@ -133,6 +155,8 @@ private struct PlushActivityFace: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: size, height: size)
+                        .id(reaction)
+                        .transition(hop)
                     eyesLayer(eyeW: eyeW, eyeH: eyeH)
                 }
                 .frame(width: size, height: size)
@@ -148,7 +172,35 @@ private struct PlushActivityFace: View {
             }
         }
         .frame(width: size, height: size)
+        .animation(allowMotion ? .spring(duration: 0.45, bounce: 0.34) : nil, value: mood)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("NexBot")
+    }
+
+    @ViewBuilder
+    private func openEyes(_ image: CGImage, width: CGFloat, height: CGFloat) -> some View {
+        let eyes = Image(decorative: image, scale: 3).resizable().scaledToFit().frame(width: width)
+        if let reaction {
+            // Match the launch glance: eyes lead the hop, blink on the way left, then settle.
+            eyes.id(reaction)
+                .transition(arrival(
+                    .offset(x: width * 0.115, y: -height * 0.14),
+                    .timingCurve(0.30, -4, 0.64, 4.9, duration: 1.32)
+                ))
+                .frame(width: size, height: size)
+                .mask {
+                    // At minimum scale (0.075), the mask still spans both eyes.
+                    Rectangle()
+                        .frame(width: width * 16, height: height * 1.8)
+                        .id(reaction)
+                        .transition(arrival(
+                            .scale(scale: 0.75),
+                            .timingCurve(0.3, -3.75, 0.7, -3.75, duration: 0.26).delay(0.60)
+                        ))
+                }
+        } else {
+            eyes
+        }
     }
 
     @ViewBuilder
@@ -160,10 +212,7 @@ private struct PlushActivityFace: View {
                 let scaleY: CGFloat = mood == .waiting ? 1.12 : (mood == .working ? 0.86 : 1.0)
                 let gazeX: CGFloat = mood == .working ? -0.012 : 0
                 let gazeY: CGFloat = mood == .working ? 0.056 : (mood == .waiting ? -0.032 : 0)
-                Image(decorative: eyesImage, scale: 3)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: eyeW)
+                openEyes(eyesImage, width: eyeW, height: eyeH)
                     .scaleEffect(x: scaleX, y: scaleY)
                     .rotationEffect(.degrees(Self.eyeTilt))
                     .position(x: size * (Self.eyeX + gazeX), y: size * (Self.eyeY + gazeY))
@@ -178,6 +227,8 @@ private struct PlushActivityFace: View {
                 .frame(width: eyeW, height: eyeH)
                 .rotationEffect(.degrees(Self.eyeTilt))
                 .position(x: size * Self.eyeX, y: size * (Self.eyeY - 0.01))
+                .id(reaction)
+                .transition(hop)
         case .error:
             if let leftEye = PlushActivityArtwork.eyeHalf(.left, maxPoints: eyeW),
                let rightEye = PlushActivityArtwork.eyeHalf(.right, maxPoints: eyeW) {
@@ -722,7 +773,8 @@ struct NexActivityWidget: Widget {
             let metrics = state.metrics
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    PlushActivityFace(size: ActivityMetrics.headerFace, mood: state.mood(stale: stale))
+                    PlushActivityFace(size: ActivityMetrics.headerFace, mood: state.mood(stale: stale),
+                                      islandUpdate: state.islandUpdate)
                         .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing, priority: 1) {
@@ -753,7 +805,8 @@ struct NexActivityWidget: Widget {
                     if limited {
                         MinimalBadge(state: state, stale: stale, limited: true)
                     } else {
-                        PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale))
+                        PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale),
+                                          islandUpdate: state.islandUpdate)
                             .padding(.leading, 2)
                     }
                 }

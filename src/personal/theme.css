@@ -34,6 +34,7 @@
 @import "./components/create-hub.css" layer(components);
 @import "./components/workspace-tabs.css" layer(components);
 @import "./cli-agents/request-modal.css" layer(components);
+@import "./components/external-bot-dialog.css" layer(components);
 @import "./finance-topics.css" layer(legacy);
 @import "./todo/todo.css" layer(legacy);
 @import "./memory-library.css" layer(components);
@@ -313,21 +314,21 @@
   }
 
   .rk-workspace .primary {
-    background: var(--brand);
-    color: var(--on-solid);
+    background: var(--primary);
+    color: var(--primary-foreground);
     border: 1px solid transparent;
     border-radius: var(--radius-md);
     padding: 9px 16px;
     font-size: 13px;
     font-weight: 550;
-    box-shadow: 0 1px 2px rgba(30, 64, 175, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.20);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
   }
   .rk-workspace .primary:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
     opacity: 1;
   }
   .rk-workspace .primary:active:not(:disabled) {
-    background: var(--brand-active);
+    background: var(--primary);
   }
 
   .rk-workspace .danger {
@@ -531,7 +532,7 @@
     }
   }
 
-  /* Unread badge in NexBot Bright Blue */
+  /* Unread badge */
   .rk-workspace .contact-unread {
     min-width: 18px;
     height: 18px;
@@ -540,8 +541,8 @@
     align-items: center;
     justify-content: center;
     border-radius: 9999px;
-    background: var(--brand);
-    color: var(--on-solid);
+    background: var(--primary);
+    color: var(--primary-foreground);
     font-size: 11px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
@@ -1690,18 +1691,19 @@
   .rk-workspace .preferences-page button.primary,
   .rk-workspace .preferences-actions button.primary,
   .rk-workspace .provider-model-editor-actions button.primary {
-    background: var(--brand);
+    background: var(--primary);
     border-color: transparent;
-    color: var(--on-solid);
+    color: var(--primary-foreground);
     border-radius: var(--radius-md);
     font-weight: 550;
-    box-shadow: 0 1px 2px rgba(30, 64, 175, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
   }
   .rk-workspace .preferences-page button.primary:hover:not(:disabled),
   .rk-workspace .preferences-actions button.primary:hover:not(:disabled),
   .rk-workspace .provider-model-editor-actions button.primary:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
     border-color: transparent;
+    color: var(--primary-foreground);
   }
   .rk-workspace .preferences-page button.danger,
   .rk-workspace .preferences-page .actions > button.danger {
@@ -1866,23 +1868,21 @@
   }
   /* Account deletion confirms in the shared account dialog with a destructive action. */
   .account-logout-modal .logout-symbol.is-danger {
-    background: rgba(220, 38, 38, 0.10);
-    color: #dc2626;
+    background: color-mix(in srgb, var(--destructive) 12%, transparent);
+    color: var(--destructive);
   }
   .account-logout-modal[data-dark="1"] .logout-symbol.is-danger {
-    background: rgba(248, 113, 113, 0.16);
-    color: #fca5a5;
+    background: color-mix(in srgb, var(--destructive) 16%, transparent);
+    color: var(--destructive);
   }
   .account-logout-modal button.danger {
-    background: #dc2626;
+    background: var(--destructive);
     border-color: transparent;
     color: var(--destructive-foreground);
   }
   .account-logout-modal button.danger:hover:not(:disabled) {
-    background: #b91c1c;
-  }
-  .account-logout-modal[data-dark="1"] button.danger {
-    background: #ef4444;
+    background: color-mix(in srgb, var(--destructive) 88%, #000);
+    color: var(--destructive-foreground);
   }
   .rk-workspace .preferences-page .ds-session-list {
     border: 1px solid var(--border-strong);
@@ -1927,7 +1927,7 @@
     color: var(--muted-foreground);
   }
 
-  /* Unified NexBot Bright Blue Switches across Settings, Providers & Devices */
+  /* Unified switches across Settings, Providers & Devices */
   .rk-workspace .preferences-toggle {
     margin: 0 0 20px;
   }
@@ -1946,16 +1946,20 @@
     background: var(--switch-track);
   }
   .rk-workspace .preferences-toggle input:checked {
-    background: var(--brand);
+    background: var(--primary);
   }
   .rk-workspace .preferences-toggle input:checked::after {
+    background: var(--primary-foreground);
     transform: translateX(18px);
   }
   .provider-switch span {
     background: var(--switch-track);
   }
   .provider-switch input:checked + span {
-    background: var(--brand);
+    background: var(--primary);
+  }
+  .provider-switch input:checked + span::after {
+    background: var(--primary-foreground);
   }
 
   /* Tab 2: Model Providers, Image Models, Translation & Retrieval Cards */
@@ -2284,14 +2288,15 @@
     width: 14px;
     height: 14px;
     border-radius: 50%;
-    background: var(--on-solid);
+    background: #ffffff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-    transition: transform 0.15s ease;
+    transition: transform 0.15s ease, background-color 0.15s ease;
   }
   .rk-workspace .device-switch input[type="checkbox"]:checked {
-    background: var(--brand);
+    background: var(--primary);
   }
   .rk-workspace .device-switch input[type="checkbox"]:checked::after {
+    background: var(--primary-foreground);
     transform: translateX(15px);
   }
 
@@ -2538,15 +2543,16 @@
   }
   .create-bot-dialog .actions button.primary {
     border: 1px solid transparent;
-    background: var(--brand);
-    color: var(--on-solid);
-    box-shadow: 0 1px 2px rgba(30, 64, 175, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.20);
+    background: var(--primary);
+    color: var(--primary-foreground);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
   }
   .create-bot-dialog .actions button.primary:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
+    color: var(--primary-foreground);
   }
   .create-bot-dialog .actions button.primary:active:not(:disabled) {
-    background: var(--brand-active);
+    background: var(--primary);
   }
   .create-bot-picker {
     display: flex;
@@ -2704,12 +2710,13 @@
     border-radius: var(--radius-md);
   }
   .todo-app .todo-send {
-    background: var(--brand);
-    color: var(--on-solid);
-    box-shadow: 0 2px 8px rgba(45, 96, 229, 0.26);
+    background: var(--primary);
+    color: var(--primary-foreground);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
   }
   .todo-app .todo-send:hover:not(:disabled) {
-    background: var(--brand-hover);
+    background: color-mix(in srgb, var(--primary) 88%, var(--background));
+    color: var(--primary-foreground);
   }
   .todo-app .todo-secondary,
   .todo-app .calendar-arrow,
@@ -2879,6 +2886,20 @@
       padding: 0 12px 0 10px;
       font-size: 12px;
     }
+  }
+  @media (max-width: 767px), (pointer: coarse) {
+    .rk-workspace > main[data-inline-input="1"] .composer-dock {
+      display: none;
+    }
+    .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-composer-dock,
+    .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-scroll-pill {
+      display: none;
+    }
+  }
+  html[data-platform="android"] .rk-workspace > main[data-inline-input="1"] .composer-dock,
+  html[data-platform="android"] .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-composer-dock,
+  html[data-platform="android"] .cli-pane:has(.cli-requests .secret-fill-card:focus-within) .na-scroll-pill {
+    display: none;
   }
 
   /* ==========================================================================
@@ -6210,8 +6231,7 @@
     max-width: 118px;
   }
   .na-stage .cli-app .na-new .na-ctx-tool-btn {
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
     font-size: 13px;
     font-weight: 600;
     color: var(--na-ink);
@@ -6222,8 +6242,7 @@
     white-space: nowrap;
   }
   .na-stage .cli-app .na-new .na-ctx-acc-btn {
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
   }
   .na-stage .cli-app .na-new .na-ctx-line2 {
     display: flex;
@@ -6242,8 +6261,7 @@
     max-width: none;
   }
   .na-stage .cli-app .na-new .na-ctx-dir-btn {
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
     font-size: 11.5px;
     color: var(--na-muted);
   }
@@ -6255,8 +6273,7 @@
     width: 100%;
     justify-content: space-between;
     gap: 6px;
-    padding: 1px 3px;
-    margin: -1px -3px;
+    padding: 1px 0;
     font-size: 11.5px;
     color: var(--na-muted);
   }
@@ -6494,13 +6511,29 @@
     font-size: 12px;
     font-weight: 500;
     transform: none;
-    transition: background-color 0.12s ease, border-color 0.12s ease;
+    transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
   }
   .na-dir-menu .na-dir-devices button[aria-checked="true"] {
     border-color: var(--mm-accent);
     background: var(--mm-soft);
     color: var(--mm-accent);
     font-weight: 600;
+  }
+  .na-dir-menu .na-dir-devices button[data-offline="true"] {
+    border-style: dashed;
+    border-color: var(--mm-line);
+    color: var(--mm-muted);
+    opacity: 0.72;
+  }
+  .na-dir-menu .na-dir-devices button[data-offline="true"]:hover {
+    opacity: 0.9;
+  }
+  .na-dir-menu .na-dir-devices button[data-offline="true"][aria-checked="true"] {
+    border-style: dashed;
+    border-color: var(--mm-line-strong);
+    background: var(--mm-hover);
+    color: var(--mm-ink);
+    opacity: 0.88;
   }
   .na-dir-menu .na-dir-devices button:disabled {
     opacity: 0.48;

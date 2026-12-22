@@ -117,3 +117,15 @@ it("keeps touch long-press and handle adjustments out of whole-message selection
   act(() => select(bubble.firstChild!, 0, doc.lastChild!, 1));
   expect(menu()).toBeNull();
 });
+
+it("does not trigger message selection on long-press outside markdown text", () => {
+  const article = host.querySelector<HTMLElement>('[data-message-id="user"]')!;
+  act(() => {
+    article.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, pointerType: "touch", button: 0 }));
+    vi.advanceTimersByTime(600);
+    article.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    article.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, pointerType: "mouse", button: 0 }));
+    vi.advanceTimersByTime(600);
+  });
+  expect(toggle).not.toHaveBeenCalled();
+});

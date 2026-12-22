@@ -1,7 +1,9 @@
 package com.nexorai.nexbot.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -131,5 +133,28 @@ fun StopGlyph(size: Dp = 10.dp, color: Color) {
             size = Size(w * 0.7f, h * 0.7f),
             cornerRadius = CornerRadius(w * 0.12f),
         )
+    }
+}
+
+@Composable
+fun DocumentGlyph(size: Dp = 24.dp, color: Color, background: Color) {
+    Canvas(
+        Modifier
+            .size(size)
+            .background(background, RoundedCornerShape(13.dp)),
+    ) {
+        val width = size.toPx() * 0.7f
+        val height = size.toPx() * 0.82f
+        val left = (this.size.width - width) / 2f
+        val top = (this.size.height - height) / 2f
+        drawRoundRect(
+            color,
+            topLeft = Offset(left, top),
+            size = Size(width, height),
+            cornerRadius = CornerRadius(size.toPx() * 0.08f),
+            style = Stroke(width = size.toPx() * 0.08f),
+        )
+        drawLine(color, Offset(left + width * 0.22f, top + height * 0.38f), Offset(left + width * 0.78f, top + height * 0.38f), size.toPx() * 0.07f, StrokeCap.Round)
+        drawLine(color, Offset(left + width * 0.22f, top + height * 0.58f), Offset(left + width * 0.68f, top + height * 0.58f), size.toPx() * 0.07f, StrokeCap.Round)
     }
 }

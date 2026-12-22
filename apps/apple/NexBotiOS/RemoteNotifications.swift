@@ -15,7 +15,7 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        AgentNotifier.shared.remoteRegistered = false
+        RemoteNotifications.shared.didFailToRegisterForRemoteNotifications()
     }
 }
 
@@ -25,6 +25,7 @@ final class RemoteNotifications {
     static let shared = RemoteNotifications()
 
     private struct UploadTarget: Equatable, Sendable {
+        let sessionID: String
         let environment: String
         let bundleID: String
         let token: String
@@ -41,21 +42,37 @@ final class RemoteNotifications {
         legacyCustomScope: false
     )
     private(set) var enabled = false
-    private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    private(set) var systemSettings = MobileNotificationSystemSettings()
+    private(set) var hasWorkspaceState = false
+    private(set) var isConnected = false
+    private(set) var serverApnsTopic: String?
+    private(set) var serverRegistered: Bool?
+    private(set) var serverDeliveryIssue = false
+    private(set) var serverRejectedDisabled = false
+    private(set) var deviceTokenFailed = false
+    private(set) var uploadFailed = false
+    private(set) var isSyncing = false
+    private(set) var registrationConfirmed = false
+    private(set) var hasDeviceToken = false
+
     @ObservationIgnored private weak var workspace: WorkspaceStore?
     private var coreID = ""
     private var bootID = ""
+    private var sessionID = ""
     private var currentBotIDs: [String] = []
     private var liveActivityEnabled = true
     private var token: String?
     private var activityToken: String?
     private var upload: Task<Void, Never>?
+    private var settingsTask: Task<Void, Never>?
     private var syncState = MobilePushSyncState<UploadTarget>()
+    private var lastConfirmedTarget: UploadTarget?
     private var authGuard = MobilePreferenceAuthGuard()
-    private var authorized = false
+    private var lastManualRetryAt: Date?
 
+    var hasLoadedPreference: Bool { !coreID.isEmpty }
     var masterEnabled: Bool { preference.enabled }
-    var isPermissionDenied: Bool { authorizationStatus == .denied }
+    var isPermissionDenied: Bool { systemSettings.authorization == .denied }
     var showsPermissionDenied: Bool { preference.enabled && isPermissionDenied }
     var isEffectivelyEnabled: Bool { preference.enabled && !isPermissionDenied }
     var effectiveCliEnabled: Bool { !isPermissionDenied && preference.effectiveCliEnabled }
@@ -63,6 +80,30 @@ final class RemoteNotifications {
     var isLegacyCustomScope: Bool { preference.enabled && preference.legacyCustomScope }
     var mutedBotCount: Int { preference.mutedBotCount }
     var customScopeSummary: String { preference.customScopeSummary }
+
+    private var authorized: Bool { systemSettings.authorization.isAllowed }
+
+    var readiness: MobilePushReadiness {
+        let aps = Bundle.main.object(forInfoDictionaryKey: "NexBotAPNsEnvironment") as? String
+        let hasValidEnv = aps == "development" || aps == "production"
+        return MobilePushReadiness.resolve(.init(
+            masterEnabled: preference.enabled,
+            system: systemSettings,
+            hasWorkspaceState: hasWorkspaceState,
+            isConnected: isConnected,
+            serverApnsTopic: serverApnsTopic,
+            appBundleID: Bundle.main.bundleIdentifier,
+            hasValidApnsEnvironment: hasValidEnv,
+            serverRejectedDisabled: serverRejectedDisabled,
+            deviceTokenFailed: deviceTokenFailed,
+            uploadFailed: uploadFailed,
+            hasDeviceToken: hasDeviceToken,
+            isSyncing: isSyncing,
+            registrationConfirmed: registrationConfirmed,
+            serverRegistered: serverRegistered,
+            serverDeliveryIssue: serverDeliveryIssue
+        ))
+    }
 
     func isBotReplyEnabled(_ botID: String) -> Bool {
         preference.isBotReplyEnabled(botID)
@@ -80,68 +121,207 @@ final class RemoteNotifications {
     private func cancelUploadAndResetSync() {
         upload?.cancel()
         upload = nil
+        isSyncing = false
+        registrationConfirmed = false
         syncState.reset()
     }
 
-    func connect(_ store: WorkspaceStore, liveActivityEnabled: Bool = true) {
-        guard let state = store.state else { return }
+    private func invalidateUpload() {
+        upload?.cancel()
+        upload = nil
+        isSyncing = false
+        registrationConfirmed = false
+        syncState.invalidate()
+    }
+
+    private func updateRemoteRegistered() {
+        AgentNotifier.shared.remoteRegistered = MobilePushReadiness.hasActiveServerRegistration(
+            enabled: enabled,
+            authorized: authorized,
+            serverRejectedDisabled: serverRejectedDisabled,
+            deviceTokenFailed: deviceTokenFailed,
+            registrationConfirmed: registrationConfirmed,
+            serverRegistered: serverRegistered,
+            lastConfirmedAlertsEnabled: lastConfirmedTarget?.payload.notificationsEnabled
+        )
+    }
+
+    private nonisolated static func readSystemSettings() async -> MobileNotificationSystemSettings {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        let auth: MobileNotificationSystemSettings.Authorization
+        switch settings.authorizationStatus {
+        case .notDetermined: auth = .notDetermined
+        case .denied: auth = .denied
+        case .authorized: auth = .authorized
+        case .provisional: auth = .provisional
+        case .ephemeral: auth = .ephemeral
+        @unknown default: auth = .notDetermined
+        }
+        func mapDisplay(_ value: UNNotificationSetting) -> MobileNotificationSystemSettings.DisplaySetting {
+            switch value {
+            case .notSupported: .notSupported
+            case .disabled: .disabled
+            case .enabled: .enabled
+            @unknown default: .notSupported
+            }
+        }
+        return MobileNotificationSystemSettings(
+            authorization: auth,
+            lockScreen: mapDisplay(settings.lockScreenSetting),
+            alert: mapDisplay(settings.alertSetting),
+            notificationCenter: mapDisplay(settings.notificationCenterSetting)
+        )
+    }
+
+    func connect(
+        _ store: WorkspaceStore,
+        sessionID: String? = nil,
+        liveActivityEnabled: Bool = true,
+        reconnected: Bool = false
+    ) {
+        isConnected = (store.connection == .connected)
+        guard let state = store.state else {
+            hasWorkspaceState = false
+            return
+        }
+        hasWorkspaceState = true
+        serverApnsTopic = state.apnsTopic
         let supportsPush = state.apnsTopic != nil && state.apnsTopic == Bundle.main.bundleIdentifier
         let switchedWorkspace = workspace !== store || coreID != state.sync.coreId
         let bootChanged = bootID != state.sync.bootId
+        let nextSessionID = sessionID ?? self.sessionID
+        let sessionChanged = !nextSessionID.isEmpty && nextSessionID != self.sessionID
+        let recentlyConfirmed = !switchedWorkspace && !sessionChanged && !bootChanged && !reconnected
+            && (syncState.lastAcknowledgedAt.map { Date().timeIntervalSince($0) < 5 } ?? false)
+        if !(state.apnsRegistered == false && recentlyConfirmed) {
+            serverRegistered = state.apnsRegistered
+        }
+        serverDeliveryIssue = state.apnsDeliveryIssue == true
+
         if enabled && !supportsPush {
             cancelUploadAndResetSync()
             UIApplication.shared.unregisterForRemoteNotifications()
             token = nil
-            AgentNotifier.shared.remoteRegistered = false
+            hasDeviceToken = false
+            lastConfirmedTarget = nil
+            deviceTokenFailed = false
+            uploadFailed = false
         }
         workspace = store
         if switchedWorkspace {
+            settingsTask?.cancel()
+            settingsTask = nil
             cancelUploadAndResetSync()
             coreID = state.sync.coreId
+            bootID = state.sync.bootId
+            self.sessionID = nextSessionID
+            token = nil
+            hasDeviceToken = false
+            activityToken = nil
+            lastConfirmedTarget = nil
+            deviceTokenFailed = false
+            uploadFailed = false
+            serverRejectedDisabled = false
             authGuard.switchScope(workspaceScopeID(for: store, coreID: coreID))
             preference = MobileNotificationPreference.loadOrMigrate(coreID: coreID)
+        } else {
+            if sessionChanged {
+                self.sessionID = nextSessionID
+                invalidateUpload()
+                lastConfirmedTarget = nil
+                uploadFailed = false
+            }
+            if bootChanged {
+                bootID = state.sync.bootId
+                invalidateUpload()
+                uploadFailed = false
+                serverRejectedDisabled = false
+            }
         }
-        if bootChanged {
-            bootID = state.sync.bootId
-            upload?.cancel()
-            upload = nil
-            syncState.invalidate()
+        if supportsPush {
+            serverRejectedDisabled = false
         }
-        let nextBotIDs = state.bots.map(\.id).sorted()
-        currentBotIDs = nextBotIDs
+        if state.apnsRegistered == false, !recentlyConfirmed {
+            lastConfirmedTarget = nil
+            if syncState.acknowledged != nil, syncState.invalidateAcknowledgedForServerMismatch() {
+                registrationConfirmed = false
+            }
+        } else if reconnected, state.apnsRegistered == nil,
+                  syncState.invalidateAcknowledgedIfStale() {
+            registrationConfirmed = false
+        }
+
+        currentBotIDs = state.bots.map(\.id).sorted()
         self.liveActivityEnabled = liveActivityEnabled
         if !liveActivityEnabled { activityToken = nil }
         enabled = supportsPush
+        updateRemoteRegistered()
         refreshAuthorization()
-        if enabled && authorized && token != nil {
-            sync()
+        if enabled && authorized && isConnected && token != nil {
+            sync(automatic: true)
         }
     }
 
-    func refreshAuthorization() {
+    func handleForegroundResume(fromBackground: Bool) {
+        if fromBackground, enabled, authorized, serverRegistered == nil,
+           syncState.invalidateAcknowledgedIfStale() {
+            registrationConfirmed = false
+        }
+        refreshAuthorization(automaticSync: true)
+    }
+
+    func retryRegistration() {
+        let now = Date()
+        if let last = lastManualRetryAt, now.timeIntervalSince(last) < 1.0 { return }
+        lastManualRetryAt = now
+        deviceTokenFailed = false
+        uploadFailed = false
+        if enabled { serverRejectedDisabled = false }
+        // Do not clear `serverDeliveryIssue` locally: Core retains `last_error` for the same token/session
+        // until an actual APNs delivery succeeds or the token/session/environment changes.
+        invalidateUpload()
+        updateRemoteRegistered()
+        refreshAuthorization(automaticSync: false)
+        if let workspace {
+            Task { [weak workspace] in
+                await workspace?.refresh()
+            }
+        }
+    }
+
+    func refreshAuthorization(automaticSync: Bool = true) {
         guard let workspace else { return }
         let expectedScope = authGuard.scopeID
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
-            let status = settings.authorizationStatus
-            Task { @MainActor in
-                guard self.workspace === workspace, self.authGuard.scopeID == expectedScope else { return }
-                self.authorizationStatus = status
-                self.authorized = [.authorized, .provisional, .ephemeral].contains(status)
-                guard self.enabled else { return }
-                if self.authorized {
-                    UIApplication.shared.registerForRemoteNotifications()
-                    if self.token != nil { self.sync() }
-                } else {
-                    AgentNotifier.shared.remoteRegistered = false
-                    let prior = self.upload
-                    self.cancelUploadAndResetSync()
-                    if status == .denied {
-                        self.token = nil
-                        self.activityToken = nil
-                        await prior?.value
-                        guard self.workspace === workspace, self.authGuard.scopeID == expectedScope, !self.authorized else { return }
-                        try? await workspace.client.unregisterPush()
-                    }
+        settingsTask?.cancel()
+        settingsTask = Task {
+            let nextSettings = await Self.readSystemSettings()
+            guard !Task.isCancelled, self.workspace === workspace, self.authGuard.scopeID == expectedScope else { return }
+            self.systemSettings = nextSettings
+            guard self.enabled else {
+                self.updateRemoteRegistered()
+                return
+            }
+            if self.authorized {
+                self.updateRemoteRegistered()
+                UIApplication.shared.registerForRemoteNotifications()
+                if self.token != nil && self.isConnected { self.sync(automatic: automaticSync) }
+            } else {
+                let prior = self.upload
+                self.cancelUploadAndResetSync()
+                self.lastConfirmedTarget = nil
+                self.deviceTokenFailed = false
+                self.uploadFailed = false
+                self.updateRemoteRegistered()
+                if nextSettings.authorization == .denied {
+                    self.token = nil
+                    self.hasDeviceToken = false
+                    self.activityToken = nil
+                    await prior?.value
+                    guard !Task.isCancelled, self.workspace === workspace,
+                          self.authGuard.scopeID == expectedScope, !self.authorized else { return }
+                    try? await workspace.client.unregisterPush()
+                    self.serverRegistered = false
+                    self.updateRemoteRegistered()
                 }
             }
         }
@@ -149,20 +329,33 @@ final class RemoteNotifications {
 
     func received(_ value: String) {
         guard authorized, enabled else { return }
+        deviceTokenFailed = false
         if token != value {
             token = value
-            upload?.cancel()
-            upload = nil
-            syncState.invalidate()
+            hasDeviceToken = true
+            invalidateUpload()
+        } else {
+            hasDeviceToken = true
         }
-        sync()
+        updateRemoteRegistered()
+        sync(automatic: true)
+    }
+
+    func didFailToRegisterForRemoteNotifications() {
+        guard workspace != nil else { return }
+        deviceTokenFailed = true
+        token = nil
+        hasDeviceToken = false
+        lastConfirmedTarget = nil
+        cancelUploadAndResetSync()
+        updateRemoteRegistered()
     }
 
     func setActivityToken(_ data: Data?) {
         let value = data?.map { String(format: "%02x", $0) }.joined()
         guard value != activityToken else { return }
         activityToken = value
-        sync()
+        sync(automatic: false)
     }
 
     func setMasterEnabled(_ on: Bool) async {
@@ -172,27 +365,28 @@ final class RemoteNotifications {
         if !on {
             preference.setEnabled(false)
             preference.save(coreID: expectedCoreID)
-            sync()
+            sync(automatic: false)
             return
         }
         let granted = await AgentNotifier.requestAuthorization()
         guard workspace === expectedWorkspace, coreID == expectedCoreID, authGuard.isSameScope(ticket) else { return }
-        refreshAuthorization()
         if granted {
-            authorizationStatus = .authorized
-            authorized = true
+            systemSettings.authorization = .authorized
+            uploadFailed = false
+            deviceTokenFailed = false
         } else {
-            authorizationStatus = .denied
-            authorized = false
-            AgentNotifier.shared.remoteRegistered = false
+            systemSettings.authorization = .denied
+            lastConfirmedTarget = nil
             cancelUploadAndResetSync()
         }
+        updateRemoteRegistered()
+        refreshAuthorization(automaticSync: false)
         guard authGuard.isCurrent(ticket) else { return }
         preference.setEnabled(true)
         preference.save(coreID: expectedCoreID)
         if granted {
             if enabled { UIApplication.shared.registerForRemoteNotifications() }
-            sync()
+            sync(automatic: false)
         }
     }
 
@@ -206,23 +400,24 @@ final class RemoteNotifications {
         } else {
             granted = await AgentNotifier.requestAuthorization()
             guard workspace === expectedWorkspace, coreID == expectedCoreID, authGuard.isSameScope(ticket) else { return }
-            refreshAuthorization()
             if granted {
-                authorizationStatus = .authorized
-                authorized = true
+                systemSettings.authorization = .authorized
+                uploadFailed = false
+                deviceTokenFailed = false
             } else {
-                authorizationStatus = .denied
-                authorized = false
-                AgentNotifier.shared.remoteRegistered = false
+                systemSettings.authorization = .denied
+                lastConfirmedTarget = nil
                 cancelUploadAndResetSync()
             }
+            updateRemoteRegistered()
+            refreshAuthorization(automaticSync: false)
             guard authGuard.isCurrent(ticket) else { return }
         }
         preference.switchToAll()
         preference.save(coreID: expectedCoreID)
         if granted {
             if enabled { UIApplication.shared.registerForRemoteNotifications() }
-            sync()
+            sync(automatic: false)
         }
     }
 
@@ -230,8 +425,8 @@ final class RemoteNotifications {
         guard liveActivityEnabled != on else { return }
         liveActivityEnabled = on
         if !on { activityToken = nil }
-        if on && !authorized { refreshAuthorization() }
-        sync()
+        if on && !authorized { refreshAuthorization(automaticSync: false) }
+        sync(automatic: false)
     }
 
     func toggleBotReply(_ botID: String) {
@@ -239,69 +434,128 @@ final class RemoteNotifications {
         authGuard.recordMutation()
         preference.toggleBotReply(botID)
         preference.save(coreID: coreID)
-        sync()
+        sync(automatic: false)
     }
 
-    private func sync() {
-        guard enabled, authorized, let workspace, let token, let bundleID = Bundle.main.bundleIdentifier,
+    private func sync(automatic: Bool) {
+        guard enabled, authorized, isConnected, let workspace, let token, !sessionID.isEmpty,
+              let bundleID = Bundle.main.bundleIdentifier,
               let aps = Bundle.main.object(forInfoDictionaryKey: "NexBotAPNsEnvironment") as? String,
               aps == "development" || aps == "production" else { return }
         let liveToken = liveActivityEnabled ? activityToken : nil
         let payload = preference.registrationPayload(currentBotIDs: currentBotIDs, liveActivityEnabled: liveActivityEnabled)
         let target = UploadTarget(
+            sessionID: sessionID,
             environment: aps == "development" ? "sandbox" : "production",
             bundleID: bundleID,
             token: token,
             liveToken: liveToken,
             payload: payload
         )
-        guard let job = syncState.enqueue(target) else { return }
+        let job: MobilePushSyncState<UploadTarget>.Job
+        switch syncState.planSync(target, automatic: automatic) {
+        case .alreadyAcknowledged:
+            registrationConfirmed = true
+            isSyncing = false
+            updateRemoteRegistered()
+            return
+        case .deferredByCooldown:
+            return
+        case .coalescedInFlight:
+            isSyncing = true
+            registrationConfirmed = false
+            updateRemoteRegistered()
+            return
+        case .start(let started):
+            job = started
+        }
+        isSyncing = true
+        registrationConfirmed = false
+        updateRemoteRegistered()
         upload = Task {
             var current: MobilePushSyncState<UploadTarget>.Job? = job
             while let active = current, !Task.isCancelled {
                 guard self.workspace === workspace, self.enabled, self.authorized,
                       self.syncState.generation == active.generation else { return }
                 let t = active.target
-                let registered = try? await workspace.client.registerPush(
-                    token: t.token,
-                    environment: t.environment,
-                    bundleID: t.bundleID,
-                    cliEnabled: t.payload.cliEnabled,
-                    replyBotIDs: t.payload.replyBotIDs,
-                    activityToken: t.liveToken,
-                    activityBotEnabled: t.payload.activityBotEnabled,
-                    activityCliEnabled: t.payload.activityCliEnabled,
-                    notificationsEnabled: t.payload.notificationsEnabled,
-                    replyMode: t.payload.replyMode,
-                    mutedBotIDs: t.payload.mutedBotIDs
-                )
+                let registered: Bool?
+                do {
+                    registered = try await workspace.client.registerPush(
+                        token: t.token,
+                        environment: t.environment,
+                        bundleID: t.bundleID,
+                        cliEnabled: t.payload.cliEnabled,
+                        replyBotIDs: t.payload.replyBotIDs,
+                        activityToken: t.liveToken,
+                        activityBotEnabled: t.payload.activityBotEnabled,
+                        activityCliEnabled: t.payload.activityCliEnabled,
+                        notificationsEnabled: t.payload.notificationsEnabled,
+                        replyMode: t.payload.replyMode,
+                        mutedBotIDs: t.payload.mutedBotIDs
+                    )
+                } catch {
+                    registered = nil
+                }
                 guard !Task.isCancelled, self.workspace === workspace, self.enabled, self.authorized else { return }
                 let outcome = self.syncState.complete(active, registered: registered)
                 guard outcome.accepted else { return }
-                if let registered {
-                    AgentNotifier.shared.remoteRegistered = registered
+                if registered == true {
+                    self.lastConfirmedTarget = active.target
+                    self.uploadFailed = false
+                    self.serverRejectedDisabled = false
+                    self.serverRegistered = true
+                    self.registrationConfirmed = (self.syncState.acknowledged == active.target && outcome.next == nil)
+                    self.updateRemoteRegistered()
+                    if self.serverDeliveryIssue && outcome.next == nil {
+                        Task { [weak target = workspace] in await target?.refresh() }
+                    }
+                } else if registered == false {
+                    self.lastConfirmedTarget = nil
+                    self.serverRejectedDisabled = true
+                    self.uploadFailed = false
+                    self.serverRegistered = false
+                    self.registrationConfirmed = false
+                    self.updateRemoteRegistered()
+                } else {
+                    self.uploadFailed = true
+                    self.registrationConfirmed = false
+                    self.updateRemoteRegistered()
                 }
                 current = outcome.next
             }
             if self.syncState.generation == job.generation, self.syncState.inFlight == nil {
+                self.isSyncing = false
                 self.upload = nil
             }
         }
     }
 
     func stop() {
+        settingsTask?.cancel()
+        settingsTask = nil
         cancelUploadAndResetSync()
+        lastConfirmedTarget = nil
         authGuard.reset()
         if enabled { UIApplication.shared.unregisterForRemoteNotifications() }
         workspace = nil
         coreID = ""
         bootID = ""
+        sessionID = ""
         currentBotIDs = []
         enabled = false
-        authorized = false
-        authorizationStatus = .notDetermined
+        systemSettings = MobileNotificationSystemSettings()
+        hasWorkspaceState = false
+        isConnected = false
+        serverApnsTopic = nil
+        serverRegistered = nil
+        serverDeliveryIssue = false
+        serverRejectedDisabled = false
+        deviceTokenFailed = false
+        uploadFailed = false
         token = nil
+        hasDeviceToken = false
         activityToken = nil
+        lastManualRetryAt = nil
         preference = MobileNotificationPreference(
             enabled: false,
             cliEnabled: false,

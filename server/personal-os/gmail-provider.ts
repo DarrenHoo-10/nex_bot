@@ -1,4 +1,5 @@
 import type { ConnectorTool } from "../../shared/personal-connectors.ts";
+import { oauthFetch } from "./oauth-fetch.ts";
 
 export const GOOGLE_CALLBACK = "/api/connectors/oauth/google/callback";
 export const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
@@ -124,8 +125,11 @@ export class GmailProvider {
     url.search = new URLSearchParams({ client_id: this.config.clientId, redirect_uri: redirectUri, response_type: "code", scope: GMAIL_SCOPE, state, code_challenge: challenge, code_challenge_method: "S256", access_type: "offline", prompt: "consent select_account" }).toString();
     return url.href;
   }
+  private async fetchGoogle(url: string, init: RequestInit) {
+    return oauthFetch(url, init, { direct: !!this.config.fixtureOrigin });
+  }
   private async token(parameters: Record<string, string>, signal: AbortSignal, previous?: OAuthCredential): Promise<OAuthCredential> {
-    const response = await fetch(this.tokenEndpoint, { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: this.config.clientId, client_secret: this.config.clientSecret, ...parameters }) });
+    const response = await this.fetchGoogle(this.tokenEndpoint, { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: this.config.clientId, client_secret: this.config.clientSecret, ...parameters }) });
     const value = await boundedJson(response, 32_000);
     if (!response.ok) { if (value.error === "invalid_grant") throw new GmailAuthorizationError(); throw new Error("Google 授权失败，请重新连接"); }
     const scope = value.scope === undefined && previous ? previous.scope : clipped(value.scope, 4000);
@@ -136,13 +140,13 @@ export class GmailProvider {
   exchange(code: string, verifier: string, redirectUri: string, signal: AbortSignal) { return this.token({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirectUri }, signal); }
   refresh(credential: OAuthCredential, signal: AbortSignal) { return this.token({ grant_type: "refresh_token", refresh_token: credential.refreshToken }, signal, credential); }
   async revoke(credential: OAuthCredential, signal: AbortSignal) {
-    const response = await fetch(this.revokeEndpoint, { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: credential.refreshToken }) });
+    const response = await this.fetchGoogle(this.revokeEndpoint, { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: credential.refreshToken }) });
     if (response.status === 400) { const error = await boundedJson(response, 32_000); if (error.error === "invalid_token") return; }
     else await response.body?.cancel();
     if (!response.ok) throw new Error("Google 授权撤销失败");
   }
   private async get(path: string, credential: OAuthCredential, signal: AbortSignal) {
-    const response = await fetch(this.apiEndpoint + path, { redirect: "error", signal, headers: { Authorization: `Bearer ${credential.accessToken}` } });
+    const response = await this.fetchGoogle(this.apiEndpoint + path, { redirect: "error", signal, headers: { Authorization: `Bearer ${credential.accessToken}` } });
     if (!response.ok) { await response.body?.cancel(); if (response.status === 401) throw new GmailAuthorizationError(); throw new GmailRequestError(response.status); }
     return boundedJson(response, 2_000_000);
   }

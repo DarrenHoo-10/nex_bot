@@ -97,7 +97,7 @@ export class LibraryComposer {
     if (m.item.origin === "nexagent" && m.item.scope === "workspace") {
       // The same accounting principal as NexAgentMemory; never fall through to a different bot when it is disabled.
       const { store } = this.memory;
-      return bot === store.get("SELECT id FROM bots WHERE workspace_id=? AND owner_user_id=? AND status='active' ORDER BY created_at,id LIMIT 1", store.workspace, store.owner)?.id;
+      return bot === store.get("SELECT id FROM bots WHERE workspace_id=? AND owner_user_id=? AND status='active' AND id NOT IN (SELECT bot_id FROM external_bots) ORDER BY created_at,id LIMIT 1", store.workspace, store.owner)?.id;
     }
     if (m.item.kind !== "topic" || m.botId !== bot || m.evidence.some(e => e.item.scope === "restricted")) return false;
     if (m.item.scope === "bot") return m.evidence.every(e => e.botId === bot);

@@ -6,9 +6,9 @@ import { answerRequest } from "./api";
 import { isUnreadResult } from "./attention";
 import { transferComposerDraft } from "./Composer";
 import type { FloatBridge, FloatEvent, FloatRect } from "./float-bridge";
-import { floatRows, reconcileSessionOrder, requestPreview, type FloatRow } from "./float-sessions";
+import { floatRows, requestPreview, type FloatRow } from "./float-sessions";
 import { SessionPane } from "./SessionPane";
-import { ENGINE_LABEL } from "./session-model";
+import { compareFixedSessionOrder, ENGINE_LABEL } from "./session-model";
 import { CliStream } from "./stream";
 import { useFloatNotices } from "./use-float-notices";
 import { useFloatWindow } from "./use-float-window";
@@ -59,7 +59,6 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const [keys, setKeys] = useState({ toggle: false, voice: false });
   const [voice, setVoice] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
-  const runningOrder = useRef<CliSessionKey[]>([]);
   const pin = useRef(pinned);
   pin.current = pinned;
   const selectedRow = rows.find(row => row.key === selected);
@@ -68,14 +67,14 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const device = active && devices.find(entry => entry.id === active.session.deviceId);
   const { unread, peek, dismiss } = useFloatNotices(rows, loaded && !error, active?.key);
   const notification = peek && rows.find(row => row.key === peek.key);
-  const waiting = rows.filter(row => row.tone === "waiting");
-  const running = useMemo(() => {
-    const current = rows.filter(row => row.tone === "running");
-    const order = reconcileSessionOrder(runningOrder.current, current.map(row => row.key));
-    runningOrder.current = order;
-    const byKey = new Map(current.map(row => [row.key, row]));
-    return order.map(key => byKey.get(key)).filter((row): row is FloatRow => Boolean(row));
-  }, [rows]);
+  const waiting = useMemo(
+    () => rows.filter(row => row.tone === "waiting").sort((a, b) => compareFixedSessionOrder(a.session, b.session)),
+    [rows],
+  );
+  const running = useMemo(
+    () => rows.filter(row => row.tone === "running").sort((a, b) => compareFixedSessionOrder(a.session, b.session)),
+    [rows],
+  );
   const isUnreadRow = (row: FloatRow) => attention ? isUnreadResult(row.attention?.phase) : unread.has(row.key);
   const unreadRows = rows.filter(row => row.tone !== "waiting" && row.tone !== "running" && isUnreadRow(row));
   const recent = rows.filter(row => row.tone !== "waiting" && row.tone !== "running" && !isUnreadRow(row));

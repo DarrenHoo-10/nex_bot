@@ -27,6 +27,7 @@ final class AppUpdater {
     private(set) var status = Status.idle
     private(set) var installing = false
     private(set) var checkError: String?
+    private(set) var localInstallError: String?
     private(set) var handoffBootDecision: UpdateHandoffBootDecision?
     private(set) var handoffBlockMessage: String?
     private(set) var handoffRecoveryCompleted = false
@@ -35,6 +36,7 @@ final class AppUpdater {
     @ObservationIgnored private var inFlightRecoveryTask: Task<UpdateHandoffBootDecision, Never>?
     @ObservationIgnored private var file: URL?
     @ObservationIgnored private var readyOffer: ClientUpdateOffer?
+    @ObservationIgnored private var localCandidateVersion: String?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var checking = false
     let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
@@ -292,12 +294,18 @@ final class AppUpdater {
         loop?.cancel(); loop = nil
         file = nil
         readyOffer = nil
+        localCandidateVersion = nil
+        localInstallError = nil
         checkError = nil
         if !installing { status = .idle }
     }
 
     func check(_ client: CoreClient, background: Bool = false) async {
         guard !checking, !installing else { return }
+        if localCandidateVersion != nil {
+            if let file, FileManager.default.fileExists(atPath: file.path) { return }
+            localCandidateVersion = nil
+        }
         checking = true
         let hadReady = readyOffer != nil && file.map { FileManager.default.fileExists(atPath: $0.path) } == true
         if !hadReady {
@@ -362,6 +370,10 @@ final class AppUpdater {
 
     func install() async throws {
         guard case .ready(let version) = status, let file, !installing, inFlightRecoveryTask == nil else { return }
+        guard MacInstallCoordinator.isUpdatableInstall(Bundle.main.bundleURL) else {
+            throw CoreError(kind: .unsupported, message: "当前从安装镜像运行，请打开已安装的 NexBot 后再更新")
+        }
+        localInstallError = nil
         installing = true
         var handedOff = false
         defer {
@@ -1165,6 +1177,8 @@ final class AppUpdater {
                 let drainDeadline = Date().addingTimeInterval(30)
                 while true {
                     var allDrained = true
+                    var hadStatusFailure = false
+                    var observedActiveTotal = 0
                     for i in journalStore.journal.profiles.indices where journalStore.journal.profiles[i].wasActiveBeforeHandoff {
                         let profileURL = URL(fileURLWithPath: journalStore.journal.profiles[i].profileDir)
                         let stopPreempted: Bool
@@ -1178,10 +1192,17 @@ final class AppUpdater {
                             journalStore.journal.stopIntent = true
                             try await abortPreSwap(requestedPhase: "stop_preempted", reason: "排空期间检测到停止后台指令，更新已取消")
                         }
-                        guard let handle = ipcByProfile[profileURL.path],
-                              let st = try? await handle.handoffStatus()
-                        else {
+                        guard let handle = ipcByProfile[profileURL.path] else {
                             allDrained = false
+                            hadStatusFailure = true
+                            continue
+                        }
+                        let st: JSONValue
+                        do {
+                            st = try await handle.handoffStatus()
+                        } catch {
+                            allDrained = false
+                            hadStatusFailure = true
                             continue
                         }
                         let desired = st["desiredState"]?.stringValue ?? ""
@@ -1191,11 +1212,17 @@ final class AppUpdater {
                             try await abortPreSwap(requestedPhase: "stop_preempted", reason: "排空期间检测到停止后台指令，更新已取消")
                         }
                         let activeTotal = st["workload"]?["activeTotal"]?.intValue ?? 0
-                        if activeTotal > 0 { allDrained = false }
+                        if activeTotal > 0 {
+                            allDrained = false
+                            observedActiveTotal += activeTotal
+                        }
                     }
                     if allDrained { break }
                     if Date() >= drainDeadline {
-                        try await abortPreSwap(requestedPhase: "deferred", reason: "后台任务正在执行，更新已延后")
+                        let reason = (hadStatusFailure && observedActiveTotal == 0)
+                            ? "无法查询后台排空状态，更新已延后"
+                            : "后台任务正在执行，更新已延后"
+                        try await abortPreSwap(requestedPhase: "deferred", reason: reason)
                     }
                     try? await Task.sleep(for: .milliseconds(150))
                 }
@@ -1460,6 +1487,8 @@ final class AppUpdater {
                     let readyDeadline = Date().addingTimeInterval(30)
                     var ready = false
                     var preempted = false
+                    // Keep only a stage code in the rollback journal, never raw IPC payloads.
+                    var waitingFor = "runtime_lock"
                     while Date() < readyDeadline {
                         // S3.23: Strict ledger check (ZERO `try?`!) during candidate readiness wait!
                         do {
@@ -1480,6 +1509,7 @@ final class AppUpdater {
                             try await executeRollback(failureReason: "candidate_crashed", failureMessage: "新版后台启动异常，已回退旧版本")
                         }
                         // S3.25: Require STRICT `(ownerPid, ownerCreateTime)` identity match before probing candidate health!
+                        waitingFor = "runtime_lock"
                         if let lockInfo = try? LocalDeviceController.inspectRuntimeLockRecord(profileDir: dir),
                            UpdateHandoffLiveGate.matchesRecordedIdentity(
                                lock: RecoveryLockInspection(active: lockInfo.active, ownerPid: lockInfo.ownerPid, ownerCreateTime: lockInfo.ownerCreateTime),
@@ -1487,8 +1517,15 @@ final class AppUpdater {
                                createTime: launched.processCreateTime
                            )
                         {
-                            if let probe = try? await LocalDeviceController.shared.connectCoordinatorIpc(profileDir: dir, appBundleURL: target) {
+                            waitingFor = "coordinator_ipc"
+                            if let probe = try? await LocalDeviceController.shared.connectCoordinatorIpc(
+                                profileDir: dir,
+                                appBundleURL: target,
+                                expectedPeerPid: launched.pid,
+                                expectedPeerCreateTime: launched.processCreateTime
+                            ) {
                                 defer { probe.close() }
+                                waitingFor = "health_reply"
                                 // S3.94 / S3.99: Use shared production IPC health mapper and explicitly reject `health.isDraining == true`!
                                 if let health = await UpdateHandoffLiveGate.probeDaemonHealthOverIpc(
                                     fetchPing: { try await probe.ping() },
@@ -1504,8 +1541,10 @@ final class AppUpdater {
                                         journalStore.persistTerminalBestEffort(phase: "verifying_candidates", error: localErr)
                                         try await executeRollback(failureReason: "candidate_local_error", failureMessage: "新版后台本地初始化失败，已回退旧版本")
                                     }
+                                    waitingFor = "local_ready"
                                     if health.localReady && health.runtimeLockHeld && health.dbReady && !health.isDraining {
                                         if health.hasLiveHerdrTerminals && !health.endpointsReclaimed {
+                                            waitingFor = "endpoints"
                                             if health.endpointReclaimFailedDefinitively {
                                                 journalStore.journal.profiles[idx].phase = "failed"
                                                 journalStore.journal.profiles[idx].error = "候选后台未能回收原有固定端点"
@@ -1549,7 +1588,7 @@ final class AppUpdater {
                         journalStore.journal.profiles[idx].phase = "failed"
                         journalStore.journal.profiles[idx].error = "新版后台未在 30 秒内完成本地就绪"
                         journalStore.persistTerminalBestEffort(phase: "verifying_candidates", error: journalStore.journal.profiles[idx].error)
-                        try await executeRollback(failureReason: "candidate_ready_timeout", failureMessage: "新版后台启动超时，已回退旧版本")
+                        try await executeRollback(failureReason: "candidate_ready_timeout, stage=\(waitingFor)", failureMessage: "新版后台启动超时，已回退旧版本")
                     }
                 }
 
@@ -1720,7 +1759,29 @@ final class AppUpdater {
         return appSupport.appendingPathComponent("NexBot/runtime-backup/\(handoffId)", isDirectory: true)
     }
 
-    nonisolated private static func strictDetachMount(_ mount: URL) throws {
+    /// Installs a newer build that an installer-image launch staged for this installation, through the same verified
+    /// handoff, background drain, atomic swap and rollback as a downloaded update.
+    func installPendingLocalUpdateIfNeeded() async {
+        let options = LaunchOptions.current
+        guard !options.fixture, !options.daemonAgent, normalLaunchEntered, handoffBlockMessage == nil,
+              !installing, !checking, inFlightRecoveryTask == nil, activeInstallHandoffId == nil,
+              MacInstallCoordinator.isUpdatableInstall(Bundle.main.bundleURL),
+              let pending = MacInstallCoordinator.takePendingLocalUpdate(installedBundle: Bundle.main.bundleURL)
+        else { return }
+        file = pending.app
+        readyOffer = nil
+        localCandidateVersion = pending.version
+        checkError = nil
+        status = .ready(pending.version)
+        do {
+            try await install()
+        } catch {
+            localInstallError = (error as? CoreError)?.message ?? "安装更新失败"
+        }
+    }
+
+    nonisolated private static func strictDetachMount(_ mount: URL?) throws {
+        guard let mount else { return }
         if (try? run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path])) != nil {
             return
         }
@@ -1730,12 +1791,15 @@ final class AppUpdater {
         throw CoreError(kind: .unsupported, message: "卸载更新镜像失败")
     }
 
-    nonisolated private static func detachMountOnly(_ mount: URL) {
+    nonisolated private static func detachMountOnly(_ mount: URL?) {
+        guard let mount else { return }
         _ = try? run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path])
     }
 
-    nonisolated private static func cleanupPreparedMount(_ mount: URL, work: URL) {
-        _ = try? run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path])
+    nonisolated private static func cleanupPreparedMount(_ mount: URL?, work: URL) {
+        if let mount {
+            _ = try? run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path])
+        }
         try? FileManager.default.removeItem(at: work)
     }
 
@@ -1764,22 +1828,39 @@ final class AppUpdater {
         }
     }
 
-    /// Mounts the DMG and validates the candidate app's Info.plist, deep codesign, `AppBundleIdentity`, AND bundle-anchored `runtime-manifest.json`.
+    /// Mounts the DMG (or copies a locally staged `.app` into private work space) and validates the candidate app's
+    /// Info.plist, deep codesign, `AppBundleIdentity`, AND bundle-anchored `runtime-manifest.json`.
     nonisolated private static func mountAndVerifyCandidate(
         dmg: URL,
         version: String,
         bundleID: String,
         isFixture: Bool
-    ) throws -> (app: URL, mount: URL, work: URL, candidateRootDigest: String, candidateIdentity: AppBundleIdentity) {
+    ) throws -> (app: URL, mount: URL?, work: URL, candidateRootDigest: String, candidateIdentity: AppBundleIdentity) {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("NexBotUpdate-\(UUID().uuidString)", isDirectory: true)
-        let mount = work.appendingPathComponent("mount", isDirectory: true)
-        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
-        try run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path, dmg.path])
-        let app = mount.appendingPathComponent("NexBot.app")
+        let mount: URL?
+        let app: URL
+        if dmg.pathExtension.lowercased() == "app" {
+            mount = nil
+            let candidateDir = work.appendingPathComponent("candidate", isDirectory: true)
+            try FileManager.default.createDirectory(at: candidateDir, withIntermediateDirectories: true)
+            app = candidateDir.appendingPathComponent("NexBot.app")
+            do {
+                try run("/usr/bin/ditto", [dmg.path, app.path])
+            } catch {
+                try? FileManager.default.removeItem(at: work)
+                throw error
+            }
+        } else {
+            let mountPoint = work.appendingPathComponent("mount", isDirectory: true)
+            try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+            try run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mountPoint.path, dmg.path])
+            mount = mountPoint
+            app = mountPoint.appendingPathComponent("NexBot.app")
+        }
         let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
         guard info?["CFBundleIdentifier"] as? String == bundleID, info?["CFBundleShortVersionString"] as? String == version,
               (try? run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])) != nil else {
-            try? run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path])
+            detachMountOnly(mount)
             try? FileManager.default.removeItem(at: work)
             throw CoreError(kind: .http, message: "更新文件不是有效的 NexBot", status: 0)
         }
@@ -1789,7 +1870,7 @@ final class AppUpdater {
             digest = try LocalDeviceController.verifyAppBundleExecutorManifest(appURL: app, isFixture: isFixture)
             identity = try Self.readBundleIdentity(appURL: app, isFixture: isFixture)
         } catch {
-            try? run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path])
+            detachMountOnly(mount)
             try? FileManager.default.removeItem(at: work)
             throw error
         }
@@ -1872,7 +1953,9 @@ struct UpdateBanner: View {
         if case .ready(let version) = updater.status {
             HStack(spacing: 10) {
                 Text("新版本 \(version) 已就绪").font(Theme.font(12)).foregroundStyle(Theme.foreground)
-                if let error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger) }
+                if let error = error ?? updater.localInstallError {
+                    Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
+                }
                 Spacer()
                 Button(updater.installing ? "正在更新…" : "立即更新") {
                     error = nil
@@ -1883,6 +1966,9 @@ struct UpdateBanner: View {
             .padding(.horizontal, 14).padding(.vertical, 8)
             .background(Theme.card)
             .overlay(alignment: .bottom) { Hairline(vertical: false) }
+            .onChange(of: updater.installing) { _, installing in
+                if installing { error = nil }
+            }
         }
     }
 }

@@ -25,6 +25,16 @@ func cliRequest(_ id: String = "r1", key: String = "d1:claude:s1", kind: CliRequ
 }
 
 final class CliAgentsTests: XCTestCase {
+    func testHarnessInstallRequiresExplicitDeviceSupport() throws {
+        var row: [String: Any] = ["engine": "codex", "installed": false, "canUpgrade": true, "running": 0]
+        XCTAssertNil(try decode(CliHarnessStatus.self, row).canInstall)
+        XCTAssertNil(try decode(CliHarnessStatus.self, row).updateAvailable)
+        row["updateAvailable"] = false
+        XCTAssertEqual(try decode(CliHarnessStatus.self, row).updateAvailable, false)
+        row["canInstall"] = true
+        XCTAssertEqual(try decode(CliHarnessStatus.self, row).canInstall, true)
+    }
+
     func testAutoApprovalUsesWorkspaceRulesAndProviderSelection() throws {
         let defaults = try decode(AutoApprovalSettings.self, ["enabled": false, "selection": NSNull(), "available": true,
                                                                "script": "", "defaultScript": "default", "version": 0] as [String: Any])

@@ -105,6 +105,8 @@ export interface PeerAuthPolicy {
   allowedGuiExecutables?: readonly string[];
   /** Allowed executable image paths / prefixes for registered update coordinators. */
   allowedUpdaterExecutables?: readonly string[];
+  /** An in-flight macOS swap may move the signed parent out of the installed bundle. */
+  verifyMacHandoffProbe?: (peer: PeerIdentity) => boolean;
   /** Allowed executable image paths for NSIS / uninstall-stop callers. */
   allowedUninstallerExecutables?: readonly string[];
   /** Explicit isolated dev/fixture mode whitelist. */
@@ -118,6 +120,7 @@ export interface PeerAuthDecision {
   allowed: boolean;
   tier: IpcPrivilegeTier | null;
   reason: string;
+  probeOnly?: boolean;
 }
 
 export const MAX_UNIX_SOCKET_UTF8_BYTES = 100;
@@ -138,7 +141,7 @@ function pathMatchesList(actual: string | null, allowed: readonly string[] | und
 }
 
 /**
- * Pure four-tier OS peer authorization evaluator (R11).
+ * Four-tier OS peer authorization evaluator (R11).
  * Cross-user peers are unconditionally rejected. Signed/packaged builds enforce code signature
  * + bundle/image path matching; `uninstall_stop` is strictly confined and never escalates.
  */
@@ -241,6 +244,15 @@ export function authorizePeer(peer: PeerIdentity | null | undefined, policy: Pee
 
   if (isUninstallPath) {
     return { allowed: true, tier: "uninstall_stop", reason: "verified_uninstaller_executable" };
+  }
+
+  // 0.2.99 sends only the installed path as its first --updater-exe. Never add
+  // a temporary bundle to either permanent allowlist, even for a signed peer.
+  if (
+    macBundleMatch && policy.requireCodeSignature && policy.expectedMacTeamId && signatureOk &&
+    !peer.claimedRole && policy.verifyMacHandoffProbe?.(peer)
+  ) {
+    return { allowed: true, tier: "update_coordinator", reason: "mac_handoff_probe", probeOnly: true };
   }
 
   if (policy.allowSameUserPublicState) {
@@ -457,6 +469,7 @@ export interface DaemonIpcEvent {
 export interface AuthenticatedConnection {
   readonly id: number;
   readonly peer: PeerIdentity;
+  readonly probeOnly?: boolean;
   tier: IpcPrivilegeTier;
   sendEvent(event: string, payload: unknown): void;
   close(): void;
@@ -774,6 +787,7 @@ export class DaemonIpcServer {
       id: connId,
       peer,
       tier: auth.tier,
+      probeOnly: auth.probeOnly,
       sendEvent: (event, payload) => writeLine({ event, payload }),
       close: () => { if (!socket.destroyed) socket.destroy(); },
     };
@@ -839,7 +853,13 @@ export class DaemonIpcServer {
       return;
     }
 
-    if (!isOpAllowedForTier(op, conn.tier)) {
+    if (
+      !isOpAllowedForTier(op, conn.tier) ||
+      (conn.probeOnly && (
+        (op !== "ping" && op !== "handoff_status") ||
+        !this.options.policy.verifyMacHandoffProbe?.(conn.peer)
+      ))
+    ) {
       sendReply({ id, ok: false, code: "forbidden", error: `Operation '${op}' is not authorized for tier '${conn.tier}'` });
       return;
     }

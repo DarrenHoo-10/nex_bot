@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 const css = readFileSync(fileURLToPath(new URL("./workbench.css", import.meta.url)), "utf8");
 const themeCss = readFileSync(fileURLToPath(new URL("../theme.css", import.meta.url)), "utf8");
 const plushCss = readFileSync(fileURLToPath(new URL("../plush.css", import.meta.url)), "utf8");
+const phoneSessionsCss = readFileSync(fileURLToPath(new URL("./phone-sessions.css", import.meta.url)), "utf8");
 const toneCss = readFileSync(fileURLToPath(new URL("../tone.css", import.meta.url)), "utf8");
 const motionCss = readFileSync(fileURLToPath(new URL("../motion.css", import.meta.url)), "utf8");
 const cliAgentsCss = readFileSync(fileURLToPath(new URL("./cli-agents.css", import.meta.url)), "utf8");
@@ -110,5 +111,13 @@ describe("workbench tree styles", () => {
     expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row\[data-level\]\s*\{[^}]*min-height:\s*44px;/);
     expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row\[data-level\]:not\(\[data-level="0"\]\)\s*\{[^}]*min-height:\s*38px;/);
     expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row-title\s*\{[^}]*font-size:\s*14px;/);
+  });
+
+  it("anchors child session pills at bottom-right so time and status stay vertically aligned across rows", () => {
+    expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row\[data-parent\]\s+:is\(\.na-row-bottom,\s*\.na-worker-line\)\s*\{[^}]*padding-inline-end:\s*42px;/);
+    expect(plushCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.na-child-count\s*\{[^}]*position:\s*absolute;[^}]*inset-inline-end:\s*6px;[^}]*bottom:\s*2px;/);
+    expect(phoneSessionsCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.cli-row\[data-parent\]\s+:is\(\.na-row-bottom,\s*\.na-worker-line\)\s*\{[^}]*padding-inline-end:\s*50px;/);
+    expect(phoneSessionsCss).toMatch(/\.na-stage\s+\.cli-app\s+\.cli-list\s+\.na-child-count\s*\{[^}]*position:\s*absolute;[^}]*inset-inline-end:\s*6px;[^}]*bottom:\s*2px;/);
+    expect(phoneSessionsCss).toMatch(/\.na-sr\.cli-chip\s*\{[^}]*padding:\s*0;/);
   });
 });

@@ -705,6 +705,7 @@ export interface CliRequestWire {
 export interface CliRequestView {
   reviewReason?: string;
   mobileTitle?: string;
+  mobileSubtitle?: string;
   mobilePreview?: string;
   id: string;
   key: CliSessionKey;
@@ -758,9 +759,13 @@ export interface CliAttentionDispatch {
   question?: string;
   doneWhen: string[];
 }
+export type CliSeenSource = "explicit" | "desktop-auto" | "mobile";
+export const CLI_SEEN_SOURCES: readonly CliSeenSource[] = ["explicit", "desktop-auto", "mobile"];
+
 export interface CliAttentionView {
   /** Pre-redacted by Core for lock screens. Never use raw error or tool details here. */
   mobileTitle?: string;
+  mobileSubtitle?: string;
   mobilePreview?: string;
   key: CliSessionKey;
   phase: CliAttentionPhase;
@@ -772,6 +777,8 @@ export interface CliAttentionView {
   since: number;
   /** Silent read receipt opportunity for a focused pane before a result surfaces. */
   pendingResult?: boolean;
+  /** Mobile-only read receipt opportunity during the 20s grace after desktop auto-seen cleared desktop unread. */
+  mobilePendingResult?: boolean;
   dispatch?: CliAttentionDispatch;
   /** the last turn's error text, only with phase "error" */
   error?: string;
@@ -864,10 +871,10 @@ export interface CliError {
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1159,6 +1166,7 @@ export interface CliDeviceView {
   id: string;
   name: string;
   online: boolean;
+  wakeable?: boolean;
   cliAgents: CliAgentsCapability | null;
   accounts?: CliAccountView[];
 }
@@ -1199,6 +1207,7 @@ export const CLI_OPS = [
   "auth_cancel",
   "stop_session",
   "harness_status",
+  "harness_install",
   "harness_upgrade",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
@@ -1312,6 +1321,7 @@ export interface CliOpArgs {
   auth_cancel: { flowId: string };
   stop_session: { ref: CliSessionRef; force?: boolean };
   harness_status: { refresh?: boolean };
+  harness_install: { engine: CliEngine };
   harness_upgrade: { engine: CliEngine };
 }
 
@@ -1319,7 +1329,10 @@ export interface CliHarnessStatus {
   engine: CliEngine;
   installed: boolean;
   version?: string;
+  canInstall?: boolean;
   canUpgrade: boolean;
+  /** Absent when the device could not compare its version with the vendor channel. */
+  updateAvailable?: boolean;
   running: number;
 }
 
@@ -1327,6 +1340,8 @@ export interface CliHarnessUpgradeResult {
   engine: CliEngine;
   ok: boolean;
   upgraded: boolean;
+  /** Only true when the installed version was checked against the release channel. */
+  current?: boolean;
   previousVersion?: string;
   version?: string;
   error?: string;
@@ -1500,7 +1515,8 @@ export interface CliOpResult {
   auth_submit: { flow: CliAuthFlowView };
   auth_cancel: { ok: true };
   stop_session: { stopped: boolean };
-  harness_status: { harnesses: CliHarnessStatus[] };
+  harness_status: { harnesses: CliHarnessStatus[]; capability?: CliAgentsCapability };
+  harness_install: { harness: CliHarnessStatus; capability: CliAgentsCapability };
   harness_upgrade: CliHarnessUpgradeResult;
 }
 
@@ -1550,6 +1566,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   auth_cancel: 10_000,
   stop_session: 15_000,
   harness_status: 20_000,
+  harness_install: 300_000,
   harness_upgrade: 300_000,
 };
 
@@ -1574,6 +1591,7 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "auth_submit",
   "auth_cancel",
   "stop_session",
+  "harness_install",
   "harness_upgrade",
 ]);
 
@@ -1734,7 +1752,7 @@ export type ServerMessage =
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
   /** session-scoped next-step prompt suggestion (empty text clears it) */
   | { type: "suggestion"; key: CliSessionKey; text: string; id?: string; turnId?: string; source?: CliSuggestionSource }
-  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
+  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number; mobileCompletions?: CliAttentionView[] }
   | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView }
   | { type: "pong" };
@@ -2160,6 +2178,7 @@ function deviceView(value: unknown): CliDeviceView {
     id: deviceIdOf(o.id),
     name: str(o.name, CLI_LIMITS.deviceName),
     online: bool(o.online),
+    ...(present(o, "wakeable") ? { wakeable: bool(o.wakeable) } : {}),
     cliAgents: o.cliAgents === null ? null : capability(o.cliAgents),
     accounts,
   });
@@ -2332,6 +2351,7 @@ function requestView(value: unknown): CliRequestView {
     summary: fields.summary,
     reviewReason: optStr(o, "reviewReason", 500),
     mobileTitle: optStr(o, "mobileTitle", 120),
+    mobileSubtitle: optStr(o, "mobileSubtitle", 64),
     mobilePreview: optStr(o, "mobilePreview", 280),
     detail: fields.detail,
     options: fields.options,
@@ -2372,7 +2392,9 @@ function attentionView(value: unknown): CliAttentionView {
     counted: bool(o.counted),
     since: int(o.since, 0, COUNTER_MAX),
     pendingResult: optBool(o, "pendingResult"),
+    mobilePendingResult: optBool(o, "mobilePendingResult"),
     mobileTitle: optStr(o, "mobileTitle", 120),
+    mobileSubtitle: optStr(o, "mobileSubtitle", 64),
     mobilePreview: optStr(o, "mobilePreview", 280),
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,
@@ -2535,6 +2557,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
   stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
   harness_status: (o) => pick({ refresh: optBool(o, "refresh") }),
+  harness_install: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   harness_upgrade: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   history_image: (o) => {
     const locator = str(o.locator, 90);
@@ -2714,7 +2737,8 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_cancel: () => ({ ok: true as const }),
   stop_session: (o) => ({ stopped: bool(o.stopped) }),
-  harness_status: (o) => ({ harnesses: harnessStatusList(o.harnesses) }),
+  harness_status: (o) => pick({ harnesses: harnessStatusList(o.harnesses), capability: present(o, "capability") ? capability(o.capability) : undefined }),
+  harness_install: (o) => ({ harness: harnessStatusRow(o.harness), capability: capability(o.capability) }),
   harness_upgrade: (o) => harnessUpgradeResult(o),
 };
 
@@ -2724,7 +2748,9 @@ function harnessStatusRow(value: unknown): CliHarnessStatus {
     engine: oneOf(row.engine, CLI_ENGINES),
     installed: bool(row.installed),
     version: optStr(row, "version", 128),
+    canInstall: optBool(row, "canInstall"),
     canUpgrade: bool(row.canUpgrade),
+    updateAvailable: optBool(row, "updateAvailable"),
     running: int(row.running, 0, MAX_SESSIONS),
   });
 }
@@ -2738,11 +2764,16 @@ function harnessUpgradeResult(o: Rec): CliHarnessUpgradeResult {
     engine: oneOf(o.engine, CLI_ENGINES),
     ok: bool(o.ok),
     upgraded: bool(o.upgraded),
+    current: optBool(o, "current"),
     previousVersion: optStr(o, "previousVersion", 128),
     version: optStr(o, "version", 128),
     error: optStr(o, "error", 512),
     output: optStr(o, "output", 8192),
   });
+}
+
+export function parseCliHarnessStatus(value: unknown): CliHarnessStatus | null {
+  return guard(() => harnessStatusRow(value));
 }
 
 export function parseCliHarnessStatuses(value: unknown): CliHarnessStatus[] | null {
@@ -3437,6 +3468,9 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           sessions: arr(o.sessions, CLI_LIMITS.listSessions).map(attentionView),
           needsYou: int(o.needsYou, 0, 1_000_000),
           unread: int(o.unread, 0, 1_000_000),
+          ...(present(o, "mobileCompletions")
+            ? { mobileCompletions: arr(o.mobileCompletions, CLI_LIMITS.listSessions).map(attentionView) }
+            : {}),
         };
       case "cli.accounts":
         return { type: "cli.accounts", deviceId: deviceIdOf(o.deviceId), accounts: parseCliAccountViews(o.accounts) ?? fail() };
