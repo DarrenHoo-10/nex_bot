@@ -113,9 +113,10 @@ export class LibraryComposer {
     if (!options.composeEnabled || !personal.enabled(bot)) return;
     const idle = () => !store.get("SELECT 1 FROM tasks WHERE status='running' AND ended_at IS NULL LIMIT 1");
     if (!idle()) return;
-    const remaining = effectiveDailyBudget(Number(settings.daily_budget)) - memoryUsage(store, bot);
-    // Leave room for both completion reservations and the next extraction pass.
-    if (remaining < 16_000) return;
+    const budgetLimit = effectiveDailyBudget(Number(settings.daily_budget));
+    const remaining = budgetLimit === null ? null : budgetLimit - memoryUsage(store, bot);
+    // Leave room for both completion reservations and the next extraction pass when a daily budget is active.
+    if (remaining !== null && remaining < 16_000) return;
     const candidates = this.chapters().filter(c => this.eligible(bot, c));
     let priorFailures = 0;
     const input = candidates.find(c => {
@@ -123,7 +124,7 @@ export class LibraryComposer {
       priorFailures = Number(previous?.failures ?? 0);
       if (previous?.ready || Number(previous?.next_at ?? 0) > at || priorFailures > retry.length) return false;
       const size = tokens(JSON.stringify(inputsFor(c)));
-      return size <= Math.min(personal.window(settings), 5000) && remaining >= 16_000 + 2 * size;
+      return size <= Math.min(personal.window(settings), 5000) && (remaining === null || remaining >= 16_000 + 2 * size);
     });
     if (!input) return;
     this.due = at + 60_000;

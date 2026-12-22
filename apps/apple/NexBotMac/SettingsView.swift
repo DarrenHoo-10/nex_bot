@@ -169,7 +169,7 @@ private struct OutlineButton: View {
     var body: some View {
         Button(action: action) {
             Text(title).font(Theme.font(12, weight: .medium))
-                .foregroundStyle(danger ? (hovering ? .white : Theme.danger) : Theme.foreground)
+                .foregroundStyle(danger ? (hovering ? Theme.onDanger : Theme.danger) : Theme.foreground)
                 .padding(.horizontal, 14).frame(height: 34)
                 .background(danger && hovering ? Theme.danger : (hovering ? Theme.wash : Theme.card), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(danger && hovering ? Theme.danger : Theme.borderStrong))

@@ -253,6 +253,9 @@ public final class CliAgentsModel {
     public var onWorkspaceCleared: (@MainActor () -> Void)?
     /// Called when a session is removed/deleted from the workspace so app-level send/draft state drops it.
     public var onSessionDeleted: (@MainActor (_ key: CliSessionKey) -> Void)?
+    /// Parses the newest replies of a stored session off the main thread before they are shown, so opening it does not do
+    /// that inside the push animation. Set by the phone app.
+    @ObservationIgnored public var prepareReplies: (@Sendable ([String]) async -> Void)?
     /// True while the app is in front; notifications are only for when it is not.
     public var isForeground: @MainActor () -> Bool = { true }
     /// Optional per-session suppression predicate (used on iOS so foreground notifications still surface outside the active session).
@@ -343,6 +346,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var authorizedScope: String?
     @ObservationIgnored private var awaitingCacheAuthorization = false
     @ObservationIgnored private var hasServerList = false
+    @ObservationIgnored private var protectedSessions: (scope: String, keys: [CliSessionKey])?
     @ObservationIgnored private var directorySaveTask: Task<Void, Never>?
     @ObservationIgnored private var directorySaveDirty = false
     @ObservationIgnored private var directorySaveScope: String?
@@ -1405,10 +1409,7 @@ public final class CliAgentsModel {
         decision: CliDecision,
         answers: [String: String]? = nil
     ) async throws {
-        try await clientProvider().cliAnswer(id: requestId, decision: decision, answers: answers, always: false)
-        touch()
-        requests.markAnswered(sessionKey, requestId, decision, always: false)
-        scheduleExpiry()
+        try await submitAnswer(key: sessionKey, id: requestId, decision: decision, answers: answers, always: false)
         if var current = board {
             current.waiting.removeAll { $0.requestId == requestId }
             board = current
@@ -1477,6 +1478,10 @@ public final class CliAgentsModel {
             cachedTails[key] = cached
             if let cursors = cached?.olderCursors, !cursors.isEmpty {
                 olderPageCursors[key, default: []].formUnion(cursors)
+            }
+            if let cached, !cached.items.isEmpty, transcripts[key] == nil, let prepareReplies {
+                await prepareReplies(cached.items.reversed().lazy.filter { $0.kind == .assistant }.prefix(12).map(\.text))
+                guard openGeneration[key] == generation, authorized, stream === openingStream else { return }
             }
             if let cached, !cached.items.isEmpty, transcripts[key] == nil {
                 var preview = Transcript()
@@ -2992,9 +2997,21 @@ public final class CliAgentsModel {
     }
 
     private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws {
-        try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
+        let issued = requests.records[key]?.first { $0.id == id }?.view.createdAt
+        let outcome: String?
+        do {
+            outcome = try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
+        } catch {
+            // A late HTTP error must not close a newer reissue received on the socket.
+            if decision == .allow, id.hasPrefix("codex-ask:"), CoreError.wrap(error).code == "unknown",
+               requests.records[key]?.first(where: { $0.id == id })?.view.createdAt == issued {
+                requests.markAnswered(key, id, decision, outcome: "unknown")
+                scheduleExpiry()
+            }
+            throw error
+        }
         touch()
-        requests.markAnswered(key, id, decision, always: always)
+        requests.markAnswered(key, id, decision, always: always, outcome: outcome)
         scheduleExpiry()
     }
 
@@ -3076,7 +3093,8 @@ public final class CliAgentsModel {
         for request in newRequests {
             guard !isNotificationSuppressed(for: request.key) else { continue }
             #if os(iOS)
-            guard mobileRoot(request.key)?.online == true, !notified.contains(request.key) else { continue }
+            guard mobileRoot(request.key)?.online == true, !notified.contains(request.key),
+                  rememberAttentionEvent("card:" + request.id) else { continue }
             let title = CliNotify.mobileTitle(request.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(request.mobileSubtitle)
             let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
@@ -3093,6 +3111,7 @@ public final class CliAgentsModel {
             #if os(iOS)
             guard mobileRoot(session.key) != nil else { continue }
             let att = attention(for: session.key)
+            guard att?.workerCards.isEmpty != false else { continue }
             let title = CliNotify.mobileTitle(att?.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(att?.mobileSubtitle)
             let waitingBody = "需要你确认一下"
@@ -3447,6 +3466,16 @@ public final class CliAgentsModel {
             #endif
             if attention != next { attention = next }
             #if os(iOS)
+            for view in views where !view.workerCards.isEmpty {
+                for card in view.workerCards {
+                    guard rememberAttentionEvent("card:" + card.id), previous != nil, notificationsOn,
+                          let notifier, mobileRoot(view.key) != nil,
+                          !isNotificationSuppressed(for: view.key) else { continue }
+                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle),
+                                    subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
+                                    body: card.preview, key: view.key, kind: .request)
+                }
+            }
             if previous == nil {
                 for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
                     _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
@@ -3463,7 +3492,7 @@ public final class CliAgentsModel {
                         let old = previous.byKey[view.key]
                         guard old?.phase != view.phase || old?.since != view.since else { return }
                     }
-                    guard let row = self.mobileRoot(view.key),
+                    guard !view.mobileSilent, let row = self.mobileRoot(view.key),
                           self.rememberAttentionEvent(eventID),
                           !self.isNotificationSuppressed(for: row.key) else { return }
                     let text = view.phase == .error ? "运行出错" : view.phase == .asked ? "有个问题等你确认" : "查看最新回复"
@@ -3528,28 +3557,36 @@ public final class CliAgentsModel {
         return Array(cursors)
     }
 
-    private func hotSessions() -> [CliSession] {
-        let eligible = sessions.filter { !$0.archived && !$0.hidden }
-        let sorted = eligible.sorted { lhs, rhs in
+    /// The `limit` most recent sessions that pass, newest first. The directory changes every few seconds on the main
+    /// actor, so keep the best few in one pass instead of sorting all of it.
+    static func mostRecent(_ sessions: [CliSession], limit: Int, where eligible: (CliSession) -> Bool) -> [CliSession] {
+        func newer(_ lhs: CliSession, _ rhs: CliSession) -> Bool {
             if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
             return lhs.key < rhs.key
         }
-        return Array(sorted.prefix(Self.hotSessionLimit))
+        var best: [CliSession] = []
+        best.reserveCapacity(limit + 1)
+        for session in sessions {
+            if best.count == limit, let last = best.last, !newer(session, last) { continue }
+            guard eligible(session) else { continue }
+            best.insert(session, at: best.firstIndex { newer(session, $0) } ?? best.endIndex)
+            if best.count > limit { best.removeLast() }
+        }
+        return best
+    }
+
+    private func hotSessions() -> [CliSession] {
+        Self.mostRecent(sessions, limit: Self.hotSessionLimit) { !$0.archived && !$0.hidden }
     }
 
     private func prefetchHotWindow() -> [CliSession] {
-        let eligible = sessions.filter {
+        Self.mostRecent(sessions, limit: Self.hotSessionLimit) {
             !$0.archived
                 && !$0.hidden
                 && subscribed[$0.key] == nil
                 && !CliLaunches.isLaunchKey($0.key)
                 && $0.state != .running
         }
-        let sorted = eligible.sorted { lhs, rhs in
-            if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
-            return lhs.key < rhs.key
-        }
-        return Array(sorted.prefix(Self.hotSessionLimit))
     }
 
     private func restoreCachedDirectory(scope: String) async {
@@ -3564,7 +3601,10 @@ public final class CliAgentsModel {
     private func directoryDidUpdate(fromServer: Bool) {
         if let scope = authorizedScope {
             let protected = hotSessions().map(\.key)
-            Task { await contentCache.setProtectedSessions(scope: scope, keys: protected) }
+            if protectedSessions?.scope != scope || protectedSessions?.keys != protected {
+                protectedSessions = (scope, protected)
+                Task { if await !contentCache.setProtectedSessions(scope: scope, keys: protected) { protectedSessions = nil } }
+            }
             if fromServer {
                 hasServerList = true
                 if directorySaveDirty, let prevScope = directorySaveScope, prevScope != scope {

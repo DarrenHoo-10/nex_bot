@@ -44,8 +44,14 @@ public final class WorkspaceStore {
     /// so read it at call time instead of keeping a copy.
     public private(set) var client: CoreClient
     /// Latest snapshot; nil until the first sync and while resyncing.
-    public private(set) var state: WorkspaceState?
-    private var cachedBots: [Bot] = []
+    public private(set) var state: WorkspaceState? { didSet { updateFirstCreatedBot() } }
+    private var cachedBots: [Bot] = [] { didSet { updateFirstCreatedBot() } }
+    /// ``Bot/firstCreatedID(in:)`` of ``bots``: every avatar asks for it, so rows must not each scan the directory.
+    public private(set) var firstCreatedBotID: String?
+    private func updateFirstCreatedBot() {
+        let next = Bot.firstCreatedID(in: bots)
+        if firstCreatedBotID != next { firstCreatedBotID = next }
+    }
     public private(set) var sync: SyncIdentity?
     /// The newest invalidation may precede the HTTP snapshot, especially on a slow connection.
     public private(set) var pendingGeneration: SyncIdentity?
@@ -85,6 +91,11 @@ public final class WorkspaceStore {
     @ObservationIgnored public var onSessionEnded: (@MainActor (SessionEnd) -> Void)?
     /// Local OS notification hook for new approvals and unread replies on non-active bots.
     @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind) -> Void)?
+    /// Parses the newest messages off the main thread before they are published, so opening a chat does not have to do
+    /// it inside the push animation. Set by the phone app; answers at once for messages it has already seen.
+    @ObservationIgnored public var prepareMessages: (@Sendable ([AgentMessage]) async -> Void)?
+    /// More than fill a phone screen; older rows are prepared after the chat is open.
+    private static let preparedMessages = 12
     @ObservationIgnored private var notifiedApprovalIDs: Set<String> = []
     @ObservationIgnored private var notifiedApprovalOrder: [String] = []
     @ObservationIgnored private var notifiedBotSeqs: [String: Int] = [:]
@@ -398,7 +409,7 @@ public final class WorkspaceStore {
 
     public func setResourceVisible(_ resource: String, _ visible: Bool) {
         let changed = visible ? visibleResources.insert(resource).inserted : visibleResources.remove(resource) != nil
-        if changed { serial += 1; scheduleRefresh(after: 0) }
+        if changed { serial += 1; restartRefresh() }
     }
     @ObservationIgnored private var activeTopic: (bot: String, id: String)?
     @ObservationIgnored private var needsLiveCatchUp = true
@@ -424,12 +435,15 @@ public final class WorkspaceStore {
     @ObservationIgnored private var sessionExpiry: Double?
     @ObservationIgnored private var refreshCeiling: Double?
     @ObservationIgnored private var sessionCoreID: String?
+    /// The Core a saved login belongs to, until the first sync confirms it (see ``AppModel/resumesFromSavedLogin``).
+    @ObservationIgnored var unverifiedCoreID: String?
     @ObservationIgnored private var persistRefresh: (@MainActor (LoginSession) async -> Void)?
     /// Clock for the refresh policy; tests replace it.
     @ObservationIgnored var now: @Sendable () -> Date = { Date() }
 
-    public init(client: CoreClient, timing: SyncTiming = SyncTiming()) {
-        self.client = client; self.timing = timing
+    /// `chatVisible` is what the first request asks for; see ``setChatVisible(_:)``.
+    public init(client: CoreClient, timing: SyncTiming = SyncTiming(), chatVisible: Bool = true) {
+        self.client = client; self.timing = timing; self.chatVisible = chatVisible
     }
 
     deinit { midnightTask?.cancel() }
@@ -470,7 +484,8 @@ public final class WorkspaceStore {
         }
         selectedBotID = botID
         if let botID { hydrateCachedHistory(for: botID) }
-        if started { openStream(); scheduleRefresh(after: 0) }
+        // Behind another page neither the stream nor the snapshot depends on the selection; ``setChatVisible(_:)`` loads it.
+        if started, chatVisible { openStream(); scheduleRefresh(after: 0) }
     }
 
     public func setChatVisible(_ visible: Bool) {
@@ -482,7 +497,7 @@ public final class WorkspaceStore {
             armConversationEntry(botID)
         }
         serial += 1
-        if started { openStream(); scheduleRefresh(after: 0) }
+        if started { openStream(); restartRefresh() }
     }
 
     public func watchTopic(botID: String, conversationID: String?) {
@@ -491,7 +506,7 @@ public final class WorkspaceStore {
         activeTopic = (botID, id)
         topicLiveReplies = []
         serial += 1
-        if started { openStream(); scheduleRefresh(after: 0) }
+        if started { openStream(); restartRefresh() }
     }
 
     public func leaveTopics(botID: String) {
@@ -499,7 +514,7 @@ public final class WorkspaceStore {
         activeTopic = nil
         topicLiveReplies = []
         serial += 1
-        if started { openStream(); scheduleRefresh(after: 0) }
+        if started { openStream(); restartRefresh() }
     }
 
     public func updateTopicLiveReplies(_ replies: [StreamingText], botID: String, conversationID: String) {
@@ -545,8 +560,11 @@ public final class WorkspaceStore {
               saved.utf8.count == 64,
               saved.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
         diskCacheScope = saved
-        Task { await LocalContentCache.shared.authorize(saved, cleanup: false) }
-        Task { [weak self] in await self?.restoreCachedBots(scope: saved) }
+        // The launch screen waits for this list, so authorize and read in one step.
+        Task { [weak self] in
+            await LocalContentCache.shared.authorize(saved, cleanup: false)
+            await self?.restoreCachedBots(scope: saved)
+        }
     }
 
     /// Opens the event stream and the fallback timer. A warm start waits for the stream's sync revision.
@@ -752,14 +770,15 @@ public final class WorkspaceStore {
     }
 
     func applyUserProfile(_ profile: UserProfile) {
-        if var s = state {
+        // Every snapshot brings the profile back; writing equal values would refresh all observers again.
+        if var s = state, s.userProfile != profile {
             s.userProfile = profile
             state = s
         }
         if var existing = account {
             existing.displayName = profile.nickname
             existing.nicknameQuota = profile.quota
-            account = existing
+            if account != existing { account = existing }
         } else {
             account = AccountStatus(authenticated: true, displayName: profile.nickname, nicknameQuota: profile.quota)
         }
@@ -821,6 +840,14 @@ public final class WorkspaceStore {
                 self.scheduleRefresh()
             }
         }
+    }
+
+    /// Replaces the scheduled or running refresh after `serial` moved on: the request in flight describes another page or
+    /// conversation and its answer would be dropped, so queueing behind it only costs a round trip.
+    private func restartRefresh() {
+        debounceTask?.cancel(); debounceTask = nil
+        refreshQueued = false
+        scheduleRefresh(after: 0)
     }
 
     func handle(_ event: StreamEvent) {
@@ -1033,6 +1060,13 @@ public final class WorkspaceStore {
         let next = try await client.workspaceState(page: chatVisible ? "chat" : "tasks",
             botID: chatVisible ? topic?.bot ?? current : nil, conversationID: topic?.id, resources: visibleResources.sorted())
         guard startedAt == serial else { return }
+        if let expected = unverifiedCoreID {
+            guard next.sync.coreId.isEmpty || next.sync.coreId == expected else {
+                endSession(SessionEnd(message: "Core 身份已变化，请重新登录", deleteCredential: true))
+                return
+            }
+            unverifiedCoreID = nil
+        }
         if let existing = pendingGeneration ?? sync, next.sync.isOlder(than: existing) { return }
         observeGeneration(next.sync)
         let request = serial
@@ -1042,8 +1076,9 @@ public final class WorkspaceStore {
         let target = conv?.focusedMessageID
         if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty {
             let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.privacyEpoch)")
-            UserDefaults.standard.set(scope, forKey: Self.savedScopePrefix + sessionID)
+            // Clearing the scope also removes the saved value, so an equal scope is already on disk.
             if diskCacheScope != scope {
+                UserDefaults.standard.set(scope, forKey: Self.savedScopePrefix + sessionID)
                 await LocalContentCache.shared.authorize(scope, retainedAgentScope: retainedAgentScope)
                 guard request == serial else { return }
                 diskCacheScope = scope
@@ -1152,6 +1187,10 @@ public final class WorkspaceStore {
                     history = prepended + history
                     backfilled += 1
                 }
+            }
+            if let prepareMessages, feed != nil {
+                await prepareMessages(history.suffix(Self.preparedMessages))
+                guard request == serial, selectedBotID == current else { return }
             }
             let feedSync = feed?.sync ?? next.sync
             let streaming = feed.map { page in
@@ -1263,7 +1302,11 @@ public final class WorkspaceStore {
                 guard seq > (notifiedBotSeqs[bot.id] ?? 0) else { continue }
                 notifiedBotSeqs[bot.id] = seq
             }
-            notify(reply.title, reply.body, bot.id, reply.kind)
+            if reply.kind == .knowledgeReminder {
+                notify(reply.title, "有新的主动提醒，打开 NexBot 查看", bot.id, .knowledgeReminder)
+            } else {
+                notify(reply.title, reply.body, bot.id, reply.kind)
+            }
             #else
             guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
             if bot.lastMessageIsKnowledgeReminder {
@@ -1295,6 +1338,7 @@ public final class WorkspaceStore {
         guard conv.messages.isEmpty, conv.loadedSync == nil else { return }
         Task { [weak self] in
             guard let self, let cached = await LocalContentCache.shared.load(Feed.self, scope: scope, key: "history:" + botID) else { return }
+            if let prepareMessages = self.prepareMessages { await prepareMessages(cached.messages.suffix(Self.preparedMessages)) }
             guard self.diskCacheScope == scope else { return }
             self.conversation(for: botID).hydratePreview(cached.messages, hasOlder: cached.hasOlder)
         }

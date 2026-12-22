@@ -1,5 +1,53 @@
 export type ManagedDevicePlatform = "linux" | "windows" | "macos" | "mobile" | "web" | "unknown";
 
+export type NexBotInstallKind =
+  | "windows-client"
+  | "mac-app"
+  | "linux-node"
+  | "core-host"
+  | "unknown";
+
+export type DeviceNexBotUpgradePhase =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "installing"
+  | "restarting"
+  | "succeeded"
+  | "failed";
+
+export interface DeviceNexBotUpgradeState {
+  phase: DeviceNexBotUpgradePhase;
+  requestId?: string;
+  targetVersion?: string;
+  previousVersion?: string;
+  progress?: number;
+  startedAt?: number;
+  updatedAt?: number;
+  error?: string;
+  output?: string;
+}
+
+export interface DeviceNexBotReportedInfo {
+  version?: string;
+  installKind?: NexBotInstallKind;
+  updatePlatform?: string;
+  canRemoteUpgrade?: boolean;
+  cannotUpgradeReason?: string;
+  serviceUnit?: string;
+  serviceScope?: "system" | "user" | "none";
+  runtimeMode?: "daemon" | "service" | "app" | "core";
+  guiAttached?: boolean;
+}
+
+export interface DeviceNexBotInfo extends DeviceNexBotReportedInfo {
+  latestVersion?: string;
+  updateAvailable?: boolean;
+  releaseNotes?: string;
+  publishedAt?: string;
+  upgrade?: DeviceNexBotUpgradeState;
+}
+
 export interface DeviceTelemetry {
   sampledAt: number;
   cpuPercent: number;
@@ -31,6 +79,7 @@ export interface ManagedDeviceView {
   activeSessions: number;
   engines: string[];
   telemetry?: DeviceTelemetry;
+  nexbot?: DeviceNexBotInfo;
   wakeable?: boolean;
   wakeState?: "idle" | "waking" | "failed";
   wakeError?: string;
@@ -39,10 +88,120 @@ export interface ManagedDeviceView {
   externalBotName?: string;
 }
 
+const NEXBOT_INSTALL_KINDS = new Set<NexBotInstallKind>([
+  "windows-client",
+  "mac-app",
+  "linux-node",
+  "core-host",
+  "unknown",
+]);
+const NEXBOT_UPGRADE_PHASES = new Set<DeviceNexBotUpgradePhase>([
+  "idle",
+  "checking",
+  "downloading",
+  "installing",
+  "restarting",
+  "succeeded",
+  "failed",
+]);
+const NEXBOT_UPDATE_PLATFORMS = new Set(["windows", "mac", "linux-x64", "linux-arm64"]);
+const NEXBOT_SERVICE_SCOPES = new Set(["system", "user", "none"]);
+const NEXBOT_RUNTIME_MODES = new Set(["daemon", "service", "app", "core"]);
+
 const finite = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+const cleanShortText = (value: unknown, maxLen: number): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.replace(/[\r\n\t\p{Cc}]/gu, " ").trim();
+  return trimmed ? trimmed.slice(0, maxLen) : undefined;
+};
+
+export function parseDeviceNexBotReportedInfo(raw: unknown): DeviceNexBotReportedInfo | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const input = raw as Record<string, unknown>;
+  const version = cleanShortText(input.version, 40);
+  const installKind = typeof input.installKind === "string" && NEXBOT_INSTALL_KINDS.has(input.installKind as NexBotInstallKind)
+    ? (input.installKind as NexBotInstallKind)
+    : undefined;
+  const updatePlatform = typeof input.updatePlatform === "string" && NEXBOT_UPDATE_PLATFORMS.has(input.updatePlatform)
+    ? input.updatePlatform
+    : undefined;
+  const canRemoteUpgrade = typeof input.canRemoteUpgrade === "boolean" ? input.canRemoteUpgrade : undefined;
+  const cannotUpgradeReason = cleanShortText(input.cannotUpgradeReason, 160);
+  const serviceUnit = typeof input.serviceUnit === "string" && /^[A-Za-z0-9@._-]{1,120}$/.test(input.serviceUnit.trim())
+    ? input.serviceUnit.trim()
+    : undefined;
+  const serviceScope = typeof input.serviceScope === "string" && NEXBOT_SERVICE_SCOPES.has(input.serviceScope)
+    ? (input.serviceScope as "system" | "user" | "none")
+    : undefined;
+  const runtimeMode = typeof input.runtimeMode === "string" && NEXBOT_RUNTIME_MODES.has(input.runtimeMode)
+    ? (input.runtimeMode as "daemon" | "service" | "app" | "core")
+    : undefined;
+  const guiAttached = typeof input.guiAttached === "boolean" ? input.guiAttached : undefined;
+
+  if (
+    version === undefined &&
+    installKind === undefined &&
+    updatePlatform === undefined &&
+    canRemoteUpgrade === undefined &&
+    serviceUnit === undefined &&
+    serviceScope === undefined &&
+    runtimeMode === undefined &&
+    guiAttached === undefined
+  ) {
+    return null;
+  }
+
+  return {
+    ...(version !== undefined ? { version } : {}),
+    ...(installKind !== undefined ? { installKind } : {}),
+    ...(updatePlatform !== undefined ? { updatePlatform } : {}),
+    ...(canRemoteUpgrade !== undefined ? { canRemoteUpgrade } : {}),
+    ...(cannotUpgradeReason !== undefined ? { cannotUpgradeReason } : {}),
+    ...(serviceUnit !== undefined ? { serviceUnit } : {}),
+    ...(serviceScope !== undefined ? { serviceScope } : {}),
+    ...(runtimeMode !== undefined ? { runtimeMode } : {}),
+    ...(guiAttached !== undefined ? { guiAttached } : {}),
+  };
+}
+
+export function parseDeviceNexBotUpgradeStatus(raw: unknown, fallbackNow = Date.now()): DeviceNexBotUpgradeState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const input = raw as Record<string, unknown>;
+  if (typeof input.phase !== "string" || !NEXBOT_UPGRADE_PHASES.has(input.phase as DeviceNexBotUpgradePhase)) {
+    return null;
+  }
+  const requestId = cleanShortText(input.requestId, 100);
+  const targetVersion = cleanShortText(input.targetVersion, 40);
+  const previousVersion = cleanShortText(input.previousVersion, 40);
+  const rawProgress = finite(input.progress);
+  const progress = rawProgress !== undefined ? Math.round(clamp(rawProgress, 0, 1) * 1000) / 1000 : undefined;
+  const startedAt = finite(input.startedAt);
+  const updatedAt = finite(input.updatedAt) ?? fallbackNow;
+  const error = cleanShortText(input.error, 512);
+  const output = typeof input.output === "string" && input.output.trim()
+    ? input.output.slice(-8192)
+    : undefined;
+
+  return {
+    phase: input.phase as DeviceNexBotUpgradePhase,
+    ...(requestId ? { requestId } : {}),
+    ...(targetVersion ? { targetVersion } : {}),
+    ...(previousVersion ? { previousVersion } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+    ...(startedAt !== undefined ? { startedAt: Math.max(0, Math.round(startedAt)) } : {}),
+    updatedAt: Math.max(0, Math.round(updatedAt)),
+    ...(error ? { error } : {}),
+    ...(output ? { output } : {}),
+  };
+}
+
+export function isNexBotUpgradeActive(phase: DeviceNexBotUpgradePhase | undefined): boolean {
+  return phase === "checking" || phase === "downloading" || phase === "installing" || phase === "restarting";
+}
 
 export function parseDeviceTelemetry(raw: unknown, fallbackNow = Date.now()): DeviceTelemetry | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;

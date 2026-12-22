@@ -73,7 +73,7 @@ export class WorkspacePush {
     const {
       token, environment, bundleId, cliEnabled, replyBotIds,
       activityToken, activityBotEnabled, activityCliEnabled,
-      notificationsEnabled, replyMode, mutedBotIds,
+      notificationsEnabled, replyMode, mutedBotIds, appearance = "system",
     } = data;
     if (activityToken != null && (typeof activityToken !== "string" || !/^(?:[0-9a-f]{2}){16,256}$/i.test(activityToken))) {
       throw new Error("实时活动令牌无效");
@@ -87,7 +87,8 @@ export class WorkspacePush {
       || (mutedBotIds != null && !validIdList(mutedBotIds))) {
       throw new Error("推送设备参数无效");
     }
-    if (data.platform !== "ios" || bundleId !== this.provider.topic || (environment !== "sandbox" && environment !== "production")
+    if ((appearance !== "system" && appearance !== "light" && appearance !== "dark")
+      || data.platform !== "ios" || bundleId !== this.provider.topic || (environment !== "sandbox" && environment !== "production")
       || typeof token !== "string" || !/^(?:[0-9a-f]{2}){16,256}$/i.test(token)
       || typeof cliEnabled !== "boolean" || !validIdList(replyBotIds)) throw new Error("推送设备参数无效");
     const client = this.store.get("SELECT client_instance_hash FROM client_sessions WHERE session_id=?", sessionId);
@@ -124,10 +125,10 @@ export class WorkspacePush {
       this.store.run(
         `UPDATE apns_devices
          SET activity_token=?,activity_hash=?,activity_bot_enabled=?,activity_cli_enabled=?,
-             alerts_enabled=?,reply_all_bots=?,muted_bot_ids=?
+             alerts_enabled=?,reply_all_bots=?,muted_bot_ids=?,appearance=?
          WHERE token_hash=?`,
         liveToken ? this.store.encrypt(liveToken) : null, liveHash, Number(botLive), Number(cliLive),
-        Number(alertsEnabled), Number(replyAllBots), JSON.stringify(storedMutedBots), tokenHash,
+        Number(alertsEnabled), Number(replyAllBots), JSON.stringify(storedMutedBots), appearance, tokenHash,
       );
       // An APNs address can outlive a login or installation id. Revoke other
       // owners synchronously before committing the replacement registration.
@@ -167,8 +168,15 @@ export class WorkspacePush {
       return [...snapshot.sessions, ...snapshot.mobileCompletions.filter(v => !seen.has(v.key))];
     };
     const phases = (sessions: CliAttentionView[]) => new Map(sessions.map(s => [s.key, phase(s)]));
-    let previous = phases(allViews(attention.snapshot()));
+    const initial = allViews(attention.snapshot());
+    let previous = phases(initial);
+    for (const view of initial) {
+      this.remember([view.key, phase(view), view.since].join(":"));
+      for (const card of view.workerCards ?? []) this.remember("card:" + card.id);
+    }
     for (const card of hub.requests()) this.remember("card:" + card.id);
+    const cardIds = (views: CliAttentionView[]) => new Set(views.flatMap(v => v.workerCards?.map(c => c.id) ?? []));
+    let previousCards = cardIds(initial);
     const deviceSubtitle = (deviceId: string | undefined) => {
       if (!deviceId) return undefined;
       const row = this.store.get(
@@ -196,10 +204,21 @@ export class WorkspacePush {
       const views = allViews(snapshot);
       const before = previous;
       previous = phases(views);
+      const priorCards = previousCards;
+      previousCards = cardIds(views);
       for (const view of views) {
-        if (view.dispatch || (!view.counted && view.phase !== "asked" && view.phase !== "done") || before.get(view.key) === phase(view)) continue;
+        if (view.dispatch || (!view.counted && view.phase !== "asked" && view.phase !== "done")) continue;
+        const freshCards = view.workerCards?.filter(card => !this.recent.has("card:" + card.id)
+          && !priorCards.has(card.id)) ?? [];
+        const changed = before.get(view.key) !== phase(view);
+        if (!changed && !freshCards.length) continue;
         const session = root(view.key);
         if (!session || session.hidden || session.archived) continue;
+        for (const card of freshCards) {
+          this.enqueue({ event: "card:" + card.id, cliSessionKey: view.key,
+            title: view.mobileTitle || "Agent 会话", subtitle: view.mobileSubtitle, body: card.preview });
+        }
+        if (!changed || view.mobileSilent || (view.phase === "needs_you" && view.workerCards?.length)) continue;
         if (view.phase === "needs_you") {
           // A card may precede the first list delta. Only show user-visible requests, never a held review.
           if (!session.online) continue;
@@ -251,7 +270,7 @@ export class WorkspacePush {
   }
 
   async deliver(alert: Alert) {
-    if (this.closed) return;
+    if (this.closed || this.recent.has(alert.event)) return;
     const devices = this.store.all(`SELECT * FROM apns_devices WHERE workspace_id=? AND owner_user_id=? AND bundle_id=? AND retry_after<=?`,
       this.store.workspace, this.store.owner, this.provider.topic, now()).filter(device => subscribed(device, alert));
     if (!devices.length) return;
@@ -291,16 +310,15 @@ export class WorkspacePush {
     const soundKey = JSON.stringify([device.session_id, device.device_id, device.environment, thread]);
     const completion = "cliSessionKey" in alert
       ? alert.completedAt !== undefined
-      : alert.kind === "reply" && Boolean(alert.report) && !alert.urgent;
-    const passiveChat = "botID" in alert && alert.kind === "reply" && !alert.urgent && !alert.report;
+      : alert.kind === "reply" && !alert.reminderMessageId && !alert.urgent;
     let delivery: { "interruption-level": "active" | "passive"; sound?: "default" };
     if (completion) {
       // Show completion results directly on the lock screen without sound or consuming urgent cooldown.
       delivery = { "interruption-level": "active" };
-    } else if (passiveChat) {
+    } else if ("botID" in alert && alert.reminderMessageId) {
       delivery = { "interruption-level": "passive" };
     } else if (at - (this.lastSound.get(soundKey) ?? -Infinity) < 30_000) {
-      delivery = { "interruption-level": "passive" };
+      delivery = { "interruption-level": "active" };
     } else {
       this.lastSound.set(soundKey, at);
       for (const [key, time] of this.lastSound) if (at - time >= 30_000) this.lastSound.delete(key);

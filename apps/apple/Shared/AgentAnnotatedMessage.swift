@@ -557,9 +557,9 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseInk = platformColor(ink)
-        let linkColor = platformColor(onAccent ? Theme.onUserBubble : Theme.brandInk)
-        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.16) : Theme.wash)
-        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.18) : Theme.brandSoft)
+        let linkColor = platformColor(Theme.brandInk)
+        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.wash)
+        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.12) : Theme.brandSoft)
         appendInlines(
             nodes,
             to: result,
@@ -680,9 +680,9 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
         let result = NSMutableAttributedString()
         let baseInk = platformColor(ink)
         let markerColor = platformColor(onAccent ? ink.opacity(0.78) : Theme.muted)
-        let linkColor = platformColor(onAccent ? Theme.onUserBubble : Theme.brandInk)
-        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.16) : Theme.wash)
-        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.18) : Theme.brandSoft)
+        let linkColor = platformColor(Theme.brandInk)
+        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.wash)
+        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.12) : Theme.brandSoft)
         let blockGap: CGFloat = inList ? fontSize * 0.42 : fontSize * 0.72
 
         func appendParagraphBreak() {
@@ -2223,7 +2223,7 @@ struct AgentSelectionFloatingOverlay: View {
             Button(action: commitSave) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .bold))
-                    .foregroundStyle(canSave ? Theme.onInk : Theme.nexAgentMuted)
+                    .foregroundStyle(canSave ? Theme.primaryForeground : Theme.nexAgentMuted)
                     .frame(width: 30, height: 30)
                     .background(canSave ? Theme.nexAgentSolid : Theme.nexAgentInset, in: Circle())
             }

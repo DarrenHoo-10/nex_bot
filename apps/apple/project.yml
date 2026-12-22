@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.2.103"
-    CURRENT_PROJECT_VERSION: "107"
+    MARKETING_VERSION: "0.2.104"
+    CURRENT_PROJECT_VERSION: "108"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
@@ -173,6 +173,16 @@ targets:
       - path: ../../public/companions/plush/blue.webp
         buildPhase: resources
       - path: ../../public/companions/plush/blue-eyes.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/green.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/apricot.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/iris.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/petal.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/slate.webp
         buildPhase: resources
     info:
       path: NexActivityWidget/Info.plist

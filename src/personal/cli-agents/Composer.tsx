@@ -152,6 +152,11 @@ function mergeById<T extends { id: string }>(older: readonly T[], newer: readonl
   return out;
 }
 
+export function hasComposerDraft(id:string){
+  const extra=getExtras(id);
+  return !!drafts.get(id)?.text.trim() || extra.files.length>0 || extra.restored.length>0 || extra.pastes.length>0;
+}
+
 export function discardComposerDraft(id:string){ drafts.delete(id);restoredRetries.delete(id);floatFailures.delete(id);floatPending.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
 
 /** What was typed while a session was being started follows it to the session it became. */
@@ -247,6 +252,8 @@ export interface ComposerProps {
   compactOutstanding?: boolean;
   /** True while a prior send is awaiting reply, tail turn is projected running, or the outbox already holds entries. */
   queueBusy?: boolean;
+  /** Core is still delivering a message. It refuses Stop until the session has taken it. */
+  handingOver?: boolean;
   onUploadPreview?(preview: AttachmentPreview | null): void;
   onInterrupt(): Promise<unknown>;
   steerQuestionId?: string;
@@ -277,7 +284,7 @@ export interface ComposerProps {
   onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, header, suggestion, onDismissSuggestion }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, handingOver, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, header, suggestion, onDismissSuggestion }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -690,7 +697,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   }, [showSuggestion, normalizedSuggestion, change, dismissSuggestion, draftRef]);
   // a new session may start without a message: it only opens the CLI in that folder
   const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : (hasBody || hasAttachments)) && (extra.goal===null || !!goal);
-  const stopOnly = mode.kind==="send" && mode.running && !sending && !(hasBody || hasAttachments || compactCommand);
+  const stopOnly = mode.kind==="send" && mode.running && !handingOver && !sending && !(hasBody || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
   const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || Boolean(queueBusy));

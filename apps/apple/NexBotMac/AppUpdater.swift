@@ -39,6 +39,9 @@ final class AppUpdater {
     @ObservationIgnored private var localCandidateVersion: String?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var checking = false
+    @ObservationIgnored private var remoteUpgradeProgressReporter: (@MainActor (String, Double) -> Void)?
+    @ObservationIgnored private var remoteUpgradeLastProgress: Double = -1
+    @ObservationIgnored private var remoteUpgradeInFlight = false
     let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 
     /// Mandatory startup gate (`S3.07` / `S3.20` / `S3.21` / `S3.34` / `S3.39` / `S3.40`):
@@ -337,6 +340,7 @@ final class AppUpdater {
                 Task { @MainActor [weak self] in
                     if case .downloading(let v, _) = self?.status, v == version {
                         self?.status = .downloading(version, fraction)
+                        self?.remoteUpgradeProgressReporter?(version, fraction)
                     }
                 }
             }
@@ -368,7 +372,108 @@ final class AppUpdater {
         }
     }
 
-    func install() async throws {
+    struct RemoteUpgradeReport: Sendable {
+        let requestId: String
+        let phase: String
+        let previousVersion: String?
+        let targetVersion: String?
+        let progress: Double?
+        let error: String?
+
+        func toIpcParams() -> [String: Any] {
+            var map: [String: Any] = [
+                "requestId": requestId,
+                "phase": phase,
+            ]
+            if let previousVersion, !previousVersion.isEmpty { map["previousVersion"] = previousVersion }
+            if let targetVersion, !targetVersion.isEmpty { map["targetVersion"] = targetVersion }
+            if let progress { map["progress"] = progress }
+            if let error, !error.isEmpty { map["error"] = error }
+            return map
+        }
+    }
+
+    /// Remote background upgrade triggered from the Devices page via `desktop-daemon` IPC.
+    /// Returns `true` when the app is quitting/restarting into the updated bundle.
+    @discardableResult
+    func performRemoteUpgrade(
+        requestId: String,
+        targetVersion: String?,
+        client: CoreClient,
+        reportStatus: @escaping @MainActor (RemoteUpgradeReport) async -> Void
+    ) async -> Bool {
+        guard !remoteUpgradeInFlight, !installing else { return false }
+        remoteUpgradeInFlight = true
+        remoteUpgradeLastProgress = -1
+        let previousVersion = current
+        remoteUpgradeProgressReporter = { [weak self] version, fraction in
+            guard let self else { return }
+            if fraction <= 0 || fraction >= 1 || abs(fraction - self.remoteUpgradeLastProgress) >= 0.04 {
+                self.remoteUpgradeLastProgress = fraction
+                let report = RemoteUpgradeReport(
+                    requestId: requestId,
+                    phase: "downloading",
+                    previousVersion: previousVersion,
+                    targetVersion: version,
+                    progress: fraction,
+                    error: nil
+                )
+                Task { @MainActor in
+                    await reportStatus(report)
+                }
+            }
+        }
+        defer {
+            remoteUpgradeProgressReporter = nil
+            remoteUpgradeLastProgress = -1
+            remoteUpgradeInFlight = false
+        }
+
+        func makeReport(
+            phase: String,
+            version: String? = nil,
+            progress: Double? = nil,
+            error: String? = nil
+        ) -> RemoteUpgradeReport {
+            RemoteUpgradeReport(
+                requestId: requestId,
+                phase: phase,
+                previousVersion: previousVersion,
+                targetVersion: version ?? targetVersion,
+                progress: progress,
+                error: error
+            )
+        }
+
+        await reportStatus(makeReport(phase: "checking"))
+        await check(client, background: false)
+        switch status {
+        case .current:
+            await reportStatus(makeReport(phase: "succeeded", version: current, progress: 1))
+            return false
+        case .failed(let message):
+            await reportStatus(makeReport(phase: "failed", error: message))
+            return false
+        case .ready(let version):
+            await reportStatus(makeReport(phase: "installing", version: version, progress: 1))
+            do {
+                try await install(onBeforeQuit: {
+                    await reportStatus(makeReport(phase: "restarting", version: version, progress: 1))
+                    try? await Task.sleep(for: .milliseconds(250))
+                })
+                return true
+            } catch {
+                let message = (error as? CoreError)?.message ?? error.localizedDescription
+                await reportStatus(makeReport(phase: "failed", version: version, error: message))
+                return false
+            }
+        default:
+            await reportStatus(makeReport(phase: "failed", error: checkError ?? "更新尚未就绪"))
+            return false
+        }
+    }
+
+    func install(onBeforeQuit: (@MainActor () async -> Void)? = nil) async throws {
         guard case .ready(let version) = status, let file, !installing, inFlightRecoveryTask == nil else { return }
         guard MacInstallCoordinator.isUpdatableInstall(Bundle.main.bundleURL) else {
             throw CoreError(kind: .unsupported, message: "当前从安装镜像运行，请打开已安装的 NexBot 后再更新")
@@ -635,6 +740,7 @@ final class AppUpdater {
             )
             keepWorkForRelaunch = true
             handedOff = true
+            await onBeforeQuit?()
             TerminationCoordinator.shared.requestQuit(reason: .appUpdateInstall)
             return
         }
@@ -1673,6 +1779,7 @@ final class AppUpdater {
                         Self.detachMountOnly(prepared.mount)
                         mountDetached = true
                         handedOff = true
+                        await onBeforeQuit?()
                         TerminationCoordinator.shared.requestQuit(reason: .appUpdateInstall)
                         return
                     case .keepCurrentGui(_, let msg):
@@ -1716,6 +1823,7 @@ final class AppUpdater {
                     Self.detachMountOnly(prepared.mount)
                     mountDetached = true
                     handedOff = true
+                    await onBeforeQuit?()
                     TerminationCoordinator.shared.requestQuit(reason: .appUpdateInstall)
                     return
                 case .keepCurrentGui(_, let msg):

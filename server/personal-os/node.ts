@@ -44,7 +44,11 @@ import {
   type ComputerPreviewPauseReason,
 } from "../../shared/computer-preview.ts";
 import type { CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
-import type { DeviceTelemetry } from "../../shared/device-telemetry.ts";
+import type {
+  DeviceNexBotReportedInfo,
+  DeviceNexBotUpgradeState,
+  DeviceTelemetry,
+} from "../../shared/device-telemetry.ts";
 import { StreamMasker, maskDeep, parseExactSecretTemplate, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
 
 interface CpuSnapshot { idle: number; total: number }
@@ -491,6 +495,13 @@ export interface DeviceNodeRuntimeOptions {
   profileName?: string;
   /** Optional client machine identifier sent in `hello` so Core can backfill pre-migration `machine_id`. */
   machineId?: string;
+  /** Optional NexBot installation info reported in `hello` and `nexbot.info` frames. */
+  nexbot?: DeviceNexBotReportedInfo | (() => DeviceNexBotReportedInfo | undefined);
+  /** Optional handler invoked when Core requests a remote background NexBot upgrade on this device. */
+  onNexBotUpgrade?: (
+    request: { requestId: string; targetVersion?: string },
+    report: (status: Omit<DeviceNexBotUpgradeState, "requestId" | "updatedAt">) => void,
+  ) => Promise<void> | void;
   /** Desktop native keep-awake / wake / lock-state helper (off by default for Core built-in, Linux, and fixtures). */
   powerHelper?: PowerHelperOptions | false;
   /** Connection probe, wake coalescing, and reconnect backoff options. */
@@ -617,6 +628,8 @@ export class DeviceNode {
   private readonly onSystemWakeCallback?: (reason: string) => void;
   private readonly onScopeBound?: (scope: { origin: string; workspaceCoreId: string; deviceId: string; scopeKey: string }) => void;
   private readonly machineId?: string;
+  private readonly nexbotProvider?: () => DeviceNexBotReportedInfo | undefined;
+  private readonly onNexBotUpgrade?: DeviceNodeRuntimeOptions["onNexBotUpgrade"];
   private connectionGeneration = 0;
   private boundGeneration = 0;
   private activeSyncProtocol = 1;
@@ -1142,6 +1155,7 @@ export class DeviceNode {
     if (!ws || this.socket !== ws || ws.readyState !== WebSocket.OPEN || this.stopping || !this.config) return;
     const cli = this.bridge;
     const ident = this.identity();
+    const nexbot = this.nexbotProvider?.();
     this.lastReportedCollectorIdentity = `${ident.tokendanceInstallationId ?? ""}|${ident.collectorOwner}|${ident.collectorError ?? ""}`;
     const computer = this.config.computer === true && this.computer.available();
     const computerPreview = computer ? this.computer.supportsPreview() : undefined;
@@ -1161,9 +1175,26 @@ export class DeviceNode {
           }
         : {}),
       ...(this.machineId ? { machineId: this.machineId } : {}),
+      ...(nexbot ? { nexbot } : {}),
       identity: ident,
       platform: ident.platform,
     }));
+  }
+  sendNexBotInfo(override?: DeviceNexBotReportedInfo) {
+    const ws = this.socket;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.binding || this.stopping) return;
+    const info = override ?? this.nexbotProvider?.();
+    if (!info) return;
+    try {
+      ws.send(JSON.stringify({ type: "nexbot.info", info }));
+    } catch { /* ignore send race on closing socket */ }
+  }
+  sendNexBotUpgradeStatus(status: DeviceNexBotUpgradeState) {
+    const ws = this.socket;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.binding || this.stopping) return;
+    try {
+      ws.send(JSON.stringify({ type: "nexbot.upgrade.status", ...status }));
+    } catch { /* ignore send race on closing socket */ }
   }
   private syncComputerPreviewCapability(previousSupportsPreview?: boolean) {
     const currentSupports = this.computer.supportsPreview();
@@ -1624,6 +1655,12 @@ export class DeviceNode {
     this.onSystemWakeCallback = runtimeOptions.onSystemWake;
     this.onScopeBound = runtimeOptions.onScopeBound;
     this.machineId = typeof runtimeOptions.machineId === "string" && runtimeOptions.machineId.trim() ? runtimeOptions.machineId.trim() : undefined;
+    this.nexbotProvider = typeof runtimeOptions.nexbot === "function"
+      ? runtimeOptions.nexbot
+      : runtimeOptions.nexbot
+        ? () => runtimeOptions.nexbot as DeviceNexBotReportedInfo
+        : undefined;
+    this.onNexBotUpgrade = runtimeOptions.onNexBotUpgrade;
     const home = agent?.homedir ?? os.homedir();
     const telemetry = resolveTelemetryPaths({
       nodeDir: dir,
@@ -2112,6 +2149,39 @@ export class DeviceNode {
     }
     if (event.type === "computer.preview") {
       this.handleComputerPreview(ws, event);
+      return;
+    }
+    if (event.type === "nexbot.upgrade") {
+      if (!this.binding || this.boundGeneration !== gen || ws !== this.socket) return;
+      const requestId = text(event.requestId, 100);
+      if (!requestId) return;
+      const targetVersion = typeof event.targetVersion === "string" && event.targetVersion.trim()
+        ? event.targetVersion.trim().slice(0, 40)
+        : undefined;
+      if (!this.onNexBotUpgrade) {
+        this.sendNexBotUpgradeStatus({
+          phase: "failed",
+          requestId,
+          ...(targetVersion ? { targetVersion } : {}),
+          updatedAt: now(),
+          error: "当前设备不支持远程后台升级",
+        });
+        return;
+      }
+      const report = (status: Omit<DeviceNexBotUpgradeState, "requestId" | "updatedAt">) => {
+        this.sendNexBotUpgradeStatus({
+          ...status,
+          requestId,
+          updatedAt: now(),
+        });
+      };
+      void Promise.resolve(this.onNexBotUpgrade({ requestId, targetVersion }, report)).catch((err: unknown) => {
+        report({
+          phase: "failed",
+          ...(targetVersion ? { targetVersion } : {}),
+          error: err instanceof Error && err.message ? err.message : "后台升级失败",
+        });
+      });
       return;
     }
     if (event.type === "cancel") {

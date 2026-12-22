@@ -5,9 +5,12 @@ import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -17,9 +20,14 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.nexorai.nexbot.MainActivity
 import com.nexorai.nexbot.R
+import com.nexorai.nexbot.ui.CompanionLook
 import java.security.MessageDigest
 import kotlin.math.min
 
@@ -31,14 +39,20 @@ import kotlin.math.min
  * non-sensitive status copy with VISIBILITY_PRIVATE.
  */
 class NotificationNotifier(private val context: Context) : Notifier {
-    private val recentLock = Any()
+    private val manager = requireNotNull(context.getSystemService(NotificationManager::class.java))
     private val lastSound = mutableMapOf<String, Long>()
     private val recentEvents = LinkedHashSet<String>()
-    private val avatarLock = Any()
-    private var botAvatarLoaded = false
-    private var botAvatar: Bitmap? = null
-    private var agentAvatarLoaded = false
-    private var agentAvatar: Bitmap? = null
+    private val avatars = android.util.LruCache<CompanionLook, Bitmap>(6)
+    private val dismissed = "${context.packageName}.MESSAGE_DISMISSED"
+
+    init {
+        // The application owns this notifier for the lifetime of the process.
+        ContextCompat.registerReceiver(context, object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                synchronized(this@NotificationNotifier) { runCatching { removeEmptySummaries() } }
+            }
+        }, IntentFilter(dismissed), ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
 
     override fun approval(botId: String, botName: String) {
         approval(botId = botId, botName = botName, accountDigest = null, eventId = null)
@@ -54,16 +68,18 @@ class NotificationNotifier(private val context: Context) : Notifier {
         accountDigest: String?,
         eventId: String?,
         preview: String?,
+        look: CompanionLook?,
     ) {
         if (botId.isBlank()) return
-        val safeName = sanitizeNotificationLine(botName, context.getString(R.string.app_name), MAX_TITLE_CHARS)
         post(
             tag = botTag(botId),
             id = BOT_NOTIFICATION_ID,
             kind = TARGET_BOT,
             targetId = botId,
-            title = context.getString(R.string.notification_approval, safeName),
-            text = sanitizeNotificationLine(preview, context.getString(R.string.notification_approval_body), MAX_BODY_CHARS),
+            title = botName,
+            text = preview,
+            status = NoticeStatus.Waiting,
+            look = look,
             accountDigest = accountDigest,
             eventId = eventId,
         )
@@ -76,17 +92,19 @@ class NotificationNotifier(private val context: Context) : Notifier {
         eventId: String?,
         preview: String?,
         urgent: Boolean,
+        look: CompanionLook?,
+        report: Boolean,
     ) {
         if (botId.isBlank()) return
-        val safeName = sanitizeNotificationLine(botName, context.getString(R.string.app_name), MAX_TITLE_CHARS)
         post(
             tag = botTag(botId),
             id = BOT_NOTIFICATION_ID,
             kind = TARGET_BOT,
             targetId = botId,
-            title = context.getString(R.string.notification_reply, safeName),
-            text = sanitizeNotificationLine(preview, context.getString(R.string.notification_reply_body), MAX_BODY_CHARS),
-            passive = !urgent,
+            title = botName,
+            text = preview,
+            status = replyStatus(urgent, report, preview),
+            look = look,
             accountDigest = accountDigest,
             eventId = eventId,
         )
@@ -101,60 +119,74 @@ class NotificationNotifier(private val context: Context) : Notifier {
         passive: Boolean,
     ) {
         if (sessionKey.isBlank()) return
-        val safeTitle = sanitizeNotificationLine(
-            title,
-            context.getString(R.string.notification_cli_default_title),
-            MAX_TITLE_CHARS,
-        )
-        val safeBody = sanitizeNotificationLine(
-            body,
-            context.getString(R.string.notification_cli_waiting),
-            MAX_BODY_CHARS,
-        )
         post(
             tag = cliTag(sessionKey),
             id = CLI_NOTIFICATION_ID,
             kind = TARGET_CLI,
             targetId = sessionKey,
-            title = safeTitle,
-            text = safeBody,
-            passive = passive,
+            title = title,
+            text = body,
+            status = cliStatus(sessionKey, eventId, passive),
+            look = CompanionLook.Green,
             accountDigest = accountDigest,
             eventId = eventId,
         )
     }
 
     override fun cancelBot(botId: String) {
-        if (botId.isBlank()) return
-        runCatching { NotificationManagerCompat.from(context).cancel(botTag(botId), BOT_NOTIFICATION_ID) }
+        if (botId.isNotBlank()) cancelChild(botTag(botId), BOT_NOTIFICATION_ID)
     }
 
     override fun cancelCliSession(sessionKey: String) {
-        if (sessionKey.isBlank()) return
-        runCatching { NotificationManagerCompat.from(context).cancel(cliTag(sessionKey), CLI_NOTIFICATION_ID) }
+        if (sessionKey.isNotBlank()) cancelChild(cliTag(sessionKey), CLI_NOTIFICATION_ID)
     }
 
-    override fun cancelAllMessageNotifications() {
-        synchronized(recentLock) {
-            recentEvents.clear()
-            lastSound.clear()
-        }
-        val systemManager = context.getSystemService(NotificationManager::class.java)
+    @Synchronized
+    private fun cancelChild(tag: String, id: Int) {
         runCatching {
-            systemManager?.activeNotifications?.forEach { active ->
-                if (active.tag?.startsWith(TAG_PREFIX) == true) {
-                    systemManager.cancel(active.tag, active.id)
-                }
-            }
-            // Also clear legacy untagged notifications from older versions without touching PhoneAccess.
-            NotificationManagerCompat.from(context).apply {
-                cancel(BOT_NOTIFICATION_ID)
-                cancel(CLI_NOTIFICATION_ID)
-            }
+            manager.cancel(tag, id)
+            removeEmptySummaries(tag)
         }
     }
 
-    override fun isSystemEnabled(): Boolean {
+    private fun removeEmptySummaries(removed: String? = null) {
+        // Auto-cancel may already have removed the tapped child before navigation.
+        val active = manager.activeNotifications
+        for (summary in active) {
+            val group = summary.tag ?: continue
+            if (summary.id != SUMMARY_ID || !group.startsWith(GROUP_PREFIX)) continue
+            // Cancelling a summary also removes all remaining children.
+            val hasChild = active.any {
+                it.notification.group == group && it.id != SUMMARY_ID && it.tag != removed
+            }
+            if (!hasChild) manager.cancel(group, SUMMARY_ID)
+        }
+    }
+
+    @Synchronized
+    override fun cancelAllMessageNotifications() {
+        recentEvents.clear()
+        lastSound.clear()
+        runCatching {
+            manager.activeNotifications.forEach { active ->
+                if (active.tag?.startsWith(TAG_PREFIX) == true) manager.cancel(active.tag, active.id)
+            }
+            manager.cancel(BOT_NOTIFICATION_ID)
+            manager.cancel(CLI_NOTIFICATION_ID)
+        }
+        // Shortcuts carry conversation titles and must not outlive the account.
+        runCatching {
+            messageShortcuts().map { it.id }.takeIf { it.isNotEmpty() }
+                ?.let { ShortcutManagerCompat.removeLongLivedShortcuts(context, it) }
+        }
+    }
+
+    private fun enabled(channel: String) =
+        manager.getNotificationChannel(channel)?.importance?.let { it != NotificationManager.IMPORTANCE_NONE } == true
+
+    override fun isSystemEnabled(): Boolean = allowed() && (enabled(ACTION_CHANNEL) || enabled(QUIET_CHANNEL))
+
+    private fun allowed(): Boolean {
         val compat = NotificationManagerCompat.from(context)
         if (!compat.areNotificationsEnabled()) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -162,25 +194,17 @@ class NotificationNotifier(private val context: Context) : Notifier {
                 PackageManager.PERMISSION_GRANTED
             if (!granted) return false
         }
-        val systemManager = context.getSystemService(NotificationManager::class.java)
-        val channel = systemManager?.getNotificationChannel(CHANNEL_ID)
-        if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) return false
         return true
     }
 
     private fun rememberEvent(accountDigest: String?, eventId: String?): Boolean {
         val cleanId = eventId?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-        val key = "${accountDigest.orEmpty()}|$cleanId"
-        synchronized(recentLock) {
-            if (!recentEvents.add(key)) return false
-            if (recentEvents.size > MAX_RECENT_EVENTS) {
-                val oldest = recentEvents.iterator().next()
-                recentEvents.remove(oldest)
-            }
-            return true
-        }
+        if (!recentEvents.add("${accountDigest.orEmpty()}|$cleanId")) return false
+        if (recentEvents.size > MAX_RECENT_EVENTS) recentEvents.remove(recentEvents.first())
+        return true
     }
 
+    @Synchronized
     @SuppressLint("MissingPermission")
     private fun post(
         tag: String,
@@ -188,139 +212,148 @@ class NotificationNotifier(private val context: Context) : Notifier {
         kind: String,
         targetId: String,
         title: String,
-        text: String,
+        text: String?,
+        status: NoticeStatus,
+        look: CompanionLook?,
         accountDigest: String?,
         eventId: String?,
-        passive: Boolean = false,
     ) {
-        if (!isSystemEnabled()) return
+        if (!allowed()) return
+        if (!enabled(status.channel)) {
+            cancelChild(tag, id)
+            return
+        }
         if (!rememberEvent(accountDigest, eventId)) return
-        val intent = buildNotificationIntent(context, kind, targetId, accountDigest)
+        val agent = kind == TARGET_CLI
+        val fallback = if (agent) R.string.notification_cli_default_title else R.string.app_name
+        val subject = sanitizeNotificationLine(title, context.getString(fallback), MAX_TITLE_CHARS)
+        val body = notificationBody(text, status)
+        val group = GROUP_PREFIX + accountDigest.orEmpty()
         val pending = PendingIntent.getActivity(
             context,
             requestCodeFor(kind, targetId),
-            intent,
+            buildNotificationIntent(context, kind, targetId, accountDigest),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val quiet = passive || synchronized(recentLock) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            lastSound.entries.removeAll { now - it.value >= 30_000L }
-            if (tag in lastSound) true else {
-                lastSound[tag] = now
-                false
-            }
-        }
-        val isAgent = kind == TARGET_CLI
-        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            // Keep the monochrome companion silhouette required by Android for the status bar,
-            // and tint its badge with the matching NexAgent / NexBot companion colour.
+        val delete = PendingIntent.getBroadcast(
+            context, 0,
+            Intent(dismissed).setPackage(context.packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val now = android.os.SystemClock.elapsedRealtime()
+        lastSound.entries.removeAll { now - it.value >= 30_000L }
+        val key = "$group|$tag"
+        val repeat = key in lastSound
+        val mode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val night = mode == Configuration.UI_MODE_NIGHT_YES
+        val color = notificationColor(agent, night)
+        val timestamp = System.currentTimeMillis()
+        fun base() = NotificationCompat.Builder(context, status.channel)
             .setSmallIcon(R.drawable.ic_notification)
-            .setColor(if (isAgent) COLOR_AGENT else COLOR_BOT)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setSilent(quiet)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setColor(color)
+            .setWhen(timestamp)
+            .setShowWhen(true)
+            .setCategory(status.category)
+            .setSubText(status.label)
+        val publicVersion = base().setContentTitle(context.getString(R.string.app_name)).build()
+        val builder = base()
+            .setContentTitle(subject)
+            .setContentText(body)
+            .setGroup(group)
+            .setSilent(!status.action || repeat)
+            .setOnlyAlertOnce(repeat)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .setAutoCancel(true)
+            .setDeleteIntent(delete)
             .setContentIntent(pending)
-        plushAvatar(isAgent)?.let { builder.setLargeIcon(it) }
-        val notification = builder.build()
-        runCatching { NotificationManagerCompat.from(context).notify(tag, id, notification) }
-    }
-
-    private fun plushAvatar(isAgent: Boolean): Bitmap? = synchronized(avatarLock) {
-        if (isAgent) {
-            if (!agentAvatarLoaded) {
-                agentAvatar = buildPlushAvatar(isAgent = true)
-                agentAvatarLoaded = true
-            }
-            agentAvatar
+        val avatar = look?.let(::plushAvatar)
+        val shortcut = avatar?.let { conversation(tag, subject, it, buildNotificationIntent(context, kind, targetId, accountDigest)) }
+        if (shortcut != null) {
+            // Android puts a conversation's picture on the left without any backdrop, so only the plush shows.
+            val sender = Person.Builder().setName(subject).setKey(shortcut.id).setIcon(IconCompat.createWithBitmap(avatar)).build()
+            builder.setShortcutInfo(shortcut).setStyle(
+                NotificationCompat.MessagingStyle(Person.Builder().setName(context.getString(R.string.notification_self)).build())
+                    .addMessage(body, timestamp, sender),
+            )
         } else {
-            if (!botAvatarLoaded) {
-                botAvatar = buildPlushAvatar(isAgent = false)
-                botAvatarLoaded = true
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(body)).setLargeIcon(avatar)
+        }
+        runCatching {
+            manager.notify(tag, id, builder.build())
+            if (status.action && !repeat) lastSound[key] = now
+            val hasSibling = manager.activeNotifications.any {
+                it.notification.group == group && it.id != SUMMARY_ID && it.tag != tag
             }
-            botAvatar
+            if (hasSibling) {
+                val channel = if (enabled(QUIET_CHANNEL)) QUIET_CHANNEL else status.channel
+                val summary = NotificationCompat.Builder(context, channel)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentTitle(context.getString(R.string.app_name))
+                    .setGroup(group)
+                    .setGroupSummary(true)
+                    .setSilent(true)
+                    .setOnlyAlertOnce(true)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(publicVersion)
+                    .build()
+                manager.notify(group, SUMMARY_ID, summary)
+            }
         }
     }
 
     /**
-     * Composites the bundled WebP plush body + eyes with the exact placement and tilt from
-     * `PlushTabIcon.swift` onto a soft circular backdrop so Android's circular large-icon
-     * mask never clips the plush silhouette.
+     * Publishes the long-lived shortcut a conversation notification needs. Null before Android 13, where it
+     * could not be kept out of the launcher's long-press menu, or when the system declines it.
      */
-    private fun buildPlushAvatar(isAgent: Boolean): Bitmap? = runCatching {
-        val rawSize = runCatching {
-            context.resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width)
-        }.getOrDefault(128)
-        val size = rawSize.coerceIn(128, 192)
-        val bodyName = if (isAgent) "green" else "blue"
-        val eyesName = if (isAgent) "green-eyes" else "blue-eyes"
-        val faceX = if (isAgent) 0.4553f else 0.414f
-        val faceY = if (isAgent) 0.5027f else 0.542f
-        val faceWidth = if (isAgent) 0.467f else 0.466f
-        val faceTilt = if (isAgent) 8.6f else -9.4f
-        val backdrop = if (isAgent) BACKDROP_AGENT else BACKDROP_BOT
+    private fun conversation(tag: String, title: String, avatar: Bitmap, open: Intent): ShortcutInfoCompat? = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@runCatching null
+        val shortcut = ShortcutInfoCompat.Builder(context, tag)
+            .setShortLabel(title)
+            .setLongLived(true)
+            .setExcludedFromSurfaces(ShortcutInfoCompat.SURFACE_LAUNCHER)
+            .setIcon(IconCompat.createWithBitmap(avatar))
+            .setIntent(open.setAction(Intent.ACTION_VIEW))
+            .build()
+        // Background publishing is rate limited, so an unchanged conversation is not published again.
+        val known = messageShortcuts().firstOrNull { it.id == tag }
+        if (known?.shortLabel?.toString() != title) ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+        shortcut.takeIf { messageShortcuts().any { it.id == tag } }
+    }.getOrNull()
 
-        val body = decodePlushAsset(bodyName)
-        val eyes = if (body != null) decodePlushAsset(eyesName) else null
-        if (body == null || eyes == null) {
-            body?.recycle()
-            eyes?.recycle()
-            if (isAgent) return@runCatching null
-            val fallback = BitmapFactory.decodeResource(context.resources, R.drawable.ic_launcher_plush)
-                ?: return@runCatching null
-            return@runCatching try {
-                renderBackdropIcon(size, backdrop) { canvas, paint, ox, oy, plushSize ->
-                    drawScaledFit(canvas, fallback, ox, oy, plushSize, paint)
-                }
-            } finally {
-                fallback.recycle()
-            }
-        }
+    private fun messageShortcuts() = ShortcutManagerCompat.getShortcuts(
+        context,
+        ShortcutManagerCompat.FLAG_MATCH_DYNAMIC or ShortcutManagerCompat.FLAG_MATCH_CACHED,
+    ).filter { it.id.startsWith(TAG_PREFIX) }
+
+    private fun plushAvatar(look: CompanionLook): Bitmap? {
+        avatars.get(look)?.let { return it }
+        val body = decodePlushAsset(look.file) ?: return null
+        val eyes = decodePlushAsset(if (look == CompanionLook.Green) "green-eyes" else "blue-eyes")
         try {
-            renderBackdropIcon(size, backdrop) { canvas, paint, ox, oy, plushSize ->
-                drawScaledFit(canvas, body, ox, oy, plushSize, paint)
-                val eyesW = plushSize * faceWidth
-                val eyesH = eyesW * (eyes.height.toFloat() / eyes.width.toFloat().coerceAtLeast(1f))
-                val eyeCx = ox + plushSize * faceX
-                val eyeCy = oy + plushSize * faceY
-                canvas.save()
-                try {
-                    canvas.translate(eyeCx, eyeCy)
-                    canvas.rotate(faceTilt)
-                    canvas.drawBitmap(eyes, null, RectF(-eyesW / 2f, -eyesH / 2f, eyesW / 2f, eyesH / 2f), paint)
-                } finally {
-                    canvas.restore()
-                }
-            }
+            if (eyes == null) return null
+            val size = 192
+            val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val box = size * .92f
+            val offset = (size - box) / 2f
+            drawScaledFit(canvas, body, offset, offset, box, paint)
+            canvas.translate(offset + box * look.x, offset + box * look.y)
+            canvas.rotate(look.tilt)
+            val width = box * look.width
+            drawScaledFit(canvas, eyes, -width / 2f, -width / 2f, width, paint)
+            avatars.put(look, output)
+            return output
         } finally {
             body.recycle()
-            eyes.recycle()
+            eyes?.recycle()
         }
-    }.getOrNull()
+    }
 
     private fun decodePlushAsset(name: String): Bitmap? = runCatching {
         context.assets.open("$PLUSH_ASSET_DIR/$name.webp").use { BitmapFactory.decodeStream(it) }
     }.getOrNull()
-
-    private fun renderBackdropIcon(
-        size: Int,
-        backdropColor: Int,
-        drawPlush: (canvas: Canvas, paint: Paint, ox: Float, oy: Float, plushSize: Float) -> Unit,
-    ): Bitmap {
-        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = backdropColor }
-        val half = size / 2f
-        canvas.drawCircle(half, half, half, bgPaint)
-        val plushSize = size * 0.78f
-        val offset = (size - plushSize) / 2f
-        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        drawPlush(canvas, bitmapPaint, offset, offset, plushSize)
-        return output
-    }
 
     private fun drawScaledFit(canvas: Canvas, source: Bitmap, ox: Float, oy: Float, box: Float, paint: Paint) {
         val bw = source.width.toFloat().coerceAtLeast(1f)
@@ -334,24 +367,21 @@ class NotificationNotifier(private val context: Context) : Notifier {
     }
 
     companion object {
-        const val CHANNEL_ID = "nexbot"
+        private const val LEGACY_CHANNEL = "nexbot"
+        private const val TAG_PREFIX = "nexbot-msg:"
+        private const val GROUP_PREFIX = "${TAG_PREFIX}group:"
+        private const val SUMMARY_ID = 2103
         const val EXTRA_TARGET_KIND = "com.nexorai.nexbot.TARGET_KIND"
         const val EXTRA_BOT = "com.nexorai.nexbot.BOT_ID"
         const val EXTRA_CLI_SESSION = "com.nexorai.nexbot.CLI_SESSION_KEY"
         const val EXTRA_ACCOUNT_DIGEST = "com.nexorai.nexbot.ACCOUNT_DIGEST"
         const val TARGET_BOT = "bot"
         const val TARGET_CLI = "cli"
-        private const val TAG_PREFIX = "nexbot-msg:"
         private const val BOT_NOTIFICATION_ID = 2101
         private const val CLI_NOTIFICATION_ID = 2102
         private const val MAX_RECENT_EVENTS = 512
         private const val MAX_TITLE_CHARS = 60
-        private const val MAX_BODY_CHARS = 150
         private const val PLUSH_ASSET_DIR = "workspace/companions/plush"
-        private const val COLOR_AGENT = 0xFF1B9E73.toInt()
-        private const val COLOR_BOT = 0xFF3569E8.toInt()
-        private const val BACKDROP_AGENT = 0xFFE8F6F0.toInt()
-        private const val BACKDROP_BOT = 0xFFECF2FF.toInt()
 
         internal fun botTag(botId: String): String = "${TAG_PREFIX}bot:$botId"
 
@@ -383,17 +413,73 @@ class NotificationNotifier(private val context: Context) : Notifier {
 
         fun createChannel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                context.getString(R.string.notification_channel),
-                NotificationManager.IMPORTANCE_DEFAULT,
-            ).apply {
-                description = context.getString(R.string.notification_channel_description)
+            val old = manager.getNotificationChannel(LEGACY_CHANNEL)
+            for (id in listOf(ACTION_CHANNEL, QUIET_CHANNEL)) {
+                // Recreating an existing channel can lower its importance.
+                if (manager.getNotificationChannel(id) != null) continue
+                val name = if (id == ACTION_CHANNEL) R.string.notification_action else R.string.notification_quiet
+                val channel = NotificationChannel(id, context.getString(name), initialImportance(id, old?.importance))
+                if (id == QUIET_CHANNEL) channel.setSound(null, null)
+                manager.createNotificationChannel(channel)
             }
-            manager.createNotificationChannel(channel)
+            if (old != null) manager.deleteNotificationChannel(LEGACY_CHANNEL)
         }
     }
 }
+
+internal const val ACTION_CHANNEL = "nexbot_action"
+internal const val QUIET_CHANNEL = "nexbot_quiet"
+
+internal fun initialImportance(id: String, legacy: Int?): Int = when {
+    legacy == NotificationManager.IMPORTANCE_NONE -> NotificationManager.IMPORTANCE_NONE
+    id == ACTION_CHANNEL -> NotificationManager.IMPORTANCE_HIGH
+    else -> NotificationManager.IMPORTANCE_LOW
+}
+
+internal enum class NoticeStatus(val action: Boolean, val label: String, val category: String) {
+    Waiting(true, "等你处理", NotificationCompat.CATEGORY_REMINDER),
+    Error(true, "出错", NotificationCompat.CATEGORY_ERROR),
+    Done(false, "已完成", NotificationCompat.CATEGORY_STATUS),
+    Reply(false, "新回复", NotificationCompat.CATEGORY_MESSAGE);
+
+    val channel get() = if (action) ACTION_CHANNEL else QUIET_CHANNEL
+}
+
+internal fun cliStatus(key: String, eventId: String?, passive: Boolean) = when {
+    passive -> NoticeStatus.Done
+    eventId?.startsWith("att:$key:error:") == true -> NoticeStatus.Error
+    else -> NoticeStatus.Waiting
+}
+
+private val ERROR_CUE = Regex("^错误[：:]|受阻|未完成|未能|出错|失败|异常|中断|超时|不足|无效|拒绝|断开|过期|受限|无法")
+
+internal fun replyStatus(urgent: Boolean, report: Boolean, preview: String?) = when {
+    !urgent -> if (report) NoticeStatus.Done else NoticeStatus.Reply
+    preview?.trimEnd()?.lastOrNull() in listOf('？', '?') -> NoticeStatus.Waiting
+    ERROR_CUE.containsMatchIn(preview.orEmpty()) -> NoticeStatus.Error
+    else -> NoticeStatus.Waiting
+}
+
+internal fun notificationBody(text: String?, status: NoticeStatus): String {
+    val fallback = when (status) {
+        NoticeStatus.Waiting -> "请确认下一步操作"
+        NoticeStatus.Error -> "请查看出错原因"
+        NoticeStatus.Done -> "查看任务结果"
+        NoticeStatus.Reply -> "查看最新回复"
+    }
+    return when (val line = sanitizeNotificationLine(text, fallback, 150)) {
+        "有一项操作待你批准" -> "请确认是否允许这项操作"
+        "发来新消息" -> "查看最新回复"
+        else -> line
+    }
+}
+
+internal fun notificationColor(agent: Boolean, night: Boolean): Int = when {
+    agent && night -> 0xFF68DDB4
+    agent -> 0xFF087653
+    night -> 0xFF9AB9FF
+    else -> 0xFF285AC7
+}.toInt()
 
 private val CONTROL_CHARS = Regex("[\\p{Cc}\\p{Cf}]")
 private val MULTI_WHITESPACE = Regex("\\s+")

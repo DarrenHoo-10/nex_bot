@@ -5,7 +5,7 @@ import type { CliStatsOverviewResponse, CliStatsQuotaAgent, CliStatsQuotaWindow 
 import { buildQuotaAccounts, composeTelemetry, selectedQuota, type ComposerTelemetryData } from "./composer-telemetry";
 import { ContextTelemetryPopover } from "./ComposerTelemetry";
 
-it("shows the weekly quota once and rounds both context TPS readings to the same integer", () => {
+it("shows the weekly quota once and rounds context TPS to an integer without a test tube", () => {
   const weekly = { label: "周额度", windowMinutes: 10080, usedPercent: 23, remainingPercent: 77, resetsIn: "6d21h", pace: "idle" as const };
   const telemetry: ComposerTelemetryData = {
     accounts: [{ id: "codex", label: "Codex", harnessId: "codex", sources: "Desktop", onDevice: true, live: true,
@@ -19,9 +19,9 @@ it("shows the weekly quota once and rounds both context TPS readings to the same
   expect(quotaOnly).not.toContain("6d21h");
   expect(quotaOnly).not.toContain("na-ctx-rows");
   expect(quotaOnly).not.toContain("tok/s");
-  expect(quotaOnly).not.toContain("na-tube-foot");
+  expect(quotaOnly).not.toContain("na-tube");
   const text = render({ ...telemetry, liveTps: 99.5 }).replace(/<[^>]*>/g, "");
-  expect(text.match(/100 tok\/s/g)).toHaveLength(2);
+  expect(text.match(/100 tok\/s/g)).toHaveLength(1);
 });
 
 it("shows the active session's cache hits even without quotas and never substitutes workspace usage", () => {

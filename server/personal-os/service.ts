@@ -9,13 +9,27 @@ import { openSync, closeSync, readFileSync, writeFileSync, mkdirSync, existsSync
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { CoreStore } from "./store.ts";
+import { importMatters } from "./matters.ts";
 import type { AppOptions, createPersonalApp } from "./index.ts";
 
-export interface ServiceOptions { command: "start" | "init"; dir: string; host: string; port: number; publicOrigin?: string; trustProxy?: boolean; accountWorkspaces?: boolean; headless: boolean; jsonInput: boolean; fixtureOrigin?: string }
+export interface ServiceOptions { matterImport?: { file: string; projectKey: string; coveredUntil: number }; command: "start" | "init"; dir: string; host: string; port: number; publicOrigin?: string; trustProxy?: boolean; accountWorkspaces?: boolean; headless: boolean; jsonInput: boolean; fixtureOrigin?: string }
 export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.env): ServiceOptions {
   const command = args[0] && !args[0].startsWith("--") ? args[0] : "start";
   if (command !== "start" && command !== "init") throw new Error("用法：service.js start|init [--data-dir=目录] [--host=127.0.0.1] [--port=8799] [--headless]");
-  const value = (name: string) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
+  const value = (name: string) => {
+    const i = args.indexOf(`--${name}`);
+    if (i >= 0) return args[i + 1]?.startsWith("--") ? undefined : args[i + 1];
+    return args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
+  };
+  let matterImport: ServiceOptions["matterImport"];
+  if (args.some(arg => arg === "--import-matters" || arg.startsWith("--import-matters="))) {
+    const file = value("import-matters"), projectKey = value("project"), time = value("covered-until");
+    if (command !== "start" || !file || !projectKey || !time || !/^\d+$/.test(time) || !Number.isSafeInteger(Number(time))) {
+      throw new Error("用法：service.js --import-matters <pages.json> --project <仓库> --covered-until <毫秒时间戳>");
+    }
+    matterImport = { file, projectKey, coveredUntil: Number(time) };
+  }
   const dir = path.resolve(value("data-dir") ?? env.NEX_CORE_DATA_DIR ?? path.join(os.homedir(), ".nexbot", "core"));
   const host = value("host") ?? env.NEX_CORE_HOST ?? "127.0.0.1";
   const port = Number(value("port") ?? env.NEX_CORE_PORT ?? 8799);
@@ -24,7 +38,7 @@ export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.
   if (args.includes("--fixture")) {
     if (realpathSync(path.dirname(dir)) !== realpathSync(os.tmpdir()) || !path.basename(dir).startsWith("nex-service-fixture-") || !fixtureOrigin) throw new Error("测试身份只能用于明确创建的临时服务目录");
   } else if (env.NEX_IDENTITY_FIXTURE_URL) throw new Error("生产后端不能覆盖内置用户中心");
-  return { command, dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", headless: args.includes("--headless") || env.NEX_CORE_HEADLESS === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
+  return { command, ...(matterImport ? { matterImport } : {}), dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", headless: args.includes("--headless") || env.NEX_CORE_HEADLESS === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
 }
 /** Shared with the user center (USER_SERVICE_NEXBOT_CORE_SECRET there); signs client addresses and enables phone login. */
 export function userServiceSecretFromEnvironment(env = process.env) {
@@ -125,6 +139,18 @@ export function serviceAppOptions(
 }
 export async function runService(options: ServiceOptions) {
   const key = serviceVault(options.dir), release = serviceLock(options.dir);
+  if (options.matterImport) {
+    try {
+      const { file, projectKey, coveredUntil } = options.matterImport;
+      const raw = readFileSync(file, "utf8");
+      let pages: unknown;
+      try { pages = JSON.parse(raw.replace(/^\uFEFF/, "")); } catch { throw new Error("事项文件格式无效"); }
+      const store = new CoreStore(options.dir, key, null);
+      try { process.stdout.write(JSON.stringify(importMatters(store, { projectKey, pages, coveredUntil })) + "\n"); }
+      finally { store.close(); }
+    } finally { release(); }
+    return;
+  }
   const apns = options.command === "start" ? apnsFromEnvironment() : undefined;
   if (options.command === "start" && !apns) process.stderr.write("APNs 未启用（配置缺失或无效）\n");
   let app: Awaited<ReturnType<typeof createPersonalApp>> | undefined;

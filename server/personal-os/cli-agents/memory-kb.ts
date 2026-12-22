@@ -7,10 +7,11 @@
 //   version history, audit records, secret checks, and soft-delete rollback).
 // - Delete and forget (`nex memory delete|forget`, `nex kb delete`): MUST prompt for explicit owner
 //   confirmation via a NexBot approval card (`ConfirmWaiter`) before soft-deleting.
+import { shanghaiDate } from "../../../shared/cli-timeline.ts";
 import { cliKey, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../../shared/memory-library.ts";
 import type { MemoryModule } from "../memory.ts";
-import { projectOf } from "../nexagent-memory.ts";
+import { Matters, matterBook, projectOf, REFERENCE, RELEASE_NOTE } from "../matters.ts";
 import { now, type CoreStore } from "../store.ts";
 import {
   normalizeProjectKey,
@@ -216,6 +217,9 @@ export class CliMemoryKbService {
             ? [kindRaw as WorkspaceMemoryKind]
             : undefined;
           const limit = asStrictInt(args.limit, "limit") ?? 8;
+          if (projectKey && !kindRaw && !allScopes && !args.includeKb && matterBook(this.store, projectKey)) {
+            return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval).find(query, projectKey, limit, args.projectOnly === true);
+          }
           const result = await this.memory.unified.recall(query, {
             projectKey,
             projectOnly: args.projectOnly === true,
@@ -234,12 +238,19 @@ export class CliMemoryKbService {
           const header = `召回 ${result.hits.length} 条记忆${projectKey ? `（项目 ${projectKey} + 全局）` : allScopes ? "（全库）" : "（工作区全局）"} · ${[
             result.vector ? "向量" : "BM25",
             result.reranked ? "重排" : null,
-          ].filter(Boolean).join("+")}`;
+          ].filter(Boolean).join("+")}（内容冲突时，以日期较新的为准）`;
           const lines = result.hits.map((h, i) => {
             const loc = h.source === "kb"
               ? `[知识库 ${h.bookSlug ?? ""}/${h.pageSlug ?? ""}]`
               : `[${h.kind}${h.projectKey ? ` · ${h.projectKey}` : " · workspace"}]`;
-            return `${i + 1}. ${loc} ${h.title} (${h.id} v${h.version}, 分数 ${h.score})\n   ${h.snippet}`;
+            const date = Number.isFinite(h.updatedAt) && h.updatedAt > 0 ? shanghaiDate(h.updatedAt) : "";
+            const meta = [date, `${h.id} v${h.version}`, `分数 ${h.score}`].filter(Boolean).join(", ");
+            const cleanTitle = h.title.trim();
+            const cleanSnippet = h.snippet.trim();
+            if (!cleanTitle || (cleanSnippet && cleanSnippet.replace(/^#+\s*/, "").startsWith(cleanTitle))) {
+              return `${i + 1}. ${loc} (${meta})\n   ${cleanSnippet || cleanTitle}`;
+            }
+            return `${i + 1}. ${loc} ${cleanTitle} (${meta})\n   ${cleanSnippet}`;
           });
           return { ok: true, text: [header, ...lines].join("\n"), data: { ...result, projectKey } };
         }
@@ -317,7 +328,15 @@ export class CliMemoryKbService {
         case "show": {
           const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
           if (!memId) return { ok: false, error: "用法: nex memory show <id>" };
+          const project = this.resolveProjectArg(deviceId, ref, args.project, args.all === true);
+          const matters = project && !args.kind && !args.includeKb && matterBook(this.store, project)
+            ? new Matters(this.store, sessionKey, this.hub, this.memory.retrieval) : undefined;
+          const started = now();
+          if (matters && project && !this.store.get("SELECT 1 FROM workspace_memories WHERE id=?", memId)) {
+            return memId.startsWith("cli:") ? await matters.source(memId, project) : matters.open(memId, project);
+          }
           const detail = this.memory.unified.get(memId, { excludeBotScope: true });
+          if (matters && project) matters.record(project, "open", memId, [detail.id], started);
           const cappedVersions = capVersionsByBytes(detail.versions);
           const cappedSupersedes = capArray(detail.supersedesIds, MAX_LINK_ARRAY);
           const lines = [
@@ -328,7 +347,9 @@ export class CliMemoryKbService {
             ...(detail.supersedesIds.length ? [`取代旧记忆: ${detail.supersedesIds.slice(0, 20).join(", ")}`] : []),
             `标题: ${detail.title}`,
             "---",
+            ...(matters ? [REFERENCE] : []),
             detail.content,
+            ...(matters ? [RELEASE_NOTE] : []),
           ];
           return {
             ok: true,

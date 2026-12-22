@@ -152,4 +152,23 @@ describe("Devices panel", () => {
       await act(async () => root.unmount());
     }
   });
+
+  it("keeps devices visible while restarting for a background NexBot upgrade and shows NexBot version", () => {
+    const restarting = makeDevice({
+      id: "dev-linux",
+      deviceId: "dev-linux",
+      name: "Linux Node",
+      platform: "linux",
+      online: false,
+      nexbot: {
+        version: "0.1.4",
+        latestVersion: "0.1.5",
+        updateAvailable: true,
+        canRemoteUpgrade: true,
+        upgrade: { phase: "restarting", targetVersion: "0.1.5" },
+      },
+    });
+    const list = stabilizeOnlineDevices([restarting], ["dev-linux"]);
+    expect(list.map((d) => d.id)).toEqual(["dev-linux"]);
+  });
 });

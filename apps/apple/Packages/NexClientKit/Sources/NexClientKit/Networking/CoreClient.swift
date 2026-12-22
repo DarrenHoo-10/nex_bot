@@ -318,6 +318,24 @@ extension CoreClient {
         return result.removed
     }
 
+    public struct DeviceNexBotUpgradeResponse: Decodable, Sendable, Equatable {
+        public let ok: Bool
+        public let alreadyCurrent: Bool?
+        public let nexbot: DeviceNexBotInfo?
+    }
+
+    public func deviceNexBotStatus(deviceID: String, refresh: Bool = false) async throws -> DeviceNexBotInfo {
+        struct Body: Encodable { let deviceId: String; let refresh: Bool }
+        struct Response: Decodable { let nexbot: DeviceNexBotInfo }
+        let res: Response = try await post("/api/devices/nexbot/status", body: Body(deviceId: deviceID, refresh: refresh), timeout: 25)
+        return res.nexbot
+    }
+
+    public func upgradeDeviceNexBot(deviceID: String) async throws -> DeviceNexBotUpgradeResponse {
+        struct Body: Encodable { let deviceId: String }
+        return try await post("/api/devices/nexbot/upgrade", body: Body(deviceId: deviceID), timeout: 30)
+    }
+
     // MARK: External Bots
 
     public struct ExternalBotPairingStart: Codable, Sendable, Equatable {

@@ -52,6 +52,42 @@ class CliNotificationTrackerTest {
     }
 
     @Test
+    fun `worker cards notify once on the idle lead even when the worker frame arrived first`() {
+        val tracker = CliNotificationTracker()
+        val lead = session(state = "idle")
+        val worker = session(key = "w", state = "waiting", mobileNotify = false)
+        tracker.onList(listOf(lead, worker))
+        val old = WorkerCard("seed", "旧卡片")
+        val first = WorkerCard("1", "工人 api：需要你确认一下")
+        val second = WorkerCard("2", "工人 api：请填写密钥")
+        fun update(vararg cards: WorkerCard) = tracker.onAttention(listOf(
+            CliAttentionSnapshot(lead.key, "needs_you", 3L, mobileTitle = "主会话", workerCards = cards.toList()),
+        ))
+        assertTrue(update(old).isEmpty())
+        tracker.onSeedComplete()
+        assertTrue(tracker.onRequests("w", listOf(CliRequestSnapshot("1", "w", "permission"))).isEmpty())
+        val alert = update(old, first).single()
+        assertEquals(lead.key, alert.sessionKey)
+        assertEquals("主会话", alert.title)
+        assertEquals(first.preview, alert.body)
+        assertEquals("card:2", update(first, second).single().eventId)
+        assertTrue(update(old, first).isEmpty())
+    }
+
+    @Test
+    fun `a resumed worker or a restored snapshot cannot replay a lead result`() {
+        val tracker = CliNotificationTracker()
+        val lead = session(state = "idle")
+        tracker.onList(listOf(lead))
+        tracker.onSeedComplete()
+        val done = CliAttentionSnapshot(lead.key, "done", 7L)
+        assertTrue(tracker.onAttention(listOf(done.copy(since = 1L, mobileSilent = true))).isEmpty())
+        assertEquals(1, tracker.onAttention(listOf(done)).size)
+        tracker.onAttention(listOf(done.copy(phase = "working")))
+        assertTrue(tracker.onAttention(listOf(done)).isEmpty())
+    }
+
+    @Test
     fun `initial seed before pong never emits notifications`() {
         val tracker = CliNotificationTracker(clock = { 10_000L })
         assertTrue(tracker.onList(listOf(session(state = "waiting"))).isEmpty())

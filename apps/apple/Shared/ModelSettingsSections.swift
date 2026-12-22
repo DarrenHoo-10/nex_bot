@@ -365,7 +365,7 @@ private struct AutoApprovalPage: View {
         Button("恢复默认") { draft = settings.defaultScript }.disabled(draft == settings.defaultScript)
         if draft != settings.rules { Button("撤销修改") { draft = settings.rules } }
         Button("保存规则") { save(settings, enabled: settings.enabled, selection: settings.selection, rules: draft) }
-            .buttonStyle(.borderedProminent).disabled(draft == settings.rules || draft.utf16.count > 16_000)
+            .primaryProminentButton().disabled(draft == settings.rules || draft.utf16.count > 16_000)
     }
 
     private var historySection: some View {

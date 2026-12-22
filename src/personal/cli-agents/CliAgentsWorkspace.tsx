@@ -12,10 +12,10 @@ import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { PlushTabMark } from "../components/WorkspaceTabs";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
-import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
+import { CliApiError, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
 import type { CliBotChoice } from "./ForkDialog";
-import { NewSessionComposer } from "./NewSessionComposer";
+import { NewSessionComposer, type NewSessionForm } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
@@ -26,12 +26,13 @@ import { localCacheScope } from "../local-content-cache";
 import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "../idle-gate";
 import { useSeen, useWorkbench } from "./use-workbench";
 import { prefetchHotSession, selectHotSessions } from "./transcript-cache";
-import type { WorkbenchMeta } from "./SessionList";
+import type { WorkbenchActions, WorkbenchMeta } from "./SessionList";
+import { useEventCallback } from "../use-event-callback";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { TimelinePane } from "./timeline/TimelinePane";
 import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
-import { Composer, transferComposerDraft, type ComposerProps } from "./Composer";
+import { Composer, hasComposerDraft, transferComposerDraft, type ComposerProps } from "./Composer";
 import type { AttachmentPreview } from "./composer-additions";
 import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
@@ -615,7 +616,9 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   );
   const localNavigation = useState<"list" | "pane">("list");
   const [mobileView, setMobileView] = mobileNavigation ?? localNavigation;
-  const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
+  const [creating, setCreating] = useState<{ id: number; deviceId?: string; cwd?: string; resume?: NewSessionForm } | null>(null);
+  // An unsent new-session form survives looking at another session, so its folder and options stay as chosen.
+  const newSessionForm = useRef<NewSessionForm | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [peek, setPeek] = useState<{ key: CliSessionKey; anchor: HTMLElement | null } | null>(null);
   const openPeek = useCallback((key: CliSessionKey, anchor: HTMLElement | null = null) => {
@@ -895,7 +898,24 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, []);
   // The preview owns callbacks into one composer. Drop them before a different pane paints.
   useLayoutEffect(() => { setPastePreview(null); }, [active, selectedKey, creating, mobileView]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { navGenRef.current += 1; setPastePreview(null); setOrigin(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }, project = false) => {
+    const kept = newSessionForm.current;
+    let resume = kept && (kept.touched || hasComposerDraft(kept.draftKey)) ? kept : undefined;
+    // 「+」 on a project row names its folder. The message and the other options still carry over.
+    if (resume && project) {
+      const deviceId = next.deviceId ?? resume.deviceId;
+      resume = { ...resume, deviceId, dir: next.cwd ? { path: next.cwd, create: false } : null, git: undefined,
+        ...(deviceId === resume.deviceId ? {} : { choice: { model: "", effort: "" } }) };
+    }
+    navGenRef.current += 1;
+    setPastePreview(null);
+    setOrigin(null);
+    setCreating({ ...next, id: navGenRef.current, resume });
+    setPeek(null);
+    setMobileView("pane");
+    onExitSettings?.();
+  }, [onExitSettings, setMobileView]);
+  const keepNewSessionForm = useCallback((form: NewSessionForm) => { newSessionForm.current = form; }, []);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -913,10 +933,10 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   useEffect(() => {
     if (!sidebarList && mobileView === "pane" && loaded && emptyPane) leavePane();
   }, [sidebarList, mobileView, loaded, emptyPane, leavePane]);
-  const openComposer = () => {
-    if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
+  const openComposer = useEventCallback(() => {
+    if (creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
-  };
+  });
   useEffect(() => {
     if (!createRef) return;
     createRef.current = active ? openComposer : null;
@@ -1107,12 +1127,9 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const permissionDetail = useCallback((key: CliSessionKey, id: string) => requests.store.get(key)
     ?.find(record => record.view.id === id && record.view.kind === "permission" && cardState(record, requests.now) === "pending")
     ?.view.detail?.trim(), [requests.store, requests.now]);
-  const answer = useCallback(async (key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
-    await answerRequest(id, decision, answers, always);
-    requests.answered(key, id, decision, always);
-  }, [requests.answered]);
+  const answer = requests.answer;
 
-  const hide = async (session: CliSessionView, hidden: boolean) => {
+  const hide = useCallback(async (session: CliSessionView, hidden: boolean) => {
     setSessions((current) => current.map((entry) => (entry.key === session.key ? { ...entry, hidden } : entry)));
     try {
       await hideSession(session.key, hidden);
@@ -1120,7 +1137,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       setSessions((current) => current.map((entry) => (entry.key === session.key ? { ...entry, hidden: session.hidden } : entry)));
       setError(cliErrorText(cause));
     }
-  };
+  }, [setSessions, setError]);
 
   const hideMany = async (projectSessions: readonly CliSessionView[], hidden: boolean) => {
     if (!projectSessions.length) return;
@@ -1209,6 +1226,35 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     return rows.slice(0, 24);
   }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
 
+  const readAll = useCallback(() => { void markSeen({ all: true }).catch(() => undefined); }, []);
+  const recordVisibleOrder = useCallback((keys: CliSessionKey[]) => { visibleOrder.current = keys; }, []);
+  const newSession = useCallback((deviceId: string, cwd?: string) => create({ deviceId, cwd }, true), [create]);
+  const hideProjectSessions = useEventCallback((_device: string, projectSessions: readonly CliSessionView[], hidden: boolean) =>
+    hideMany(projectSessions, hidden));
+  const listActions = useMemo<WorkbenchActions>(() => ({
+    fork: (session, title) => runWorkbenchAction("fork", session, { title }),
+    rename: async (session, row, title) => { await runWorkbenchAction("rename", session, { title, row }); },
+    archive: async (session, row, archived) => {
+      if (archived || session.archived || row?.archived) {
+        await runWorkbenchAction(archived ? "archive" : "restore", session, { row });
+      }
+      if (!archived && session.hidden) await hide(session, false);
+    },
+    remove: async (session, row) => { await runWorkbenchAction("delete", session, { row }); },
+  }), [runWorkbenchAction, hide]);
+  const timelineSelected = !showingSettings && selection === "timeline" && !creating;
+  const tasksSelected = !showingSettings && selection === "tasks" && !creating;
+  const waiting = useMemo(() => !review && canViewTimeline
+    ? sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length : 0, [review, canViewTimeline, sessions]);
+  const listTimeline = useMemo(() => review || !canViewTimeline ? undefined : {
+    open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
+    waiting, selected: timelineSelected,
+  }, [review, canViewTimeline, waiting, timelineSelected, setMobileView, onExitSettings]);
+  const listTasks = useMemo(() => review ? undefined : {
+    open: () => { didSelect.current = true; setCreating(null); setPeek(null); setSelectedKey("tasks"); setMobileView("pane"); onExitSettings?.(); },
+    count: openTaskCount, selected: tasksSelected,
+  }, [review, openTaskCount, tasksSelected, setMobileView, onExitSettings]);
+
   if (!active) return null;
 
   const hasGroups = devices.length > 0 || launcher.launches.length > 0 || sessions.some((session) => !pendingRemoval.has(session.key));
@@ -1222,35 +1268,23 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         groups={groups}
         attention={attention}
         onCancelDispatch={confirmCancelDispatch}
-        onReadAll={() => { void markSeen({ all: true }).catch(() => undefined); }}
-        onVisibleOrder={keys => { visibleOrder.current = keys; }}
+        onReadAll={readAll}
+        onVisibleOrder={recordVisibleOrder}
         emptyMessage={reading ?? (!hasGroups && !error ? "还没有电脑接入" : undefined)}
         selectedKey={showingSettings || creating ? null : selectedKey}
-        timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
-          waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
-        tasks={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setPeek(null); setSelectedKey("tasks"); setMobileView("pane"); onExitSettings?.(); },
-          count: openTaskCount, selected: !showingSettings && selection === "tasks" && !creating }}
+        timeline={listTimeline}
+        tasks={listTasks}
         pending={pending}
         workbench={review ? undefined : listMeta}
         teams={teams.index}
-        onWorkbenchAction={review ? undefined : {
-          fork: (session, title) => runWorkbenchAction("fork", session, { title }),
-          rename: async (session, row, title) => { await runWorkbenchAction("rename", session, { title, row }); },
-          archive: async (session, row, archived) => {
-            if (archived || session.archived || row?.archived) {
-              await runWorkbenchAction(archived ? "archive" : "restore", session, { row });
-            }
-            if (!archived && session.hidden) await hide(session, false);
-          },
-          remove: async (session, row) => { await runWorkbenchAction("delete", session, { row }); },
-        }}
+        onWorkbenchAction={review ? undefined : listActions}
         onSelect={select}
         onPeek={openPeek}
         onPin={pin}
         canSpacePeek={canSpacePeek}
         reloadSessions={reload}
-        onNew={(deviceId, cwd) => create({ deviceId, cwd })}
-        onHideProjectSessions={async (_device, projectSessions, hidden) => { await hideMany(projectSessions, hidden); }}
+        onNew={newSession}
+        onHideProjectSessions={hideProjectSessions}
         onCreate={openComposer}
       />
   );
@@ -1324,10 +1358,12 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
               )}
               {creating ? (
                 <NewSessionComposer
-                  key={`${creating.deviceId ?? ""}\n${creating.cwd ?? ""}`}
+                  key={creating.id}
                   devices={devices}
                   initialDeviceId={creating.deviceId}
                   initialCwd={creating.cwd}
+                  resume={creating.resume}
+                  onFormChange={keepNewSessionForm}
                   recents={recentFor}
                   source={dirSource}
                   calendarDays={workspaceTelemetry.overview?.calendar}
@@ -1337,6 +1373,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   onShowDirectory={() => setMobileView("list")}
                   onManageAccounts={review ? undefined : (deviceId, authAccountId) => setManagingAccounts({ deviceId, authAccountId })}
                   onLaunch={(request) => {
+                    newSessionForm.current = null;
                     setPastePreview(null);
                     const keepFocus = Boolean(document.activeElement?.matches("textarea"));
                     select(launcher.launch(request).key, keepFocus);

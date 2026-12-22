@@ -5,9 +5,11 @@ import {
   CLI_LIMITS,
   type CliAttentionPhase,
   type CliAttentionView,
+  type CliSessionView,
   type CliSeenSource,
 } from "../../../shared/cli-agents.ts";
 import type { TurnDigest } from "../../../shared/cli-timeline.ts";
+import { clipPreview } from "../notification-preview.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
 import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
@@ -18,6 +20,7 @@ export const ATTENTION_MAX_WAIT_MS = 1_500;
 export const ATTENTION_GRACE_MS = 20_000;
 /** Desktop-auto mobile pending results older than grace + this delay expire without replaying. */
 export const MOBILE_PENDING_MAX_DELAY_MS = 120_000;
+export const TEAM_PROGRESS_GRACE_MS = 120_000;
 export const DRAFT_TTL_MS = 20_000;
 export const HUMAN_SEND_COOLDOWN_MS = 30_000;
 export const INPUT_GUARD_MAX_MS = 90_000;
@@ -73,6 +76,14 @@ export function isCliReplyQuestion(text: string): boolean {
   return /[？?]$/.test(tail) || QUESTION_PHRASE.test(tail);
 }
 
+interface LeadAttention {
+  active: boolean;
+  working: boolean;
+  workers: number;
+  completed: number;
+  cards: NonNullable<CliAttentionView["workerCards"]>;
+}
+
 export interface CliAttentionSnapshot {
   sessions: CliAttentionView[];
   needsYou: number;
@@ -92,6 +103,7 @@ export class CliAttention {
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
   private readonly clock: () => number;
+  private readonly startedAt: number;
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
   private readonly running = new Set<string>();
   private readonly idleSince = new Map<string, number>();
@@ -123,6 +135,7 @@ export class CliAttention {
     this.debounceMs = options.debounceMs ?? ATTENTION_DEBOUNCE_MS;
     this.maxWaitMs = Math.max(this.debounceMs, options.maxWaitMs ?? ATTENTION_MAX_WAIT_MS);
     this.clock = options.clock ?? now;
+    this.startedAt = this.clock();
     // Drop orphaned attention rows left by sessions that were deleted while Core was down.
     this.store.run(
       "DELETE FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=? AND session_key NOT IN (SELECT key FROM cli_agent_sessions)",
@@ -373,7 +386,14 @@ export class CliAttention {
       key,
     );
     if (op && (prevTurnEndedAt === null || Number(op.created_at) >= prevTurnEndedAt)) {
-      return !isHumanSendActor(String(op.created_by ?? ""));
+      const actor = String(op.created_by ?? "");
+      const lead = /^team:(.+):lead$/.exec(actor);
+      if (lead && this.store.get(
+        `SELECT 1 FROM cli_team_runs WHERE id=? AND lead_key=?
+         AND (status='active' OR (status='finished' AND COALESCE(finished_at,updated_at)>=?))`,
+        lead[1], key, op.created_at,
+      )) return false;
+      return !isHumanSendActor(actor);
     }
     if (this.store.get("SELECT 1 FROM cli_team_workers WHERE session_key=? LIMIT 1", key)) {
       return true;
@@ -530,6 +550,12 @@ export class CliAttention {
     if (!keys.length) return result;
     for (const row of this.store.all(
       `SELECT a.session_key,
+         CASE WHEN a.turn_reason='error' THEN EXISTS (
+           SELECT 1 FROM cli_team_runs r WHERE r.lead_key=a.session_key AND r.status='finished'
+             AND r.created_at<=a.turn_ended_at AND COALESCE(r.finished_at,r.updated_at)>=(SELECT MAX(o.created_at) FROM cli_agent_ops o
+               WHERE o.session_key=a.session_key AND o.op IN ('send','steer') AND o.status!='failed'
+                 AND o.created_at<=a.turn_ended_at)
+         ) END AS finished_lead,
          (SELECT CASE WHEN r.status='active' THEN r.lead_key ELSE '' END
             FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
            WHERE w.session_key=a.session_key
@@ -612,6 +638,81 @@ export class CliAttention {
     return cached.asked;
   }
 
+  private teamAttention(visible: CliSessionView[], rows: Map<string, Row>, pending: Set<string>, at: number) {
+    const sessions = new Map<string, CliSessionView>(visible.map(s => [s.key, s]));
+    const leads = new Map<string, LeadAttention>();
+    const forwarded = new Set<string>();
+    const cards = pending.size ? this.hub.requestsByKey() : undefined;
+    let deadline = Infinity;
+    // A run may release held approvals while pausing or finishing. Keep those
+    // workers routable even though only active runs can defer a result.
+    const workers = this.store.all(
+      `WITH runs AS (
+         SELECT r.id,r.lead_key,r.status,
+           EXISTS (SELECT 1 FROM cli_team_mail m WHERE m.run_id=r.id AND m.recipient='lead'
+             AND m.status IN ('pending','queued') AND m.hold_reason IS NOT 'pull') AS mail
+         FROM cli_team_runs r WHERE r.status='active' OR r.id IN (
+           SELECT run_id FROM cli_team_workers WHERE session_key IN (SELECT value FROM json_each(?)))
+       )
+       SELECT r.lead_key,r.status AS run_status,r.mail,w.id,w.name,w.session_key,w.device_id,w.status,
+         d.status AS dispatch,d.updated_at AS changed_at,
+         (SELECT MAX(t.updated_at) FROM cli_team_tasks t WHERE t.run_id=r.id AND t.worker_id=w.id
+           AND t.status='ready' AND NOT EXISTS (
+             SELECT 1 FROM cli_team_settings WHERE id=1 AND json_valid(settings_json) AND
+               (json_extract(settings_json,'$.dispatchMode')='off' OR
+                (json_type(settings_json,'$.enabledEngines')='array' AND w.engine NOT IN
+                  (SELECT value FROM json_each(settings_json,'$.enabledEngines')))))
+           AND NOT EXISTS (SELECT 1 FROM cli_team_dispatches x
+             WHERE x.task_id=t.id AND x.status IN ('starting','running','unknown'))) AS ready_at
+       FROM runs r LEFT JOIN cli_team_workers w ON w.run_id=r.id
+       LEFT JOIN cli_team_dispatches d ON d.id=(
+         SELECT id FROM cli_team_dispatches WHERE worker_id=w.id
+         ORDER BY created_at DESC,rowid DESC LIMIT 1)
+       ORDER BY (r.status='active') DESC,w.created_at DESC`,
+      JSON.stringify([...pending]),
+    );
+    for (const w of workers) {
+      const lead = sessions.get(String(w.lead_key));
+      if (!lead) continue;
+      let team = leads.get(lead.key);
+      if (!team) {
+        team = { active: false, working: false, workers: 0, completed: 0, cards: [] };
+        leads.set(lead.key, team);
+      }
+      const worker = sessions.get(String(w.session_key));
+      if (worker?.online && pending.has(worker.key) && !forwarded.has(worker.key)) {
+        for (const card of cards?.get(worker.key) ?? []) {
+          if (card.expiresAt <= at) continue;
+          const name = this.hub.notificationText?.(String(w.name));
+          const prefix = name ? `工人 ${name}：` : "工人：";
+          team.cards.push({ id: card.id, preview: clipPreview(prefix + (card.mobilePreview || "需要你确认一下"), 140) });
+          forwarded.add(worker.key);
+        }
+      }
+      if (w.run_status !== "active") continue;
+      team.active = true;
+      if (w.id) team.workers++;
+      if (w.dispatch === "reported") team.completed++;
+      if (!lead.online || lead.state === "stopped") continue;
+      if (w.mail) team.working = true;
+      let until = 0;
+      if (w.dispatch === "starting" || w.dispatch === "running") {
+        if (worker?.online && (worker.state === "running" || worker.state === "waiting")) team.working = true;
+        // cli.turn may precede the idle list delta and the silent-worker nudge.
+        until = Math.max(Number(w.changed_at), Number(rows.get(String(w.session_key))?.turn_ended_at ?? 0),
+          worker && worker.lastActivityAt <= at ? worker.lastActivityAt : 0) + TEAM_PROGRESS_GRACE_MS;
+      } else if (w.ready_at && w.status === "starting" && !this.hub.automationPaused()
+          && this.hub.isDeviceOnline(String(w.device_id))) {
+        until = Number(w.ready_at) + TEAM_PROGRESS_GRACE_MS;
+      }
+      if (until > at) {
+        deadline = Math.min(deadline, until);
+        team.working = true;
+      }
+    }
+    return { leads, forwarded, deadline, cards };
+  }
+
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
     // Keep child sessions in the attention input. Ordinary worker results are
@@ -655,7 +756,8 @@ export class CliAttention {
     const updates: Array<{ key: string; phase: CliAttentionPhase; since: number }> = [];
     let needsYou = 0;
     let unread = 0;
-    let nextGraceAt: number | null = null;
+    const { leads, forwarded, deadline, cards } = this.teamAttention(visible, existingRows, pendingRequests, at);
+    let nextGraceAt: number | null = Number.isFinite(deadline) ? deadline : null;
 
     for (const session of visible) {
       const row = existingRows.get(session.key);
@@ -677,6 +779,9 @@ export class CliAttention {
       const failedQueueAt = failedQueue.get(session.key);
       const queueFailed = failedQueueAt !== undefined && session.state !== "running";
 
+      const team = leads.get(session.key);
+      const leadError = (team?.active || route?.finished_lead === 1) && hasResult && !child
+        && !handling && turnReason === "error" && session.state !== "running";
       let phase: CliAttentionPhase;
       if (session.online && (pendingRequests.has(session.key) || (session.state === "waiting" && !held.has(session.key)))) {
         phase = "needs_you";
@@ -688,13 +793,17 @@ export class CliAttention {
         // Migration 99 stores asked as done. The question is actionable even
         // when the worker's ordinary result would go only to its coordinator.
         phase = "done";
+      } else if (leadError) {
+        phase = "error";
+      } else if (team?.cards.length) {
+        phase = "needs_you";
       } else if (dispatch?.status === "running") {
         phase = "dispatched";
       } else if (session.state === "running") {
         phase = "working";
       } else if (dispatch?.status === "reviewing") {
         phase = "reviewing";
-      } else if (hasResult && draining) {
+      } else if (team?.working || (hasResult && draining)) {
         phase = "working";
       } else if (hasResult && turnReason === "error" && !handling) {
         phase = "error";
@@ -707,7 +816,7 @@ export class CliAttention {
       const isQueueFailedError = queueFailed && phase === "error";
       let displayPhase: CliAttentionPhase = phase === "done" && asked ? "asked" : phase;
       let pendingResult = false;
-      if ((displayPhase === "done" || displayPhase === "error") && !isQueueFailedError) {
+      if ((displayPhase === "done" || displayPhase === "error") && !isQueueFailedError && !leadError) {
         const due = Number(row?.turn_ended_at) + ATTENTION_GRACE_MS;
         if (at < due) {
           nextGraceAt = Math.min(nextGraceAt ?? due, due);
@@ -719,7 +828,8 @@ export class CliAttention {
       }
 
       let mobilePendingResult = false;
-      if (mobileRoute !== undefined && row && typeof row.turn_ended_at === "number") {
+      if (mobileRoute !== undefined && row && typeof row.turn_ended_at === "number"
+          && !(team?.working && phase === "working" && session.state !== "running")) {
         const endedAt = row.turn_ended_at;
         const mobileChild = typeof mobileRoute.worker_lead === "string"
           || dispatch !== undefined || typeof mobileRoute.dispatch_status === "string";
@@ -792,7 +902,7 @@ export class CliAttention {
       }
 
       if (!inSnapshot) continue;
-      const counted = COUNTED_PHASES.has(displayPhase);
+      const counted = (COUNTED_PHASES.has(displayPhase) || Boolean(team?.cards.length)) && !forwarded.has(session.key);
       if (counted) needsYou++;
       if (displayPhase === "done" || displayPhase === "asked") unread++;
       const viewSince = mobilePendingResult && typeof row?.turn_ended_at === "number"
@@ -823,14 +933,18 @@ export class CliAttention {
         const subtitles = typeof this.hub.mobileSubtitles === "function"
           ? this.hub.mobileSubtitles(rootKeys, new Map(visible.map(s => [s.key, s.deviceId])))
           : new Map<string, string>();
-        const cards = pendingRequests.size ? this.hub.requestsByKey() : undefined;
         for (const view of allCandidates) {
           if (!roots.has(view.key)) continue;
           view.mobileTitle = titles.get(view.key) ?? "Agent 会话";
           const subtitle = subtitles.get(view.key);
           if (subtitle) view.mobileSubtitle = subtitle;
+          const team = leads.get(view.key);
+          if (team?.cards.length) view.workerCards = team.cards;
+          // A pre-restart result may only surface after the worker timeout or read grace.
+          if (view.since < this.startedAt && ["done", "error", "asked"].includes(view.phase)) view.mobileSilent = true;
+          if (view.phase === "working" && team?.active && team.workers) view.mobileTeam = { total: team.workers, done: team.completed };
           const detail = view.phase === "error" ? clean(view.error ?? "")
-            : view.phase === "needs_you" ? cards?.get(view.key)?.[0]?.mobilePreview
+            : view.phase === "needs_you" ? team?.cards[0]?.preview ?? cards?.get(view.key)?.[0]?.mobilePreview
             : view.phase === "done" || view.phase === "asked" ? this.questions.get(view.key)?.preview : undefined;
           if (detail) view.mobilePreview = detail;
         }

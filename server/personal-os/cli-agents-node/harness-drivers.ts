@@ -185,27 +185,29 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       const app = host.discovery.appChatFor(ref);
       return app ? { chat: app.chat, db: app.db } : null;
     },
-    async sendOutside(args, row) {
+    async sendOutside(args, row, _steer, checkQuestion) {
       const route = host.discovery.routeFor(args.ref);
       if (route?.via === "codexQueue" && row.sendVia === "inbox" && host.codexDesktopQueue) {
         await host.codexDesktopQueue.send({ home: route.home, threadId: route.threadId, version: route.version, text: args.text });
         return { turn: 0, started: false, delivery: "unconfirmed" };
       }
       if (!route || route.via !== "daemon" || row.sendVia !== "daemon") return null;
-      const sent = await host.codexDaemons.send(route.home, route.threadId, args.text);
+      const sent = await host.codexDaemons.send(route.home, route.threadId, args.text, checkQuestion);
       return { turn: 0, started: !sent.steered };
     },
-    async steer(args, row, managedAddress) {
+    async steer(args, row, managedAddress, _deadline, checkQuestion) {
+      // A managed card must pass its own terminal's draft and dialog guards.
+      if (managedAddress && checkQuestion) return null;
       // A shared Codex daemon can bind the input to one exact turn even if
       // discovery also knows the address of the CLI's terminal.
       const gate = managedAddress ? host.firstCodexGate(managedAddress) : undefined;
       if ((!gate || gate.confirmed) && host.codexDaemons.threads(row.configDir)?.has(row.nativeId)) {
-        return host.codexDaemons.steer(row.configDir, row.nativeId, args.text);
+        return host.codexDaemons.steer(row.configDir, row.nativeId, args.text, checkQuestion);
       }
       if (managedAddress) return null;
       const route = host.discovery.routeFor(args.ref);
       if (route?.via === "daemon" && row.sendVia === "daemon") {
-        return host.codexDaemons.steer(route.home, route.threadId, args.text);
+        return host.codexDaemons.steer(route.home, route.threadId, args.text, checkQuestion);
       }
       return null;
     },

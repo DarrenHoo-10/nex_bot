@@ -36,7 +36,8 @@ When the user asks to collaborate with other agents (e.g., Claude, Codex, Antigr
 
 ## Memory (`nex memory`)
 
-- Hybrid recall (BM25 + local vectors + rerank): `nex memory recall <query> [--project <repo>|auto|all] [--include-kb] [--limit N] [--json]` (MCP: `nex_memory_recall`).
+- Use `nex find <query>` to look up a past issue, `nex find --open <id>` for its details and `nex find --source <turn>` for the original exchange (MCP `nex_find`, pass exactly one of `query`, `open`, `source`).
+- Memory lookup: `nex memory recall <query> [--project <repo>|auto|all] [--include-kb] [--limit N] [--json]` (MCP: `nex_memory_recall`).
 - Write and update (allowed by default; auto-deduplicated and queued for local embedding): `nex memory create --text "<content>" [--kind fact|decision|rule|lesson] [--project <repo>|auto|workspace]` and `nex memory update <id> --text "<content>" [--supersede] [--version N]`.
 - Delete requires explicit owner approval via NexBot card: `nex memory delete <id> [--version N]`.
 - Inspect health and embeddings: `nex memory list`, `nex memory show <id>`, `nex memory status`, `nex memory embed`.

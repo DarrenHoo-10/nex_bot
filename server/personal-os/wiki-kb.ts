@@ -325,7 +325,15 @@ export class WikiKnowledgeService {
   }
 
   /** Creates a new explicit Wiki book container + initial index page atomically in one transaction. */
-  async createBook(input: {
+  async createBook(input: Parameters<WikiKnowledgeService["createBookSync"]>[0]) {
+    const result = this.createBookSync(input);
+    const { id, version, title, content } = result.indexPage;
+    const embedding = this.embedDocument(id, version, title, content).catch(() => {});
+    if (input.syncEmbed) await embedding;
+    return result;
+  }
+
+  createBookSync(input: {
     title: string;
     slug?: string;
     description?: string;
@@ -335,7 +343,7 @@ export class WikiKnowledgeService {
     indexContent?: string;
     actor?: string;
     syncEmbed?: boolean;
-  }): Promise<{ book: KbBookSummary; indexPage: KbPageDetail; warnings: string[] }> {
+  }): { book: KbBookSummary; indexPage: KbPageDetail; warnings: string[] } {
     assertNoKbSecretFields([
       ["知识库书名", input.title],
       ["知识库标识", input.slug],
@@ -422,12 +430,6 @@ export class WikiKnowledgeService {
       return broken;
     });
 
-    if (input.syncEmbed === true) {
-      await this.embedDocument(docId, 1, indexTitle, indexContent).catch(() => {});
-    } else {
-      void this.embedDocument(docId, 1, indexTitle, indexContent).catch(() => {});
-    }
-
     const warnings = this.buildPageWarnings(indexContent, "index", brokenLinks);
     const indexPage = this.readByDocumentId(docId);
     const book = this.listBooks().find((b) => b.id === bookId)!;
@@ -435,7 +437,15 @@ export class WikiKnowledgeService {
   }
 
   /** Creates a Wiki page inside an existing book (promoting legacy docs or creating a book atomically). */
-  async createPage(input: {
+  async createPage(input: Parameters<WikiKnowledgeService["createPageSync"]>[0]) {
+    const result = this.createPageSync(input);
+    const { id, version, title, content } = result.page;
+    const embedding = this.embedDocument(id, version, title, content).catch(() => {});
+    if (input.syncEmbed) await embedding;
+    return result;
+  }
+
+  createPageSync(input: {
     book: string;
     targetKind?: "book" | "legacy_doc";
     autoCreateBook?: boolean;
@@ -450,7 +460,7 @@ export class WikiKnowledgeService {
     botId?: string | null;
     actor?: string;
     syncEmbed?: boolean;
-  }): Promise<{ page: KbPageDetail; book: KbBookSummary } & KbMutationWarning> {
+  }): { page: KbPageDetail; book: KbBookSummary } & KbMutationWarning {
     assertNoKbSecretFields([
       ["页面标题", input.title],
       ["页面标识", input.slug],
@@ -605,12 +615,6 @@ export class WikiKnowledgeService {
       return { bookId: String(bookRow.id), brokenLinks: broken };
     });
 
-    if (input.syncEmbed === true) {
-      await this.embedDocument(docId, 1, pageTitle, content).catch(() => {});
-    } else {
-      void this.embedDocument(docId, 1, pageTitle, content).catch(() => {});
-    }
-
     const warnings = this.buildPageWarnings(content, pageSlug, brokenLinks);
     const page = this.readByDocumentId(docId);
     const book = this.listBooks().find((b) => b.id === bookId)!;
@@ -618,7 +622,15 @@ export class WikiKnowledgeService {
   }
 
   /** Updates an existing KB page (rewriting source_json so private edits never inherit group-chat visibility). */
-  async updatePage(input: {
+  async updatePage(input: Parameters<WikiKnowledgeService["updatePageSync"]>[0]) {
+    const result = this.updatePageSync(input);
+    const { id, version, title, content } = result.page;
+    const embedding = this.embedDocument(id, version, title, content).catch(() => {});
+    if (input.syncEmbed) await embedding;
+    return result;
+  }
+
+  updatePageSync(input: {
     book: string;
     targetKind?: "book" | "legacy_doc";
     page?: string;
@@ -627,10 +639,11 @@ export class WikiKnowledgeService {
     summary?: string;
     order?: number;
     expectedVersion?: number;
+    preserveWhitespace?: boolean;
     requiredScope?: "workspace" | "bot";
     actor?: string;
     syncEmbed?: boolean;
-  }): Promise<{ page: KbPageDetail } & KbMutationWarning> {
+  }): { page: KbPageDetail } & KbMutationWarning {
     assertNoKbSecretFields([
       ["页面标题", input.title],
       ["页面摘要", input.summary],
@@ -645,7 +658,11 @@ export class WikiKnowledgeService {
       throw new Error("当前入口仅允许修改工作区共享知识库（scope=workspace）");
     }
     const oldContent = String(resolved.doc.content ?? "");
-    const nextContent = input.content !== undefined ? text(input.content, MEMORY_DOC_MAX_CHARS) : oldContent;
+    let nextContent = oldContent;
+    if (input.content !== undefined) {
+      const trimmed = text(input.content, MEMORY_DOC_MAX_CHARS);
+      nextContent = input.preserveWhitespace ? input.content : trimmed;
+    }
     const nextTitle = input.title !== undefined ? text(input.title, 200) : String(resolved.doc.title);
     const nextSummary = input.summary !== undefined ? input.summary.trim().slice(0, 300) : String(resolved.doc.summary ?? "");
     const nextOrder = input.order !== undefined && Number.isFinite(input.order) ? Math.round(input.order) : Number(resolved.doc.page_order ?? 0);
@@ -705,12 +722,6 @@ export class WikiKnowledgeService {
       });
       return broken;
     });
-
-    if (input.syncEmbed === true) {
-      await this.embedDocument(docId, nextVersion, nextTitle, nextContent).catch(() => {});
-    } else {
-      void this.embedDocument(docId, nextVersion, nextTitle, nextContent).catch(() => {});
-    }
 
     const pageSlug = String(resolved.doc.page_slug ?? slugify(nextTitle, "page"));
     const warnings = this.buildPageWarnings(nextContent, pageSlug, brokenLinks);

@@ -484,7 +484,7 @@ private struct TimelineRowView: View {
     }
     private func ink(_ tone: TimelineTone) -> Color {
         switch tone {
-        case .live: Theme.onInk
+        case .live: Theme.primaryForeground
         case .wait: Theme.nexAgentWarn
         case .waited: Theme.nexAgentMuted
         case .done: Theme.nexAgentInk

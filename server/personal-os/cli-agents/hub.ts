@@ -2,7 +2,8 @@
 import { mobileDeviceSubtitle, mobileSessionTitle, requestPreview, type NotificationTextOptions } from "../notification-preview.ts";
 import { markMobileRoots } from "./mobile-notify.ts";
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
-import { canQueueCodexAnswer } from "../codex-delivery.ts";
+import { isDeepStrictEqual } from "node:util";
+import { CODEX_INPUT_HINTS } from "../codex-delivery.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { SessionSummaries } from "./session-summary.ts";
@@ -437,9 +438,12 @@ export class CliAgentHub {
   private readonly transcriptItemsListeners = new Set<(key: string, items: readonly CliItem[]) => void>();
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
+  // A terminal cancellation can arrive while the claim temporarily hides the card.
+  private readonly answeringCodex = new Map<string, CliRequestResolvedBy | undefined>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
   private autoContextProvider: ((cwd: string, prompt: string, signal: AbortSignal) => Promise<string>) | null = null;
-  private readonly freshAutoContextKeys = new Set<string>();
+  /** Newly started sessions eligible for first-turn auto-context, mapped to their start cwd as a fallback before `cli.sessions` lands. */
+  private readonly freshAutoContextKeys = new Map<string, string>();
   /** Per-session lock held while awaiting first-turn automatic memory recall, preventing concurrent sends from overtaking or double-injecting. */
   private readonly firstTurnInFlight = new Set<string>();
   /** Active syncProtocol=2 reconciliation state per device until Core marks the connection `synced`. */
@@ -867,7 +871,7 @@ export class CliAgentHub {
     this.releaseHeldTodoCalls(deviceId, false);
     this.releaseHeldMemoryCalls(deviceId, false);
     this.releaseHeldKbCalls(deviceId, false);
-    for (const key of [...this.freshAutoContextKeys]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
+    for (const key of [...this.freshAutoContextKeys.keys()]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
     for (const row of this.store.all(
       "SELECT id, session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending' AND (tool LIKE 'nexbot:memory:%' OR tool LIKE 'nexbot:kb:%')",
       deviceId.length + 1,
@@ -1899,8 +1903,17 @@ export class CliAgentHub {
   }
 
   private onRequestResolved(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.request.resolved" }>) {
-    const row = this.store.get("SELECT session_key,status FROM cli_agent_requests WHERE id=?", message.id);
-    if (!row || row.status !== "pending" || parseCliKey(String(row.session_key))?.deviceId !== deviceId) return;
+    const row = this.store.get("SELECT session_key,status,tool,decision_json FROM cli_agent_requests WHERE id=?", message.id);
+    if (!row || parseCliKey(String(row.session_key))?.deviceId !== deviceId) return;
+    if (row.status === "answered" && this.answeringCodex.has(message.id)) this.answeringCodex.set(message.id, message.by);
+    if (row.status === "answered" && row.tool === "request_user_input_async" && row.decision_json) {
+      // Cancellation may precede a delayed failure receipt, even after Core restarted.
+      const choice = JSON.parse(this.store.decrypt(String(row.decision_json)));
+      if (choice.decision === "allow" && !choice.outcome) {
+        this.store.run("UPDATE cli_agent_requests SET decided_by=? WHERE id=? AND status='answered'", message.by, message.id);
+      }
+    }
+    if (row.status !== "pending") return;
     this.closeRequest(message.id, String(row.session_key), "resolved", message.by);
   }
 
@@ -2069,6 +2082,17 @@ export class CliAgentHub {
     if (!row) throw new CliOpError("not_found");
     const key = String(row.session_key);
     const parsed = this.requireKey(key);
+    const asyncAnswer = parsed.engine === "codex" && row.tool === "request_user_input_async" && row.kind === "question" && decision === "allow";
+    // A retry after a lost HTTP response reads the encrypted receipt. A claim
+    // alone (including after a restart) is never proof of delivery.
+    if (asyncAnswer && row.status === "answered" && row.decision_json) {
+      const previous = JSON.parse(this.store.decrypt(String(row.decision_json)));
+      if (previous.decision !== decision || (!previous.outcome && row.decided_by !== "nexbot")) throw new CliOpError("not_found", "request is closed");
+      if (!isDeepStrictEqual(previous.answers, answers ?? {}) || previous.message !== (message || undefined)) throw new CliOpError("conflict");
+      if (previous.outcome === "ok" || previous.outcome === "queued") return { outcome: previous.outcome };
+      if (this.answeringCodex.has(requestId)) throw new CliOpError("busy");
+      throw new CliOpError("unknown", "回答送达待确认，请勿重复发送。");
+    }
     if (row.status !== "pending") throw new CliOpError("not_found", "request is closed");
     if (Number(row.expires_at) <= now()) { this.expireRequests(); throw new CliOpError("not_found", "request expired"); }
     const view = this.requestView(row);
@@ -2096,12 +2120,14 @@ export class CliAgentHub {
       if (!chosen && allOptional) chosen = {};
     }
     if (!core && !this.caps.has(parsed.deviceId)) await this.ensureAwake(parsed.deviceId, "answer");
+    const choice = { decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}) };
     const claimed = Number(this.store.run(
       "UPDATE cli_agent_requests SET status='answered',decided_by='nexbot',decision_json=? WHERE id=? AND status='pending'",
-      this.store.encrypt(JSON.stringify({ decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}) })), requestId,
+      this.store.encrypt(JSON.stringify(choice)), requestId,
     ).changes);
     if (!claimed) throw new CliOpError("not_found", "request is closed");
     let result: { outcome: string };
+    if (asyncAnswer) this.answeringCodex.set(requestId, undefined);
     try {
       if (guidance) this.store.audit("cli.answer", "cli_request", requestId, { sessionId: actor, decision });
       const reason = guidance ?? message;
@@ -2110,19 +2136,38 @@ export class CliAgentHub {
         : await this.beginOp(actor, parsed.deviceId, key, "answer", {
           id: requestId, decision: nativeDecision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(reason ? { message: reason } : {}),
         }, undefined, view).promise;
+      if (asyncAnswer) {
+        if (result.outcome !== "ok" && result.outcome !== "queued") throw new CliOpError("unknown");
+        this.store.run("UPDATE cli_agent_requests SET decision_json=? WHERE id=? AND session_key=? AND status='answered'",
+          this.store.encrypt(JSON.stringify({ ...choice, outcome: result.outcome })), requestId, key);
+      }
     } catch (error) {
       if (error instanceof CliOpError && error.code !== "unknown") {
         this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", requestId);
         // A screen change can resolve the card while it is claimed above. Its
         // old id cannot answer the replacement dialog, even after a retry.
-        if ((view.tool === "TerminalPrompt" || (parsed.engine === "codex" && !core)) && error.code === "not_found") {
-          this.closeRequest(requestId, key, "resolved", "terminal");
+        const closedBy = this.answeringCodex.get(requestId);
+        if (closedBy || (asyncAnswer && error.code === "turn_changed") || ((view.tool === "TerminalPrompt" || (parsed.engine === "codex" && !core)) && error.code === "not_found")) {
+          this.closeRequest(requestId, key, "resolved", closedBy ?? "terminal");
+        } else if (asyncAnswer) {
+          // A reconnect may have seen the temporarily claimed card disappear.
+          if (Number(row.expires_at) <= now()) this.expireRequests();
+          else {
+            this.emitRequests(asKey(key));
+            // Only a pre-write draft refusal on a still-open card is safe to retry.
+            if (error.code === "read_only" && error.message === CODEX_INPUT_HINTS.draft) {
+              throw new CliOpError("read_only", "回答未发送。请先保存草稿，确认 Codex 输入框为空后重试。");
+            }
+          }
         }
       } else {
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
+        if (asyncAnswer) throw new CliOpError("unknown", "回答送达待确认，请勿重复发送。");
       }
       throw error;
+    } finally {
+      if (asyncAnswer) this.answeringCodex.delete(requestId);
     }
     // Once declined, even a failed follow-up must never make this grant available again.
     this.emitRequestResolved(asKey(key), requestId, "nexbot");
@@ -2154,12 +2199,12 @@ export class CliAgentHub {
       try {
         const result = await this.op(actor, deviceId, key, "steer", { ref, text });
         if (result.delivery === "unconfirmed") throw new CliOpError("unknown");
-        if (result.accepted) return { outcome: "ok" };
+        if (!result.accepted) throw new CliOpError("unknown");
+        return { outcome: "ok" };
       } catch (error) {
         // Only a definite refusal to steer is safe to retry as a new turn.
         if (!(error instanceof CliOpError)) throw error;
-        const refused = asyncQuestion && engine === "codex" && error.code === "read_only" && canQueueCodexAnswer(error.message);
-        if (!refused && !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
+        if ((asyncQuestion && engine === "codex") || !["turn_changed", "invalid", "not_in_terminal"].includes(error.code)) throw error;
       }
     }
     const sent = await this.send(actor, key, text);
@@ -2481,8 +2526,22 @@ export class CliAgentHub {
     }
   }
 
+  /** Only an explicit receipt can confirm a Codex async answer. Other answer
+   * providers still accept the legacy empty success result. */
+  private codexAnswerCard(op: CliOp, key: unknown, argsJson: unknown) {
+    if (op !== "answer" || typeof key !== "string" || parseCliKey(key)?.engine !== "codex" || typeof argsJson !== "string") return;
+    let args: { id?: unknown; decision?: unknown };
+    try { args = JSON.parse(argsJson); } catch { return; }
+    if (args?.decision !== "allow" || typeof args.id !== "string") return;
+    return this.store.get(
+      "SELECT id,decision_json,decided_by,expires_at FROM cli_agent_requests WHERE id=? AND session_key=? AND tool='request_user_input_async' AND status='answered'",
+      args.id, key,
+    );
+  }
+
   private unconfirmedCodexInput(op: CliOp, key: unknown, result: CliOpResult[CliOp], argsJson?: unknown): boolean {
     if ((op !== "send" && op !== "steer") || typeof key !== "string" || parseCliKey(key)?.engine !== "codex") return false;
+    if (op === "steer" && "accepted" in result && !result.accepted) return true;
     if (!("delivery" in result) || result.delivery !== "unconfirmed" || ("nativeQueued" in result && result.nativeQueued)) return false;
     // Check dispatch-time persisted route metadata ONLY when deciding if a non-terminal delivery may settle.
     // NEVER infer non-terminal settlement from the current live session's route (a legacy op row lacking
@@ -2508,7 +2567,8 @@ export class CliAgentHub {
       this.release(pending);
       if (message.ok) {
         const result = parseCliOpResult(pending.op, message.result ?? {});
-        if (!result) {
+        const card = this.codexAnswerCard(pending.op, pending.sessionKey, pending.argsJson);
+        if (!result || (card && message.result?.outcome !== "ok" && message.result?.outcome !== "queued")) {
           this.markOp(pending.opId, "unknown", "invalid_result");
           pending.reject(new CliOpError("unknown", "device answer was malformed"));
         } else if (this.unconfirmedCodexInput(pending.op, pending.sessionKey, result, pending.argsJson)) {
@@ -2561,7 +2621,8 @@ export class CliAgentHub {
     const op = String(row.op) as CliOp;
     if (message.ok) {
       const parsed = parseCliOpResult(op, message.result ?? {}) ?? undefined;
-      if (!parsed) {
+      const card = this.codexAnswerCard(op, row.session_key, row.args_json);
+      if (!parsed || (card && message.result?.outcome !== "ok" && message.result?.outcome !== "queued")) {
         // Malformed success payload: keep `unknown/invalid_result`, do NOT count as a valid reply,
         // and track in `batchInvalidIds` for bounded retry / degradation on `onReconcilePageDone` (S1.08).
         this.markOp(message.opId, "unknown", "invalid_result");
@@ -2581,6 +2642,11 @@ export class CliAgentHub {
       const sessionKey = (op === "start" || op === "continue") && "ref" in parsed && typeof parsed.ref === "string"
         ? cliKey(deviceId, parsed.ref)
         : null;
+      if (card?.decision_json && "outcome" in parsed) {
+        const choice = JSON.parse(this.store.decrypt(String(card.decision_json)));
+        this.store.run("UPDATE cli_agent_requests SET decision_json=? WHERE id=? AND session_key=?",
+          this.store.encrypt(JSON.stringify({ ...choice, outcome: parsed.outcome })), card.id, row.session_key);
+      }
       this.markOp(message.opId, "succeeded", undefined, sessionKey);
       markBatchReplied();
       if (sessionKey && (op === "start" || op === "continue")) {
@@ -2604,7 +2670,26 @@ export class CliAgentHub {
         markBatchReplied();
         return;
       }
-      this.markOp(message.opId, "failed", code);
+      const card = this.codexAnswerCard(op, row.session_key, row.args_json);
+      const choice = card?.decision_json && JSON.parse(this.store.decrypt(String(card.decision_json)));
+      if (card && choice?.decision === "allow" && !choice.outcome) {
+        const key = String(row.session_key);
+        const at = now();
+        const closedBy = card.decided_by !== "nexbot" ? card.decided_by as CliRequestResolvedBy :
+          code === "not_found" || code === "turn_changed" ? "terminal" : Number(card.expires_at) <= at ? "timeout" : undefined;
+        // Retire the failed op atomically so it cannot invalidate a later retry after restart.
+        this.store.transaction(() => {
+          this.markOp(message.opId, "failed", code);
+          this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", card.id);
+          if (closedBy) this.closeRequest(String(card.id), key, closedBy === "timeout" ? "expired" : "resolved", closedBy);
+          // A newer issuance distinguishes this card from a stale snapshot. Keep its ID and original expiry.
+          else this.store.run("UPDATE cli_agent_requests SET created_at=MAX(created_at+1,?) WHERE id=?", at, card.id);
+        });
+        if (!closedBy) {
+          this.emitRequests(key);
+          this.refreshSummary();
+        }
+      } else this.markOp(message.opId, "failed", code);
       markBatchReplied();
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: false, errorCode: code });
     }
@@ -2689,7 +2774,8 @@ export class CliAgentHub {
       if (continued.key !== sessionKey || this.linkGens.get(deviceId) !== link) throw new CliOpError("stopped");
     }
     // Inject automatic memory context only on the first plain user send of a new session.
-    if (!this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
+    const provider = this.autoContextProvider;
+    if (!provider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
     const origText = rec.text;
     const trimmedStart = origText.trimStart();
     // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
@@ -2716,21 +2802,51 @@ export class CliAgentHub {
     const envelopeOverhead = Buffer.byteLength("<nexbot-memory-context>\n\n</nexbot-memory-context>\n\n", "utf8");
     const remainingBytes = MAX_SEND_TEXT - origBytes - envelopeOverhead;
     if (remainingBytes < 120) {
+      console.warn(`[memory-auto-context] skipped reason=prompt_too_large session=${sessionKey}`);
       return { args, consumedFreshKey: sessionKey };
     }
     const row = this.sessionRow(sessionKey);
-    const cwd = typeof row?.cwd === "string" ? row.cwd : "";
-    if (!cwd) return { args, consumedFreshKey: sessionKey };
+    const rowCwd = typeof row?.cwd === "string" ? row.cwd.trim() : "";
+    const cwd = rowCwd || (this.freshAutoContextKeys.get(sessionKey) ?? "").trim();
+    if (!cwd) {
+      console.warn(`[memory-auto-context] skipped reason=missing_cwd session=${sessionKey}`);
+      return { args, consumedFreshKey: sessionKey };
+    }
 
     const startLinkGen = this.linkGens.get(deviceId);
     const startSessionGen = this.sessionLiveGens.get(sessionKey);
     this.firstTurnInFlight.add(sessionKey);
+    const startedAt = Date.now();
+    const cancelController = new AbortController();
+    let timedOut = false;
+    let providerError: unknown;
+    let timer: NodeJS.Timeout | undefined;
     let ctx = "";
     try {
-      ctx = (await this.autoContextProvider(cwd, origText, AbortSignal.timeout(1500))).trim();
-    } catch {
-      ctx = "";
+      const providerPromise = Promise.resolve()
+        .then(() => provider(cwd, origText, cancelController.signal))
+        .catch((error) => {
+          providerError = error;
+          return "";
+        });
+      const timeoutPromise = new Promise<string>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          cancelController.abort();
+          resolve("");
+        }, 1500);
+        timer.unref?.();
+      });
+      const result = await Promise.race([providerPromise, timeoutPromise]);
+      ctx = (typeof result === "string" ? result : "").trim();
+      if (timedOut) {
+        console.warn(`[memory-auto-context] timeout session=${sessionKey} elapsedMs=${Date.now() - startedAt}`);
+      } else if (providerError !== undefined) {
+        const msg = providerError instanceof Error ? providerError.message.replace(/\s+/g, " ").slice(0, 120) : "unknown";
+        console.warn(`[memory-auto-context] error session=${sessionKey} elapsedMs=${Date.now() - startedAt} error=${msg}`);
+      }
     } finally {
+      clearTimeout(timer);
       this.firstTurnInFlight.delete(sessionKey);
     }
 
@@ -2746,10 +2862,14 @@ export class CliAgentHub {
 
     if (!ctx) return { args, consumedFreshKey: sessionKey };
     const safeCtx = ctx.replace(/<\/nexbot-memory-context\b/gi, "<\\/nexbot-memory-context");
-    const clipped = this.clipUtf8(safeCtx, Math.min(remainingBytes, 1800)).trim();
-    if (!clipped) return { args, consumedFreshKey: sessionKey };
+    const clipped = this.clipUtf8(safeCtx, remainingBytes).trim();
+    if (!clipped) {
+      console.warn(`[memory-auto-context] skipped reason=oversize session=${sessionKey}`);
+      return { args, consumedFreshKey: sessionKey };
+    }
     const combined = `<nexbot-memory-context>\n${clipped}\n</nexbot-memory-context>\n\n${origText}`;
     if (Buffer.byteLength(combined, "utf8") > MAX_SEND_TEXT) {
+      console.warn(`[memory-auto-context] skipped reason=oversize session=${sessionKey}`);
       return { args, consumedFreshKey: sessionKey };
     }
     return { args: { ...rec, text: combined }, consumedFreshKey: sessionKey };
@@ -2942,7 +3062,7 @@ export class CliAgentHub {
     const options = this.launchOptions(deviceId, effectiveLaunch);
     const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(forkFrom && forkAt ? { forkAt } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...(accountId ? { accountId } : {}), ...(handoffContext ? { handoffContext } : {}), ...options }, onOpId).promise;
     const startedKey = cliKey(deviceId, result.ref);
-    if (!forkFrom && !team) this.freshAutoContextKeys.add(startedKey);
+    if (!forkFrom && !team) this.freshAutoContextKeys.set(startedKey, result.cwd || cwd);
     return { key: startedKey, terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
   }
 
@@ -2976,7 +3096,7 @@ export class CliAgentHub {
     }, onOpId).promise
       .then((result) => {
         const started = { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
-        if (!team) this.freshAutoContextKeys.add(started.key);
+        if (!team) this.freshAutoContextKeys.set(started.key, started.cwd || cwd);
         this.startRequests.set(dedupKey, { fingerprint, result: started, expiresAt: now() + START_DEDUP_MS });
         return started;
       })
@@ -3274,6 +3394,14 @@ export class CliAgentHub {
     }
   }
 
+  /** A session opened outside NexBot has no recorded mode. The user resuming it gets full access, like every session
+   * opened here (user decision, 2026-12-23); automation, and a session that is already running, keep the CLI's own settings. */
+  private unrecordedPermission(actor: string, deviceId: string, key: string): CliPermissionMode | undefined {
+    const row = this.sessionRow(key);
+    if (!isHumanSendActor(actor) || row?.live_in === "nexbot" || row?.state === "running" || row?.state === "waiting") return undefined;
+    return this.supportsPermission(deviceId, "full") ? "full" : undefined;
+  }
+
   async continueSession(actor: string, key: string, launch: CliLaunchOptions = {}, accountId?: string): Promise<{ key: CliSessionKey; terminal?: string }> {
     if (launch.permissions === "full" && !isHumanSendActor(actor)) {
       throw new CliOpError("invalid", "只有用户本人可以把会话权限改成完全访问");
@@ -3283,7 +3411,8 @@ export class CliAgentHub {
     if (accountId !== undefined) this.requireFeature(parsed.deviceId, "accounts");
     const takeover = parsed.engine === "agy" && this.isAgyDesktopTakeover(actor, key, "continue");
     if (takeover && !this.supportsPermission(parsed.deviceId, "full")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
-    const permissions = takeover ? "full" : launch.permissions ?? this.sessionPermissions.get(key);
+    const permissions = takeover ? "full"
+      : launch.permissions ?? this.sessionPermissions.get(key) ?? this.unrecordedPermission(actor, parsed.deviceId, key);
     const caps = this.caps.get(parsed.deviceId);
     const effort = launch.effort ?? (!caps || hasCliFeature(caps, "launchOptions") ? this.sessionEfforts.get(key) : undefined);
     const effectiveLaunch: CliLaunchOptions = {

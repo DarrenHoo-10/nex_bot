@@ -313,6 +313,14 @@ export class TaskRuntime {
   allowPrivateWebFetch = false;
   /** Identifies tasks originating from external channels (e.g. Feishu) where secret cards are blocked. */
   externalChannel?: (taskId: string) => "feishu" | "wecom" | undefined;
+  /** Delivers an `agent.delegate` call to an external bot (Grok Bot / Muse / Dot) asynchronously. */
+  delegateExternal?: (request: {
+    callId: string;
+    senderBotId: string;
+    targetBotId: string;
+    message: string;
+    signal?: AbortSignal;
+  }) => Promise<Record<string, unknown>>;
   isExternalTask(taskId: string) { return !!this.externalChannel?.(taskId); }
   private readonly starting = new Set<string>();
   private readonly modelJobs = new Set<Promise<unknown>>();
@@ -451,13 +459,20 @@ export class TaskRuntime {
     if (this.closing || this.workers.has(taskId)) return;
     const task = this.store.get("SELECT * FROM tasks WHERE id=? AND ended_at IS NULL", taskId);
     if (!task || !["queued", "running"].includes(String(task.status)) || this.localTaskAllowed?.(task) === false) return;
-    const occurrence = this.store.get("SELECT id,expires_at FROM routine_occurrences WHERE task_id=?", taskId);
+    const occurrence = this.store.get("SELECT id,expires_at,attempt FROM routine_occurrences WHERE task_id=?", taskId);
     // Lateness limits the first execution, not recovery of already-started work.
     // Check after authorization as a login/capacity wait may outlive the window.
     if (occurrence?.expires_at != null && Number(occurrence.expires_at) < now() && !this.store.get("SELECT id FROM task_runs WHERE task_id=?", taskId)) {
       this.store.transaction(() => {
-        this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',finished_at=? WHERE id=?", now(), occurrence.id);
-        this.cancel(taskId, "已超过允许迟到时间，本次定时任务未执行", "expired");
+        if (Number(occurrence.attempt) > 1) {
+          this.store.run("UPDATE routine_occurrences SET status='failed',retry_at=NULL,finished_at=? WHERE id=?", now(), occurrence.id);
+          this.store.run("UPDATE routine_occurrence_attempts SET status='cancelled',finished_at=? WHERE task_id=?", now(), taskId);
+          this.cancel(taskId, "已超过允许重试时间，本次定时任务未完成", "expired");
+        } else {
+          this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',retry_at=NULL,finished_at=? WHERE id=?", now(), occurrence.id);
+          this.store.run("UPDATE routine_occurrence_attempts SET status='skipped',finished_at=? WHERE task_id=?", now(), taskId);
+          this.cancel(taskId, "已超过允许迟到时间，本次定时任务未执行", "expired");
+        }
       });
       return;
     }
@@ -647,7 +662,7 @@ export class TaskRuntime {
       if(kind==='result'){
         // A digest cut off at its cap is still a digest when it is short against the original; the pointer says it is partial.
         if(done.truncated){
-          if(done.text.length>source.length*TRUNCATED_DIGEST_SHARE)throw new TruncatedOutput(done.text);
+          if(!done.text.trim()||done.text.length>source.length*TRUNCATED_DIGEST_SHARE)throw new TruncatedOutput(done.text);
           summary=done.text.trimEnd()+`（摘要不完整，原文 entry:${lastEntry}）`;
         }
         // A digest that does not shrink the result would be selected again and again.
@@ -2037,6 +2052,34 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       let ancestor = parent;
       while (ancestor) { ancestry.add(String(ancestor.sender_bot_id)); ancestor = this.store.get("SELECT * FROM a2a_messages WHERE child_task_id=?", ancestor.parent_task_id); }
       if (depth > 3 || ancestry.has(target)) { this.resolveCall(call, { error: "委派深度超限或形成循环" }, true, worker); return; }
+      if (this.store.isExternalBot(target)) {
+        if (!this.delegateExternal) { this.resolveCall(call, { error: "外部助手通信未启用" }, true, worker); return; }
+        this.store.transaction(() => {
+          this.store.run("UPDATE tool_calls SET status='executing',version=version+1 WHERE id=? AND status IN ('ready','executing')", call.id);
+          this.store.run("UPDATE approvals SET status='consumed',consumed_at=? WHERE tool_call_id=? AND status='approved'", now(), call.id);
+        });
+        worker.waitingCalls.add(String(call.id));
+        this.syncWait(worker);
+        try {
+          const result = await this.delegateExternal({
+            callId: String(call.id),
+            senderBotId: String(call.bot_id),
+            targetBotId: target,
+            message,
+            signal: worker.controller.signal,
+          });
+          worker.waitingCalls.delete(String(call.id));
+          this.syncWait(worker);
+          if (worker.finished || worker.child.killed) return;
+          this.resolveCall(call, result, false, worker);
+        } catch (error) {
+          worker.waitingCalls.delete(String(call.id));
+          this.syncWait(worker);
+          if (worker.finished || worker.child.killed) return;
+          this.resolveCall(call, { error: error instanceof Error ? error.message : "发送到外部助手失败" }, true, worker);
+        }
+        return;
+      }
       this.store.transaction(() => {
         const conversation = this.store.createConversation(target, `来自 ${this.store.get("SELECT name FROM bots WHERE id=?", call.bot_id)!.name} 的委派`);
         this.inheritTopic(String(call.task_id),conversation);
@@ -2099,7 +2142,16 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     this.flushStreamMasker(worker, task);
     const diagnostic = this.maskRunText(worker, rawDetail);
     const detail = publicModelFailure(diagnostic);
+    const diagnosticSnippet = diagnostic.replace(/\s+/g, " ").trim().slice(0, 240);
+    console.warn(`[runtime] task failed task=${worker.taskId} run=${worker.runId} provider=${worker.model.provider} model=${worker.model.model} public=${detail} detail=${diagnosticSnippet}`);
     this.store.transaction(() => {
+      this.store.audit("task.failed", "task", worker.taskId, {
+        runId: worker.runId,
+        provider: worker.model.provider,
+        model: worker.model.model,
+        publicError: detail,
+        diagnostic: diagnosticSnippet,
+      });
       this.store.message(String(task.conversation_id), worker.taskId, "system", detail, `error:${worker.runId}`, worker.streaming);
       this.onResult?.(task, "system", detail, `error:${worker.runId}`);
       this.finishTask(worker.taskId, "failed", diagnostic.startsWith("模型服务返回 404。请求地址：") ? diagnostic : detail);

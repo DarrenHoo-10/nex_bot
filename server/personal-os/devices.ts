@@ -6,7 +6,21 @@ import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { leaseResources, resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { parseCliAgentsCapability, type CliAgentsCapability, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import { isCollectorErrorCode, type CollectorBootstrapPayload } from "../../shared/cli-stats.ts";
-import { inferClientPlatform, parseDeviceTelemetry, type DeviceTelemetry, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry.ts";
+import {
+  inferClientPlatform,
+  isNexBotUpgradeActive,
+  parseDeviceNexBotReportedInfo,
+  parseDeviceNexBotUpgradeStatus,
+  parseDeviceTelemetry,
+  type DeviceNexBotInfo,
+  type DeviceNexBotReportedInfo,
+  type DeviceNexBotUpgradeState,
+  type DeviceTelemetry,
+  type ManagedDevicePlatform,
+  type ManagedDeviceView,
+  type NexBotInstallKind,
+} from "../../shared/device-telemetry.ts";
+import { newerVersion, type ClientUpdateSource, type ReleaseManifest } from "./client-updates.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 import { resolveOwnerNexIdentity } from "./cli-agents/tokendance-client.ts";
 import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type MaskEntry } from "../../shared/secrets.ts";
@@ -164,6 +178,13 @@ export function normalizeMachineId(value: unknown): string | undefined {
   return hash(trimmed.toLowerCase());
 }
 
+/** Maximum wait for a restarting device to reconnect after a remote NexBot upgrade. */
+const NEXBOT_UPGRADE_RESTART_TIMEOUT_MS = 5 * 60_000;
+/** Maximum idle duration without progress during checking/downloading/installing. */
+const NEXBOT_UPGRADE_STEP_TIMEOUT_MS = 15 * 60_000;
+/** Keep terminal upgrade outcomes visible briefly so polls/UI can observe them. */
+const NEXBOT_UPGRADE_TERMINAL_TTL_MS = 10 * 60_000;
+
 /** Maximum number of unknown device calls sent in one paginated `reconcile` frame (syncProtocol=2). */
 export const RECONCILE_PAGE_SIZE = 100;
 
@@ -198,6 +219,8 @@ export class DeviceGateway {
   droppedPreviewMessages = 0;
   /** Personal secret vault for transient secretMaterial delivery and double-masking. */
   vault?: Vault;
+  /** Optional release manifest source used to enrich devices with latest NexBot versions & upgrades. */
+  updates?: ClientUpdateSource;
   /** Identifies whether a task originated from an external channel (e.g. Feishu) for vault audit channel tagging. */
   externalChannel?: (taskId: string) => "feishu" | "wecom" | undefined;
   /** Transient in-memory mask entries keyed by in-flight callId (never persisted, bounded by TTL). */
@@ -206,6 +229,10 @@ export class DeviceGateway {
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
   /** Devices whose current live connection declared `computerPreview: true` in its `hello`. */
   private readonly computerPreviewCaps = new Set<string>();
+  /** Live NexBot installation info reported by connected computer devices. */
+  private readonly nexbotInfos = new Map<string, DeviceNexBotReportedInfo>();
+  /** Active or recent remote NexBot background upgrade states per device. */
+  private readonly nexbotUpgrades = new Map<string, DeviceNexBotUpgradeState>();
   /** Active credential ID bound to each live WebSocket connection (F02). */
   private readonly socketCredentials = new Map<WebSocket, string>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
@@ -250,6 +277,7 @@ export class DeviceGateway {
   }
   heartbeat() {
     this.pruneExpiredCallMasks();
+    this.reapStaleNexBotUpgrades();
     for (const [deviceId, ws] of this.sockets) {
       if (this.connectionSupported.get(ws)?.has("device.phone") && !this.phoneSessionActive(deviceId)) {
         this.revoke(deviceId);
@@ -318,6 +346,233 @@ export class DeviceGateway {
   }
   telemetryOf(deviceId: string): DeviceTelemetry | undefined {
     return this.telemetry.get(deviceId);
+  }
+  private reapStaleNexBotUpgrades(currentTime = now()) {
+    let mutated = false;
+    for (const [deviceId, state] of this.nexbotUpgrades) {
+      const lastUpdate = state.updatedAt ?? state.startedAt ?? currentTime;
+      const elapsed = Math.max(0, currentTime - lastUpdate);
+      if (state.phase === "restarting" && elapsed > NEXBOT_UPGRADE_RESTART_TIMEOUT_MS) {
+        this.nexbotUpgrades.set(deviceId, {
+          ...state,
+          phase: "failed",
+          updatedAt: currentTime,
+          error: "等待设备重启重连超时，请检查设备运行状态",
+        });
+        mutated = true;
+      } else if (
+        (state.phase === "checking" || state.phase === "downloading" || state.phase === "installing") &&
+        elapsed > NEXBOT_UPGRADE_STEP_TIMEOUT_MS
+      ) {
+        this.nexbotUpgrades.set(deviceId, {
+          ...state,
+          phase: "failed",
+          updatedAt: currentTime,
+          error: "后台升级超时，请重试",
+        });
+        mutated = true;
+      } else if ((state.phase === "succeeded" || state.phase === "failed") && elapsed > NEXBOT_UPGRADE_TERMINAL_TTL_MS) {
+        this.nexbotUpgrades.delete(deviceId);
+        mutated = true;
+      }
+    }
+    if (mutated) this.changed();
+  }
+  private defaultNexBotPlatform(platform: ManagedDevicePlatform, architecture?: string): string | undefined {
+    if (platform === "windows") return "windows";
+    if (platform === "macos") return "mac";
+    if (platform === "linux") {
+      if (architecture === "arm64" || architecture === "aarch64") return "linux-arm64";
+      if (architecture === "x64" || architecture === "x86_64" || architecture === "amd64") return "linux-x64";
+    }
+    return undefined;
+  }
+  private defaultNexBotInstallKind(deviceId: string, platform: ManagedDevicePlatform): NexBotInstallKind {
+    if (deviceId === this.hostDeviceId) return "core-host";
+    if (platform === "windows") return "windows-client";
+    if (platform === "macos") return "mac-app";
+    if (platform === "linux") return "linux-node";
+    return "unknown";
+  }
+  private buildNexBotInfo(
+    deviceId: string,
+    platform: ManagedDevicePlatform,
+    online: boolean,
+    persistedIdentity: Record<string, unknown> | undefined,
+    manifest: ReleaseManifest | undefined,
+  ): DeviceNexBotInfo {
+    const persisted = parseDeviceNexBotReportedInfo(persistedIdentity?.nexbot);
+    const live = online ? this.nexbotInfos.get(deviceId) : undefined;
+    const base: DeviceNexBotReportedInfo = { ...persisted, ...live };
+    const arch = typeof persistedIdentity?.architecture === "string" ? persistedIdentity.architecture : undefined;
+    const installKind = base.installKind ?? this.defaultNexBotInstallKind(deviceId, platform);
+    const updatePlatform = base.updatePlatform ?? (installKind === "core-host" ? undefined : this.defaultNexBotPlatform(platform, arch));
+    const release = this.updates?.releaseForPlatform(manifest, updatePlatform);
+    const version = base.version;
+    const latestVersion = release?.version;
+    const updateAvailable = latestVersion
+      ? (version ? newerVersion(latestVersion, version) : undefined)
+      : undefined;
+
+    let canRemoteUpgrade = false;
+    let cannotUpgradeReason = base.cannotUpgradeReason;
+    if (deviceId === this.hostDeviceId || installKind === "core-host") {
+      canRemoteUpgrade = false;
+      cannotUpgradeReason = "Core 主机请通过服务端部署升级";
+    } else if (!online) {
+      canRemoteUpgrade = false;
+      cannotUpgradeReason = "设备当前离线";
+    } else if (!live) {
+      canRemoteUpgrade = false;
+      cannotUpgradeReason = "设备端版本过旧，请先在本机手动更新一次";
+    } else if (live.canRemoteUpgrade === true) {
+      canRemoteUpgrade = true;
+      cannotUpgradeReason = undefined;
+    } else {
+      canRemoteUpgrade = false;
+      cannotUpgradeReason = live.cannotUpgradeReason ?? "当前安装方式不支持后台升级";
+    }
+
+    const upgrade = this.nexbotUpgrades.get(deviceId);
+    return {
+      ...(version ? { version } : {}),
+      installKind,
+      ...(updatePlatform ? { updatePlatform } : {}),
+      ...(latestVersion ? { latestVersion } : {}),
+      ...(updateAvailable !== undefined ? { updateAvailable } : {}),
+      ...(release?.notes ? { releaseNotes: release.notes } : {}),
+      ...(release?.publishedAt ? { publishedAt: release.publishedAt } : {}),
+      canRemoteUpgrade,
+      ...(cannotUpgradeReason ? { cannotUpgradeReason } : {}),
+      ...(base.serviceUnit ? { serviceUnit: base.serviceUnit } : {}),
+      ...(base.serviceScope ? { serviceScope: base.serviceScope } : {}),
+      ...(base.runtimeMode ? { runtimeMode: base.runtimeMode } : {}),
+      ...(online && live?.guiAttached !== undefined ? { guiAttached: live.guiAttached } : {}),
+      ...(upgrade ? { upgrade } : {}),
+    };
+  }
+  deviceNexBotInfo(deviceId: string, manifest?: ReleaseManifest, clearTerminal = false): DeviceNexBotInfo {
+    this.reapStaleNexBotUpgrades();
+    const row = this.store.get(
+      "SELECT d.id,d.platform,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
+      deviceId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!row) throw new Error("设备不存在");
+    const platformRaw = String(row.platform);
+    const platform: ManagedDevicePlatform = platformRaw === "android"
+      ? "mobile"
+      : platformRaw === "macos" || platformRaw === "linux"
+        ? platformRaw
+        : "windows";
+    let scope: { identity?: Record<string, unknown> } = {};
+    if (typeof row.scope_json === "string" && row.scope_json) {
+      try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
+    }
+    if (clearTerminal) {
+      const existing = this.nexbotUpgrades.get(deviceId);
+      if (existing && !isNexBotUpgradeActive(existing.phase)) {
+        this.nexbotUpgrades.delete(deviceId);
+      }
+    }
+    const ws = this.sockets.get(deviceId);
+    const online = ws?.readyState === WebSocket.OPEN;
+    const resolvedManifest = manifest ?? this.updates?.cachedManifest();
+    return this.buildNexBotInfo(deviceId, platform, online, scope.identity, resolvedManifest);
+  }
+  async requestNexBotUpgrade(
+    deviceId: string,
+    options: { origin: string; updates: ClientUpdateSource },
+  ): Promise<{ ok: boolean; alreadyCurrent?: boolean; nexbot: DeviceNexBotInfo }> {
+    this.reapStaleNexBotUpgrades();
+    const row = this.store.get(
+      "SELECT d.id,d.platform,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'",
+      deviceId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!row) throw new Error("设备不存在");
+    if (deviceId === this.hostDeviceId) throw new Error("Core 主机不支持通过设备页后台升级");
+    const platformRaw = String(row.platform);
+    if (platformRaw === "android") throw new Error("手机客户端不支持远程后台升级");
+    const platform: ManagedDevicePlatform = platformRaw === "macos" || platformRaw === "linux" ? platformRaw : "windows";
+    let scope: { identity?: Record<string, unknown> } = {};
+    if (typeof row.scope_json === "string" && row.scope_json) {
+      try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
+    }
+
+    const existing = this.nexbotUpgrades.get(deviceId);
+    if (existing && isNexBotUpgradeActive(existing.phase)) {
+      return { ok: true, nexbot: this.buildNexBotInfo(deviceId, platform, this.sockets.get(deviceId)?.readyState === WebSocket.OPEN, scope.identity, options.updates.cachedManifest()) };
+    }
+
+    const ws = this.sockets.get(deviceId);
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error("设备离线，无法发起后台升级");
+    }
+    if (!this.isDeviceSynced(deviceId)) {
+      throw new Error("设备正在同步状态，请稍后重试");
+    }
+    const live = this.nexbotInfos.get(deviceId);
+    if (!live) {
+      throw new Error("设备端版本过旧，请先在本机手动更新一次");
+    }
+    if (!live.canRemoteUpgrade) {
+      throw new Error(live.cannotUpgradeReason ?? "当前安装方式不支持后台升级");
+    }
+    const arch = typeof scope.identity?.architecture === "string" ? scope.identity.architecture : undefined;
+    const updatePlatform = live.updatePlatform ?? this.defaultNexBotPlatform(platform, arch);
+    if (!updatePlatform) {
+      throw new Error("无法识别该设备的更新平台");
+    }
+    const currentVersion = live.version ?? "";
+    const manifest = await options.updates.manifest({ force: true });
+    if (!manifest) {
+      throw new Error("发布清单暂不可用，请稍后重试");
+    }
+    const format = updatePlatform === "windows" ? "nsis" : null;
+    const offer = await options.updates.check(updatePlatform, currentVersion || "0.0.0", options.origin, format);
+    if (!offer.available || !offer.version) {
+      this.nexbotUpgrades.delete(deviceId);
+      return {
+        ok: true,
+        alreadyCurrent: true,
+        nexbot: this.buildNexBotInfo(deviceId, platform, true, scope.identity, manifest),
+      };
+    }
+
+    // Re-check socket after async manifest fetch.
+    if (this.sockets.get(deviceId) !== ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error("设备连接已断开，请稍后重试");
+    }
+    const requestId = id();
+    const startedAt = now();
+    const state: DeviceNexBotUpgradeState = {
+      phase: "checking",
+      requestId,
+      previousVersion: currentVersion || undefined,
+      targetVersion: offer.version,
+      startedAt,
+      updatedAt: startedAt,
+    };
+    this.nexbotUpgrades.set(deviceId, state);
+    this.store.audit("device.nexbot_upgrade", "device", deviceId, {
+      platform: updatePlatform,
+      from: currentVersion || null,
+      to: offer.version,
+      requestId,
+    });
+    ws.send(JSON.stringify({
+      type: "nexbot.upgrade",
+      requestId,
+      targetVersion: offer.version,
+    }));
+    this.changed();
+    return {
+      ok: true,
+      nexbot: this.buildNexBotInfo(deviceId, platform, true, scope.identity, manifest),
+    };
   }
   rename(deviceId: string, rawName: unknown): string {
     const row = this.store.get(
@@ -480,6 +735,10 @@ export class DeviceGateway {
       const displayName = String(row.name || linkedSession?.name || hostname || "未命名设备");
       const outputSessionId = effectiveSessionId ?? linkedSessionId;
       const wake = this.wakeInfo?.(deviceId);
+      const releaseManifest = !phone ? this.updates?.cachedManifest() : undefined;
+      const nexbot = !phone
+        ? this.buildNexBotInfo(deviceId, platform, online, scope.identity, releaseManifest)
+        : undefined;
       entries.push({
         createdAt,
         item: {
@@ -498,6 +757,7 @@ export class DeviceGateway {
           activeSessions: online ? (workload?.activeSessions ?? 0) : 0,
           engines: online ? (workload?.engines ?? []) : wake?.wakeable ? this.cli?.lastEngines(deviceId) ?? [] : [],
           ...(metrics ? { telemetry: metrics } : {}),
+          ...(nexbot ? { nexbot } : {}),
           ...(wake ? {
             wakeable: wake.wakeable,
             wakeState: wake.wakeState,
@@ -1037,6 +1297,33 @@ export class DeviceGateway {
           if (parsed) this.recordTelemetry(deviceId, parsed);
           return;
         }
+        if (event.type === "nexbot.info") {
+          if (phone || !this.connectionSupported.has(ws)) return;
+          const parsed = parseDeviceNexBotReportedInfo(event.info);
+          if (!parsed) return;
+          const merged: DeviceNexBotReportedInfo = { ...this.nexbotInfos.get(deviceId), ...parsed };
+          this.nexbotInfos.set(deviceId, merged);
+          this.changed();
+          return;
+        }
+        if (event.type === "nexbot.upgrade.status") {
+          if (phone || !this.connectionSupported.has(ws)) return;
+          const parsed = parseDeviceNexBotUpgradeStatus(event, now());
+          if (!parsed) return;
+          const current = this.nexbotUpgrades.get(deviceId);
+          if (current?.requestId && parsed.requestId && parsed.requestId !== current.requestId) return;
+          this.nexbotUpgrades.set(deviceId, {
+            ...current,
+            ...parsed,
+            requestId: parsed.requestId ?? current?.requestId,
+            previousVersion: parsed.previousVersion ?? current?.previousVersion,
+            targetVersion: parsed.targetVersion ?? current?.targetVersion,
+            startedAt: current?.startedAt ?? parsed.startedAt ?? now(),
+            updatedAt: now(),
+          });
+          this.changed();
+          return;
+        }
         if (event.type === "computer.frame") {
           if (!this.computerPreviewCaps.has(deviceId)) {
             this.droppedPreviewMessages++;
@@ -1152,7 +1439,49 @@ export class DeviceGateway {
           const rawOwner = phone ? undefined : supplied.collectorOwner;
           const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
           const collectorError = !phone && isCollectorErrorCode(supplied.collectorError) ? supplied.collectorError : undefined;
-          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}), ...(collectorError ? { collectorError } : {}) };
+          const nexbotReported = !phone ? parseDeviceNexBotReportedInfo(event.nexbot ?? supplied.nexbot) : null;
+          const persistedNexBot = nexbotReported
+            ? {
+                ...(nexbotReported.version ? { version: nexbotReported.version } : {}),
+                ...(nexbotReported.installKind ? { installKind: nexbotReported.installKind } : {}),
+                ...(nexbotReported.updatePlatform ? { updatePlatform: nexbotReported.updatePlatform } : {}),
+                ...(nexbotReported.serviceUnit ? { serviceUnit: nexbotReported.serviceUnit } : {}),
+                ...(nexbotReported.serviceScope ? { serviceScope: nexbotReported.serviceScope } : {}),
+                ...(nexbotReported.runtimeMode ? { runtimeMode: nexbotReported.runtimeMode } : {}),
+              }
+            : undefined;
+          if (!phone && nexbotReported) {
+            this.nexbotInfos.set(deviceId, nexbotReported);
+            const activeUpgrade = this.nexbotUpgrades.get(deviceId);
+            if (activeUpgrade && isNexBotUpgradeActive(activeUpgrade.phase)) {
+              const newVersion = nexbotReported.version;
+              const upgraded = Boolean(
+                newVersion &&
+                ((activeUpgrade.targetVersion && newVersion === activeUpgrade.targetVersion) ||
+                  (activeUpgrade.previousVersion && newerVersion(newVersion, activeUpgrade.previousVersion))),
+              );
+              if (upgraded) {
+                this.nexbotUpgrades.set(deviceId, {
+                  ...activeUpgrade,
+                  phase: "succeeded",
+                  targetVersion: newVersion,
+                  progress: 1,
+                  error: undefined,
+                  updatedAt: now(),
+                });
+              } else if (activeUpgrade.phase === "restarting") {
+                this.nexbotUpgrades.set(deviceId, {
+                  ...activeUpgrade,
+                  phase: "failed",
+                  error: "设备重连后版本未变化，升级可能已取消或回滚",
+                  updatedAt: now(),
+                });
+              }
+            }
+          } else if (!phone) {
+            this.nexbotInfos.delete(deviceId);
+          }
+          const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}), ...(collectorError ? { collectorError } : {}), ...(persistedNexBot && Object.keys(persistedNexBot).length ? { nexbot: persistedNexBot } : {}) };
           const cliAgents = phone || event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
           // The pairing fixes the device class. An Android hello can never opt in
           // to filesystem, shell, CLI agents, collectors or vault material.
@@ -1425,6 +1754,20 @@ export class DeviceGateway {
         this.connectionHosts.delete(deviceId);
         this.cliCaps.delete(deviceId);
         this.computerPreviewCaps.delete(deviceId);
+        this.nexbotInfos.delete(deviceId);
+        const activeUpgrade = this.nexbotUpgrades.get(deviceId);
+        if (activeUpgrade && isNexBotUpgradeActive(activeUpgrade.phase)) {
+          if (activeUpgrade.phase === "installing") {
+            this.nexbotUpgrades.set(deviceId, { ...activeUpgrade, phase: "restarting", updatedAt: now() });
+          } else if (activeUpgrade.phase === "checking" || activeUpgrade.phase === "downloading") {
+            this.nexbotUpgrades.set(deviceId, {
+              ...activeUpgrade,
+              phase: "failed",
+              error: "升级过程中设备断开连接",
+              updatedAt: now(),
+            });
+          }
+        }
         this.reconciledUnknownCalls.delete(deviceId);
         this.cli?.deviceOffline(deviceId);
         for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
@@ -1720,6 +2063,8 @@ export class DeviceGateway {
     this.reconciledUnknownCalls.delete(deviceId);
     this.telemetry.delete(deviceId);
     this.cpuHistories.delete(deviceId);
+    this.nexbotInfos.delete(deviceId);
+    this.nexbotUpgrades.delete(deviceId);
     this.cli?.deviceRevoked(deviceId);
     this.onDeviceRevoked?.(deviceId);
     this.computerPreview?.deviceOffline(deviceId);
@@ -1766,5 +2111,5 @@ export class DeviceGateway {
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.cliCaps.has(deviceId)) throw Object.assign(new Error("设备离线"), { code: "device_offline" });
     return ws;
   }
-  close() { clearInterval(this.heartbeatTimer); this.socketCredentials.clear(); this.connectionSupported.clear(); this.computerPreviewCaps.clear(); this.connectionHosts.clear(); this.syncStates.clear(); this.reconciledUnknownCalls.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
+  close() { clearInterval(this.heartbeatTimer); this.socketCredentials.clear(); this.connectionSupported.clear(); this.computerPreviewCaps.clear(); this.connectionHosts.clear(); this.syncStates.clear(); this.reconciledUnknownCalls.clear(); this.nexbotInfos.clear(); this.nexbotUpgrades.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
 }

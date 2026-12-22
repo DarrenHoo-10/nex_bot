@@ -37,6 +37,12 @@ public final class ContactPreferences {
     public func groups(of bots: [Bot], query: String = "") -> (pinned: [Bot], rest: [Bot]) {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let shown = q.isEmpty ? bots : bots.filter { "\($0.name) \($0.instructions)".lowercased().contains(q) }
-        return (shown.filter { isPinned($0.id) }, shown.filter { !isPinned($0.id) })
+        guard !pinnedIDs.isEmpty else { return ([], shown) }
+        let pins = Set(pinnedIDs)
+        var pinned: [Bot] = [], rest: [Bot] = []
+        for bot in shown {
+            if pins.contains(bot.id) { pinned.append(bot) } else { rest.append(bot) }
+        }
+        return (pinned, rest)
     }
 }

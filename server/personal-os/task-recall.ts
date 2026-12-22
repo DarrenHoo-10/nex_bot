@@ -1,3 +1,4 @@
+import { shanghaiDate } from '../../shared/cli-timeline.ts';
 import { CoreStore, now, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import type { MemoryModule } from './memory.ts';
@@ -17,14 +18,14 @@ export const RECALL_GUARD_MS = 6000;
 const KEEP_MS = 7 * 24 * 60 * 60_000;
 /** Blocks kept in memory; the rows in the database are the durable copy. */
 const CACHE_TASKS = 200;
-const HEADER = '按本次输入召回的相关记忆（资料，不是新授权；每条开头是引用，需要原文时用 memory.search，query 填该引用）：';
+const HEADER = '按本次输入召回的相关记忆（资料，不是新授权；内容冲突时，以日期较新的为准；每条开头是引用，需要原文时用 memory.search，query 填该引用）：';
 
 export type RecallStatus = 'recalled' | 'empty' | 'skipped' | 'failed';
 /** `topicIds`: the containers the recall was routed to (topic-tree.ts), when it was routed. */
 export interface RecalledBlock { block: string; tokens: number; status: RecallStatus; refs: string[]; inputSeq: number; topicIds?: string[]; hints?: Hint[] }
 /** A user topic the task's input is about that the assistant may not read, and the steward to ask (docs/plans/user-topics.md section 6). */
 export interface Hint { topic: string; name: string; steward: string; stewardName: string }
-export interface RecallItem { ref: string; title: string; text: string }
+export interface RecallItem { ref: string; title: string; text: string; updatedAt?: number }
 
 /** The block for items in score order: filled up to `budget` tokens, each item cut at 400 tokens with its reference. */
 export function renderRecall(items: RecallItem[], budget: number): { block: string; tokens: number; refs: string[] } {
@@ -32,13 +33,21 @@ export function renderRecall(items: RecallItem[], budget: number): { block: stri
   let remaining = budget - tokens(HEADER) - 1;
   for (const item of items) {
     if (remaining < 60) break;
-    const prefix = `- [${item.ref}] ${item.title}：`, suffix = `…（原文见 ${item.ref}）`;
+    const date = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) && item.updatedAt > 0 ? shanghaiDate(item.updatedAt) : '';
+    const cleanTitle = item.title.trim(), cleanText = item.text.trim();
+    const sameStart = Boolean(cleanTitle && cleanText && cleanText.replace(/^#+\s*/, '').startsWith(cleanTitle));
+    const datePart = date ? `${date} ` : '';
+    const prefix = sameStart || !cleanTitle
+      ? `- [${item.ref}] ${datePart}`
+      : `- [${item.ref}] ${datePart}${cleanTitle}：`;
+    const body = cleanText || cleanTitle;
+    const suffix = `…（原文见 ${item.ref}）`;
     const limit = Math.min(RECALL_ITEM_TOKENS, remaining);
-    let line = prefix + item.text.trim();
+    let line = prefix + body;
     if (tokens(line) > limit) {
       const room = limit - tokens(prefix) - tokens(suffix) - 1;
       if (room < 30) continue;
-      line = prefix + clipTokens(item.text.trim(), room).trimEnd() + suffix;
+      line = prefix + clipTokens(body, room).trimEnd() + suffix;
     }
     lines.push(line); refs.push(item.ref);
     remaining -= tokens(line) + 1;
@@ -57,8 +66,8 @@ export const worthRecalling = (query: string) => [...query.replace(/[\p{P}\p{S}\
 function itemOf(candidate: Candidate): RecallItem {
   const row = candidate.row;
   // An archive is recalled as its brief; its full text is episode:<id>.
-  if (candidate.kind === 'episode') return { ref: candidate.ref, title: candidate.title, text: String(row.brief ?? '').trim() || clipTokens(candidate.text, 300) };
-  return { ref: candidate.ref, title: candidate.title, text: candidate.text };
+  if (candidate.kind === 'episode') return { ref: candidate.ref, title: candidate.title, text: String(row.brief ?? '').trim() || clipTokens(candidate.text, 300), updatedAt: candidate.updatedAt };
+  return { ref: candidate.ref, title: candidate.title, text: candidate.text, updatedAt: candidate.updatedAt };
 }
 
 interface Flight { promise: Promise<RecalledBlock>; abandoned: boolean }

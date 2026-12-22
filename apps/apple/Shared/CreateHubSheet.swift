@@ -111,44 +111,32 @@ struct CreateHubSheet: View {
                 switch mode {
                 case .menu:
                     entryBody
-                    HStack(spacing: 12) {
+                    HStack(spacing: 16) {
                         Button {
-                            externalLaunch = ExternalBotLaunchTarget(platform: nil)
+                            externalLaunch = ExternalBotLaunchTarget(platform: "grok")
                         } label: {
-                            Text("外部 Bot")
-                                .font(Theme.font(14.5, weight: .semibold))
-                                .foregroundStyle(Theme.foreground)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+                            AgentAvatar(appearance: .external("grok"), size: 36)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("接入 Grok Bot")
 
-                        HStack(spacing: 10) {
-                            Button {
-                                externalLaunch = ExternalBotLaunchTarget(platform: "grok")
-                            } label: {
-                                AgentAvatar(appearance: .external("grok"), size: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("接入 Grok Bot")
-
-                            Button {
-                                externalLaunch = ExternalBotLaunchTarget(platform: "muse")
-                            } label: {
-                                AgentAvatar(appearance: .external("muse"), size: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("接入 Muse")
-
-                            Button {
-                                externalLaunch = ExternalBotLaunchTarget(platform: "dot")
-                            } label: {
-                                AgentAvatar(appearance: .external("dot"), size: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("接入 Dot")
+                        Button {
+                            externalLaunch = ExternalBotLaunchTarget(platform: "muse")
+                        } label: {
+                            AgentAvatar(appearance: .external("muse"), size: 36)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("接入 Muse")
+
+                        Button {
+                            externalLaunch = ExternalBotLaunchTarget(platform: "dot")
+                        } label: {
+                            AgentAvatar(appearance: .external("dot"), size: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("接入 Dot")
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -610,7 +598,7 @@ struct CreateHubSheet: View {
                     } else {
                         HStack(spacing: -12) {
                             ForEach(pickedBots.prefix(5)) { bot in
-                                AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 42)
+                                AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: 42)
                                     .padding(4)
                                     .background(Theme.card, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.border, lineWidth: 1))
@@ -645,7 +633,7 @@ struct CreateHubSheet: View {
                         ForEach(workspace.bots) { bot in
                             GroupMemberRosterRow(
                                 bot: bot,
-                                appearance: .of(bot, in: workspace.bots),
+                                appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                                 selected: members.contains(bot.id),
                                 isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,
@@ -811,13 +799,13 @@ struct GroupMemberRosterRow: View {
                 HStack(spacing: 10) {
                     ZStack {
                         Circle()
-                            .strokeBorder(selected ? Theme.brand : Theme.borderStrong, lineWidth: 1.5)
-                            .background(Circle().fill(selected ? Theme.brand : .clear))
+                            .strokeBorder(selected ? Theme.primary : Theme.borderStrong, lineWidth: 1.5)
+                            .background(Circle().fill(selected ? Theme.primary : .clear))
                             .frame(width: 20, height: 20)
                         if selected {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Theme.primaryForeground)
                         }
                     }
                     AgentAvatar(appearance: appearance, size: 32)

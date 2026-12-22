@@ -8,8 +8,8 @@ const ios = "apps/apple/NexBotiOS/AppIcon.xcassets/AppIcon.appiconset";
 const marks = "apps/apple/Shared/Assets.xcassets/NexBotMark.imageset";
 
 // iOS applies its own mask. Keep the approved 24-bit RGB PNGs byte-for-byte.
-function artwork(suffix) {
-  const file = `src/personal/assets/nexbot-app-icon${suffix}.png`;
+function artwork(name) {
+  const file = `src/personal/assets/${name}.png`;
   const png = readFileSync(file);
   if (png.toString("ascii", 1, 4) !== "PNG" || png.readUInt32BE(16) !== 1024 ||
       png.readUInt32BE(20) !== 1024 || png[24] !== 8 || png[25] !== 2) {
@@ -18,11 +18,13 @@ function artwork(suffix) {
   return png;
 }
 
-const light = artwork("");
-const dark = artwork("-dark");
-writeFileSync(`${ios}/AppIcon.png`, light);
-writeFileSync(`${ios}/AppIcon-Dark.png`, dark);
+// iOS shows the app icon in every notification and fills any transparency itself. The whole plush on the
+// banner's own light and dark tone reads as the plush alone.
+writeFileSync(`${ios}/AppIcon.png`, artwork("nexbot-ios-icon"));
+writeFileSync(`${ios}/AppIcon-Dark.png`, artwork("nexbot-ios-icon-dark"));
 if (process.argv.includes("--ios-only")) process.exit(0);
+const light = artwork("nexbot-app-icon");
+const dark = artwork("nexbot-app-icon-dark");
 
 // Reduce in stages so the long fur doesn't alias at tray and favicon sizes.
 function resize(image, size) {

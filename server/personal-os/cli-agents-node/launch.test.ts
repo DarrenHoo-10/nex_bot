@@ -13,6 +13,7 @@ import {
   cliVersion,
   clearCliCache,
   launchEnv,
+  launchedPermissions,
   permissionFlags,
   planLaunch,
   resolveCli,
@@ -46,6 +47,19 @@ describe("cliArgs", () => {
     expect(cliArgs("claude", "resume", { nativeId: UUID })).toEqual(["--resume", UUID]);
     expect(cliArgs("codex", "new")).toEqual(["-c", "check_for_update_on_startup=false"]);
     expect(cliArgs("codex", "resume", { nativeId: UUID })).toEqual(["resume", UUID, "-c", "check_for_update_on_startup=false"]);
+  });
+
+  it("reads the permission mode back from the arguments a terminal was launched with", () => {
+    for (const [engine, modes] of [["claude", ["plan", "ask", "edits", "full"]], ["codex", ["readonly", "ask", "full"]]] as const) {
+      for (const permissions of modes) {
+        const argv = ["cmd.exe", "/c", engine, ...cliArgs(engine, "resume", { nativeId: UUID, permissions })];
+        expect(launchedPermissions(engine, argv)).toBe(permissions);
+      }
+      expect(launchedPermissions(engine, [engine, ...cliArgs(engine, "resume", { nativeId: UUID })])).toBeUndefined();
+    }
+    // text that only mentions a flag is not the flag
+    expect(launchedPermissions("codex", ["codex", "run with --dangerously-bypass-approvals-and-sandbox"])).toBeUndefined();
+    expect(launchedPermissions("agy", ["agy"])).toBeUndefined();
   });
 
   it("passes each CLI's own permission mode, after the model flags", () => {

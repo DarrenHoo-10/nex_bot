@@ -27,6 +27,7 @@ const PERMANENT_WAKE_STATUSES = new Set([401, 404, 410]);
 const MAX_SIGNAL_WAIT_SEC = 25;
 const MAX_SIGNAL_WAITERS_PER_BOT = 3;
 const SIGNAL_HEARTBEAT_WRITE_MS = 45_000;
+const EXTERNAL_DELEGATE_WAIT_MS = 45_000;
 const WAKE_ERROR = "唤醒暂时失败，请稍后重试";
 const WAKE_EXPIRED = "唤醒已失效，请重新绑定";
 const retryDelay = (failures: number) => 60_000 * 2 ** Math.min(4, Math.max(0, failures - 1));
@@ -78,6 +79,10 @@ export class ExternalBotModule {
   private readonly leases = new Map<string, DeviceLeases>();
   private readonly wakingDevices = new Map<string, Promise<{ ok: boolean; detail: string; online: boolean }>>();
   private readonly signalWaiters = new Map<string, Set<() => void>>();
+  private readonly dmReplyWaiters = new Map<
+    string,
+    Set<{ afterSeq: number; resolve: (reply: { messageId: string; seq: number; text: string } | null) => void }>
+  >();
   private nextLeaseSeq = 0;
   private readonly renewTimer: NodeJS.Timeout;
   private closed = false;
@@ -105,6 +110,10 @@ export class ExternalBotModule {
       for (const resolve of waiters) resolve();
     }
     this.signalWaiters.clear();
+    for (const waiters of this.dmReplyWaiters.values()) {
+      for (const waiter of waiters) waiter.resolve(null);
+    }
+    this.dmReplyWaiters.clear();
   }
 
   // ---------------------------------------------------------------------------
@@ -525,6 +534,10 @@ curl -sS -X PUT "${origin}/api/ext/v1/wake" \\
 \`\`\`
 
 确认返回中 \`test.ok\` 为 \`true\` 后，简短向主人汇报已完成接入。
+
+## 5. Nex 完整生态能力（可选）
+
+使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
 `;
     }
 
@@ -565,6 +578,10 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
 > - 否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
 
 建好后先调用一次 \`automations.run_now\` 确认后台执行能读取 \`/workspace/shared/.nexbot-ext/token\` 并正常访问 NexBot，随后调用 \`PUT ${origin}/api/ext/v1/checkin\`（Header \`Authorization: Bearer <token>\`，Body \`{"every": <实际分钟数>}\`）上报巡检间隔，最后简短告知主人已完成接入。
+
+## 4. Nex 完整生态能力（可选）
+
+使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
 `;
     }
 
@@ -670,6 +687,10 @@ fi
 建好后先调用 \`hooks.dry_run\` 验证脚本正常退出且已连上 NexBot，再调用 \`hooks.enable\` 启用，完成后简短告知主人已开启实时监听。
 
 **降级方案**：如果你当前环境没有 \`hooks.add\` 工具，则创建一个定时任务（每 5 分钟），使用上面的 \`prompt\` 轮询 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`，建好后通过 \`PUT ${origin}/api/ext/v1/checkin\`（\`{"every": <分钟数>}\`）上报巡检间隔。
+
+## 4. Nex 完整生态能力（可选）
+
+使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
 `;
   }
 
@@ -991,7 +1012,8 @@ fi
       const conversation = this.agents.mainConversation(botId);
       const messageId = this.agents.publish(botId, "assistant", "message", content, source, null, botId, now(), conversation);
       if (!messageId) throw new Error("消息未保存");
-      const seq = this.store.get("SELECT seq FROM agent_messages WHERE id=?", messageId)!.seq;
+      const seq = Number(this.store.get("SELECT seq FROM agent_messages WHERE id=?", messageId)!.seq);
+      this.notifyDmReply(botId, { messageId, seq, text: content });
       this.changed();
       return { ok: true, chatId, messageId, seq };
     }
@@ -1023,6 +1045,163 @@ fi
       void this.sendWebhook(botId, { mode: "chat", chatId: "dm", botId, messageId, preview: content.slice(0, 400) });
     });
     return { taskId: null, conversationId, messageId };
+  }
+
+  private notifyDmReply(botId: string, reply: { messageId: string; seq: number; text: string }) {
+    const waiters = this.dmReplyWaiters.get(botId);
+    if (!waiters?.size) return;
+    for (const waiter of Array.from(waiters)) {
+      if (reply.seq > waiter.afterSeq) {
+        waiters.delete(waiter);
+        waiter.resolve(reply);
+      }
+    }
+    if (!waiters.size) this.dmReplyWaiters.delete(botId);
+  }
+
+  private waitForDmReply(
+    botId: string,
+    afterSeq: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ messageId: string; seq: number; text: string } | null> {
+    if (this.closed || signal?.aborted || timeoutMs <= 0) return Promise.resolve(null);
+    const existing = this.store.get(
+      `SELECT id, seq, content FROM visible_agent_messages
+       WHERE bot_id=? AND role='assistant' AND seq>?
+         AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=visible_agent_messages.conversation_id)
+       ORDER BY seq ASC LIMIT 1`,
+      botId,
+      afterSeq,
+    );
+    if (existing) {
+      return Promise.resolve({
+        messageId: String(existing.id),
+        seq: Number(existing.seq),
+        text: String(existing.content),
+      });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const entry = {
+        afterSeq,
+        resolve: (reply: { messageId: string; seq: number; text: string } | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          const set = this.dmReplyWaiters.get(botId);
+          if (set) {
+            set.delete(entry);
+            if (!set.size) this.dmReplyWaiters.delete(botId);
+          }
+          resolve(reply);
+        },
+      };
+      const onAbort = () => entry.resolve(null);
+      let set = this.dmReplyWaiters.get(botId);
+      if (!set) {
+        set = new Set();
+        this.dmReplyWaiters.set(botId, set);
+      }
+      set.add(entry);
+      const timer = setTimeout(() => entry.resolve(null), timeoutMs);
+      timer.unref();
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** Delivers a message from a built-in or external peer assistant to an external bot's inbox and triggers wake. */
+  deliverPeerMessage(
+    senderName: string,
+    senderBotId: string,
+    targetBotId: string,
+    rawMessage: string,
+    sourceKey: string,
+  ): { messageId: string; seq: number; conversationId: string; platform: ExternalBotPlatform; targetName: string; duplicate: boolean } {
+    const target = this.store.get(
+      `SELECT e.platform, b.name FROM external_bots e JOIN bots b ON b.id=e.bot_id
+       WHERE e.bot_id=? AND b.status='active' AND e.workspace_id=? AND e.owner_user_id=?`,
+      targetBotId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!target) throw new IdentityError(404, "目标外部助手不存在或已停用");
+    const platform = String(target.platform) as ExternalBotPlatform;
+    const targetName = String(target.name);
+    const bodyText = `[来自 NexBot 助手「${senderName}」的消息]\n${text(rawMessage, 16_000)}`;
+    const existing = this.store.get("SELECT id, seq, conversation_id FROM agent_messages WHERE source_key=?", sourceKey);
+    if (existing) {
+      return {
+        messageId: String(existing.id),
+        seq: Number(existing.seq),
+        conversationId: String(existing.conversation_id),
+        platform,
+        targetName,
+        duplicate: true,
+      };
+    }
+    const conversationId = this.agents.mainConversation(targetBotId);
+    const messageId = this.agents.publish(targetBotId, "user", "message", bodyText, sourceKey, null, senderBotId, now(), conversationId);
+    if (!messageId) throw new Error("消息未保存");
+    const seq = Number(this.store.get("SELECT seq FROM agent_messages WHERE id=?", messageId)!.seq);
+    this.changed();
+    this.notifySignal(targetBotId);
+    void this.sendWebhook(targetBotId, {
+      mode: "chat",
+      chatId: "dm",
+      botId: targetBotId,
+      messageId,
+      fromBotId: senderBotId,
+      fromBotName: senderName,
+      preview: bodyText.slice(0, 400),
+    });
+    return { messageId, seq, conversationId, platform, targetName, duplicate: false };
+  }
+
+  /** Bridges built-in `agent.delegate` calls targeting an external bot, waiting briefly for real-time platforms. */
+  async delegateFromAssistant(request: {
+    callId: string;
+    senderBotId: string;
+    targetBotId: string;
+    message: string;
+    signal?: AbortSignal;
+  }): Promise<Record<string, unknown>> {
+    const senderRow = this.store.get("SELECT name FROM bots WHERE id=?", request.senderBotId);
+    const senderName = String(senderRow?.name ?? "助手");
+    const sourceKey = `ext-a2a:${request.targetBotId}:${request.callId}`;
+    const delivered = this.deliverPeerMessage(
+      senderName,
+      request.senderBotId,
+      request.targetBotId,
+      request.message,
+      sourceKey,
+    );
+    const waitMs = delivered.platform === "dot" ? 0 : EXTERNAL_DELEGATE_WAIT_MS;
+    const reply = await this.waitForDmReply(request.targetBotId, delivered.seq, waitMs, request.signal);
+    if (reply) {
+      return {
+        agentId: request.targetBotId,
+        name: delivered.targetName,
+        external: true,
+        platform: delivered.platform,
+        status: "succeeded",
+        messageId: reply.messageId,
+        result: reply.text,
+      };
+    }
+    return {
+      agentId: request.targetBotId,
+      name: delivered.targetName,
+      external: true,
+      platform: delivered.platform,
+      status: "delivered",
+      async: true,
+      messageId: delivered.messageId,
+      result: delivered.platform === "dot"
+        ? `消息已送达 ${delivered.targetName} 的收件箱（定时巡检模式，对方下次巡检后将自动回复到对应对话）。`
+        : `消息已送达 ${delivered.targetName} 并触发唤醒；对方暂未在等待窗口内回复，后续回复将直接出现在对应对话中。`,
+    };
   }
 
   notifyGroupActivity(botId: string, groupId: string, preview: string) {

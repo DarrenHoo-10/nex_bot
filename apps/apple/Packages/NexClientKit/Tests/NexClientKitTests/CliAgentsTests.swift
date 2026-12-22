@@ -55,6 +55,7 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(result.pastes, ["  粘贴"])
         XCTAssertEqual(CliTranscript.parseSentAnnotations(result.text).text, "🙂")
         XCTAssertEqual(CliPasteRange.split(text, ranges: [.init(start: 1, length: 3)]).text, text)
+        XCTAssertEqual(CliPasteRange.split(text, ranges: [.init(start: 0, length: 1)]).text, text)
     }
 
     func testCommandCatalogKeepsCommandAndSkillInvocationSeparate() throws {
@@ -1008,6 +1009,29 @@ final class CliAgentsTests: XCTestCase {
         question.tool = "request_user_input_async"
         store.setPending(key, [question, cliRequest("approval", key: key)])
         XCTAssertEqual(store.shown(key, now: 0).map(\.id), ["approval", "async"])
+    }
+
+    func testAsyncQuestionReceiptCanFollowResolutionWithoutReopeningOnReconnect() {
+        let key = "d1:codex:s1"
+        var question = cliRequest("codex-ask:s1:q", key: key)
+        question.kind = .question
+        question.tool = "request_user_input_async"
+        for (outcome, expected) in [("queued", CliCardState.queued), ("unknown", .unconfirmed), ("ok", .delivered)] {
+            var store = CliRequestStore()
+            store.setPending(key, [question])
+            store.resolve(key, question.id, by: .nexbot)
+            store.markAnswered(key, question.id, .allow, outcome: outcome)
+            store.setPending(key, [question])
+            XCTAssertTrue(store.pending(key, now: 0).isEmpty)
+            XCTAssertEqual(CliRequestStore.state(of: store.records[key]!.first!, now: 0), expected)
+            var retry = question
+            retry.createdAt += 1
+            var merged = store
+            merged.mergePending([retry])
+            store.setPending(key, [retry])
+            XCTAssertEqual(store.pending(key, now: 0).count, outcome == "unknown" ? 1 : 0)
+            XCTAssertEqual(merged.pending(key, now: 0), store.pending(key, now: 0))
+        }
     }
 
     func testRequestStoreLifecycle() {

@@ -45,6 +45,7 @@ struct DevicesView: View {
                     pendingDeleteID: pendingDeleteID,
                     pendingWakeID: pendingWakeID,
                     onDelete: { deleteTarget = $0 },
+                    onManageNexBot: { manageTarget = DeviceManageTarget(device: $0, tab: .nexbot) },
                     onManageHarnesses: { manageTarget = DeviceManageTarget(device: $0, tab: .harnesses) },
                     onManageAccounts: { manageTarget = DeviceManageTarget(device: $0, tab: .accounts) },
                     onRename: { target in
@@ -69,7 +70,11 @@ struct DevicesView: View {
                     client: workspace.client,
                     deviceId: did,
                     deviceName: target.device.name,
+                    platform: target.device.platform,
+                    osLabel: target.device.osLabel,
+                    online: target.device.online,
                     isCurrentDevice: target.device.isCurrent,
+                    initialNexBot: target.device.nexbot,
                     initialTab: target.tab
                 )
             }

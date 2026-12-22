@@ -29,6 +29,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  parseDeviceNexBotUpgradeStatus,
+  type DeviceNexBotReportedInfo,
+  type DeviceNexBotUpgradeState,
+} from "../../shared/device-telemetry.ts";
 import { createClientNode } from "./client-node.ts";
 import { matchesMacHandoffProbe } from "./mac-handoff-probe.ts";
 import { CliAgentBridge, type BridgeEndpointStatus, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
@@ -258,6 +263,8 @@ export interface DesktopDaemonOptions {
   inspectSocketPeer?: (socket: import("node:net").Socket) => Promise<PeerIdentity | null> | PeerIdentity | null;
   machineId?: string;
   appVersion?: string;
+  guiExecutable?: string;
+  uninstallerExecutable?: string;
   fixtureMode?: boolean;
   platform?: NodeJS.Platform;
   autoRelaunch?: boolean;
@@ -592,6 +599,14 @@ export class NexBotDesktopDaemon {
   private readonly subscribedGui = new Set<number>();
   private lastPublishedGuiStateJson = "";
   private lastPublishedPublicStateJson = "";
+  private pendingRemoteUpgrade: {
+    requestId: string;
+    targetVersion?: string;
+    origin?: string;
+    startedAt: number;
+    delivered: boolean;
+    timer?: NodeJS.Timeout;
+  } | null = null;
 
   constructor(private readonly options: DesktopDaemonOptions) {
     this.profileDir = path.resolve(options.profileDir);
@@ -789,8 +804,11 @@ export class NexBotDesktopDaemon {
       },
       onDisconnect: (conn) => {
         this.subscribedPublic.delete(conn.id);
-        this.subscribedGui.delete(conn.id);
+        const hadGui = this.subscribedGui.delete(conn.id);
         this.guiIdentitiesByConn.delete(conn.id);
+        if (hadGui && this.subscribedGui.size === 0) {
+          this.runtime?.node.sendNexBotInfo();
+        }
       },
       log: (level, msg) => this.log(level, msg),
     });
@@ -3626,6 +3644,8 @@ export class NexBotDesktopDaemon {
         fixtureMode: this.options.fixtureMode === true,
         ...(this.options.profileName ? { profileName: this.options.profileName } : {}),
         ...(this.options.machineId ? { machineId: this.options.machineId } : {}),
+        nexbot: () => this.getNexBotReportedInfo(),
+        onNexBotUpgrade: (req) => this.handleRemoteNexBotUpgrade(req),
         powerHelper: this.options.fixtureMode ? false : { enabled: true },
         canAcceptNewWork: () => this.canAcceptNewWork(),
         canContinueActiveTurn: () => this.isDrainingOnly(),
@@ -3803,6 +3823,8 @@ export class NexBotDesktopDaemon {
         fixtureMode: this.options.fixtureMode === true,
         ...(this.options.profileName ? { profileName: this.options.profileName } : {}),
         ...(this.options.machineId ? { machineId: this.options.machineId } : {}),
+        nexbot: () => this.getNexBotReportedInfo(),
+        onNexBotUpgrade: (req) => this.handleRemoteNexBotUpgrade(req),
         powerHelper: this.options.fixtureMode ? false : { enabled: true },
         canAcceptNewWork: () => this.canAcceptNewWork(),
         canContinueActiveTurn: () => this.isDrainingOnly(),
@@ -5096,6 +5118,185 @@ export class NexBotDesktopDaemon {
     };
   }
 
+  private resolveMacAppBundlePath(): string | undefined {
+    const exe = this.options.guiExecutable;
+    if (!exe) return undefined;
+    const macOsDir = path.dirname(exe);
+    const contentsDir = path.dirname(macOsDir);
+    const appDir = path.dirname(contentsDir);
+    if (path.basename(macOsDir) === "MacOS" && path.basename(contentsDir) === "Contents" && appDir.endsWith(".app")) {
+      return appDir;
+    }
+    return undefined;
+  }
+
+  getNexBotReportedInfo(): DeviceNexBotReportedInfo {
+    const version = this.options.appVersion?.trim() || undefined;
+    const validSemver = Boolean(version && /^\d+\.\d+\.\d+$/.test(version));
+    const installKind = this.platform === "win32" ? "windows-client" : this.platform === "darwin" ? "mac-app" : "linux-node";
+    const updatePlatform = this.platform === "win32" ? "windows" : this.platform === "darwin" ? "mac" : undefined;
+
+    let canRemoteUpgrade = false;
+    let cannotUpgradeReason: string | undefined;
+    if (this.options.fixtureMode) {
+      cannotUpgradeReason = "隔离测试模式不支持后台升级";
+    } else if (!validSemver) {
+      cannotUpgradeReason = "开发模式不支持后台升级";
+    } else if (this.platform === "win32") {
+      if (
+        this.options.guiExecutable &&
+        existsSync(this.options.guiExecutable) &&
+        this.options.uninstallerExecutable &&
+        existsSync(this.options.uninstallerExecutable)
+      ) {
+        canRemoteUpgrade = true;
+      } else {
+        cannotUpgradeReason = "当前安装方式不支持应用内升级";
+      }
+    } else if (this.platform === "darwin") {
+      const appBundle = this.resolveMacAppBundlePath();
+      if (appBundle && existsSync(appBundle)) {
+        canRemoteUpgrade = true;
+      } else {
+        cannotUpgradeReason = "当前安装方式不支持应用内升级";
+      }
+    } else {
+      cannotUpgradeReason = "当前平台不支持桌面后台升级";
+    }
+
+    return {
+      ...(version ? { version } : {}),
+      installKind,
+      ...(updatePlatform ? { updatePlatform } : {}),
+      canRemoteUpgrade,
+      ...(cannotUpgradeReason ? { cannotUpgradeReason } : {}),
+      runtimeMode: "daemon",
+      guiAttached: this.subscribedGui.size > 0,
+    };
+  }
+
+  private clearPendingRemoteUpgrade(): void {
+    if (this.pendingRemoteUpgrade?.timer) {
+      clearTimeout(this.pendingRemoteUpgrade.timer);
+    }
+    this.pendingRemoteUpgrade = null;
+  }
+
+  private deliverPendingRemoteUpgradeToGui(): void {
+    const pending = this.pendingRemoteUpgrade;
+    if (!pending || pending.delivered || this.subscribedGui.size === 0 || !this.ipc) return;
+    pending.delivered = true;
+    this.ipc.broadcast(
+      "remoteUpgradeRequested",
+      {
+        requestId: pending.requestId,
+        ...(pending.targetVersion ? { targetVersion: pending.targetVersion } : {}),
+        ...(pending.origin ? { origin: pending.origin } : {}),
+      },
+      (conn) => conn.tier === "gui_trusted" && this.subscribedGui.has(conn.id),
+    );
+  }
+
+  private handleRemoteNexBotUpgrade(request: { requestId: string; targetVersion?: string }): void {
+    const info = this.getNexBotReportedInfo();
+    const reportLocal = (status: DeviceNexBotUpgradeState) => {
+      this.runtime?.node.sendNexBotUpgradeStatus(status);
+    };
+    if (!info.canRemoteUpgrade) {
+      reportLocal({
+        phase: "failed",
+        requestId: request.requestId,
+        previousVersion: info.version,
+        targetVersion: request.targetVersion,
+        updatedAt: this.nowFn(),
+        error: info.cannotUpgradeReason ?? "当前安装方式不支持后台升级",
+      });
+      return;
+    }
+    if (this.pendingRemoteUpgrade) {
+      return;
+    }
+    const startedAt = this.nowFn();
+    const pending = {
+      requestId: request.requestId,
+      targetVersion: request.targetVersion,
+      origin: this.sessionRecord?.origin,
+      startedAt,
+      delivered: false,
+      timer: undefined as NodeJS.Timeout | undefined,
+    };
+    this.pendingRemoteUpgrade = pending;
+    reportLocal({
+      phase: "checking",
+      requestId: request.requestId,
+      previousVersion: info.version,
+      targetVersion: request.targetVersion,
+      startedAt,
+      updatedAt: startedAt,
+    });
+
+    // If GUI is already attached, hand off immediately over IPC; otherwise launch GUI silently in background.
+    if (this.subscribedGui.size > 0 && this.ipc) {
+      this.deliverPendingRemoteUpgradeToGui();
+    } else {
+      try {
+        const profileArgs =
+          this.options.profileName && this.options.profileName !== "default"
+            ? [`--profile=${this.options.profileName}`]
+            : [];
+        const extraArgs = [...profileArgs, "--background-upgrade", `--remote-upgrade-id=${request.requestId}`];
+        if (this.platform === "win32" && this.options.guiExecutable) {
+          const child = spawn(this.options.guiExecutable, extraArgs, {
+            cwd: os.tmpdir(),
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          child.on("error", () => {});
+          child.unref();
+        } else if (this.platform === "darwin") {
+          const appBundle = this.resolveMacAppBundlePath();
+          if (!appBundle) throw new Error("未找到 NexBot.app 安装路径");
+          const child = spawn("/usr/bin/open", ["-g", "-j", "-a", appBundle, "--args", ...extraArgs], {
+            cwd: os.tmpdir(),
+            detached: true,
+            stdio: "ignore",
+          });
+          child.on("error", () => {});
+          child.unref();
+        } else {
+          throw new Error("无法启动本机更新程序");
+        }
+      } catch (error) {
+        this.clearPendingRemoteUpgrade();
+        reportLocal({
+          phase: "failed",
+          requestId: request.requestId,
+          previousVersion: info.version,
+          targetVersion: request.targetVersion,
+          updatedAt: this.nowFn(),
+          error: error instanceof Error && error.message ? error.message : "启动本机更新程序失败",
+        });
+        return;
+      }
+    }
+
+    // Watchdog: if the GUI fails to attach or acknowledge progress within 45 s, report a clear error.
+    pending.timer = setTimeout(() => {
+      if (this.pendingRemoteUpgrade?.requestId !== request.requestId) return;
+      this.clearPendingRemoteUpgrade();
+      reportLocal({
+        phase: "failed",
+        requestId: request.requestId,
+        previousVersion: info.version,
+        targetVersion: request.targetVersion,
+        updatedAt: this.nowFn(),
+        error: "本机更新程序未响应，请在该设备客户端内手动更新",
+      });
+    }, 45_000);
+    pending.timer.unref?.();
+  }
+
   private async handleIpcRequest(
     conn: AuthenticatedConnection,
     op: DaemonIpcOp,
@@ -5112,14 +5313,43 @@ export class NexBotDesktopDaemon {
         this.subscribedPublic.add(conn.id);
         return { subscribed: true, state: this.publicSafeState() };
 
-      case "subscribe":
+      case "subscribe": {
+        const wasEmpty = this.subscribedGui.size === 0;
         this.subscribedGui.add(conn.id);
         this.subscribedPublic.add(conn.id);
+        if (wasEmpty) {
+          this.runtime?.node.sendNexBotInfo();
+        }
+        if (this.pendingRemoteUpgrade && !this.pendingRemoteUpgrade.delivered) {
+          setTimeout(() => this.deliverPendingRemoteUpgradeToGui(), 50).unref?.();
+        }
         return {
           subscribed: true,
           state: this.publicState(),
           session: this.getSessionSnapshot(),
         };
+      }
+
+      case "report_upgrade_status": {
+        const parsed = parseDeviceNexBotUpgradeStatus(params, this.nowFn());
+        if (!parsed) throw new Error("Invalid upgrade status");
+        const active = this.pendingRemoteUpgrade;
+        if (active && (!parsed.requestId || parsed.requestId === active.requestId)) {
+          if (active.timer) {
+            clearTimeout(active.timer);
+            active.timer = undefined;
+          }
+          if (parsed.phase === "restarting" || parsed.phase === "succeeded" || parsed.phase === "failed") {
+            this.clearPendingRemoteUpgrade();
+          }
+        }
+        this.runtime?.node.sendNexBotUpgradeStatus({
+          ...parsed,
+          requestId: parsed.requestId ?? active?.requestId,
+          previousVersion: parsed.previousVersion ?? this.options.appVersion,
+        });
+        return { ok: true };
+      }
 
       case "get_session_snapshot":
         return this.getSessionSnapshot();
@@ -5963,6 +6193,8 @@ async function runCli(): Promise<void> {
         : undefined,
     machineId,
     ...(appVersion ? { appVersion } : {}),
+    ...(guiExe ? { guiExecutable: guiExe } : {}),
+    ...(uninstallerExe ? { uninstallerExecutable: uninstallerExe } : {}),
     fixtureMode,
     autoRelaunch,
     cleanupOnly,

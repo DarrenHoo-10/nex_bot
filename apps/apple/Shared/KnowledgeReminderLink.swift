@@ -16,9 +16,9 @@ struct KnowledgeReminderLink: View {
                     Text("提醒")
                 }
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(Theme.dynamic(light: 0x824407, dark: 0xFFC884))
+                .foregroundStyle(Theme.ink)
                 .padding(.leading, 9).padding(.trailing, 12).frame(height: 39)
-                .background(Theme.dynamic(light: 0xFFF1DC, dark: 0x37291D), in: RoundedRectangle(cornerRadius: 11))
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: 11))
                 .fixedSize().frame(minHeight: 44).contentShape(Rectangle())
                 .accessibilityLabel("回顾与提醒")
             } else {

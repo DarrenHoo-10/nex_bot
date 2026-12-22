@@ -1587,7 +1587,7 @@ struct AgentImageViewer: View {
             if !saveError.isEmpty {
                 Text(saveError)
                     .font(.footnote)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.onDanger)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Theme.danger.opacity(0.92), in: Capsule())
                     .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 68 : 20)

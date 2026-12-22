@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { CliItem } from "../../../shared/cli-agents";
+import { parseCliKey, type CliItem } from "../../../shared/cli-agents";
 import type { CliQueueEntry } from "./api";
 import { plainPendingText } from "./transcript";
 import { isOutgoingQueueEntry, isVisibleQueueEntry } from "./use-queue";
@@ -67,7 +67,9 @@ export function useQueueTranscript(
   items: readonly CliItem[],
   guided: ReadonlySet<string>,
 ) {
-  const snapshot = entries ?? empty;
+  // Codex projects async answers as plain user records. A matching label or a
+  // missing claim cannot link them to an outbox row. The tray still tracks IDs.
+  const snapshot = parseCliKey(key)?.engine === "codex" ? empty : entries ?? empty;
   const [tracked, setTracked] = useState<TrackedQueueState>(() => ({
     key,
     snapshot,

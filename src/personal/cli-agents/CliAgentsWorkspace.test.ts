@@ -1207,7 +1207,7 @@ describe("session pane", () => {
     const draft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
     await typeText(draft, "接着做");
     await click(button("上下文用量"));
-    expect(container.querySelector(".na-ctx-top strong")?.textContent).toBe("111%");
+    expect(container.querySelector(".na-ctx-usage strong")?.textContent).toBe("111%");
     expect(container.querySelector<HTMLElement>(".na-ctx-bar span")?.style.width).toBe("100%");
     await click(button("压缩"));
     expect(fixture.compactSession).toHaveBeenCalledTimes(1);
@@ -2727,6 +2727,40 @@ describe("new session", () => {
     await typeInto(page.querySelector("textarea")!, "在项目中继续");
     await click(page.querySelector('button[type="submit"]'));
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
+  });
+
+  it("keeps an unsent form's folder and message after another session is opened, and forgets them once it is sent", async () => {
+    const alpha = session({ nativeId: "a", title: "甲会话", cwd: ALPHA, lastActivityAt: 10 });
+    const beta = session({ nativeId: "b", title: "乙会话", cwd: "D:\\work\\beta", lastActivityAt: 20 });
+    fixture.startSession.mockResolvedValue({ key: "dev1:codex:kept" });
+    await mount({ devices: [capable()], sessions: [alpha, beta] }, beta.key);
+    const folder = () => container.querySelector('[data-testid=cli-new-session] button[aria-label="工作目录"]')?.getAttribute("title");
+    const row = (title: string) => container.querySelector(`.cli-device .cli-row-main[title="${title}"]`);
+
+    let page = await openNew();
+    expect(folder()).toBe("D:\\work\\beta");
+    await click(page.querySelector('button[aria-label="工作目录"]'));
+    await flush();
+    const menu = document.querySelector(".na-dir-menu")!;
+    await click(menu.querySelector("button[aria-label=上一级]"));
+    await flush();
+    await click([...menu.querySelectorAll<HTMLButtonElement>(".na-dir-main")].find((entry) => entry.title === ALPHA)!);
+    await flush();
+    await click(menu.querySelector(".na-dir-confirm"));
+    expect(folder()).toBe(ALPHA);
+    await typeInto(page.querySelector("textarea")!, "先别发");
+
+    await click(row("乙会话"));
+    expect(container.querySelector("[data-testid=cli-new-session]")).toBeNull();
+    page = await openNew();
+    expect(folder()).toBe(ALPHA);
+    expect(page.querySelector("textarea")!.value).toBe("先别发");
+
+    await click(page.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenCalledWith("dev1", expect.any(String), ALPHA, expect.anything());
+    await click(row("乙会话"));
+    await openNew();
+    expect(folder()).toBe("D:\\work\\beta");
   });
 
   it.each([

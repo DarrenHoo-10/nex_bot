@@ -217,6 +217,7 @@ export class ClientDaemonController {
   checkSessionAuth(reported?: { loginGeneration?: number; tokenVersion?: number }): Promise<Record<string, unknown>>;
   setCliAgentsEnabled(enabled: boolean): Promise<Record<string, unknown>>;
   setComputerEnabled(enabled: boolean): Promise<Record<string, unknown>>;
+  reportUpgradeStatus(status: Record<string, unknown>): Promise<boolean>;
   reconcile(callId: string, version: number): Promise<Record<string, unknown>>;
   logout(
     timeoutMs?: number,

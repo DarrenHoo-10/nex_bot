@@ -2016,7 +2016,29 @@ describe("search, launch options and attachments", () => {
     await f.app.cliHub.continueSession("bot:fixture", keyOf(device, "app", "agy"));
     await f.app.cliHub.send("bot:fixture", keyOf(device, "app", "agy"), "hello");
     await f.app.cliHub.continueSession(OWNER, keyOf(device, "cli", "agy"));
-    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli" }]);
+    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli", permissions: "full" }]);
+  });
+
+  it("gives the user full access when a session without a recorded mode is resumed, and keeps a recorded one", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "unrecorded", { cap: { ...FULL, features: [...FULL.features, "permissions"] } });
+    device.sessions([
+      wire("outside", { state: "stopped" }), wire("automated", { state: "stopped" }), wire("chosen", { state: "stopped" }),
+      wire("live", { liveIn: "nexbot", terminal: "t" }), wire("busy", { state: "running", liveIn: "terminal" }),
+    ], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 5);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref, terminal: "t" } } : defaultOp(message);
+    const resumed = async (actor: string, id: string, launch = {}) => {
+      await f.app.cliHub.continueSession(actor, keyOf(device, id), launch);
+      return device.ops("continue").at(-1)!.args.permissions;
+    };
+    expect(await resumed(OWNER, "outside")).toBe("full");
+    expect(f.app.cliHub.session(keyOf(device, "outside"))?.permissions).toBe("full");
+    expect(await resumed("bot:fixture", "automated")).toBeUndefined();
+    await resumed(OWNER, "chosen", { permissions: "ask" });
+    expect(await resumed(OWNER, "chosen")).toBe("ask");
+    expect(await resumed(OWNER, "live")).toBeUndefined();
+    expect(await resumed(OWNER, "busy")).toBeUndefined();
   });
 
   it.each(["snapshot", "delta"])("restores Antigravity full access after a %s temporarily drops the session", async (inventory) => {
@@ -2325,6 +2347,53 @@ describe("search, launch options and attachments", () => {
       expect(() => f.app.cliHub.setAutomationPaused(actor, true)).toThrow("只有用户本人可以切换全部暂停");
       await expect(f.app.cliHub.continueSession(actor, sessionKey, { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
       await expect(f.app.cliHub.start(actor, device.id, "claude", "C:/proj", "claude:s1", { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
+    }
+  });
+
+  it("injects auto-context using start cwd even before cli.sessions lands, bounds wait to 1500ms, and logs sanitized timeout reason", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "auto-ctx-dev");
+    device.onOp = (message) => {
+      if (message.op === "start") return { ok: true, result: { ref: "claude:fresh-1", terminal: "t1", cwd: "C:/work/nex_bot" } };
+      if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+      return defaultOp(message);
+    };
+    const seenCwds: string[] = [];
+    f.app.cliHub.setAutoContextProvider(async (cwd) => {
+      seenCwds.push(cwd);
+      return "## NexBot 自动召回记忆（nex_bot）\n- [decision]（2026-12-20 id v1）：先备份再发布";
+    });
+    // Start returns ref without sending cli.sessions yet -> sessionRow is missing, start cwd fallback still injects.
+    const started = await f.app.cliHub.start("owner", device.id, "claude", "C:/work/nex_bot");
+    expect(f.app.cliHub.session(started.key)).toBeNull();
+    await f.app.cliHub.send("owner", started.key, "检查部署流程");
+    expect(seenCwds).toEqual(["C:/work/nex_bot"]);
+    const firstSendText = String(device.ops("send").at(-1)?.args?.text ?? "");
+    expect(firstSendText).toContain("<nexbot-memory-context>");
+    expect(firstSendText).toContain("先备份再发布");
+    expect(firstSendText).toContain("检查部署流程");
+
+    // Hanging provider is bounded to 1500ms, sends original text, and logs one sanitized line.
+    device.onOp = (message) => {
+      if (message.op === "start") return { ok: true, result: { ref: "claude:fresh-2", terminal: "t2", cwd: "C:/work/nex_bot" } };
+      if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+      return defaultOp(message);
+    };
+    f.app.cliHub.setAutoContextProvider((_cwd, _prompt, signal) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(""), { once: true });
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const slow = await f.app.cliHub.start("owner", device.id, "claude", "C:/work/nex_bot");
+      const t0 = Date.now();
+      await f.app.cliHub.send("owner", slow.key, "PRIVATE-USER-PROMPT-42");
+      expect(Date.now() - t0).toBeLessThan(2500);
+      expect(device.ops("send").at(-1)?.args?.text).toBe("PRIVATE-USER-PROMPT-42");
+      const logged = warn.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(logged).toContain("[memory-auto-context] timeout");
+      expect(logged).not.toContain("PRIVATE-USER-PROMPT-42");
+    } finally {
+      warn.mockRestore();
     }
   });
 });

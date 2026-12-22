@@ -1,8 +1,9 @@
 // The request cards' state: pushes from the stream, the pending list of the
 // first HTTP read, and what this page answered.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CliAnswerDecision, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
 import { dismissRequests, dropOpen, EMPTY_STORE, markAnswered, mergePending, nextExpiry, resolveRequest, setPending, type RequestStore } from "./requests";
+import { answerRequest, CliApiError } from "./api";
 import type { CliStream } from "./stream";
 
 export function useCliRequests(stream: CliStream) {
@@ -27,7 +28,22 @@ export function useCliRequests(stream: CliStream) {
   }, [expiry]);
 
   const merge = useCallback((views: readonly CliRequestView[]) => setStore((current) => mergePending(current, views)), []);
-  const answered = useCallback((key: CliSessionKey, id: string, decision: CliAnswerDecision, always?: boolean) => setStore((current) => markAnswered(current, key, id, decision, always)), []);
+  const latest = useRef(store);
+  latest.current = store;
+  const answer = useCallback(async (key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
+    const issued = (state: RequestStore) => state.get(key)?.find(r => r.view.id === id)?.view.createdAt;
+    const original = issued(latest.current);
+    try {
+      const { outcome } = await answerRequest(id, decision, answers, always);
+      setStore(current => markAnswered(current, key, id, decision, always, outcome));
+    } catch (error) {
+      // Check the latest queued state, even when a socket reissue and HTTP error share a render.
+      if (decision === "allow" && id.startsWith("codex-ask:") && error instanceof CliApiError && error.code === "unknown") {
+        setStore(current => issued(current) === original ? markAnswered(current, key, id, decision, always, "unknown") : current);
+      }
+      throw error;
+    }
+  }, []);
   const dismiss = useCallback((key: CliSessionKey, ids: readonly string[]) => setStore((current) => dismissRequests(current, key, ids)), []);
-  return { store, now, merge, answered, dismiss };
+  return { store, now, merge, answer, dismiss };
 }

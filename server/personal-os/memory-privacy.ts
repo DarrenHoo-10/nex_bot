@@ -103,6 +103,7 @@ export class MemoryPrivacy {
       for (const doc of documents) for (const task of readers.get(doc) ?? []) tasks.add(task);
       for (const dependency of dependencies) if (tasks.has(String(dependency.parent_task_id))) tasks.add(String(dependency.task_id));
       for (const origin of this.store.all("SELECT o.task_id parent_task_id,c.task_id FROM routine_origins o JOIN routine_occurrences c ON c.routine_id=o.routine_id WHERE c.task_id IS NOT NULL")) if (tasks.has(String(origin.parent_task_id))) tasks.add(String(origin.task_id));
+      for (const attempt of this.store.all("SELECT o.task_id parent_task_id,a.task_id FROM routine_origins o JOIN routine_occurrences c ON c.routine_id=o.routine_id JOIN routine_occurrence_attempts a ON a.occurrence_id=c.id")) if (tasks.has(String(attempt.parent_task_id))) tasks.add(String(attempt.task_id));
       // A background job is one context over its rounds, and it was dispatched with the dispatching turn's words.
       for (const job of jobs) if ((job.origin_task_id && tasks.has(String(job.origin_task_id))) || job.tasks.some((task) => tasks.has(task))) for (const task of job.tasks) tasks.add(task);
       for (const link of this.store.all("SELECT parent_task_id,child_task_id,root_task_id FROM a2a_messages")) if ([link.parent_task_id, link.child_task_id, link.root_task_id].some((t) => tasks.has(String(t)))) for (const t of [link.parent_task_id, link.child_task_id, link.root_task_id]) tasks.add(String(t));
@@ -320,7 +321,8 @@ export class MemoryPrivacy {
         if (!assistantLifecycle) for (const origin of this.store.all("SELECT routine_id FROM routine_origins WHERE task_id=?", task)) {
           this.store.run("UPDATE agent_routines SET name=?,prompt=?,enabled=0,next_due_at=NULL,version=version+1 WHERE id=?", redacted, redacted, origin.routine_id);
           this.store.run("UPDATE routine_occurrences SET name=?,prompt=?,reason=NULL WHERE routine_id=?", redacted, redacted, origin.routine_id);
-          this.store.run("UPDATE routine_occurrences SET status='cancelled' WHERE routine_id=? AND status='pending'", origin.routine_id);
+          this.store.run("UPDATE routine_occurrences SET status='cancelled',retry_at=NULL WHERE routine_id=? AND status IN ('pending','retrying')", origin.routine_id);
+          this.store.run("UPDATE routine_occurrence_attempts SET error=NULL WHERE occurrence_id IN (SELECT id FROM routine_occurrences WHERE routine_id=?)", origin.routine_id);
           this.store.run("UPDATE routine_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE tool_name='routine.save' AND (target_id=? OR id=?))", JSON.stringify({ forgotten: true }), origin.routine_id, String(origin.routine_id).replace(/^tool:/, ""));
         }
         this.store.run("UPDATE call_reconciliations SET evidence_json='{}' WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", task);
@@ -328,7 +330,8 @@ export class MemoryPrivacy {
         this.store.run("UPDATE a2a_messages SET payload=?,result=? WHERE parent_task_id=? OR child_task_id=?", redacted, JSON.stringify({ result: redacted }), task, task);
         this.store.run("UPDATE conversations SET title=? WHERE id=(SELECT conversation_id FROM tasks WHERE id=?)", redacted, task);
         this.store.run("UPDATE routine_occurrences SET name=?,prompt=?,reason=NULL WHERE task_id=?", redacted, redacted, task);
-        this.store.run("UPDATE routine_occurrences SET status='cancelled' WHERE task_id=? AND status IN ('pending','running')", task);
+        this.store.run("UPDATE routine_occurrences SET status='cancelled',retry_at=NULL WHERE task_id=? AND status IN ('pending','running','retrying')", task);
+        this.store.run("UPDATE routine_occurrence_attempts SET error=NULL WHERE task_id=?", task);
         // A background job of a forgotten round keeps no title, brief, progress or report, and takes no more input.
         const job = this.store.get("SELECT j.id FROM agent_jobs j JOIN tasks t ON t.conversation_id=j.conversation_id WHERE t.id=?", task);
         if (job) {

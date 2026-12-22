@@ -18421,7 +18421,7 @@ final class AuthTests: XCTestCase {
                         : RecoveryCandidateHealth(localReady: true, runtimeLockHeld: true, dbReady: true, stopPreempted: false, isDraining: false, endpointsReclaimed: true)
                 },
                 spawnDaemon: { _, _, _, _ in
-                    throw DaemonSpawnError.postLaunchBootstrapFailed(pid: 0, createTime: nil, message: "post-launch unknown pid")
+                    throw DaemonSpawnError.postLaunchBootstrapFailed(pid: 0, processCreateTime: nil, message: "post-launch unknown pid")
                 },
                 terminateProcessVerified: { _, _ in true },
                 isProcessExitedVerified: { _, _ in false },

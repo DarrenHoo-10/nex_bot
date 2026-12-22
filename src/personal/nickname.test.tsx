@@ -300,6 +300,7 @@ describe("inline nickname display and editing", () => {
   });
 
   it("drives real AgentDesktop SSE/state userProfile reload into LoginGate Account Context and AccountControls", async () => {
+    await import("./panels");
     vi.useFakeTimers();
     history.replaceState(null, "", "/?settings=account");
     localStorage.setItem("nexbot.selectedAgent", "agent");

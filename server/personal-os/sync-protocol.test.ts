@@ -1804,7 +1804,7 @@ describe("Stage 1: syncProtocol=2 pagination, synced gate, collector.identity, a
     }));
     await until(() =>
       stack.store.get("SELECT status FROM cli_agent_ops WHERE id=?", opCodexUnconfirmed)?.status === "succeeded" &&
-      stack.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", outboxCodexId)?.status === "sent",
+      stack.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", outboxCodexId)?.status === "confirmed",
     "late confirmed Codex reply settled op & outbox");
     expect(stack.hub.isOpReconciledUnknown(pair.deviceId, opCodexUnconfirmed)).toBe(false);
     expect(opSettledEvents).toHaveLength(1);
@@ -1817,7 +1817,7 @@ describe("Stage 1: syncProtocol=2 pagination, synced gate, collector.identity, a
     }));
     await until(() =>
       stack.store.get("SELECT status FROM cli_agent_ops WHERE id=?", opLegacyCodex)?.status === "succeeded" &&
-      stack.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", outboxLegacyCodexId)?.status === "sent",
+      stack.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", outboxLegacyCodexId)?.status === "confirmed",
     "late confirmed legacy Codex reply settled op & outbox");
     expect(stack.hub.isOpReconciledUnknown(pair.deviceId, opLegacyCodex)).toBe(false);
     expect(opSettledEvents).toHaveLength(2);

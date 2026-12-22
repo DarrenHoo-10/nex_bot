@@ -365,7 +365,7 @@ private struct LibraryReader: View {
                 }
                 Spacer()
                 Button(submitting ? "保存中…" : "保存") { submitEditor() }
-                    .buttonStyle(.borderedProminent).disabled(submitting)
+                    .primaryProminentButton().disabled(submitting)
             }
         }
         .padding(20)

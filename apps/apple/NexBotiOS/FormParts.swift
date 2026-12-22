@@ -60,23 +60,23 @@ struct FormField<Content: View>: View {
     }
 }
 
-/// Full-width primary action button with tactile press feedback (ink fill per Tone UI).
+/// Full-width primary action button with tactile press feedback.
 struct PrimaryButton: View {
     let title: String
     var busy = false
-    /// Kept for call-site compatibility; primary actions use ink per Tone UI.
+    /// Kept for call-site compatibility.
     var brand = true
     let action: () -> Void
     @Environment(\.isEnabled) private var enabled
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                if busy { ProgressView().tint(Theme.onInk) }
+                if busy { ProgressView().tint(Theme.primaryForeground) }
                 Text(title).font(.subheadline.weight(.semibold))
             }
-            .foregroundStyle(Theme.onInk)
+            .foregroundStyle(Theme.primaryForeground)
             .frame(maxWidth: .infinity).padding(.vertical, 13)
-            .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+            .background(Theme.primary, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             .opacity(enabled ? 1 : 0.4)
         }
         .iosTonePress(.button)

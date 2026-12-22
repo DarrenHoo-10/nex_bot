@@ -48,8 +48,10 @@ describe("Codex native queue for an owned terminal", () => {
   });
 
   it.each(["old consumer", "prerelease 0.172", "different version", "no queue", "cmd shim", "not a native id"])('does not write with %s', async (condition) => {
-    const run = commands(() => { throw Error("unexpected write"); }, condition === "different version" ? "codex-cli 0.162.1" : undefined, condition === "no queue" ? "Unknown subcommand" : undefined);
     const input = { ...target, ...(condition === "old consumer" && { version: "0.162.1" }), ...(condition === "prerelease 0.172" && { version: "0.172.0-alpha.1" }), ...(condition === "cmd shim" && { file: "C:\\bin\\codex.cmd" }), ...(condition === "not a native id" && { threadId: "a session name" }) };
+    // Probe the actual old consumer. A stale session version with a new executable is supported below.
+    const installed = condition === "different version" ? "0.162.1" : input.version;
+    const run = commands(() => { throw Error("unexpected write"); }, "codex-cli " + installed, condition === "no queue" ? "Unknown subcommand" : undefined);
     const guard = vi.fn(async () => 1000);
     expect(await tryManagedCodexQueue(input, guard, run)).toBe(false);
     expect(guard).not.toHaveBeenCalled();

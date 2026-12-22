@@ -2504,6 +2504,8 @@ final class LocalDeviceController {
                 if let snapCred = decodeSessionSnapshot(payload) {
                     _ = applyAuthoritativeSnapshot(snapCred, notifyModel: true)
                 }
+            } else if event == "remoteUpgradeRequested" {
+                handleRemoteUpgradeRequested(payload)
             }
             return
         }
@@ -2513,6 +2515,48 @@ final class LocalDeviceController {
             continuation.resume(returning: message["result"] ?? .object([:]))
         } else {
             continuation.resume(throwing: CoreError(kind: .unsupported, message: message["error"]?.stringValue ?? "后台执行出错"))
+        }
+    }
+
+    func reportUpgradeStatus(_ report: AppUpdater.RemoteUpgradeReport) async {
+        _ = try? await callRaw("report_upgrade_status", params: report.toIpcParams(), timeout: 5)
+    }
+
+    private func handleRemoteUpgradeRequested(_ payload: JSONValue?) {
+        guard let row = payload?.objectValue,
+              let requestId = row.string("requestId"), !requestId.isEmpty
+        else { return }
+        let targetVersion = row.string("targetVersion")
+        let originText = session?.origin ?? row.string("origin")
+        let token = session?.token
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let originText, !originText.isEmpty, let parsedOrigin = try? CoreOrigin(originText) else {
+                await self.reportUpgradeStatus(AppUpdater.RemoteUpgradeReport(
+                    requestId: requestId,
+                    phase: "failed",
+                    previousVersion: nil,
+                    targetVersion: targetVersion,
+                    progress: nil,
+                    error: "设备尚未连接服务，无法检查更新"
+                ))
+                if LaunchOptions.current.backgroundUpgrade {
+                    TerminationCoordinator.shared.requestQuit(reason: .appUpdateInstall)
+                }
+                return
+            }
+            let client = CoreClient(origin: parsedOrigin, token: token)
+            let restarted = await AppUpdater.shared.performRemoteUpgrade(
+                requestId: requestId,
+                targetVersion: targetVersion,
+                client: client,
+                reportStatus: { [weak self] report in
+                    await self?.reportUpgradeStatus(report)
+                }
+            )
+            if !restarted && LaunchOptions.current.backgroundUpgrade {
+                TerminationCoordinator.shared.requestQuit(reason: .appUpdateInstall)
+            }
         }
     }
 

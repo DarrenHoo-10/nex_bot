@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { convertToLlm, createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type FileEntry } from "@earendil-works/pi-coding-agent";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent, WorkerReply } from "./contracts.ts";
-import { MODEL_CONNECTION_FAILURE, compactionFailureReason, modelConnectionError } from "./model-errors.ts";
+import { compactionFailureReason, modelConnectionError } from "./model-errors.ts";
 import { modelInputBudget } from "./model-limits.ts";
 import { brokerDescription, brokerParameters } from "./broker-tool.ts";
 import { Check, Errors } from "typebox/value";
@@ -746,7 +746,8 @@ async function main(value: WorkerConfig) {
     const last = manager.buildSessionContext().messages.at(-1);
     if (last?.role !== "assistant" || last.stopReason !== "stop") {
       if (httpFailure?.status === 503 || httpFailure?.status === 529) throw new Error(SERVICE_BUSY);
-      if (httpFailure && httpFailure.status >= 500) throw new Error(MODEL_CONNECTION_FAILURE);
+      if (httpFailure?.status === 504) throw new Error(`模型服务返回 504。请求地址：${httpFailure.address}`);
+      if (httpFailure && httpFailure.status >= 500) throw new Error(`模型服务连接失败（HTTP ${httpFailure.status}）。请求地址：${httpFailure.address}`);
       const detail = last?.role === "assistant" ? last.errorMessage ?? "Model did not finish" : "Model did not finish";
       if (httpFailure?.status === 404) throw new Error(`模型服务返回 404。请求地址：${httpFailure.address}。请检查 API 基础地址（OpenAI 兼容地址通常包含 /v1）、API 协议和模型 ID。`);
       throw requestFailure ?? new Error(detail);

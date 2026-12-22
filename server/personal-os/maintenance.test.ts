@@ -383,10 +383,10 @@ describe('Background maintenance of the projection', () => {
     expect(app.runtime.maintenancePlan(conversation)).toBeUndefined();
     // Maintenance usage neither consumes nor is blocked by the memory daily budget.
     await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', instruction: 'summary', content: 'source', dailyBudget: 100_000 })).resolves.toBeTruthy();
-    // Memory work of the day does not count against maintenance, but does against the memory budget.
+    // Memory work of the day does not count against maintenance; memory daily budgets are currently suspended.
     insert('memory-heavy', null, 'retain', 150_000, 10_000);
     expect(maintainUsage(app.store, conversation)).toBe(550_000);
-    await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', instruction: 'summary', content: 'source', dailyBudget: 100_000 })).rejects.toThrow('记忆维护预算');
+    await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', instruction: 'summary', content: 'source', dailyBudget: 100_000 })).resolves.toBeTruthy();
     // A call that would pass the cap is refused where it is made, too.
     await expect(assistantCompletion(app.store, { botId: bot, conversationId: conversation, purpose: 'maintain', maintainBudget: MAINTAIN_DAILY_TOKENS, instruction: 'x', content: 'y' })).rejects.toThrow('后台整理预算');
     await expect(assistantCompletion(app.store, { botId: bot, conversationId: 'another-conversation', purpose: 'maintain', maintainBudget: MAINTAIN_DAILY_TOKENS, instruction: 'x', content: 'y' })).resolves.toBeTruthy();

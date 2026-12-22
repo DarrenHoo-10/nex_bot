@@ -30,7 +30,7 @@ function marked(source:string, query:string) {
   return parts.map((part, index) => typeof part === 'string' ? <Fragment key={index}>{part}</Fragment> : <mark key={index}>{part.hit}</mark>);
 }
 
-export function ConversationSearch({query,sync,onSelect,keys,onActive}:{query:string;sync:State['sync'];onSelect:(match:ConversationMatch)=>void;keys?:RefObject<SearchKeys|null>;onActive?:(id:string|undefined)=>void}) {
+export function ConversationSearch({query,sync,onSelect,keys,onActive}:{query:string;sync:Pick<State['sync'],'coreId'|'bootId'|'privacyEpoch'>;onSelect:(match:ConversationMatch)=>void;keys?:RefObject<SearchKeys|null>;onActive?:(id:string|undefined)=>void}) {
   const [result,setResult]=useState<Results>(),[busy,setBusy]=useState(true),[error,setError]=useState('');
   // `keyed`: moved by ↑↓, so the row is scrolled into view; a hovered row is already in view.
   const [{index:active,keyed},setActive]=useState({index:-1,keyed:false});

@@ -98,7 +98,8 @@ interface SettingControl {
   inspect(): Promise<ClaudeFrame>;
   /** False when the screen changed first and nothing was pressed. */
   press(keys: string[], expected: string): Promise<boolean>;
-  submit(command: string): Promise<string>;
+  /** Types a command and resolves as it goes out: the screen before it, herdr-core's reply, and a way to stop waiting for that. */
+  submit(command: string): Promise<{ before: string; reply: Promise<unknown>; release(): void }>;
   transcript?: string;
   nativeId: string;
   deadline: number;
@@ -108,14 +109,18 @@ export async function applyClaudeSetting(control: SettingControl, change: { mode
   const effort = "effort" in change ? change.effort : undefined;
   const command = "model" in change ? `/model ${change.model}` : "/effort";
   const receipt = await settingTranscript(control.transcript, control.nativeId, command, effort);
-  const before = await control.submit(command);
-  const end = Math.min(control.deadline, Date.now() + 6500);
+  const { before, reply, release } = await control.submit(command);
+  // herdr-core answers a send once a turn starts, and only after 5 s when none does. The screen tells much sooner.
+  let end = control.deadline;
+  let refused: { error: unknown } | undefined;
+  reply.then(() => { end = Math.min(end, Date.now() + 6500); }, error => { refused = { error }; });
   let picked = !effort;
   let confirmed = false;
   let finished = false;
   try {
     while (Date.now() < end) {
       await delay(100);
+      if (refused) throw refused.error;
       const frame = await control.inspect();
       const screen = frame.text;
       const prompt = parsePromptScreen(screen);
@@ -153,6 +158,8 @@ export async function applyClaudeSetting(control: SettingControl, change: { mode
     }
     return false;
   } finally {
+    // Also takes back a command that is still held behind someone's typing.
+    release();
     if (!finished && effort) {
       for (let attempt = 0; attempt < 3; attempt++) {
         const frame = await control.inspect().catch(() => undefined);

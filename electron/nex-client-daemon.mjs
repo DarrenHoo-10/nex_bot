@@ -1290,6 +1290,7 @@ export class ClientDaemonController {
     onState = () => {},
     onSessionChanged = () => {},
     onDeviceRevoked = () => {},
+    onRemoteUpgradeRequested = () => {},
     platform = process.platform,
     spawnImpl = spawn,
     endpoint,
@@ -1311,6 +1312,7 @@ export class ClientDaemonController {
     this.onState = onState;
     this.onSessionChanged = onSessionChanged;
     this.onDeviceRevoked = onDeviceRevoked;
+    this.onRemoteUpgradeRequested = onRemoteUpgradeRequested;
     this.platform = platform;
     this.spawnImpl = spawnImpl;
     this.inspectServerSocket = inspectServerSocket;
@@ -1487,6 +1489,8 @@ export class ClientDaemonController {
               this.applySessionSnapshot(payload);
             } else if (event === "deviceRevoked") {
               this.onDeviceRevoked(payload);
+            } else if (event === "remoteUpgradeRequested") {
+              this.onRemoteUpgradeRequested(payload);
             }
           },
           onClose: () => {
@@ -1753,6 +1757,17 @@ export class ClientDaemonController {
     this.lastState = state;
     this.onState(state);
     return state;
+  }
+
+  async reportUpgradeStatus(status) {
+    const cli = await this.ensureConnected({ spawnIfNeeded: false });
+    if (!cli) return false;
+    try {
+      await cli.call("report_upgrade_status", status, 5_000);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async reconcile(callId, version) {

@@ -57,6 +57,21 @@ describe("Codex request_user_input_async", () => {
     expect(parseCodexQuestionReply("就选 Android")).toBeNull();
   });
 
+  it.each(["turn_aborted", "thread_rolled_back", "task_started", "turn_started"])("retires only earlier calls on %s", type => {
+    const event = JSON.stringify({ type: "event_msg", payload: { type } });
+    expect(pendingCodexQuestions([call("old", ASKED), event, call("new", ASKED)]).map(q => q.callId)).toEqual(["new"]);
+  });
+
+  it("does not confuse matching labels, malformed replies or long call IDs", () => {
+    const a = "call_" + "x".repeat(128), b = a + "b";
+    expect(codexQuestionId(REF, a)).not.toBe(codexQuestionId(REF, b));
+    const asked = [call(a, ASKED), call(b, ASKED)];
+    const reply = codexQuestionReply(a, parseCodexAsyncQuestions(ASKED)!, { "出现报错的是哪一端？": "Windows 客户端" });
+    const event = (message: string) => JSON.stringify({ type: "event_msg", payload: { type: "user_message", message } });
+    expect(pendingCodexQuestions([...asked, event(reply.replace("request_user_input_async", "wrong"))])).toHaveLength(2);
+    expect(pendingCodexQuestions([...asked, event(reply)]).map(q => q.callId)).toEqual([b]);
+  });
+
   it("keeps a question open until a reply names it or the person writes something else", () => {
     const asked = [call("call_1", ASKED), call("call_2", { questions: [{ title: "现在发吗？", options: ["发"] }] })];
     expect(pendingCodexQuestions(asked).map((entry) => entry.callId)).toEqual(["call_1", "call_2"]);
@@ -109,7 +124,7 @@ describe("CodexQuestions cards", () => {
       const reply = Buffer.from(user(codexQuestionReply("call_a", parseCodexAsyncQuestions(ASKED)!, { "出现报错的是哪一端？": "电脑" })) + "\n");
       const split = reply.indexOf("电脑") + 1;
       await appendFile(file, reply.subarray(0, split));
-      await restarted.check(REF, file);
+      expect(await restarted.check(REF, file)).toBe(false);
       expect(restarted.owns(a)).toBe(true);
       await appendFile(file, Buffer.concat([reply.subarray(split), Buffer.from(output)]));
       await restarted.check(REF, file);
@@ -123,6 +138,22 @@ describe("CodexQuestions cards", () => {
       await restarted.check(REF, file);
       expect(restarted.openCount).toBe(0);
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("expires an open card before retry or relink even if no rollout record arrives", async () => {
+    let now = NOW;
+    const emitted: DeviceCliMessage[] = [];
+    const cards = new CodexQuestions({ now: () => now, linked: () => true, readTail: async () => [call("q", ASKED)],
+      emit: message => { emitted.push(message); return true; } });
+    await cards.check(REF, "fixture");
+    const [card] = requests(emitted);
+    now = card.expiresAt;
+    expect(() => cards.reply(card.id, "allow", { "出现报错的是哪一端？": "Windows 客户端" })).toThrow("request is closed");
+    expect(emitted.at(-1)).toEqual({ type: "cli.request.resolved", id: card.id, by: "timeout" });
+    cards.relink();
+    await cards.check(REF, "fixture");
+    expect(requests(emitted)).toHaveLength(1);
+    expect(cards.hasPendingFor(REF)).toBe(false);
   });
 
   it("does not resurrect a session dropped during an in-flight read", async () => {

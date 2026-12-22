@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Bell, Globe, KeyRound, Laptop, Monitor, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
+import { ArrowUpCircle, Bell, Globe, KeyRound, Laptop, LoaderCircle, Monitor, Package, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
 import type { CliAccountView } from "../../shared/cli-agents";
-import { inferClientPlatform, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
+import { inferClientPlatform, isNexBotUpgradeActive, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
 import { userErrorText } from "../lib/http-errors";
 import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
@@ -12,7 +12,7 @@ import {
   type AndroidNotificationState,
 } from "./cli-agents/notifications";
 import { fetchAccounts } from "./cli-agents/api";
-import { DeviceManageDialog, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
+import { DeviceManageDialog, formatNexBotUpgradePhase, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
 
 interface DeviceSession {
   session_id: string;
@@ -164,7 +164,7 @@ export function stabilizeOnlineDevices(
   previousIds: readonly string[],
   localDeviceId?: string,
 ): ManagedDeviceView[] {
-  const visible = incoming.filter((device) => device.online || device.wakeable);
+  const visible = incoming.filter((device) => device.online || device.wakeable || isNexBotUpgradeActive(device.nexbot?.upgrade?.phase));
   const byId = new Map<string, ManagedDeviceView>();
   for (const device of visible) {
     if (!byId.has(device.id)) byId.set(device.id, device);
@@ -371,7 +371,7 @@ export function Devices({
   }, [active, fetchDevices, refreshNotificationState]);
 
   const effectiveDevices = devices
-    .filter((device) => device.online || device.wakeable)
+    .filter((device) => device.online || device.wakeable || isNexBotUpgradeActive(device.nexbot?.upgrade?.phase))
     .map((device) => {
       const isCurrent = device.isCurrent || (Boolean(local?.deviceId) && device.deviceId === local?.deviceId);
       const isHost = Boolean(device.isHost) || (Boolean(state.hostDeviceId) && device.deviceId === state.hostDeviceId);
@@ -751,6 +751,11 @@ export function Devices({
                           </button>
                         )}
                       </>
+                    ) : isNexBotUpgradeActive(device.nexbot?.upgrade?.phase) ? (
+                      <span className="nb-dev-status" data-state="online">
+                        <LoaderCircle size={12} className="na-busy-icon" aria-hidden="true" />
+                        <span>{formatNexBotUpgradePhase(device.nexbot) ?? "升级中…"}</span>
+                      </span>
                     ) : (
                       <>
                         <span className="nb-dev-status" data-state={device.wakeState === "failed" ? "error" : "offline"}>
@@ -784,7 +789,15 @@ export function Devices({
                   </div>
                 </div>
 
-                {!device.online && device.wakeable ? (
+                {!device.online && isNexBotUpgradeActive(device.nexbot?.upgrade?.phase) ? (
+                  <div className="nb-dev-telemetry is-pending">
+                    <span>
+                      {device.nexbot?.upgrade?.targetVersion
+                        ? `正在升级并重启至 v${device.nexbot.upgrade.targetVersion.replace(/^v/i, "")}…`
+                        : "正在升级并重启…"}
+                    </span>
+                  </div>
+                ) : !device.online && device.wakeable ? (
                   <div className="nb-dev-telemetry is-pending">
                     <span>{device.wakeState === "failed" ? (device.wakeError || "唤醒失效") : busy || device.wakeState === "waking" ? "正在连接开发机…" : "休眠中"}</span>
                   </div>
@@ -851,27 +864,56 @@ export function Devices({
                     )}
                   </div>
                   <div className="nb-dev-foot-right">
-                    {device.deviceId && (
-                      <>
-                        <button
-                          type="button"
-                          className="nb-dev-manage-btn"
-                          onClick={() => setManaging({ deviceId: device.deviceId!, tab: "harnesses" })}
-                        >
-                          <SlidersHorizontal size={13} aria-hidden="true" />
-                          <span>Harness 管理</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="nb-dev-manage-btn"
-                          onClick={() => setManaging({ deviceId: device.deviceId!, tab: "accounts" })}
-                        >
-                          <KeyRound size={13} aria-hidden="true" />
-                          <span>账号管理</span>
-                          {unauthCount > 0 && <span className="nb-dev-acc-badge">{unauthCount}</span>}
-                        </button>
-                      </>
-                    )}
+                    {device.deviceId && (() => {
+                      const nb = device.nexbot;
+                      const nbPhase = formatNexBotUpgradePhase(nb);
+                      const nbUpgrading = Boolean(nbPhase);
+                      const nbVer = nb?.version ? `v${nb.version.replace(/^v/i, "")}` : "";
+                      const nbHasUpdate = Boolean(nb?.updateAvailable && !nbUpgrading);
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            className={`nb-dev-manage-btn${nbHasUpdate ? " is-update" : ""}`}
+                            onClick={() => setManaging({ deviceId: device.deviceId!, tab: "nexbot" })}
+                            title={
+                              nbHasUpdate && nb?.latestVersion
+                                ? `NexBot ${nbVer}（可升级至 v${nb.latestVersion.replace(/^v/i, "")}）`
+                                : nbVer
+                                  ? `NexBot ${nbVer}`
+                                  : "查看 NexBot 信息与后台升级"
+                            }
+                          >
+                            {nbUpgrading ? (
+                              <LoaderCircle size={13} className="na-busy-icon" aria-hidden="true" />
+                            ) : nbHasUpdate ? (
+                              <ArrowUpCircle size={13} aria-hidden="true" />
+                            ) : (
+                              <Package size={13} aria-hidden="true" />
+                            )}
+                            <span>{nbUpgrading ? nbPhase : nbVer ? `NexBot ${nbVer}` : "NexBot"}</span>
+                            {nbHasUpdate && <i className="nb-dev-update-dot" aria-hidden="true" />}
+                          </button>
+                          <button
+                            type="button"
+                            className="nb-dev-manage-btn"
+                            onClick={() => setManaging({ deviceId: device.deviceId!, tab: "harnesses" })}
+                          >
+                            <SlidersHorizontal size={13} aria-hidden="true" />
+                            <span>Harness 管理</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="nb-dev-manage-btn"
+                            onClick={() => setManaging({ deviceId: device.deviceId!, tab: "accounts" })}
+                          >
+                            <KeyRound size={13} aria-hidden="true" />
+                            <span>账号管理</span>
+                            {unauthCount > 0 && <span className="nb-dev-acc-badge">{unauthCount}</span>}
+                          </button>
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               </article>
@@ -1010,9 +1052,12 @@ export function Devices({
             deviceId={target.deviceId}
             deviceName={target.name}
             platform={target.platform}
+            osLabel={target.osLabel}
+            online={target.online}
             isCurrentDevice={target.isCurrent}
             initialTab={managing.tab}
             initialAccounts={accountsByDevice[target.deviceId]}
+            nexbot={target.nexbot}
             onAccountsChange={(next) => {
               const did = target.deviceId!;
               setAccountsByDevice((prev) => ({ ...prev, [did]: next }));

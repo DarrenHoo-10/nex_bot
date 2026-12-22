@@ -37,9 +37,9 @@ struct ApprovalsView: View {
                 Button("拒绝", role: .destructive) { Task { await decide(approval, .deny, inSheet: false) } }
             }
             .swipeActions(edge: .leading) {
-                Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, .allowOnce, inSheet: false) } }.tint(Theme.done)
+                Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, .allowOnce, inSheet: false) } }.tint(Theme.primary).foregroundStyle(Theme.primaryForeground)
                 if approval.canRemember && !approval.isPlanProposal {
-                    Button("始终允许") { Task { await decide(approval, .allowAlways, inSheet: false) } }.tint(Theme.brand)
+                    Button("始终允许") { Task { await decide(approval, .allowAlways, inSheet: false) } }.tint(Theme.primary).foregroundStyle(Theme.primaryForeground)
                 }
             }
         }

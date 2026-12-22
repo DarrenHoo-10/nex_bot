@@ -76,6 +76,9 @@ export function createClientNode(
       ...(options.onDisconnectRetry ? { onDisconnectRetry: options.onDisconnectRetry } : {}),
       ...(options.onSystemWake ? { onSystemWake: options.onSystemWake } : {}),
       ...(options.onScopeBound ? { onScopeBound: options.onScopeBound } : {}),
+      ...(options.machineId ? { machineId: options.machineId } : {}),
+      ...(options.nexbot ? { nexbot: options.nexbot } : {}),
+      ...(options.onNexBotUpgrade ? { onNexBotUpgrade: options.onNexBotUpgrade } : {}),
     },
   );
   if (options.autoConnect === false) {

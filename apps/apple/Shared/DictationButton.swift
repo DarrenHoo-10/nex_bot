@@ -267,9 +267,8 @@ final class DictationController: ObservableObject {
                                 if !editTouched {
                                     if hasWords { editText = words }
                                     else if editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        let report = onError
                                         cancel(rollback: false)
-                                        report(Self.noSpeechMessage)
+                                        onError(Self.noSpeechMessage)
                                     }
                                 }
                             } else if hasWords {

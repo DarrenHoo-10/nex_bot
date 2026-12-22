@@ -115,15 +115,33 @@ export class ClientUpdateSource {
   private pending?: Promise<ReleaseManifest | undefined>;
   constructor(readonly mirror: Pick<OssReleaseMirror, "manifest" | "signedUrl"> & Partial<Pick<OssReleaseMirror, "download">> | undefined, readonly now: () => number = Date.now) {}
   /** One shared lookup every five minutes; an outage keeps the last good manifest. */
-  manifest(): Promise<ReleaseManifest | undefined> {
+  manifest(options?: { force?: boolean }): Promise<ReleaseManifest | undefined> {
     if (!this.mirror) return Promise.resolve(undefined);
     const at = this.now();
-    if (this.cached && this.cached.until > at) return Promise.resolve(this.cached.value);
+    if (!options?.force && this.cached && this.cached.until > at) return Promise.resolve(this.cached.value);
     this.pending ??= this.mirror.manifest()
       .then((value) => { this.cached = { value, until: at + 5 * 60_000 }; return value; })
       .catch(() => { const value = this.cached?.value; this.cached = { value, until: at + 60_000 }; return value; })
       .finally(() => { this.pending = undefined; });
     return this.pending;
+  }
+  /** Non-blocking read of the cached release manifest; kicks off a background refresh when empty or stale. */
+  cachedManifest(): ReleaseManifest | undefined {
+    if (!this.mirror) return undefined;
+    const at = this.now();
+    if (!this.cached || this.cached.until <= at) {
+      void this.manifest().catch(() => {});
+    }
+    return this.cached?.value;
+  }
+  /** Resolves the newest manifest entry for a device's update platform (preferring NSIS setup on Windows). */
+  releaseForPlatform(manifest: ReleaseManifest | undefined, platform: string | undefined): ReleaseFile | undefined {
+    if (!manifest || !platform) return undefined;
+    if (platform === "windows") return manifest.platforms["windows-setup"] ?? manifest.platforms.windows;
+    if (platform === "mac") return manifest.platforms.mac;
+    if (platform === "linux-x64") return manifest.platforms["linux-x64"];
+    if (platform === "linux-arm64") return manifest.platforms["linux-arm64"];
+    return undefined;
   }
   /** The mirror URL, or a Core path for installers OSS will not serve directly. */
   private url(platform: UpdatePlatform, entry: ReleaseFile, origin?: string) {
