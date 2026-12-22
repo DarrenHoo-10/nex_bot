@@ -532,7 +532,7 @@ struct ContactsView: View {
             }
             .iosTonePress(.row)
             .overlay(alignment: .leading) {
-                if bot.externalLinkedDeviceID != nil {
+                if bot.isExternalBot {
                     ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { nav.openDevices() }) {
                         Color.clear.frame(width: 56, height: 56).contentShape(Rectangle())
                     }

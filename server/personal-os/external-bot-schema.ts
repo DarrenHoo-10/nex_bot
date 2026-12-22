@@ -17,11 +17,14 @@ CREATE TABLE IF NOT EXISTS external_bots (
   last_wake_at INTEGER,
   checkin_every_minutes INTEGER,
   last_seen_at INTEGER,
+  signal_key_hash TEXT CHECK(signal_key_hash IS NULL OR length(signal_key_hash) = 64),
+  signal_last_seen_at INTEGER,
   inbox_read_seq INTEGER NOT NULL DEFAULT 0 CHECK(inbox_read_seq >= 0),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS external_bots_device ON external_bots(linked_device_id) WHERE linked_device_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS external_bots_signal_key ON external_bots(signal_key_hash) WHERE signal_key_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS external_bots_scope ON external_bots(workspace_id, owner_user_id);
 
 CREATE TABLE IF NOT EXISTS external_bot_group_cursors (
@@ -49,10 +52,20 @@ CREATE INDEX IF NOT EXISTS external_bot_pairing_expiry ON external_bot_pairing_c
 CREATE TRIGGER IF NOT EXISTS sync_external_bots_INSERT AFTER INSERT ON external_bots BEGIN
   INSERT INTO sync_events(kind, created_at) VALUES('state', CAST(unixepoch('subsec') * 1000 AS INTEGER));
 END;
-CREATE TRIGGER IF NOT EXISTS sync_external_bots_UPDATE AFTER UPDATE OF intro, linked_device_id, wake_status, wake_error, last_wake_at, checkin_every_minutes, last_seen_at ON external_bots BEGIN
+CREATE TRIGGER IF NOT EXISTS sync_external_bots_UPDATE AFTER UPDATE OF intro, linked_device_id, wake_status, wake_error, last_wake_at, checkin_every_minutes, last_seen_at, signal_last_seen_at ON external_bots BEGIN
   INSERT INTO sync_events(kind, created_at) VALUES('state', CAST(unixepoch('subsec') * 1000 AS INTEGER));
 END;
 CREATE TRIGGER IF NOT EXISTS sync_external_bots_DELETE AFTER DELETE ON external_bots BEGIN
+  INSERT INTO sync_events(kind, created_at) VALUES('state', CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+`;
+
+export const externalBotSignalMigration = `
+ALTER TABLE external_bots ADD COLUMN signal_key_hash TEXT CHECK(signal_key_hash IS NULL OR length(signal_key_hash) = 64);
+ALTER TABLE external_bots ADD COLUMN signal_last_seen_at INTEGER;
+CREATE UNIQUE INDEX IF NOT EXISTS external_bots_signal_key ON external_bots(signal_key_hash) WHERE signal_key_hash IS NOT NULL;
+DROP TRIGGER IF EXISTS sync_external_bots_UPDATE;
+CREATE TRIGGER sync_external_bots_UPDATE AFTER UPDATE OF intro, linked_device_id, wake_status, wake_error, last_wake_at, checkin_every_minutes, last_seen_at, signal_last_seen_at ON external_bots BEGIN
   INSERT INTO sync_events(kind, created_at) VALUES('state', CAST(unixepoch('subsec') * 1000 AS INTEGER));
 END;
 `;

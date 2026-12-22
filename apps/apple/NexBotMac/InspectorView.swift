@@ -64,7 +64,7 @@ struct InspectorView: View {
 
     private var profile: some View {
         VStack(spacing: 4) {
-            if bot?.externalLinkedDeviceID != nil {
+            if bot?.isExternalBot == true {
                 ExternalBotDeviceMenu(workspace: workspace, botID: botID, onOpenDevices: { ui.openSettings(.devices) }, onEditAvatar: { AgentUI.shared.pickAvatar(botID) }) {
                     Group {
                         if let bot, case .plush = workspace.appearance(bot) {
