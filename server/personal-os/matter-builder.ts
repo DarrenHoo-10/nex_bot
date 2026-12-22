@@ -4,7 +4,7 @@ import { isTeamPointerLine } from '../../shared/cli-team.ts';
 import { TEAM_REPORT_HEADER, type PromptSpeaker } from './cli-agents/sender-label.ts';
 import { assistantCompletion, jsonObject } from './assistant-model.ts';
 import {
-  embedMatterPages, matterBook, matterBot, projectKeyOf, relatedMatters, readMatterTurn, unsafeMatter, visibleTurn, writeMatter,
+  createMatterBook, embedMatterPages, matterBook, matterBookDeleted, matterBot, projectKeyOf, relatedMatters, readMatterTurn, unsafeMatter, visibleTurn, writeMatter,
   type MatterHub, type MatterPage, type MatterTurn, type SavedMatter,
 } from './matters.ts';
 import type { MemoryModule } from './memory.ts';
@@ -179,8 +179,8 @@ export function validateMatter(raw: unknown, sources: Map<string, Evidence>, old
 
 const BACKOFF = [600_000, 3_600_000, 21_600_000];
 // The memory loop waits for this work: a backlog is spread over several rounds, and a slow model still gets time to answer.
-const BATCHES_PER_RUN = 3;
-const RUN_MS = 300_000;
+const BATCHES_PER_RUN = 3; // per project
+const RUN_MS = 300_000; // for all projects together
 const ANSWER_TIMEOUT_MS = 600_000;
 type Complete = (store: CoreStore, args: Parameters<typeof assistantCompletion>[1]) => Promise<string>;
 type Material = NonNullable<Awaited<ReturnType<typeof readMatterTurn>>>;
@@ -245,9 +245,9 @@ function modelInput(turns: Material[], pages: SavedMatter[], relevant: SavedMatt
   return { content: JSON.stringify(input), batch, shown: new Set(details.map(page => page.slug)) };
 }
 
-export function enabledMatterProjects(store: CoreStore) {
+/** Every project with a visible coding session, and its sessions. A project gets its book with its first page. */
+export function matterProjects(store: CoreStore) {
   const projects = new Map<string, string[]>();
-  if (!store.get("SELECT 1 FROM kb_books WHERE status='active' AND scope='workspace' AND slug LIKE 'matters-%'")) return projects;
   for (const s of store.all('SELECT key,cwd FROM cli_agent_sessions WHERE hidden=0')) {
     const key = projectKeyOf(s.cwd);
     if (!key || unsafeMatter(key)) continue;
@@ -257,8 +257,16 @@ export function enabledMatterProjects(store: CoreStore) {
   for (const row of store.all('SELECT project_key FROM matter_pages UNION SELECT project_key FROM matter_state')) {
     if (!projects.has(String(row.project_key))) projects.set(String(row.project_key), []);
   }
-  for (const key of projects.keys()) if (!matterBook(store, key)) projects.delete(key);
+  for (const key of projects.keys()) if (matterBookDeleted(store, key)) projects.delete(key);
   return projects;
+}
+
+/** How far a project has been read. One without its own state starts where the former decision extraction, shared by all projects, stopped. */
+export function matterState(store: CoreStore, key: string): Row {
+  return store.get('SELECT * FROM matter_state WHERE project_key=?', key) ?? {
+    covered_until: 0, covered_turn: '', ...store.get('SELECT covered_until,covered_turn FROM cli_memory_state WHERE id=1'),
+    failures: 0, next_at: 0, retry_until: 0, retry_turn: '',
+  };
 }
 
 export class MatterBuilder {
@@ -268,30 +276,34 @@ export class MatterBuilder {
     const { store } = this.memory;
     if (!enabled()) return 0;
     store.run('DELETE FROM matter_lookups WHERE at<?', at - 90 * DAY_MS);
-    const bot = matterBot(store);
+    const bot = matterBot(store), deadline = Date.now() + RUN_MS;
+    // The project that has waited longest goes first, so a busy one cannot keep the others from being read.
+    const served = new Map(store.all('SELECT project_key,last_success FROM matter_state').map(row => [row.project_key, Number(row.last_success ?? 0)]));
+    const queue = [...projects].sort(([a], [b]) => (served.get(a) ?? 0) - (served.get(b) ?? 0));
     let count = 0;
-    for (const [key, sessions] of projects) {
+    for (const [key, sessions] of queue) {
       if (!enabled()) break;
-      const book = matterBook(store, key);
-      if (!book) continue;
-      const current = () => enabled() && matterBook(store, key)?.id === book.id;
-      const embed = () => embedMatterPages(this.memory.retrieval, key, current, signal).catch(() => {});
+      const embed = async () => {
+        const book = matterBook(store, key);
+        if (book) await embedMatterPages(this.memory.retrieval, key, () => enabled() && matterBook(store, key)?.id === book.id, signal).catch(() => {});
+      };
       // Imported and hand-written pages must be findable before the first batch looks for them.
       await embed();
-      if (bot && sessions.length) count += await this.process(key, sessions, String(book.id), String(bot), at, current, signal);
-      if (count) await embed();
+      const written = bot && sessions.length ? await this.process(key, sessions, String(bot), at, deadline, enabled, signal) : 0;
+      if (written) await embed();
+      count += written;
     }
     return count;
   }
 
-  private async process(key: string, sessions: string[], book: string, botId: string, at: number, current: () => boolean, signal?: AbortSignal) {
+  private async process(key: string, sessions: string[], botId: string, at: number, deadline: number, enabled: () => boolean, signal?: AbortSignal) {
     const { store } = this.memory;
-    const started = Date.now();
+    let book = matterBook(store, key)?.id as string | undefined;
+    const current = () => enabled() && matterBook(store, key)?.id === book && (!!book || !matterBookDeleted(store, key));
     let count = 0, batches = 0;
     const sessionKeys = JSON.stringify(sessions);
-    while (batches < BATCHES_PER_RUN && Date.now() - started < RUN_MS && current()) {
-      const state = store.get('SELECT * FROM matter_state WHERE project_key=?', key) ??
-        { covered_until: 0, covered_turn: '', failures: 0, next_at: 0, retry_until: 0, retry_turn: '' };
+    while (batches < BATCHES_PER_RUN && Date.now() < deadline && current()) {
+      const state = matterState(store, key);
       if (Number(state.next_at) > at) break;
       const split = Number(state.failures) >= 3;
       const rows = store.all(`SELECT t.*,s.device_id,s.engine FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key
@@ -300,10 +312,11 @@ export class MatterBuilder {
         ORDER BY t.ended_at,t.turn_id LIMIT ?`, sessionKeys, state.covered_until, state.covered_turn,
         state.retry_until, state.retry_until, state.retry_turn, split ? 1 : 12);
       if (!rows.length && !state.failures) break;
+      store.run('INSERT OR IGNORE INTO matter_state(project_key,covered_until,covered_turn) VALUES(?,?,?)', key, state.covered_until, state.covered_turn);
       const live = () => {
         if (!current()) return false;
-        const latest = store.get('SELECT * FROM matter_state WHERE project_key=?', key);
-        return latest ? ['covered_until', 'covered_turn', 'failures', 'next_at'].every(k => latest[k] === state[k]) : !state.failures && !state.covered_until;
+        const latest = matterState(store, key);
+        return ['covered_until', 'covered_turn', 'failures', 'next_at'].every(k => latest[k] === state[k]);
       };
       if (!rows.length) {
         store.run("UPDATE matter_state SET failures=0,next_at=0,retry_until=0,retry_turn='' WHERE project_key=?", key);
@@ -392,7 +405,9 @@ export class MatterBuilder {
             const checked = validateMatter(change, batch, old, version ? String(version.content) : undefined, !old || shown.has(old.slug));
             discarded += checked.discarded;
             if (!checked.changed) continue;
-            writeMatter(this.memory.kb, key, book, checked.page, old, checked.edits);
+            const target = book ?? createMatterBook(this.memory.kb, key, key, MATTER_PURPOSE).id;
+            writeMatter(this.memory.kb, key, target, checked.page, old, checked.edits);
+            book = target;
             downgraded += checked.downgraded;
             shortAgreements += checked.shortAgreements;
             count++;
