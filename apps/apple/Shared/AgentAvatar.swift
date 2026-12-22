@@ -87,8 +87,8 @@ struct AgentAvatar: View {
             case .plush(let avatar):
                 PlushAvatarBody(avatar: avatar, state: displayedState, size: size, animated: animated)
             case .external(let id):
-                if id == "muse" {
-                    Image("external-muse").resizable().scaledToFill()
+                if id == "muse" || id == "dot" {
+                    Image(id == "dot" ? "external-dot" : "external-muse").resizable().scaledToFill()
                         .frame(width: size, height: size)
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(Theme.foreground.opacity(0.10), lineWidth: 1))

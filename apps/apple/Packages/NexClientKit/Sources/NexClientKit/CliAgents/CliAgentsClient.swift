@@ -384,13 +384,13 @@ extension CoreClient {
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
                                 permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom,
                                 forkAt: forkFrom != nil ? forkAt : nil)
-        let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 60), as: CliKeyResult.self)
+        let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 90), as: CliKeyResult.self)
         return r.key
     }
 
     /// `GET /api/cli-agents/dirs`: the sub-folders of an absolute folder on the computer; "" lists its drives and home folder.
     public func cliDirs(deviceId: String, path: String) async throws -> CliDirListing {
-        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)], timeout: 60)
+        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)], timeout: 90)
     }
 
     /// `POST /api/cli-agents/probe`: the computer looks for its CLIs again (one installed since it connected shows up).
@@ -542,7 +542,7 @@ extension CoreClient {
     }
 
     public func cliContinueDetailed(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) async throws -> CliContinueResult {
-        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 60)
+        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 90)
     }
 
     /// A handoff can start a new process before sending. Recover a lost acknowledgement
@@ -560,7 +560,7 @@ extension CoreClient {
             }
             try Task.checkCancellation()
             // A transport timeout (including HTTP 408) is not a definitive 4xx rejection.
-            throw CoreError(kind: .network, message: "发送结果待确认", code: "unknown", urlErrorCode: failure.urlErrorCode)
+            throw CoreError(kind: .network, message: "发送失败，请重试", code: "unknown", urlErrorCode: failure.urlErrorCode)
         }
     }
 
@@ -631,7 +631,7 @@ extension CoreClient {
             if result.status == "withdrawn" { throw CoreError(kind: .http, message: "本轮已结束", code: "turn_changed") }
             if result.status == "failed" { throw CoreError(kind: .http, message: "重新生成失败") }
             guard result.status == "sent" || result.status == "confirmed", result.held != true, result.delivery != "unconfirmed" else {
-                throw CoreError(kind: .http, message: result.held == true ? CliSendResult.heldNote : "投递结果待确认", code: "unknown")
+                throw CoreError(kind: .http, message: result.held == true ? CliSendResult.heldNote : "发送失败", code: "unknown")
             }
             return result
         }
@@ -665,16 +665,16 @@ extension CoreClient {
         return try await postCliMessage("/send", body: body)
     }
 
-    /// Returns the delivery notice when Core cannot confirm immediate steering.
+    /// Returns a notice when the message did not join the running turn.
     public func cliSteer(key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
         let body = CliSendBody(key: key, text: text, delivery: "steer", clientMessageId: UUID().uuidString, requestId: UUID().uuidString, questionId: questionId, interruptWaiting: interruptWaiting ? true : nil)
         let route = questionId != nil || interruptWaiting ? "/steer-waiting" : "/send"
         let result: CliSendResult = try await postCliMessage(route, body: body)
         switch result.status {
         case "failed": return "引导失败，消息已保留"
-        case "uncertain": return "引导结果待确认"
-        case "pending": return "引导暂未送达，已排队"
-        default: return result.delivery == "unconfirmed" ? "已发送，未确认" : nil
+        case "uncertain": return "引导失败"
+        case "pending": return "已排队"
+        default: return nil
         }
     }
 

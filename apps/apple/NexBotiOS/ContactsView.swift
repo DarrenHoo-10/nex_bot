@@ -17,7 +17,6 @@ struct ContactsView: View {
     @State private var pendingCreatedBotID: String?
     @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
-    @State private var externalDeviceTarget: ExternalDeviceSheetTarget?
     @State private var errorText: String?
     @State private var agentComposing: AgentNewTarget?
     @State private var agentTimeline = false
@@ -119,12 +118,6 @@ struct ContactsView: View {
             } else {
                 MeView(model: model, workspace: workspace, agents: agents, asSheet: true)
             }
-        }
-        .sheet(item: $externalDeviceTarget) { target in
-            ExternalBotDeviceSheet(workspace: workspace, botID: target.id) { externalDeviceTarget = nil }
-                .presentationDetents([.height(220)])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(IOSToneRadius.xl)
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreateHub, onDismiss: {
@@ -539,12 +532,10 @@ struct ContactsView: View {
             }
             .iosTonePress(.row)
             .overlay(alignment: .leading) {
-                if bot.externalLinkedDeviceID != nil {
-                    Button { externalDeviceTarget = ExternalDeviceSheetTarget(id: bot.id) } label: {
+                if bot.isExternalBot {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { nav.openDevices() }) {
                         Color.clear.frame(width: 56, height: 56).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(bot.name) 设备操作")
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -768,10 +759,6 @@ struct ContactsView: View {
         }
         .iosTonePress(.row)
     }
-}
-
-private struct ExternalDeviceSheetTarget: Identifiable {
-    let id: String
 }
 
 /// A new search starts when the text changes or the account's history generation does (Core restarted, privacy reset).

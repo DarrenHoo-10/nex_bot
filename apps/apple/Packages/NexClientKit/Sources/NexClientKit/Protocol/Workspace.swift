@@ -38,6 +38,12 @@ public struct Bot: RowBacked {
         if let error = externalWakeError { return "唤醒失败：\(error)" }
         return "唤醒已失效，请重新绑定"
     }
+    public var externalSignalLastSeenAt: Double? { row.double("external_signal_last_seen_at") }
+    public var externalCheckinEveryMinutes: Int? { row.int("external_checkin_every_minutes") }
+    public var isExternalSignalLive: Bool {
+        guard let seen = externalSignalLastSeenAt else { return false }
+        return Date().timeIntervalSince1970 * 1000 - seen < 120_000
+    }
     /// Unlike `name`, this is safe to put on the lock screen. Older Cores omit it.
     var notificationTitle: String {
         guard case .string(let value) = row["notification_title"] else { return "助手" }

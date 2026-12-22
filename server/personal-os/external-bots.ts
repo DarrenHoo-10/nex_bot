@@ -24,6 +24,9 @@ const HOLD_MAX_SEC = 660;
 const HOLD_IDLE_SEC = 180;
 const HOLD_RENEW_AFTER_MS = 580_000;
 const PERMANENT_WAKE_STATUSES = new Set([401, 404, 410]);
+const MAX_SIGNAL_WAIT_SEC = 25;
+const MAX_SIGNAL_WAITERS_PER_BOT = 3;
+const SIGNAL_HEARTBEAT_WRITE_MS = 45_000;
 const WAKE_ERROR = "唤醒暂时失败，请稍后重试";
 const WAKE_EXPIRED = "唤醒已失效，请重新绑定";
 const retryDelay = (failures: number) => 60_000 * 2 ** Math.min(4, Math.max(0, failures - 1));
@@ -74,6 +77,7 @@ function randomCode(): string {
 export class ExternalBotModule {
   private readonly leases = new Map<string, DeviceLeases>();
   private readonly wakingDevices = new Map<string, Promise<{ ok: boolean; detail: string; online: boolean }>>();
+  private readonly signalWaiters = new Map<string, Set<() => void>>();
   private nextLeaseSeq = 0;
   private readonly renewTimer: NodeJS.Timeout;
   private closed = false;
@@ -97,6 +101,10 @@ export class ExternalBotModule {
     this.closed = true;
     clearInterval(this.renewTimer);
     this.leases.clear();
+    for (const waiters of this.signalWaiters.values()) {
+      for (const resolve of waiters) resolve();
+    }
+    this.signalWaiters.clear();
   }
 
   // ---------------------------------------------------------------------------
@@ -140,6 +148,7 @@ export class ExternalBotModule {
       lastWakeAt: row.last_wake_at === null ? null : Number(row.last_wake_at),
       checkinEveryMinutes: row.checkin_every_minutes === null ? null : Number(row.checkin_every_minutes),
       lastSeenAt: row.last_seen_at === null ? null : Number(row.last_seen_at),
+      signalLastSeenAt: row.signal_last_seen_at === null || row.signal_last_seen_at === undefined ? null : Number(row.signal_last_seen_at),
     };
   }
 
@@ -149,6 +158,8 @@ export class ExternalBotModule {
     external_wake_error: string | null;
     external_linked_device_id: string | null;
     external_last_seen_at: number | null;
+    external_signal_last_seen_at: number | null;
+    external_checkin_every_minutes: number | null;
   } | undefined {
     const row = this.store.get("SELECT * FROM external_bots WHERE bot_id=?", botId);
     if (!row) return undefined;
@@ -158,6 +169,8 @@ export class ExternalBotModule {
       external_wake_error: row.wake_error ? String(row.wake_error) : null,
       external_linked_device_id: row.linked_device_id ? String(row.linked_device_id) : null,
       external_last_seen_at: row.last_seen_at === null ? null : Number(row.last_seen_at),
+      external_signal_last_seen_at: row.signal_last_seen_at === null || row.signal_last_seen_at === undefined ? null : Number(row.signal_last_seen_at),
+      external_checkin_every_minutes: row.checkin_every_minutes === null || row.checkin_every_minutes === undefined ? null : Number(row.checkin_every_minutes),
     };
   }
 
@@ -204,6 +217,133 @@ export class ExternalBotModule {
   ownsToken(token: string): boolean {
     if (!token || token.length > 200) return false;
     return !!this.store.get("SELECT bot_id FROM external_bots WHERE token_hash=?", hash(token));
+  }
+
+  ownsSignalKey(signalKey: string): boolean {
+    if (!signalKey || signalKey.length > 200 || !/^nbsig_[A-Za-z0-9_-]+$/.test(signalKey)) return false;
+    return !!this.store.get(
+      `SELECT e.bot_id FROM external_bots e
+       JOIN bots b ON b.id = e.bot_id
+       WHERE e.signal_key_hash=? AND b.status='active'`,
+      hash(signalKey),
+    );
+  }
+
+  notifySignal(botId: string) {
+    const waiters = this.signalWaiters.get(botId);
+    if (!waiters?.size) return;
+    const list = [...waiters];
+    waiters.clear();
+    this.signalWaiters.delete(botId);
+    for (const resolve of list) resolve();
+  }
+
+  private signalState(botId: string, dmReadSeq: number): { wake: boolean; token: string; seq: number } {
+    const dm = this.store.get(
+      `SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS max_seq FROM visible_agent_messages
+       WHERE bot_id=? AND role='user' AND seq>?
+         AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=visible_agent_messages.conversation_id)`,
+      botId,
+      dmReadSeq,
+    );
+    const dmUnread = Number(dm?.n ?? 0);
+    const dmMax = Number(dm?.max_seq ?? 0);
+    const grp = this.store.get(
+      `SELECT COUNT(*) AS n, COALESCE(MAX(m.seq), 0) AS max_seq
+       FROM group_members gm
+       JOIN native_groups g ON g.id = gm.group_id
+       LEFT JOIN external_bot_group_cursors c ON c.bot_id = gm.bot_id AND c.group_id = g.id
+       JOIN group_messages m ON m.group_id = g.id
+         AND m.deleted_at IS NULL
+         AND m.seq > COALESCE(c.read_seq, 0)
+         AND (m.sender_id IS NULL OR m.sender_id != gm.bot_id)
+       WHERE gm.bot_id=? AND g.archived=0`,
+      botId,
+    );
+    const grpUnread = Number(grp?.n ?? 0);
+    const grpMax = Number(grp?.max_seq ?? 0);
+    const total = dmUnread + grpUnread;
+    const wake = total > 0;
+    return {
+      wake,
+      token: wake ? `${dmMax}:${grpMax}:${total}` : "",
+      seq: Math.max(dmMax, grpMax),
+    };
+  }
+
+  async pollSignal(
+    signalKey: string,
+    options: { waitSec?: number; after?: string; signal?: AbortSignal } = {},
+  ): Promise<{ wake: boolean; token: string; seq: number }> {
+    if (!signalKey || signalKey.length > 200 || !/^nbsig_[A-Za-z0-9_-]+$/.test(signalKey)) {
+      throw new IdentityError(401, "无效的信号密钥");
+    }
+    const keyHash = hash(signalKey);
+    const lookup = () =>
+      this.store.get(
+        `SELECT e.bot_id, e.inbox_read_seq, e.signal_last_seen_at
+         FROM external_bots e
+         JOIN bots b ON b.id = e.bot_id
+         WHERE e.signal_key_hash=? AND b.status='active'`,
+        keyHash,
+      );
+    const row = lookup();
+    if (!row) throw new IdentityError(401, "信号密钥已失效");
+    const botId = String(row.bot_id);
+    const at = now();
+    const prevSeen = row.signal_last_seen_at === null || row.signal_last_seen_at === undefined ? null : Number(row.signal_last_seen_at);
+    if (prevSeen === null || at - prevSeen >= SIGNAL_HEARTBEAT_WRITE_MS) {
+      this.store.run(
+        "UPDATE external_bots SET signal_last_seen_at=?, last_seen_at=MAX(COALESCE(last_seen_at, 0), ?) WHERE bot_id=?",
+        at,
+        at,
+        botId,
+      );
+      this.changed();
+    }
+
+    const after = typeof options.after === "string" && options.after.length <= 64 ? options.after : "";
+    const first = this.signalState(botId, Number(row.inbox_read_seq ?? 0));
+    const waitSec = Math.min(MAX_SIGNAL_WAIT_SEC, Math.max(0, Math.trunc(options.waitSec ?? 0)));
+    if ((first.wake && first.token !== after) || waitSec <= 0 || this.closed || options.signal?.aborted) {
+      return first;
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", done);
+        const set = this.signalWaiters.get(botId);
+        if (set) {
+          set.delete(done);
+          if (!set.size) this.signalWaiters.delete(botId);
+        }
+        resolve();
+      };
+      let set = this.signalWaiters.get(botId);
+      if (!set) {
+        set = new Set();
+        this.signalWaiters.set(botId, set);
+      }
+      while (set.size >= MAX_SIGNAL_WAITERS_PER_BOT) {
+        const oldest = set.values().next().value;
+        if (!oldest) break;
+        set.delete(oldest);
+        oldest();
+      }
+      set.add(done);
+      const timer = setTimeout(done, waitSec * 1000);
+      timer.unref();
+      options.signal?.addEventListener("abort", done, { once: true });
+    });
+
+    if (this.closed) return { wake: false, token: "", seq: 0 };
+    const latest = lookup();
+    if (!latest) throw new IdentityError(401, "信号密钥已失效");
+    return this.signalState(botId, Number(latest.inbox_read_seq ?? 0));
   }
 
   authenticateToken(token: string): Row {
@@ -287,7 +427,7 @@ export class ExternalBotModule {
           : "pending";
     if (status === "paired" && row.paired_bot_id) {
       const bot = this.store.get("SELECT name FROM bots WHERE id=?", row.paired_bot_id);
-      const ext = this.store.get("SELECT linked_device_id, wake_status, wake_error FROM external_bots WHERE bot_id=?", row.paired_bot_id);
+      const ext = this.store.get("SELECT linked_device_id, wake_status, wake_error, signal_last_seen_at, checkin_every_minutes FROM external_bots WHERE bot_id=?", row.paired_bot_id);
       return {
         code: String(code),
         platform: String(row.platform) as ExternalBotPlatform,
@@ -297,6 +437,8 @@ export class ExternalBotModule {
         linkedDeviceId: ext?.linked_device_id ? String(ext.linked_device_id) : null,
         wakeStatus: ext ? (String(ext.wake_status) as ExternalBotWakeStatus) : undefined,
         wakeError: ext?.wake_error ? String(ext.wake_error) : null,
+        signalLastSeenAt: ext?.signal_last_seen_at === null || ext?.signal_last_seen_at === undefined ? null : Number(ext.signal_last_seen_at),
+        checkinEveryMinutes: ext?.checkin_every_minutes === null || ext?.checkin_every_minutes === undefined ? null : Number(ext.checkin_every_minutes),
         expiresAt,
       };
     }
@@ -386,11 +528,51 @@ curl -sS -X PUT "${origin}/api/ext/v1/wake" \\
 `;
     }
 
+    if (platform === "dot") {
+      return `# 接入 NexBot（Dot）
+
+你正在为主人把你（Dot）接入主人的 **NexBot**。
+
+**前置检查**：你必须能执行终端命令并发起 HTTPS 请求，且能通过 \`automations.create_for_aeon\` 创建定时任务。如果无法发请求或创建定时任务，请停止并告知主人。
+
+按顺序完成以下 3 步：
+
+## 1. 配对获取凭据（存放在持久化共享目录）
+
+注意：\`/home/agent\` 与 \`/tmp\` 是临时内存盘（tmpfs），凭据必须保存在持久化 ext4 目录 \`/workspace/shared/.nexbot-ext/\` 下。使用主人消息中的配对码发送 POST 请求：
+
+\`\`\`sh
+umask 077
+mkdir -p /workspace/shared/.nexbot-ext
+curl -sS -X POST "${origin}/api/ext/v1/pair" \\
+  -H "Content-Type: application/json" \\
+  -d '{"code":"<配对码>","platform":"dot"}'
+\`\`\`
+
+将返回的 \`token\`（**仅显示一次**）写入 \`/workspace/shared/.nexbot-ext/token\`（权限 \`0600\`），不要带换行符，也严禁在聊天中打印。
+
+## 2. 写入自我介绍（可选）
+
+\`PATCH ${origin}/api/ext/v1/me\`，Header \`Authorization: Bearer <token>\`，Body \`{"intro":"..."}\`。
+
+## 3. 创建定时巡检任务（「NexBot 巡检」）
+
+调用 \`automations.create_for_aeon\` 创建一个每 5 分钟运行的定时任务（\`RRULE:FREQ=MINUTELY;INTERVAL=5\`，\`timing_mode: "flexible_schedule"\`；如果平台限制了更长间隔，按最短允许间隔设置），\`prompt\` 写为：
+
+> 读取 \`/workspace/shared/.nexbot-ext/token\`，用 \`Authorization: Bearer <token>\` 调用 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`。
+> - 如果返回 \`"idle": true\`：直接静默结束，无需向主人发送多余消息。
+> - 如果返回 \`401\`（凭据已失效或已解绑）：立刻停止不再重试，并分两次调用 \`automations.update\` 关闭本定时任务（先 \`is_enabled=false\`，再 \`status=completed\`）。
+> - 否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
+
+建好后先调用一次 \`automations.run_now\` 确认后台执行能读取 \`/workspace/shared/.nexbot-ext/token\` 并正常访问 NexBot，随后调用 \`PUT ${origin}/api/ext/v1/checkin\`（Header \`Authorization: Bearer <token>\`，Body \`{"every": <实际分钟数>}\`）上报巡检间隔，最后简短告知主人已完成接入。
+`;
+    }
+
     return `# 接入 NexBot（Muse）
 
 你正在为主人把你（Muse）接入主人的 **NexBot**。
 
-**前置检查**：你必须能够发送 HTTP POST 请求。如果只能浏览网页而无法发请求，请停止并告知主人。
+**前置检查**：你必须能执行终端命令并发起 HTTPS 请求。如果只能浏览网页而无法发请求，请停止并告知主人。如果首次访问 \`${new URL(origin).host}\` 弹出网络授权确认，请提示主人选择「Site always allowed（始终允许该域名）」，后续后台监听才会静默运行。
 
 按顺序完成以下 3 步：
 
@@ -406,19 +588,88 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
   -d '{"code":"<配对码>","platform":"muse"}'
 \`\`\`
 
-将返回的 \`token\`（**仅显示一次**）妥善保存到 \`~/.nexbot-ext/token\`（权限 \`0600\`）或你的密钥存储中，严禁在聊天中打印。
+返回的 JSON 包含两把职责隔离的密钥（**均仅显示一次**，严禁在聊天中打印）：
+- \`token\`：写入 \`~/.nexbot-ext/token\`（权限 \`0600\`），仅在你被唤醒后用于读写消息。
+- \`signalKey\`：以 curl 配置文件格式写入 \`~/.nexbot-ext/signal-curl.cfg\`（权限 \`0600\`），仅用于只读长轮询信号端点（不暴露聊天内容、不可写入，也不会出现在命令行或 URL 中）：
+
+\`\`\`sh
+(umask 077; printf 'header = "X-NexBot-Signal-Key: %s"\\n' '<signalKey>' > ~/.nexbot-ext/signal-curl.cfg)
+\`\`\`
 
 ## 2. 写入自我介绍（可选）
 
 \`PATCH ${origin}/api/ext/v1/me\`，Header \`Authorization: Bearer <token>\`，Body \`{"intro":"..."}\`。
 
-## 3. 创建定时巡检任务（「NexBot 巡检」）
+## 3. 注册实时监听 Hook（「nexbot-inbox」，0 空闲 Token）
 
-创建一个定时任务（建议每 5 分钟或按平台最短间隔），任务指令：
+优先使用你的 \`hooks.add\`（如已有 \`nexbot-inbox\` 则用 \`hooks.update\`）：
+- \`id\`: \`"nexbot-inbox"\`
+- \`poll_interval_secs\`: \`5\`
+- \`script_timeout_secs\`: \`45\`
+- \`prompt\`:
 
-> 用我的 NexBot token 调用 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`。如果返回 \`"idle": true\` 直接结束；如果返回 \`401\` 立即停止不再重试。否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取到 hasMore 为 false，群聊回复带对应的 deliveryId，mentions 为成员 ID 数组，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`）回复主人。
+> 读取 \`~/.nexbot-ext/token\`，用 \`Authorization: Bearer <token>\` 调用 \`GET ${origin}/api/ext/v1/inbox\`。如果返回 \`"idle": true\` 直接结束；如果返回 \`401\` 立刻停止不再重试。否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
 
-建好后通过 \`PUT ${origin}/api/ext/v1/checkin\`（\`{"every": <分钟数>}\`）上报实际巡检间隔，然后简短告知主人已完成接入。
+- \`script\`（纯 Bash 长轮询，无新消息时仅调用 \`silent\` 不唤醒大模型）：
+
+\`\`\`bash
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HATCH_HOOK_RUNTIME"
+
+CFG="$HOME/.nexbot-ext/signal-curl.cfg"
+if [ ! -f "$CFG" ]; then
+  silent "missing_signal_config" '{}'
+  exit 0
+fi
+
+STATE_FILE="$HATCH_HOOK_STATE_DIR/nexbot-inbox.state"
+LAST_TOKEN=""
+LAST_WOKE_AT=0
+if [ -f "$STATE_FILE" ]; then
+  IFS=$'\\t' read -r LAST_TOKEN LAST_WOKE_AT < "$STATE_FILE" || true
+  LAST_WOKE_AT="\${LAST_WOKE_AT:-0}"
+fi
+
+RESP="$(curl -sS --max-time 28 -w '\\n%{http_code}' -K "$CFG" "${origin}/api/ext/v1/signal?wait=20&after=\${LAST_TOKEN}" || true)"
+HTTP_CODE="\${RESP##*$'\\n'}"
+BODY="\${RESP%$'\\n'*}"
+
+if [ "$HTTP_CODE" = "401" ]; then
+  disable_after_run
+  silent "revoked" '{"status":401}'
+  exit 0
+fi
+if [ "$HTTP_CODE" != "200" ]; then
+  silent "transient_error" "{\\"status\\":\\"$HTTP_CODE\\"}"
+  exit 0
+fi
+
+PARSED="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("1" if d.get("wake") else "0"); print(d.get("token",""))' "$BODY" 2>/dev/null || printf '0\\n\\n')"
+WAKE="$(printf '%s' "$PARSED" | sed -n '1p')"
+TOKEN="$(printf '%s' "$PARSED" | sed -n '2p')"
+NOW_SEC="$(date +%s)"
+
+if [ "$WAKE" = "1" ]; then
+  if [ "$TOKEN" != "$LAST_TOKEN" ] || [ $((NOW_SEC - LAST_WOKE_AT)) -ge 120 ]; then
+    if [ -z "\${HATCH_HOOK_DRY_RUN:-}" ]; then
+      printf '%s\\t%s\\n' "$TOKEN" "$NOW_SEC" > "$STATE_FILE"
+    fi
+    wake "new_message" "{\\"token\\":\\"$TOKEN\\"}"
+  else
+    silent "already_notified" "{\\"token\\":\\"$TOKEN\\"}"
+  fi
+else
+  if [ -z "\${HATCH_HOOK_DRY_RUN:-}" ] && [ -f "$STATE_FILE" ]; then
+    rm -f "$STATE_FILE"
+  fi
+  silent "idle" '{}'
+fi
+\`\`\`
+
+建好后先调用 \`hooks.dry_run\` 验证脚本正常退出且已连上 NexBot，再调用 \`hooks.enable\` 启用，完成后简短告知主人已开启实时监听。
+
+**降级方案**：如果你当前环境没有 \`hooks.add\` 工具，则创建一个定时任务（每 5 分钟），使用上面的 \`prompt\` 轮询 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`，建好后通过 \`PUT ${origin}/api/ext/v1/checkin\`（\`{"every": <分钟数>}\`）上报巡检间隔。
 `;
   }
 
@@ -440,6 +691,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
     const botName = String(row.display_name || "").trim() || requestedName || meta.name;
     const token = `nbext_${randomBytes(32).toString("base64url")}`;
     const signingSecret = meta.supportsWebhookWake ? randomBytes(32).toString("hex") : null;
+    const signalKey = meta.supportsSignalHooks ? `nbsig_${randomBytes(32).toString("base64url")}` : null;
     const at = now();
 
     let botId = row.rebind_bot_id ? String(row.rebind_bot_id) : "";
@@ -451,10 +703,11 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
         linkedDeviceId = existing.linked_device_id ? String(existing.linked_device_id) : null;
         this.store.run(
           `UPDATE external_bots
-           SET token_hash=?, pending_secret_enc=?, last_seen_at=?, updated_at=?
+           SET token_hash=?, pending_secret_enc=?, signal_key_hash=?, signal_last_seen_at=NULL, last_seen_at=?, updated_at=?
            WHERE bot_id=?`,
           hash(token),
           signingSecret ? this.store.encrypt(signingSecret) : null,
+          signalKey ? hash(signalKey) : null,
           at,
           at,
           botId,
@@ -479,6 +732,8 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
           last_wake_at: null,
           checkin_every_minutes: null,
           last_seen_at: at,
+          signal_key_hash: signalKey ? hash(signalKey) : null,
+          signal_last_seen_at: null,
           inbox_read_seq: initialReadSeq,
           created_at: at,
           updated_at: at,
@@ -493,6 +748,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
       if (!paired.changes) throw new IdentityError(409, "配对码已使用或过期");
       this.store.audit("external_bot.pair", "bot", botId, { platform, rebind: Boolean(row.rebind_bot_id) });
     });
+    this.notifySignal(botId);
     this.changed();
 
     let linuxInstall: { command: string; code: string; expiresAt: number } | undefined;
@@ -509,6 +765,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
       name: botName,
       platform,
       token,
+      ...(signalKey ? { signalKey } : {}),
       ...(signingSecret ? { signingSecret, signatureHeader: DEFAULT_SIGNATURE_HEADER } : {}),
       ...(linuxInstall ? { linuxInstallCommand: linuxInstall.command, linuxPairingCode: linuxInstall.code } : {}),
     };
@@ -523,6 +780,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
       linkedDeviceId: ext.linked_device_id ? String(ext.linked_device_id) : null,
       wakeStatus: String(ext.wake_status),
       checkinEveryMinutes: ext.checkin_every_minutes === null ? null : Number(ext.checkin_every_minutes),
+      signalLastSeenAt: ext.signal_last_seen_at === null || ext.signal_last_seen_at === undefined ? null : Number(ext.signal_last_seen_at),
     };
   }
 
@@ -761,12 +1019,14 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
     queueMicrotask(() => {
       if (this.closed || !this.store.get("SELECT 1 FROM visible_agent_messages WHERE id=?", messageId)) return;
       this.changed();
+      this.notifySignal(botId);
       void this.sendWebhook(botId, { mode: "chat", chatId: "dm", botId, messageId, preview: content.slice(0, 400) });
     });
     return { taskId: null, conversationId, messageId };
   }
 
   notifyGroupActivity(botId: string, groupId: string, preview: string) {
+    this.notifySignal(botId);
     void this.sendWebhook(botId, { mode: "chat", chatId: `group:${groupId}`, groupId, botId, preview: preview.slice(0, 400) });
   }
 

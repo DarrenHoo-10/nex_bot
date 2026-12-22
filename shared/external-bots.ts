@@ -1,4 +1,4 @@
-export const externalBotPlatforms = ["grok", "muse"] as const;
+export const externalBotPlatforms = ["grok", "muse", "dot"] as const;
 export type ExternalBotPlatform = (typeof externalBotPlatforms)[number];
 
 export type ExternalBotWakeStatus = "none" | "active" | "failed" | "disabled";
@@ -10,6 +10,7 @@ export interface ExternalBotPlatformMeta {
   subtitle: string;
   supportsCloudComputer: boolean;
   supportsWebhookWake: boolean;
+  supportsSignalHooks: boolean;
 }
 
 export const EXTERNAL_BOT_PLATFORMS: readonly ExternalBotPlatformMeta[] = [
@@ -20,16 +21,34 @@ export const EXTERNAL_BOT_PLATFORMS: readonly ExternalBotPlatformMeta[] = [
     subtitle: "xAI · 自动关联云电脑",
     supportsCloudComputer: true,
     supportsWebhookWake: true,
+    supportsSignalHooks: false,
   },
   {
     id: "muse",
     name: "Muse",
     vendor: "Meta",
-    subtitle: "Meta · 个人云端助手",
+    subtitle: "Meta · 实时监听助手",
     supportsCloudComputer: false,
     supportsWebhookWake: false,
+    supportsSignalHooks: true,
+  },
+  {
+    id: "dot",
+    name: "Dot",
+    vendor: "OpenAI",
+    subtitle: "OpenAI · 定时巡检助手",
+    supportsCloudComputer: false,
+    supportsWebhookWake: false,
+    supportsSignalHooks: false,
   },
 ] as const;
+
+/** A signal-hook external bot (e.g. Muse) is considered live while heartbeats arrive within 2 minutes. */
+export const EXTERNAL_SIGNAL_LIVE_MS = 120_000;
+
+export function isExternalSignalLive(signalLastSeenAt: number | null | undefined, nowMs = Date.now()): boolean {
+  return typeof signalLastSeenAt === "number" && Number.isFinite(signalLastSeenAt) && nowMs - signalLastSeenAt < EXTERNAL_SIGNAL_LIVE_MS;
+}
 
 export function externalBotPlatformMeta(platform: unknown): ExternalBotPlatformMeta | undefined {
   return EXTERNAL_BOT_PLATFORMS.find((item) => item.id === platform);
@@ -48,6 +67,7 @@ export interface ExternalBotView {
   lastWakeAt: number | null;
   checkinEveryMinutes: number | null;
   lastSeenAt: number | null;
+  signalLastSeenAt: number | null;
 }
 
 export interface ExternalBotPairingStart {
@@ -67,5 +87,7 @@ export interface ExternalBotPairingStatus {
   linkedDeviceId?: string | null;
   wakeStatus?: ExternalBotWakeStatus;
   wakeError?: string | null;
+  signalLastSeenAt?: number | null;
+  checkinEveryMinutes?: number | null;
   expiresAt: number;
 }

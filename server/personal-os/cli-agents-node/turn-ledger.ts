@@ -6,7 +6,7 @@ import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timelin
 import { requestText } from "../../../shared/cli-turn-text.ts";
 import { redactSecretsInText } from "../../../shared/redact.ts";
 import { harnessFor } from "./harness.ts";
-import type { LedgerToolInputs } from "./items.ts";
+import { isRetryingApiError, type LedgerToolInputs } from "./items.ts";
 import type { CodexAppDb } from "./codex-app-db.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -205,7 +205,7 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
       result(state, string(entry.tool_use_id), output, entry.is_error !== true, ts);
     }
   }
-  if (row.type === "system" && row.subtype === "api_error") finish(state, completed, ts, "error");
+  if (row.type === "system" && row.subtype === "api_error" && !isRetryingApiError(row)) finish(state, completed, ts, "error");
   if (state.open) state.lastTs = Math.max(state.lastTs, ts);
   return completed;
 }

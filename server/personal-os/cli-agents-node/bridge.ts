@@ -13,11 +13,12 @@ import { writeFileAtomicIfChanged } from "../../atomic.ts";
 import { downloadCliFile, downloadCliMedia } from "./attachment-download.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CLAUDE_SETTING_DRAFT_HINT,
   CLAUDE_SETTING_HINT,
   CLI_ATTACH_MAX_BYTES,
   CLI_COMPACT_BUSY_HINTS,
@@ -82,11 +83,11 @@ import { AgyError, AgyRuntime, type AgyAccountTarget } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
-import { codexTurnClosed, lastCodexTurnAborted } from "./codex.ts";
+import { codexTurnClosed, codexTurnStartedSince, lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { codexComposerContainsDraft, inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
 import { applyClaudeSetting, legacyClaudeSettings, readyForClaudeInput } from "./claude-settings.ts";
-import { compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
+import { claudeComposer, compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
 import { canQueueCodexAnswer, CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
 import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
@@ -399,6 +400,8 @@ interface TerminalInfo {
   firstCodexInput?: { confirmed: boolean };
   /** Covers a follow-up arriving before Codex flushes its turn_aborted rollout event. */
   codexStoppedAt?: number;
+  /** The last message Codex took into its own queue, and how long the rollout was before that. */
+  codexQueued?: { at: number; offset: number };
   /** herdr-core has listed it at least once, so a later absence means it ended */
   seen: boolean;
   /** The collaboration run a worker terminal was launched for (kept in its label across client restarts). */
@@ -4303,8 +4306,12 @@ export class CliAgentBridge {
         return this.exclusive((args as CliOpArgs["steer"]).ref, () => this.opSteer(args as CliOpArgs["steer"], Date.now() + budget));
       case "compact":
         return this.opCompact(message.args, Date.now() + Math.min(budget, message.deadlineMs) - 100);
-      case "interrupt":
-        return this.exclusive(message.args.ref, () => this.opInterrupt(message.args, Date.now() + budget), true);
+      case "interrupt": {
+        const key = this.scopeRefKey(message.args.ref);
+        // Stop cuts a send or a compact short: its text may start a turn the transcript does not show yet.
+        const cutsIn = this.busyRefs.has(key) || this.compactions.has(key);
+        return this.exclusive(message.args.ref, () => this.opInterrupt(message.args, Date.now() + budget, cutsIn), true);
+      }
       case "answer":
         return this.opAnswer(args as CliOpArgs["answer"], budget);
       case "dispatch_checks":
@@ -7269,7 +7276,7 @@ export class CliAgentBridge {
   }
 
   /** Paste once after an owner/state check. Complete a verified stuck paste
-   * with one guarded Enter, never by erasing a draft or pasting a second time. */
+   * with a guarded Enter, never by erasing a draft or pasting a second time. */
   private async sendToEmptyCodex(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean } | undefined, deadline: number, { steer = false, validateTerminal, checkQuestion }: { steer?: boolean; validateTerminal?: (current: HcTerminal) => void; checkQuestion?: () => void } = {}): Promise<CliOpResult["send"]> {
     // A lost receipt or a native queue ACK must not restart a 30 s startup
     // window on every follow-up. Neither is permission to skip the screen check.
@@ -7297,6 +7304,8 @@ export class CliAgentBridge {
     const instance = this.terminals.get(address)?.instance;
     let activeHc: HcLike | null = null;
     let pastedIn: HcTerminal | undefined;
+    /** The terminal as it was when herdr-core refused a write before typing. */
+    let refusedIn: HcTerminal | undefined;
     let attempted = false;
     let expired = false;
     const ownsTerminal = (hc: HcLike) => {
@@ -7323,8 +7332,10 @@ export class CliAgentBridge {
       const prior = pastedIn;
       const params: HcSendParams = { terminal: address, text: args.text, if: steer ? "working" : "idle" };
       const priorFile = prior && this.discovery.transcriptFor(args.ref);
-      const acceptDone = afterMismatch && prior && terminalStatus(prior) === "done" && prior.pid != null &&
-        Number.isSafeInteger(prior.turn) && priorFile && await codexTurnClosed(priorFile).catch(() => false);
+      const refused = prior ?? refusedIn;
+      const refusedFile = priorFile || (refused && this.discovery.transcriptFor(args.ref));
+      const acceptDone = afterMismatch && refused && terminalStatus(refused) === "done" && refused.pid != null &&
+        Number.isSafeInteger(refused.turn) && refusedFile && await codexTurnClosed(refusedFile).catch(() => false);
       const check = () => {
         if (expired || Date.now() >= readyBy) throw notReady();
         this.throwIfSessionAborted(args.ref);
@@ -7372,7 +7383,7 @@ export class CliAgentBridge {
             if (checkQuestion && (!file || !(await this.codexQuestions.check(args.ref, file)))) throw notReady("receipt");
             receipt ??= await codexReceipt(file, nativeId);
             if (!receipt) throw notReady("receipt");
-            if (acceptDone && state === "done") delete params.if;
+            if (acceptDone && state === "done" && terminal.turn === refused.turn) delete params.if;
             pastedIn = terminal;
             break;
           }
@@ -7389,25 +7400,30 @@ export class CliAgentBridge {
       if (!handle) return "unconfirmed";
       const activeThread = steer ? nativeId : undefined;
       const confirmUntil = Math.min(deadline - 150, Date.now() + confirmMs);
-      if (((steer && args.text.trim().includes("\n")) || (recover && Number.isSafeInteger(original?.turn))) &&
-          original?.pid != null && hc?.enterGuarded) {
-        const firstUntil = Math.min(confirmUntil, Date.now() + Math.min(1000, Math.max(1, Math.floor(confirmMs / 2))));
+      // Codex takes an Enter that closely follows typed-looking text for part of a paste, so any message, not only a
+      // multi-line one, can stay in the input box and block every later send. Press it again, twice at most, and only
+      // while the box still holds exactly this text. Keep looking until the receipt is due: a busy TUI can paint the
+      // paste seconds later, and a running turn keeps writing records between a look and the key.
+      let presses = 0;
+      while (presses < 2 && (steer || Number.isSafeInteger(original?.turn)) && original?.pid != null && hc?.enterGuarded) {
+        const firstUntil = Math.min(confirmUntil, Date.now() + Math.min(700, Math.max(1, Math.floor(confirmMs / 2))));
         const first = await handle.poll(args.text, firstUntil, activeThread).catch(() => "unavailable" as const);
         if (first === "confirmed") return "confirmed";
         if (first !== "timeout" || Date.now() >= confirmUntil || !ownsTerminal(hc)) return "unconfirmed";
-        // ConPTY can leave PasteBurst's Enter in the draft. A second live frame
-        // must still match after the first read, with no intervening rollout data.
+        // A second live frame must still match after the first read, with no intervening rollout data.
+        let pressed = false;
         const owner = this.terminals.get(address);
         const allow = (terminal: HcTerminal, screen: string) => {
           if (!ownsTerminal(hc) || this.terminals.get(address) !== owner || Date.now() >= confirmUntil || terminal.cols !== original.cols ||
               terminal.labels["nexbot.native"] !== original.labels["nexbot.native"] ||
-              terminal.labels["nexbot.codex-home"] !== original.labels["nexbot.codex-home"]) return false;
+              terminal.labels["nexbot.codex-home"] !== original.labels["nexbot.codex-home"]) return pressed = false;
           const { state, blocked } = inspectTerminal(terminal);
           checkQuestion?.();
           const ready = steer ? state === "working" : (state === "idle" || state === "done") &&
             !this.streams.hasWriter(address) && !parsePromptScreen(screen) && handle.unchangedSinceSubmit();
-          return ready && !blocked && terminal.turn === original.turn &&
+          pressed = ready && !blocked && terminal.turn === original.turn &&
             codexComposerContainsDraft(screen, terminal.cols, args.text, steer ? "working" : "idle", nativeId ? { cwd: terminal.cwd, nativeId } : undefined) && handle.unchangedAtEof();
+          return pressed;
         };
         try {
           const [terminal, screen] = await withDeadline(Promise.all([hc.get(address), hc.read(address, { lines: 0 })]), confirmUntil - Date.now());
@@ -7417,21 +7433,25 @@ export class CliAgentBridge {
         } catch {
           // A failed guard or ambiguous key write can only be resolved by a receipt.
         }
+        if (pressed) presses++;
       }
       return await handle.confirmed(args.text, confirmUntil, activeThread).catch(() => false) ? "confirmed" : "unconfirmed";
     };
     const coldStart = startup > 0;
+    // Right after Stop the TUI is still leaving the turn: herdr-core can refuse the first try before typing anything.
+    const settling = !!validateTerminal;
     const sending = (async () => {
       let retryDone = false;
       for (let attempt = 0; ; attempt++) {
         try {
-          return await submit(recover && attempt > 0 && retryDone);
+          return await submit(attempt > 0 && retryDone);
         } catch (error) {
-          const maxAttempts = recover ? 2 : coldStart ? 5 : 0;
+          const maxAttempts = recover ? 2 : coldStart || settling ? 5 : 0;
           if (expired || !maxAttempts || !attempted || !refusedBeforeTyping(error) || attempt >= maxAttempts || Date.now() + 450 >= readyBy) throw error;
-          retryDone = recover && error.kind === "status_mismatch";
+          retryDone = (recover || settling) && error.kind === "status_mismatch";
           attempted = false;
           if (!recover) {
+            refusedIn = pastedIn;
             pastedIn = undefined;
             const staleReceipt = receipt as CodexReceiptHandle;
             receipt = null;
@@ -7550,6 +7570,9 @@ export class CliAgentBridge {
       const status = current.status;
       const state = status && typeof status === "object" && "state" in status ? status.state : status;
       if (checkQuestion && state === "blocked") throw new CodexInputBlocked("dialog");
+      const known = this.terminals.get(address);
+      const rollout = this.discovery.transcriptFor(args.ref);
+      if (known) known.codexQueued = { at: Date.now(), offset: rollout ? (await stat(rollout).catch(() => null))?.size ?? 0 : 0 };
       return Math.max(1, Math.min(8_000, deadline - 150 - Date.now()));
     });
     if (queued) return { turn: 0, started: false, delivery: "unconfirmed", nativeQueued: true };
@@ -7852,24 +7875,33 @@ export class CliAgentBridge {
       check();
       const [term, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
       check(term);
-      if (!screen.complete) throw failed();
       const state = terminalStatus(term);
-      return { text: screen.text, idle: state === "idle" || state === "done", done: state === "done", turn: term.turn };
+      // "error" is a turn that ended on a failed model call, which is exactly when people switch models.
+      const ended = state === "done" || state === "error";
+      return { text: screen.complete ? screen.text : "", idle: screen.complete && (state === "idle" || ended), ended, turn: term.turn };
     };
     const write = async (input: string) => {
       const params: HcSendParams = { terminal: address, text: input, if: "idle" };
       let before = "";
-      const result = await hc.sendGuarded(params, { signal: op.signal, beforeSend: async () => {
-        const frame = await inspect();
-        if (!readyForClaudeInput(frame)) throw failed();
-        // herdr has no "if done". Require a stable completed turn and an unchanged empty composer.
-        if (frame.done) {
+      // A local command never starts a turn, so herdr-core sits out its full wait (over 5 s, longer in a new terminal).
+      const giveUpMs = Math.max(1, Math.min(12_000, deadline - Date.now()));
+      const result = await hc.sendGuarded(params, { giveUpMs, signal: op.signal, beforeSend: async () => {
+        // A terminal that was just started or resumed needs a moment, and Claude still redraws its footer hints after a turn.
+        const settleBy = Date.now() + 2000;
+        for (let previous: Awaited<ReturnType<typeof inspect>> | undefined; ;) {
+          const frame = await inspect();
+          const ready = readyForClaudeInput(frame);
+          if (frame.idle && claudeComposer(frame.text) === "draft") throw new OpFailure("read_only", CLAUDE_SETTING_DRAFT_HINT);
+          // herdr has no "if done". Require an unchanged empty composer instead.
+          if (ready && (!frame.ended || (previous?.text === frame.text && previous.turn === frame.turn))) {
+            if (frame.ended) delete params.if;
+            before = frame.text;
+            return;
+          }
+          if (Date.now() >= settleBy || parsePromptScreen(frame.text)) throw failed();
+          previous = ready ? frame : undefined;
           await delay(120);
-          const current = await inspect();
-          if (!readyForClaudeInput(current) || current.text !== frame.text || current.turn !== frame.turn) throw failed();
-          if (current.done) delete params.if;
         }
-        before = frame.text;
       } });
       return { before, result };
     };
@@ -7881,7 +7913,7 @@ export class CliAgentBridge {
         matched = screen === expected;
         return matched;
       }, op.signal);
-      if (!matched) throw failed();
+      return matched;
     };
     const control = { inspect, submit, press, nativeId, transcript: this.discovery.transcriptFor(ref) ?? undefined, deadline };
     const recordEffort = (effort: string | undefined) => {
@@ -7941,7 +7973,25 @@ export class CliAgentBridge {
     throw new OpFailure(row?.state === "running" || row?.state === "waiting" ? "invalid" : "turn_changed");
   }
 
-  private async opInterrupt(args: CliOpArgs["interrupt"], settleDeadline = Date.now() + 1500): Promise<{ outcome: string }> {
+  /** Stop that arrives after the turn ended has nothing to stop. Esc on Codex's idle input box starts
+   * editing the previous message instead, and the next Enter there would rewind the conversation. */
+  private async codexTurnOver(hc: HcLike, address: string, ref: CliSessionRef): Promise<boolean> {
+    if (this.codexDialogPending(ref)) return false;
+    const file = this.discovery.transcriptFor(ref);
+    const terminal = file ? await hc.get(address).catch(() => null) : null;
+    const state = terminal && terminalStatus(terminal);
+    return (state === "idle" || state === "done") && await codexTurnClosed(file!).catch(() => false);
+  }
+
+  /** Codex can take several seconds to pick a message up from its own queue. Until then there is no turn to stop, and
+   * the message would run after a Stop that claimed success. */
+  private async codexAwaitsPickup(known: TerminalInfo, ref: CliSessionRef): Promise<boolean> {
+    if (!known.codexQueued || Date.now() - known.codexQueued.at > 30_000) return false;
+    const file = this.discovery.transcriptFor(ref);
+    return !file || !(await codexTurnStartedSince(file, known.codexQueued.offset).catch(() => true));
+  }
+
+  private async opInterrupt(args: CliOpArgs["interrupt"], settleDeadline = Date.now() + 1500, cutsIn = false): Promise<{ outcome: string }> {
     const address = this.addressFor(args.ref);
     if (!address) {
       const row = this.discovery.get(args.ref);
@@ -7953,8 +8003,19 @@ export class CliAgentBridge {
       throw new OpFailure("not_found");
     }
     const hc = await this.requireHc();
-    const result = await hc.interrupt(address, { timeout: 5 });
     const known = this.terminals.get(address);
+    if (known?.engine === "codex") {
+      const pickupBy = settleDeadline - 1500;
+      while (Date.now() < pickupBy && await this.codexAwaitsPickup(known, args.ref)) {
+        await sleep(150);
+        if (Date.now() >= pickupBy) throw new OpFailure("busy", "Codex 还没开始处理这条消息，请稍后再停止");
+      }
+    }
+    if (known?.engine === "codex" && !cutsIn && await this.codexTurnOver(hc, address, args.ref)) {
+      this.scheduleRefresh();
+      return { outcome: "stopped" };
+    }
+    const result = await hc.interrupt(address, { timeout: 5 });
     if (known?.engine === "codex" && (result.outcome === "stopped" || result.outcome === "interrupted")) known.codexStoppedAt = Date.now();
     if (known?.engine === "codex" && (result.outcome === "stopped" || result.outcome === "interrupted")) {
       // herdr-core's interrupt reply acknowledges the control request. Give
@@ -7967,6 +8028,9 @@ export class CliAgentBridge {
         if (!current || state === "idle" || state === "done" || Date.now() >= settleDeadline) break;
         await sleep(Math.min(50, Math.max(1, settleDeadline - Date.now())));
       }
+      // Until the list says idle, a message sent right after Stop is parked in the queue instead of going out.
+      this.scheduleRefresh();
+      this.track(this.refreshSessions());
     }
     return { outcome: String(result.outcome ?? "unknown").slice(0, 100) };
   }

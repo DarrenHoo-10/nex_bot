@@ -306,6 +306,18 @@ export async function codexTurnClosed(file: string): Promise<boolean> {
   return (await parseTail(file, meta.size, meta.mtimeMs)).open === false;
 }
 
+/** Whether a turn began in what the rollout gained after `offset`. */
+export async function codexTurnStartedSince(file: string, offset: number): Promise<boolean> {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    if (size <= offset) return false;
+    return /"type":\s*"(?:task|turn)_started"/.test((await readRange(handle, offset, Math.min(size - offset, 1024 * 1024))).toString("utf8"));
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function lastCodexTurnAborted(file: string | null): Promise<boolean> {
   if (!file) return false;
   const meta = await stat(file).catch(() => null);

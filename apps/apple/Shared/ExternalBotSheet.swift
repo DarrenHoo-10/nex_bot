@@ -17,7 +17,8 @@ private struct ExternalBotOption: Identifiable {
 
     static let all: [ExternalBotOption] = [
         .init(id: "grok", name: "Grok Bot", vendor: "xAI", subtitle: "xAI · 自动关联云电脑", assetName: "external-grok", isCircular: false),
-        .init(id: "muse", name: "Muse", vendor: "Meta", subtitle: "Meta · 个人云端助手", assetName: "external-muse", isCircular: true),
+        .init(id: "muse", name: "Muse", vendor: "Meta", subtitle: "Meta · 实时监听助手", assetName: "external-muse", isCircular: true),
+        .init(id: "dot", name: "Dot", vendor: "OpenAI", subtitle: "OpenAI · 定时巡检助手", assetName: "external-dot", isCircular: true),
     ]
 }
 
@@ -84,7 +85,11 @@ struct ExternalBotSheet: View {
                 if next.status == "expired" { return }
                 if next.status == "paired" {
                     if linkedDeadline == nil { _ = await workspace.refresh() }
-                    guard selectedPlatform == "grok", next.linkedDeviceId == nil else { return }
+                    let waitingGrokDevice = selectedPlatform == "grok" && next.linkedDeviceId == nil
+                    let signalLive = next.signalLastSeenAt.map { Date().timeIntervalSince1970 * 1000 - $0 < 120_000 } ?? false
+                    let waitingMuseSignal = selectedPlatform == "muse" && !signalLive && next.checkinEveryMinutes == nil
+                    let waitingDotCheckin = selectedPlatform == "dot" && next.checkinEveryMinutes == nil
+                    guard waitingGrokDevice || waitingMuseSignal || waitingDotCheckin else { return }
                     if linkedDeadline == nil { linkedDeadline = Date().addingTimeInterval(60) }
                 }
             }
@@ -93,7 +98,7 @@ struct ExternalBotSheet: View {
 
     private var header: some View {
         HStack {
-            if selectedPlatform != nil && initialPlatform == nil {
+            if selectedPlatform != nil && rebindBotID == nil {
                 Button {
                     selectedPlatform = nil
                     pairing = nil
@@ -129,33 +134,33 @@ struct ExternalBotSheet: View {
     }
 
     private var pickerBody: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
             ForEach(ExternalBotOption.all) { item in
                 Button {
                     selectedPlatform = item.id
                 } label: {
-                    VStack(spacing: 12) {
-                        avatarView(item, size: 74)
+                    VStack(spacing: 10) {
+                        avatarView(item, size: 60)
                         VStack(spacing: 4) {
                             Text(item.name)
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Theme.foreground)
                             Text(item.subtitle)
-                                .font(.system(size: 12))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(Theme.muted)
                                 .multilineTextAlignment(.center)
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
-                    .padding(.horizontal, 12)
-                    .background(Theme.foreground.opacity(0.05), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.foreground.opacity(0.09), lineWidth: 1))
+                    .padding(.vertical, 20)
+                    .padding(.horizontal, 8)
+                    .background(Theme.foreground.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.foreground.opacity(0.09), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(20)
+        .padding(16)
     }
 
     private func setupBody(_ option: ExternalBotOption) -> some View {
@@ -214,9 +219,29 @@ struct ExternalBotSheet: View {
 
             HStack {
                 if isPaired, let botID = status?.botId {
+                    let signalLive = status?.signalLastSeenAt.map { Date().timeIntervalSince1970 * 1000 - $0 < 120_000 } ?? false
+                    let pairedText: String = if status?.linkedDeviceId != nil {
+                        "已连接 · 已关联云电脑"
+                    } else if option.id == "muse" {
+                        if signalLive {
+                            "已连接 · 实时监听中"
+                        } else if let mins = status?.checkinEveryMinutes {
+                            "已连接 · 每 \(mins) 分钟巡检"
+                        } else {
+                            "已配对 · 等待监听就绪…"
+                        }
+                    } else if option.id == "grok" {
+                        "已配对 · 等待关联云电脑…"
+                    } else if let mins = status?.checkinEveryMinutes {
+                        "已连接 · 每 \(mins) 分钟巡检"
+                    } else if option.id == "dot" {
+                        "已配对 · 等待巡检就绪…"
+                    } else {
+                        "已连接"
+                    }
                     HStack(spacing: 8) {
                         Circle().fill(Color.green).frame(width: 8, height: 8)
-                        Text(status?.linkedDeviceId != nil ? "已连接 · 已关联云电脑" : "已连接")
+                        Text(pairedText)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(Theme.foreground)
                     }
@@ -310,14 +335,18 @@ struct ExternalBotSheet: View {
     }
 }
 
-/// Quick wake/sleep sheet shown when tapping a linked external bot's avatar.
-struct ExternalBotDeviceSheet: View {
+/// Lightweight native menu shown when tapping an external bot's avatar.
+/// Shows wake/sleep controls when linked to a cloud computer (Grok Bot), or live
+/// signal/checkin status and one-tap rebind for signal-hook bots (Muse).
+struct ExternalBotDeviceMenu<MenuLabel: View>: View {
     let workspace: WorkspaceStore
     let botID: String
+    var onOpenDevices: (() -> Void)? = nil
     var onEditAvatar: (() -> Void)? = nil
-    var onDismiss: () -> Void
+    @ViewBuilder var label: () -> MenuLabel
     @State private var busy = false
     @State private var errorText: String?
+    @State private var showRebind = false
 
     private var bot: Bot? { workspace.bot(botID) }
     private var deviceID: String? { bot?.externalLinkedDeviceID }
@@ -326,104 +355,88 @@ struct ExternalBotDeviceSheet: View {
     private var wakeFailed: Bool { bot?.externalWakeStatus == "failed" }
     private var connected: Bool { workspace.connection == .connected }
 
-    private var statusText: String {
+    private var deviceStatusText: String {
         if busy { return online ? "正在休眠…" : "唤醒中…" }
         if online { return "在线" }
         if wakeFailed { return "唤醒失效" }
-        return "休眠中"
+        return "休眠"
     }
 
-    private var statusColor: Color {
-        if busy { return Theme.brand }
-        if online { return Theme.success }
-        if wakeFailed { return Theme.danger }
-        return Theme.muted
+    private var signalStatusText: String {
+        if bot?.isExternalSignalLive == true { return "实时监听" }
+        if let mins = bot?.externalCheckinEveryMinutes { return "每 \(mins) 分钟巡检" }
+        return "未在监听"
+    }
+
+    private var headerTitle: String {
+        if deviceID != nil {
+            return "\(deviceName) · \(deviceStatusText)"
+        }
+        return "\(bot?.name ?? "外部 Bot") · \(signalStatusText)"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                if let bot {
-                    AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 42, showsBadge: false)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(deviceName)
-                        .font(Theme.font(15, weight: .semibold))
-                        .foregroundStyle(Theme.foreground)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Circle().fill(statusColor).frame(width: 7, height: 7)
-                        Text(statusText)
-                            .font(Theme.font(12.5))
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-
-            if let message = errorText ?? bot?.externalWakeNotice {
-                Text(message)
-                    .font(Theme.font(12.5))
-                    .foregroundStyle(Theme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack(spacing: 8) {
-                if let onEditAvatar {
-                    Button("更换头像") {
-                        onEditAvatar()
-                    }
-                    .buttonStyle(.plain)
-                    .font(Theme.font(13, weight: .medium))
-                    .foregroundStyle(Theme.foreground)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .disabled(busy)
-                }
-                Spacer(minLength: 0)
+        Menu {
+            Section(headerTitle) {
                 if let deviceID {
                     if online {
-                        Button("休眠设备") {
+                        Button {
                             Task { await performSleep(deviceID) }
+                        } label: {
+                            Label(busy ? "正在休眠…" : "休眠设备", systemImage: "moon")
                         }
-                        .buttonStyle(.plain)
-                        .font(Theme.font(13, weight: .medium))
-                        .foregroundStyle(Theme.foreground)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .disabled(busy || !connected)
                     } else {
                         Button {
                             Task { await performWake(deviceID) }
                         } label: {
-                            HStack(spacing: 6) {
-                                if busy {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "power").font(.system(size: 12, weight: .semibold))
-                                }
-                                Text(busy ? "唤醒中…" : "唤醒设备")
-                            }
-                            .font(Theme.font(13, weight: .semibold))
-                            .foregroundStyle(Theme.primaryForeground)
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Label(busy ? "唤醒中…" : (wakeFailed ? "重新唤醒" : "唤醒设备"), systemImage: "power")
                         }
-                        .buttonStyle(.plain)
                         .disabled(busy || !connected)
                     }
+                    if let onOpenDevices {
+                        Button {
+                            onOpenDevices()
+                        } label: {
+                            Label("查看设备", systemImage: "desktopcomputer")
+                        }
+                    }
+                } else if bot?.externalPlatform != nil {
+                    Button {
+                        showRebind = true
+                    } label: {
+                        Label("重新配对", systemImage: "arrow.clockwise")
+                    }
                 }
-                Button("关闭") { onDismiss() }
-                    .buttonStyle(.plain)
-                    .font(Theme.font(13, weight: .medium))
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 10).padding(.vertical, 8)
             }
+            if let onEditAvatar {
+                Divider()
+                Button {
+                    onEditAvatar()
+                } label: {
+                    Label("更换头像", systemImage: "photo")
+                }
+                .disabled(busy)
+            }
+            if let message = errorText ?? bot?.externalWakeNotice {
+                Divider()
+                Text(message)
+            }
+        } label: {
+            label()
         }
-        .padding(18)
+        .menuStyle(.borderlessButton)
         #if os(macOS)
-        .frame(width: 280)
+        .menuIndicator(.hidden)
         #endif
+        .fixedSize()
+        .accessibilityLabel(deviceID != nil ? "\(bot?.name ?? "Grok Bot") 设备操作" : "\(bot?.name ?? "Muse") 连接状态")
+        .onChange(of: online) { _, isOnline in
+            if isOnline { errorText = nil }
+        }
+        .sheet(isPresented: $showRebind) {
+            ExternalBotSheet(workspace: workspace, initialPlatform: bot?.externalPlatform, rebindBotID: botID) { _ in }
+        }
     }
 
     private func performWake(_ deviceID: String) async {

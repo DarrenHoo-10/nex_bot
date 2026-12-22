@@ -941,7 +941,7 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public func failureBadgeText(codex: Bool) -> String {
         let fallback = (codex && errorCode == "read_only")
             ? "Codex 未就绪"
-            : (errorCode.flatMap { CliErrorText.byCode[$0] } ?? "发送失败")
+            : (errorCode.flatMap { $0 == "unknown" ? nil : CliErrorText.byCode[$0] } ?? "发送失败")
         let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !detail.isEmpty else { return fallback }
         return FailureText.message(detail, fallback: fallback)
@@ -954,7 +954,8 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
             body = body.replacingOccurrences(of: #"https?://[^/\s()\"'<>]+(/api/cli-agents/images/[0-9a-fA-F-]{36})\?ticket=[0-9]+\.[0-9a-f]{64}"#,
                                              with: "$1", options: .regularExpression)
         }
-        return body.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        // For comparison only: a terminal can wrap the message or drop a line break.
+        return body.split(whereSeparator: \.isWhitespace).joined()
     }
 }
 public struct CliSessionQueue: Decodable, Equatable, Sendable {

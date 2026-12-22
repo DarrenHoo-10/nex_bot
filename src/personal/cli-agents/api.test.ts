@@ -311,9 +311,10 @@ describe("request timeouts", () => {
     expect(cliRequestTimeoutMs("/regenerate")).toBe(90_000);
     expect(cliRequestTimeoutMs("/steer-waiting")).toBe(90_000);
     expect(cliRequestTimeoutMs("/queue/steer")).toBe(90_000);
-    expect(cliRequestTimeoutMs("/start")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/dirs")).toBe(90_000);
+    expect(cliRequestTimeoutMs("/start")).toBe(90_000);
     expect(cliRequestTimeoutMs("/translate")).toBe(60_000);
-    expect(cliRequestTimeoutMs("/continue")).toBe(60_000);
+    expect(cliRequestTimeoutMs("/continue")).toBe(90_000);
     expect(cliRequestTimeoutMs("/interrupt")).toBe(25_000);
     expect(cliRequestTimeoutMs("/attach?key=a&name=b")).toBe(120_000);
     expect(cliRequestTimeoutMs("/images?key=a&name=b")).toBe(120_000);
@@ -335,7 +336,7 @@ describe("request timeouts", () => {
       const error = await settled;
       expect(error).toBeInstanceOf(CliApiError);
       expect(error).toMatchObject({ status: 408, code: "unknown", retry: { key, text: "hi", options: { clientMessageId: "c1", requestId: "r1", delivery: "queue" } } });
-      expect(cliErrorText(error)).toBe("发送结果待确认");
+      expect(cliErrorText(error)).toBe("发送失败，请重试");
     } finally {
       vi.useRealTimers();
     }

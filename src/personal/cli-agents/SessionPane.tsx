@@ -28,7 +28,7 @@ import { SessionInfoCard } from "./SessionInfoCard";
 import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type GuideMessage, type PendingSend } from "./transcript";
 import { TranscriptView } from "./TranscriptView";
 import { QueueTray } from "./QueuedMessage";
-import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
+import { isOutgoingQueueEntry, isVisibleQueueEntry, useCliQueue } from "./use-queue";
 import { usePhoneWidth } from "./use-phone-width";
 import { TeamPanel, type TeamPanelProps } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
@@ -564,7 +564,12 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   useEffect(() => {
     if (visibleEchoes.length < echoes.length) setEchoes(list => list.filter(entry => !belongsToOutbox(entry)));
   }, [belongsToOutbox, visibleEchoes.length, echoes.length]);
-  const dropPending = (id: string) => setEchoes((list) => list.filter((entry) => entry.id !== id));
+  // Messages this page sent directly keep their own bubble, even after the record has replaced it.
+  const directSends = useRef(new Set<string>());
+  const dropPending = (id: string) => {
+    directSends.current.delete(id);
+    setEchoes((list) => list.filter((entry) => entry.id !== id));
+  };
   const showUploadPreview = useCallback((preview: AttachmentPreview | null) => {
     if (!preview) {
       uploadId.current = undefined;
@@ -577,10 +582,30 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     setScrollPinNonce(n => n + 1);
   }, []);
   const projectedRunning = shown.state === "idle" && tailTurnRunning;
-  const progress = startFailure ? "" : shown.online && (shown.state === "running" || projectedRunning) ? "执行中" : !uploadPreview && awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
-  const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
+  // Core starts queued and retried messages on its own. Until it reports a result, that is output as well.
+  const outgoing = queue?.entries.find(entry => isOutgoingQueueEntry(entry) && entry.delivery !== "steer");
+  const outgoingId = outgoing?.id;
+  const outgoingWait = useRef<{ id: string; known: ReadonlySet<string>; command: boolean } | null>(null);
+  useEffect(() => {
+    const held = outgoingWait.current;
+    if (held && held.id !== outgoingId) {
+      outgoingWait.current = null;
+      const status = queue?.entries.find(entry => entry.id === held.id)?.status;
+      // A slash command may never answer, and only a managed session reports that its turn began.
+      if ((!status || status === "sent" || status === "confirmed") && !held.command && (managedTerminal || managedProtocol)) {
+        setAwaiting(current => current ?? { known: held.known, resuming: false });
+      }
+    }
+    if (outgoing && !outgoingWait.current) {
+      outgoingWait.current = { id: outgoing.id, known: new Set(itemsRef.current.map(item => item.id)), command: outgoing.text.trimStart().startsWith("/") };
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [outgoingId]);
+  // Resuming, applying settings and waiting for the first word are all output to the person who sent it.
+  const handingOver = !!outgoingId && shown.online && shown.state !== "waiting";
+  const outputting = !startFailure && (handingOver || (shown.online && (shown.state === "running" || projectedRunning)) || (!uploadPreview && awaitingActive));
   const waitingSince = awaitingActive ? awaiting?.known : undefined;
-  const working = useMemo(() => progressLabel ? { label: progressLabel, waitingSince } : undefined, [progressLabel, waitingSince]);
+  const working = useMemo(() => outputting ? { label: "输出中", waitingSince, handingOver } : undefined, [outputting, waitingSince, handingOver]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
@@ -598,7 +623,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const echoId = retry?.options.clientMessageId ?? localId ?? crypto.randomUUID();
     if (localId) showUploadPreview(null);
     const canQueue = !review && composerMode(shown).kind === "send" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox"));
-    const hasPendingQueue = Boolean(effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
+    const hasPendingQueue = Boolean(handingOver || effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
     const shouldQueue = delivery === "queue" || (!delivery && canQueue && Boolean(shown.state === "running" || shown.state === "waiting" || projectedRunning || awaitingActive || compactBlocksMessages || hasPendingQueue));
     if (shouldQueue) {
       // The stream and HTTP receipt may arrive in either order; place directly in the tray without flashing in the transcript.
@@ -614,6 +639,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     if (!localId) setScrollPinNonce(n => n + 1);
     noteTurnSend();
     // the message and the dots show before any request leaves
+    directSends.current.add(echoId);
     setEchoes((list) => [...list, { id: echoId, text, pasteRanges, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
     try { return await deliver(text, known, delivery, echoId, retry, pasteRanges); }
@@ -755,7 +781,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   async function regenerate(messageId: string, text: string, requestId: string) {
     setStreamSuggestion(null);
     if (effectiveQueue?.entries.some(entry => entry.revisesMessageId === messageId &&
-      ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("发送结果待确认");
+      ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("请等本轮结束后再试");
     const known = new Set(itemsRef.current.map(item => item.id));
     const result = await sendMessage(session.key, text, {
       delivery: "send", clientMessageId: requestId, requestId, revisesMessageId: messageId,
@@ -763,7 +789,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     if ((result.status !== "sent" && result.status !== "confirmed") || result.held || (result.delivery === "unconfirmed" && !result.nativeQueued)) {
       void refreshQueue();
       if (result.status === "withdrawn") throw new CliApiError("本轮已结束", "turn_changed");
-      throw new CliApiError(deliveryNote(result) || "发送结果待确认");
+      throw new CliApiError(deliveryNote(result) || "发送失败");
     }
     noteTurnSend();
     setScrollPinNonce(n => n + 1);
@@ -810,6 +836,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     ...row, seq: index + 1, status: "pending", version: 1, createdAt: 0, updatedAt: 0,
   })), [details?.queue]);
   const allQueueEntries = review ? fixtureEntries : chatEntries;
+  const transcriptEntries = useMemo(() => allQueueEntries?.filter(entry =>
+    entry.status !== "claimed" || !directSends.current.has(entry.clientMessageId ?? entry.id)), [allQueueEntries]);
   const trayEntries = useMemo(
     () => (allQueueEntries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guidedSet.has(entry.id)),
     [allQueueEntries, guidedSet],
@@ -929,7 +957,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     <>
       <div className="cli-pane-main">
         <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-          <TranscriptView hidden={inTerminal} paneVisible={paneVisible} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries} teamRuns={!compact ? teamRuns : undefined}
+          <TranscriptView hidden={inTerminal} paneVisible={paneVisible} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={transcriptEntries} teamRuns={!compact ? teamRuns : undefined}
             pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={handleSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? handleRegenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
             onStop={session.state === "running" ? handleStop : undefined} onScrollPillChange={setScrollPillVisible} />
         </div>
@@ -994,7 +1022,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
       </div>
       {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
         <span title={compactEntry.errorMessage ? userErrorText(compactEntry.errorMessage, "压缩失败") : undefined}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
-          : compactEntry.status === "failed" ? userErrorText(compactEntry.errorMessage, "压缩失败") : "压缩结果待确认"}</span>
+          : compactEntry.status === "failed" ? userErrorText(compactEntry.errorMessage, "压缩失败") : "压缩失败"}</span>
         {compactEntry.status === "failed" && <button type="button" disabled={compactBusy || !canCompact} onClick={() => void changeCompact("retry")}>重试</button>}
         {!compactClaimed && <button type="button" disabled={compactBusy} onClick={() => void changeCompact("withdraw")}>
           {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}

@@ -17,11 +17,11 @@ export function cliRequestTimeoutMs(path) {
     case "/regenerate":
     case "/steer-waiting":
     case "/queue/steer":
-    case "/sessions/materialize-handoff": return 90_000;
-    case "/dirs": // includes waking a sleeping computer and waiting for its initial sync
+    case "/sessions/materialize-handoff":
+    case "/dirs": // includes waking a sleeping computer (up to 60s) and waiting for its initial sync
     case "/start":
-    case "/translate":
-    case "/continue": return 60_000;
+    case "/continue": return 90_000;
+    case "/translate": return 60_000;
     case "/accounts/probe":
     case "/models":
     case "/file":

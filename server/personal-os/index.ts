@@ -88,6 +88,7 @@ import { CLI_ATTACH_MAX_BYTES, parseCliKey } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
+import { documentShares, opensDocument, setDocumentShare, shareLabel } from "./memory-shares.ts";
 import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, isApprovalRememberDisabled, revokeApprovalRule } from "./approval-rules.ts";
 import { notificationText } from "./notification-preview.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
@@ -395,7 +396,10 @@ export async function createPersonalApp(options: AppOptions) {
   const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
   externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
-  lifecycle.onExternalDeleted = deviceId => externalBots.forgetDevice(deviceId);
+  lifecycle.onExternalDeleted = (botId, deviceId) => {
+    externalBots.notifySignal(botId);
+    if (deviceId) externalBots.forgetDevice(deviceId);
+  };
   gateway.wakeInfo = deviceId => externalBots.deviceWakeInfo(deviceId);
   gateway.onWakeDevice = (deviceId, waitOnlineMs) => externalBots.wakeDevice(deviceId, { waitOnlineMs });
   cliHub.wakeableDevicesProvider = () => externalBots.wakeableDevices();
@@ -731,8 +735,8 @@ export async function createPersonalApp(options: AppOptions) {
         return {
           ...approval,
           review_reason: store.approvalHint("NexBot", String(approval.id)),
-          remember_disabled: snapshot.rememberDisabled === true || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
-          remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
+          remember_disabled: snapshot.rememberDisabled === true || opensDocument(parsedArgs) || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
+          remember_label: shareLabel(store, parsedArgs) ?? approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };
       }),
@@ -1077,6 +1081,24 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, externalBots.pair(data, options.publicOrigin ?? requestOrigin));
         return;
       }
+      if (url.pathname === "/api/ext/v1/signal" && request.method === "GET") {
+        const rawKey = request.headers["x-nexbot-signal-key"];
+        const signalKey = typeof rawKey === "string" ? rawKey.trim() : "";
+        if (!signalKey || !externalBots.ownsSignalKey(signalKey)) throw new IdentityError(401, "无效的信号密钥");
+        const waitParam = Number(url.searchParams.get("wait") ?? 0);
+        const waitSec = Number.isFinite(waitParam) ? waitParam : 0;
+        const after = url.searchParams.get("after") ?? "";
+        const ac = new AbortController();
+        const abort = () => ac.abort();
+        request.once("close", abort);
+        try {
+          const result = await externalBots.pollSignal(signalKey, { waitSec, after, signal: ac.signal });
+          if (!response.writableEnded) json(response, 200, result);
+        } finally {
+          request.off("close", abort);
+        }
+        return;
+      }
       const extToken = /^Bearer (nbext_[A-Za-z0-9_-]+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
       if (!extToken || !externalBots.ownsToken(extToken)) throw new IdentityError(401, "无效的外部 Bot 令牌");
       const input = mutating && url.pathname !== "/api/ext/v1/wake/signing-secret" ? await body(request) : {};
@@ -1380,6 +1402,14 @@ export async function createPersonalApp(options: AppOptions) {
           const view = reminders.update(data);
           changed();
           json(response, 200, view);
+          return;
+        }
+        if (path === "shares") {
+          if (request.method === "GET") { json(response, 200, documentShares(store, url.searchParams.get("documentId"))); return; }
+          if (request.method !== "POST") throw new IdentityError(405, "请求方法无效");
+          const shares = setDocumentShare(store, data, "app");
+          changed();
+          json(response, 200, shares);
           return;
         }
         const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
@@ -2122,7 +2152,7 @@ export async function createPersonalApp(options: AppOptions) {
         const deviceId = optionalText(data.deviceId, 100);
         const botId = optionalText(data.botId, 100);
         if (deviceId) {
-          const waitOnlineMs = typeof data.waitOnlineMs === "number" && Number.isFinite(data.waitOnlineMs) ? Math.min(30_000, Math.max(0, data.waitOnlineMs)) : 0;
+          const waitOnlineMs = typeof data.waitOnlineMs === "number" && Number.isFinite(data.waitOnlineMs) ? Math.min(60_000, Math.max(0, data.waitOnlineMs)) : 0;
           json(response, 200, await externalBots.wakeDevice(deviceId, { waitOnlineMs, force: true }));
           return;
         }

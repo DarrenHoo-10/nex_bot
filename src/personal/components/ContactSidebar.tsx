@@ -23,7 +23,7 @@ interface Props {
   /** Dot indicator on the collapsed expand button when hidden items need attention. */
   railBadge?: boolean; railBadgeTone?: "bot" | "agent";
   onSearch(value: string | null): void; onSelect(id: string): void; onPage(page: string): void;
-  onExternalDevice?(botId: string): void;
+  onExternalDevice?(botId: string, anchor: HTMLElement): void;
   onSearchResult(match: ConversationMatch): void;
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateMenu?(): void;
   onCreate(): void; onClose(): void; onToggle(): void;
@@ -196,7 +196,7 @@ export function ContactSidebar(props: Props) {
           const phrase = job ? `后台任务：${job.title}` : taskPhrase(task);
           return <div className="assistant-contact-row" key={str(bot.id)}><button className={`contact-item ${selectedId === bot.id && page === "agent" ? "is-selected" : ""}`} key={str(bot.id)} data-agent={bot.id} data-unread={Number(bot.unread_count) > 0 || undefined} data-working={!!task || undefined} title={railCollapsed ? str(bot.name) : undefined} aria-label={railCollapsed ? str(bot.name) : undefined} aria-current={selectedId === bot.id && page === "agent" ? "page" : undefined} onClick={() => props.onSelect(str(bot.id))}>
             <Avatar bot={bot} allBots={state.bots} size={railCollapsed ? 36 : 40} animate={!!task} state={companionState(task, state.approvals.some((a) => a.bot_id === bot.id && Number(a.external_group) !== 1), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong><time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={task ? "is-working" : ""}>{task ? <RollText text={phrase}/> : messagePreview(messagePreviewText(str(bot.last_message), str(bot.last_message_kind))) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
-          </button>{!railCollapsed && bot.external_linked_device_id && props.onExternalDevice ? <button type="button" className="contact-avatar-action" aria-label={`${str(bot.name)} 设备操作`} title="唤醒或管理云电脑" onClick={() => props.onExternalDevice?.(str(bot.id))}/> : null}{!railCollapsed && bot.memory_epoch!=null && <AssistantActions botId={str(bot.id)} name={str(bot.name)} start={props.onAction}/>}</div>;
+          </button>{!railCollapsed && (bot.external_linked_device_id || bot.external_platform) && props.onExternalDevice ? <button type="button" className="contact-avatar-action" aria-label={`${str(bot.name)} ${bot.external_linked_device_id ? "设备操作" : "连接状态"}`} aria-haspopup="menu" title={bot.external_linked_device_id ? "唤醒或管理云电脑" : "查看连接状态"} onClick={(e) => props.onExternalDevice?.(str(bot.id), e.currentTarget)}/> : null}{!railCollapsed && bot.memory_epoch!=null && <AssistantActions botId={str(bot.id)} name={str(bot.name)} start={props.onAction}/>}</div>;
         })}</section> : null)}
         {!contacts.length && !railCollapsed && <div className="sidebar-empty">你的 Agent 会出现在这里{<button className="text-button" onClick={props.onCreate}>创建第一个 Agent</button>}</div>}</> }
       </div>

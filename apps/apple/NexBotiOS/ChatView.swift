@@ -24,7 +24,6 @@ struct ChatView: View {
     @State private var keyboardDismissGuard = IOSKeyboardDismissBridge()
     @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var showMemory = false
-    @State private var showExternalDeviceSheet = false
     @State private var switchingAssistant = false
     @State private var follow = TranscriptFollow()
     @State private var knownMemories: [String: String]?
@@ -185,12 +184,6 @@ struct ChatView: View {
         chatShell(conv)
             .errorAlert($errorText)
             .sheet(isPresented: $showMemory) { MemoryEditorSheet(workspace: workspace, botID: botID) }
-            .sheet(isPresented: $showExternalDeviceSheet) {
-                ExternalBotDeviceSheet(workspace: workspace, botID: botID) { showExternalDeviceSheet = false }
-                    .presentationDetents([.height(220)])
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(IOSToneRadius.xl)
-            }
             .sheet(item: $editingMemory) { memory in MemoryEditorSheet(workspace: workspace, botID: botID, existing: memory) }
             .sheet(item: $memoryDetail, onDismiss: {
                 if let pending = pendingEditMemory {
@@ -909,7 +902,7 @@ struct ChatView: View {
                            onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) },
                            onOpenSecretVault: { nav.openSecretsVault($0) },
                            onInlineInputFocusChange: { inlineCardInputFocused = $0 },
-                           onAvatarTap: bot?.externalLinkedDeviceID != nil ? { showExternalDeviceSheet = true } : nil)
+                           onOpenDevices: { nav.openDevices() })
                 let decoratedRow = row
                     .overlay {
                         if message.id == focusedID {

@@ -1254,7 +1254,7 @@ describe("session pane", () => {
     expect(button("继续队列")).toBeNull();
     await click(button("重试", container.querySelector(".na-compact-status")!));
     expect(fixture.compactSession).toHaveBeenCalledWith(session().key, { retryEntryId: failed.id, expectedVersion: 3 });
-    expect(text()).toContain("压缩结果待确认");
+    expect(text()).toContain("压缩失败");
     fixture.fetchQueue.mockResolvedValue(snapshotQueue({ entries: [] }));
     await click(button("关闭", container.querySelector(".na-compact-status")!));
     expect(fixture.withdrawQueued).toHaveBeenCalledWith(failed.id, 4);
@@ -1475,8 +1475,8 @@ describe("session pane", () => {
     await mount({ devices: [device()], sessions: [session()] }, snapshot.sessionKey);
     const composerDraft = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
     await typeText(composerDraft, "下一条草稿");
-    expect(queueRows()).toHaveLength(2);
-    expect(queueRows().find(row => row.textContent?.includes(claimed.text))?.textContent).toContain("投递中");
+    expect(queueRows()).toHaveLength(1);
+    expect(deliveredQueueRows().map(row => row.textContent)).toEqual([claimed.text]);
     await click(button("更多操作", queueTray()!));
     await click(button("编辑消息", document.body));
     const editor = queueTray()!.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑排队消息"]')!;
@@ -1489,8 +1489,8 @@ describe("session pane", () => {
     snapshot = { ...snapshot, entries: [claimed] };
     await click(button("撤销排队", queueTray()!));
     expect(fixture.withdrawQueued).toHaveBeenCalledWith(original.id, 5);
-    expect(queueRows()).toHaveLength(1);
-    expect(queueRows()[0].textContent).toContain(claimed.text);
+    expect(queueRows()).toHaveLength(0);
+    expect(deliveredQueueRows()).toHaveLength(1);
     expect(composerDraft.value).toBe("下一条草稿");
     expect(fixture.sendMessage).not.toHaveBeenCalled();
     await typeText(composerDraft, "");
@@ -2017,7 +2017,7 @@ describe("session pane", () => {
     await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
     await flush();
     expect(container.querySelector("[data-testid=cli-working] .na-working-dots")).not.toBeNull();
-    expect(container.querySelector("[data-testid=cli-composer-note]")?.textContent).toBe("已发送，未确认");
+    expect(container.querySelector("[data-testid=cli-composer-note]")).toBeNull();
   });
 
   it.each(["idle", "running"] as const)("shows local images during a slow upload and keeps one copy through dispatch (%s)", async state => {
@@ -2116,6 +2116,33 @@ describe("session pane", () => {
     expect(button("更多操作", item)).not.toBeNull();
     await click(button("引导", item));
     expect(fixture.steerQueued).toHaveBeenCalledWith("q1", 1, { questionId: undefined });
+  });
+
+  it.each(["queue", "send"] as const)("shows a message as output from the moment Core takes it, and back in the tray only if it failed (%s)", async (delivery) => {
+    const reply = assistantItem("a1", 5, "上一轮的回复");
+    const entry = queueEntry({ delivery, createdAt: 2, updatedAt: 2 });
+    const snapshot = snapshotQueue({ entries: [entry] });
+    const output = () => container.querySelector('[data-testid=cli-working] [aria-label="输出中"]');
+    const push = (over: Partial<CliQueueEntry>) => act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [{ ...entry, ...over }] } }));
+    fixture.fetchItems.mockResolvedValue({ items: [reply], more: false });
+    fixture.fetchQueue.mockResolvedValue(snapshot);
+    await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, snapshot.sessionKey);
+    await act(async () => socket.open());
+    expect(queueRows()).toHaveLength(1);
+    expect(output()).toBeNull();
+    await push({ status: "claimed", version: 2 });
+    expect(queueRows()).toHaveLength(0);
+    expect(deliveredQueueRows()).toHaveLength(1);
+    expect(transcript().textContent).toMatch(/上一轮的回复[\s\S]*稍后/);
+    expect(output()).not.toBeNull();
+    await push({ status: "failed", version: 3, errorCode: "unknown" });
+    expect(deliveredQueueRows()).toHaveLength(0);
+    expect(output()).toBeNull();
+    expect(queueRows()[0].querySelector("output")?.textContent).toBe("发送失败");
+    await push({ status: "claimed", version: 5 });
+    await push({ status: "sent", version: 6 });
+    expect(deliveredQueueRows()).toHaveLength(1);
+    expect(output()).not.toBeNull();
   });
 
   it("keeps a delivered queue bubble between replies until the corresponding user record takes its place", async () => {
@@ -2702,6 +2729,28 @@ describe("new session", () => {
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
   });
 
+  it.each([
+    { level: "xhigh", label: "很高", manual: false, sent: "xhigh" },
+    { level: "medium", label: "中", manual: false, sent: "medium" },
+    { level: "xhigh", label: "很高", manual: true, sent: "high" },
+  ])("displays Claude's device effort $level and starts with $sent (manual: $manual)", async ({ level, label, manual, sent }) => {
+    const deviceId = `effort-${level}-${sent}`;
+    fixture.fetchModels.mockResolvedValue({
+      current: "claude-opus-5-6", currentEffort: level, models: [{ id: "opus", label: "Opus" }],
+    });
+    fixture.startSession.mockResolvedValue({ key: `${deviceId}:claude:started` });
+    await mount({ devices: [{ ...capable(), id: deviceId }], sessions: [session({ deviceId, cwd: ALPHA })] });
+    const page = await openNew();
+    const effort = () => page.querySelector(".na-effort")?.textContent;
+    expect(effort()).toBe(label);
+    if (manual) {
+      await pickEffort("高");
+      expect(effort()).toBe("高");
+    }
+    await click(page.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenCalledWith(deviceId, "claude", ALPHA, { effort: sent });
+  });
+
   it("maps a retired Claude reviewer preference to ask instead of granting full access", async () => {
     localStorage.setItem("nexagent.new-session.permissions", JSON.stringify({ claude: "auto" }));
     const computer = device({ cliAgents: { ...device().cliAgents!, engines: ["claude"], features: ["dirs", "permissions", "permissionModes"] } });
@@ -2910,10 +2959,10 @@ describe("new session", () => {
     await act(async () => { page.querySelector("textarea")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
     expect(container.querySelector("[data-testid=cli-new-session]")).toBeNull();
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
-    // the session's own pane, its message box ready for a draft, with how far the start got
+    // the session's own pane, its message box ready for a draft, already running to the person who started it
     const pane = container.querySelector("section.cli-pane")!;
     expect(pane.querySelector("[data-testid=cli-user-echo] .cli-bubble")?.textContent).toBe("修一下登录页");
-    expect(pane.querySelector(".cli-pane-head .cli-chip")?.textContent).toBe("正在启动");
+    expect(pane.querySelector(".cli-pane-head .cli-chip")?.textContent).toBe("运行中");
     expect(pane.querySelector("textarea")).toBeTruthy();
 
     await act(async () => { started({ key: "dev1:claude:new1" }); });
@@ -2922,7 +2971,7 @@ describe("new session", () => {
     socket.open();
     await act(async () => { socket.push({ type: "list.delta", upserts: [session({ nativeId: "new1", cwd: ALPHA, state: "running" })], removes: [] }); });
     await flush();
-    expect(container.querySelector(".cli-pane-head .cli-chip")?.textContent).not.toBe("正在启动");
+    expect(container.querySelector(".cli-pane-head .cli-chip")?.textContent).toBe("运行中");
     expect(container.querySelector("[data-testid=cli-user-echo] .cli-bubble")?.textContent).toBe("修一下登录页");
     expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:claude:new1");
   });

@@ -474,6 +474,25 @@ function mergeCompactNotice(previous: Block | undefined, next: { level: string; 
   return true;
 }
 
+const ERROR_REPEAT_SUFFIX = /^(.*)（×(\d+)）$/;
+
+function splitErrorRepeat(text: string): { base: string; count: number } {
+  const match = ERROR_REPEAT_SUFFIX.exec(text);
+  if (!match) return { base: text, count: 1 };
+  const count = Number(match[2]);
+  return Number.isInteger(count) && count >= 2 ? { base: match[1], count } : { base: text, count: 1 };
+}
+
+function mergeErrorNotice(previous: Block | undefined, text: string, failure: boolean): boolean {
+  if (previous?.kind !== "notice" || previous.level !== "error") return false;
+  const prev = splitErrorRepeat(previous.text);
+  const next = splitErrorRepeat(text);
+  if (prev.base !== next.base) return false;
+  previous.text = `${prev.base}（×${prev.count + next.count}）`;
+  if (failure) previous.failure = true;
+  return true;
+}
+
 /** One block per user or assistant message, one per notice, and one block for
  * each run of adjacent tool calls and thinking. Turn markers only matter when
  * the turn was interrupted. */
@@ -501,9 +520,11 @@ export function groupItems(items: readonly CliItem[]): Block[] {
         if (!item.text) break;
         if (mergeCompactNotice(blocks.at(-1), item)) break;
         const reason = item.level === "error" ? modelFailureReason(item.text) : null;
+        const text = reason ? "模型调用失败：" + reason : item.text;
+        if (item.level === "error" && mergeErrorNotice(blocks.at(-1), text, Boolean(reason))) break;
         blocks.push(reason
-          ? { kind: "notice", id: item.id, level: "error", text: "模型调用失败：" + reason, failure: true }
-          : { kind: "notice", id: item.id, level: item.level, text: item.text });
+          ? { kind: "notice", id: item.id, level: "error", text, failure: true }
+          : { kind: "notice", id: item.id, level: item.level, text });
         break;
       }
       case "turn":
@@ -542,12 +563,45 @@ export function conversationTurns(items: readonly CliItem[], active: boolean): C
     let info = rows.find(item => item.turnInfo)?.turnInfo;
     let legacyDetails: CliItem[] | undefined;
     let visible = rows;
-    if (!info) {
+    if (info) {
+      let recoveredInSegment = info.state === "ended" && info.hasDetails;
+      const droppedErrors = new Set<number>();
+      for (let index = rows.length - 1; index >= 0; index--) {
+        const item = rows[index];
+        if (item.kind === "user" && !isCliCommandRecord(item.text) && !isInterruptRecord(item.text)) {
+          recoveredInSegment = false;
+        } else if (item.kind === "assistant" && item.text.trim().length > 0) {
+          recoveredInSegment = true;
+        } else if (item.kind === "notice" && item.level === "error" && recoveredInSegment) {
+          droppedErrors.add(index);
+        }
+      }
+      if (droppedErrors.size) visible = rows.filter((_, index) => !droppedErrors.has(index));
+    } else {
       const last = rows.at(-1);
       const aborted = end?.phase === "aborted" || (last?.kind === "user" && isInterruptRecord(last.text));
       const state = aborted ? "aborted" : last?.kind === "notice" && last.level === "error" ? "failed" : live ? "running" : "ended";
       const explicit = rows.some(item => item.kind === "assistant" && item.replyPhase === "final");
       const tail = [...rows].reverse().find(item => item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && item.replyPhase !== "artifact"));
+      const visibleErrorIndices = new Set<number>();
+      {
+        let recoveredInSegment = false;
+        let keptUnrecovered = false;
+        for (let index = rows.length - 1; index >= 0; index--) {
+          const item = rows[index];
+          if (item.kind === "user" && !isCliCommandRecord(item.text) && !isInterruptRecord(item.text)) {
+            recoveredInSegment = false;
+            keptUnrecovered = false;
+          } else if (item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && item.text.trim().length > 0)) {
+            recoveredInSegment = true;
+          } else if (item.kind === "notice" && item.level === "error") {
+            if (!recoveredInSegment && !keptUnrecovered) {
+              visibleErrorIndices.add(index);
+              keptUnrecovered = true;
+            }
+          }
+        }
+      }
       legacyDetails = [];
       visible = [];
       let preview: string | undefined;
@@ -556,7 +610,7 @@ export function conversationTurns(items: readonly CliItem[], active: boolean): C
         const beforeLocalMessage = next?.kind === "user" && (next.id.startsWith("guide:") || (live && next.id.startsWith("outbox:")));
         const keepStreamingOrAborted = item.kind === "assistant" && item.text.trim() &&
           ((live && !explicit && state === "running") || state === "aborted");
-        if (item.kind === "tool" || item.kind === "thinking") {
+        if (item.kind === "tool" || item.kind === "thinking" || (item.kind === "notice" && item.level === "error" && !visibleErrorIndices.has(index))) {
           legacyDetails.push(item);
         } else if (keepStreamingOrAborted) {
           visible.push(item.replyPhase === "commentary" ? { ...item, replyPhase: undefined } : item);
@@ -633,7 +687,8 @@ export function replyTails(blocks: readonly Block[]): Set<string> {
 /** A message sent from this page that the session's records do not hold yet. */
 export interface PendingSend { id: string; pasteRanges?: CliPasteRange[]; text: string; at: number; known: ReadonlySet<string>; queueId?: string }
 
-export const plainPendingText = (text: string) => privateCliImageLinks(stripLeadingMemoryContext(unwrapPastedContent(text))).replace(/\s+/g, " ").trim();
+/** For comparing a sent message with its record only: a terminal can wrap it or drop a line break. */
+export const plainPendingText = (text: string) => privateCliImageLinks(stripLeadingMemoryContext(unwrapPastedContent(text))).replace(/\s+/g, "");
 
 /** Index of the last item in `items` already present in `known`, or -1. */
 export function lastKnownIndex(items: readonly CliItem[], known: ReadonlySet<string>): number {

@@ -453,8 +453,8 @@ struct ContactsList: View {
                 }
                 .buttonStyle(TonePressStyle(.row))
                 .overlay(alignment: .leading) {
-                    if !collapsed, bot.externalLinkedDeviceID != nil {
-                        ExternalBotListAvatarButton(workspace: workspace, bot: bot)
+                    if !collapsed, bot.isExternalBot {
+                        ExternalBotListAvatarButton(workspace: workspace, bot: bot) { ui.openSettings(.devices) }
                     }
                 }
                 .help(collapsed ? bot.name : "")
@@ -898,19 +898,14 @@ private struct RailIconButton: View {
 private struct ExternalBotListAvatarButton: View {
     let workspace: WorkspaceStore
     let bot: Bot
-    @State private var open = false
+    let onOpenDevices: () -> Void
 
     var body: some View {
-        Button { open = true } label: {
+        ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: onOpenDevices) {
             Color.clear.frame(width: 48, height: 48).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .padding(.leading, 4)
-        .help("唤醒或管理云电脑")
-        .accessibilityLabel("\(bot.name) 设备操作")
-        .popover(isPresented: $open, arrowEdge: .trailing) {
-            ExternalBotDeviceSheet(workspace: workspace, botID: bot.id) { open = false }
-        }
+        .help(bot.externalLinkedDeviceID != nil ? "唤醒或管理云电脑" : "查看连接状态")
     }
 }
 

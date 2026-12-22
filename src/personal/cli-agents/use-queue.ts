@@ -7,10 +7,15 @@ import { fetchQueue, type CliQueue, type CliQueueEntry } from "./api";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 
-/** Only track chat bubbles here: claimed commands and internal `/model` / `/effort` switches won't produce a matching user record. */
-export const isVisibleQueueEntry = (entry: CliQueueEntry) => !entry.command && !isHiddenQueueCommand(entry.text) && (
-  entry.status === "pending" || (entry.status === "claimed" && entry.delivery !== "send") || entry.status === "uncertain" || entry.status === "failed"
-);
+/** Commands and internal `/model` / `/effort` switches won't produce a matching user record. */
+const isChatEntry = (entry: CliQueueEntry) => !entry.command && !isHiddenQueueCommand(entry.text);
+/** What the tray holds: messages waiting their turn, and ones that failed. */
+export const isVisibleQueueEntry = (entry: CliQueueEntry) => isChatEntry(entry) &&
+  (entry.status === "pending" || entry.status === "uncertain" || entry.status === "failed");
+/** Core has taken the message. People only see queued, output, or failed, so delivery, setting changes and
+ * resuming already count as output: the message sits in the conversation. Team mail only shows as its recorded card. */
+export const isOutgoingQueueEntry = (entry: CliQueueEntry) => isChatEntry(entry) && entry.status === "claimed" &&
+  !entry.revisesMessageId && !/^\s*<!--\s*nexagent-team:/.test(entry.text);
 
 export function useCliQueue(stream: CliStream, sessionKey: CliSessionKey, subscribe = true) {
   const [queue, setQueue] = useState<CliQueue | null>(null);
