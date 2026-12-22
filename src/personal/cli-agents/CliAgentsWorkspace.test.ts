@@ -2702,6 +2702,28 @@ describe("new session", () => {
     expect(fixture.startSession).toHaveBeenCalledWith("dev1", "claude", ALPHA, {});
   });
 
+  it.each([
+    { level: "xhigh", label: "很高", manual: false, sent: "xhigh" },
+    { level: "medium", label: "中", manual: false, sent: "medium" },
+    { level: "xhigh", label: "很高", manual: true, sent: "high" },
+  ])("displays Claude's device effort $level and starts with $sent (manual: $manual)", async ({ level, label, manual, sent }) => {
+    const deviceId = `effort-${level}-${sent}`;
+    fixture.fetchModels.mockResolvedValue({
+      current: "claude-opus-5-6", currentEffort: level, models: [{ id: "opus", label: "Opus" }],
+    });
+    fixture.startSession.mockResolvedValue({ key: `${deviceId}:claude:started` });
+    await mount({ devices: [{ ...capable(), id: deviceId }], sessions: [session({ deviceId, cwd: ALPHA })] });
+    const page = await openNew();
+    const effort = () => page.querySelector(".na-effort")?.textContent;
+    expect(effort()).toBe(label);
+    if (manual) {
+      await pickEffort("高");
+      expect(effort()).toBe("高");
+    }
+    await click(page.querySelector('button[type="submit"]'));
+    expect(fixture.startSession).toHaveBeenCalledWith(deviceId, "claude", ALPHA, { effort: sent });
+  });
+
   it("maps a retired Claude reviewer preference to ask instead of granting full access", async () => {
     localStorage.setItem("nexagent.new-session.permissions", JSON.stringify({ claude: "auto" }));
     const computer = device({ cliAgents: { ...device().cliAgents!, engines: ["claude"], features: ["dirs", "permissions", "permissionModes"] } });

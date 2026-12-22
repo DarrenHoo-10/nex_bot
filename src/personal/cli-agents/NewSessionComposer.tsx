@@ -8,6 +8,7 @@ import {
   CLI_WORKTREE_NAME_MAX,
   cliPermissionLabel,
   hasCliFeature,
+  isCliEffort,
   cliPermissionModes,
   normalizeWorktreePathKey,
   type CliDeviceView,
@@ -23,7 +24,7 @@ import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchBranches, probeDevice } from "./api";
-import type { LaunchChoice } from "./CliModelMenu";
+import { useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { Composer, type ComposerStarter } from "./Composer";
 import { getNewSessionPermissions, saveNewSessionPermission } from "./composer-additions";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
@@ -141,6 +142,12 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
 
   const features = device?.cliAgents?.features ?? EMPTY_FEATURES;
   const canPickBranch = features.includes("gitBranch");
+  const readClaudeDefaults = engine === "claude" && !!device?.online && features.includes("models") && features.includes("launchOptions");
+  const { catalog } = useModelCatalog(deviceId, engine, readClaudeDefaults, true, activeAccount?.id);
+  // Keep the device default separate from manual picks. Older executors use high if effort is omitted.
+  const launchChoice = readClaudeDefaults && !choice.effort && isCliEffort(engine, catalog.currentEffort)
+    ? { ...choice, effort: catalog.currentEffort }
+    : choice;
 
   useEffect(() => {
     if (selectedDeviceId || !deviceId) return;
@@ -300,7 +307,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               }
             : {})
           : switchingInPlace ? { switchBranch: selectedBranch, ...(dirtySwitch && dirtyAction ? { switchDirty: dirtyAction } : {}) } : {}),
-      choice: features.includes("launchOptions") ? choice : { model: "", effort: "" },
+      choice: features.includes("launchOptions") ? launchChoice : { model: "", effort: "" },
       ...(canChoosePermissions ? { permissions: selectedPermissions } : {}),
     });
   };
@@ -555,7 +562,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>前往登录</button>
             ) : null}
           </div> : null}
-          <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
+          <Composer key={draft.key} session={draft} features={features} launch={launchChoice} onLaunch={setChoice}
             header={compact ? undefined : contextBar}
             starter={starter} onSend={NOOP_ASYNC} onInterrupt={NOOP_ASYNC} onInspectPaste={onInspectPaste}/>
         </div>
