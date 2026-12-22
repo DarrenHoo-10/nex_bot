@@ -1,5 +1,6 @@
 package com.nexorai.nexbot.ui
 
+import android.webkit.WebView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -10,10 +11,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,7 +83,10 @@ fun NexBotRoot(repository: Repository) {
     NexTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             when (root.phase) {
-                Repository.Phase.Starting -> StartingScreen(error = root.startingError, onRetry = repository::retry)
+                Repository.Phase.Starting -> {
+                    StartingScreen(error = root.startingError, onRetry = repository::retry)
+                    if (root.connection != null) WarmWebView()
+                }
                 Repository.Phase.Login -> LoginRoute(repository)
                 Repository.Phase.Ready -> {
                     val workspaceState = remember(root) {
@@ -129,6 +139,23 @@ private fun LoginRoute(repository: Repository) {
         onCancelChoice = repository::cancelAccountChoice,
         onRetryCleanup = repository::retry,
     )
+}
+
+/**
+ * Loads the WebView engine while the saved login is being confirmed, instead of after it: the first WebView of a process
+ * has to map Chromium and start its renderer. This one stays blank, unattached and without scripts or a bridge, and only
+ * lives until the workspace has created its own.
+ */
+@Composable
+private fun WarmWebView() {
+    val context = LocalContext.current
+    var web by remember { mutableStateOf<WebView?>(null) }
+    LaunchedEffect(Unit) {
+        // Let the launch mascot reach the screen first.
+        repeat(2) { withFrameNanos { } }
+        web = runCatching { WebView(context) }.getOrNull()
+    }
+    DisposableEffect(Unit) { onDispose { web?.destroy() } }
 }
 
 @Composable

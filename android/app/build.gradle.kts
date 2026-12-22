@@ -41,6 +41,11 @@ android {
         debug {
             // Installs beside a signed release without sharing its data.
             applicationIdSuffix = ".debug"
+            // This variant is what users install (AGENTS.md, "Packages"). A debuggable APK runs without ART's ahead-of-time
+            // and baseline-profile compilation, which makes Compose start and draw several times slower. Name, key and
+            // version stay the same, so it updates earlier installs. To attach a debugger or inspect the WebView:
+            // ./gradlew :app:assembleDebug -Pnexbot.debuggable=true
+            isDebuggable = providers.gradleProperty("nexbot.debuggable").orNull == "true"
         }
         release {
             // R8 stays off until its keep rules have been tested against a real
