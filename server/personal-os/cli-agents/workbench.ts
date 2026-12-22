@@ -9,7 +9,7 @@
 // or interrupt at a time, through the hub.
 import { createHash } from "node:crypto";
 import {
-  CLAUDE_SETTING_HINT,
+  isClaudeSettingHint,
   CLI_COMPACT_BUSY_HINTS,
   CLI_LIMITS,
   MAX_SEND_TEXT,
@@ -62,7 +62,7 @@ const ALLOWED_FAILED_SEND_HINTS = new Set([
 ]);
 
 function isAllowedReadOnlyHint(message: unknown): message is string {
-  return typeof message === "string" && (isCodexInputHint(message) || message === CLAUDE_SETTING_HINT || CLAUDE_COMPACT_HINTS.has(message));
+  return typeof message === "string" && (isCodexInputHint(message) || isClaudeSettingHint(message) || CLAUDE_COMPACT_HINTS.has(message));
 }
 
 function isAllowedFailedSendHint(message: unknown): message is string {
@@ -2391,7 +2391,7 @@ export class CliAgentWorkbench {
       if (error instanceof TrackedOpError) {
         const { code, message } = error.error;
         const allowed = (code === "read_only" && ((ref.startsWith("codex:") && isCodexInputHint(message)) ||
-          (ref.startsWith("claude:") && message === CLAUDE_SETTING_HINT) || (compact && isAllowedReadOnlyHint(message))))
+          (ref.startsWith("claude:") && isClaudeSettingHint(message)) || (compact && isAllowedReadOnlyHint(message))))
           || (compact && code === "busy" && isCompactBusyHint(message))
           || (!compact && isAllowedFailedSendHint(message));
         return new DispatchFailure(error.opId, code, allowed ? message : undefined);

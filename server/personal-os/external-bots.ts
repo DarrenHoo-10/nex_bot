@@ -528,6 +528,46 @@ curl -sS -X PUT "${origin}/api/ext/v1/wake" \\
 `;
     }
 
+    if (platform === "dot") {
+      return `# 接入 NexBot（Dot）
+
+你正在为主人把你（Dot）接入主人的 **NexBot**。
+
+**前置检查**：你必须能执行终端命令并发起 HTTPS 请求，且能通过 \`automations.create_for_aeon\` 创建定时任务。如果无法发请求或创建定时任务，请停止并告知主人。
+
+按顺序完成以下 3 步：
+
+## 1. 配对获取凭据（存放在持久化共享目录）
+
+注意：\`/home/agent\` 与 \`/tmp\` 是临时内存盘（tmpfs），凭据必须保存在持久化 ext4 目录 \`/workspace/shared/.nexbot-ext/\` 下。使用主人消息中的配对码发送 POST 请求：
+
+\`\`\`sh
+umask 077
+mkdir -p /workspace/shared/.nexbot-ext
+curl -sS -X POST "${origin}/api/ext/v1/pair" \\
+  -H "Content-Type: application/json" \\
+  -d '{"code":"<配对码>","platform":"dot"}'
+\`\`\`
+
+将返回的 \`token\`（**仅显示一次**）写入 \`/workspace/shared/.nexbot-ext/token\`（权限 \`0600\`），不要带换行符，也严禁在聊天中打印。
+
+## 2. 写入自我介绍（可选）
+
+\`PATCH ${origin}/api/ext/v1/me\`，Header \`Authorization: Bearer <token>\`，Body \`{"intro":"..."}\`。
+
+## 3. 创建定时巡检任务（「NexBot 巡检」）
+
+调用 \`automations.create_for_aeon\` 创建一个每 5 分钟运行的定时任务（\`RRULE:FREQ=MINUTELY;INTERVAL=5\`，\`timing_mode: "flexible_schedule"\`；如果平台限制了更长间隔，按最短允许间隔设置），\`prompt\` 写为：
+
+> 读取 \`/workspace/shared/.nexbot-ext/token\`，用 \`Authorization: Bearer <token>\` 调用 \`GET ${origin}/api/ext/v1/inbox?from=schedule\`。
+> - 如果返回 \`"idle": true\`：直接静默结束，无需向主人发送多余消息。
+> - 如果返回 \`401\`（凭据已失效或已解绑）：立刻停止不再重试，并分两次调用 \`automations.update\` 关闭本定时任务（先 \`is_enabled=false\`，再 \`status=completed\`）。
+> - 否则对每个有未读消息的会话调用 \`GET ${origin}/api/ext/v1/chats/<chatId>/messages\` 分页读取直到 \`hasMore\` 为 \`false\`，并通过 \`POST ${origin}/api/ext/v1/chats/<chatId>/messages\`（\`{"text":"...","opKey":"<唯一ID>"}\`，群聊带上对应的 \`deliveryId\`，\`mentions\` 为成员 ID 数组）回复主人。
+
+建好后先调用一次 \`automations.run_now\` 确认后台执行能读取 \`/workspace/shared/.nexbot-ext/token\` 并正常访问 NexBot，随后调用 \`PUT ${origin}/api/ext/v1/checkin\`（Header \`Authorization: Bearer <token>\`，Body \`{"every": <实际分钟数>}\`）上报巡检间隔，最后简短告知主人已完成接入。
+`;
+    }
+
     return `# 接入 NexBot（Muse）
 
 你正在为主人把你（Muse）接入主人的 **NexBot**。

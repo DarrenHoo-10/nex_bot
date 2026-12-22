@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, ChevronDown, ChevronUp, Expand, FilePlus2, FileText, Pencil, Quote, Search, Shrink, Trash2, X,
+  ArrowLeft, ChevronDown, ChevronUp, Expand, FilePlus2, FileText, Pencil, Quote, Search, Shrink, Trash2, Users, X,
 } from "lucide-react";
 import { SidebarToggleIcon } from "./components/SidebarToggleIcon";
 import type { LibraryBook, LibraryBookSummary, LibrarySource } from "../../shared/memory-library";
@@ -8,6 +8,7 @@ import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { bookOutline, renderDocument, sourceCount } from "./LibraryDocument";
 import { useReading } from "./library-reading";
+import { LibraryShare } from "./LibraryShare";
 import {
   fullDate, Highlight, LibraryStatus, origins, postLibrary, statusOf, useLibraryControls,
   type LibraryControls, type LibrarySettings, type ReadingTarget, type UpdateReading,
@@ -69,7 +70,7 @@ export function LibraryReader(props: ReaderProps) {
   return <ReaderView {...props} book={book} target={request.target} reload={reload} stale={stale} notice={notice} setNotice={setNotice}/>;
 }
 
-type Panel = "sources" | "find" | "outline" | "edit" | "create-page";
+type Panel = "sources" | "find" | "outline" | "edit" | "create-page" | "share";
 function ReaderView({ book, target, controls, blocked, update, settings, backLabel, close, related, reload, summary, checkAccess, stale, refresh, notice: editorNotice, setNotice: setEditorNotice }: ReaderProps & {
   book: LibraryBook; reload(restore?: ReadingTarget["restore"]): void; stale(): void; notice: string; setNotice(value: string): void;
 }) {
@@ -312,6 +313,7 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
           {!useOutline && <button className="lib-icon" type="button" aria-label="展开大纲" title="展开大纲" onClick={() => narrow ? setPanel("outline") : setCollapsed(false)}><SidebarToggleIcon direction="expand" size={17}/></button>}
           {book.editable && <button className="lib-icon" type="button" aria-label="新建专题页" title="新建专题页" onClick={openCreatePage}><FilePlus2 size={17}/></button>}
           {book.editable && activeChapter?.rawContent !== undefined && <button className="lib-icon" type="button" aria-label="编辑当前页" title="编辑当前页" onClick={openEditPage}><Pencil size={16}/></button>}
+          {activeChapter?.documentId && <button className="lib-icon" type="button" aria-label="可用范围" title="可用范围" onClick={() => setPanel("share")}><Users size={17}/></button>}
           <button className="lib-icon" type="button" aria-label="在文档中查找" title="在文档中查找" onClick={openFind}><Search size={17}/></button>
           <button className="lib-icon" type="button" aria-label="来源" title="来源" onClick={() => sources()}><Quote size={17}/><span>来源</span></button>
           <i/><button className="lib-icon" type="button" aria-label="专注阅读" title="专注阅读" onClick={() => setFocused(true)}><Expand size={16}/></button>
@@ -342,6 +344,10 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
         <div className="lib-panel-heading"><h2>文档来源</h2><button className="lib-icon" type="button" aria-label="关闭" onClick={dismiss} ref={panelFocus}><X size={18}/></button></div>
         <Sources book={book} id={sourceId} query={target.query} checkAccess={checkAccess} stale={stale}/>
       </section>
+    </>}
+    {panel === "share" && activeChapter?.documentId && <>
+      <button type="button" className="lib-veil lib-shaded" aria-label="关闭可用范围" onClick={dismiss}/>
+      <LibraryShare documentId={activeChapter.documentId} close={dismiss} checkAccess={checkAccess} closeRef={panelFocus}/>
     </>}
     {(panel === "edit" || panel === "create-page") && <>
       <button type="button" className="lib-veil lib-shaded" aria-label="关闭编辑" onClick={dismiss}/>

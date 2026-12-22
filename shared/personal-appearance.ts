@@ -1,7 +1,7 @@
 export const plushIds = ["blue", "green", "apricot", "iris", "petal", "slate"] as const;
 export type PlushId = typeof plushIds[number];
 /** Official marks of connected external bots; assigned when pairing, never offered as a choice. */
-export const externalAvatarIds = ["grok", "muse"] as const;
+export const externalAvatarIds = ["grok", "muse", "dot"] as const;
 export type ExternalAvatarId = typeof externalAvatarIds[number];
 
 export const CUSTOM_AVATAR_MAX_BYTES = 10 * 1024 * 1024;

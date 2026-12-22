@@ -141,7 +141,6 @@ struct FinanceTopicsView: View {
     @State private var readSeq: [String: Int] = [:]
     @State private var taskRows: [AgentTask] = []
     @State private var modelOpen = false
-    private var editingMessageID: String? { workspace.editingTopicMessageID(botID: botID, topicID: selected) }
     @State private var taskRetryIDs: [String: String] = [:]
     @State private var unreadTopicAnchor: String?
     @State private var didAutoScrollTopics = false
@@ -679,15 +678,6 @@ struct FinanceTopicsView: View {
                 if !parsedAnn.annotations.isEmpty {
                     ChatSentAnnotationsPill(annotations: parsedAnn.annotations)
                 }
-                if message.row.string("input_status") == "pending" && pending == nil {
-                    Button("编辑待运行消息") {
-                        workspace.setEditingTopicMessageID(message.id, botID: botID, topicID: topicID)
-                        workspace.setTopicDraft(message.content, botID: botID, topicID: topicID)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(Theme.brand)
-                    .buttonStyle(.plain)
-                }
             } else {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot {
@@ -759,23 +749,6 @@ struct FinanceTopicsView: View {
                     )
                 }
             }
-            if editingMessageID != nil {
-                HStack(spacing: 8) {
-                    Image(systemName: "pencil").font(.caption).foregroundStyle(Theme.brand)
-                    Text("正在编辑待运行消息").font(.caption.weight(.semibold)).foregroundStyle(Theme.brand)
-                    Spacer()
-                    Button("取消编辑") {
-                        workspace.cancelTopicEdit(botID: botID, topicID: selected)
-                        errorText = nil
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.muted)
-                    .buttonStyle(.plain)
-                    .disabled(sending)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
             if pending != nil && !sending {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(Theme.approval)
@@ -831,7 +804,7 @@ struct FinanceTopicsView: View {
                     DictationButton(controller: dictation, client: workspace.client, draft: draft,
                                     disabled: sending || pending != nil || workspace.connection != .connected,
                                     onSend: { Task { await send() } }) { errorText = $0 }
-                        .id([botID, selected ?? "", editingMessageID ?? ""])
+                        .id([botID, selected ?? ""])
                     if let current, current.activeTask != nil {
                         Button { Task { await stop(current.id) } } label: {
                             Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
@@ -861,7 +834,7 @@ struct FinanceTopicsView: View {
             .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
             .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
-            .onChange(of: [botID, selected ?? "", editingMessageID ?? ""]) { dictation.cancel() }
+            .onChange(of: [botID, selected ?? ""]) { dictation.cancel() }
         }
         .frame(maxWidth: Theme.readingWidth)
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -955,10 +928,9 @@ struct FinanceTopicsView: View {
         let submittedNotesKey = "\(botID)|\(targetTopicID ?? "")"
         let submittedDraft = workspace.topicDraft(botID: botID, topicID: targetTopicID)
         let submittedNotes = notesByTopic[submittedNotesKey] ?? []
-        let targetEditID = workspace.editingTopicMessageID(botID: botID, topicID: targetTopicID)
         let composed = CliNote.formatForSend(submittedNotes, body: submittedDraft)
         let input = workspace.pendingTopicInput(botID: botID, topicID: targetTopicID)
-            ?? TopicInput(botID: botID, text: composed, conversationID: targetTopicID, editingMessageID: targetEditID)
+            ?? TopicInput(botID: botID, text: composed, conversationID: targetTopicID)
         workspace.setPendingTopicInput(input, botID: botID, topicID: targetTopicID)
         sending = true
         workspace.setTopicSending(true, botID: botID)
@@ -970,7 +942,6 @@ struct FinanceTopicsView: View {
         do {
             let result = try await workspace.client.sendTopic(input)
             workspace.setPendingTopicInput(nil, botID: botID, topicID: targetTopicID)
-            workspace.setEditingTopicMessageID(nil, botID: botID, topicID: targetTopicID)
             if workspace.topicDraft(botID: botID, topicID: targetTopicID) == submittedDraft {
                 workspace.setTopicDraft("", botID: botID, topicID: targetTopicID)
             }
@@ -991,9 +962,6 @@ struct FinanceTopicsView: View {
                 && wrapped.status.map { (400..<500).contains($0) && $0 != 408 && $0 != 429 } == true
             if definiteRejection {
                 workspace.setPendingTopicInput(nil, botID: botID, topicID: targetTopicID)
-                if input.messageId != nil {
-                    workspace.setEditingTopicMessageID(nil, botID: botID, topicID: targetTopicID)
-                }
             }
         }
     }

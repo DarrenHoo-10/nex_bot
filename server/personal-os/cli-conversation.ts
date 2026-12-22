@@ -71,9 +71,31 @@ function projectTurn(raw: readonly CliItem[], active: boolean, streamThinking = 
   let progress: Extract<CliItem, { kind: "assistant" }> | undefined;
   const abortedAssistants: Extract<CliItem, { kind: "assistant" }>[] = [];
   const revision = createHash("sha256");
-  for (const item of raw) {
+  // Error notices followed by work in the same prompt segment have recovered and belong
+  // in execution details only; consecutive unrecovered errors keep only the latest in chat.
+  const visibleErrorIndices = new Set<number>();
+  {
+    let recoveredInSegment = false;
+    let keptUnrecovered = false;
+    for (let index = raw.length - 1; index >= 0; index--) {
+      const item = raw[index];
+      if (item.kind === "user" && !isCliCommandRecord(item.text) && !isInterruptRecord(item.text)) {
+        recoveredInSegment = false;
+        keptUnrecovered = false;
+      } else if (item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && item.text.trim().length > 0)) {
+        recoveredInSegment = true;
+      } else if (item.kind === "notice" && item.level === "error") {
+        if (!recoveredInSegment && !keptUnrecovered) {
+          visibleErrorIndices.add(index);
+          keptUnrecovered = true;
+        }
+      }
+    }
+  }
+  for (let index = 0; index < raw.length; index++) {
+    const item = raw[index];
     if (item.kind === "turn" || (item.kind === "user" && isInterruptRecord(item.text))) continue;
-    if (item.kind === "user" && !isCliCommandRecord(item.text) || item.kind === "notice" && (item.level === "error" || isCliCompactNotice(item.text))) {
+    if (item.kind === "user" && !isCliCommandRecord(item.text) || item.kind === "notice" && isCliCompactNotice(item.text)) {
       // Steering is a boundary inside the same native turn. Preserve the last
       // visible reply here so reopening the session keeps it above the prompt.
       if (item.kind === "user" && (!item.queued || item.queuedByUser)) {
@@ -86,6 +108,15 @@ function projectTurn(raw: readonly CliItem[], active: boolean, streamThinking = 
         preview = undefined;
       }
       items.push({ ...item, turnId });
+      continue;
+    }
+    if (item.kind === "notice" && item.level === "error") {
+      if (visibleErrorIndices.has(index)) {
+        items.push({ ...item, turnId });
+      } else {
+        details.push(item);
+        revision.update(detailSignature(item));
+      }
       continue;
     }
     // Thinking with words streams with the replies while the turn runs: some harnesses store their progress notes

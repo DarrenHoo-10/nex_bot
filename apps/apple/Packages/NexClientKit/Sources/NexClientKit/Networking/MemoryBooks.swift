@@ -90,6 +90,19 @@ public struct LibraryBook: Decodable, Sendable, Identifiable {
     public let wikiBook, editable: Bool?
 }
 
+/// The group chats an assistant is in, and which of them may use one document.
+public struct LibraryShares: Decodable, Sendable {
+    public struct Group: Decodable, Sendable, Identifiable {
+        public let appId, chatId, name, assistant: String
+        public let shared: Bool
+        public var id: String { "\(appId):\(chatId)" }
+    }
+    public let documentId, title: String
+    /// What makes the document sensitive; opening it then needs a confirmation, once.
+    public let sensitiveWords: [String]
+    public let groups: [Group]
+}
+
 public struct LibrarySource: Decodable, Sendable, Identifiable {
     public let id, chapterId, title, content: String
     public let origin: MemoryLibrary.Origin
@@ -384,6 +397,16 @@ extension CoreClient {
         struct Result: Decodable, Sendable { let sources: [LibrarySource] }
         let result: Result = try await post("/api/memory/library/sources", body: ["bookId": bookID, "revision": revision])
         return result.sources
+    }
+    public func libraryShares(documentID: String) async throws -> LibraryShares {
+        try await get("/api/memory/library/shares", query: [("documentId", documentID)])
+    }
+    public func setLibraryShare(documentID: String, group: LibraryShares.Group, shared: Bool, confirmed: Bool) async throws -> LibraryShares {
+        struct Body: Encodable, Sendable {
+            let documentId, appId, chatId: String
+            let shared, confirmed: Bool
+        }
+        return try await post("/api/memory/library/shares", body: Body(documentId: documentID, appId: group.appId, chatId: group.chatId, shared: shared, confirmed: confirmed))
     }
     private struct LibraryReceipt: Decodable, Sendable { let ok: Bool }
     public func initializeLibraryReading(revision: String) async throws {

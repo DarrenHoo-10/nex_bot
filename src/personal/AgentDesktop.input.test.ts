@@ -1717,7 +1717,7 @@ it("keeps external group chats out of the main transcript and opens them silentl
   expect(container.querySelectorAll(".group-chat-row")).toHaveLength(0);
 });
 
-it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts and sibling topic sends", async () => {
+it("does not show an edit button for pending queued topic messages and keeps retry clientId scoped per topic", async () => {
   const topics = [
     {
       conversationId: "group-t1",
@@ -1746,8 +1746,8 @@ it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts
     modelStatus: { agent: { ready: true, provider: "OpenAI" } },
     bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 2, topic_unread_count: 0, unread_count: 0 }],
   };
-  let editAttempt = 0;
-  const editBodies: Array<{ messageId?: string; clientId?: string; text?: string }> = [];
+  let inputAttempt = 0;
+  const inputBodies: Array<{ conversationId?: string; clientId?: string; text?: string }> = [];
   fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
     if (route.startsWith("state?view=workspace")) return editState;
     if (route.startsWith("agents/topics?")) return { topics };
@@ -1768,14 +1768,15 @@ it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts
       }
       return { messages: [], sync, streaming: [], hasMore: false };
     }
-    if (route === "agents/edit") {
-      editAttempt++;
-      editBodies.push(body as { messageId?: string; clientId?: string; text?: string });
-      if (editAttempt === 1) throw Object.assign(new Error("服务响应超时"), { status: 408 });
-      if (editAttempt === 3) throw Object.assign(new Error("原消息已开始执行"), { status: 409 });
-      return { conversationId: "group-t1" };
+    if (route === "agents/input") {
+      const payload = body as { conversationId?: string; clientId?: string; text?: string };
+      inputBodies.push(payload);
+      if (payload.conversationId === "group-t1") {
+        inputAttempt++;
+        if (inputAttempt === 1) throw Object.assign(new Error("服务响应超时"), { status: 408 });
+      }
+      return { conversationId: payload.conversationId };
     }
-    if (route === "agents/input") return { conversationId: "group-t2" };
     return {};
   });
 
@@ -1787,40 +1788,26 @@ it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts
   await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
   await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-chat-subtopic")[0].click(); });
 
-  // Start editing queued message q-1 and hit HTTP 408 timeout: edit mode & clientId must stay intact.
-  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
-  await act(async () => { editBtn.click(); });
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  await type("修订后内容");
-  await enter();
-  expect(editBodies).toHaveLength(1);
-  expect(editBodies[0].messageId).toBe("q-1");
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  expect(composer().value).toBe("修订后内容");
-
-  // Send a message in sibling topic B: must not clobber topic A's saved edit or retry clientId.
-  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[1].click(); });
+  // Pending queued messages must not render an edit button.
+  expect([...container.querySelectorAll<HTMLButtonElement>("button")].some((btn) => btn.textContent === "编辑排队消息")).toBe(false);
   expect(container.querySelector(".quote-bar")).toBeNull();
+
+  // Hit HTTP 408 timeout in topic A, send in sibling topic B, then retry topic A with the same clientId.
+  await type("补充内容");
+  await enter();
+  expect(inputBodies).toHaveLength(1);
+  expect(composer().value).toBe("补充内容");
+
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[1].click(); });
   await type("话题B消息");
   await enter();
 
-  // Return to topic A and retry: must still call agents/edit with the SAME messageId and clientId.
   await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[0].click(); });
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  expect(composer().value).toBe("修订后内容");
+  expect(composer().value).toBe("补充内容");
   await enter();
-  expect(editBodies).toHaveLength(2);
-  expect(editBodies[1].messageId).toBe("q-1");
-  expect(editBodies[1].clientId).toBe(editBodies[0].clientId);
-
-  // Definite HTTP 409 rejection must exit edit mode while keeping draft text editable.
-  const editBtnAgain = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
-  await act(async () => { editBtnAgain.click(); });
-  await type("第二次修订");
-  await enter();
-  expect(editBodies).toHaveLength(3);
-  expect(container.querySelector(".quote-bar")).toBeNull();
-  expect(composer().value).toBe("第二次修订");
+  expect(inputBodies).toHaveLength(3);
+  expect(inputBodies[2].conversationId).toBe("group-t1");
+  expect(inputBodies[2].clientId).toBe(inputBodies[0].clientId);
 });
 
 it("keeps group job reply failures scoped to the group conversation without leaking into the main chat draft", async () => {
@@ -1982,12 +1969,12 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
     if (route === "jobs/input") {
       jobInputAttempt++;
       calls.push({ route, body: body ?? {} });
-      if (jobInputAttempt <= 3) {
+      if (jobInputAttempt <= 2) {
         return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
       }
       return { ok: true };
     }
-    if (route === "agents/input" || route === "agents/edit") {
+    if (route === "agents/input") {
       calls.push({ route, body: body ?? {} });
       return { conversationId: "group-job-rev" };
     }
@@ -2019,28 +2006,10 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
   expect(calls[1].route).toBe("agents/input");
   expect(calls[1].body).toEqual(expect.objectContaining({ text: "新普通消息 B", conversationId: "group-job-rev" }));
 
-  // Case 2: Submit job reply A2, then start editing a queued message before jobs/input rejects.
-  // Rejection must NOT overwrite edit mode; submitting must go to agents/edit.
-  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
-  await type("旧任务回答 A2");
-  await enter();
-  expect(calls).toHaveLength(3);
-  expect(calls[2].route).toBe("jobs/input");
-  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
-  await act(async () => { editBtn.click(); });
-  expect(container.querySelector(".reply-job-bar")).toBeNull();
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
-  await act(async () => { rejectJobInput?.(new Error("超时")); });
-  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
-  expect(container.querySelector(".reply-job-bar")).toBeNull();
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  await enter();
-  expect(calls).toHaveLength(4);
-  expect(calls[3].route).toBe("agents/edit");
-  expect(calls[3].body).toEqual(expect.objectContaining({ messageId: "q-pending-1", text: "原排队消息" }));
+  // Pending queued topic messages must not expose an edit button.
+  expect([...container.querySelectorAll<HTMLButtonElement>("button")].some((btn) => btn.textContent === "编辑排队消息")).toBe(false);
 
-  // Case 3: Card-only (>200 chars) job reply fails after returning to main chat; re-opening group restores the paste card & replyJob,
+  // Case 2: Card-only (>200 chars) job reply fails after returning to main chat; re-opening group restores the paste card & replyJob,
   // and retrying sends the exact full pasted text with the SAME clientId.
   const longText = "群聊长文本排查日志".repeat(30);
   await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
@@ -2053,9 +2022,9 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
   expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
   expect(composer().value).toBe("");
   await enter();
-  expect(calls).toHaveLength(5);
-  expect(calls[4].route).toBe("jobs/input");
-  expect(calls[4].body.text).toBe(longText);
+  expect(calls).toHaveLength(3);
+  expect(calls[2].route).toBe("jobs/input");
+  expect(calls[2].body.text).toBe(longText);
   expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(0);
   await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
   await act(async () => { rejectJobInput?.(new Error("连接中断")); });
@@ -2064,10 +2033,10 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
   expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
   expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
   await enter();
-  expect(calls).toHaveLength(6);
-  expect(calls[5].route).toBe("jobs/input");
-  expect(calls[5].body.text).toBe(longText);
-  expect(calls[5].body.clientId).toBe(calls[4].body.clientId);
+  expect(calls).toHaveLength(4);
+  expect(calls[3].route).toBe("jobs/input");
+  expect(calls[3].body.text).toBe(longText);
+  expect(calls[3].body.clientId).toBe(calls[2].body.clientId);
 });
 
 it("does not restore a failed job reply target after attaching a screenshot or quoting a message in the same group", async () => {

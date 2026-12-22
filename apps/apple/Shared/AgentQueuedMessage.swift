@@ -4,7 +4,7 @@ import NexClientKit
 /// A local submission and its outbox snapshot share one SwiftUI identity.
 struct AgentQueuedMessage: Identifiable {
     let id: String
-    let at: Int
+    var at: Int
     let text: String
     let pasteRanges: [CliPasteRange]?
     let entry: CliQueuedEntry?
@@ -123,7 +123,7 @@ struct AgentQueueTray: View {
     private var pauseLabel: String {
         switch queue?.pauseReason {
         case "stopped": "队列已暂停（已停止）"
-        case "uncertain": "队列已暂停（结果待确认）"
+        case "uncertain": "队列已暂停（有失败条目）"
         case "failed": "队列已暂停（有失败条目）"
         case "device_offline": "队列已暂停（电脑离线）"
         default: "队列已暂停"
@@ -280,7 +280,7 @@ struct AgentQueueTray: View {
                 }
 
                 if stale {
-                    Text(status == "sent" || status == "confirmed" ? "已投递，草稿仍可复制" : "状态已更新，草稿仍可复制")
+                    Text(status == "sent" || status == "confirmed" ? "已发送，草稿仍可复制" : "状态已更新，草稿仍可复制")
                         .font(.caption2)
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
@@ -440,10 +440,8 @@ struct AgentQueueTray: View {
 
     private func statusBadge(status: String?, entry: CliQueuedEntry?) -> (text: String, warning: Bool)? {
         switch status {
-        case "claimed":
-            return ("投递中", false)
         case "uncertain":
-            return ("待确认", true)
+            return ("发送失败", true)
         case "failed":
             return (entry?.failureBadgeText(codex: codex) ?? "发送失败", true)
         default:

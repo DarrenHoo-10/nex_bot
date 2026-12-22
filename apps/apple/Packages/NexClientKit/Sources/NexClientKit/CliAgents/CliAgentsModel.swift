@@ -2068,8 +2068,15 @@ public final class CliAgentsModel {
                     priorByEntry[entry.id] = nil
                 }
             case "claimed", "sent", "confirmed", "uncertain":
-                guard entry.delivery != "send", entry.delivery != "steer" else { continue }
-                let observedAt = entry.status == "uncertain" ? nil : Self.currentMs()
+                // A direct send only gets an anchor after it waited or failed in the tray. Team mail shows as its recorded card.
+                let wasInTray = anchors[entry.id] != nil || previous.contains {
+                    $0.id == entry.id && ["pending", "failed", "uncertain"].contains($0.status)
+                }
+                guard entry.delivery != "steer",
+                      entry.delivery != "send" || (wasInTray && entry.revisesMessageId == nil
+                        && !entry.text.contains("<!-- nexagent-team:")) else { continue }
+                // Records carry the computer's clock, which can run ahead of this one.
+                let observedAt = entry.status == "uncertain" ? nil : max(Self.currentMs(), currentTranscript.items.last?.ts ?? 0)
                 if var anchor = anchors[entry.id] {
                     anchor.entry = entry
                     if anchor.observedDeliveredAt == nil, let observedAt {

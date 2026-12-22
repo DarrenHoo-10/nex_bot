@@ -1,4 +1,4 @@
-export const externalBotPlatforms = ["grok", "muse"] as const;
+export const externalBotPlatforms = ["grok", "muse", "dot"] as const;
 export type ExternalBotPlatform = (typeof externalBotPlatforms)[number];
 
 export type ExternalBotWakeStatus = "none" | "active" | "failed" | "disabled";
@@ -31,6 +31,15 @@ export const EXTERNAL_BOT_PLATFORMS: readonly ExternalBotPlatformMeta[] = [
     supportsCloudComputer: false,
     supportsWebhookWake: false,
     supportsSignalHooks: true,
+  },
+  {
+    id: "dot",
+    name: "Dot",
+    vendor: "OpenAI",
+    subtitle: "OpenAI · 定时巡检助手",
+    supportsCloudComputer: false,
+    supportsWebhookWake: false,
+    supportsSignalHooks: false,
   },
 ] as const;
 

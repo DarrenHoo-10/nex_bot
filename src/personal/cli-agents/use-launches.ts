@@ -98,12 +98,9 @@ export function launchRow(launch: Launch): CliSessionView {
   };
 }
 
-/** How far a launch got, where the session's own state would show. */
+/** A launch that did not make it. Until then the session shows as running, like any other. */
 export function launchStatus(launch: Launch): string | undefined {
   if (launch.phase === "failed") return launch.target ? "发送失败" : "未启动";
-  if (launch.phase === "starting") return "正在启动";
-  if (launch.engine === "codex") return undefined;
-  return launch.phase === "sending" ? "正在发送" : "等待会话同步";
 }
 
 /** What `git worktree add -b` and the device accept as a new branch name. */
