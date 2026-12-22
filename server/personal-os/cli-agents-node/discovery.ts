@@ -61,6 +61,8 @@ export interface SessionDiscoveryOptions {
   /** sessions that run in a nex_bot terminal: ref to herdr-core terminal address */
   nexbotTerminals?: () => ReadonlyMap<string, string>;
   terminalEffort?: (address: string) => string | undefined;
+  /** NexBot is changing this session's model or effort, so Claude's own dialog is open with nothing for the user to do. */
+  changingSettings?: (ref: string) => boolean;
   /** Active or paused collaboration lead refs prioritized inside `MAX_SESSIONS` without displacing other live rows. */
   activeLeadRefs?: () => ReadonlySet<CliSessionRef>;
   /** Maximum rows retained per snapshot (defaults to MAX_SESSIONS; tests may pass a smaller cap). */
@@ -235,6 +237,27 @@ export class SessionDiscovery {
     if (this.stopped || !this.scanned) return;
     this.recompute();
     this.schedule(options.flush === true);
+  }
+
+  /** Claude's own status of a session as last read, before anything NexBot adds to it. */
+  claudeLive(nativeId: string): LiveClaudeSession | undefined {
+    for (const sessions of this.live.values()) {
+      const found = sessions.find((session) => session.sessionId === nativeId);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  /** Reads that status again. A scan already under way may still store the previous one, so it goes first. */
+  async readClaudeLive(nativeId: string): Promise<LiveClaudeSession | undefined> {
+    await this.liveBusy;
+    const dir = this.claudeDirs.find((d) => this.live.get(d)?.some((session) => session.sessionId === nativeId));
+    if (dir === undefined) return undefined;
+    const sessions = await scanLive(dir, this.options.claudeLive);
+    const found = sessions.find((session) => session.sessionId === nativeId);
+    // Missing can also mean the file was read while Claude was writing it: leave that to the regular scan.
+    if (found) this.live.set(dir, sessions);
+    return found;
   }
 
   /** The session file on this computer, or null when there is none. */
@@ -520,6 +543,10 @@ export class SessionDiscovery {
         if (next.route?.via !== "inbox") delete next.route;
         // a session in a live nex_bot terminal is not stopped, whatever its files say
         if (next.state === "stopped") next.state = "idle";
+        if (this.options.changingSettings?.(ref)) {
+          next.state = "running";
+          delete next.waitingFor;
+        }
         delete next.writerUnknown;
         merged.set(ref, next);
       }
