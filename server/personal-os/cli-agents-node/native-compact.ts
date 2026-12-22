@@ -42,21 +42,25 @@ export function compactScreenFailure(screen: string): boolean {
 
 const CLAUDE_DIVIDER_LINE = /^[─━═-]{3,}$/;
 const CLAUDE_STATUS_LINE = /^(?:>>|⏵⏵|⏸|\?\s*for shortcuts\b|(?:bypass permissions|accept edits|plan mode|shift\+tab to cycle|context left|auto-compact)\b)/i;
-const CLAUDE_PLACEHOLDER_TEXT = /^(?:Try\s+["“].+["”]|Ask\s+Claude\b.*|Type\s+a\s+message\b.*)$/i;
+const CLAUDE_PLACEHOLDER_TEXT = /^(?:Try\s+["“].+["”]|Ask\s+Claude\b.*|Type\s+a\s+message\b.*|Send a message to try again)$/i;
 
 /** A nonempty line, including a wrapped continuation below the chevron,
  * might be the person's draft. Do not clear it or try a probe keystroke. */
-export function emptyClaudePrompt(screen: string): boolean {
+export function claudeComposer(screen: string): "empty" | "draft" | "unknown" {
   const lines = screen.trimEnd().split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(-10);
-  if (!lines.length) return false;
-  if (/esc to (?:interrupt|cancel)|enter to (?:confirm|continue)/i.test(lines.join("\n"))) return false;
+  if (!lines.length) return "unknown";
+  if (/esc to (?:interrupt|cancel)|enter to (?:confirm|continue)/i.test(lines.join("\n"))) return "unknown";
   // Exclude bottom mode/status lines such as `>> bypass permissions on (shift+tab to cycle)`.
   const box = lines.findLastIndex(line => /^❯(?:\s|$)/.test(line) || (/^>(?!>)(?:\s|$)/.test(line) && !CLAUDE_STATUS_LINE.test(line)));
-  if (box < 0) return false;
+  if (box < 0) return "unknown";
   const rest = lines[box].replace(/^[❯>]\s*/, "").trim();
-  if (rest && !CLAUDE_PLACEHOLDER_TEXT.test(rest)) return false;
+  if (rest && !CLAUDE_PLACEHOLDER_TEXT.test(rest)) return "draft";
   const next = lines[box + 1];
-  return !next || CLAUDE_DIVIDER_LINE.test(next) || CLAUDE_STATUS_LINE.test(next) || /shift\+tab to cycle|\?\s*for shortcuts/i.test(next);
+  return !next || CLAUDE_DIVIDER_LINE.test(next) || CLAUDE_STATUS_LINE.test(next) || /shift\+tab to cycle|\?\s*for shortcuts/i.test(next) ? "empty" : "unknown";
+}
+
+export function emptyClaudePrompt(screen: string): boolean {
+  return claudeComposer(screen) === "empty";
 }
 
 type Outcome = "complete" | "failed" | "unknown";

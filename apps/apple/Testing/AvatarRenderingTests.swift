@@ -1,9 +1,54 @@
 import XCTest
 import SwiftUI
 import NexClientKit
+#if os(macOS)
+import QuartzCore
+#endif
 @testable import NexRenderFixture
 
 final class AvatarRenderingTests: XCTestCase {
+    #if os(macOS)
+    @MainActor func testMacPlushLoopsStopAndSwitchWithoutStaleAnimations() throws {
+        let view = MacPlushLoop.Portrait(frame: .zero)
+        let idle = try XCTUnwrap(MacPlushLoop(avatar: .blue, state: .idle, size: 144))
+        view.configure(idle)
+        let coat = try XCTUnwrap(view.layer?.sublayers?.first)
+        let eyes = try XCTUnwrap(coat.sublayers?.first)
+        XCTAssertNil(eyes.animation(forKey: "blink")) // No window yet.
+        view.setPlaying(true)
+        let body = try XCTUnwrap(coat.animation(forKey: "body") as? CAKeyframeAnimation)
+        XCTAssertEqual(body.duration, PlushMotion.idlePeriod)
+        XCTAssertEqual(body.repeatCount, .infinity)
+        XCTAssertEqual(eyes.animation(forKey: "blink")?.duration, PlushMotion.blinkPeriod)
+        XCTAssertNil(eyes.animation(forKey: "gaze"))
+        view.configure(idle)
+        XCTAssertNotNil(coat.animation(forKey: "body")) // Identical updates keep playing.
+        view.setPlaying(false)
+        XCTAssertNil(coat.animation(forKey: "body"))
+        view.setPlaying(true)
+
+        let thinking = try XCTUnwrap(MacPlushLoop(avatar: .green, state: .thinking, size: 40))
+        view.configure(thinking)
+        XCTAssertNil(coat.animation(forKey: "body"))
+        view.setPlaying(true)
+        XCTAssertNil(coat.animation(forKey: "body"))
+        XCTAssertEqual(eyes.animation(forKey: "gaze")?.duration, PlushMotion.thinkingPeriod)
+        XCTAssertEqual(coat.bounds.width, 40)
+        view.setPlaying(false)
+        XCTAssertNil(eyes.animation(forKey: "blink"))
+        XCTAssertNil(eyes.animation(forKey: "gaze"))
+        view.setPlaying(true)
+        XCTAssertNotNil(eyes.animation(forKey: "blink"))
+    }
+
+    @MainActor func testMacPlushLoopOnlyHandlesRepeatingStates() {
+        for state in CompanionState.allCases {
+            let loop = MacPlushLoop(avatar: .blue, state: state, size: 144)
+            XCTAssertEqual(loop != nil, [.idle, .thinking, .working, .approval].contains(state))
+        }
+    }
+    #endif
+
     @MainActor func testUserPortraitsRenderAtAccountAndPreviewSizes() throws {
         for avatar in UserAvatarPreset.allCases {
             XCTAssertNotNil(PlushArtwork.image("user-" + avatar.rawValue, small: true))

@@ -10,7 +10,7 @@ import type { ForgetPlan } from "./memory-privacy.ts";
 type Action = "reset_memory" | "delete";
 type Ticket = { bot: string; action: Action; revision: string; expires: number };
 export class AssistantLifecycle {
-  onExternalDeleted?: (deviceId: string) => void;
+  onExternalDeleted?: (botId: string, deviceId?: string | null) => void;
   private previews = new Map<string, Ticket>();
   private sweeping?: Promise<void>;
   private failedObjects = new Set<string>();
@@ -104,7 +104,7 @@ export class AssistantLifecycle {
       s.run("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1");
       s.audit("agent."+action,"bot",bot,{operationId:request,replacement});
     });
-    if (external?.linked_device_id) this.onExternalDeleted?.(String(external.linked_device_id));
+    if (external) this.onExternalDeleted?.(bot, external.linked_device_id ? String(external.linked_device_id) : null);
     this.previews.delete(preview);
     this.runtime.memory.personal.pause(bot);
     for(const run of this.runtime.maintenance.values()) if(run.botId===bot)this.runtime.stopMaintenance(run.conversationId);

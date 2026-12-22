@@ -759,7 +759,7 @@ export interface SendRetry {
 
 export class UncertainSendError extends CliApiError {
   constructor(status: number, readonly retry?: SendRetry) {
-    super("发送结果待确认", "unknown", status, "发送结果待确认");
+    super("发送失败，请重试", "unknown", status, "发送失败，请重试");
   }
 }
 

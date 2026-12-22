@@ -40,12 +40,12 @@ export interface QueueTrayProps {
 }
 
 const statusLabels = {
-  pending: "排队中", claimed: "投递中", uncertain: "待确认", failed: "发送失败",
-  sent: "已投递", confirmed: "已投递", withdrawn: "已撤销",
+  pending: "排队中", claimed: "已发送", uncertain: "发送失败", failed: "发送失败",
+  sent: "已发送", confirmed: "已发送", withdrawn: "已撤销",
 } satisfies Record<CliQueueEntry["status"], string>;
 
 const queuePauseReasons: Record<string, string> = {
-  stopped: "（已停止）", uncertain: "（结果待确认）", failed: "（有失败条目）", device_offline: "（电脑离线）",
+  stopped: "（已停止）", uncertain: "（有失败条目）", failed: "（有失败条目）", device_offline: "（电脑离线）",
 };
 
 /** Queue arrow icon matching the docked composer tray design. */
@@ -88,7 +88,7 @@ function Action({ icon: Icon, label, type = "button", ...props }: ComponentProps
 }
 
 /**
- * Delivered handoff bubble inside the transcript (shown only after an entry has been dispatched
+ * Handoff bubble inside the transcript (shown once Core has taken an entry
  * and before the CLI's native user record arrives, with no queue mutation controls).
  */
 export function QueuedMessage({ entry }: QueuedMessageProps) {
@@ -212,7 +212,7 @@ function QueueTrayRow({
   const withdrawable = mutable || (entry.version > 0 && conflictVersion !== entry.version && entry.status === "uncertain");
   const stale = !busy && draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
-  const standardError = isCliErrorCode(entry.errorCode) ? CLI_ERROR_TEXT[entry.errorCode] : undefined;
+  const standardError = isCliErrorCode(entry.errorCode) && entry.errorCode !== "unknown" ? CLI_ERROR_TEXT[entry.errorCode] : undefined;
   const statusDetail = entry.status === "failed"
     ? (engine === "codex" && entry.errorCode === "read_only"
       ? userErrorText(entry.errorMessage, "Codex 未就绪，请检查终端")
@@ -297,8 +297,7 @@ function QueueTrayRow({
 
   const preview = queuePreviewText(entry.text, entry.pasteRanges);
   const draftText = draft ? composeDraftText(draft) : "";
-  const showStatusBadge = entry.status !== "pending" && !terminal;
-  const warning = entry.status === "uncertain" || entry.status === "failed";
+  const failed = entry.status === "uncertain" || entry.status === "failed";
 
   return (
     <div className="na-queue-message" ref={rowRef} tabIndex={-1} data-status={entry.status} data-testid={entry.version === 0 ? "cli-user-echo" : undefined}>
@@ -368,8 +367,8 @@ function QueueTrayRow({
         <div className="na-queue-row" aria-busy={busy}>
           <span className="na-queue-row-icon"><QueueIcon size={15} /></span>
           <span className="na-queue-row-text" title={preview}>{preview}</span>
-          {showStatusBadge ? (
-            <output className="na-queue-status" data-warning={warning ? "1" : undefined} title={statusDetail}>
+          {failed ? (
+            <output className="na-queue-status" data-warning="1" title={statusDetail}>
               {statusDetail ?? statusLabel}
             </output>
           ) : null}

@@ -1109,11 +1109,11 @@ private struct AssistantFrame<Content: View>: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if showAvatar, let bot {
-                if bot.externalLinkedDeviceID != nil {
+                if bot.isExternalBot {
                     ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { ui.openSettings(.devices) }) {
                         AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26)
                     }
-                    .help("唤醒或管理云电脑")
+                    .help(bot.externalLinkedDeviceID != nil ? "唤醒或管理云电脑" : "查看连接状态")
                     .padding(.bottom, avatarLift)
                 } else {
                     AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26).padding(.bottom, avatarLift)

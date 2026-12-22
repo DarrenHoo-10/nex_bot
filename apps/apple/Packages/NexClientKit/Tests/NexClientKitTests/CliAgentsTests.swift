@@ -107,6 +107,51 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(blocks[2], .notice(id: "e2", level: .error, text: "电脑离线"))
         XCTAssertFalse(CliTranscript.isCommandRecord("what does <command-name> mean?"))
         XCTAssertEqual(CliTranscript.modelFailureReason("API Error: 529 {\"type\":\"overloaded_error\"}"), "模型服务暂时不可用")
+        XCTAssertEqual(CliTranscript.modelFailureReason("Connection error."), "连接不上模型服务")
+        XCTAssertEqual(CliTranscript.modelFailureReason("HTTP 500: boom"), "模型服务暂时不可用")
+        XCTAssertEqual(CliTranscript.modelFailureReason("Request timed out"), "模型服务响应超时")
+    }
+
+    func testTranscriptFoldsRepeatedErrorsAndHidesRecoveredErrorsIntoDetails() {
+        let grouped = CliTranscript.group([
+            CliItem(id: "u1", ts: 1, kind: .user, text: "查一下"),
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "Connection error.", level: .error),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "ECONNRESET: Connection error.", level: .error),
+            CliItem(id: "e3", ts: 4, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+            CliItem(id: "e4", ts: 5, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+        ])
+        XCTAssertEqual(grouped.map(\.id), ["u1", "e1", "e3"])
+        XCTAssertEqual(grouped[1], .notice(id: "e1", level: .error, text: "模型调用失败：连接不上模型服务（×2）"))
+        XCTAssertEqual(grouped[2], .notice(id: "e3", level: .error, text: "任务未能完成，请稍后再试。（×2）"))
+
+        let legacy = CliTranscript.conversation([
+            CliItem(id: "u1", ts: 1, kind: .user, text: "优化性能"),
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+            CliItem(id: "t1", ts: 4, kind: .tool, name: "Bash", input: "ls", status: .ok),
+            CliItem(id: "a1", ts: 5, kind: .assistant, text: "已完成优化"),
+        ], active: false)
+        XCTAssertEqual(legacy.first?.items.map(\.id), ["u1", "a1"])
+        XCTAssertEqual(legacy.first?.localDetails?.map(\.id), ["e1", "e2", "t1"])
+
+        var head = CliItem(id: "u1", ts: 1, kind: .user, text: "优化性能", turnId: "t1")
+        head.turnInfo = CliTurnInfo(state: .ended, startedAt: 1, endedAt: 1000, hasDetails: true, revision: "r1")
+        let projectedEnded = CliTranscript.conversation([
+            head,
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t1"),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t1"),
+        ], active: false)
+        XCTAssertEqual(projectedEnded.first?.items.map(\.id), ["u1"])
+
+        var failedHead = CliItem(id: "u2", ts: 1, kind: .user, text: "进度如何了", turnId: "t2")
+        failedHead.turnInfo = CliTurnInfo(state: .failed, startedAt: 1, endedAt: 10, hasDetails: false, revision: "r2")
+        let projectedFailed = CliTranscript.conversation([
+            failedHead,
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t2"),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t2"),
+        ], active: false)
+        XCTAssertEqual(projectedFailed.first?.items.map(\.id), ["u2", "e1"])
+        XCTAssertEqual(projectedFailed.first?.items.last?.text, "任务未能完成，请稍后再试。（×2）")
     }
 
     func testTranscriptUnwrapsPastedTextAndMarksReplyConclusions() {
@@ -1355,6 +1400,8 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliTranscript.summarizeUserMessage(raw), "1、设备在线标识应该是亮绿色")
         XCTAssertEqual(CliTurnText.request(raw), "1、设备在线标识应该是亮绿色")
         XCTAssertEqual(CliQueuedEntry.echoText(raw), "1、设备在线标识应该是亮绿色")
+        // The terminal lost a line break: still the same message.
+        XCTAssertEqual(CliQueuedEntry.echoText("第一行\n第二行"), CliQueuedEntry.echoText("第一行第二行"))
 
         let wrapped = "<pasted_content id=\"1\"><nexbot-memory-context>\n## NexBot 项目记忆摘要（nex_bot）\n- [observation] 转义标签：内部含 <\\/nexbot-memory-context> 文本\n</nexbot-memory-context>\n\n真正的问题</pasted_content>"
         let parsedWrapped = CliTranscript.parseLeadingMemoryContext(wrapped)

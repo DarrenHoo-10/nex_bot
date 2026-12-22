@@ -6,7 +6,7 @@ import path from "node:path";
 import { imageDimensions } from "../../../shared/provider-icon.ts";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { CliOp, CliOpArgs, CliSessionRef, DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLAUDE_SETTING_DRAFT_HINT, type CliOp, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./bridge.ts";
 import { sealCliFile } from "../cli-oss.ts";
@@ -2654,6 +2654,53 @@ describe("media localization and startup prompts", () => {
     expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet", "/effort", "继续"]);
     expect(t.fake.pressed).toEqual(["down", "enter", ...Array(6).fill("left"), "right", "right", "s"]);
     expect(t.messages.filter(m => m.type === "cli.request")).toHaveLength(0);
+  });
+
+  // Claude Code 2.1.355 on a wide terminal: the Ultracode switch shares the row with the levels.
+  const wideSlider = [
+    "  Effort",
+    "       Faster                             Smarter",
+    "       ────────────────────▲─────────────────────      Ultracode  off",
+    "       low     medium     high     xhigh      max      tab to toggle",
+    "  ←/→ to adjust · s to use this session only · enter to save · esc to cancel",
+  ].join("\n");
+
+  it("picks an effort when the Ultracode switch shares the slider's row", async () => {
+    const t = await settingSession();
+    hc.onSend = (term, { text }) => { if (text === "/effort") term.screen = wideSlider; };
+    hc.onKeys = (term, keys) => {
+      if (keys[0] === "s") term.screen = "❯ /effort\n ⎿ Set effort level to xhigh (this session only)\n❯ ";
+    };
+    expect(await t.call("send", { ref: t.ref, claudeSettings: { effort: "xhigh" }, text: "继续" })).toMatchObject({ ok: true });
+    expect(t.fake.pressed).toEqual([...Array(6).fill("left"), "right", "right", "right", "s"]);
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/effort", "继续"]);
+  });
+
+  it("switches the model after a failed model call", async () => {
+    const t = await settingSession();
+    t.fake.status = { state: "error" };
+    t.fake.screen = "∷ API Error: 502 status code (no body).\n────────\n❯ Send a message to try again\n────────";
+    hc.onSend = (term, { text }) => { if (text !== "继续") term.screen = "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ "; };
+    expect(await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" })).toMatchObject({ ok: true });
+    expect(t.fake.sent.map(item => item.text)).toEqual(["/model sonnet", "继续"]);
+  });
+
+  it("waits out a footer redraw after a finished turn", async () => {
+    const t = await settingSession();
+    t.fake.status = { state: "done" };
+    const footer = "────────\n❯ \n────────\n ⏵⏵ bypass permissions on (shift+tab to cycle)";
+    t.fake.screen = `${footer} · ← for agents`;
+    setTimeout(() => { t.fake.screen = footer; }, 60);
+    hc.onSend = (term, { text }) => { if (text !== "继续") term.screen = "❯ /model sonnet\n ⎿ Set model to Sonnet\n❯ "; };
+    expect(await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" })).toMatchObject({ ok: true });
+  });
+
+  it("says so when the terminal's input box holds unsent text", async () => {
+    const t = await settingSession();
+    t.fake.screen = "────────\n❯ half a sentence\n────────";
+    expect(await t.call("send", { ref: t.ref, claudeSettings: { model: "sonnet" }, text: "继续" }))
+      .toMatchObject({ ok: false, error: { code: "read_only", message: CLAUDE_SETTING_DRAFT_HINT } });
+    expect(t.fake.sent).toEqual([]);
   });
 
   it("never approves a tool or sends the message when a tool dialog replaces the cache prompt", async () => {

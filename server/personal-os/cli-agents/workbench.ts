@@ -9,7 +9,7 @@
 // or interrupt at a time, through the hub.
 import { createHash } from "node:crypto";
 import {
-  CLAUDE_SETTING_HINT,
+  isClaudeSettingHint,
   CLI_COMPACT_BUSY_HINTS,
   CLI_LIMITS,
   MAX_SEND_TEXT,
@@ -62,7 +62,7 @@ const ALLOWED_FAILED_SEND_HINTS = new Set([
 ]);
 
 function isAllowedReadOnlyHint(message: unknown): message is string {
-  return typeof message === "string" && (isCodexInputHint(message) || message === CLAUDE_SETTING_HINT || CLAUDE_COMPACT_HINTS.has(message));
+  return typeof message === "string" && (isCodexInputHint(message) || isClaudeSettingHint(message) || CLAUDE_COMPACT_HINTS.has(message));
 }
 
 function isAllowedFailedSendHint(message: unknown): message is string {
@@ -230,6 +230,8 @@ const fingerprintOf = (input: Pick<WorkbenchSubmitInput, "text" | "pasteRanges" 
 
 const questionGuidance = (text: string): string => "用户取消了当前提问，改为以下指示：\n" + text;
 const normalizeReconcileText = (text: string): string => text.replace(/\r\n/g, "\n").trim();
+/** A busy terminal can drop a line break out of a paste; the message is still the one that was sent. */
+const withoutLineBreaks = (text: string): string => normalizeReconcileText(text).replace(/\n/g, "");
 
 export class CliAgentWorkbench {
   /** Single-flight per logical session: a re-entrant pump sets this and runs once more. */
@@ -2389,7 +2391,7 @@ export class CliAgentWorkbench {
       if (error instanceof TrackedOpError) {
         const { code, message } = error.error;
         const allowed = (code === "read_only" && ((ref.startsWith("codex:") && isCodexInputHint(message)) ||
-          (ref.startsWith("claude:") && message === CLAUDE_SETTING_HINT) || (compact && isAllowedReadOnlyHint(message))))
+          (ref.startsWith("claude:") && isClaudeSettingHint(message)) || (compact && isAllowedReadOnlyHint(message))))
           || (compact && code === "busy" && isCompactBusyHint(message))
           || (!compact && isAllowedFailedSendHint(message));
         return new DispatchFailure(error.opId, code, allowed ? message : undefined);
@@ -3370,7 +3372,7 @@ export class CliAgentWorkbench {
         !usedIds.has(item.id) &&
         !baseline?.knownUserIds.has(item.id) &&
         item.ts >= minTs &&
-        normalizeReconcileText(item.text) === expected,
+        withoutLineBreaks(item.text) === withoutLineBreaks(expected),
       );
       if (!matched) continue;
       const updated = Number(this.store.run(

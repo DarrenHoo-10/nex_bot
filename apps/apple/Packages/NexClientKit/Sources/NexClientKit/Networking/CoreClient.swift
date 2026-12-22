@@ -337,6 +337,8 @@ extension CoreClient {
         public var linkedDeviceId: String?
         public var wakeStatus: String?
         public var wakeError: String?
+        public var signalLastSeenAt: Double?
+        public var checkinEveryMinutes: Int?
         public var expiresAt: Double
     }
 

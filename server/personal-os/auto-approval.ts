@@ -8,6 +8,7 @@ import { appOnlyApproval } from "./channel-tasks.ts";
 import { CORE_REQUEST_PREFIX, type CliAgentHub } from "./cli-agents/hub.ts";
 import { selectedConnection } from "./cli-agents/model-selection.ts";
 import type { TaskRuntime } from "./runtime.ts";
+import { opensDocument } from "./memory-shares.ts";
 import type { CoreStore } from "./store.ts";
 import type { Vault } from "./vault.ts";
 
@@ -209,7 +210,8 @@ export class AutoApproval {
     const row = this.store.get(`SELECT a.id,a.argument_hash,a.expires_at,c.tool_name,c.arguments_json,c.authorization_snapshot_json,c.task_id,t.objective,b.name
       FROM approvals a JOIN tool_calls c ON c.id=a.tool_call_id JOIN tasks t ON t.id=c.task_id JOIN bots b ON b.id=c.bot_id
       WHERE c.id=? AND a.status='pending' AND a.workspace_id=? AND a.owner_user_id=?`, callId, this.store.workspace, this.store.owner);
-    if (!row || appOnlyApproval(row.tool_name, row.arguments_json, row.authorization_snapshot_json) || String(row.tool_name).startsWith("ask.")) return false;
+    if (!row || appOnlyApproval(row.tool_name, row.arguments_json, row.authorization_snapshot_json) || String(row.tool_name).startsWith("ask.")
+      || opensDocument(JSON.parse(String(row.arguments_json)) as Record<string, unknown>)) return false;
     const id = String(row.id);
     const lastInput = () => this.store.get("SELECT max(input_seq) seq FROM conversation_inputs WHERE task_id=? AND status='accepted'", row.task_id)?.seq;
     const inputSeq = lastInput();

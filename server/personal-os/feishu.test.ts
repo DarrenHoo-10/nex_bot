@@ -310,6 +310,28 @@ describe("feishu connector in disposable Core", () => {
     expect(f.app.store.get("SELECT name FROM bots WHERE id=?", String(f.bot.id))?.name).toBe("秘书");
   }, 60_000);
 
+  it("opens a memory document to a group from the owner's private chat only after the owner confirms the card", async () => {
+    const f = await fixture();
+    await f.connectFake();
+    const connector = (await f.state()).apps[0], { store } = f.app;
+    store.run("INSERT INTO feishu_group_settings(app_id,chat_id,name,updated_at) VALUES('cli_fake','oc_team','测试群',?)", Date.now());
+    const documentId = String(f.app.runtime.memory.write(String(f.bot.id), { title: "经典语句", content: "包的兄弟：有人问能不能搞定时用。" }).documentId);
+    f.model.scripts.push(
+      { kind: "openai-tool", calls: [{ id: "share", name: "broker", args: JSON.stringify({ action: "connector.call", connectorId: connector.id, connectorVersion: connector.version, tool: "feishu_group_memory", parameters: { operation: "share", document_id: documentId, chat_id: "oc_team" } }) }] },
+      { kind: "openai-text", text: "测试群已经可以用了" },
+    );
+    f.fake.deliver("cli_fake", messageEvent({ messageId: "om_share", chatId: "oc_owner", senderOpenId: "ou_owner", content: JSON.stringify({ text: "让测试群用上经典语句" }) }));
+    await until(() => f.fake.sent.some((entry) => String(entry.body.content ?? "").includes("允许群「测试群」使用《经典语句》")));
+    const shared = () => store.get("SELECT 1 AS ok FROM memory_document_shares WHERE document_id=? AND chat_id='oc_team'", documentId)?.ok === 1;
+    expect(shared()).toBe(false);
+    const approval = store.get("SELECT id,argument_hash FROM approvals WHERE status='pending'")!;
+    const click = (openId: string) => f.fake.card("cli_fake", cardActionEvent({ openId, value: { kind: "approval", id: approval.id, hash: approval.argument_hash, decision: "allow" } }));
+    expect(await click("ou_member")).toMatchObject({ toast: { type: "error" } });
+    expect(shared()).toBe(false);
+    expect(await click("ou_owner")).toMatchObject({ toast: { type: "success", content: "已同意" } });
+    await until(shared);
+  }, 60_000);
+
   it("binds the owner through the bind code for an existing app", async () => {
     const f = await fixture();
     expect((await f.api("feishu/save", { appId: "cli_manual", appSecret: "manual-secret", brand: "feishu", botId: f.bot.id })).status).toBe(200);

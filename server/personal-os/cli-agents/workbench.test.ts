@@ -1056,7 +1056,7 @@ describe("uncertain outcomes", () => {
     device.onOp = (message) => message.op === "steer" ? { ok: false, error: { code: "unknown" } } : { ok: true, result: { turn: 1, started: false } };
     const next = await f.call("cli-agents/send", { key, text: "下一条排队", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
     expect(next.data.status).toBe("pending");
-    const steered = await f.call("cli-agents/send", { key, text: "为啥需要单独标签表?", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
+    const steered = await f.call("cli-agents/send", { key, text: "为啥需要\n单独标签表?", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
     expect(steered.data.status).toBe("uncertain");
     expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
 
@@ -1066,6 +1066,7 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
 
     // Once Codex flushes the steered message into the rollout, Core confirms it and unpauses the queue.
+    // The terminal may have lost a line break on the way.
     device.send({ type: "cli.items", ref, items: [{ kind: "user", id: "u-new", ts: Date.now(), text: "为啥需要单独标签表?" }] });
     await until(() => f.app.cliWorkbench.queueForSessionKey(key)?.paused === false, "uncertain steer reconciled from transcript");
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.map((e) => [e.text, e.status])).toEqual([["下一条排队", "pending"]]);

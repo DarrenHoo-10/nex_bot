@@ -17,7 +17,7 @@ private struct ExternalBotOption: Identifiable {
 
     static let all: [ExternalBotOption] = [
         .init(id: "grok", name: "Grok Bot", vendor: "xAI", subtitle: "xAI · 自动关联云电脑", assetName: "external-grok", isCircular: false),
-        .init(id: "muse", name: "Muse", vendor: "Meta", subtitle: "Meta · 个人云端助手", assetName: "external-muse", isCircular: true),
+        .init(id: "muse", name: "Muse", vendor: "Meta", subtitle: "Meta · 实时监听助手", assetName: "external-muse", isCircular: true),
     ]
 }
 
@@ -84,7 +84,10 @@ struct ExternalBotSheet: View {
                 if next.status == "expired" { return }
                 if next.status == "paired" {
                     if linkedDeadline == nil { _ = await workspace.refresh() }
-                    guard selectedPlatform == "grok", next.linkedDeviceId == nil else { return }
+                    let waitingGrokDevice = selectedPlatform == "grok" && next.linkedDeviceId == nil
+                    let signalLive = next.signalLastSeenAt.map { Date().timeIntervalSince1970 * 1000 - $0 < 120_000 } ?? false
+                    let waitingMuseSignal = selectedPlatform == "muse" && !signalLive && next.checkinEveryMinutes == nil
+                    guard waitingGrokDevice || waitingMuseSignal else { return }
                     if linkedDeadline == nil { linkedDeadline = Date().addingTimeInterval(60) }
                 }
             }
@@ -93,7 +96,7 @@ struct ExternalBotSheet: View {
 
     private var header: some View {
         HStack {
-            if selectedPlatform != nil && initialPlatform == nil {
+            if selectedPlatform != nil && rebindBotID == nil {
                 Button {
                     selectedPlatform = nil
                     pairing = nil
@@ -214,9 +217,25 @@ struct ExternalBotSheet: View {
 
             HStack {
                 if isPaired, let botID = status?.botId {
+                    let signalLive = status?.signalLastSeenAt.map { Date().timeIntervalSince1970 * 1000 - $0 < 120_000 } ?? false
+                    let pairedText: String = if status?.linkedDeviceId != nil {
+                        "已连接 · 已关联云电脑"
+                    } else if option.id == "muse" {
+                        if signalLive {
+                            "已连接 · 实时监听中"
+                        } else if let mins = status?.checkinEveryMinutes {
+                            "已连接 · 每 \(mins) 分钟巡检"
+                        } else {
+                            "已配对 · 等待监听就绪…"
+                        }
+                    } else if option.id == "grok" {
+                        "已配对 · 等待关联云电脑…"
+                    } else {
+                        "已连接"
+                    }
                     HStack(spacing: 8) {
                         Circle().fill(Color.green).frame(width: 8, height: 8)
-                        Text(status?.linkedDeviceId != nil ? "已连接 · 已关联云电脑" : "已连接")
+                        Text(pairedText)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(Theme.foreground)
                     }
@@ -310,8 +329,9 @@ struct ExternalBotSheet: View {
     }
 }
 
-/// Lightweight native menu shown when tapping a linked external bot's avatar.
-/// Matches the Agent session list context menu without modal sheets or card chrome.
+/// Lightweight native menu shown when tapping an external bot's avatar.
+/// Shows wake/sleep controls when linked to a cloud computer (Grok Bot), or live
+/// signal/checkin status and one-tap rebind for signal-hook bots (Muse).
 struct ExternalBotDeviceMenu<MenuLabel: View>: View {
     let workspace: WorkspaceStore
     let botID: String
@@ -320,6 +340,7 @@ struct ExternalBotDeviceMenu<MenuLabel: View>: View {
     @ViewBuilder var label: () -> MenuLabel
     @State private var busy = false
     @State private var errorText: String?
+    @State private var showRebind = false
 
     private var bot: Bot? { workspace.bot(botID) }
     private var deviceID: String? { bot?.externalLinkedDeviceID }
@@ -328,16 +349,29 @@ struct ExternalBotDeviceMenu<MenuLabel: View>: View {
     private var wakeFailed: Bool { bot?.externalWakeStatus == "failed" }
     private var connected: Bool { workspace.connection == .connected }
 
-    private var statusText: String {
+    private var deviceStatusText: String {
         if busy { return online ? "正在休眠…" : "唤醒中…" }
         if online { return "在线" }
         if wakeFailed { return "唤醒失效" }
         return "休眠"
     }
 
+    private var signalStatusText: String {
+        if bot?.isExternalSignalLive == true { return "实时监听" }
+        if let mins = bot?.externalCheckinEveryMinutes { return "每 \(mins) 分钟巡检" }
+        return "未在监听"
+    }
+
+    private var headerTitle: String {
+        if deviceID != nil {
+            return "\(deviceName) · \(deviceStatusText)"
+        }
+        return "\(bot?.name ?? "Muse") · \(signalStatusText)"
+    }
+
     var body: some View {
         Menu {
-            Section("\(deviceName) · \(statusText)") {
+            Section(headerTitle) {
                 if let deviceID {
                     if online {
                         Button {
@@ -354,12 +388,18 @@ struct ExternalBotDeviceMenu<MenuLabel: View>: View {
                         }
                         .disabled(busy || !connected)
                     }
-                }
-                if let onOpenDevices {
+                    if let onOpenDevices {
+                        Button {
+                            onOpenDevices()
+                        } label: {
+                            Label("查看设备", systemImage: "desktopcomputer")
+                        }
+                    }
+                } else if bot?.externalPlatform != nil {
                     Button {
-                        onOpenDevices()
+                        showRebind = true
                     } label: {
-                        Label("查看设备", systemImage: "desktopcomputer")
+                        Label("重新配对", systemImage: "arrow.clockwise")
                     }
                 }
             }
@@ -384,9 +424,12 @@ struct ExternalBotDeviceMenu<MenuLabel: View>: View {
         .menuIndicator(.hidden)
         #endif
         .fixedSize()
-        .accessibilityLabel("\(bot?.name ?? "Grok Bot") 设备操作")
+        .accessibilityLabel(deviceID != nil ? "\(bot?.name ?? "Grok Bot") 设备操作" : "\(bot?.name ?? "Muse") 连接状态")
         .onChange(of: online) { _, isOnline in
             if isOnline { errorText = nil }
+        }
+        .sheet(isPresented: $showRebind) {
+            ExternalBotSheet(workspace: workspace, initialPlatform: bot?.externalPlatform, rebindBotID: botID) { _ in }
         }
     }
 
