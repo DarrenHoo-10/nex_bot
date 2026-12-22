@@ -829,6 +829,13 @@ export async function createWorkspaceService(options: AppOptions) {
         if (!target || target === primary) return false;
         await target.handleRequest(request, response); return true;
       }
+      if (route === "/api/ext/v1/signal" && request.method === "GET") {
+        const rawKey = request.headers["x-nexbot-signal-key"];
+        const signalKey = typeof rawKey === "string" ? rawKey.trim() : "";
+        const target = apps().find((app) => app.externalBots.ownsSignalKey(signalKey));
+        if (!target || target === primary) return false;
+        await target.handleRequest(request, response); return true;
+      }
       if (route.startsWith("/api/ext/v1/")) {
         const extToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
         const target = apps().find((app) => app.externalBots.ownsToken(extToken));

@@ -395,7 +395,10 @@ export async function createPersonalApp(options: AppOptions) {
   const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
   externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
-  lifecycle.onExternalDeleted = deviceId => externalBots.forgetDevice(deviceId);
+  lifecycle.onExternalDeleted = (botId, deviceId) => {
+    externalBots.notifySignal(botId);
+    if (deviceId) externalBots.forgetDevice(deviceId);
+  };
   gateway.wakeInfo = deviceId => externalBots.deviceWakeInfo(deviceId);
   gateway.onWakeDevice = (deviceId, waitOnlineMs) => externalBots.wakeDevice(deviceId, { waitOnlineMs });
   cliHub.wakeableDevicesProvider = () => externalBots.wakeableDevices();
@@ -1075,6 +1078,24 @@ export async function createPersonalApp(options: AppOptions) {
         throttleLogin(remoteAddress);
         const data = await body(request);
         json(response, 200, externalBots.pair(data, options.publicOrigin ?? requestOrigin));
+        return;
+      }
+      if (url.pathname === "/api/ext/v1/signal" && request.method === "GET") {
+        const rawKey = request.headers["x-nexbot-signal-key"];
+        const signalKey = typeof rawKey === "string" ? rawKey.trim() : "";
+        if (!signalKey || !externalBots.ownsSignalKey(signalKey)) throw new IdentityError(401, "无效的信号密钥");
+        const waitParam = Number(url.searchParams.get("wait") ?? 0);
+        const waitSec = Number.isFinite(waitParam) ? waitParam : 0;
+        const after = url.searchParams.get("after") ?? "";
+        const ac = new AbortController();
+        const abort = () => ac.abort();
+        request.once("close", abort);
+        try {
+          const result = await externalBots.pollSignal(signalKey, { waitSec, after, signal: ac.signal });
+          if (!response.writableEnded) json(response, 200, result);
+        } finally {
+          request.off("close", abort);
+        }
         return;
       }
       const extToken = /^Bearer (nbext_[A-Za-z0-9_-]+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";

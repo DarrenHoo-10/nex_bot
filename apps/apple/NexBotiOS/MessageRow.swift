@@ -144,7 +144,7 @@ struct MessageRow: View {
             } else if message.role == "assistant" {
                 HStack(alignment: .bottom, spacing: 8) {
                     if groupEnd, let bot {
-                        if bot.externalLinkedDeviceID != nil {
+                        if bot.isExternalBot {
                             ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: onOpenDevices) {
                                 AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26)
                             }
