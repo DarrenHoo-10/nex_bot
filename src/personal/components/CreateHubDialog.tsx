@@ -281,14 +281,7 @@ export function CreateHubDialog({
               </button>
             </div>
             {onConnectExternal ? (
-              <div className="create-hub-external">
-                <button
-                  type="button"
-                  className="create-hub-external-title"
-                  onClick={() => onConnectExternal()}
-                >
-                  <strong>外部 Bot</strong>
-                </button>
+              <div className="create-hub-external" role="group" aria-label="外部 Bot">
                 <div className="create-hub-external-marks">
                   {EXTERNAL_BOT_PLATFORMS.map((item) => (
                     <button
