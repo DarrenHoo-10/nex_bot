@@ -1858,7 +1858,7 @@ describe("pause and detach", () => {
     claudeTranscript(CID(1), "persisted");
     const first = setup();
     await first.start();
-    const started = await first.call("continue", { ref: `claude:${CID(1)}`, effort: "xhigh" });
+    const started = await first.call("continue", { ref: `claude:${CID(1)}`, effort: "xhigh", permissions: "full" });
     const address = (started.result as { terminal: string }).terminal;
     await first.bridge.detach();
     bridges.length = 0;
@@ -1869,6 +1869,9 @@ describe("pause and detach", () => {
     expect(second.sessions().find((row) => row.nativeId === CID(1))).toMatchObject({ liveIn: "nexbot", state: "idle", effort: "xhigh" });
     const again = await second.call("continue", { ref: `claude:${CID(1)}` }, "reuse-terminal");
     expect((again.result as { terminal: string }).terminal).toBe(address);
+    // the mode is read back from the terminal's own arguments
+    expect(await second.call("continue", { ref: `claude:${CID(1)}`, permissions: "full" }, "same-mode")).toMatchObject({ ok: true, result: { terminal: address } });
+    expect(await second.call("continue", { ref: `claude:${CID(1)}`, permissions: "ask" }, "other-mode")).toMatchObject({ ok: false, error: { code: "busy" } });
     expect(hc.runs).toHaveLength(1);
   });
 });
@@ -2470,7 +2473,7 @@ describe("model relay self-heal", () => {
     firstOnStalePort();
     const t = setup({ hibernate: false });
     await t.start();
-    const reply = await t.call("continue", { ref: `claude:${CID(2)}` });
+    const reply = await t.call("continue", { ref: `claude:${CID(2)}`, permissions: "full" });
     expect(reply.ok).toBe(true);
     const address = (reply.result as { terminal: string }).terminal;
     const sent = await t.call("send", { ref: `claude:${CID(2)}`, text: "继续" }, "send-1", 20_000);
@@ -2480,6 +2483,7 @@ describe("model relay self-heal", () => {
     const fresh = hc.last();
     expect(fresh.address).not.toBe(address);
     expect(fresh.sent.map((entry) => entry.text)).toEqual(["继续"]);
+    expect(fresh.argv).toContain("--dangerously-skip-permissions");
   });
 
   it("reports herdr-core's refusal to start a terminal as the terminal component, never as an unknown outcome", async () => {

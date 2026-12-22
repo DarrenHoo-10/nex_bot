@@ -410,6 +410,15 @@ export function permissionFlags(engine: CliEngine, mode: CliLaunchOptions["permi
   return strategy.permissionFlags(mode);
 }
 
+/** The permission mode a terminal was launched with, read back from its argv (a client restart forgets it);
+ * undefined when it was launched without one. */
+export function launchedPermissions(engine: CliEngine, argv: readonly string[]): CliLaunchOptions["permissions"] {
+  return cliPermissionModes(engine).find((mode) => {
+    const flags = permissionFlags(engine, mode);
+    return flags.length > 0 && argv.some((_, at) => flags.every((flag, index) => argv[at + index] === flag));
+  });
+}
+
 /** The CLI arguments (without the executable). Dispatched through the harness launch strategy. */
 export function cliArgs(engine: CliEngine, mode: LaunchMode, ids: LaunchArgs = {}, options: PlatformOptions = {}): string[] {
   const strategy = launchStrategyFor(engine);

@@ -3310,6 +3310,14 @@ export class CliAgentHub {
     }
   }
 
+  /** A session opened outside NexBot has no recorded mode. The user resuming it gets full access, like every session
+   * opened here (user decision, 2026-12-23); automation, and a session that is already running, keep the CLI's own settings. */
+  private unrecordedPermission(actor: string, deviceId: string, key: string): CliPermissionMode | undefined {
+    const row = this.sessionRow(key);
+    if (!isHumanSendActor(actor) || row?.live_in === "nexbot" || row?.state === "running" || row?.state === "waiting") return undefined;
+    return this.supportsPermission(deviceId, "full") ? "full" : undefined;
+  }
+
   async continueSession(actor: string, key: string, launch: CliLaunchOptions = {}, accountId?: string): Promise<{ key: CliSessionKey; terminal?: string }> {
     if (launch.permissions === "full" && !isHumanSendActor(actor)) {
       throw new CliOpError("invalid", "只有用户本人可以把会话权限改成完全访问");
@@ -3319,7 +3327,8 @@ export class CliAgentHub {
     if (accountId !== undefined) this.requireFeature(parsed.deviceId, "accounts");
     const takeover = parsed.engine === "agy" && this.isAgyDesktopTakeover(actor, key, "continue");
     if (takeover && !this.supportsPermission(parsed.deviceId, "full")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
-    const permissions = takeover ? "full" : launch.permissions ?? this.sessionPermissions.get(key);
+    const permissions = takeover ? "full"
+      : launch.permissions ?? this.sessionPermissions.get(key) ?? this.unrecordedPermission(actor, parsed.deviceId, key);
     const caps = this.caps.get(parsed.deviceId);
     const effort = launch.effort ?? (!caps || hasCliFeature(caps, "launchOptions") ? this.sessionEfforts.get(key) : undefined);
     const effectiveLaunch: CliLaunchOptions = {

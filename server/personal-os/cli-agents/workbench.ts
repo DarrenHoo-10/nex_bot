@@ -40,7 +40,7 @@ import { isCodexInputHint } from "../codex-delivery.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { summarizeForTopic } from "./fork.ts";
-import { CliOpError, TrackedOpError, isTeamAssignment, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { CliOpError, DISPATCH_PERMISSIONS, TrackedOpError, isTeamAssignment, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import { editedPastes, recordPastes } from "./pastes.ts";
 import type { CliImages } from "./images.ts";
 
@@ -71,6 +71,12 @@ function isAllowedFailedSendHint(message: unknown): message is string {
 
 function isCompactBusyHint(message: unknown): message is string {
   return Object.values(CLI_COMPACT_BUSY_HINTS).some(hint => hint === message);
+}
+
+/** The mode a handed-off session starts in when the previous one had none recorded: full access for the user, as in
+ * every session opened here; automation cannot take it on its own. */
+function unrecordedPermission(actor: string): NonNullable<CliLaunchOptions["permissions"]> {
+  return isHumanSendActor(actor) ? DISPATCH_PERMISSIONS : "ask";
 }
 
 export interface WaitingSteer {
@@ -1155,7 +1161,7 @@ export class CliAgentWorkbench {
     const effectiveLaunch: CliLaunchOptions = {
       ...(updated.model && (supportsLaunchOptions || launch.model !== undefined) ? { model: updated.model } : {}),
       ...(updated.effort && (supportsLaunchOptions || launch.effort !== undefined) ? { effort: updated.effort } : {}),
-      ...(updated.permissions ? { permissions: updated.permissions } : { permissions: "ask" }),
+      permissions: updated.permissions ?? unrecordedPermission(actor),
     };
     if (effectiveLaunch.permissions && !this.hub.supportsPermission(startedSession.deviceId, effectiveLaunch.permissions)) {
       throw new CliOpError("invalid", "目标设备不支持所选权限模式");
@@ -1524,8 +1530,7 @@ export class CliAgentWorkbench {
           engine: effectiveSession.engine,
           model: existingPending?.model ?? (supportsLaunchOptions ? effectiveSession.model : undefined) ?? undefined,
           effort: existingPending?.effort ?? (supportsLaunchOptions ? effectiveSession.effort : undefined),
-          // Default to safe "ask" when the current session's permission mode is unknown.
-          permissions: existingPending?.permissions ?? effectiveSession.permissions ?? "ask",
+          permissions: existingPending?.permissions ?? effectiveSession.permissions ?? unrecordedPermission(actor),
         };
         const encrypted = this.store.encrypt(JSON.stringify(payload));
         this.store.transaction(() => {
@@ -1701,7 +1706,7 @@ export class CliAgentWorkbench {
       const launch: CliLaunchOptions = {
         ...(parsed.model && (allowInheritedLaunch || overrideLaunch?.model !== undefined) ? { model: parsed.model } : {}),
         ...(parsed.effort && (allowInheritedLaunch || overrideLaunch?.effort !== undefined) ? { effort: parsed.effort } : {}),
-        ...(parsed.permissions ? { permissions: parsed.permissions } : { permissions: "ask" }),
+        permissions: parsed.permissions ?? unrecordedPermission(actor),
       };
 
       const mapPreSendUnknown = (err: unknown): never => {
