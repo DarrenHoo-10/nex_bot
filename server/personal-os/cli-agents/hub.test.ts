@@ -2016,7 +2016,29 @@ describe("search, launch options and attachments", () => {
     await f.app.cliHub.continueSession("bot:fixture", keyOf(device, "app", "agy"));
     await f.app.cliHub.send("bot:fixture", keyOf(device, "app", "agy"), "hello");
     await f.app.cliHub.continueSession(OWNER, keyOf(device, "cli", "agy"));
-    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli" }]);
+    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli", permissions: "full" }]);
+  });
+
+  it("gives the user full access when a session without a recorded mode is resumed, and keeps a recorded one", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "unrecorded", { cap: { ...FULL, features: [...FULL.features, "permissions"] } });
+    device.sessions([
+      wire("outside", { state: "stopped" }), wire("automated", { state: "stopped" }), wire("chosen", { state: "stopped" }),
+      wire("live", { liveIn: "nexbot", terminal: "t" }), wire("busy", { state: "running", liveIn: "terminal" }),
+    ], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 5);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref } } : defaultOp(message);
+    const resumed = async (actor: string, id: string, launch = {}) => {
+      await f.app.cliHub.continueSession(actor, keyOf(device, id), launch);
+      return device.ops("continue").at(-1)!.args.permissions;
+    };
+    expect(await resumed(OWNER, "outside")).toBe("full");
+    expect(f.app.cliHub.session(keyOf(device, "outside"))?.permissions).toBe("full");
+    expect(await resumed("bot:fixture", "automated")).toBeUndefined();
+    await resumed(OWNER, "chosen", { permissions: "ask" });
+    expect(await resumed(OWNER, "chosen")).toBe("ask");
+    expect(await resumed(OWNER, "live")).toBeUndefined();
+    expect(await resumed(OWNER, "busy")).toBeUndefined();
   });
 
   it.each(["snapshot", "delta"])("restores Antigravity full access after a %s temporarily drops the session", async (inventory) => {

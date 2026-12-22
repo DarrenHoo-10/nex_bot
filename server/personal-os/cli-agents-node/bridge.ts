@@ -160,7 +160,7 @@ import {
   type HcState,
   type HcTerminal,
 } from "./hc.ts";
-import { LaunchError, PENDING_NATIVE_ID, clearCliCache, cliVersion, codexHasNoDaemonFlag, isCmdScript, launchEnv, planLaunch, resolveCli, terminalName, validateCwd } from "./launch.ts";
+import { LaunchError, PENDING_NATIVE_ID, clearCliCache, cliVersion, codexHasNoDaemonFlag, isCmdScript, launchEnv, launchedPermissions, planLaunch, resolveCli, terminalName, validateCwd } from "./launch.ts";
 import { CliLocalStore, type StoredReply } from "./local-store.ts";
 import { compressImagePreview, maxImageSourceBytes } from "../image-preview.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
@@ -3662,6 +3662,7 @@ export class CliAgentBridge {
       const storedTerminal = this.store.terminal(terminal.address);
       const sameTerminal = storedTerminal?.instance === instance && storedTerminal.engine === engine && storedTerminal.nativeId === (nativeId ?? PENDING_NATIVE_ID);
       const termEffort = reusableKnown?.effort ?? (sameTerminal ? storedTerminal?.effort : undefined);
+      const termPermissions = reusableKnown?.permissions ?? launchedPermissions(engine, terminal.argv ?? []);
       const termAccountId = reusableKnown?.accountId ?? provenLaunched?.accountId ?? null;
       const info: TerminalInfo = {
         address: terminal.address,
@@ -3680,7 +3681,7 @@ export class CliAgentBridge {
         pid: terminal.pid ?? reusableKnown?.pid ?? null,
         hcGeneration: activeHcGen,
         ...(termEffort ? { effort: termEffort } : {}),
-        ...(reusableKnown?.permissions ? { permissions: reusableKnown.permissions } : {}),
+        ...(termPermissions ? { permissions: termPermissions } : {}),
         ...(labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: reusableKnown?.firstCodexInput ?? { confirmed: false } } : {}),
         ...(reusableKnown?.nativeId === nativeId && reusableKnown?.codexStoppedAt ? { codexStoppedAt: reusableKnown.codexStoppedAt } : {}),
         ...(labels[TEAM_RUN_LABEL] ? { teamRun: labels[TEAM_RUN_LABEL] } : {}),
@@ -5082,13 +5083,14 @@ export class CliAgentBridge {
   }
 
   /** A message for a session stuck on a stale model relay address: resumes it on the relay served now
-   * (keeping the model it ran with) before the message goes out. The caller holds the session. */
+   * (keeping the model and permission mode it ran with) before the message goes out. The caller holds the session. */
   private async healStale(ref: CliSessionRef, budget: number): Promise<void> {
     const address = this.addressFor(ref);
     if (!address) return;
     const accountId = this.accountIdForTerminal(address, ref) ?? undefined;
+    const permissions = this.terminals.get(address)?.permissions;
     if (!(await this.retireStaleNow(ref, address))) return;
-    await this.opContinue({ ref, ...(accountId ? { accountId } : {}) }, Math.max(5000, budget));
+    await this.opContinue({ ref, ...(accountId ? { accountId } : {}), ...(permissions ? { permissions } : {}) }, Math.max(5000, budget));
   }
 
   private hasActiveLaunches(scopeKey?: string): boolean {
@@ -6828,6 +6830,8 @@ export class CliAgentBridge {
     await this.refreshTerminals();
     const mapped = this.addressFor(args.ref);
     if (mapped && beforeRecoveryLaunch) throw new OpFailure("open_elsewhere");
+    // read before the terminal is retired: its replacement keeps the mode unless the user chose another
+    const previousPermissions = mapped ? this.terminals.get(mapped)?.permissions : undefined;
     // already running in our terminal: verify the requested account AND permissions are known and match before reusing
     if (mapped && !(await this.retireStaleNow(args.ref, mapped))) {
       const termInfo = this.terminals.get(mapped);
@@ -6860,7 +6864,7 @@ export class CliAgentBridge {
     const [executable, hooks, launchOptions, extraEnv] = await Promise.all([
       this.cliPath(parsed.engine),
       features?.hooks ? this.hookLaunch(parsed.nativeId) : Promise.resolve(undefined),
-      this.launchOptions(parsed.engine, args, effectiveConfigDir, row.model),
+      this.launchOptions(parsed.engine, args, effectiveConfigDir, row.model, previousPermissions),
       this.driver(parsed.engine)?.extraEnv?.() ?? Promise.resolve({}),
     ]);
     const launchId = randomUUID();

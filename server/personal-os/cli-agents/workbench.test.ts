@@ -1402,6 +1402,8 @@ describe("notes", () => {
       expect(materialized.status).toBe(200);
       expect(materialized.data.key).toBe(newKey);
       const startArgs = device.ops("start").at(-1)?.args as Record<string, unknown>;
+      // the previous session had no recorded mode
+      expect(startArgs.permissions).toBe("full");
       if (withLaunchOptions) {
         expect(startArgs.effort).toBe("xhigh");
         expect(startArgs.model).toBe("opus");
