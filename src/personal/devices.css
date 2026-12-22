@@ -16,7 +16,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 16px;
+  margin-bottom: 6px;
 }
 
 .nb-devices-heading-text {

@@ -1,7 +1,6 @@
 /* Scheme A: Tone grouped connector catalog (Web / Windows / Android). */
 .connector-catalog {
   container: connector-directory / inline-size;
-  max-width: 760px;
 }
 
 .connector-catalog-heading {

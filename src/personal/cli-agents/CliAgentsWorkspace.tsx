@@ -15,7 +15,7 @@ import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
 import type { CliBotChoice } from "./ForkDialog";
-import { NewSessionComposer } from "./NewSessionComposer";
+import { NewSessionComposer, type NewSessionForm } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
@@ -31,7 +31,7 @@ import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameW
 import { TimelinePane } from "./timeline/TimelinePane";
 import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
-import { Composer, transferComposerDraft, type ComposerProps } from "./Composer";
+import { Composer, hasComposerDraft, transferComposerDraft, type ComposerProps } from "./Composer";
 import type { AttachmentPreview } from "./composer-additions";
 import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
@@ -615,7 +615,9 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   );
   const localNavigation = useState<"list" | "pane">("list");
   const [mobileView, setMobileView] = mobileNavigation ?? localNavigation;
-  const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
+  const [creating, setCreating] = useState<{ id: number; deviceId?: string; cwd?: string; resume?: NewSessionForm } | null>(null);
+  // An unsent new-session form survives looking at another session, so its folder and options stay as chosen.
+  const newSessionForm = useRef<NewSessionForm | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [peek, setPeek] = useState<{ key: CliSessionKey; anchor: HTMLElement | null } | null>(null);
   const openPeek = useCallback((key: CliSessionKey, anchor: HTMLElement | null = null) => {
@@ -895,7 +897,24 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, []);
   // The preview owns callbacks into one composer. Drop them before a different pane paints.
   useLayoutEffect(() => { setPastePreview(null); }, [active, selectedKey, creating, mobileView]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { navGenRef.current += 1; setPastePreview(null); setOrigin(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }, project = false) => {
+    const kept = newSessionForm.current;
+    let resume = kept && (kept.touched || hasComposerDraft(kept.draftKey)) ? kept : undefined;
+    // 「+」 on a project row names its folder. The message and the other options still carry over.
+    if (resume && project) {
+      const deviceId = next.deviceId ?? resume.deviceId;
+      resume = { ...resume, deviceId, dir: next.cwd ? { path: next.cwd, create: false } : null, git: undefined,
+        ...(deviceId === resume.deviceId ? {} : { choice: { model: "", effort: "" } }) };
+    }
+    navGenRef.current += 1;
+    setPastePreview(null);
+    setOrigin(null);
+    setCreating({ ...next, id: navGenRef.current, resume });
+    setPeek(null);
+    setMobileView("pane");
+    onExitSettings?.();
+  }, [onExitSettings, setMobileView]);
+  const keepNewSessionForm = useCallback((form: NewSessionForm) => { newSessionForm.current = form; }, []);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -914,7 +933,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     if (!sidebarList && mobileView === "pane" && loaded && emptyPane) leavePane();
   }, [sidebarList, mobileView, loaded, emptyPane, leavePane]);
   const openComposer = () => {
-    if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
+    if (creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
   };
   useEffect(() => {
@@ -1249,7 +1268,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         onPin={pin}
         canSpacePeek={canSpacePeek}
         reloadSessions={reload}
-        onNew={(deviceId, cwd) => create({ deviceId, cwd })}
+        onNew={(deviceId, cwd) => create({ deviceId, cwd }, true)}
         onHideProjectSessions={async (_device, projectSessions, hidden) => { await hideMany(projectSessions, hidden); }}
         onCreate={openComposer}
       />
@@ -1324,10 +1343,12 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
               )}
               {creating ? (
                 <NewSessionComposer
-                  key={`${creating.deviceId ?? ""}\n${creating.cwd ?? ""}`}
+                  key={creating.id}
                   devices={devices}
                   initialDeviceId={creating.deviceId}
                   initialCwd={creating.cwd}
+                  resume={creating.resume}
+                  onFormChange={keepNewSessionForm}
                   recents={recentFor}
                   source={dirSource}
                   calendarDays={workspaceTelemetry.overview?.calendar}
@@ -1337,6 +1358,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   onShowDirectory={() => setMobileView("list")}
                   onManageAccounts={review ? undefined : (deviceId, authAccountId) => setManagingAccounts({ deviceId, authAccountId })}
                   onLaunch={(request) => {
+                    newSessionForm.current = null;
                     setPastePreview(null);
                     const keepFocus = Boolean(document.activeElement?.matches("textarea"));
                     select(launcher.launch(request).key, keepFocus);

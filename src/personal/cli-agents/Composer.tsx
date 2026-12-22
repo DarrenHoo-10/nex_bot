@@ -152,6 +152,11 @@ function mergeById<T extends { id: string }>(older: readonly T[], newer: readonl
   return out;
 }
 
+export function hasComposerDraft(id:string){
+  const extra=getExtras(id);
+  return !!drafts.get(id)?.text.trim() || extra.files.length>0 || extra.restored.length>0 || extra.pastes.length>0;
+}
+
 export function discardComposerDraft(id:string){ drafts.delete(id);restoredRetries.delete(id);floatFailures.delete(id);floatPending.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
 
 /** What was typed while a session was being started follows it to the session it became. */

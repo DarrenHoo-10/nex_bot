@@ -1,5 +1,5 @@
 // Collaboration ("协作") preferences inside SettingsPage (design section 9.6).
-import { Select } from "../ui";
+import { Select, Switch } from "../ui";
 import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import type { CliEngine } from "../../../shared/cli-agents";
@@ -102,70 +102,76 @@ export function TeamSettings({ active }: { active: boolean }) {
         <h2>协作</h2>
       </div>
 
-      <section className="preferences-section">
-        <div className="preferences-section-heading">
-          <h3>派活方式</h3>
+      <div className="pref-groups">
+      <section className="pref-group" aria-label="派活方式">
+        <div className="pref-group-head">
+          <h3 className="pref-group-label">派活方式</h3>
           {saved ? <span className="preferences-saved"><Check size={13} />已保存</span> : null}
           {!loaded ? <span className="preferences-status">加载中…</span> : null}
         </div>
-
-        <div className="team-mode-group" role="radiogroup" aria-label="派活方式">
+        <div className="pref-card" role="radiogroup" aria-label="派活方式">
           {DISPATCH_OPTIONS.map(({ mode, hint }) => (
             <button
               key={mode}
               type="button"
               role="radio"
               aria-checked={settings.dispatchMode === mode}
-              className="team-mode-option"
+              className="pref-row pref-row-option"
               disabled={saving}
               onClick={() => void update({ dispatchMode: mode })}
             >
-              <strong>{TEAM_DISPATCH_MODE_LABEL[mode]}</strong>
-              <small>{hint}</small>
+              <span className="pref-copy">
+                <strong>{TEAM_DISPATCH_MODE_LABEL[mode]}</strong>
+                <small>{hint}</small>
+              </span>
+              <Check size={17} aria-hidden="true"/>
             </button>
           ))}
         </div>
+      </section>
 
-        <label className="field">
-          单个主会话工人上限
-          <Select
-            value={String(settings.maxWorkers)}
-            disabled={saving}
-            onChange={value => void update({ maxWorkers: Number(value) })}
-            options={[1, 2, 3, 4, 5, 6, 8, 10].map(count => ({ value: String(count), label: `${count} 个工人` }))}
-          />
-        </label>
-
-        <label className="preferences-toggle">
-          <span>
-            <strong>询问模式下默认放行 nex 命令</strong>
-            <small>仅放行单条 nex 命令，不含管道、重定向或拼接语句。</small>
-          </span>
-          <input
-            type="checkbox"
-            role="switch"
-            checked={settings.allowNexInAsk}
-            disabled={saving}
-            onChange={(event) => void update({ allowNexInAsk: event.target.checked })}
-          />
-        </label>
-
-        <div className="field">
-          <span>网络</span>
-          <SegmentedControl
-            className="field-seg"
-            label="网络"
-            options={NETWORK_PROXY_OPTIONS}
-            value={settings.networkProxy}
-            disabled={saving}
-            onChange={(mode: CliNetworkProxyMode) => void update({ networkProxy: mode })}
-          />
+      <section className="pref-group" aria-label="运行">
+        <h3 className="pref-group-label">运行</h3>
+        <div className="pref-card">
+          <div className="pref-row">
+            <div className="pref-copy"><strong>单个主会话工人上限</strong></div>
+            <Select
+              className="pref-select"
+              aria-label="单个主会话工人上限"
+              value={String(settings.maxWorkers)}
+              disabled={saving}
+              onChange={value => void update({ maxWorkers: Number(value) })}
+              options={[1, 2, 3, 4, 5, 6, 8, 10].map(count => ({ value: String(count), label: `${count} 个工人` }))}
+            />
+          </div>
+          <div className="pref-row">
+            <div className="pref-copy">
+              <strong>询问模式下默认放行 nex 命令</strong>
+              <small>仅放行单条 nex 命令，不含管道、重定向或拼接语句。</small>
+            </div>
+            <Switch
+              aria-label="询问模式下默认放行 nex 命令"
+              checked={settings.allowNexInAsk}
+              disabled={saving}
+              onChange={(event) => void update({ allowNexInAsk: event.target.checked })}
+            />
+          </div>
+          <div className="pref-row pref-row-wrap">
+            <div className="pref-copy"><strong>网络</strong></div>
+            <SegmentedControl
+              label="网络"
+              options={NETWORK_PROXY_OPTIONS}
+              value={settings.networkProxy}
+              disabled={saving}
+              onChange={(mode: CliNetworkProxyMode) => void update({ networkProxy: mode })}
+            />
+          </div>
         </div>
       </section>
 
-      <section className="preferences-section" aria-label="协作脚本">
-        <div className="preferences-section-heading">
-          <h3>协作脚本</h3>
+      <section className="pref-group" aria-label="协作脚本">
+        <div className="pref-group-head">
+          <h3 className="pref-group-label">协作脚本</h3>
           <div className="team-script-meta">
             {scriptSaved ? <span className="preferences-saved"><Check size={13} />已保存</span> : null}
             {scriptDraft.length > 0 ? <span className="preferences-status">{scriptDraft.length} / {MAX_TEAM_SCRIPT_CHARS}</span> : null}
@@ -213,16 +219,14 @@ export function TeamSettings({ active }: { active: boolean }) {
         </div>
       </section>
 
-      <section className="preferences-section">
-        <div className="preferences-section-heading">
-          <h3>可用 Agent</h3>
-        </div>
-        <div className="team-engine-list">
+      <section className="pref-group" aria-label="可用 Agent">
+        <h3 className="pref-group-label">可用 Agent</h3>
+        <div className="pref-card">
           {SUPPORTED_TEAM_ENGINES.map((engine) => {
             const installed = settings.installedEngines.includes(engine);
             const enabled = settings.enabledEngines.includes(engine);
             return (
-              <div key={engine} className="team-engine-row">
+              <div key={engine} className="pref-row">
                 <div className="team-engine-info">
                   <HarnessMark agentId={engine} size="sm" />
                   <strong>{AGENT_LABEL[engine]}</strong>
@@ -249,18 +253,17 @@ export function TeamSettings({ active }: { active: boolean }) {
         </div>
       </section>
 
-      <section className="preferences-section">
-        <div className="preferences-section-heading">
-          <h3>安全上限</h3>
-        </div>
-        <dl className="preferences-facts">
-          <div><dt>派活层级</dt><dd>单层（工人不能再派活，可使用自身子代理）</dd></div>
-          <div><dt>协作消息上限</dt><dd>每小时 {settings.limits.mailPerHour} 条</dd></div>
-          <div><dt>空闲自动暂停</dt><dd>{settings.limits.idlePauseHours} 小时</dd></div>
-          <div><dt>启动失败熔断</dt><dd>同一任务连续失败 {settings.limits.circuitBreakerFailures} 次</dd></div>
+      <section className="pref-group" aria-label="安全上限">
+        <h3 className="pref-group-label">安全上限</h3>
+        <dl className="pref-card">
+          <div className="pref-row"><dt className="pref-copy"><strong>派活层级</strong></dt><dd className="pref-value">单层（工人不能再派活，可使用自身子代理）</dd></div>
+          <div className="pref-row"><dt className="pref-copy"><strong>协作消息上限</strong></dt><dd className="pref-value">每小时 {settings.limits.mailPerHour} 条</dd></div>
+          <div className="pref-row"><dt className="pref-copy"><strong>空闲自动暂停</strong></dt><dd className="pref-value">{settings.limits.idlePauseHours} 小时</dd></div>
+          <div className="pref-row"><dt className="pref-copy"><strong>启动失败熔断</strong></dt><dd className="pref-value">同一任务连续失败 {settings.limits.circuitBreakerFailures} 次</dd></div>
         </dl>
         {error ? <p className="preferences-notice" role="alert">{error}</p> : null}
       </section>
+      </div>
     </div>
   );
 }

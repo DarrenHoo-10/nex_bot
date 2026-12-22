@@ -82,14 +82,11 @@
   outline-offset: 2px;
 }
 .na-stats .na-hour-col:focus-visible { outline-offset: -1px; }
-.preferences-layout:has(.preferences-panel-stats:not([hidden])),
-.preferences-page:has(.preferences-panel-stats:not([hidden])) .preferences-heading {
-  max-width: 1180px;
-}
 .na-stats.is-embedded .na-stats-head {
-  padding: 4px 0 0;
+  padding: 0;
   background: transparent;
 }
+.na-stats.is-embedded .na-stats-title-row { min-height: 40px; }
 .na-stats.is-embedded .na-stats-scroll {
   overflow: visible;
   padding: 16px 0 12px;

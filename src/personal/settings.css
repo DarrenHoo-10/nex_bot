@@ -115,23 +115,38 @@
 .rk-workspace .preferences-secret-input button { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; background: transparent; color: var(--muted-foreground); }
 .rk-workspace .preferences-secret-input button:hover { color: var(--foreground); background: var(--muted); }
 
-/* General settings grouped preference cards */
-.preferences-panel-general .pref-groups { display: flex; flex-direction: column; gap: 22px; padding-top: 22px; }
-.preferences-panel-general .pref-group { display: flex; flex-direction: column; gap: 8px; }
-.preferences-panel-general .pref-group-label { margin: 0; padding-left: 4px; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
-.preferences-panel-general .pref-card { border-radius: 14px; border: 1px solid var(--border, var(--input)); background: var(--card); overflow: hidden; }
-.preferences-panel-general .pref-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 58px; padding: 13px 16px; }
-.preferences-panel-general .pref-row + .pref-row { border-top: 1px solid var(--border, var(--input)); }
-.preferences-panel-general .pref-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.preferences-panel-general .pref-copy strong { font-size: 13.5px; font-weight: 550; color: var(--foreground); }
-.preferences-panel-general .pref-copy small { font-size: 12px; color: var(--muted-foreground); line-height: 1.45; }
-.preferences-panel-general .pref-row-right { display: inline-flex; align-items: center; gap: 10px; flex: none; }
-.preferences-panel-general .pref-mini-pets { display: inline-flex; align-items: flex-end; gap: 2px; transition: opacity 0.18s ease, filter 0.18s ease; }
-.preferences-panel-general .pref-mini-pets[data-off="true"] { opacity: 0.3; filter: grayscale(0.9); }
-.preferences-panel-general .pref-mini-pets img { width: 20px; height: 20px; object-fit: contain; display: block; }
+/* Grouped preference cards: label on the left, one control or value on the right */
+.pref-groups { display: flex; flex-direction: column; gap: 22px; }
+.pref-group { display: flex; flex-direction: column; gap: 8px; }
+.pref-group-label { margin: 0; padding-left: 4px; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
+.pref-card { border-radius: 14px; border: 1px solid var(--border, var(--input)); background: var(--card); overflow: hidden; }
+.pref-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 58px; padding: 13px 16px; }
+.pref-row + .pref-row { border-top: 1px solid var(--border, var(--input)); }
+.pref-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pref-copy strong { font-size: 13.5px; font-weight: 550; color: var(--foreground); }
+.pref-copy small { font-size: 12px; color: var(--muted-foreground); line-height: 1.45; }
+.pref-group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 18px; }
+dl.pref-card { margin: 0; }
+.pref-card dd { margin: 0; }
+.rk-workspace .preferences-page .pref-row .pref-select { width: 150px; height: 36px; flex: none; }
+.rk-workspace .preferences-page .pref-row-link { color: var(--foreground); text-decoration: none; }
+.pref-row-link > svg { flex: none; color: var(--muted-foreground); }
+.rk-workspace .preferences-page .pref-row-option { width: 100%; border-width: 0; border-radius: 0; background: transparent; color: var(--foreground); text-align: left; cursor: pointer; }
+.rk-workspace .preferences-page .pref-row-option + .pref-row-option { border-top: 1px solid var(--border, var(--input)); }
+.pref-row-option > svg { flex: none; visibility: hidden; color: var(--brand, #3569e8); }
+.pref-row-option[aria-checked="true"] > svg { visibility: visible; }
+.rk-workspace .preferences-page .pref-row-link:hover, .rk-workspace .preferences-page .pref-row-option:hover:not(:disabled) { background: var(--wash, var(--secondary)); }
+.rk-workspace .preferences-page .pref-row:is(.pref-row-link, .pref-row-option):focus-visible { outline-offset: -2px; }
+.pref-value { min-width: 0; font-size: 13px; color: var(--muted-foreground); text-align: right; overflow-wrap: anywhere; }
+.pref-row-right { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.pref-mini-pets { display: inline-flex; align-items: flex-end; gap: 2px; transition: opacity 0.18s ease, filter 0.18s ease; }
+.pref-mini-pets[data-off="true"] { opacity: 0.3; filter: grayscale(0.9); }
+.pref-mini-pets img { width: 20px; height: 20px; object-fit: contain; display: block; }
 @media (max-width: 540px) {
-  .preferences-panel-general .pref-row-theme { flex-direction: column; align-items: stretch; gap: 10px; }
-  .preferences-panel-general .pref-mini-pets { display: none; }
+  .pref-mini-pets { display: none; }
+}
+@media (max-width: 350px) {
+  .pref-row-theme, .pref-row-wrap { flex-direction: column; align-items: stretch; gap: 10px; }
 }
 
 .signed-in-devices { display: grid; }
