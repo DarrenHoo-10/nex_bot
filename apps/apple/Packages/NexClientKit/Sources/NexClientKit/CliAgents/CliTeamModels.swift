@@ -627,12 +627,26 @@ public struct CliTeamWorkerStats: Sendable, Hashable, Decodable {
     }
 }
 
+public enum CliTeamDeviceResolver {
+    /// Parses `<deviceId>:<engine>:<nativeId>` and returns `<deviceId>` when well-formed.
+    public static func deviceId(fromSessionKey key: CliSessionKey?) -> String? {
+        guard let key else { return nil }
+        let parts = key.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              !parts[0].isEmpty,
+              CliEngine(rawValue: String(parts[1])) != nil,
+              !parts[2].isEmpty else { return nil }
+        return String(parts[0])
+    }
+}
+
 public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
     public var runId: String
     public var name: String
     public var engine: CliEngine
     public var sessionKey: CliSessionKey?
+    public var deviceId: String?
     public var cwd: String
     public var role: String?
     public var title: String
@@ -651,6 +665,12 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var updatedAt: Int
     public var isVisible: Bool { status.isVisible && !unused }
 
+    /// Real target device ID: prefers `sessionKey` prefix for legacy-Core compatibility,
+    /// falling back to explicit `deviceId` (e.g. launch failures without a session key).
+    public var resolvedDeviceId: String? {
+        CliTeamDeviceResolver.deviceId(fromSessionKey: sessionKey) ?? deviceId
+    }
+
     /// Copy with volatile live telemetry/timing (`context`, `stats`, `updatedAt`) zeroed so pane/transcript caches ignore pure stats churn.
     public func strippingLiveStats() -> CliTeamWorkerView {
         var copy = self
@@ -664,8 +684,8 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
                 role: String? = nil, title: String = "", permissions: CliPermissionMode = .full, model: String? = nil,
                 status: CliTeamWorkerStatus = .stopped, unused: Bool = false, summary: String? = nil, findingsCount: Int? = nil, unreadCount: Int? = nil,
                 context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0, pendingRequest: CliTeamPendingRequest? = nil,
-                stats: CliTeamWorkerStats? = nil) {
-        self.id = id; self.runId = runId; self.name = name; self.engine = engine; self.sessionKey = sessionKey; self.cwd = cwd
+                stats: CliTeamWorkerStats? = nil, deviceId: String? = nil) {
+        self.id = id; self.runId = runId; self.name = name; self.engine = engine; self.sessionKey = sessionKey; self.deviceId = deviceId; self.cwd = cwd
         self.role = role; self.title = title.isEmpty ? name : title; self.permissions = permissions; self.model = model
         self.status = status; self.unused = unused; self.summary = summary; self.findingsCount = findingsCount; self.unreadCount = unreadCount
         self.context = context; self.createdAt = createdAt; self.updatedAt = updatedAt
@@ -674,7 +694,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, pendingRequest, unused, summary, findingsCount, unreadCount, context, stats, createdAt, updatedAt
+        case id, runId, name, engine, sessionKey, deviceId, cwd, role, title, permissions, model, status, pendingRequest, unused, summary, findingsCount, unreadCount, context, stats, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -685,6 +705,8 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
         engine = try c.decode(CliEngine.self, forKey: .engine)
         let rawKey = try? c.decodeIfPresent(String.self, forKey: .sessionKey)
         sessionKey = (rawKey?.split(separator: ":").count == 3) ? rawKey : nil
+        let rawDeviceId = (try? c.decodeIfPresent(String.self, forKey: .deviceId))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        deviceId = rawDeviceId?.isEmpty == false ? String(rawDeviceId!.prefix(128)) : nil
         cwd = (try? c.decodeIfPresent(String.self, forKey: .cwd)) ?? ""
         let rawRole = (try? c.decodeIfPresent(String.self, forKey: .role))?.trimmingCharacters(in: .whitespacesAndNewlines)
         role = rawRole?.isEmpty == false ? String(rawRole!.prefix(40)) : nil
@@ -721,6 +743,16 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Decodable {
     public var updatedAt: Int
     public var finishedAt: Int?
     public var visibleWorkers: [CliTeamWorkerView] { workers.filter(\.isVisible) }
+    public var leadDeviceId: String? { CliTeamDeviceResolver.deviceId(fromSessionKey: leadKey) }
+
+    /// Concise device name when a collaborator targets a different device than the lead, or nil for same-device / legacy unknown.
+    public func remoteDeviceName(for worker: CliTeamWorkerView, deviceName: (String) -> String?) -> String? {
+        guard let workerDev = worker.resolvedDeviceId,
+              let leadDev = leadDeviceId,
+              workerDev != leadDev else { return nil }
+        let resolved = deviceName(workerDev)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return resolved?.isEmpty == false ? resolved : workerDev
+    }
 
     /// Copy with volatile live worker stats and `updatedAt` stripped while preserving run header status, alerts (`limitHit`/`heldCount`), empty-worker runs, and worker permissions/dispatch fields.
     public func strippingLiveStats() -> CliTeamRunView {

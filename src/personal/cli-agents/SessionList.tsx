@@ -3,8 +3,8 @@ import { userErrorText } from "../../lib/http-errors";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
-import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import { computeSessionSortUpdates, parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, partitionDirectorySessionsByDevice, projectGroups, projectOf, readHiddenProjects, rememberProjects, resolveWorkerAnchor, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
@@ -210,6 +210,7 @@ interface SessionRowProps {
   waiting: boolean;
   asked: number;
   context?: string;
+  remoteDeviceName?: string;
   accountName?: string;
   isWorker: boolean;
   hasBinding: boolean;
@@ -245,7 +246,7 @@ interface SessionRowProps {
 }
 
 const SessionRow = memo(function SessionRow({
-  sessionKey, engine, title, tone, status, waiting, asked, context, accountName,
+  sessionKey, engine, title, tone, status, waiting, asked, context, remoteDeviceName, accountName,
   isWorker, hasBinding, workerRole, childStatus, summary, detail, progress, hasChildWaiting,
   snippet, timeText, attentionPhase, attentionCounted, dispatchReworkCount,
   selected, historyStyle, depth, hasChildren, childCount, isOpen, filterActive,
@@ -259,7 +260,7 @@ const SessionRow = memo(function SessionRow({
   const engineMark = <span className={"na-engine " + engine} data-tone={tone} title={AGENT_LABEL[engine] + (status ? " · " + status : "")}>
     <HarnessMark agentId={engine} size={!depth ? "md" : "sm"}/>
   </span>;
-  const rowLabel = context ? `${title} · ${context}` : undefined;
+  const rowLabel = context ? `${title} · ${context}` : remoteDeviceName ? `${title} · ${remoteDeviceName}` : undefined;
   const attentionView = attentionPhase && attentionPhase !== "idle" && attentionPhase !== "working" && (!waiting || attentionCounted)
     ? {
       key: sessionKey,
@@ -328,7 +329,7 @@ const SessionRow = memo(function SessionRow({
             <span className="na-worker-line">
               {attentionTag}
               {(!attentionTag || attentionIsDoneDot) && <span data-tone={tone}>{childStatus}</span>}
-              <span>{AGENT_LABEL[engine]}{workerRole && workerRole !== "协作" ? ` · ${workerRole}` : ""}</span>
+              <span>{AGENT_LABEL[engine]}{workerRole && workerRole !== "协作" ? ` · ${workerRole}` : ""}{remoteDeviceName ? ` · ${remoteDeviceName}` : ""}</span>
               {accountBadge}
             </span>
             {detail && detail !== title && (waiting || attentionPhase === "error") && <span className="na-row-sub">{detail}</span>}
@@ -657,6 +658,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       }
     }
     const ordered=orderSessions(primary,pendingOrders);
+    const hasCrossDeviceSibling=ordered.some(entry=>entry.deviceId!==orderCtx.deviceId);
     const renderNode=(s:CliSessionView,historyStyle=false,continues=false)=>{
       const creatingChild=forking?.parent.key===s.key && !forkReady;
       const kids=(byParent.get(s.key)??EMPTY_SESSIONS).filter(kid=>!ancestors.has(kid.key) && kid.key!==s.key);
@@ -667,16 +669,18 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       const has = rawCount > 0;
       const rails = depth > 0 && depth <= 4 && continues
         ? [...guides, depth] : guides;
-      const movableSession=!byTime && !filter && !archived && !historyStyle && !isLaunchKey(s.key) && editing?.key!==s.key && ordered.length>1;
+      const isRemoteHosted=s.deviceId!==orderCtx.deviceId;
+      const remoteDeviceName=isRemoteHosted?(deviceOf(s.deviceId)?.name?.trim()||s.deviceId):undefined;
+      const movableSession=!byTime && !filter && !archived && !historyStyle && !isLaunchKey(s.key) && editing?.key!==s.key && ordered.length>1 && !isRemoteHosted && !hasCrossDeviceSibling;
       const canDropSession=movableSession && !!sessionDrag && sessionDrag.device===orderCtx.deviceId && sessionDrag.project===orderCtx.projectKey && sessionDrag.parent===parent && sessionDrag.key!==s.key;
       const dropHere=canDropSession && sessionDrop?.key===s.key;
       const placeholderDepth = depth + 1;
       const placeholderGuides = kids.length > 0 && placeholderDepth <= 4 ? [...rails, placeholderDepth] : rails;
       return <div key={s.key} className="na-node" data-drop={dropHere?(sessionDrop.after?"after":"before"):undefined}
         onDragOver={canDropSession?e=>{e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect="move";const rowEl=e.currentTarget.querySelector(":scope > .cli-row");const box=(rowEl??e.currentTarget).getBoundingClientRect();const after=e.clientY>box.top+box.height/2;if(sessionDrop?.key!==s.key||sessionDrop.after!==after)setSessionDrop({key:s.key,after})}:undefined}
-        onDrop={canDropSession?e=>{e.preventDefault();e.stopPropagation();const withOverrides=ordered.filter(entry=>!isLaunchKey(entry.key)).map(entry=>{const ov=pendingOrders.get(entry.key);return ov===undefined?entry:{...entry,sortOrder:ov}});const updates=computeSessionSortUpdates(withOverrides,sessionDrag.key,s.key,!!sessionDrop?.after);if(updates.length){setPendingOrders(current=>{const next=new Map(current);for(const {key,sortOrder} of updates){if(sortOrder===null)next.delete(key);else next.set(key,sortOrder)}return next});if(!review)void reorderSessions(updates).catch(cause=>{setPendingOrders(current=>{const next=new Map(current);for(const {key} of updates)next.delete(key);return next});setError(userErrorText(cause))})}setSessionDrag(null);setSessionDrop(null)}:undefined}>
+        onDrop={canDropSession?e=>{e.preventDefault();e.stopPropagation();const withOverrides=ordered.filter(entry=>!isLaunchKey(entry.key)&&entry.deviceId===orderCtx.deviceId).map(entry=>{const ov=pendingOrders.get(entry.key);return ov===undefined?entry:{...entry,sortOrder:ov}});const updates=computeSessionSortUpdates(withOverrides,sessionDrag.key,s.key,!!sessionDrop?.after);if(updates.length){setPendingOrders(current=>{const next=new Map(current);for(const {key,sortOrder} of updates){if(sortOrder===null)next.delete(key);else next.set(key,sortOrder)}return next});if(!review)void reorderSessions(updates).catch(cause=>{setPendingOrders(current=>{const next=new Map(current);for(const {key} of updates)next.delete(key);return next});setError(userErrorText(cause))})}setSessionDrag(null);setSessionDrop(null)}:undefined}>
         {row(s,has,undefined,{
-          historyStyle, depth, childCount, guides: rails,
+          historyStyle, depth, childCount, guides: rails, remoteDeviceName,
           draggable:movableSession,
           dragging:sessionDrag?.key===s.key,
           dragDevice:orderCtx.deviceId,
@@ -797,7 +801,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   }), [activeRef]);
 
   /** One session row, and under it the conversation line a content search matched. */
-  function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;draggable?:boolean;dragging?:boolean;dragDevice?:string;dragProject?:string;dragParent?:CliSessionKey|null}):ReactNode {
+  function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;remoteDeviceName?:string;draggable?:boolean;dragging?:boolean;dragDevice?:string;dragProject?:string;dragParent?:CliSessionKey|null}):ReactNode {
       const view = attention?.byKey.get(s.key);
       const asked=pending?.get(s.key)||0;
       const binding=workerBinding(s.key);
@@ -848,6 +852,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         waiting={waiting}
         asked={asked}
         context={context}
+        remoteDeviceName={options?.remoteDeviceName}
         accountName={accountName}
         isWorker={workerRow}
         hasBinding={Boolean(binding)}
@@ -895,8 +900,10 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   /** What a search looks at without asking the computers: names, folders, harness, role and branch. */
   const haystack=useCallback((s:CliSessionView,project:{label:string;root:string})=>{
     const binding=workerBinding(s.key);
-    return [label(s),project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout(s).worktree,checkout(s).branch,binding?.worker.role,binding?.worker.name,binding?.run.title].filter(Boolean).join(" ");
-  },[workerBinding,label,checkout]);
+    const leadDeviceId=binding?parseCliKey(binding.run.leadKey)?.deviceId:undefined;
+    const remoteDevName=leadDeviceId&&leadDeviceId!==s.deviceId?(deviceOf(s.deviceId)?.name?.trim()||s.deviceId):undefined;
+    return [label(s),project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout(s).worktree,checkout(s).branch,binding?.worker.role,binding?.worker.name,binding?.run.title,remoteDevName].filter(Boolean).join(" ");
+  },[workerBinding,label,checkout,deviceOf]);
   // A visible result can be acknowledged as soon as it opens. Keep that row
   // selectable in the same filter until the user moves on.
   const held = useRef<{ key: CliSessionKey; filter: AttentionFilter } | null>(null);
@@ -924,17 +931,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       rows,
       s=>review?.checkouts?.[s.cwd]?.project,
       s=>{
-        if(!isWorker(s))return undefined;
-        let lead = s;
-        const seen = new Set<CliSessionKey>();
-        while (isWorker(lead) && !seen.has(lead.key)) {
-          seen.add(lead.key);
-          const key = parentOf(lead);
-          const next = key ? byKey.get(key) : undefined;
-          if (!next) break;
-          lead = next;
-        }
-        return lead === s ? undefined : projectOf(lead, review?.checkouts?.[lead.cwd]?.project);
+        const anchor=resolveWorkerAnchor(s,byKey,isWorker,parentOf);
+        return anchor===s?undefined:projectOf(anchor,review?.checkouts?.[anchor.cwd]?.project);
       },
     );
   },[review,isWorker,parentOf]);
@@ -1019,8 +1017,19 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   const directorySections=useMemo(()=>{
     if(byTime||emptyMessage)return null;
     const remembered:OrderMap={};
+    const crossDevice=!activeDeviceId && scopedGroups.length>1;
+    const byDevice=crossDevice
+      ? partitionDirectorySessionsByDevice(
+        scopedGroups.map(({device})=>device.id),
+        allListedSessions,
+        true,
+        isWorker,
+        parentOf,
+      )
+      : null;
     const sections=scopedGroups.map(({device})=>{
-      const all=listedByDevice.map.get(device.id)??EMPTY_SESSIONS;
+      const own=listedByDevice.map.get(device.id)??EMPTY_SESSIONS;
+      const all=byDevice?(byDevice.get(device.id)??EMPTY_SESSIONS):own;
       const grouped=groupProjects(all);
       const saved=order[device.id]??[];
       if(!archived)remembered[device.id]=rememberProjects(grouped,saved);
@@ -1028,10 +1037,10 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         project,
         parents:treeParents(project.rows,parentOf),
       }));
-      return {device,grouped,saved,projects};
+      return {device,ownCount:own.length,grouped,saved,projects};
     });
     return {sections,remembered};
-  },[byTime,emptyMessage,scopedGroups,listedByDevice,groupProjects,order,archived,parentOf]);
+  },[byTime,emptyMessage,activeDeviceId,scopedGroups,allListedSessions,isWorker,parentOf,listedByDevice,groupProjects,order,archived]);
   /** new projects to remember in front, per computer, once this render is on screen */
   useEffect(()=>{
     const remembered=directorySections?.remembered;
@@ -1340,9 +1349,14 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       const totalChildren = childCount + Number(creatingChild);
       const binding = workerBinding(session.key);
       const historyStyle = depth > 0 && Boolean(binding) && !binding!.isActiveRun;
+      const parentKey = depth > 0 ? allParents.get(session.key) : null;
+      const parentSession = parentKey ? allSessionsByKey.get(parentKey) : undefined;
+      const remoteDeviceName = depth > 0
+        ? (parentSession && parentSession.deviceId !== session.deviceId ? (deviceOf(session.deviceId)?.name?.trim() || session.deviceId) : undefined)
+        : (isWorker(session) && !single && !activeDeviceId ? (deviceOf(session.deviceId)?.name?.trim() || session.deviceId) : undefined);
       out.push(
         <div key={session.key} className="na-node">
-          {row(session, totalChildren > 0, depth === 0 ? sessionContext(session) : undefined, { childCount: totalChildren, depth, guides, historyStyle })}
+          {row(session, totalChildren > 0, depth === 0 ? sessionContext(session) : undefined, { childCount: totalChildren, depth, guides, historyStyle, remoteDeviceName })}
         </div>,
       );
       if (creatingChild && (filter || isChildBranchOpen(session.key))) {
@@ -1484,10 +1498,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         </button>
       </div> : null}
       {!flat.length&&!archived?<p className="cli-empty">{filter?"没有匹配的会话":<>{groups.length===1||activeDeviceId?"这台电脑上还没有会话":"电脑上还没有会话"}{onCreate?<button type="button" className="text-button cli-empty-action" onClick={()=>activeDeviceId?onNew(activeDeviceId):onCreate()}>新建会话</button>:null}</>}</p>:null}
-    </div>:directorySections?.sections.map(({device,grouped,saved,projects})=>{
+    </div>:directorySections?.sections.map(({device,ownCount,grouped,saved,projects})=>{
       const hideDeviceHeader=single||showDeviceBar||!!activeDeviceId;
+      if(hideDeviceHeader&&!projects.length&&ownCount>0)return null;
       return <section className="cli-device" key={device.id} data-single={hideDeviceHeader||undefined}>{hideDeviceHeader?null:<header>{twist(device.id,device.name)}<Monitor size={15}/><strong>{device.name}</strong><small className={device.online?"na-online":undefined}>{device.online?"在线":"离线"}</small><button className="icon-button" aria-label={"管理 "+device.name+" 的项目"} title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(device.id)}><AlignJustify size={15}/></button></header>}
-      {!projects.length&&!archived&&!filter&&(hideDeviceHeader||!closed.has(device.id))?<p className="cli-empty">这台电脑上还没有会话{device.online?<button type="button" className="text-button cli-empty-action" onClick={()=>onNew(device.id)}>新建会话</button>:null}</p>:null}
+      {!projects.length&&!ownCount&&!archived&&!filter&&(hideDeviceHeader||!closed.has(device.id))?<p className="cli-empty">这台电脑上还没有会话{device.online?<button type="button" className="text-button cli-empty-action" onClick={()=>onNew(device.id)}>新建会话</button>:null}</p>:null}
       {(hideDeviceHeader||filter||!closed.has(device.id))&&projects.map(({project,parents})=>{
         const entries=project.rows;
         const id=JSON.stringify([device.id,project.key]);

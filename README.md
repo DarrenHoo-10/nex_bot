@@ -20,7 +20,8 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 ### NexAgent · 随时接管电脑上的编程 Agent
 - **统一管理主流 CLI**：支持 **Claude Code、Codex、Antigravity CLI、ZCode**，按「电脑 → 项目 → 会话」整理，支持项目拖动排序、按时间浏览与全文搜索。
 - **随时新建与接管**：直接选择目录、运行工具、模型、推理强度、权限模式与 Git Worktree 发起新会话，或随时续接已停止的本机 CLI 与终端会话。
-- **从会话另开会话**：在 NexBot 或原生工具中用 `nex open codex --text "检查最近的改动"` 在本机当前项目开独立会话。跨设备先用 `nex devices` 查看同账号的电脑、ID 和可用工具，再用 `nex open codex --device "Mac Air" --cwd "~/Projects/app" --text "检查最近的改动"`。两端须在线，重名时用设备 ID。`--cwd` 是目标电脑的已有目录，`~/` 需加引号；`--file` 读取的是发起端文件。原生会话在项目目录用 `~/.nexbot/bin/nex`（PowerShell：`& "$HOME\.nexbot\bin\nex.cmd"`）代替 `nex`。独立会话不继承聊天记录、不自动回报，协作工人仍用 `nex start`。Bot 派发、`nex open` 和 `nex start` 新建的会话均以完全访问（`full`）启动，即使发起会话是只读或计划模式。
+- **统一协作**：NexBot 托管会话和能被准确识别的原生 Claude Code、Codex、Antigravity、ZCode 会话都能用 `nex start` 派工、`nex send` 跟进。原生入口只开放团队命令：Codex 可用 `nexbot_native` MCP，终端用 `~/.nexbot/bin/nex`（PowerShell：`& "$HOME\.nexbot\bin\nex.cmd"`）代替 `nex`。无法主动推送时，启用了提示钩子的 Codex 和 Claude Code 会在下一轮用户发言时拉取未送达的汇报；也可用 `nex inbox` 查看。
+- **跨设备派发**：先用 `nex devices` 查看同账号在线电脑，再用 `nex start agy --device "Mac Air" --cwd "~/Projects/app" --title "检查改动" --file .nex-team/plan.md`。重名时用设备 ID。`--file` 在发起端读取，`--cwd` 是目标电脑的已有目录，`~/` 需加引号；`--in <工人名>` 可复用该工人的设备和目录。工人以完全访问（`full`）启动，不自动同步本机文件或执行 `git pull`，跨设备不增加 NexBot 确认卡，发起工具自身的权限规则仍然有效。
 - **独立审批与多 Agent 协作**：权限确认与多选提问以独立弹窗展示，支持长选项详情查看与收起对照上下文；内置 `nex` CLI 与多 Agent 协作编排，主会话下折叠展示协作工人与进度。
 - **媒体预览与用量洞察**：支持图片一键复制／上下张切换预览、本地大视频应用内流式播放、流式过程 Markdown 完整渲染，以及跨设备额度切换、TPS 分位分布与 Token 用量统计。
 

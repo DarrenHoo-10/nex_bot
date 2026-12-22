@@ -18,6 +18,7 @@ export const CLI_TEAM_WORKER_STATUSES: readonly CliTeamWorkerStatus[] = ["starti
 export const CLI_TEAM_DISPATCH_MODES: readonly CliTeamDispatchMode[] = ["prompt", "auto", "off"];
 
 export const CLI_TEAM_COMMANDS = [
+  "devices",
   "agents",
   "models",
   "start",
@@ -101,6 +102,7 @@ export interface CliTeamWorkerView extends CliTeamTaskLink {
   runId: string;
   name: string;
   engine: CliEngine;
+  deviceId?: string;
   sessionKey: CliSessionKey | null;
   cwd: string;
   role?: string;
@@ -176,6 +178,8 @@ export interface CliTeamDeviceConfig {
   /** Collaboration runs on this device that are still active or paused. Absent from older Cores:
    * the device then keeps every worker terminal it launched instead of retiring finished ones. */
   activeTeamRuns?: string[];
+  /** True when Core supports cross-device `--device` on `start` / `agents` / `models`. Absent on older Cores. */
+  crossDevice?: boolean;
 }
 
 /** Metadata sent with `cli.op start` when Core launches a team worker. */
@@ -839,7 +843,31 @@ export interface ParsedPureNexCommand {
   fileArgs: string[];
   /** Explicit `--cwd` target passed to `nex start`, checked separately against workspace scope. */
   cwdArg?: string;
+  /** Explicit `--device` target passed to `nex start` / `agents` / `models`. */
+  deviceArg?: string;
+  /** Explicit `--in` target passed to `nex start` (`here` / `worktree` / `<worker>`). */
+  inArg?: string;
 }
+
+const TEAM_PURE_BOOL_FLAGS = new Set(["json", "help", "deny", "escalate", "always"]);
+const TEAM_PURE_VALUE_FLAGS = new Set([
+  "file",
+  "findings",
+  "title",
+  "role",
+  "in",
+  "after",
+  "model",
+  "effort",
+  "permissions",
+  "outcome",
+  "files",
+  "text",
+  "brief",
+  "options",
+  "reason",
+  "limit",
+]);
 
 /** Parses a strictly standalone `nex <subcommand> [args...]` invocation with
  * balanced quotes and zero shell/PowerShell/cmd.exe metacharacters, or null. */
@@ -854,6 +882,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   const unquotedBackslash: boolean[] = [];
   let tokenStart = 0;
   let current = "";
+  let inToken = false;
   let currentHasUnquotedBackslash = false;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < trimmed.length; i++) {
@@ -864,25 +893,30 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       continue;
     }
     if (ch === "'" || ch === '"') {
+      if (!inToken) tokenStart = i;
+      inToken = true;
       quote = ch;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (current) {
+      if (inToken) {
         tokens.push(current);
         rawTokens.push(trimmed.slice(tokenStart, i));
         unquotedBackslash.push(currentHasUnquotedBackslash);
         current = "";
+        inToken = false;
         currentHasUnquotedBackslash = false;
       }
       tokenStart = i + 1;
       continue;
     }
+    if (!inToken) tokenStart = i;
+    inToken = true;
     if (ch === "\\") currentHasUnquotedBackslash = true;
     current += ch;
   }
   if (quote !== null) return null;
-  if (current) {
+  if (inToken) {
     tokens.push(current);
     rawTokens.push(trimmed.slice(tokenStart));
     unquotedBackslash.push(currentHasUnquotedBackslash);
@@ -955,34 +989,70 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
 
   const fileArgs: string[] = [];
   let cwdArg: string | undefined;
+  let deviceArg: string | undefined;
+  let inArg: string | undefined;
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (tok === "--file" || tok.startsWith("--file=")) {
-      const value = tok === "--file" ? tokens[++i] : tok.slice("--file=".length);
-      if (!value) return null;
-      fileArgs.push(value);
-    } else if (tok === "--cwd" || tok.startsWith("--cwd=")) {
-      if (sub !== "start" || cwdArg !== undefined) return null;
-      const value = tok === "--cwd" ? tokens[++i] : tok.slice("--cwd=".length);
-      if (!value) return null;
-      cwdArg = value;
-    } else if (tok === "--findings" || tok.startsWith("--findings=")) {
-      if (sub !== "report") return null;
-      const prefix = tok === "--findings" ? "" : "--findings=";
-      const value = prefix ? tok.slice(prefix.length) : tokens[++i];
-      if (!value) return null;
-      const parsed = parseNexFindingsArg(value);
-      if (parsed === null) return null;
-      if (typeof parsed === "string") {
-        fileArgs.push(parsed);
+    if (tok === "-h") continue;
+    if (tok.startsWith("--")) {
+      const eq = tok.indexOf("=");
+      const name = eq > 2 ? tok.slice(2, eq) : tok.slice(2);
+      if (!name) return null;
+      if (eq < 0 && TEAM_PURE_BOOL_FLAGS.has(name)) continue;
+      if (name === "file") {
+        const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
+        if (!value || (eq < 0 && value.startsWith("--"))) return null;
+        fileArgs.push(value);
+      } else if (name === "cwd") {
+        if (sub !== "start" || cwdArg !== undefined) return null;
+        const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
+        if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
+        cwdArg = value;
+      } else if (name === "device") {
+        if ((sub !== "start" && sub !== "agents" && sub !== "models") || deviceArg !== undefined) return null;
+        const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
+        if (!value || !value.trim() || (eq < 0 && value.startsWith("--"))) return null;
+        deviceArg = value;
+      } else if (name === "in") {
+        if (sub !== "start" || inArg !== undefined) return null;
+        const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
+        if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
+        inArg = value;
+      } else if (name === "findings") {
+        if (sub !== "report") return null;
+        const prefix = eq > 2 ? "--findings=" : "";
+        const value = prefix ? tok.slice(prefix.length) : tokens[++i];
+        if (!value) return null;
+        const parsed = parseNexFindingsArg(value);
+        if (parsed === null) return null;
+        if (typeof parsed === "string") {
+          fileArgs.push(parsed);
+        } else {
+          // Bare brackets can expand as a shell glob instead of reaching the CLI as an array.
+          const raw = rawTokens[i];
+          if (raw !== `${prefix}'${value}'` && raw !== `${prefix}"${value}"`) return null;
+        }
+      } else if (TEAM_PURE_VALUE_FLAGS.has(name)) {
+        if (eq < 0) {
+          const value = tokens[++i];
+          if (value === undefined) return null;
+        }
       } else {
-        // Bare brackets can expand as a shell glob instead of reaching the CLI as an array.
-        const raw = rawTokens[i];
-        if (raw !== `${prefix}'${value}'` && raw !== `${prefix}"${value}"`) return null;
+        return null;
       }
+    } else if (tok.startsWith("-")) {
+      return null;
     }
   }
-  return { bin, subcommand: sub, tokens, fileArgs, ...(cwdArg !== undefined ? { cwdArg } : {}) };
+  return {
+    bin,
+    subcommand: sub,
+    tokens,
+    fileArgs,
+    ...(cwdArg !== undefined ? { cwdArg } : {}),
+    ...(deviceArg !== undefined ? { deviceArg } : {}),
+    ...(inArg !== undefined ? { inArg } : {}),
+  };
 }
 
 /** Returns true ONLY for a single standalone `nex <subcommand> [args...]` invocation
@@ -1529,6 +1599,7 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     ...(validLinkId(row.dispatchId) ? { dispatchId: row.dispatchId } : {}),
     name: row.name.slice(0, 64),
     engine: row.engine,
+    ...(typeof row.deviceId === "string" && row.deviceId.trim() && !/\p{Cc}/u.test(row.deviceId) ? { deviceId: row.deviceId.trim().slice(0, 128) } : {}),
     sessionKey: isKey(row.sessionKey) ? row.sessionKey : null,
     cwd: typeof row.cwd === "string" ? row.cwd.slice(0, 4096) : "",
     ...(typeof row.role === "string" && row.role.trim() ? { role: row.role.trim().slice(0, 40) } : {}),
@@ -1672,6 +1743,7 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
   const networkProxy = typeof row.networkProxy === "string" && (CLI_NETWORK_PROXY_MODES as readonly string[]).includes(row.networkProxy)
     ? row.networkProxy as CliNetworkProxyMode
     : undefined;
+  const crossDevice = row.crossDevice === true ? true : undefined;
   return {
     dispatchMode: row.dispatchMode as CliTeamDispatchMode,
     allowNexInAsk: row.allowNexInAsk,
@@ -1679,5 +1751,6 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
     ...(activeLeadRefs !== undefined ? { activeLeadRefs } : {}),
     ...(activeWorkerRefs !== undefined ? { activeWorkerRefs } : {}),
     ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
+    ...(crossDevice ? { crossDevice } : {}),
   };
 }

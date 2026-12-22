@@ -321,7 +321,7 @@ async function runLocked(io: CommandIo) {
     if (state.status !== lastStatus) { lastStatus = state.status; io.err(`[nexbot-node] ${state.status}`); }
     try { const temporary = `${paths.stateFile}.${process.pid}.tmp`; writeFileSync(temporary, JSON.stringify({ ...snapshot, updatedAt: Date.now() }) + "\n", { mode: 0o600 }); renameSync(temporary, paths.stateFile); } catch { /* status only */ }
   };
-  runtime = createClientNode(paths.data, key, writeState, undefined, { autoConnect: false, cliAgents: { nativeOpen: true, env: { ...process.env }, ...stableRuntime(paths) } });
+  runtime = createClientNode(paths.data, key, writeState, undefined, { autoConnect: false, cliAgents: { nativeNex: true, env: { ...process.env }, ...stableRuntime(paths) } });
   const { node } = runtime;
   const onWakeSignal = () => {
     io.err("[nexbot-node] 收到唤醒信号，检查并重连 Core");

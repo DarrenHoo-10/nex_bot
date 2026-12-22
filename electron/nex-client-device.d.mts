@@ -33,7 +33,12 @@ export class ClientDevice {
     directory: string;
     safeStorage: { encryptString(text: string): Buffer; decryptString(bytes: Buffer): string };
     request(origin: string, route: string, body?: unknown, token?: string): Promise<any>;
-    createNode(folder: string, key: Buffer, changed: () => void, origin: string, options: { autoConnect: boolean; cliAgents: boolean }): any;
+    createNode(folder: string, key: Buffer, changed: () => void, origin: string, options: {
+      autoConnect: boolean;
+      cliAgents: true | { nativeNex: true };
+      fixtureMode?: boolean;
+    }): any;
+    fixtureMode?: boolean;
     changed?(): void;
     interval?: number;
     sessionRefreshed?(next: unknown): unknown;

@@ -763,7 +763,7 @@ describe("hook.mjs", () => {
     expect(r.messages.filter((m) => m.type === "cli.turn")).toHaveLength(1);
   });
 
-  it("blocks direct agent CLI bypasses in nex_pre (even when oversized) and auto-allows nex MCP tools except nex_open", async () => {
+  it("blocks direct agent CLI bypasses in nex_pre (even when oversized) and auto-allows nex MCP tools within workspace", async () => {
     let guarded = true;
     let worker = false;
     const r = await started({
@@ -871,9 +871,59 @@ describe("hook.mjs", () => {
     expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "agy --version" } }, env).stdout).toBe("");
     expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "claude mcp list" } }, env).stdout).toBe("");
 
-    // Mounted nexbot_cli MCP tools auto-allow in ask mode, except nex_open and out-of-workspace nex_start.cwd
+    // Mounted nexbot_cli MCP tools auto-allow in ask mode, except out-of-workspace nex_start.cwd and removed tools
     const allowMcp = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check" } }, env).stdout;
     expect(JSON.parse(allowMcp).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const allowDevices = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_devices", tool_input: {} }, env).stdout;
+    expect(JSON.parse(allowDevices).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const allowRemoteAgents = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_agents", tool_input: { device: "Mac Air" } }, env).stdout;
+    expect(JSON.parse(allowRemoteAgents).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const allowRemoteModels = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_models", tool_input: { agent: "codex", device: "Mac Air" } }, env).stdout;
+    expect(JSON.parse(allowRemoteModels).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    // Remote nex_start with `device` must NOT auto-allow in ask mode
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", device: "Mac Air", cwd: "~/repo", title: "remote", body: "check" } }, env).stdout).toBe("");
+    // nex_start with `--in here` / `--in worktree` auto-allows, while `--in <worker>` or invalid `in`/`device`/`cwd` passes
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", in: "here", title: "local", body: "check" } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", in: "worktree", title: "wt", body: "check" } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", in: "codex-1", title: "reuse", body: "check" } }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", device: "", title: "empty-dev", body: "check" } }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", cwd: ` ${dir} `, title: "padded-cwd", body: "check" } }, env).stdout).toBe("");
+    // hook.mjs slim() preserves device/cwd/in beyond MAX_ITEMS (50) and flags oversized target fields (>2000 chars)
+    const manyFields: Record<string, unknown> = {};
+    for (let i = 0; i < 60; i++) manyFields[`pad_${i}`] = "v";
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { ...manyFields, agent: "agy", in: "codex-1", title: "pad-in", body: "check" },
+    }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { ...manyFields, agent: "agy", device: "Mac Air", title: "pad-dev", body: "check" },
+    }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { agent: "agy", in: "x".repeat(2500), title: "huge-in", body: "check" },
+    }, env).stdout).toBe("");
+    // Oversized body with safe local target still auto-allows
+    expect(JSON.parse(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { agent: "agy", in: "here", title: "huge-body", body: "b".repeat(2500) },
+    }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    // CLI ask-mode guards: safe here/worktree allow; `--in <worker>`, duplicate/ambiguous/empty-quoted flags conservatively pass
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'nex start codex --in here --title t --text b' } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'nex start codex --in worktree --title t --text b' } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    for (const unsafeCmd of [
+      'nex start codex --in codex-1 --title t --text b',
+      'nex start codex --in here --in codex-1 --title t --text b',
+      'nex start codex --device "Mac Air" --cwd ~/repo --title t --text b',
+      'nex start codex --cwd "" --title t --text b',
+      'nex start codex --unknown flag --title t --text b',
+    ]) {
+      expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: unsafeCmd } }, env).stdout, unsafeCmd).toBe("");
+    }
     const allowMcpInsideCwd = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check", cwd: dir } }, env).stdout;
     expect(JSON.parse(allowMcpInsideCwd).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
     const outsideDir = mkdtempSync(path.join(os.tmpdir(), "nex-hooks-out-"));
@@ -1392,5 +1442,235 @@ describe("Stage 3 endpoint reclamation & collaborative write idempotency (R09)",
     } finally {
       await new Promise<void>((resolve) => dropHttp.close(() => resolve()));
     }
+  });
+});
+
+describe("Stage B1 native token isolation and pipe/HTTP parity", () => {
+  function postJson(url: string, token: string, payload: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(url);
+      const raw = JSON.stringify(payload);
+      const req = http.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: parsed.pathname,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Length": Buffer.byteLength(raw),
+            Authorization: `Bearer ${token}`,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            try {
+              resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> });
+            } catch (error) {
+              reject(error);
+            }
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end(raw);
+    });
+  }
+
+  it("isolates native tokens from managed tokens, enforces command/source allowlists identically on pipe and HTTP, and revokes on linkLost/rotation", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    const nativeCalls: Array<{ command: string; source: string }> = [];
+    const managedCalls: string[] = [];
+    let holdPromise: Promise<void> | null = null;
+
+    const server = new HookServer({
+      dir,
+      socketDir: dir,
+      enableHttpFallback: true,
+      emit,
+      turns,
+      active: () => true,
+      linked: () => true,
+      isLive: (ref) => ref === REF,
+      teamCall: async (_ref, command) => {
+        managedCalls.push(command);
+        return { ok: true, text: `managed:${command}` };
+      },
+      nativeCall: async (command, _args, caller, ctx) => {
+        if (holdPromise) await holdPromise;
+        if (!ctx.isTokenValid()) return { ok: false, error: "token rotated" };
+        nativeCalls.push({ command, source: caller.source });
+        return { ok: true, text: `native:${caller.source}:${command}` };
+      },
+    });
+    servers.push(server);
+    await server.start();
+
+    const nativeToken = server.issueNativeToken();
+    const managedToken = server.sessionTokenFor(REF);
+    expect(nativeToken).toMatch(/^native\.[0-9a-f]{64}$/);
+    expect(server.refForSession(nativeToken)).toBeNull();
+    expect(server.refForSession(managedToken)).toBe(REF);
+    expect(server.httpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+    const cliCaller = { source: "cli", pid: 2222, ppid: 1111 };
+    const hookCaller = { source: "codex-hook", pid: 2222, ppid: 1111, hints: { codexThreadId: "019a0000-0000-7000-8000-000000000001" } };
+
+    // Valid native call works identically over pipe and HTTP.
+    const pipeOk = await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "devices", args: {}, caller: cliCaller }).reply;
+    expect(pipeOk).toMatchObject({ ok: true, text: "native:cli:devices" });
+    const httpOk = await postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "status", args: {}, caller: cliCaller });
+    expect(httpOk).toMatchObject({ status: 200, body: { ok: true, text: "native:cli:status" } });
+
+    // `pull` / `pull-ack` accepted ONLY for hook sources, rejected for cli/codex-mcp/managed tokens.
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "pull", args: {}, caller: hookCaller }).reply).toMatchObject({ ok: true, text: "native:codex-hook:pull" });
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "pull", args: {}, caller: cliCaller }).reply).toMatchObject({ ok: false });
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: managedToken, command: "pull", args: {} }).reply).toMatchObject({ ok: false });
+    expect(managedCalls).toEqual([]);
+
+    // Forged `args.ref` / `args.native` / `caller.ref` rejected on both transports.
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "devices", args: { ref: REF }, caller: cliCaller }).reply).toMatchObject({ ok: false });
+    expect(await postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "devices", args: { native: true }, caller: cliCaller })).toMatchObject({ body: { ok: false } });
+    expect(await postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "devices", args: {}, caller: { ...cliCaller, ref: REF } })).toMatchObject({ body: { ok: false } });
+
+    // Native token rejected on non-team endpoints over both pipe and HTTP.
+    for (const kind of ["secret", "todo", "memory", "kb"] as const) {
+      expect(await talk(server.pipe, { v: 1, kind, token: nativeToken, command: "list", args: {} }).reply).toMatchObject({ ok: false });
+      expect((await postJson(`${server.httpUrl}/${kind}`, nativeToken, { v: 1, kind, command: "list", args: {} })).status).toBe(401);
+    }
+
+    // Async token rotation invalidates an in-flight native call.
+    const releaseHold: { fn?: () => void } = {};
+    holdPromise = new Promise<void>((resolve) => { releaseHold.fn = resolve; });
+    const pendingRotated = postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "devices", args: {}, caller: cliCaller });
+    await wait(20);
+    const rotatedToken = server.issueNativeToken();
+    expect(rotatedToken).not.toBe(nativeToken);
+    releaseHold.fn?.();
+    holdPromise = null;
+    expect((await pendingRotated).body.ok).toBe(false);
+
+    // `linkLost()` immediately revokes the current native token.
+    server.linkLost();
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: rotatedToken, command: "devices", args: {}, caller: cliCaller }).reply).toMatchObject({ ok: false });
+    expect((await postJson(`${server.httpUrl}/team`, rotatedToken, { v: 1, kind: "team", command: "devices", args: {}, caller: cliCaller })).status).toBe(401);
+    expect(nativeCalls).toEqual([
+      { command: "devices", source: "cli" },
+      { command: "status", source: "cli" },
+      { command: "pull", source: "codex-hook" },
+    ]);
+  });
+
+  it("preserves uncertain/unknown with requestId on mid-flight mutating writes when token invalidates, while keeping pre-dispatch failures non-uncertain", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    let mode: "uncertain" | "mutating_ok" | "pre_dispatch_fail" = "uncertain";
+    let pendingGate: Promise<void> | null = null;
+
+    const server = new HookServer({
+      dir,
+      socketDir: dir,
+      enableHttpFallback: true,
+      emit,
+      turns,
+      active: () => true,
+      linked: () => true,
+      isLive: (ref) => ref === REF,
+      nativeCall: async (_command, _args, _caller, ctx) => {
+        if (pendingGate) await pendingGate;
+        if (mode === "uncertain") {
+          return {
+            ok: false,
+            status: "unknown",
+            uncertain: true,
+            requestId: ctx.requestId,
+            error: "设备与 Core 断开连接，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态",
+          };
+        }
+        if (mode === "mutating_ok") {
+          return { ok: true, text: "SENSITIVE_CORE_PAYLOAD", requestId: ctx.requestId };
+        }
+        return { ok: false, requestId: ctx.requestId, error: "身份查验阶段已中止" };
+      },
+    });
+    servers.push(server);
+    await server.start();
+
+    const cliCaller = { source: "cli", pid: 2222, ppid: 1111 };
+
+    // 1. In-flight Core write interrupted by `linkLost()`: preserves `status: "unknown"`, `uncertain: true`, `requestId`, HTTP 200 (never 503 / "请重试").
+    const tok1 = server.issueNativeToken();
+    const gate1: { release?: () => void } = {};
+    pendingGate = new Promise<void>((resolve) => { gate1.release = resolve; });
+    mode = "uncertain";
+    const req1 = postJson(`${server.httpUrl}/team`, tok1, {
+      v: 1,
+      kind: "team",
+      requestId: "req-uncertain-1",
+      command: "start",
+      args: { agent: "codex", title: "t", body: "b" },
+      caller: cliCaller,
+    });
+    await wait(20);
+    server.linkLost();
+    gate1.release?.();
+    pendingGate = null;
+    const res1 = await req1;
+    expect(res1.status).toBe(200);
+    expect(res1.body).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-uncertain-1" });
+    expect(String(res1.body.error)).toContain("请勿重复派发");
+    expect(String(res1.body.error)).not.toContain("请重试");
+
+    // 2. Mutating write returned `ok: true` right as token rotated: strips sensitive payload, returns sanitized `unknown` + `uncertain` + `requestId`.
+    const tok2 = server.issueNativeToken();
+    const gate2: { release?: () => void } = {};
+    pendingGate = new Promise<void>((resolve) => { gate2.release = resolve; });
+    mode = "mutating_ok";
+    const req2 = talk(server.pipe, {
+      v: 1,
+      kind: "team",
+      token: tok2,
+      requestId: "req-mutating-2",
+      command: "send",
+      args: { worker: "codex-1", body: "hi" },
+      caller: cliCaller,
+    }).reply;
+    await wait(20);
+    server.issueNativeToken();
+    gate2.release?.();
+    pendingGate = null;
+    const res2 = await req2;
+    expect(res2).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-mutating-2" });
+    expect(JSON.stringify(res2)).not.toContain("SENSITIVE_CORE_PAYLOAD");
+    expect(String(res2?.error)).not.toContain("请重试");
+
+    // 3. Pre-dispatch failure before reaching Core returns ordinary failure (no `uncertain`, no `status: "unknown"`, no `retryable`).
+    const tok3 = server.issueNativeToken();
+    const gate3: { release?: () => void } = {};
+    pendingGate = new Promise<void>((resolve) => { gate3.release = resolve; });
+    mode = "pre_dispatch_fail";
+    const req3 = postJson(`${server.httpUrl}/team`, tok3, {
+      v: 1,
+      kind: "team",
+      requestId: "req-pre-3",
+      command: "start",
+      args: { agent: "codex", title: "t", body: "b" },
+      caller: cliCaller,
+    });
+    await wait(20);
+    server.linkLost();
+    gate3.release?.();
+    pendingGate = null;
+    const res3 = await req3;
+    expect(res3.status).toBe(200);
+    expect(res3.body).toMatchObject({ ok: false, requestId: "req-pre-3" });
+    expect(res3.body.uncertain).toBeUndefined();
+    expect(res3.body.status).toBeUndefined();
+    expect(String(res3.body.error)).toContain("请求未发出");
   });
 });
