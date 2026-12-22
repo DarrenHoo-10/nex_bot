@@ -386,6 +386,7 @@ export async function createPersonalApp(options: AppOptions) {
   };
   gateway.leases = leases;
   gateway.vault = vault;
+  gateway.updates = updates;
   gateway.externalChannel = runtime.externalChannel;
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, listBatchMs, attentionDebounceMs, inputGuard, ...hubTuning } = options.cliAgents ?? {};
@@ -2420,6 +2421,34 @@ export async function createPersonalApp(options: AppOptions) {
           ...(selfRevoke ? { selfRevoke: true } : {}),
         });
         json(response, 200, { ok: true, revoked: revokeResult.revoked, ...(revokeResult.reason ? { reason: revokeResult.reason } : {}) });
+        return;
+      }
+      if (url.pathname === "/api/devices/nexbot/status") {
+        const deviceId = optionalText(data.deviceId, 100);
+        if (!deviceId) { json(response, 400, { error: "请指定设备" }); return; }
+        const refresh = data.refresh === true;
+        const activeUpdates = gateway.updates ?? updates;
+        try {
+          const manifest = refresh ? await activeUpdates.manifest({ force: true }) : activeUpdates.cachedManifest();
+          json(response, 200, { nexbot: gateway.deviceNexBotInfo(deviceId, manifest, refresh) });
+        } catch (error) {
+          json(response, 400, { error: error instanceof Error ? error.message : "读取 NexBot 状态失败" });
+        }
+        return;
+      }
+      if (url.pathname === "/api/devices/nexbot/upgrade") {
+        const deviceId = optionalText(data.deviceId, 100);
+        if (!deviceId) { json(response, 400, { error: "请指定设备" }); return; }
+        const activeUpdates = gateway.updates ?? updates;
+        try {
+          const result = await gateway.requestNexBotUpgrade(deviceId, {
+            origin: options.publicOrigin ?? requestOrigin,
+            updates: activeUpdates,
+          });
+          json(response, 200, result);
+        } catch (error) {
+          json(response, 400, { error: error instanceof Error ? error.message : "发起后台升级失败" });
+        }
         return;
       }
       if (url.pathname === "/api/devices/rename") {

@@ -736,6 +736,19 @@
   border-color: color-mix(in srgb, var(--foreground) 22%, var(--border-strong));
 }
 
+.nb-devices-page .nb-dev-manage-btn.is-update {
+  border-color: color-mix(in srgb, var(--brand) 38%, var(--border-strong));
+  color: var(--brand-ink, var(--brand));
+}
+
+.nb-dev-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--brand);
+  flex-shrink: 0;
+}
+
 .nb-dev-acc-badge {
   display: inline-flex;
   align-items: center;

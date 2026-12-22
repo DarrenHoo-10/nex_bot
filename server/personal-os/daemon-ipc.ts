@@ -46,6 +46,7 @@ export type DaemonIpcOp =
   | "reconcile"
   | "sync_protected_identities"
   | "check_session_auth"
+  | "report_upgrade_status"
   | "handoff_status"
   | "enter_draining"
   | "cancel_draining"
@@ -69,6 +70,7 @@ export const IPC_OP_ALLOWED_TIERS: Readonly<Record<DaemonIpcOp, readonly IpcPriv
   reconcile: ["gui_trusted"],
   sync_protected_identities: ["gui_trusted"],
   check_session_auth: ["gui_trusted"],
+  report_upgrade_status: ["gui_trusted"],
   handoff_status: ["update_coordinator", "gui_trusted"],
   enter_draining: ["update_coordinator", "gui_trusted"],
   cancel_draining: ["update_coordinator", "gui_trusted"],

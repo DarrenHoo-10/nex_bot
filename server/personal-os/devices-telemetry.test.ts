@@ -4,7 +4,14 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import { inferClientPlatform, parseDeviceTelemetry, type ManagedDeviceView } from "../../shared/device-telemetry.ts";
+import {
+  inferClientPlatform,
+  parseDeviceNexBotReportedInfo,
+  parseDeviceNexBotUpgradeStatus,
+  parseDeviceTelemetry,
+  type ManagedDeviceView,
+} from "../../shared/device-telemetry.ts";
+import { ClientUpdateSource } from "./client-updates.ts";
 import { createPersonalApp } from "./index.ts";
 import { collectHostTelemetry, parseMacosVmStatUsedBytes } from "./node.ts";
 
@@ -457,5 +464,163 @@ describe("managed devices listing, telemetry reporting and offline deletion", ()
     expect(healedMac?.machine_id).toBe(macSess.instanceHash);
     const syncedMacClient = app.store.get("SELECT name FROM client_sessions WHERE session_id=?", macSess.sessionId);
     expect(syncedMacClient?.name).toBe("mac-air");
+  });
+
+  it("parses NexBot info & upgrade status, dispatches remote background upgrade, and reconciles on reconnect", async () => {
+    expect(parseDeviceNexBotReportedInfo(null)).toBeNull();
+    expect(parseDeviceNexBotReportedInfo({
+      version: "0.1.4",
+      installKind: "linux-node",
+      updatePlatform: "linux-x64",
+      canRemoteUpgrade: true,
+      serviceUnit: "nexbot-node.service",
+      serviceScope: "user",
+      runtimeMode: "service",
+    })).toEqual({
+      version: "0.1.4",
+      installKind: "linux-node",
+      updatePlatform: "linux-x64",
+      canRemoteUpgrade: true,
+      serviceUnit: "nexbot-node.service",
+      serviceScope: "user",
+      runtimeMode: "service",
+    });
+    expect(parseDeviceNexBotUpgradeStatus({
+      phase: "downloading",
+      requestId: "req-1",
+      targetVersion: "0.1.5",
+      progress: 0.4234,
+      updatedAt: 1000,
+    })).toEqual({
+      phase: "downloading",
+      requestId: "req-1",
+      targetVersion: "0.1.5",
+      progress: 0.423,
+      updatedAt: 1000,
+    });
+
+    const root = mkdtempSync(path.join(os.tmpdir(), "omb-dev-nexbot-"));
+    const key = randomBytes(32);
+    const token = "synthetic-nexbot-upgrade-token";
+    const app = await createPersonalApp({ dir: path.join(root, "core"), key, token, memoryRuntime: false, identity: false });
+    fixtures.push({ root, app });
+
+    const manifest = {
+      version: 1 as const,
+      tag: "nexbot-v0.1.5",
+      publishedAt: "2026-12-23T00:00:00Z",
+      notes: "Linux node 0.1.5",
+      platforms: {
+        "linux-x64": {
+          version: "0.1.5",
+          file: "nexbot-node-0.1.5-linux-x64.tar.gz",
+          key: "nexbot/releases/nexbot-v0.1.5/nexbot-node-0.1.5-linux-x64.tar.gz",
+          size: 1024,
+          sha256: "a".repeat(64),
+          tag: "nexbot-v0.1.5",
+          notes: "Linux node 0.1.5",
+          publishedAt: "2026-12-23T00:00:00Z",
+        },
+      },
+    };
+    app.gateway.updates = new ClientUpdateSource({
+      manifest: async () => manifest,
+      signedUrl: (key) => `https://mirror.example.test/${key}`,
+    });
+    await app.gateway.updates.manifest();
+
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    const paired = app.gateway.pair("Linux Build", undefined, "linux");
+    const wsUrl = `${app.origin.replace(/^http/, "ws")}/dcp/v1/connect`;
+    const ws1 = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${paired.token}` } });
+    const received: Array<Record<string, unknown>> = [];
+    ws1.on("message", (raw) => {
+      try { received.push(JSON.parse(raw.toString()) as Record<string, unknown>); } catch { /* ignore */ }
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws1.once("open", () => resolve());
+        ws1.once("error", reject);
+      });
+      ws1.send(JSON.stringify({
+        type: "hello",
+        policyVersion: 1,
+        platform: "linux",
+        nexbot: {
+          version: "0.1.4",
+          installKind: "linux-node",
+          updatePlatform: "linux-x64",
+          canRemoteUpgrade: true,
+          serviceUnit: "nexbot-node.service",
+          serviceScope: "user",
+          runtimeMode: "service",
+        },
+        identity: { hostname: "build-linux", os: "Linux", release: "6.8.0", architecture: "x64", supported: ["device.info", "device.read", "device.list", "device.exec"] },
+      }));
+      await waitFor(() => app.gateway.isDeviceOnline(paired.deviceId));
+
+      const statusRes = await fetch(`${app.origin}/api/devices/nexbot/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ deviceId: paired.deviceId, refresh: false }),
+      });
+      expect(statusRes.status).toBe(200);
+      const statusPayload = await statusRes.json() as { nexbot: ManagedDeviceView["nexbot"] };
+      expect(statusPayload.nexbot?.version).toBe("0.1.4");
+      expect(statusPayload.nexbot?.latestVersion).toBe("0.1.5");
+      expect(statusPayload.nexbot?.updateAvailable).toBe(true);
+      expect(statusPayload.nexbot?.canRemoteUpgrade).toBe(true);
+
+      const upRes = await fetch(`${app.origin}/api/devices/nexbot/upgrade`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ deviceId: paired.deviceId }),
+      });
+      expect(upRes.status).toBe(200);
+      await waitFor(() => received.some((m) => m.type === "nexbot.upgrade"));
+      const cmd = received.find((m) => m.type === "nexbot.upgrade")!;
+      const requestId = String(cmd.requestId);
+      expect(cmd.targetVersion).toBe("0.1.5");
+
+      ws1.send(JSON.stringify({ type: "nexbot.upgrade.status", requestId, phase: "downloading", targetVersion: "0.1.5", progress: 0.5 }));
+      ws1.send(JSON.stringify({ type: "nexbot.upgrade.status", requestId, phase: "restarting", targetVersion: "0.1.5", progress: 1 }));
+      await waitFor(() => app.gateway.deviceNexBotInfo(paired.deviceId).upgrade?.phase === "restarting");
+    } finally {
+      ws1.close();
+    }
+
+    // Disconnect while restarting preserves the restarting state until the upgraded device reconnects.
+    await waitFor(() => !app.gateway.isDeviceOnline(paired.deviceId));
+    expect(app.gateway.deviceNexBotInfo(paired.deviceId).upgrade?.phase).toBe("restarting");
+
+    const ws2 = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${paired.token}` } });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws2.once("open", () => resolve());
+        ws2.once("error", reject);
+      });
+      ws2.send(JSON.stringify({
+        type: "hello",
+        policyVersion: 1,
+        platform: "linux",
+        nexbot: {
+          version: "0.1.5",
+          installKind: "linux-node",
+          updatePlatform: "linux-x64",
+          canRemoteUpgrade: true,
+          serviceUnit: "nexbot-node.service",
+          serviceScope: "user",
+          runtimeMode: "service",
+        },
+        identity: { hostname: "build-linux", os: "Linux", release: "6.8.0", architecture: "x64", supported: ["device.info", "device.read", "device.list", "device.exec"] },
+      }));
+      await waitFor(() => app.gateway.isDeviceOnline(paired.deviceId));
+      const finalInfo = app.gateway.deviceNexBotInfo(paired.deviceId);
+      expect(finalInfo.version).toBe("0.1.5");
+      expect(finalInfo.updateAvailable).toBe(false);
+      expect(finalInfo.upgrade?.phase).toBe("succeeded");
+    } finally {
+      ws2.close();
+    }
   });
 });

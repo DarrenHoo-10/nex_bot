@@ -754,6 +754,95 @@ public struct DeviceTelemetry: Codable, Sendable, Equatable {
     }
 }
 
+public struct DeviceNexBotUpgradeState: Codable, Sendable, Equatable {
+    public var phase: String
+    public var requestId: String?
+    public var targetVersion: String?
+    public var previousVersion: String?
+    public var progress: Double?
+    public var startedAt: Double?
+    public var updatedAt: Double?
+    public var error: String?
+    public var output: String?
+
+    public init(
+        phase: String,
+        requestId: String? = nil,
+        targetVersion: String? = nil,
+        previousVersion: String? = nil,
+        progress: Double? = nil,
+        startedAt: Double? = nil,
+        updatedAt: Double? = nil,
+        error: String? = nil,
+        output: String? = nil
+    ) {
+        self.phase = phase
+        self.requestId = requestId
+        self.targetVersion = targetVersion
+        self.previousVersion = previousVersion
+        self.progress = progress
+        self.startedAt = startedAt
+        self.updatedAt = updatedAt
+        self.error = error
+        self.output = output
+    }
+
+    public var isActive: Bool {
+        phase == "checking" || phase == "downloading" || phase == "installing" || phase == "restarting"
+    }
+}
+
+public struct DeviceNexBotInfo: Codable, Sendable, Equatable {
+    public var version: String?
+    public var installKind: String?
+    public var updatePlatform: String?
+    public var latestVersion: String?
+    public var updateAvailable: Bool?
+    public var releaseNotes: String?
+    public var publishedAt: String?
+    public var canRemoteUpgrade: Bool?
+    public var cannotUpgradeReason: String?
+    public var serviceUnit: String?
+    public var serviceScope: String?
+    public var runtimeMode: String?
+    public var guiAttached: Bool?
+    public var upgrade: DeviceNexBotUpgradeState?
+
+    public init(
+        version: String? = nil,
+        installKind: String? = nil,
+        updatePlatform: String? = nil,
+        latestVersion: String? = nil,
+        updateAvailable: Bool? = nil,
+        releaseNotes: String? = nil,
+        publishedAt: String? = nil,
+        canRemoteUpgrade: Bool? = nil,
+        cannotUpgradeReason: String? = nil,
+        serviceUnit: String? = nil,
+        serviceScope: String? = nil,
+        runtimeMode: String? = nil,
+        guiAttached: Bool? = nil,
+        upgrade: DeviceNexBotUpgradeState? = nil
+    ) {
+        self.version = version
+        self.installKind = installKind
+        self.updatePlatform = updatePlatform
+        self.latestVersion = latestVersion
+        self.updateAvailable = updateAvailable
+        self.releaseNotes = releaseNotes
+        self.publishedAt = publishedAt
+        self.canRemoteUpgrade = canRemoteUpgrade
+        self.cannotUpgradeReason = cannotUpgradeReason
+        self.serviceUnit = serviceUnit
+        self.serviceScope = serviceScope
+        self.runtimeMode = runtimeMode
+        self.guiAttached = guiAttached
+        self.upgrade = upgrade
+    }
+
+    public var isUpgrading: Bool { upgrade?.isActive == true }
+}
+
 /// Unified computer or companion client entry returned by `GET /api/clients`.
 public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
     public var id: String
@@ -771,6 +860,7 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
     public var activeSessions: Int
     public var engines: [String]
     public var telemetry: DeviceTelemetry?
+    public var nexbot: DeviceNexBotInfo?
     public var wakeable: Bool
     public var wakeState: String?
     public var wakeError: String?
@@ -794,6 +884,7 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         activeSessions: Int = 0,
         engines: [String] = [],
         telemetry: DeviceTelemetry? = nil,
+        nexbot: DeviceNexBotInfo? = nil,
         wakeable: Bool = false,
         wakeState: String? = nil,
         wakeError: String? = nil,
@@ -816,6 +907,7 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         self.activeSessions = activeSessions
         self.engines = engines
         self.telemetry = telemetry
+        self.nexbot = nexbot
         self.wakeable = wakeable
         self.wakeState = wakeState
         self.wakeError = wakeError
@@ -826,7 +918,7 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, deviceId, sessionId, name, platform, osLabel, hostname
-        case online, isCurrent, isHost, lastSeenAt, activeSessions, engines, telemetry
+        case online, isCurrent, isHost, lastSeenAt, activeSessions, engines, telemetry, nexbot
         case wakeable, wakeState, wakeError, externalBotId, externalBotPlatform, externalBotName
     }
 
@@ -847,6 +939,7 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         activeSessions = (try? c.decodeIfPresent(Int.self, forKey: .activeSessions)) ?? 0
         engines = (try? c.decodeIfPresent([String].self, forKey: .engines)) ?? []
         telemetry = try? c.decodeIfPresent(DeviceTelemetry.self, forKey: .telemetry)
+        nexbot = try? c.decodeIfPresent(DeviceNexBotInfo.self, forKey: .nexbot)
         wakeable = (try? c.decodeIfPresent(Bool.self, forKey: .wakeable)) ?? false
         wakeState = try? c.decodeIfPresent(String.self, forKey: .wakeState)
         wakeError = try? c.decodeIfPresent(String.self, forKey: .wakeError)

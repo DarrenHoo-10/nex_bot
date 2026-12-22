@@ -40,6 +40,7 @@ import { fetchModelCatalog } from "../shared/model-catalog.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const profile = process.argv.find((a) => a.startsWith("--profile="))?.slice(10);
 let pendingAutoRelaunch = process.argv.includes("--auto-relaunch");
+const backgroundUpgradeMode = process.argv.includes("--background-upgrade");
 const uninstallStopMode = process.argv.includes("--uninstall-stop");
 const fixtureMode = process.argv.includes("--fixture") || process.env.NEXBOT_FIXTURE === "1" || Boolean(process.env.NEX_CLIENT_SMOKE_OUTPUT);
 const realAppData = resolveRealOrAncestor(app.getPath("appData"));
@@ -677,7 +678,7 @@ else {
       throw new Error("Fixture mode refused: --origin / NEX_CORE_ORIGIN must target a loopback or private-network Core");
     }
     const titleBarOverlay = { color: "#00000000", symbolColor: "#536174", height: 44 };
-    window = new BrowserWindow({ width: 1240, height: 880, minWidth: 760, minHeight: 600, title: "NexBot", icon: path.join(root, "electron", "client", "nexbot-icon.png"), autoHideMenuBar: true,
+    window = new BrowserWindow({ width: 1240, height: 880, minWidth: 760, minHeight: 600, show: !backgroundUpgradeMode, title: "NexBot", icon: path.join(root, "electron", "client", "nexbot-icon.png"), autoHideMenuBar: true,
       ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay } : {}),
       webPreferences: { preload: path.join(root, "electron", "nex-client-preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false, partition: `nex-client-${randomBytes(12).toString("hex")}` } });
     if (process.platform === "win32") {
@@ -753,6 +754,13 @@ else {
       }
       return list;
     };
+    let pendingRemoteUpgradeReq = null;
+    let remoteUpgradeRunner = null;
+    const queueRemoteUpgrade = (payload) => {
+      if (!payload || typeof payload !== "object" || typeof payload.requestId !== "string") return;
+      if (remoteUpgradeRunner) void remoteUpgradeRunner(payload);
+      else pendingRemoteUpgradeReq = payload;
+    };
     if (daemonModule && resolvedDaemonRuntime) {
       const runtime = resolvedDaemonRuntime;
       const requireCodeSignature = resolveRequireCodeSignature({
@@ -785,6 +793,7 @@ else {
           });
         },
         onDeviceRevoked: () => tray?.refresh(),
+        onRemoteUpgradeRequested: queueRemoteUpgrade,
       });
       // Run lossless Windows DPAPI migration first and DO NOT swallow migration errors (S2.31)!
       await daemon.ensureWindowsMigration();
@@ -892,9 +901,31 @@ else {
       tray.hide(window);
     });
     window.on("show", () => tray?.windowShown(window));
+    let activeRemoteUpgrade = null;
     // The NSIS uninstaller is present only after installation, including in a custom install directory.
     if (process.platform === "win32" && app.isPackaged && existsSync(uninstaller)) {
-      updater = new ClientUpdater({ version: app.getVersion(), directory: path.join(app.getPath("userData"), "updates"), changed: (state) => { if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state); } });
+      updater = new ClientUpdater({
+        version: app.getVersion(),
+        directory: path.join(app.getPath("userData"), "updates"),
+        changed: (state) => {
+          if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state);
+          if (activeRemoteUpgrade && daemon) {
+            if (state.status === "downloading") {
+              const progress = typeof state.progress === "number" ? state.progress : 0;
+              if (progress === 0 || progress === 1 || Math.abs(progress - activeRemoteUpgrade.lastProgress) >= 0.04) {
+                activeRemoteUpgrade.lastProgress = progress;
+                void daemon.reportUpgradeStatus({
+                  requestId: activeRemoteUpgrade.requestId,
+                  phase: "downloading",
+                  previousVersion: app.getVersion(),
+                  ...(state.version ? { targetVersion: state.version } : {}),
+                  progress,
+                });
+              }
+            }
+          }
+        },
+      });
       updater.pruneDownloads();
       const checkBackground = (staleOnly = false) => {
         if (installing || shuttingDown) return;
@@ -905,6 +936,118 @@ else {
       setInterval(() => checkBackground(false), 30 * 60_000).unref();
       window.on("focus", () => checkBackground(true));
       powerMonitor.on("resume", () => checkBackground(true));
+    }
+
+    remoteUpgradeRunner = async (req) => {
+      const requestId = req.requestId;
+      const report = async (status) => {
+        await daemon?.reportUpgradeStatus({
+          requestId,
+          previousVersion: app.getVersion(),
+          ...(req.targetVersion ? { targetVersion: req.targetVersion } : {}),
+          ...status,
+        });
+      };
+      const maybeExitHeadless = () => {
+        if (backgroundUpgradeMode && !quitting && !shuttingDown) {
+          setTimeout(() => {
+            daemon?.detach();
+            quitApp();
+          }, 200);
+        }
+      };
+      if (!updater) {
+        await report({ phase: "failed", error: "当前安装方式不支持应用内更新" });
+        maybeExitHeadless();
+        return;
+      }
+      if (installing || activeRemoteUpgrade) {
+        return;
+      }
+      const target = origin ?? saved?.origin ?? req.origin;
+      if (!target) {
+        await report({ phase: "failed", error: "设备尚未连接服务，无法检查更新" });
+        maybeExitHeadless();
+        return;
+      }
+      activeRemoteUpgrade = { requestId, lastProgress: -1 };
+      try {
+        await report({ phase: "checking" });
+        const state = await updater.check(target, { background: false });
+        if (state.status === "current") {
+          await report({ phase: "succeeded", targetVersion: app.getVersion(), progress: 1 });
+          maybeExitHeadless();
+          return;
+        }
+        if (state.status !== "ready") {
+          await report({ phase: "failed", error: state.error || "下载更新失败" });
+          maybeExitHeadless();
+          return;
+        }
+        installing = true;
+        await report({ phase: "installing", ...(state.version ? { targetVersion: state.version } : {}), progress: 1 });
+        const prepared = await updater.prepareInstall(target);
+        if (prepared.action === "current") {
+          installing = false;
+          await report({ phase: "succeeded", targetVersion: app.getVersion(), progress: 1 });
+          maybeExitHeadless();
+          return;
+        }
+        if (prepared.action !== "install") {
+          installing = false;
+          await report({ phase: "failed", error: "更新包正在刷新，请稍后重试" });
+          maybeExitHeadless();
+          return;
+        }
+        if (daemonModule && resolvedDaemonRuntime) {
+          const requireCodeSignature = resolveRequireCodeSignature({
+            isPackaged: app.isPackaged,
+            fixtureMode,
+            manifestSigned: resolvedDaemonRuntime.manifestSigned,
+            winIpcHelper: resolvedDaemonRuntime.winIpcHelper,
+            exePath: process.execPath,
+          });
+          const handoff = await prepareWindowsUpdateHandoff({
+            daemonModule,
+            installDir,
+            fallbackProfileDir: effectiveUserData,
+            targetVersion: prepared.offer?.version ?? app.getVersion(),
+            currentVersion: app.getVersion(),
+            runtime: resolvedDaemonRuntime,
+            downloadedInstaller: prepared.file,
+            currentExe: process.execPath,
+            pid: process.pid,
+            argv: process.argv,
+            fixtureMode,
+            requireCodeSignature,
+          });
+          if (!handoff.ok) {
+            installing = false;
+            updater.restoreReady(handoff.error || "更新已延后");
+            await report({ phase: "failed", error: handoff.error || "更新已延后" });
+            maybeExitHeadless();
+            return;
+          }
+        } else {
+          const launchArgs = buildUpdateRelaunchArgs(process.argv);
+          await runInstallerAfterExit({ downloaded: prepared.file, currentExe: process.execPath, pid: process.pid, args: launchArgs });
+        }
+        await report({ phase: "restarting", ...(prepared.offer?.version ? { targetVersion: prepared.offer.version } : {}), progress: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        setTimeout(() => quitApp(), 50);
+      } catch (error) {
+        installing = false;
+        const message = error instanceof Error && error.message ? error.message : "后台升级失败";
+        await report({ phase: "failed", error: message });
+        maybeExitHeadless();
+      } finally {
+        activeRemoteUpgrade = null;
+      }
+    };
+    if (pendingRemoteUpgradeReq) {
+      const queued = pendingRemoteUpgradeReq;
+      pendingRemoteUpgradeReq = null;
+      void remoteUpgradeRunner(queued);
     }
     const bundledUi = path.join(resourceRoot, "client-ui");
     const handleLocalMedia = (req) => {

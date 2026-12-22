@@ -1,25 +1,28 @@
 import Foundation
 
-/// `--profile=NAME` / `NEXBOT_PROFILE`, `--origin=URL` / `NEXBOT_CORE_ORIGIN`, `--fixture` / `NEXBOT_FIXTURE=1`, `--auto-relaunch`, and `--daemon-agent`. Arguments win over the environment.
+/// `--profile=NAME` / `NEXBOT_PROFILE`, `--origin=URL` / `NEXBOT_CORE_ORIGIN`, `--fixture` / `NEXBOT_FIXTURE=1`, `--auto-relaunch`, `--daemon-agent`, and `--background-upgrade`. Arguments win over the environment.
 public struct LaunchOptions: Sendable, Equatable {
     public var profile: String?
     public var origin: String?
     public var fixture: Bool
     public var autoRelaunch: Bool
     public var daemonAgent: Bool
+    public var backgroundUpgrade: Bool
 
     public init(
         profile: String? = nil,
         origin: String? = nil,
         fixture: Bool = false,
         autoRelaunch: Bool = false,
-        daemonAgent: Bool = false
+        daemonAgent: Bool = false,
+        backgroundUpgrade: Bool = false
     ) {
         self.profile = profile
         self.origin = origin
         self.fixture = fixture
         self.autoRelaunch = autoRelaunch
         self.daemonAgent = daemonAgent
+        self.backgroundUpgrade = backgroundUpgrade
     }
 
     public static func parse(arguments: [String], environment: [String: String]) -> LaunchOptions {
@@ -33,11 +36,13 @@ public struct LaunchOptions: Sendable, Equatable {
         let fixture = arguments.contains("--fixture") || environment["NEXBOT_FIXTURE"] == "1" || (normalizedProfile?.hasPrefix("fixture-") == true)
         let autoRelaunch = arguments.contains("--auto-relaunch")
         let daemonAgent = arguments.contains("--daemon-agent")
+        let backgroundUpgrade = arguments.contains("--background-upgrade")
         return LaunchOptions(profile: normalizedProfile,
                              origin: nonEmpty(argument("--origin=") ?? environment["NEXBOT_CORE_ORIGIN"]),
                              fixture: fixture,
                              autoRelaunch: autoRelaunch,
-                             daemonAgent: daemonAgent)
+                             daemonAgent: daemonAgent,
+                             backgroundUpgrade: backgroundUpgrade)
     }
 
     /// Normalizes a raw `--profile` name so empty/whitespace resolves to `nil`, and any case/whitespace

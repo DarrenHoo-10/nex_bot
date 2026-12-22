@@ -170,6 +170,11 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        if LaunchOptions.current.backgroundUpgrade {
+            // Remote background upgrade triggered while GUI was closed: stay hidden without stealing focus.
+            NSApp.setActivationPolicy(.accessory)
+            for window in NSApp.windows { window.orderOut(nil) }
+        }
         // Installer-image and translocated launches resolve here before normal startup may begin.
         MacLaunchGate.shared.start()
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(

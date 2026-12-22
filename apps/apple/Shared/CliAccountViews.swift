@@ -1172,6 +1172,7 @@ struct AgentInspectorAccountRow: View {
 }
 
 enum DeviceManageTab: String, CaseIterable, Hashable {
+    case nexbot
     case harnesses
     case accounts
 }
@@ -1188,7 +1189,11 @@ struct DeviceManageSheet: View {
     let client: CoreClient
     let deviceId: String
     let deviceName: String
+    var platform: String = "unknown"
+    var osLabel: String? = nil
+    var online: Bool = true
     var isCurrentDevice: Bool = false
+    var initialNexBot: DeviceNexBotInfo? = nil
     let initialTab: DeviceManageTab
 
     @Environment(\.dismiss) private var dismiss
@@ -1201,6 +1206,12 @@ struct DeviceManageSheet: View {
     }
 
     @State private var tab: DeviceManageTab
+    @State private var nexbot: DeviceNexBotInfo?
+    @State private var nexbotLoading = false
+    @State private var nexbotError: String?
+    @State private var confirmNexBotUpgrade = false
+    @State private var nexbotStarting = false
+    @State private var nexbotLogExpanded = false
     @State private var harnesses: [CliHarnessStatus] = []
     @State private var harnessLoaded = false
     @State private var harnessLoading = false
@@ -1217,20 +1228,60 @@ struct DeviceManageSheet: View {
         client: CoreClient,
         deviceId: String,
         deviceName: String,
+        platform: String = "unknown",
+        osLabel: String? = nil,
+        online: Bool = true,
         isCurrentDevice: Bool = false,
+        initialNexBot: DeviceNexBotInfo? = nil,
         initialTab: DeviceManageTab
     ) {
         self.client = client
         self.deviceId = deviceId
         self.deviceName = deviceName
+        self.platform = platform
+        self.osLabel = osLabel
+        self.online = online
         self.isCurrentDevice = isCurrentDevice
+        self.initialNexBot = initialNexBot
         self.initialTab = initialTab
         _tab = State(initialValue: initialTab)
+        _nexbot = State(initialValue: initialNexBot)
     }
 
+    private var nexbotUpgrading: Bool { nexbotStarting || nexbot?.isUpgrading == true }
     private var harnessBusy: Bool { installing != nil || !upgrading.isEmpty }
     private var upgradingWithRunning: Bool {
         harnesses.contains { upgrading.contains($0.engine) && $0.running > 0 }
+    }
+
+    private var installKindLabel: String {
+        switch nexbot?.installKind {
+        case "windows-client": "Windows 客户端"
+        case "mac-app": "macOS 客户端"
+        case "linux-node": "Linux 节点"
+        case "core-host": "Core 主机"
+        default:
+            switch platform {
+            case "windows": "Windows 客户端"
+            case "macos": "macOS 客户端"
+            case "linux": "Linux 节点"
+            default: "NexBot"
+            }
+        }
+    }
+
+    private func runtimeModeLabel(_ info: DeviceNexBotInfo) -> String? {
+        if info.installKind == "core-host" || info.runtimeMode == "core" { return "Core 服务" }
+        if info.serviceScope == "system" { return "systemd (系统服务)" }
+        if info.serviceScope == "user" { return "systemd (用户服务)" }
+        if info.runtimeMode == "daemon" {
+            if info.guiAttached == true { return "后台服务 · 界面已连接" }
+            if info.guiAttached == false { return "仅后台服务运行" }
+            return "后台服务"
+        }
+        if info.runtimeMode == "service" { return "后台服务" }
+        if info.runtimeMode == "app" { return "客户端应用" }
+        return nil
     }
 
     var body: some View {
@@ -1238,6 +1289,7 @@ struct DeviceManageSheet: View {
             VStack(spacing: 0) {
                 if !accountInSub {
                     Picker("", selection: $tab) {
+                        Text("NexBot").tag(DeviceManageTab.nexbot)
                         Text("Harness 管理").tag(DeviceManageTab.harnesses)
                         Text("账号管理").tag(DeviceManageTab.accounts)
                     }
@@ -1247,7 +1299,9 @@ struct DeviceManageSheet: View {
                     .padding(.vertical, 10)
                     Divider()
                 }
-                if tab == .harnesses {
+                if tab == .nexbot {
+                    nexbotView
+                } else if tab == .harnesses {
                     harnessList
                 } else {
                     CliAccountManagerSheet(
@@ -1273,7 +1327,9 @@ struct DeviceManageSheet: View {
                 if !accountInSub {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            if tab == .harnesses {
+                            if tab == .nexbot {
+                                Task { await loadNexBot(refresh: true) }
+                            } else if tab == .harnesses {
                                 Task { await loadHarnesses(refresh: true) }
                             } else {
                                 accountRefreshToken += 1
@@ -1281,7 +1337,10 @@ struct DeviceManageSheet: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
-                        .disabled(tab == .harnesses && (harnessLoading || harnessBusy))
+                        .disabled(
+                            (tab == .harnesses && (harnessLoading || harnessBusy))
+                            || (tab == .nexbot && (nexbotLoading || nexbotStarting))
+                        )
                     }
                 }
             }
@@ -1300,16 +1359,239 @@ struct DeviceManageSheet: View {
         } message: { engine in
             Text("在「\(deviceName)」上安装 \(cliAccountEngineLabel(engine))？")
         }
+        .alert(
+            "后台升级 NexBot",
+            isPresented: $confirmNexBotUpgrade
+        ) {
+            Button("取消", role: .cancel) {}
+            Button("确认升级") { Task { await performNexBotUpgrade() } }
+        } message: {
+            if let cur = nexbot?.version, !cur.isEmpty, let latest = nexbot?.latestVersion, !latest.isEmpty {
+                Text("在「\(deviceName)」后台将 NexBot 从 \(DevicePresentation.formatNexBotVersion(cur)) 升级至 \(DevicePresentation.formatNexBotVersion(latest))？升级后服务将自动重启，运行中的 Agent 终端不受影响。")
+            } else {
+                Text("在「\(deviceName)」后台升级 NexBot？升级后服务将自动重启，运行中的 Agent 终端不受影响。")
+            }
+        }
         .task {
-            if tab == .harnesses && !harnessLoaded {
+            if tab == .nexbot {
+                await loadNexBot(refresh: false)
+            } else if tab == .harnesses && !harnessLoaded {
                 await loadHarnesses(refresh: false)
+            }
+        }
+        .task(id: "\(tab.rawValue):\(nexbot?.upgrade?.phase ?? "")") {
+            guard tab == .nexbot, nexbot?.isUpgrading == true else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                if Task.isCancelled { break }
+                if let latest = try? await client.deviceNexBotStatus(deviceID: deviceId, refresh: false) {
+                    nexbot = latest
+                    if !latest.isUpgrading { break }
+                }
             }
         }
         .onChange(of: tab) { _, next in
             if next != .accounts { accountInSub = false }
-            if next == .harnesses && !harnessLoaded && !harnessLoading {
+            if next == .nexbot && nexbot == nil && !nexbotLoading {
+                Task { await loadNexBot(refresh: false) }
+            } else if next == .harnesses && !harnessLoaded && !harnessLoading {
                 Task { await loadHarnesses(refresh: false) }
             }
+        }
+    }
+
+    private var nexbotView: some View {
+        List {
+            if let nexbotError {
+                Text(nexbotError)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.danger)
+            }
+            if nexbot == nil && nexbotLoading && nexbotError == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取 NexBot 信息…")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                }
+            } else if let info = nexbot {
+                let up = info.upgrade
+                let phaseText = DevicePresentation.nexBotUpgradePhaseText(info)
+                let versionSummary: String = {
+                    let cur = DevicePresentation.formatNexBotVersion(info.version)
+                    if info.updateAvailable == true, let latest = info.latestVersion, !latest.isEmpty {
+                        return "\(cur) → \(DevicePresentation.formatNexBotVersion(latest))"
+                    }
+                    return cur
+                }()
+
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "shippingbox")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Theme.brand)
+                                .frame(width: 28, height: 28)
+                                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("NexBot")
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Theme.foreground)
+                                    Text(installKindLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Theme.muted)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Theme.wash, in: Capsule())
+                                }
+                                Text(versionSummary)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(Theme.muted)
+                            }
+                            Spacer()
+                            if nexbotUpgrading {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text(phaseText ?? "升级中…")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.muted)
+                                        .monospacedDigit()
+                                }
+                            } else if up?.phase == "succeeded" {
+                                let label = up?.targetVersion.flatMap { $0.isEmpty ? nil : DevicePresentation.formatNexBotVersion($0) }
+                                Label(label.map { "已升级至 \($0)" } ?? "已升级", systemImage: "checkmark")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.success)
+                            } else if info.updateAvailable == false, let v = info.version, !v.isEmpty {
+                                Label("已是最新", systemImage: "checkmark")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.success)
+                            } else if info.canRemoteUpgrade != true {
+                                Text(info.cannotUpgradeReason ?? (online ? "手动更新" : "设备离线"))
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                                    .multilineTextAlignment(.trailing)
+                            } else {
+                                Button(up?.phase == "failed" ? "重试升级" : (info.updateAvailable == true ? "后台升级" : "检查并升级")) {
+                                    confirmNexBotUpgrade = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(nexbotLoading)
+                            }
+                        }
+
+                        if up?.phase == "downloading", let progress = up?.progress {
+                            ProgressView(value: max(0, min(1, progress)))
+                                .tint(Theme.brand)
+                        }
+
+                        if up?.phase == "failed", let errMsg = up?.error, !errMsg.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text(errMsg)
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.danger)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    if let output = up?.output, !output.isEmpty {
+                                        Button(nexbotLogExpanded ? "收起日志" : "查看日志") {
+                                            nexbotLogExpanded.toggle()
+                                        }
+                                        .font(.caption2.weight(.semibold))
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(Theme.danger)
+                                    }
+                                }
+                                if nexbotLogExpanded, let output = up?.output, !output.isEmpty {
+                                    Text(output)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Theme.foreground)
+                                        .textSelection(.enabled)
+                                        .padding(8)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                            }
+                            .padding(8)
+                            .background(Theme.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Section {
+                    nexbotFactRow("当前版本", value: DevicePresentation.formatNexBotVersion(info.version), mono: true)
+                    nexbotFactRow(
+                        "最新版本",
+                        value: info.latestVersion.flatMap { !$0.isEmpty ? (info.updateAvailable == false ? "\(DevicePresentation.formatNexBotVersion($0))（已是最新）" : DevicePresentation.formatNexBotVersion($0)) : nil } ?? "—",
+                        mono: true
+                    )
+                    nexbotFactRow("安装类型", value: installKindLabel)
+                    if let mode = runtimeModeLabel(info) {
+                        nexbotFactRow("运行方式", value: mode)
+                    }
+                    if let osLabel, !osLabel.isEmpty {
+                        nexbotFactRow("系统环境", value: osLabel)
+                    }
+                    if let unit = info.serviceUnit, !unit.isEmpty {
+                        nexbotFactRow("服务单元", value: unit, mono: true)
+                    }
+                }
+
+                if info.updateAvailable == true, let notes = info.releaseNotes, !notes.isEmpty {
+                    Section("更新内容") {
+                        Text(notes)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.foreground)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    private func nexbotFactRow(_ title: String, value: String, mono: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title)
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(mono ? .system(.footnote, design: .monospaced) : .footnote)
+                .foregroundStyle(Theme.foreground)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func loadNexBot(refresh: Bool) async {
+        nexbotLoading = true
+        nexbotError = nil
+        defer { nexbotLoading = false }
+        do {
+            nexbot = try await client.deviceNexBotStatus(deviceID: deviceId, refresh: refresh)
+        } catch let err as CoreError {
+            nexbotError = err.message
+        } catch {
+            nexbotError = error.localizedDescription
+        }
+    }
+
+    private func performNexBotUpgrade() async {
+        guard !nexbotUpgrading, !nexbotLoading else { return }
+        nexbotStarting = true
+        nexbotError = nil
+        nexbotLogExpanded = false
+        defer { nexbotStarting = false }
+        do {
+            let res = try await client.upgradeDeviceNexBot(deviceID: deviceId)
+            if let info = res.nexbot {
+                nexbot = info
+            }
+        } catch let err as CoreError {
+            nexbotError = err.message
+        } catch {
+            nexbotError = error.localizedDescription
         }
     }
 

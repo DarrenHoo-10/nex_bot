@@ -10,12 +10,13 @@
 // encrypted pairing records directly.
 import { createServer } from "node:net";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket } from "ws";
+import type { DeviceNexBotReportedInfo, DeviceNexBotUpgradeState } from "../../shared/device-telemetry.ts";
 import { createClientNode, deleteClientSecrets, readClientSecret, writeClientSecret } from "./client-node.ts";
 import { LINUX_INSTALL_PATH } from "./linux-install.ts";
 
@@ -280,6 +281,187 @@ function stableRuntime(paths: NodePaths) {
   return { ...(existsSync(node) ? { hookNode: node } : {}), ...(existsSync(path.join(plugin, ".claude-plugin", "plugin.json")) ? { pluginDir: plugin } : {}) };
 }
 
+const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const FILE_NAME_RE = /^[A-Za-z0-9._-]+$/;
+
+function linuxUpdatePlatform(arch: string = process.arch): "linux-x64" | "linux-arm64" | undefined {
+  if (arch === "x64") return "linux-x64";
+  if (arch === "arm64") return "linux-arm64";
+  return undefined;
+}
+
+function execFileAsync(command: string, args: string[], timeoutMs = 120_000): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        const msg = (stderr || stdout || err.message || "命令执行失败").trim();
+        reject(Object.assign(new Error(msg.slice(0, 512)), { output: `${stdout || ""}\n${stderr || ""}`.trim().slice(-8192) }));
+        return;
+      }
+      resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
+    });
+  });
+}
+
+function atomicSwitchSymlink(linkPath: string, target: string): void {
+  const tmpLink = `${linkPath}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    symlinkSync(target, tmpLink);
+    renameSync(tmpLink, linkPath);
+  } catch (error) {
+    try { rmSync(tmpLink, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+export async function performLinuxNodeSelfUpgrade(options: {
+  origin: string;
+  paths: NodePaths;
+  currentVersion: string;
+  arch?: string;
+  fetchImpl?: typeof fetch;
+  report?: (status: Omit<DeviceNexBotUpgradeState, "requestId" | "updatedAt">) => void;
+}): Promise<{ upgraded: boolean; version: string }> {
+  const { origin, paths, currentVersion, report = () => {} } = options;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const platform = linuxUpdatePlatform(options.arch);
+  if (!platform) throw new Error(`不支持的 CPU 架构：${options.arch ?? process.arch}`);
+
+  report({ phase: "checking", previousVersion: currentVersion });
+  const checkUrl = `${origin}/api/client/update?platform=${encodeURIComponent(platform)}&version=${encodeURIComponent(currentVersion)}`;
+  const checkRes = await fetchImpl(checkUrl, { redirect: "error", signal: AbortSignal.timeout(20_000) });
+  if (!checkRes.ok) {
+    await checkRes.body?.cancel?.().catch(() => {});
+    throw new Error(`检查更新失败（HTTP ${checkRes.status}）`);
+  }
+  const offer = (await checkRes.json()) as {
+    available?: unknown;
+    version?: unknown;
+    file?: unknown;
+    size?: unknown;
+    sha256?: unknown;
+    url?: unknown;
+  };
+  if (offer.available !== true) {
+    report({ phase: "succeeded", previousVersion: currentVersion, targetVersion: currentVersion, progress: 1 });
+    return { upgraded: false, version: currentVersion };
+  }
+  const version = typeof offer.version === "string" ? offer.version.trim() : "";
+  const file = typeof offer.file === "string" ? offer.file.trim() : "";
+  const sha256 = typeof offer.sha256 === "string" ? offer.sha256.trim().toLowerCase() : "";
+  const size = typeof offer.size === "number" ? offer.size : 0;
+  const url = typeof offer.url === "string" ? offer.url.trim() : "";
+  if (
+    !SEMVER_RE.test(version) ||
+    !FILE_NAME_RE.test(file) ||
+    !SHA256_RE.test(sha256) ||
+    !Number.isSafeInteger(size) ||
+    size < 1 ||
+    !(url.startsWith(`${origin}/api/client/installer/linux-`) || url.startsWith("https://"))
+  ) {
+    throw new Error("Core 返回的更新信息无效");
+  }
+
+  const versionsDir = path.join(paths.base, "versions");
+  mkdirSync(versionsDir, { recursive: true, mode: 0o700 });
+  const nonce = `${process.pid}-${randomBytes(4).toString("hex")}`;
+  const workDir = path.join(versionsDir, `.upgrade-${nonce}`);
+  const archivePath = path.join(workDir, file);
+  const stageDir = path.join(versionsDir, `.incoming-${nonce}`);
+  mkdirSync(workDir, { recursive: true, mode: 0o700 });
+
+  try {
+    report({ phase: "downloading", previousVersion: currentVersion, targetVersion: version, progress: 0 });
+    const dlRes = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(10 * 60_000) });
+    if (!dlRes.ok || !dlRes.body) {
+      await dlRes.body?.cancel?.().catch(() => {});
+      throw new Error(`下载安装包失败（HTTP ${dlRes.status}）`);
+    }
+    const digest = createHash("sha256");
+    const out = createWriteStream(archivePath, { mode: 0o600 });
+    let writeErr: Error | null = null;
+    out.on("error", (err) => { writeErr = err; });
+    const reader = dlRes.body.getReader();
+    let received = 0;
+    let lastReported = 0;
+    try {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        const chunk = next.value;
+        if (!chunk || !chunk.byteLength) continue;
+        received += chunk.byteLength;
+        if (received > size) throw new Error("安装包大小与校验信息不符");
+        digest.update(chunk);
+        if (writeErr) throw writeErr;
+        if (!out.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = () => { out.off("error", onErr); resolve(); };
+            const onErr = (e: Error) => { out.off("drain", onDrain); reject(e); };
+            out.once("drain", onDrain);
+            out.once("error", onErr);
+          });
+        }
+        if (received - lastReported >= Math.max(64 * 1024, Math.floor(size / 25)) || received === size) {
+          lastReported = received;
+          report({ phase: "downloading", previousVersion: currentVersion, targetVersion: version, progress: Math.min(1, received / size) });
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        if (writeErr) { reject(writeErr); return; }
+        out.once("error", reject);
+        out.once("finish", () => resolve());
+        out.end();
+      });
+    } catch (error) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      try { out.destroy(); } catch { /* ignore */ }
+      throw error;
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    if (received !== size || digest.digest("hex") !== sha256) {
+      throw new Error("安装包 SHA-256 校验失败");
+    }
+
+    report({ phase: "installing", previousVersion: currentVersion, targetVersion: version, progress: 1 });
+    mkdirSync(stageDir, { recursive: true, mode: 0o755 });
+    await execFileAsync("tar", ["-xzf", archivePath, "-C", stageDir, "--no-same-owner"], 120_000);
+    for (const rel of ["node/bin/node", "herdr-core/herdr-core", "tokendance-collector/tokendance-collector"]) {
+      const full = path.join(stageDir, rel);
+      if (existsSync(full)) chmodSync(full, 0o755);
+    }
+    if (!existsSync(path.join(stageDir, "node", "bin", "node")) || !existsSync(path.join(stageDir, "client-node", "nexbot-node.js"))) {
+      throw new Error("安装包内容不完整");
+    }
+    const targetDir = path.join(versionsDir, version);
+    if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
+    renameSync(stageDir, targetDir);
+    atomicSwitchSymlink(path.join(paths.base, "current"), path.join("versions", version));
+
+    // Keep the two most recent older versions alive for any running herdr-core terminals (matching linux-install.ts).
+    try {
+      const oldVersions = readdirSync(versionsDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && entry.name !== version && SEMVER_RE.test(entry.name))
+        .map((entry) => ({
+          name: entry.name,
+          mtimeMs: (() => { try { return statSync(path.join(versionsDir, entry.name)).mtimeMs; } catch { return 0; } })(),
+        }))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const stale of oldVersions.slice(2)) {
+        rmSync(path.join(versionsDir, stale.name), { recursive: true, force: true });
+      }
+    } catch { /* best-effort cleanup */ }
+
+    report({ phase: "restarting", previousVersion: currentVersion, targetVersion: version, progress: 1 });
+    return { upgraded: true, version };
+  } finally {
+    try { rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
 async function run(io: CommandIo) {
   // A Linux abstract-domain socket is an exclusive per-install lock. The kernel releases it
   // even on SIGKILL; there is no stale pidfile to unlink while another hold starts a node.
@@ -296,10 +478,24 @@ async function run(io: CommandIo) {
     if ((err as NodeJS.ErrnoException).code === "EADDRINUSE") { io.err("节点已在运行"); return 0; }
     throw err;
   }
-  try { return await runLocked(io); } finally { lock.close(); }
+  let respawnAfterUnlock = false;
+  try {
+    return await runLocked(io, { requestRespawn: () => { respawnAfterUnlock = true; } });
+  } finally {
+    lock.close();
+    if (respawnAfterUnlock) {
+      const nextNode = path.join(paths.base, "current", "node", "bin", "node");
+      const nextEntry = path.join(paths.base, "current", "client-node", "nexbot-node.js");
+      if (existsSync(nextNode) && existsSync(nextEntry)) {
+        const child = spawn(nextNode, [nextEntry, "run"], { detached: true, stdio: "ignore", env: io.env });
+        child.on("error", () => {});
+        child.unref();
+      }
+    }
+  }
 }
 
-async function runLocked(io: CommandIo) {
+async function runLocked(io: CommandIo, hooks: { requestRespawn?: () => void } = {}) {
   if (process.getuid?.() === 0 && io.env.NEXBOT_NODE_ALLOW_ROOT !== "1") throw new Error("节点不能以 root 运行；安装脚本会为它准备一个普通用户");
   const paths = nodePaths(io.env);
   const paired = pairingOf(paths);
@@ -309,19 +505,84 @@ async function runLocked(io: CommandIo) {
   // Commands NexBot runs here (device.exec) and the agents NexAgent starts both get the login shell's PATH and proxies.
   for (const [name, value] of Object.entries(login.env)) if (value !== undefined) process.env[name] = value;
 
+  const currentVersion = nodeVersion();
+  const service = readService(paths);
+  const updatePlatform = linuxUpdatePlatform();
+  const standardInstall = SEMVER_RE.test(currentVersion) && existsSync(path.join(paths.base, "current"));
+  const nexbotInfo = (): DeviceNexBotReportedInfo => ({
+    version: currentVersion,
+    installKind: "linux-node",
+    ...(updatePlatform ? { updatePlatform } : {}),
+    canRemoteUpgrade: Boolean(updatePlatform && standardInstall),
+    ...(!(updatePlatform && standardInstall)
+      ? { cannotUpgradeReason: !updatePlatform ? `不支持的架构 (${process.arch})` : "非标准安装目录，请手动运行更新命令" }
+      : {}),
+    ...(service.unit ? { serviceUnit: service.unit } : {}),
+    serviceScope: service.scope,
+    runtimeMode: service.scope === "none" ? "daemon" : "service",
+  });
+
+  let stopResolve: (() => void) | undefined;
+  const stopPromise = new Promise<void>((resolve) => {
+    stopResolve = resolve;
+    process.once("SIGTERM", resolve);
+    process.once("SIGINT", resolve);
+  });
+  let upgrading = false;
+
   let lastState = "", lastStatus = "";
   let runtime: ReturnType<typeof createClientNode> | undefined;
   const writeState = () => {
     const state = runtime?.node.publicState();
     if (!state) return;
-    const snapshot = { version: nodeVersion(), pid: process.pid, status: state.status, connected: state.connected, deviceId: state.deviceId, origin: state.origin, agent: state.cliAgents ? { hc: state.cliAgents.hc, hcError: state.cliAgents.hcError, engines: state.cliAgents.engines } : undefined };
+    const snapshot = { version: currentVersion, pid: process.pid, status: state.status, connected: state.connected, deviceId: state.deviceId, origin: state.origin, agent: state.cliAgents ? { hc: state.cliAgents.hc, hcError: state.cliAgents.hcError, engines: state.cliAgents.engines } : undefined };
     const json = JSON.stringify(snapshot);
     if (json === lastState) return;
     lastState = json;
     if (state.status !== lastStatus) { lastStatus = state.status; io.err(`[nexbot-node] ${state.status}`); }
     try { const temporary = `${paths.stateFile}.${process.pid}.tmp`; writeFileSync(temporary, JSON.stringify({ ...snapshot, updatedAt: Date.now() }) + "\n", { mode: 0o600 }); renameSync(temporary, paths.stateFile); } catch { /* status only */ }
   };
-  runtime = createClientNode(paths.data, key, writeState, undefined, { autoConnect: false, cliAgents: { nativeNex: true, env: { ...process.env }, ...stableRuntime(paths) } });
+  runtime = createClientNode(paths.data, key, writeState, undefined, {
+    autoConnect: false,
+    machineId: loadMachineId(paths),
+    nexbot: nexbotInfo,
+    onNexBotUpgrade: async (_req, report) => {
+      if (upgrading) return;
+      if (!updatePlatform || !standardInstall) {
+        report({ phase: "failed", previousVersion: currentVersion, error: "非标准安装目录，请手动运行更新命令" });
+        return;
+      }
+      upgrading = true;
+      try {
+        const result = await performLinuxNodeSelfUpgrade({
+          origin: paired.pairing.origin,
+          paths,
+          currentVersion,
+          fetchImpl: io.fetch,
+          report,
+        });
+        if (!result.upgraded) return;
+        io.err(`[nexbot-node] 已安装 ${result.version}，准备后台重启`);
+        // Flush the `restarting` DCP status frame before closing the socket.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        if (service.scope === "none") hooks.requestRespawn?.();
+        stopResolve?.();
+      } catch (error) {
+        const output = error && typeof error === "object" && "output" in error && typeof (error as { output?: unknown }).output === "string"
+          ? (error as { output: string }).output
+          : undefined;
+        report({
+          phase: "failed",
+          previousVersion: currentVersion,
+          error: error instanceof Error && error.message ? error.message : "后台升级失败",
+          ...(output ? { output } : {}),
+        });
+      } finally {
+        upgrading = false;
+      }
+    },
+    cliAgents: { nativeNex: true, env: { ...process.env }, ...stableRuntime(paths) },
+  });
   const { node } = runtime;
   const onWakeSignal = () => {
     io.err("[nexbot-node] 收到唤醒信号，检查并重连 Core");
@@ -333,9 +594,9 @@ async function runLocked(io: CommandIo) {
     deleteClientSecrets(paths.data, [PAIRING_RECORD]);
   } else node.connect();
   writeState();
-  io.err(`[nexbot-node] ${nodeVersion()} 已启动，Core ${paired.pairing.origin}`);
+  io.err(`[nexbot-node] ${currentVersion} 已启动，Core ${paired.pairing.origin}`);
   const keepAlive = setInterval(writeState, 30_000);
-  await new Promise<void>((resolve) => { process.once("SIGTERM", resolve); process.once("SIGINT", resolve); });
+  await stopPromise;
   if (process.platform !== "win32") process.off("SIGUSR1", onWakeSignal);
   clearInterval(keepAlive);
   await runtime.close();

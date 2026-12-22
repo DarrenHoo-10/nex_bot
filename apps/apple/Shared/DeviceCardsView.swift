@@ -117,14 +117,32 @@ enum DevicePresentation {
         return ("删除设备？", "「\(device.name)」正在休眠，删除后将撤销其设备凭据，需要重新配对。")
     }
 
-    /// Keeps online devices and sleeping wakeable ones, preserving the order of already-visible devices
-    /// across polls so cards never jump; newcomers list computers, then online, then the current device first.
+    static func nexBotUpgradePhaseText(_ info: DeviceNexBotInfo?) -> String? {
+        guard let up = info?.upgrade else { return nil }
+        switch up.phase {
+        case "checking": return "检查中…"
+        case "downloading":
+            if let p = up.progress { return "下载中 \(Int((max(0, min(1, p)) * 100).rounded()))%" }
+            return "下载中…"
+        case "installing": return "安装中…"
+        case "restarting": return "重启中…"
+        default: return nil
+        }
+    }
+
+    static func formatNexBotVersion(_ version: String?) -> String {
+        guard let version, !version.isEmpty else { return "未上报" }
+        return version.lowercased().hasPrefix("v") ? version : "v\(version)"
+    }
+
+    /// Keeps online devices, sleeping wakeable ones, and restarting-for-upgrade devices, preserving the order of
+    /// already-visible devices across polls so cards never jump; newcomers list computers, then online, then the current device first.
     static func stabilizeOnlineDevices(
         _ incoming: [ManagedDevice],
         previousIDs: [String],
         localDeviceID: String? = nil
     ) -> [ManagedDevice] {
-        let online = incoming.filter { $0.online || $0.wakeable }
+        let online = incoming.filter { $0.online || $0.wakeable || $0.nexbot?.isUpgrading == true }
         let byID = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var ordered: [ManagedDevice] = []
         var seen = Set<String>()
@@ -282,6 +300,7 @@ struct DeviceComputerCard: View {
     let busy: Bool
     var waking: Bool = false
     let onDelete: () -> Void
+    var onManageNexBot: (() -> Void)? = nil
     var onManageHarnesses: (() -> Void)? = nil
     var onManageAccounts: (() -> Void)? = nil
     var onRename: (() -> Void)? = nil
@@ -308,6 +327,10 @@ struct DeviceComputerCard: View {
         if device.online {
             return ("在线", Theme.deviceOnline, Theme.success, Theme.deviceOnline.opacity(0.14))
         }
+        if device.nexbot?.isUpgrading == true {
+            let label = DevicePresentation.nexBotUpgradePhaseText(device.nexbot) ?? "升级中…"
+            return (label, Theme.brand, Theme.brandInk, Theme.brandSoft)
+        }
         if isWaking {
             return ("唤醒中…", Theme.approval, Theme.approval, Theme.approvalSoft)
         }
@@ -318,6 +341,12 @@ struct DeviceComputerCard: View {
     }
 
     private var offlineLabel: String {
+        if device.nexbot?.isUpgrading == true {
+            if let v = device.nexbot?.upgrade?.targetVersion, !v.isEmpty {
+                return "正在升级并重启至 \(DevicePresentation.formatNexBotVersion(v))…"
+            }
+            return "正在升级并重启…"
+        }
         if device.wakeState == "failed" {
             return device.wakeError?.isEmpty == false ? device.wakeError! : "唤醒失效"
         }
@@ -464,6 +493,44 @@ struct DeviceComputerCard: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if let onManageNexBot, device.deviceId?.isEmpty == false {
+                    let nb = device.nexbot
+                    let phaseText = DevicePresentation.nexBotUpgradePhaseText(nb)
+                    let isUpgrading = phaseText != nil
+                    let hasUpdate = nb?.updateAvailable == true && !isUpgrading
+                    let labelText: String = {
+                        if let phaseText { return phaseText }
+                        if let v = nb?.version, !v.isEmpty {
+                            let ver = DevicePresentation.formatNexBotVersion(v)
+                            return isCompact ? ver : "NexBot \(ver)"
+                        }
+                        return "NexBot"
+                    }()
+                    Button(action: onManageNexBot) {
+                        HStack(spacing: 4) {
+                            if isUpgrading {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: hasUpdate ? "arrow.up.circle" : "shippingbox")
+                                    .font(.system(size: 10.5))
+                            }
+                            Text(labelText)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .monospacedDigit()
+                            if hasUpdate {
+                                Circle()
+                                    .fill(Theme.brand)
+                                    .frame(width: 5.5, height: 5.5)
+                            }
+                        }
+                        .foregroundStyle(hasUpdate ? Theme.brandInk : Theme.foreground)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(hasUpdate ? Theme.brandSoft : Theme.wash, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
                 if let onManageHarnesses, device.deviceId?.isEmpty == false {
                     Button(action: onManageHarnesses) {
                         HStack(spacing: 4) {
@@ -738,6 +805,7 @@ struct DevicesUnifiedList: View {
     let pendingDeleteID: String?
     var pendingWakeID: String? = nil
     let onDelete: (ManagedDevice) -> Void
+    var onManageNexBot: ((ManagedDevice) -> Void)? = nil
     var onManageHarnesses: ((ManagedDevice) -> Void)? = nil
     var onManageAccounts: ((ManagedDevice) -> Void)? = nil
     var onRename: ((ManagedDevice) -> Void)? = nil
@@ -745,7 +813,7 @@ struct DevicesUnifiedList: View {
     var onSleep: ((ManagedDevice) -> Void)? = nil
 
     private var computers: [ManagedDevice] {
-        devices.filter { ($0.online || $0.wakeable) && $0.isComputer }
+        devices.filter { ($0.online || $0.wakeable || $0.nexbot?.isUpgrading == true) && $0.isComputer }
     }
 
     private var clients: [ManagedDevice] {
@@ -766,6 +834,7 @@ struct DevicesUnifiedList: View {
                             busy: pendingDeleteID != nil,
                             waking: pendingWakeID == device.id,
                             onDelete: { onDelete(device) },
+                            onManageNexBot: onManageNexBot.map { cb in { cb(device) } },
                             onManageHarnesses: onManageHarnesses.map { cb in { cb(device) } },
                             onManageAccounts: onManageAccounts.map { cb in { cb(device) } },
                             onRename: onRename.map { cb in { cb(device) } },
