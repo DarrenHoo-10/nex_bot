@@ -863,7 +863,7 @@ export function AgentDesktop() {
   const [externalWait, setExternalWait] = useState<{ botId: string; messageId?: string; at: number } | null>(null);
   const [externalWaitNow, setExternalWaitNow] = useState(() => Date.now());
   const [deviceActionBusy, setDeviceActionBusy] = useState(false);
-  const [deviceActionError, setDeviceActionError] = useState("");
+  const [deviceActionError, setDeviceActionError] = useState<{ kind: "wake" | "sleep"; deviceId: string; message: string } | null>(null);
   const [externalDeviceDialog, setExternalDeviceDialog] = useState<{ botId: string; allowAvatarEdit?: boolean } | null>(null);
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
@@ -2469,26 +2469,34 @@ export function AgentDesktop() {
     if(selected.current===match.botId && !conversation)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
     else setBotId(match.botId);
   };
-  const closeDialog = useCallback(() => { setDeviceActionError(""); setExternalDeviceDialog(null); setDialog(null); }, []);
+  const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceDialog(null); setDialog(null); }, []);
+  useEffect(() => {
+    if (deviceActionError?.kind !== "wake") return;
+    if (!state?.onlineDevices?.includes(deviceActionError.deviceId)) return;
+    const staleMsg = deviceActionError.message;
+    setDeviceActionError(null);
+    setError((current) => current === staleMsg ? "" : current);
+  }, [deviceActionError, state?.onlineDevices]);
   const wakeExternalDeviceById = useCallback(async (deviceId: string) => {
     if (!deviceId || deviceActionBusy) return;
     setDeviceActionBusy(true);
-    setDeviceActionError("");
+    setDeviceActionError(null);
     setError("");
     try {
-      const res = await api<{ ok?: boolean; detail?: string }>("external-bots/wake", {
+      const res = await api<{ ok?: boolean; detail?: string; online?: boolean }>("external-bots/wake", {
         deviceId,
-        waitOnlineMs: 20_000,
+        waitOnlineMs: 45_000,
       });
       await reload();
-      if (res && res.ok === false) {
+      if (res && res.ok === false && !res.online) {
         const msg = res.detail || "唤醒失败";
-        setDeviceActionError(msg);
+        setDeviceActionError({ kind: "wake", deviceId, message: msg });
         setError(msg);
       }
     } catch (e) {
+      await reload().catch(() => {});
       const msg = userErrorText(e, "唤醒失败");
-      setDeviceActionError(msg);
+      setDeviceActionError({ kind: "wake", deviceId, message: msg });
       setError(msg);
     } finally {
       setDeviceActionBusy(false);
@@ -2497,14 +2505,14 @@ export function AgentDesktop() {
   const sleepExternalDeviceById = useCallback(async (deviceId: string) => {
     if (!deviceId || deviceActionBusy) return;
     setDeviceActionBusy(true);
-    setDeviceActionError("");
+    setDeviceActionError(null);
     setError("");
     try {
       await api("external-bots/sleep", { deviceId });
       await reload();
     } catch (e) {
       const msg = userErrorText(e, "休眠失败");
-      setDeviceActionError(msg);
+      setDeviceActionError({ kind: "sleep", deviceId, message: msg });
       setError(msg);
     } finally {
       setDeviceActionBusy(false);
@@ -2515,7 +2523,7 @@ export function AgentDesktop() {
   const openExternalDeviceDialog = useCallback((targetBotId: string, allowAvatarEdit = false) => {
     const target = state?.bots.find((entry) => entry.id === targetBotId);
     if (!target?.external_linked_device_id) return;
-    setDeviceActionError("");
+    setDeviceActionError(null);
     setExternalDeviceDialog({ botId: targetBotId, allowAvatarEdit });
     setDialog("external-bot-device");
   }, [state?.bots]);
@@ -3067,7 +3075,7 @@ export function AgentDesktop() {
             </span>
           </div>
         </div>
-        {(deviceActionError || targetWakeNotice) ? <p className="ext-device-dialog-error" role="alert">{deviceActionError || targetWakeNotice}</p> : null}
+        {(deviceActionError?.message || targetWakeNotice) ? <p className="ext-device-dialog-error" role="alert">{deviceActionError?.message || targetWakeNotice}</p> : null}
         <div className="ext-device-dialog-actions">
           {externalDeviceDialog.allowAvatarEdit ? <button type="button" disabled={deviceActionBusy} onClick={editAvatar}>更换头像</button> : null}
           {targetOnline

@@ -421,6 +421,9 @@ struct ExternalBotDeviceSheet: View {
             }
         }
         .padding(18)
+        .onChange(of: online) { _, isOnline in
+            if isOnline { errorText = nil }
+        }
         #if os(macOS)
         .frame(width: 280)
         #endif
