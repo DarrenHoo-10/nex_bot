@@ -108,7 +108,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     /// "6 个文件 · 审查 2 轮"
     public var facts: String {
         let rounds = members.compactMap { $0.gate.map { $0.round > 0 ? $0.round : nil } ?? ($0.findings != nil ? $0.round : nil) }.max()
-        return [changes.map { "\($0.files) 个文件" }, rounds.map { "审查 \($0) 轮" }].compactMap { $0 }.joined(separator: " · ")
+        return [changes.flatMap { $0.files > 0 ? "\($0.files) 个文件" : nil }, rounds.map { "审查 \($0) 轮" }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

@@ -70,7 +70,7 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
   const state = collaborationState(item);
   const waiting = new Set(item.requests.map((request) => request.key as string));
   const rounds = reviewRounds(item);
-  const facts = [item.changes ? `${item.changes.files} 个文件` : "", rounds ? `审查 ${rounds} 轮` : ""].filter(Boolean).join(" · ");
+  const facts = [item.changes?.files ? `${item.changes.files} 个文件` : "", rounds ? `审查 ${rounds} 轮` : ""].filter(Boolean).join(" · ");
   const outcome = facts ? <span className="collab-facts">{facts}{item.changes?.additions || item.changes?.deletions ? <> <ins>+{item.changes.additions}</ins> <del>−{item.changes.deletions}</del></> : null}</span> : null;
   const nameOf = (key: string) => {
     const member = item.members.find((entry) => entry.sessionKey === key);
