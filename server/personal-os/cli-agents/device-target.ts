@@ -1,4 +1,5 @@
 import path from "node:path";
+import { SUPPORTED_TEAM_ENGINES } from "../../../shared/cli-dispatch.ts";
 import {
   CLI_ERROR_TEXT, CLI_LIMITS, CLI_OUTDATED_TEXT, cliPermissionModes, isAbsoluteCwd,
   type CliAgentsCapability, type CliDirListing, type CliEngine,
@@ -6,7 +7,7 @@ import {
 import { hasDotSegment } from "./bot-links.ts";
 import { CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 
-export const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+export { SUPPORTED_TEAM_ENGINES };
 
 export interface DeviceTarget {
   id: string;

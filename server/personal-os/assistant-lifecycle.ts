@@ -77,6 +77,7 @@ export class AssistantLifecycle {
         s.run("DELETE FROM external_bot_pairing_codes WHERE paired_bot_id=? OR rebind_bot_id=?", bot, bot);
         // The cursor FK cascades. No credentials survive soft deletion or the later asynchronous sweep.
         s.run("DELETE FROM external_bots WHERE bot_id=?", bot);
+        s.run("UPDATE workspace_memory_settings SET organizer_bot_id=NULL WHERE organizer_bot_id=?", bot);
         s.run("UPDATE group_deliveries SET status='stopped' WHERE bot_id=? AND status IN ('running','waiting','queued')", bot);
       }
       const replacement = action==="reset_memory" ? this.replace(bot) : null;

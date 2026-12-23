@@ -788,8 +788,10 @@ struct GroupMemberRosterRow: View {
     let bot: Bot
     let appearance: AgentAppearance
     let selected: Bool
+    var isLead = false
     let isManager: Bool
     var disabled = false
+    var onLead: (() -> Void)?
     let onToggleMember: () -> Void
     let onToggleManager: () -> Void
 
@@ -821,30 +823,12 @@ struct GroupMemberRosterRow: View {
             .disabled(disabled)
 
             if selected {
-                Button(action: onToggleManager) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "shield")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(isManager ? "管理员" : "管理")
-                            .font(Theme.font(11, weight: .semibold))
-                    }
-                    .foregroundStyle(isManager ? Color(hex: 0x189284) : Theme.muted)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        isManager ? Color(hex: 0x189284).opacity(0.14) : Theme.wash,
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().strokeBorder(
-                            isManager ? Color(hex: 0x189284).opacity(0.38) : Theme.border,
-                            lineWidth: 1
-                        )
-                    )
+                if let onLead {
+                    chip("负责", on: isLead, action: onLead)
+                        .accessibilityLabel(isLead ? "\(bot.name)，负责" : "由\(bot.name)负责")
                 }
-                .buttonStyle(.plain)
-                .disabled(disabled)
-                .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
+                chip(isManager ? "管理员" : "管理", symbol: "shield", on: isManager, action: onToggleManager)
+                    .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
             }
         }
         .padding(.horizontal, 10)
@@ -857,6 +841,22 @@ struct GroupMemberRosterRow: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(selected ? Theme.brand.opacity(0.42) : Theme.border, lineWidth: 1)
         )
+    }
+
+    private func chip(_ title: String, symbol: String? = nil, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let symbol { Image(systemName: symbol).font(.system(size: 10, weight: .semibold)) }
+                Text(title).font(Theme.font(11, weight: .semibold))
+            }
+            .foregroundStyle(on ? Theme.primaryForeground : Theme.muted)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(on ? Theme.primary : Theme.wash, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
     }
 }
 

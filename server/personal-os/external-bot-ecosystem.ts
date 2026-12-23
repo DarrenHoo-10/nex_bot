@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chatAttachmentReference } from "../../shared/chat-attachments.ts";
 import { CLI_ENGINES, CLI_ERROR_TEXT, isCliEffort, type CliEngine, type CliLaunchOptions } from "../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../shared/memory-library.ts";
+import { SECRET_TEMPLATE_RE, secretRefsIn } from "../../shared/secrets.ts";
 import type { AgentModule } from "./agents.ts";
 import { chatImageMime, readChatFile, type ChatFiles } from "./chat-files.ts";
 import { hasDotSegment, normalizeCwd } from "./cli-agents/bot-links.ts";
@@ -12,7 +13,7 @@ import type { ExternalBotModule } from "./external-bots.ts";
 import type { GroupChats } from "./groups.ts";
 import { IdentityError } from "./identity-provider.ts";
 import type { MemoryModule } from "./memory.ts";
-import { optionalText, text, type CoreStore, type Row } from "./store.ts";
+import { now, optionalText, text, type CoreStore, type Row } from "./store.ts";
 import type { TodoModule } from "./todos.ts";
 import {
   normalizeProjectKey,
@@ -20,6 +21,8 @@ import {
   type WorkspaceMemoryKind,
   type WorkspaceMemoryScope,
 } from "./unified-memory.ts";
+import { Vault } from "./vault.ts";
+import { validateWebFetchArgs, webFetch } from "./web-fetch.ts";
 
 const MAX_BOT_WAIT_SEC = 45;
 const VALID_TODO_STATUS = new Set(["open", "all", "todo", "running", "review", "done"]);
@@ -67,11 +70,11 @@ const MCP_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: "nex_chat_read",
-    description: "Read unread messages from a chat ('dm' or 'group:<groupId>').",
+    description: "Read unread messages from a chat ('dm', 'group:<groupId>', or 'task:<id>' for background work; its messages say how to answer).",
     inputSchema: {
       type: "object",
       properties: {
-        chatId: { type: "string", description: "'dm' or 'group:<groupId>'" },
+        chatId: { type: "string", description: "'dm', 'group:<groupId>' or 'task:<id>'" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
       required: ["chatId"],
@@ -79,7 +82,7 @@ const MCP_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: "nex_chat_send",
-    description: "Send a reply (text and/or uploaded attachment IDs) to 'dm' or 'group:<groupId>'.",
+    description: "Send a reply (text and/or uploaded attachment IDs) to 'dm' or 'group:<groupId>', or the JSON result of a 'task:<id>' chat as text.",
     inputSchema: {
       type: "object",
       properties: {
@@ -87,7 +90,8 @@ const MCP_TOOLS: readonly McpToolDef[] = [
         text: { type: "string" },
         attachments: { type: "array", items: { type: "string" }, description: "Attachment IDs returned by nex_attachment_upload" },
         opKey: { type: "string" },
-        deliveryId: { type: "string" },
+        deliveryId: { type: "string", description: "Group delivery being answered" },
+        replyTo: { type: "string", description: "For DMs, echo the messageId of the message being answered" },
         mentions: { type: "array", items: { type: "string" } },
       },
       required: ["chatId"],
@@ -383,9 +387,89 @@ const MCP_TOOLS: readonly McpToolDef[] = [
       required: ["key", "text"],
     },
   },
+  {
+    name: "nex_secret_list",
+    description: "List the owner's vault secret metadata (id, scene, field keys/labels/types, version, lastUsedAt). Never returns plaintext values.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional search keyword for scene or field names" },
+      },
+    },
+  },
+  {
+    name: "nex_secret_request",
+    description: "Send a secure secret fill/update card to the owner's DM chat in NexBot. Never ask for plaintext secrets in chat.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scene: { type: "string", description: "Scene title (e.g. 'OpenAI API', 'GitHub Token')" },
+        fields: {
+          type: "array",
+          items: { type: "object" },
+          description: "Form fields [{key,label,type:'text'|'email'|'url'|'password'|'multiline',required?,default?,placeholder?}]",
+        },
+        secretId: { type: "string", description: "Existing secret ID (sec_xxxx) when requesting an update" },
+        expectedVersion: { type: "integer", minimum: 1, description: "Current version when updating an existing secret" },
+      },
+    },
+  },
+  {
+    name: "nex_secret_reveal",
+    description: "Send a secret reveal card to the owner's DM chat so the owner themselves can view it in NexBot. Plaintext is never returned to the bot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        secretId: { type: "string", description: "Secret ID (sec_xxxx)" },
+      },
+      required: ["secretId"],
+    },
+  },
+  {
+    name: "nex_secret_rename",
+    description: "Rename a secret item's scene title (requires expectedVersion from nex_secret_list).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        secretId: { type: "string" },
+        expectedVersion: { type: "integer", minimum: 1 },
+        scene: { type: "string" },
+      },
+      required: ["secretId", "expectedVersion", "scene"],
+    },
+  },
+  {
+    name: "nex_secret_delete",
+    description: "Soft-delete a secret item (recoverable for 30 days in NexBot Settings; requires expectedVersion).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        secretId: { type: "string" },
+        expectedVersion: { type: "integer", minimum: 1 },
+      },
+      required: ["secretId", "expectedVersion"],
+    },
+  },
+  {
+    name: "nex_web_fetch",
+    description: "Fetch an HTTP/HTTPS URL through NexBot Core. Supports {{secret:sec_xxxx.field}} references in headers values and body; Core injects plaintext before sending and masks echoed secrets in the response.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        method: { type: "string", enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
+        headers: { type: "object", additionalProperties: { type: "string" } },
+        body: { type: "string" },
+        maxChars: { type: "integer", minimum: 100, maximum: 100000 },
+      },
+      required: ["url"],
+    },
+  },
 ];
 
 export class ExternalBotEcosystem {
+  private readonly vault: Vault;
+  private readonly allowPrivateWebFetch: () => boolean;
   constructor(
     private readonly store: CoreStore,
     private readonly externalBots: ExternalBotModule,
@@ -397,7 +481,12 @@ export class ExternalBotEcosystem {
     private readonly todos: TodoModule,
     private readonly cliHub: CliAgentHub,
     private readonly changed: () => void,
-  ) {}
+    vault?: Vault,
+    allowPrivateWebFetch?: () => boolean,
+  ) {
+    this.vault = vault ?? new Vault(store, changed);
+    this.allowPrivateWebFetch = allowPrivateWebFetch ?? (() => false);
+  }
 
   // ---------------------------------------------------------------------------
   // Attachments (DM / Workspace + Group Files)
@@ -569,7 +658,8 @@ export class ExternalBotEcosystem {
     const row = this.store.get(
       `SELECT id, bot_id, conversation_id, status, result_summary, created_at, ended_at
        FROM tasks
-       WHERE id=? AND workspace_id=? AND owner_user_id=?`,
+       WHERE id=? AND workspace_id=? AND owner_user_id=?
+         AND NOT EXISTS(SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1)`,
       cleanId,
       this.store.workspace,
       this.store.owner,
@@ -620,7 +710,7 @@ export class ExternalBotEcosystem {
         .map((r) => String(r.bot_id)),
     );
     const list = this.store.all(
-      `SELECT id, name FROM native_groups
+      `SELECT id, name, lead_bot_id FROM native_groups
        WHERE archived=0
        ORDER BY updated_at DESC, id ASC`,
     );
@@ -642,6 +732,7 @@ export class ExternalBotEcosystem {
           id: groupId,
           chatId: `group:${groupId}`,
           name: String(g.name),
+          leadId: g.lead_bot_id,
           isMember: members.some((m) => m.id === selfId),
           members,
         };
@@ -1009,6 +1100,99 @@ export class ExternalBotEcosystem {
   }
 
   // ---------------------------------------------------------------------------
+  // Secrets (Vault — same zero-plaintext capabilities as built-in assistants)
+  // ---------------------------------------------------------------------------
+
+  listSecrets(query?: string) {
+    return { items: this.vault.list(query?.trim() || undefined) };
+  }
+
+  requestSecret(ext: Row, input: Record<string, unknown>) {
+    const botId = String(ext.bot_id);
+    const conversationId = this.agents.mainConversation(botId);
+    const created = this.vault.createFill({
+      requester: `bot:${botId}`,
+      scene: input.scene,
+      form: input.fields !== undefined ? { fields: input.fields } : undefined,
+      itemId: input.secretId,
+      expectedVersion: input.expectedVersion ?? input.version,
+      conversationId,
+    });
+    const content = `请填写「${created.card.scene}」`;
+    const source = `secret:${created.requestId}`;
+    const messageId = this.agents.publish(botId, "assistant", "message", content, source, null, botId, now(), conversationId);
+    if (messageId) this.vault.attachMessage(created.requestId, messageId);
+    this.changed();
+    return { requestId: created.requestId, status: "pending" as const, scene: created.card.scene, update: created.card.update };
+  }
+
+  revealSecret(ext: Row, secretId: string) {
+    const botId = String(ext.bot_id);
+    const conversationId = this.agents.mainConversation(botId);
+    const created = this.vault.createReveal({
+      requester: `bot:${botId}`,
+      itemId: secretId,
+      conversationId,
+    });
+    const content = `查看「${created.card.scene}」`;
+    const source = `secret:${created.requestId}`;
+    const messageId = this.agents.publish(botId, "assistant", "message", content, source, null, botId, now(), conversationId);
+    if (messageId) this.vault.attachMessage(created.requestId, messageId);
+    this.changed();
+    return { requestId: created.requestId, status: "pending" as const, scene: created.card.scene };
+  }
+
+  renameSecret(ext: Row, secretId: string, input: Record<string, unknown>) {
+    const botId = String(ext.bot_id);
+    const item = this.vault.rename(secretId, input.expectedVersion ?? input.version, input.scene, `bot:${botId}`);
+    return { id: item.id, scene: item.scene, version: item.version };
+  }
+
+  deleteSecret(ext: Row, secretId: string, expectedVersion: unknown) {
+    const botId = String(ext.bot_id);
+    const item = this.vault.softDelete(secretId, expectedVersion, `bot:${botId}`);
+    return { deleted: true, id: item.id, version: item.version };
+  }
+
+  async webFetchWithSecrets(ext: Row, input: Record<string, unknown>, signal?: AbortSignal) {
+    const botId = String(ext.bot_id);
+    validateWebFetchArgs(input);
+    const allRefs = secretRefsIn(input);
+    if (allRefs.length > 0) {
+      const rest = { ...input, headers: undefined, body: undefined };
+      if (secretRefsIn(rest).length > 0) {
+        throw new IdentityError(400, "该参数不支持密钥引用");
+      }
+      const checkTemplateOnly = (value: unknown) => {
+        if (typeof value !== "string") return;
+        SECRET_TEMPLATE_RE.lastIndex = 0;
+        const stripped = value.replace(SECRET_TEMPLATE_RE, "");
+        if (secretRefsIn(stripped).length > 0) {
+          throw new IdentityError(400, "web.fetch 中请使用 {{secret:sec_x.field}} 格式引用密钥");
+        }
+      };
+      if (input.headers && typeof input.headers === "object" && !Array.isArray(input.headers)) {
+        for (const [headerName, value] of Object.entries(input.headers as Record<string, unknown>)) {
+          if (secretRefsIn(headerName).length > 0) {
+            throw new IdentityError(400, "该参数不支持密钥引用");
+          }
+          checkTemplateOnly(value);
+        }
+      }
+      checkTemplateOnly(input.body);
+      this.vault.validateRefs(allRefs);
+    }
+    const fetchOptions = { allowPrivateNetwork: this.allowPrivateWebFetch() };
+    if (allRefs.length > 0) {
+      const resolved = this.vault.resolve(allRefs, `bot:${botId}`, "fetch", "app");
+      const mask = [...resolved.mask, ...this.vault.allMaskEntries()];
+      return await webFetch(input, signal, { material: resolved.material, mask }, fetchOptions);
+    }
+    const allMask = this.vault.allMaskEntries();
+    return await webFetch(input, signal, allMask.length > 0 ? { material: new Map(), mask: allMask } : undefined, fetchOptions);
+  }
+
+  // ---------------------------------------------------------------------------
   // Streamable HTTP MCP Endpoint (/api/ext/v1/mcp)
   // ---------------------------------------------------------------------------
 
@@ -1178,6 +1362,18 @@ export class ExternalBotEcosystem {
         return this.startCliSession(ext, args);
       case "nex_cli_send":
         return this.sendCliSession(ext, text(args.key, 300), args);
+      case "nex_secret_list":
+        return this.listSecrets(typeof args.query === "string" ? args.query : undefined);
+      case "nex_secret_request":
+        return this.requestSecret(ext, args);
+      case "nex_secret_reveal":
+        return this.revealSecret(ext, text(args.secretId, 100));
+      case "nex_secret_rename":
+        return this.renameSecret(ext, text(args.secretId, 100), args);
+      case "nex_secret_delete":
+        return this.deleteSecret(ext, text(args.secretId, 100), args.expectedVersion ?? args.version);
+      case "nex_web_fetch":
+        return this.webFetchWithSecrets(ext, args, signal);
       default:
         throw new IdentityError(404, `未知工具：${name}`);
     }
@@ -1198,7 +1394,7 @@ export class ExternalBotEcosystem {
 如果当前平台支持 Streamable HTTP MCP，可直接添加远程 MCP 服务：
 - **Endpoint**: \`${origin}/api/ext/v1/mcp\`
 - **Header**: \`Authorization: Bearer <token>\`
-- 内置 27 个工具（消息收发、双向附件、助手互通、群聊、记忆库、知识库、待办、设备与 NexAgent 会话）。
+- 内置 33 个工具（消息收发、双向附件、助手互通、群聊、记忆库、知识库、待办、密钥库与带密钥请求、设备与 NexAgent 会话）。
 
 ## 1. 助手互通、群聊与双向附件
 
@@ -1207,7 +1403,8 @@ export class ExternalBotEcosystem {
   - Body: \`{"text":"...","opKey":"<唯一ID>","waitSec":30}\`（发给内置助手时可传 \`waitSec\` 0–45 秒同步等待回复）
 - \`GET ${origin}/api/ext/v1/tasks/<taskId>\` — 查询内置助手任务状态与回复
 - \`GET ${origin}/api/ext/v1/groups\` — 查看全部活跃群聊及成员
-- \`GET ${origin}/api/ext/v1/inbox\` / \`GET|POST ${origin}/api/ext/v1/chats/<chatId>/messages\` — 读写自己的私聊（\`dm\`）或群聊（\`group:<id>\`）；消息若包含附件会附带 \`attachments: [{id, name, mime, size, downloadPath}]\`
+- \`GET ${origin}/api/ext/v1/inbox\` / \`GET|POST ${origin}/api/ext/v1/chats/<chatId>/messages\` — 读写自己的私聊（\`dm\`）或群聊（\`group:<id>\`）；私聊回复请用 \`replyTo\` 填原消息的 \`messageId\`，群聊回复带上对应的 \`deliveryId\`。消息若包含附件会附带 \`attachments: [{id, name, mime, size, downloadPath}]\`
+- 收件箱里 \`kind\` 为 \`task\`（\`chatId\` 以 \`task:\` 开头）的是 NexBot 派来的后台整理任务：分页读完，按其中的说明把 JSON 结果发回同一会话，不用告诉主人
 - **下载 / 解析收到的附件**：
   - \`GET ${origin}/api/ext/v1/attachments/<id>\` — 下载私聊/工作区原文件（图片、PDF、压缩包、视频等）
   - \`GET ${origin}/api/ext/v1/attachments/<id>/read\` — JSON 形式获取文档解析文本或图片 Base64
@@ -1249,7 +1446,18 @@ export class ExternalBotEcosystem {
 - \`POST ${origin}/api/ext/v1/cli/sessions/<key>/send\` — 向已有会话发送指令（Body: \`{"text":"..."}\`）
 - \`POST ${origin}/api/ext/v1/cli/sessions/<key>/interrupt\` — 中断运行中的会话
 
-> 安全边界：严禁将密码或密钥明文写入记忆库或知识库；删除记忆/知识库/待办与查看密码箱仍仅限主人在 NexBot 内亲自审批操作。
+## 6. 密钥库（Secrets）与带密钥请求（Web Fetch）
+
+与内置助手权限一致：**始终零明文暴露**（只看元数据 + 通过安全卡片让主人填写/查看 + 由 Core 在发请求边界代注入并遮挡回显）：
+
+- \`GET ${origin}/api/ext/v1/secrets?q=<可选关键词>\` — 查询主人的密钥条目元数据（\`id\`、\`scene\`、\`form.fields\`、\`version\`、\`lastUsedAt\`，不返回明文值）
+- \`POST ${origin}/api/ext/v1/secrets/request\` — 在私聊发一张密钥填写/更新卡片（Body: \`{"scene":"...","fields":[{"key":"api_key","label":"API Key","type":"password"}],"secretId":"<更新时填>","expectedVersion":1}\`）；主人填写或取消后，Core 会自动发系统通知唤醒你（不含明文）
+- \`POST ${origin}/api/ext/v1/secrets/<secretId>/reveal\` — 在私聊发一张密钥查看卡片，由主人本人在 NexBot 内点开查看（不向你返回明文）
+- \`PATCH ${origin}/api/ext/v1/secrets/<secretId>\` — 修改密钥场景名（Body: \`{"scene":"...","expectedVersion":1}\`）
+- \`DELETE ${origin}/api/ext/v1/secrets/<secretId>?expectedVersion=<v>\` — 软删除密钥（30 天内可在设置页恢复；也可把 \`expectedVersion\` 放 JSON Body）
+- \`POST ${origin}/api/ext/v1/web/fetch\` — 通过 Core 发起 HTTP/HTTPS 请求（Body: \`{"url":"https://...","method":"GET","headers":{"Authorization":"Bearer {{secret:sec_xxxx.api_key}}"},"body":"...","maxChars":30000}\`）；\`headers\` 值与 \`body\` 支持 \`{{secret:sec_xxxx.field}}\` 引用，Core 发请求前注入明文并对响应脱敏
+
+> 安全边界：严禁在对话中索要明文密码或将密钥明文写入记忆库、知识库或聊天记录；需要密钥时一律通过 \`secrets\` 卡片与 \`{{secret:sec_xxxx.field}}\` 引用使用。
 `;
   }
 }

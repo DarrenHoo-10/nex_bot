@@ -20,6 +20,7 @@ import { CliAgentHub, CliOpError } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
 import { dispatchChecksSchema } from "./bot-link-schema.ts";
+import { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -364,6 +365,52 @@ describe("any Agent drives any session", () => {
 });
 
 describe("dispatches", () => {
+  it("keeps the roster through old-client saves and hashes the actual team prompt for collection", async () => {
+    const f = await fixture();
+    const device = await f.connect("协作机", [wire("lead", "/repo")], { ...CAP, features: ["permissions", "team", "launchOptions"] });
+    const key = device.key("lead");
+    const bot = f.bot("甲");
+    const defaults = new CliDispatchDefaultsStore(f.app.store);
+    const primary = { deviceId: device.id, engine: "codex" };
+    const team = [{ role: "把关", engine: "claude", model: "opus", effort: "high" }, { role: "审查", engine: "codex" }];
+    defaults.saveGlobal({ primary, team });
+    expect(defaults.saveGlobal({ primary }).global.team).toHaveLength(2);
+    defaults.saveBot(bot, { team: [{ role: "实现", engine: "agy" }] });
+    expect(defaults.saveBot(bot, { primary }).bots[bot].team?.[0].role).toBe("实现");
+    expect(defaults.saveBot(bot, null).bots[bot].team?.[0].role).toBe("实现");
+    expect(defaults.saveBot(bot, { team: [] }).bots[bot]).toBeUndefined();
+    const execute = cliToolExecutor(f.app.cliHub, f.app.store, f.links, undefined, defaults, undefined, f.app.cliTeams);
+    const call = (tool_name: string, args: Record<string, unknown>) =>
+      execute({ id: randomUUID(), bot_id: bot, tool_name, task_id: null }, args);
+    await call("cli.start", { team: true, cwd: "/repo" });
+    expect(device.ops("start")[0]?.args).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
+    const send = { key, title: "交付", text: "修复错误", team: true };
+    await expect(call("cli.start", { cwd: "/repo", team })).rejects.toThrow("布尔");
+    await expect(call("cli.send", { ...send, title: undefined })).rejects.toThrow("title");
+    await expect(call("cli.send", { ...send, team: [{ role: "实现", engine: "agy" }] })).rejects.toThrow(/实现.*安装/);
+    f.app.cliTeams.saveSettings({ dispatchMode: "off" });
+    await expect(call("cli.send", send)).rejects.toThrow("关闭");
+    f.app.cliTeams.saveSettings({ dispatchMode: "auto", enabledEngines: ["claude"] });
+    await expect(call("cli.send", send)).rejects.toThrow(/审查.*停用/);
+    f.app.cliTeams.saveSettings({ enabledEngines: ["claude", "codex"] });
+    await expect(call("cli.send", { ...send, text: "x".repeat(32700) })).resolves.toMatchObject({ code: "too_large" });
+    expect(device.ops("send")).toHaveLength(0);
+    const { dispatchId } = await call("cli.send", send) as { dispatchId: string };
+    const body = device.prompts["claude:lead"]!;
+    expect(body).toContain("带队和把关");
+    expect(body).not.toContain("角色 把关");
+    expect(body).toContain("角色 审查，引擎 codex");
+    expect(f.dispatch(dispatchId)?.prompt_hash).toBe(dispatchPromptHash(body));
+    expect(dispatchPromptHash(body)).not.toBe(dispatchPromptHash(send.text));
+    f.fake.scripts.push(f.say("已收到汇报"));
+    device.replies["claude:lead"] = "已修复";
+    device.turn("lead", 1);
+    await until(() => f.dispatch(dispatchId)?.result_text === "已修复", "team prompt collected");
+    const projected = f.app.agents.projectMessages(["start", "accepted", "cancelled", "question", "recovery", "approval", "escalated", ""]
+      .map(kind => ({ source_key: `cli-dispatch${kind && "-" + kind}:${dispatchId}:1`, role: "system" })));
+    expect(projected.every(row => row.cli_dispatch_id === dispatchId)).toBe(true);
+  }, 60_000);
+
   it("allows one open dispatch per session and holds sends while a result waits for review", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/lib")]);
@@ -444,6 +491,9 @@ describe("dispatches", () => {
     expect(f.result("d-review")).toEqual({ reviewed: true, key: k1, dispatchId, status: "accepted" });
     expect(f.dispatch(dispatchId)?.status).toBe("accepted");
     expect(f.dispatch(dispatchId)?.delivered_at).not.toBeNull();
+    const saved = await f.http("bots/collaborations?botId=" + a);
+    expect(saved.data.collaborations[0]).toMatchObject({ id: dispatchId, status: "accepted",
+      changes: { files: 3, additions: 9, deletions: 4 }, members: [{ lead: true, activity: "已修复空行问题，单测全部通过" }] });
     await f.idle(a);
     f.links.drain(); f.links.recover();
     await wait(200);

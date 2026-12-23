@@ -41,3 +41,75 @@ CREATE TABLE group_files(id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES 
  size INTEGER NOT NULL, mime TEXT NOT NULL, ciphertext TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;
 CREATE INDEX group_file_message ON group_files(message_id);
 `;
+
+// v128. Preserve the historical group schema and its checksum. Existing external members
+// keep their cursors and may still see history from before this migration.
+const firstMember = `(SELECT m.bot_id FROM group_members m
+  JOIN bots b ON b.id=m.bot_id AND b.status='active'
+  LEFT JOIN external_bots e ON e.bot_id=m.bot_id
+  WHERE m.group_id=native_groups.id ORDER BY e.bot_id IS NOT NULL,m.position,m.bot_id LIMIT 1)`;
+
+export const groupLeadSchema = `
+ALTER TABLE native_groups ADD COLUMN lead_bot_id TEXT REFERENCES bots(id);
+UPDATE native_groups SET lead_bot_id=${firstMember};
+ALTER TABLE group_deliveries ADD COLUMN external_unread INTEGER NOT NULL DEFAULT 0;
+UPDATE group_deliveries SET external_unread=1
+  WHERE status='running' AND task_id LIKE 'ext:%' AND EXISTS (
+    SELECT 1 FROM group_messages m LEFT JOIN external_bot_group_cursors c
+      ON c.group_id=m.group_id AND c.bot_id=group_deliveries.bot_id
+    WHERE m.id=group_deliveries.message_id AND m.seq>COALESCE(c.read_seq,0)
+  );
+ALTER TABLE group_messages ADD COLUMN return_pending INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX group_pending_returns ON group_messages(seq) WHERE return_pending=1;
+UPDATE group_messages SET route=CASE
+    WHEN EXISTS(SELECT 1 FROM group_roots r WHERE r.id=root_id AND r.stopped=1)
+      OR EXISTS(SELECT 1 FROM native_groups g WHERE g.id=group_id AND g.archived=1) THEN 'stopped'
+    ELSE 'manual' END,
+    snapshot=NULL,note='旧消息未自动投递，可重新点名'
+  WHERE route='pending';
+
+CREATE TABLE group_roots_v128 (
+  id TEXT PRIMARY KEY, used INTEGER NOT NULL DEFAULT 0 CHECK(used BETWEEN 0 AND 20),
+  stopped INTEGER NOT NULL DEFAULT 0, session_id TEXT NOT NULL, fallback_used INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT INTO group_roots_v128(id,used,stopped,session_id) SELECT id,used,stopped,session_id FROM group_roots;
+DROP TABLE group_roots;
+ALTER TABLE group_roots_v128 RENAME TO group_roots;
+ALTER TABLE group_handoffs RENAME TO group_handoffs_v68;
+CREATE TABLE group_handoffs (
+  root_id TEXT NOT NULL REFERENCES group_roots(id), sender TEXT NOT NULL, recipient TEXT NOT NULL
+) STRICT;
+INSERT INTO group_handoffs SELECT root_id,sender,recipient FROM group_handoffs_v68;
+DROP TABLE group_handoffs_v68;
+CREATE INDEX group_handoff_direction ON group_handoffs(root_id,sender,recipient);
+
+CREATE TRIGGER group_bot_inactive AFTER UPDATE OF status ON bots
+WHEN OLD.status='active' AND NEW.status!='active' BEGIN
+  UPDATE native_groups SET lead_bot_id=${firstMember},version=version+1 WHERE lead_bot_id=NEW.id;
+  UPDATE group_deliveries SET status='stopped' WHERE bot_id=NEW.id AND status IN ('waiting','queued','running');
+END;
+
+ALTER TABLE external_bot_group_cursors ADD COLUMN joined_seq INTEGER NOT NULL DEFAULT 0 CHECK(joined_seq>=0);
+DELETE FROM external_bot_group_cursors WHERE NOT EXISTS (
+  SELECT 1 FROM group_members m WHERE m.bot_id=external_bot_group_cursors.bot_id
+    AND m.group_id=external_bot_group_cursors.group_id
+);
+CREATE TRIGGER group_external_join AFTER INSERT ON group_members
+WHEN EXISTS(SELECT 1 FROM external_bots WHERE bot_id=NEW.bot_id) BEGIN
+  INSERT INTO external_bot_group_cursors(bot_id,group_id,read_seq,joined_seq)
+    SELECT NEW.bot_id,NEW.group_id,COALESCE(MAX(seq),0),COALESCE(MAX(seq),0)
+    FROM group_messages WHERE group_id=NEW.group_id;
+END;
+CREATE TRIGGER group_external_leave AFTER DELETE ON group_members BEGIN
+  DELETE FROM external_bot_group_cursors WHERE bot_id=OLD.bot_id AND group_id=OLD.group_id;
+END;
+
+CREATE TABLE external_bot_delegations (
+  call_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, sender_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL, session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL UNIQUE, message_seq INTEGER NOT NULL,
+  reply_id TEXT UNIQUE, created_at INTEGER NOT NULL, closed_at INTEGER,
+  UNIQUE(bot_id,message_seq)
+) STRICT;
+CREATE INDEX external_delegations_open ON external_bot_delegations(bot_id,message_seq) WHERE closed_at IS NULL;
+`;

@@ -407,18 +407,24 @@ struct MainView: View {
         }
     }
 
-    var body: some View {
+    // Apart from `body`: Xcode 16 gives up type-checking the two as one expression.
+    private var stage: some View {
         let motion = ToneAnimation.sheet(reduceMotion: reduceMotion)
-        GeometryReader { proxy in
+        return GeometryReader { proxy in
             // A hidden title bar can still report a safe area. Only add the missing clearance.
             columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
         }
         // A tab click should not animate the transcript, rail and inspector as they swap.
         .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
+        .background { CollaborationFollower(workspace: workspace) }
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
+    }
+
+    var body: some View {
+        stage
         .onChange(of: ui.railOpen) { _, open in
             if open {
                 railHoverTask?.cancel()

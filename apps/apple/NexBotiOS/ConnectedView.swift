@@ -49,6 +49,7 @@ private struct ConnectedWorkspace: View {
 
     var body: some View {
         lifecycleBoundContacts
+            .background { CollaborationFollower(workspace: workspace) }
             .background {
                 if activityReady && model.workspace === workspace {
                     AgentActivityObserver(workspace: workspace, agents: agents, session: model.credential?.sessionId)

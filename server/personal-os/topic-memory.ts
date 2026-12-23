@@ -5,6 +5,7 @@ import { embeddingHash, matchExpression, queryTerms, unpackVector } from './retr
 import type { EmbeddingSettings } from './retrieval-config.ts';
 import type { AssistantMemory } from './assistant-memory.ts';
 import { TruncatedOutput } from './assistant-model.ts';
+import { RequestDropped } from './memory-organizer.ts';
 
 // Topic entries (docs/plans/memory-recall.md sections 4.5, 4.9 and 5). A topic is the unit of recall: a title, a short
 // summary line for the core memory index, and a body of at most 400 tokens, resting on atomic facts (the evidence).
@@ -171,13 +172,13 @@ export class TopicMemory {
   private pendingForeign(botId: string, limit: number): Row[] {
     const rows = this.store.all("SELECT m.rowid AS rid,m.* FROM assistant_memories m WHERE m.bot_id<>? AND m.status='active' AND m.kind='fact' AND NOT EXISTS (SELECT 1 FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=m.id AND t.status='active') ORDER BY m.rowid LIMIT 500", botId);
     const done = new Map<string, boolean>();
-    return rows.filter((row) => { const owner = String(row.bot_id); if (!done.has(owner)) done.set(owner, this.migrated(owner)); return done.get(owner) && this.memory.valid(sourceRefs(row), owner); }).slice(0, limit);
+    return rows.filter((row) => { const owner = String(row.bot_id); if (!done.has(owner)) done.set(owner, this.migrated(owner)); return done.get(owner) && this.memory.valid(sourceRefs(row), owner) && !this.memory.underReview(sourceRefs(row)); }).slice(0, limit);
   }
-  /** Facts (and, during the migration, old observations) not yet part of an active topic, oldest first. */
-  private pending(botId: string, snapshot: number | undefined, limit: number): Row[] {
+  /** Facts (and, during the migration, old observations) not yet part of an active topic, oldest first; those waiting for a deletion review only when `all`. */
+  private pending(botId: string, snapshot: number | undefined, limit: number, all = false): Row[] {
     const kinds = snapshot === undefined ? "'fact','experience'" : "'fact','experience','observation'";
     const rows = this.store.all(`SELECT m.rowid AS rid,m.* FROM assistant_memories m WHERE m.bot_id=? AND m.status='active' AND m.kind IN (${kinds}) AND m.rowid<=? AND NOT EXISTS (SELECT 1 FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=m.id AND t.status='active') ORDER BY m.rowid LIMIT 500`, botId, snapshot ?? Number.MAX_SAFE_INTEGER);
-    return rows.filter((row) => this.memory.valid(sourceRefs(row), botId)).slice(0, limit);
+    return rows.filter((row) => this.memory.valid(sourceRefs(row), botId) && (all || !this.memory.underReview(sourceRefs(row)))).slice(0, limit);
   }
 
   /** Who goes where: one job per affected topic, then one per group of new facts that belong together. */
@@ -235,8 +236,12 @@ export class TopicMemory {
     if (snapshot === undefined) this.memory.tree.promote(botId);
     const pending = this.pending(botId, snapshot, MERGE_FACTS_PER_PASS), foreign = snapshot === undefined ? this.pendingForeign(botId, MERGE_FACTS_PER_PASS) : [];
     if (!pending.length && !foreign.length) return 0;
-    const jobs = this.plan(botId, pending, foreign, this.memory.window(settings), snapshot !== undefined).slice(0, snapshot === undefined ? MERGE_JOBS_PER_PASS : MIGRATION_JOBS_PER_PASS);
-    for (const job of jobs) await this.attempt(settings, signal, job, onProgress);
+    const jobs = this.plan(botId, pending, foreign, this.memory.window(settings), snapshot !== undefined).filter((job) => !this.memory.underReview(this.origins(job))).slice(0, snapshot === undefined ? MERGE_JOBS_PER_PASS : MIGRATION_JOBS_PER_PASS);
+    if (this.memory.organizing(botId)) {
+      // An external bot gets the jobs together. Each is still committed on its own, whatever becomes of the others.
+      const errors = (await Promise.allSettled(jobs.map((job) => this.attempt(settings, signal, job, onProgress)))).flatMap((result) => result.status === 'rejected' ? [result.reason as unknown] : []);
+      if (errors.length) throw errors.find((error) => !(error instanceof RequestDropped)) ?? errors[0];
+    } else for (const job of jobs) await this.attempt(settings, signal, job, onProgress);
     return jobs.length;
   }
 
@@ -280,12 +285,35 @@ export class TopicMemory {
       topic: job.topic ? { id: job.topic.row.id, title: job.topic.row.title, summary: this.summary(job.topic.row), body: job.topic.row.content } : null,
       facts: job.items.map(({ row }) => ({ id: row.id, kind: row.kind, title: row.title, content: row.content })),
     };
-    let written = this.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, input, signal), job);
+    const check = (answer: Record<string, unknown>) => {
+      const long = this.parse(answer, job).findIndex((entry) => tokens(entry.body) > TOPIC_BODY_TOKENS);
+      if (long >= 0) throw new Error(`第 ${long + 1} 个主题的正文超过 ${TOPIC_BODY_TOKENS} Token，请精简，或把无关内容拆成子主题`);
+    };
+    const live = () => this.unchanged(String(settings.bot_id), job, supported);
+    let written = this.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, input, signal, { check, live }), job);
     const sizes = written.map((entry) => tokens(entry.body));
     // One correction when the model overran the limit; whatever is still over is cut, so a stubborn answer never wedges the step.
-    if (sizes.some((size) => size > TOPIC_BODY_TOKENS)) written = this.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, { ...input, correction: `上次第 ${sizes.findIndex((size) => size > TOPIC_BODY_TOKENS) + 1} 个主题的正文约 ${Math.max(...sizes)} Token，超过 ${TOPIC_BODY_TOKENS}。请精简正文，或把无关内容拆成子主题。` }, signal), job);
+    if (sizes.some((size) => size > TOPIC_BODY_TOKENS)) written = this.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, { ...input, correction: `上次第 ${sizes.findIndex((size) => size > TOPIC_BODY_TOKENS) + 1} 个主题的正文约 ${Math.max(...sizes)} Token，超过 ${TOPIC_BODY_TOKENS}。请精简正文，或把无关内容拆成子主题。` }, signal, { check, live }), job);
     for (const entry of written) entry.body = clipTokens(entry.body, TOPIC_BODY_TOKENS).trimEnd();
     this.commit(settings, signal, job, supported, written);
+  }
+
+  /** The originals behind the topic and the facts of a job. */
+  private origins(job: Job): Source[] { return unique([...(job.topic ? [job.topic.row] : []), ...job.items.map((item) => item.row)].flatMap(sourceRefs)); }
+
+  /**
+   * Whether everything a job was made from still stands. An answer can take many minutes: what was edited, merged, classified
+   * anew, handed over or deleted meanwhile must not be written over, nor keep the access it had.
+   */
+  private unchanged(botId: string, job: Job, supported: Row[]): boolean {
+    const topic = job.topic && String(job.topic.row.id), { access } = this.memory;
+    if (topic && (access.isUser(topic) !== !!job.user || (job.user && !access.stewards(topic).includes(botId)))) return false;
+    const origins = this.origins(job);
+    if (!this.memory.validAny(origins) || this.memory.underReview(origins)) return false;
+    return [...(job.topic ? [job.topic.row] : []), ...job.items.map((item) => item.row), ...supported].every((row) => {
+      const current = this.store.get('SELECT status,version,kind,sensitivity FROM assistant_memories WHERE id=?', row.id);
+      return !!current && Object.entries(current).every(([key, value]) => value === row[key]);
+    });
   }
 
   private commit(settings: Row, signal: AbortSignal, job: Job, supported: Row[], written: Written[]) {
@@ -296,6 +324,7 @@ export class TopicMemory {
     for (const key of byId.keys()) if (!members.some((set) => set.has(key))) members[0].add(key);
     const rowsOf = (index: number) => [...(index === 0 ? supported : []), ...[...members[index]].map((key) => byId.get(key)!)];
     this.store.transaction(() => {
+      if (!this.unchanged(botId, job, supported)) throw new RequestDropped('主题或事实已变化');
       this.memory.check(settings, signal, unique(written.flatMap((_, index) => rowsOf(index).flatMap(sourceRefs))));
       let origin: string | undefined;
       written.forEach((entry, index) => {
@@ -457,6 +486,8 @@ export class TopicMemory {
   /** Whether the assistant's one-time migration is complete (the regular merge waits for it). */
   migrated(botId: string): boolean { return this.migration(botId)?.state === 'done'; }
 
+  /** The state of the migration, which begins with this. An assistant without older memories is done at once. */
+  begin(botId: string): Row { return this.migration(botId) ?? this.start(botId); }
   private start(botId: string): Row {
     return this.store.transaction(() => {
       // The rows that exist now are the migration's work; later ones were extracted under the stricter rules.
@@ -479,7 +510,7 @@ export class TopicMemory {
    */
   async migrate(settings: Row, signal: AbortSignal): Promise<void> {
     const botId = String(settings.bot_id);
-    let state = this.migration(botId) ?? this.start(botId);
+    let state = this.begin(botId);
     if (state.state === 'done') return;
     let calls = 0;
     while (Number(state.triaged_rowid) < Number(state.snapshot_rowid)) {
@@ -490,7 +521,7 @@ export class TopicMemory {
     // Triage was this pass's work: merging waits for the next one, after the pass has vectorized the memories (the closest topic is found by vector).
     if (calls) return;
     await this.merge(settings, signal, Number(state.snapshot_rowid));
-    if (this.pending(botId, Number(state.snapshot_rowid), 1).length) return;
+    if (this.pending(botId, Number(state.snapshot_rowid), 1, true).length) return;
     this.memory.check(settings, signal);
     this.store.transaction(() => {
       this.indexTopics(botId, true);

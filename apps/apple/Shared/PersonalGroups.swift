@@ -19,6 +19,8 @@ struct NativeGroup: Decodable, Identifiable, Equatable, Sendable {
     let rules: NativeGroupRules
     let version, readSeq, unread: Int
     let archived, inheritsRules: Bool
+    /// The Bot that answers when nobody is mentioned. An older Core leaves it out.
+    let leadId: String?
 }
 
 struct NativeGroupFile: Decodable, Identifiable, Equatable, Sendable {
@@ -32,14 +34,15 @@ struct NativeGroupMessage: Decodable, Identifiable, Equatable, Sendable {
     let senderId, quoteId: String?
     let mentions: [String]
     let files: [NativeGroupFile]
+    let createdAt: Double?
+
+    var date: Date? { createdAt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil } }
 }
 
 struct NativeGroupDelivery: Decodable, Identifiable, Equatable, Sendable {
-    let id, botId, messageId, status, stage, detail: String
-    var label: String {
-        ["queued": "排队中", "running": "处理中", "waiting": "等待汇总", "done": "已回复",
-         "failed": "失败", "stopped": "已停止", "paused": "已暂停", "awaiting_approval": "等待批准", "needs_reconciliation": "待核对"][status] ?? status
-    }
+    let id, rootId, botId, messageId, status, stage, detail: String
+    var working: Bool { status == "queued" || status == "running" }
+    var open: Bool { working || ["paused", "needs_reconciliation", "awaiting_approval", "waiting"].contains(status) }
 }
 
 struct NativeGroupHistory: Decodable, Equatable, Sendable {
@@ -142,7 +145,7 @@ struct NativeGroupRows: View {
                         if !collapsed {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name).lineLimit(1)
-                                Text(group.archived ? "已归档" : group.preview).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(group.archived ? "已归档" : group.preview.replacing(/[*_`#>]+/, with: "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer(minLength: 0)
                             if group.unread > 0 { Text("\(group.unread)").font(.caption).foregroundStyle(Theme.brand) }
@@ -224,6 +227,7 @@ struct NativeGroupEditor: View {
     @State private var name: String
     @State private var members: [String]
     @State private var managers: [String]
+    @State private var chosenLead: String?
     @State private var mutation = NativeGroupMutation()
     @State private var busy = false
     @State private var confirming = false
@@ -236,6 +240,13 @@ struct NativeGroupEditor: View {
         _name = State(initialValue: group?.name ?? "")
         _members = State(initialValue: group?.memberIds ?? [])
         _managers = State(initialValue: group?.managerIds ?? [])
+        _chosenLead = State(initialValue: group?.leadId)
+    }
+
+    /// The choice, or the first local member.
+    private var lead: String? {
+        if let chosenLead, members.contains(chosenLead) { return chosenLead }
+        return members.first { id in workspace.bots.first { $0.id == id }?.isExternalBot == false } ?? members.first
     }
 
     private func toggleMember(_ id: String) {
@@ -269,8 +280,10 @@ struct NativeGroupEditor: View {
                         bot: bot,
                         appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                         selected: members.contains(bot.id),
+                        isLead: lead == bot.id,
                         isManager: members.contains(bot.id) && managers.contains(bot.id),
                         disabled: busy,
+                        onLead: { chosenLead = bot.id },
                         onToggleMember: { toggleMember(bot.id) },
                         onToggleManager: { toggleManager(bot.id) }
                     )
@@ -286,6 +299,7 @@ struct NativeGroupEditor: View {
                     "memberIds": .array(members.map(JSONValue.string)),
                     "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
                 ]
+                if let lead { fields["leadId"] = .string(lead) }
                 if group == nil { fields["rules"] = .null }
                 change(group == nil ? "create" : "update", fields)
             }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

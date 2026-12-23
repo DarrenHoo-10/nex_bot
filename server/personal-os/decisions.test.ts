@@ -27,7 +27,7 @@ it("keeps the room relay on its exact request shape and never uses it for person
   expect(JSON.parse(String(init?.body)).model).toBe("jev-latest");
   const rich = { answer: { type: "choice" as const, instructions, options: { a: { name: "A" }, b: { name: "B" } } } };
   expect(await room.ask("roomRouting", state, rich)).toMatchObject({ ok: false, reason: "misconfigured" });
-  for (const scene of ["agentTranslation", "groupRouting", "feishuInteraction"] as const) {
+  for (const scene of ["agentTranslation", "feishuInteraction"] as const) {
     expect(await askDecision({} as CoreStore, scene, { state, questions: rich })).toMatchObject({ ok: false, reason: "no_key" });
   }
   expect(fetch).toHaveBeenCalledTimes(1);

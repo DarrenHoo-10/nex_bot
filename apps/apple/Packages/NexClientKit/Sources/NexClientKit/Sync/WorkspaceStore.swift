@@ -52,6 +52,8 @@ public final class WorkspaceStore {
         let next = Bot.firstCreatedID(in: bots)
         if firstCreatedBotID != next { firstCreatedBotID = next }
     }
+    /// What this workspace's Bots have handed to NexAgent.
+    @ObservationIgnored public let collaborations = BotCollaborationFeed()
     public private(set) var sync: SyncIdentity?
     /// The newest invalidation may precede the HTTP snapshot, especially on a slow connection.
     public private(set) var pendingGeneration: SyncIdentity?

@@ -116,7 +116,7 @@ export function normalizeCwd(cwd: string): string {
 }
 
 /** The comparison form: Windows paths ignore case and the kind of slash. */
-function cwdKey(cwd: string): string {
+export function cwdKey(cwd: string): string {
   const value = normalizeCwd(cwd);
   return WINDOWS_PATH.test(value) ? value.replace(/\\/g, "/").toLowerCase() : value;
 }
@@ -1340,7 +1340,7 @@ export class BotLinks {
     return git?.source === "worktree" && isGitObjectId(git.head) ? git.head : undefined;
   }
 
-  private async collectFacts(key: string, base: unknown, elapsedMs?: number): Promise<string> {
+  private async collectFacts(key: string, base: unknown, elapsedMs?: number) {
     const parts: string[] = [];
     if (elapsedMs !== undefined) parts.push(`本轮用时 ${Math.floor(elapsedMs / 1000)} 秒`);
     const info = await this.gitSnapshot(key, base);
@@ -1352,7 +1352,7 @@ export class BotLinks {
     } else if (info?.source !== "none") {
       parts.push("Git 统计不可用");
     }
-    return parts.join(" · ");
+    return { facts: parts.join(" · "), changes };
   }
 
   private formatCollectedResult(reply: string, teamRun?: Row): string {
@@ -1707,7 +1707,7 @@ export class BotLinks {
   private async finishCollection(row: Row, result: TranscriptMatch, current: () => boolean, event?: CliTurnEvent) {
     const dispatchId = String(row.id), key = String(row.session_key);
     const items = doneWhen(row).filter(isDispatchCheckItem);
-    const [facts, checks] = await Promise.all([
+    const [{ facts, changes }, checks] = await Promise.all([
       this.collectFacts(key, row.git_base, result.elapsedMs),
       items.length ? this.automaticChecks(key, items) : [],
     ]);
@@ -1738,10 +1738,10 @@ export class BotLinks {
     const prepared = this.store.transaction(() => {
       const changed = this.store.run(
         `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,
-                checks_json=?,delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
+                checks_json=?,git_changes_json=COALESCE(?,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
          WHERE id=? AND status='running' AND after_turn=? AND sent_at=? AND bot_id=?`,
         event?.turn ?? null, event?.reason ?? "end", event?.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError),
-        resultText, JSON.stringify(checks), this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
+        resultText, JSON.stringify(checks), changes ? JSON.stringify(changes) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
       ).changes;
       if (!changed) return null;
       // Advance the prompt and turn baseline before committing. A concurrent drain must never
