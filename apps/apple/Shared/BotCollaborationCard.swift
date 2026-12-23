@@ -272,7 +272,7 @@ struct CliReviewIssueList: View {
         VStack(alignment: .leading, spacing: 5) {
             ForEach(Array(issues.prefix(3).enumerated()), id: \.offset) { _, entry in
                 (Text(entry.severe ? "严重 " : "").foregroundColor(Theme.danger).fontWeight(.semibold) + Text(entry.issue))
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
             if issues.count > 3 { Text("还有 \(issues.count - 3) 个").foregroundStyle(Theme.muted) }
         }
