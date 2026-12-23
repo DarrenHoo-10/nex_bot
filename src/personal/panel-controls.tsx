@@ -11,11 +11,12 @@ export function Confirm({ title, detail, onClose, onConfirm }: { title: string; 
   return <><h2>{title}</h2><p>{detail}</p><div className="actions"><button className="danger" onClick={() => void onConfirm()}>确认</button><button autoFocus onClick={onClose}>取消</button></div></>;
 }
 
-export type SettingsCategory = "general" | "account" | "model" | "secrets" | "connectors" | "devices" | "team" | "stats" | "about";
+export type SettingsCategory = "general" | "account" | "model" | "library" | "secrets" | "connectors" | "devices" | "team" | "stats" | "about";
 export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   general: "通用",
   account: "账号与登录设备",
   model: "模型",
+  library: "知识库",
   secrets: "密钥",
   connectors: "连接器",
   devices: "设备",

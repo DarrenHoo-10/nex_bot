@@ -231,7 +231,7 @@ function ReaderView({ book, edit, target, place, controls, blocked, update, sett
   }, [index, phrase, viewport, actions]);
   const step = (direction: number) => { if (count) setIndex(value => (value + count + direction) % count); };
   const showBar = !focused || find;
-  return <div className="lib-reader" ref={root} data-wide={prefs.wide} data-outline={useOutline} data-bar={showBar}>
+  return <div className="lib-reader" ref={root} data-outline={useOutline} data-bar={showBar}>
     <div className="lib-document" inert={sourcePanel || drawer}>
       {showBar ? <header className="lib-toolbar" data-find={find}>
         {!focused && <div className="lib-path">

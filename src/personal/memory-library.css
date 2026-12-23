@@ -209,6 +209,7 @@
 .library-page { padding: clamp(24px, 5cqi, 64px) clamp(24px, 5cqi, 80px); }
 .library-back { display: none; }
 .library-paper { margin: 0 auto; max-width: 44rem; overflow-wrap: anywhere; user-select: text; }
+.memory-library .library-delete { margin-left: auto; padding: 6px 0 6px 12px; color: var(--destructive); font-size: 13px; }
 .library-type { color: var(--brand-ink); font-size: 13px; font-weight: 550; }
 .library-paper h2 {
   margin: 14px 0 10px;

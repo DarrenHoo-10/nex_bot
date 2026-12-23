@@ -536,6 +536,7 @@ export function AgentDesktop() {
     setPage("settings");
     setSidebarOpen(false);
   });
+  const openLibrarySettings = useEventCallback(() => openSettings("library"));
   const openStatsDate = (date: string) => openSettings("stats", date);
   const openGeneralRef = useRef(() => {});
   openGeneralRef.current = () => openSettings("general");
@@ -2078,12 +2079,17 @@ export function AgentDesktop() {
     setPreview(target);
   }, []);
   // Reference cards under a reply open the memory in the knowledge library, or the attachment (§9.6).
-  const [libraryItem, setLibraryItem] = useState<string>();
+  const [libraryTarget, setLibraryTarget] = useState<{ itemId?: string; fromReply?: boolean; selectedId?: string }>();
+  const openMemories = (selectedId?: string) => {
+    setLibraryTarget({ selectedId });
+    setPage("library");
+    setSidebarOpen(false);
+  };
   const referenceActions = useMemo<ReferenceActions>(() => ({
-    openLibrary: (itemId) => { setLibraryItem(itemId); setPage("library"); setSidebarOpen(false); },
+    openLibrary: (itemId) => { setLibraryTarget({ itemId, fromReply: true }); setPage("library"); setSidebarOpen(false); },
     openAttachment: (attachmentId, name) => openFilePreview({ attachmentId, path: name }),
   }), [openFilePreview]);
-  useEffect(() => { if (page !== "library") setLibraryItem(undefined); }, [page]);
+  useEffect(() => { if (page !== "library") setLibraryTarget(undefined); }, [page]);
   useEffect(() => {
     const back = () => {
       if (fileHistoryEntry.current && history.state?.fileReader !== fileHistoryEntry.current) {
@@ -2959,7 +2965,7 @@ export function AgentDesktop() {
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
         {planRow}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} onAvatarClick={(linkedDeviceId || isExternalBot) ? (anchor) => openExternalDeviceMenu(botId, anchor, false) : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} onOpenSecretVault={openSecretsVault} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage onLibrarySettings={openLibrarySettings} todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} onAvatarClick={(linkedDeviceId || isExternalBot) ? (anchor) => openExternalDeviceMenu(botId, anchor, false) : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} onOpenSecretVault={openSecretsVault} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
       </div>;
     });
   }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, botId, linkedDeviceId, isExternalBot, openExternalDeviceMenu, messages, optimisticMediaById, lastJobReply, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, openSecretsVault, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions, notes, updateNotes]);
@@ -3137,7 +3143,7 @@ export function AgentDesktop() {
           : null
     )}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <Suspense fallback={null}><SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} secretFocusItemId={secretFocusTarget.itemId} secretFocusNonce={secretFocusTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/></Suspense>
+    <Suspense fallback={null}><SettingsPage key={workspaceScope} openMemories={openMemories} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} secretFocusItemId={secretFocusTarget.itemId} secretFocusNonce={secretFocusTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/></Suspense>
   </> : undefined;
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
@@ -3159,10 +3165,10 @@ export function AgentDesktop() {
       data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
 
     <main inert={!!preview && !wide} data-inline-input={inlineInputFocused ? "1" : undefined}>
-      {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} leaveRef={libraryLeave} dark={dark} initialItem={libraryItem}
+      {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} leaveRef={libraryLeave} dark={dark} initialTarget={libraryTarget}
         account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
-          onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
-        blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("model")}/>
+          onSettings={openLibrarySettings} onTheme={chooseTheme} onLogout={signOut}/>}
+        blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={openLibrarySettings}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>
           {desktop?.mode === "client" && desktop.platform !== "android" ? <header className="me-window-bar" aria-hidden="true"/> : null}
@@ -3650,7 +3656,7 @@ function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key:
     {detail ? <p className="cli-dispatch-detail">{detail}</p> : null}
   </div>;
 }
-const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, onAvatarClick, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; onAvatarClick?: (anchor: HTMLElement) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
+const AgentMessage = memo(function AgentMessage({ onLibrarySettings, todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, onAvatarClick, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { onLibrarySettings: () => void; todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; onAvatarClick?: (anchor: HTMLElement) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
   const parsedAnn = useMemo(() => (m.role === "user" && parsed.text ? parseSentAnnotations(parsed.text) : { text: parsed.text, annotations: [] }), [m.role, parsed.text]);
@@ -3708,7 +3714,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
       <MessageImages images={images} messageKey={msgId} onDelete={isOptimistic ? undefined : (image) => onDeleteImage(msgId, image)}/>
       {parsedAnn.annotations.length > 0 ? <div className="na-sent-pills"><SentDetailsPill annotations={parsedAnn.annotations}/></div> : null}
       </>}
-      {m.role === "system" && str(m.source_key).startsWith("knowledge-reminder:") && text !== "[已遗忘]" && <ReminderReview/>}
+      {m.role === "system" && str(m.source_key).startsWith("knowledge-reminder:") && text !== "[已遗忘]" && <ReminderReview onSettings={onLibrarySettings}/>}
       {assistant && m.references?.total && references ? <MessageReferences references={m.references} actions={references}/> : null}
       {assistant && m.asks?.length && askActions ? <AskCards asks={m.asks} answer={askAnswer} actions={askActions} busy={busy}/> : null}
       {cards}

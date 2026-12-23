@@ -20,6 +20,7 @@ export interface MemoryLibraryItem {
 }
 
 export interface MemoryLibrarySnapshot {
+  canDeleteMemory?: boolean;
   enabled: boolean;
   items: MemoryLibraryItem[];
 }
@@ -146,6 +147,8 @@ export interface LibraryReadingUpdate {
 
 /** Paths relative to /api/memory/library/. Only shelf and book are GET requests. */
 export interface LibraryRequests {
+  collected: { response: { total: number; items: { id: string; title: string; source: string; updatedAt: number }[] } };
+  "delete-memory": { body: { id: string }; response: { ok: true } };
   shelf: { response: MemoryShelf };
   book: { query: { bookId: string }; response: LibraryBook };
   search: { body: { query: string }; response: { hits: LibrarySearchHit[] } };

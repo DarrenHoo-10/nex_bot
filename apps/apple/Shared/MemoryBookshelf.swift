@@ -110,10 +110,10 @@ struct MemoryBookshelf: View {
                     header(rail: rail, compact: width <= 680)
                     LibraryNotice(model: model)
                     if !shelf.enabled && !browsing {
-                        Text("长期记忆已关闭").font(.subheadline).foregroundStyle(Theme.muted).padding(.bottom, 10)
+                        Text("自动收集已关闭").font(.subheadline).foregroundStyle(Theme.muted).padding(.bottom, 10)
                     }
                     if browsing {
-                        LibraryBrowser(model: model, pendingOnly: section == .pending).id(shelf.revision)
+                        LibraryBrowser(model: model, pendingOnly: section == .pending).id(section)
                     } else {
                         results(width: width)
                     }
@@ -277,10 +277,12 @@ struct MemoryBookshelf: View {
                 } label: { Image(systemName: "plus").frame(width: 35, height: 40).contentShape(Rectangle()) }
                 .buttonStyle(.plain).help("新建知识库").accessibilityLabel("新建知识库")
                 if section == .books && !browsing && term.isEmpty { viewOptions }
+                if !compact || browsing { LibrarySettingsButton() }
             }
             if !browsing && compact {
                 HStack(spacing: 8) {
                     searchBox
+                    LibrarySettingsButton()
                     if shelf.remindersAvailable == true {
                         KnowledgeReminderLink(workspace: model.workspace, fromShelf: true)
                     }

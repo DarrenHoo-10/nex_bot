@@ -87,6 +87,17 @@ struct SettingsDetailView: View {
         }
         .background(Theme.canvas)
         .navigationTitle(category.rawValue)
+        .toolbar(.visible, for: .navigationBar)
+        .navigationBarBackButtonHidden(returnsToLibrary)
+        .toolbar {
+            if returnsToLibrary {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { if nav.path.last == .settingsCategory(.library) { nav.path.removeLast() } } label: {
+                        Label("返回知识库", systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                    }
+                }
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
         .toolbarBackground(Theme.canvas, for: .navigationBar)
@@ -100,6 +111,10 @@ struct SettingsDetailView: View {
         .sheet(isPresented: $confirmLogout) { LogoutConfirmationSheet(model: model, isPresented: $confirmLogout) }
     }
 
+    private var returnsToLibrary: Bool {
+        category == .library && nav.path.dropLast().last == .library
+    }
+
     private var settingsScroll: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -108,6 +123,7 @@ struct SettingsDetailView: View {
                     case .general: general
                     case .account: account
                     case .model: SettingsModelView(workspace: workspace, form: modelForm)
+                    case .library: SettingsMemoryView(workspace: workspace)
                     case .team: AgentTeamSettingsView(workspace: workspace)
                     case .stats: EmptyView() // Owns its scroll view and refresh action.
                     case .connectors: ConnectorsView(workspace: workspace)
@@ -164,6 +180,10 @@ struct SettingsDetailView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
 
+                    Divider().overlay(Theme.hairline).padding(.leading, 16)
+
+                    LibraryFontSetting()
+                        .padding(.horizontal, 16).padding(.vertical, 12)
                     Divider().overlay(Theme.hairline).padding(.leading, 16)
 
                     Toggle(isOn: companionsBinding) {

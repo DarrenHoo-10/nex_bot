@@ -2139,20 +2139,6 @@
     margin-top: 14px;
   }
 
-  /* Tab 3: Memory Dashboard & Core Memory Cards */
-  .rk-workspace .memory-overview-card {
-    display: grid;
-    gap: 18px;
-    padding: 20px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--background);
-  }
-  .rk-workspace .memory-overview-card .preferences-toggle {
-    margin: 0;
-    padding-bottom: 16px;
-    border-bottom: 1px solid var(--border);
-  }
   .rk-workspace .core-memory > .preferences-section-heading .preferences-status {
     background: var(--brand-soft);
     color: var(--brand-ink);

@@ -18,7 +18,6 @@ struct LibraryEditorView: View {
     @State private var loading = false
     @FocusState private var naming: Bool
     @AppStorage("nexbot.library.font") private var font = 16
-    @AppStorage("nexbot.library.wide") private var wide = false
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
 
     init(model: LibraryModel, draft: LibraryDraft) {
@@ -65,7 +64,7 @@ struct LibraryEditorView: View {
 
     private func layout(_ viewport: CGSize) -> some View {
         let compact = viewport.width <= 680
-        let width = max(1, min(viewport.width - (compact ? 38 : 76), wide ? 1020 : 770))
+        let width = libraryColumnWidth(viewport.width, compact: compact)
         return VStack(spacing: 0) {
             toolbar(compact: compact)
             VStack(alignment: .leading, spacing: compact ? 14 : 19) {

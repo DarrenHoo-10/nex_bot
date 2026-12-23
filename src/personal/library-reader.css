@@ -1,5 +1,5 @@
 .lib-reader {
-  --measure: 770px;
+  --measure: clamp(770px, 58cqi, 880px);
   --bar: calc(54px + env(safe-area-inset-top, 0px));
   --left: max(20px, env(safe-area-inset-left));
   --right: max(20px, env(safe-area-inset-right));
@@ -12,7 +12,6 @@
   background: var(--card);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif;
 }
-.lib-reader[data-wide="true"] { --measure: 1020px; }
 .lib-reader[data-bar="false"] { --bar: env(safe-area-inset-top, 0px); }
 .lib-reader ::selection { background: color-mix(in srgb, var(--brand-ink) 24%, transparent); }
 .lib-toolbar, .lib-path, .lib-toolbar-actions, .lib-find, .lib-outline-head, .lib-byline, .lib-chapter-title, .lib-manuscript footer {

@@ -101,7 +101,6 @@ private struct LibraryReader: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("nexbot.library.font") private var font = 16
-    @AppStorage("nexbot.library.wide") private var wide = false
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
 
     init(document: LibraryDocument, summary: LibraryBookSummary, model: LibraryModel, route: LibraryRoute,
@@ -396,8 +395,7 @@ private struct LibraryReader: View {
     private func pages(compact: Bool) -> some View {
         GeometryReader { viewport in
             let height = viewport.size.height
-            let margin: CGFloat = compact ? 19 : 38
-            let width = max(1, min(viewport.size.width - 2 * margin, wide ? 1020 : 770))
+            let width = libraryColumnWidth(viewport.size.width, compact: compact)
             ScrollViewReader { proxy in
                 ScrollView {
                     ZStack(alignment: .topLeading) {
@@ -582,4 +580,9 @@ private struct LibrarySources: View {
         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 15)
         .background(source.id == target ? Theme.brandSoft : Color.clear)
     }
+}
+
+func libraryColumnWidth(_ viewport: CGFloat, compact: Bool) -> CGFloat {
+    let measure = min(880, max(770, viewport * 0.58))
+    return max(1, min(viewport - (compact ? 38 : 76), measure))
 }

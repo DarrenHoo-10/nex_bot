@@ -273,7 +273,7 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
     menu.current?.children[selected]?.scrollIntoView?.({ block: "nearest" });
   }, [selected, link]);
 
-  return <div ref={root} className="lib-reader lib-editor" data-wide={prefs.wide} data-bar="true">
+  return <div ref={root} className="lib-reader lib-editor" data-bar="true">
     <header className="lib-toolbar">
       <Button variant="ghost" disabled={busy} onClick={() => requestLeave(cancel)}>取消</Button>
       <span className="lib-editor-book" translate="no">{book?.title}</span>

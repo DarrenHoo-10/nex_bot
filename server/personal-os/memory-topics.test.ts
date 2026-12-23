@@ -499,6 +499,34 @@ describe('owner memory library', () => {
     });
   }
 
+  it('lists the three newest automatic entries and deletes exclusively by owner-selected id', async () => {
+    const { app, bot } = await fixture();
+    const request = client(app), db = app.store;
+    const first = legacy(app, bot, 'fact', '咖啡', '喜欢拿铁');
+    const second = legacy(app, bot, 'experience', '整理', '先列提纲');
+    const third = legacy(app, bot, 'fact', '交付', '周五交付');
+    const memory = app.runtime.memory;
+    memory.write(bot, { scope: 'workspace', title: '普通文档', content: '手册' });
+    const { documentId } = memory.write(bot, { scope: 'workspace', title: '整理事项', content: '编程记录' });
+    const at = Date.now() + 1000;
+    db.run('INSERT INTO matter_pages(document_id,project_key,concluded_at,auto_version,updated_at) VALUES(?,?,?,1,?)', documentId, 'project', at, at);
+    db.run('UPDATE memory_documents SET updated_at=? WHERE id=?', at, documentId);
+    expect((await fetch(app.origin + '/api/memory/library/collected')).status).toBe(401);
+    expect(await (await request('collected')).json()).toMatchObject({ total: 4, items: [
+      { id: `document:${documentId}`, title: '整理事项', source: '编程会话', updatedAt: at },
+      { id: `memory:${third}`, title: '交付', source: '合成个人助手' },
+      { id: `memory:${second}`, title: '整理' },
+    ] });
+    for (const id of [`document:${documentId}`, first, 'memory:咖啡', `memory:${memory.personal.tree.aboutMe(bot)}`]) {
+      expect((await request('delete-memory', { id })).status).toBe(400);
+    }
+    expect(await (await request('delete-memory', { id: `memory:${first}` })).json()).toEqual({ ok: true });
+    expect(db.get('SELECT status FROM assistant_memories WHERE id=?', first)?.status).toBe('deleted');
+    const audit = db.get("SELECT details_json FROM audit_records WHERE entity_id=? AND action='memory.delete'", first);
+    expect(JSON.parse(String(audit?.details_json))).toMatchObject({ actor: 'owner', deleted: [first] });
+    expect(await (await request('collected')).json()).toMatchObject({ total: 3 });
+  });
+
   it('loads just the shelf, reads continuous documents and rejects stale citations and reading receipts', async () => {
     const { app, bot, chat } = await fixture();
     const request = client(app), memory = app.runtime.memory;
@@ -623,8 +651,14 @@ describe('owner memory library', () => {
       expect(response.status).toBe(200);
       return await response.json() as import('../../shared/memory-library.ts').MemoryLibrarySnapshot;
     };
-    const { items } = await read();
+    const { items, canDeleteMemory } = await read();
+    expect(canDeleteMemory).toBe(true);
     expect(items).toHaveLength(4);
+    const collected = await (await client(app)('collected')).json();
+    expect(collected).toMatchObject({ total: 2, items: [
+      { title: '工作方法' }, { id: `memory:${topic}`, title: '受限内容' },
+    ] });
+    expect(JSON.stringify(collected)).not.toContain('交付约定');
     expect(items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手'],
       evidence: [{ content: '周五交付', origin: 'user', assistant: '合成研究助手' }] });
     expect(items.find(item => item.kind === 'experience')).toMatchObject({ scope: 'bot', content: '先列提纲' });

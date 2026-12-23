@@ -397,6 +397,12 @@ export class MemoryBookshelf {
 
   async handleWrite(method: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
     if (method !== "POST") return undefined;
+    if (path === "delete-memory") {
+      if (typeof body.id !== "string" || !body.id.startsWith("memory:")) throw new IdentityError(400, "自动记忆标识无效");
+      this.memory.personal.withdrawAsOwner(body.id);
+      this.cached = undefined;
+      return { ok: true };
+    }
     if (path === "create-book") {
       const created = await this.memory.kb.createBook({
         title: text(body.title, 200),
@@ -489,6 +495,16 @@ export class MemoryBookshelf {
       this.composer.configure(body.composeEnabled);
       return { ok: true };
     }
+    if (method === "GET" && path === "collected") {
+      const matters = new Set(store.all("SELECT document_id FROM matter_pages").map(row => String(row.document_id)));
+      const collected = this.inventory().materials.filter(({ item, documentId }) =>
+        item.kind === "topic" || item.kind === "fact" || item.kind === "experience" || (documentId && matters.has(documentId)));
+      const items = collected.slice(0, 3).map(({ item, contributor }) => ({
+        id: item.id, title: item.scope === "restricted" ? "受限内容" : item.title,
+        source: item.kind === "document" ? "编程会话" : contributor!, updatedAt: item.updatedAt,
+      }));
+      return { total: collected.length, items };
+    }
     if (method === "GET" && path === "toc") {
       const bookRef = params.get("book") ?? params.get("bookId") ?? "";
       if (!bookRef.trim()) throw new IdentityError(400, "缺少知识库标识");
@@ -501,7 +517,7 @@ export class MemoryBookshelf {
     const { materials, books, pending } = this.inventory();
     if (!path) {
       const items = materials.map(({ item }) => pending.has(item.id) ? { ...item, pending: true } : item);
-      return { enabled, items } satisfies MemoryLibrarySnapshot;
+      return { enabled, items, canDeleteMemory: true } satisfies MemoryLibrarySnapshot;
     }
     const settings = librarySettings(store);
     const readings = new Map(store.all("SELECT * FROM library_reading").map(row => [String(row.chapter_id), row]));

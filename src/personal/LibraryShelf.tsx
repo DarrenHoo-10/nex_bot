@@ -227,7 +227,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
           </div>
         </>}
       </header>
-      {!shelf.enabled && <button className="lib-disabled" type="button" onClick={onSettings}>长期记忆已关闭<ChevronRight size={14}/></button>}
+      {!shelf.enabled && <button className="lib-disabled" type="button" onClick={onSettings}>自动收集已关闭<ChevronRight size={14}/></button>}
       <div className="lib-viewport" ref={viewport} onClickCapture={event => {
         const button = (event.target as Element).closest<HTMLElement>(".lib-volume,.lib-result-open");
         if (button) remember(button);
@@ -272,7 +272,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
       </div>
     </div>
     {menu === "reminders" && active && shelf.remindersAvailable && (
-      <ReminderDialog onClose={dismiss}/>
+      <ReminderDialog onClose={dismiss} onSettings={onSettings}/>
     )}
   </div>;
 }

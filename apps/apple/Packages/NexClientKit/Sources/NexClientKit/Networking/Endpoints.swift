@@ -169,6 +169,7 @@ public struct MemoryLibrary: Decodable, Sendable {
     }
     public let enabled: Bool
     public let items: [Item]
+    public let canDeleteMemory: Bool?
 }
 
 /// `memory/recall` result.
