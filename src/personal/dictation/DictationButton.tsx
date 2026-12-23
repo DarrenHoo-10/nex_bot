@@ -76,10 +76,14 @@ const waveWeights = [0.46, 0.82, 1, 0.76, 0.5];
 const maxSeconds = Math.floor(DICTATION_MAX_MS / 1000);
 const warnSeconds = maxSeconds - 20;
 
+function isAndroidWebView() {
+  const bridge = (window as unknown as { nex?: { platform?: string } }).nex;
+  return bridge?.platform === "android";
+}
+
 function isTouchPrimary() {
   if (typeof window === "undefined") return false;
-  const bridge = (window as unknown as { nex?: { platform?: string } }).nex;
-  return bridge?.platform === "android" || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+  return isAndroidWebView() || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
 }
 
 function haptic(ms = 12) {
@@ -550,6 +554,14 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       const pendingField = fieldHold.current;
       if (pendingField && pendingField.pointerId === event.pointerId) {
         clearFieldHold();
+        // WebView may skip the compatibility mouse events that focus the field
+        // (e.g. after a lost primary touch). Stay inside the tap's user gesture.
+        const editor = field.current;
+        if (isAndroidWebView() && editor && event.target === editor && !event.defaultPrevented &&
+            !hold.current && !editor.disabled && !editor.readOnly && !editor.value &&
+            Math.hypot(event.clientX - pendingField.startX, event.clientY - pendingField.startY) < shortTapMovePx) {
+          editor.focus({ preventScroll: true });
+        }
         return;
       }
       const session = hold.current;
@@ -768,7 +780,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     const pointerId = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
-    // Leave native text focus untouched until the finger has actually held the field.
+    // Wait for release or hold before changing focus.
     const timer = setTimeout(() => {
       const pending = fieldHold.current;
       if (!pending || pending.pointerId !== pointerId) return;

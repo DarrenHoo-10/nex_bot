@@ -38,7 +38,7 @@ struct ComposerView: View {
     @Binding var quote: QuoteDraft?
     @Binding var notes: [CliNote]
     @Binding var menu: ComposerMenu?
-    @FocusState.Binding var composerFocused: Bool
+    @Binding var composerFocused: Bool
     var hideCompanions: Bool = false
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -179,7 +179,7 @@ struct ComposerView: View {
                         IOSComposerTextView(
                             prompt: conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…",
                             text: $conversation.draft,
-                            isFocused: Binding(get: { composerFocused }, set: { composerFocused = $0 }),
+                            isFocused: $composerFocused,
                             input: composerInput,
                             fontSize: 14,
                             lineLimitRange: 1...6,

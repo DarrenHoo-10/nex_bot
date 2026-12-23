@@ -20,7 +20,8 @@ struct ChatView: View {
     @State private var modelChooserOpen = false
     @State private var modelForm = ModelForm(config: nil)
     @State private var composerMenu: ComposerMenu?
-    @FocusState private var composerFocused: Bool
+    // IOSComposerTextView manages first responder through a plain binding.
+    @State private var composerFocused = false
     @State private var keyboardDismissGuard = IOSKeyboardDismissBridge()
     @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
     @State private var showMemory = false
