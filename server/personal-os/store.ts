@@ -1344,7 +1344,11 @@ CREATE TABLE personal_connector_deliveries (
       try {
         this.transaction(() => {
           if (!groupLeadReady) {
+            const count = () => ["group_roots", "group_handoffs"].map((table) => Number(this.get(`SELECT COUNT(*) n FROM ${table}`)?.n ?? 0));
+            const before = count();
             this.db.exec(groupLeadSchema);
+            const after = count();
+            if (before.some((n, i) => n !== after[i])) throw new Error(`group v128 rebuild lost rows (${before} -> ${after})`);
             if (this.get("PRAGMA foreign_key_check")) throw new Error("group_roots v128 foreign key check failed");
           }
           if (!this.get("SELECT version FROM schema_migrations WHERE version=128")) {

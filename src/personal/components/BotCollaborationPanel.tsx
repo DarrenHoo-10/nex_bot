@@ -73,7 +73,12 @@ export function BotCollaborationPanel({ item, member: selected, select, openSess
   const state = memberState(member, waiting.length > 0, alone);
   const deliver = async (target: string, id: string, text: string) => {
     try {
-      await sendMessage(target as CliSessionKey, text, { requestId: id });
+      // The workbench contract needs both ids. Each attempt, including a retry, is a new send.
+      const outcome = await sendMessage(target as CliSessionKey, text, { delivery: "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+      if (outcome.errorCode || outcome.status === "failed") {
+        setSent((all) => all.map((entry) => entry.id === id ? { ...entry, error: "没有发出去" } : entry));
+        return;
+      }
       setNonce((n) => n + 1);
     } catch (failure) {
       const problem = userErrorText(failure, "没有发出去");
