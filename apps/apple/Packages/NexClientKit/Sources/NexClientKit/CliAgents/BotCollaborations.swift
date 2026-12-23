@@ -116,10 +116,35 @@ public extension CliRequest {
         case .permission: return [Choice(label: "允许", decision: .allow, answers: nil), Choice(label: "拒绝", decision: .deny, answers: nil)]
         case .question:
             guard let questions, questions.count == 1, !questions[0].multiSelect, (1...4).contains(questions[0].options.count) else { return nil }
-            return questions[0].options.map { Choice(label: $0.label, decision: .allow, answers: [questions[0].question: $0.label]) }
+            return questions[0].options.map { option in
+                Choice(label: asksTrust ? (Self.refuses(option.label) ? "不信任" : "信任") : option.label, decision: .allow, answers: [questions[0].question: option.label])
+            }
         }
     }
-    var inlineTitle: String { questions?.first?.question ?? (summary.isEmpty ? tool : summary) }
+    /// The filled button. The CLIs list "No, exit" first in some dialogs, and it must never be the one that backs out.
+    var primaryChoice: Int? {
+        kind == .permission ? 0 : questions?.first?.options.firstIndex { !Self.refuses($0.label) }
+    }
+    /// A CLI asking whether it may work in a folder: always two answers, in English, with the path in the text.
+    private var asksTrust: Bool {
+        guard let question = questions?.first, question.header == "目录信任", question.options.count == 2 else { return false }
+        return question.options.filter { Self.refuses($0.label) }.count == 1
+    }
+    private static func refuses(_ label: String) -> Bool {
+        label.range(of: #"^(?:no\b|cancel|exit|back\b|quit|don.t|不|否|取消|退出|返回)"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    private var questionLines: [String] {
+        (questions?.first?.question ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+    var inlineTitle: String { asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary) }
+    /// What the user should see before answering: the command, the folder, or the rest of a long question.
+    var inlineDetail: String? {
+        let text: String
+        if kind == .permission { text = detail ?? "" }
+        else if asksTrust { text = questionLines.first { $0.range(of: #"^(?:[\\/~]|[A-Za-z]:[\\/])"#, options: .regularExpression) != nil } ?? "" }
+        else { text = questionLines.dropFirst().joined(separator: "\n") }
+        return text.isEmpty ? nil : String(text.prefix(600))
+    }
 }
 
 /// Every Bot's open collaborations and the finished ones of the chats opened so far. Cards, the bar above the composer

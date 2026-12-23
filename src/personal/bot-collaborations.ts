@@ -81,11 +81,29 @@ export function requestChoices(request: CliRequestView): RequestChoice[] | undef
   if (request.kind === "question") {
     const [question] = request.questions ?? [];
     if (request.questions?.length !== 1 || question.multiSelect || !question.options.length || question.options.length > 4) return;
-    return question.options.map((option, index) => ({ label: option.label, hint: option.description, decision: "allow", answers: { [question.question]: option.label }, primary: index === 0 }));
+    // The CLIs list "No, exit" first in some dialogs. The filled button must never be the one that backs out.
+    const first = question.options.findIndex((option) => !REFUSES.test(option.label));
+    return question.options.map((option, index) => ({
+      label: isTrust(request) ? REFUSES.test(option.label) ? "不信任" : "信任" : option.label,
+      hint: option.description, decision: "allow", answers: { [question.question]: option.label }, primary: index === first,
+    }));
   }
   return [{ label: "允许", decision: "allow", primary: true }, { label: "拒绝", decision: "deny" }];
 }
-export const requestTitle = (request: CliRequestView) => request.questions?.[0]?.question || request.summary || request.tool;
+const REFUSES = /^(?:no\b|cancel|exit|back\b|quit|don.t|不|否|取消|退出|返回)/i;
+/** A CLI asking whether it may work in a folder: always two answers, in English, with the path in the text. */
+const isTrust = (request: CliRequestView) => {
+  const [question] = request.questions ?? [];
+  return question?.header === "目录信任" && question.options.length === 2 && question.options.filter((option) => REFUSES.test(option.label)).length === 1;
+};
+const lines = (request: CliRequestView) => (request.questions?.[0]?.question ?? "").split("\n").map((text) => text.trim()).filter(Boolean);
+export const requestTitle = (request: CliRequestView) => isTrust(request) ? "信任这个文件夹吗？" : lines(request)[0] || request.summary || request.tool;
+/** What the user should see before answering: the command, the folder, or the rest of a long question. */
+export function requestDetail(request: CliRequestView): string | undefined {
+  if (request.kind === "permission") return request.detail?.slice(0, 600);
+  if (isTrust(request)) return lines(request).find((text) => /^(?:[\\/~]|[A-Za-z]:[\\/])/.test(text));
+  return lines(request).slice(1).join("\n").slice(0, 600) || undefined;
+}
 
 export type CollaborationTone = "run" | "wait" | "done" | "fail" | "idle";
 export interface CollaborationState { label: string; tone: CollaborationTone }

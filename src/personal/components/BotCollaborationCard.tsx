@@ -5,7 +5,7 @@ import type { BotCollaboration } from "../../../shared/bot-collaboration";
 import type { CliRequestView } from "../../../shared/cli-agents";
 import { userErrorText } from "../../lib/http-errors";
 import {
-  collaborationOpen, collaborationState, currentStep, elapsed, MEMBER_LABEL, memberState, requestChoices, requestTitle, reviewRounds, useCollaborations, type RequestChoice,
+  collaborationOpen, collaborationState, currentStep, elapsed, MEMBER_LABEL, memberState, requestChoices, requestDetail, requestTitle, reviewRounds, useCollaborations, type RequestChoice,
 } from "../bot-collaborations";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
 import { ReviewIssues } from "./ReviewIssues";
@@ -27,7 +27,7 @@ export function CollaborationRequest({ request, who }: { request: CliRequestView
   const store = useCollaborations();
   // The choice stays marked until Core drops the request, so nothing jumps back between the click and the next refresh.
   const [chosen, setChosen] = useState<string>(), [error, setError] = useState("");
-  const choices = requestChoices(request);
+  const choices = requestChoices(request), detail = requestDetail(request);
   const run = async (choice: RequestChoice) => {
     setChosen(choice.label);
     setError("");
@@ -36,7 +36,7 @@ export function CollaborationRequest({ request, who }: { request: CliRequestView
   };
   return <div className="collab-ask" role="group" aria-label={`${who ?? "Agent"} 等你决定`}>
     <strong>{who ? <span>{who}</span> : null}{requestTitle(request)}</strong>
-    {request.kind === "permission" && request.detail ? <pre>{request.detail.slice(0, 600)}</pre> : null}
+    {detail ? <pre>{detail}</pre> : null}
     <div>
       {choices ? choices.map((choice) => <button type="button" key={choice.label} title={choice.hint} disabled={chosen !== undefined} data-chosen={chosen === choice.label || undefined} data-primary={choice.primary || undefined} onClick={() => void run(choice)}>{chosen === choice.label ? <Check size={14} aria-hidden="true"/> : null}{choice.label}</button>)
         : <button type="button" data-primary onClick={() => store?.openSession?.(request.key)}>去处理</button>}
@@ -71,7 +71,7 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
   const waiting = new Set(item.requests.map((request) => request.key as string));
   const rounds = reviewRounds(item);
   const facts = [item.changes ? `${item.changes.files} 个文件` : "", rounds ? `审查 ${rounds} 轮` : ""].filter(Boolean).join(" · ");
-  const outcome = facts ? <span className="collab-facts">{facts}{item.changes ? <> <ins>+{item.changes.additions}</ins> <del>−{item.changes.deletions}</del></> : null}</span> : null;
+  const outcome = facts ? <span className="collab-facts">{facts}{item.changes?.additions || item.changes?.deletions ? <> <ins>+{item.changes.additions}</ins> <del>−{item.changes.deletions}</del></> : null}</span> : null;
   const nameOf = (key: string) => {
     const member = item.members.find((entry) => entry.sessionKey === key);
     return member ? MEMBER_LABEL[member.engine] : undefined;

@@ -207,7 +207,7 @@ struct BotCollaborationCard: View {
         if !item.facts.isEmpty {
             HStack(spacing: 5) {
                 Text(item.facts).foregroundStyle(Theme.muted)
-                if let changes = item.changes {
+                if let changes = item.changes, changes.additions + changes.deletions > 0 {
                     Text("+\(changes.additions)").foregroundStyle(Theme.success)
                     Text("−\(changes.deletions)").foregroundStyle(Theme.danger)
                 }
@@ -354,8 +354,8 @@ private struct BotCollaborationAsk: View {
         VStack(alignment: .leading, spacing: 10) {
             (Text(who.map { $0 + " " } ?? "").foregroundColor(Theme.approval) + Text(request.inlineTitle))
                 .font(Theme.font(14, weight: .semibold))
-            if request.kind == .permission, let detail = request.detail, !detail.isEmpty {
-                Text(detail.prefix(600)).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.muted).lineLimit(6)
+            if let detail = request.inlineDetail {
+                Text(detail).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.muted).lineLimit(6)
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { buttons }
@@ -371,7 +371,7 @@ private struct BotCollaborationAsk: View {
     @ViewBuilder private var buttons: some View {
         if let choices = request.inlineChoices {
             ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
-                CollaborationChoice(title: choice.label, primary: chosen.map { $0 == choice.label } ?? (index == 0), chosen: chosen == choice.label) { answer(choice) }
+                CollaborationChoice(title: choice.label, primary: chosen.map { $0 == choice.label } ?? (index == request.primaryChoice), chosen: chosen == choice.label) { answer(choice) }
             }
         } else {
             CollaborationChoice(title: "去处理", primary: true) { open(request.key) }
