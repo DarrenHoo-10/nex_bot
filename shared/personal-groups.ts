@@ -66,8 +66,6 @@ export interface GroupDelivery {
 }
 
 export interface GroupHistory {
-  /** Present only while the owner has a pending group dispatch decision. */
-  dispatchConsent?: { botId: string; externalIds: string[] };
   group: PersonalGroup;
   messages: GroupMessage[];
   deliveries: GroupDelivery[];
