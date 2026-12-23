@@ -54,8 +54,10 @@ export function checkGroupCli(store: CoreStore, task: unknown, action: string, a
     throw new IdentityError(403, "只能操作本群派出的会话，请用 cli.start 新建");
   if (action === "cli.send" && !String(args.title ?? "").trim()) throw new Error("群派活必须带 title");
   if (action === "cli.start" || action === "cli.send" || (action === "cli.review" && args.verdict === "rework")) {
-    if (row.dispatch_consent === 0) throw new Error("主人不允许在本群派活，请改用文字方式完成");
-    if (row.dispatch_consent === null && externalMembers(store, group).length) {
+    // The owner's answer is about outside Bots reading the group. Without any, a local group may dispatch.
+    const outside = externalMembers(store, group).length > 0;
+    if (outside && row.dispatch_consent === 0) throw new Error("主人不允许在本群派活，请改用文字方式完成");
+    if (outside && row.dispatch_consent === null) {
       const added = store.run("INSERT OR IGNORE INTO group_dispatch_waits(group_id,bot_id,root_id,message_id) VALUES(?,?,?,?)",
         group, row.bot_id, row.root_id, row.owner_message).changes;
       if (added) changed();

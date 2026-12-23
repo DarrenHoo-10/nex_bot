@@ -38,10 +38,11 @@ export function acceptance(store: CoreStore, worker: string): CliTeamPhase {
   const gate = reviewFor(store, worker);
   if (gate) return gate.phase as CliTeamPhase;
   if (task?.worker_status === "failed") return "failed";
+  // Closing a worker after it delivered does not take its result back.
+  if (task?.status === "succeeded") return "accepted";
   if (task?.worker_status === "stopped") return "cancelled";
   // Ungated tasks, including rows predating migration 131, settle in a single step.
   switch (task?.status) {
-    case "succeeded": return "accepted";
     case "failed":
     case "blocked": return "failed";
     case "cancelled": return "cancelled";

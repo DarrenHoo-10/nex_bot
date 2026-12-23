@@ -908,7 +908,7 @@ export class CliAgentTeamScheduler {
     const runId = String(row.id);
     const link = teamDispatchLink(this.store, runId);
     const limits = this.parseLimits(row.limits_json);
-    const workerRows = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=? ORDER BY created_at, id", runId);
+    const workerRows = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=? ORDER BY created_at, rowid", runId);
     const workers = workerRows.map((workerRow) => this.workerView(workerRow, link));
     const heldCount = Number(
       this.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND status='held' AND (hold_reason IS NULL OR hold_reason!='withdrawn')", runId)?.n ?? 0,

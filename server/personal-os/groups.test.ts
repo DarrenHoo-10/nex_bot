@@ -2,8 +2,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreStore, hash } from "./store.ts";
+import { undoGroupDispatch } from "./group-schema-test-utils.ts";
 import { taskAudience } from "./memory-scope.ts";
 import { commonToolPrompt } from "./tool-catalog.ts";
 import { GroupChats } from "./groups.ts";
@@ -123,6 +125,20 @@ describe("native group routing", () => {
     else expect(() => check(resumed)).toThrow(/文字方式/);
     f.mutate("update", { groupId, version: 2, memberIds: [f.b, external, f.external("grok")] });
     expect(() => check(resumed)).toThrow(allow ? /等主人确认/ : /文字方式/);
+    // With every outside Bot gone nobody else reads the group, so an earlier refusal no longer applies.
+    f.mutate("update", { groupId, version: 3, memberIds: [f.b, f.a] });
+    expect(() => check(resumed)).not.toThrow();
+  });
+
+  it.each([true, false])("cleans a dispatch conclusion only where outside Bots read the group (%s)", async outside => {
+    const f = fixture(), groupId = f.groupId;
+    if (outside) f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, f.external("dot")] });
+    f.store.insert("group_cli_sessions", { session_key: "device:codex:session", group_id: groupId });
+    const root = f.send("请开发", [f.b]);
+    await drain();
+    const raw = "限流已完成，改了 /Users/张三/项目/limit.ts。git diff /repo";
+    f.finish(f.deliveryTask(root.id, f.b), raw);
+    expect(f.history().messages.at(-1)?.content).toBe(outside ? "限流已完成，改了 limit.ts。" : raw);
   });
 
   it("does not authorize dispatch from a private Bot's group.send root", async () => {
@@ -502,6 +518,73 @@ it("migrates historical groups and cursors once and reopens a restored copy with
     expect(store.get("PRAGMA foreign_keys")?.foreign_keys).toBe(1);
   } finally {
     store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("upgrades 130 to 132 in place, keeps existing groups and dispatches, and rolls a failed step back whole", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "nex-group-upgrade-"));
+  const key = randomBytes(32), at = Date.now();
+  let store = new CoreStore(root, key, "fixture");
+  const versions = () => store.all("SELECT version FROM schema_migrations WHERE version BETWEEN 130 AND 132 ORDER BY version").map(row => row.version);
+  try {
+    const bot = store.createBot("本地");
+    store.insert("native_groups", { id: "g", name: "群", rules: "{}", lead_bot_id: bot, updated_at: at });
+    store.insert("group_members", { group_id: "g", bot_id: bot, position: 1 });
+    store.insert("group_roots", { id: "root", session_id: store.session });
+    store.insert("group_messages", { id: "m", root_id: "root", group_id: "g", author: "我", content: "旧问题",
+      route: "quiet", mentions: "[]", created_at: at });
+    store.insert("group_deliveries", { id: "d", group_id: "g", root_id: "root", message_id: "m", bot_id: bot, stage: "reply", status: "done" });
+    store.insert("bot_cli_dispatches", { id: "old", bot_id: bot, session_key: "dev:claude:s", title: "旧单",
+      status: "accepted", sent_at: at, created_at: at, updated_at: at });
+    store.insert("cli_team_runs", { id: "run", lead_key: "dev:claude:s", device_id: "dev", title: "旧协作", cwd: "/repo",
+      status: "finished", limits_json: "{}", created_at: at, updated_at: at });
+    store.insert("cli_team_workers", { id: "w", run_id: "run", name: "codex-1", engine: "codex", device_id: "dev", cwd: "/repo",
+      permissions: "full", status: "stopped", created_at: at, updated_at: at });
+    // Back to the shapes of 130. A leftover table makes the first attempt at 132 fail half-way.
+    store.db.exec(`${undoGroupDispatch}
+      DROP INDEX group_dispatch_history;
+      ALTER TABLE bot_cli_dispatches DROP COLUMN group_id;
+      ALTER TABLE bot_cli_dispatches DROP COLUMN group_root_id;
+      ALTER TABLE bot_cli_dispatches DROP COLUMN group_message_id;
+      DROP TABLE cli_team_reviews;
+      DROP INDEX cli_team_mail_delivery;
+      ALTER TABLE cli_team_workers DROP COLUMN review_replaced_by;
+      ALTER TABLE cli_team_dispatches DROP COLUMN review_result;
+      ALTER TABLE cli_team_mail DROP COLUMN delivery_request_id;
+      DELETE FROM schema_migrations WHERE version=131;
+      CREATE TABLE group_cli_sessions(leftover TEXT);`);
+    expect(versions()).toEqual([130]);
+    store.close();
+    // The failed open keeps its handle, which would lock the folder on Windows.
+    const exec = vi.spyOn(DatabaseSync.prototype, "exec");
+    expect(() => new CoreStore(root, key, "fixture")).toThrow(/group_cli_sessions/);
+    const failed = exec.mock.contexts[0] as DatabaseSync;
+    exec.mockRestore();
+    failed.close();
+    const raw = new DatabaseSync(path.join(root, "core.db"));
+    expect(raw.prepare("SELECT max(version) v FROM schema_migrations").get()?.v).toBe(131);
+    expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE name='group_conversations'").get()).toBeUndefined();
+    expect(raw.prepare("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='dispatch_consent'").get()).toBeUndefined();
+    raw.exec("DROP TABLE group_cli_sessions");
+    raw.close();
+
+    store = new CoreStore(root, key, "fixture");
+    expect(versions()).toEqual([130, 131, 132]);
+    const applied = store.all("SELECT * FROM schema_migrations ORDER BY version");
+    expect(store.get("SELECT name,lead_bot_id,dispatch_consent FROM native_groups")).toEqual({ name: "群", lead_bot_id: bot, dispatch_consent: null });
+    expect(store.get("SELECT content FROM group_messages")?.content).toBe("旧问题");
+    expect(store.get("SELECT status,attempt,dispatch_id FROM group_deliveries")).toEqual({ status: "done", attempt: 0, dispatch_id: null });
+    expect(store.get("SELECT title,status,group_id FROM bot_cli_dispatches")).toEqual({ title: "旧单", status: "accepted", group_id: null });
+    expect(store.get("SELECT name,review_replaced_by FROM cli_team_workers")).toEqual({ name: "codex-1", review_replaced_by: null });
+    expect(store.all("SELECT * FROM cli_team_reviews")).toEqual([]);
+    expect(store.all("SELECT * FROM group_cli_scope")).toEqual([]);
+    expect(store.all("PRAGMA foreign_key_check")).toEqual([]);
+    store.close();
+    store = new CoreStore(root, key, "fixture");
+    expect(store.all("SELECT * FROM schema_migrations ORDER BY version")).toEqual(applied);
+  } finally {
+    try { store.close(); } catch { /* Already closed when an upgrade failed. */ }
     rmSync(root, { recursive: true, force: true });
   }
 });

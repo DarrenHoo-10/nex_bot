@@ -880,6 +880,22 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.started).toHaveLength(1);
   });
 
+  it("releases a task waiting on two workers when the first was closed after it delivered", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const a = await dev.teamCall(leadRef, "start", { agent: "agy", title: "前端", body: "做前端" });
+    const b = await dev.teamCall(leadRef, "start", { agent: "claude", title: "后端", body: "做后端" });
+    await until(() => dev.started.length === 2);
+    await dev.teamCall(leadRef, "start", { agent: "agy", title: "联调", body: "测试", after: `${a.data.worker},${b.data.worker}` });
+    const [refA, refB] = dev.started.map(s => s.ref as CliSessionRef);
+    expect((await dev.teamCall(refA, "report", completed)).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "stop", { worker: a.data.worker })).ok).toBe(true);
+    const status = () => f.app.store.get("SELECT status FROM cli_team_tasks WHERE title='联调'")?.status;
+    expect(status()).toBe("waiting");
+    expect((await dev.teamCall(refB, "report", completed)).ok).toBe(true);
+    await until(() => dev.started.length === 3, "downstream launched");
+    expect(status()).toBe("running");
+  });
+
   it("reserves both workers up front and rejects malformed review declarations", async () => {
     const { f, dev, leadRef } = await launchFixture();
     for (const invalid of [{ reviewRounds: 0 }, { reviewRounds: 6 }, { reviewRounds: 1.5 }, { review: "unknown" }, { reviewEffort: "bad" }]) {

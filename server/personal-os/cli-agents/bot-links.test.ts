@@ -20,6 +20,7 @@ import { readBotCollaborations } from "./bot-collaborations.ts";
 import { CliAgentHub, CliOpError, gitChanges } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
+import { undoGroupDispatch } from "../group-schema-test-utils.ts";
 import { dispatchChecksSchema } from "./bot-link-schema.ts";
 import { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
@@ -1426,7 +1427,7 @@ describe("scheduling fixes and directory isolation", () => {
     device.send({ type: "cli.request", ref, id: "trust-new", kind: "question", tool: "TerminalPrompt", summary: question,
       questions: [{ header: "目录信任", question, options: [{ label: "No, exit" }, { label: yes }], multiSelect: false, allowOther: false }], expiresAt: Date.now() + 90_000 });
     await until(() => hub.requests(key).length === 1);
-    expect(hub.session(key)).toBeUndefined();
+    expect(hub.session(key)).toBeNull();
     const sent = await cliToolExecutor(hub, store, f.links)({ bot_id: botId, task_id: null, id: randomUUID(), tool_name: "cli.send" }, { key, title: "看目录", text: "列出文件" }) as { dispatchId: string };
     expect(readBotCollaborations(store, hub, teams, botId).collaborations[0].requests).toMatchObject([{ id: "trust-new" }]);
     await hub.answer(OWNER, "trust-new", "allow", { [question]: yes });
@@ -2264,6 +2265,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
         DROP INDEX IF EXISTS cli_agent_ops_session;
         -- Retain 100–102 and their unrelated tables and columns from the fixture.
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
+        ${undoGroupDispatch}
         DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105);
       `);
       preStore.db.exec(preMergeBotLinkSchema);
@@ -2515,6 +2517,6 @@ describe("native group collaboration", () => {
     expect(f.dispatch(result.dispatchId)?.status).toBe("accepted");
     expect(wake).not.toHaveBeenCalled();
     expect(store.get("SELECT 1 FROM agent_messages WHERE source_key LIKE 'cli-dispatch%'")).toBeUndefined();
-    expect(JSON.stringify(group("history", { groupId }))).not.toMatch(/内部派活指令|内部结果|git diff|\/repo/);
+    expect(JSON.stringify(group("history", { groupId }))).not.toMatch(/内部派活指令|内部结果/);
   }, 30_000);
 });
