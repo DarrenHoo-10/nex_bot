@@ -311,8 +311,9 @@ export function cliToolExecutor(
       const assertCanSend = () => {
         assertNotPaused();
         if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
-        if (links?.hasHeldApprovalFor(key)) {
-          throw new Error("该会话有待你审核的权限审批请求，请先调用 cli.approve 处理后再继续");
+        if (links) {
+          links.assertNotWaiting(key, action === "cli.send" && typeof args.title === "string" && !!args.title.trim());
+          return;
         }
         if (hub.session(key)?.state === "waiting" || hub.requests(key, { includeHidden: true }).length) {
           throw new Error(WAITING_SESSION_ERROR);
@@ -571,6 +572,7 @@ export function cliToolExecutor(
             },
             gitBase,
           );
+          if (sent.queued) auditSend();
           return preparedMedia.attached.length ? { ...sent, attachedImages: preparedMedia.attached.length } : sent;
         }
         auditSend();

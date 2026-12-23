@@ -274,6 +274,19 @@ export class CliAgentWorkbench {
     private readonly images?: CliImages,
   ) {
     hub.workbench = {
+      queueBotDispatch: (actor, key, text, dispatchId, requestId) => {
+        const wb = this.ensureSession(key);
+        if (wb.session_key !== key || wb.pending_handoff_json) throw new CliOpError("turn_changed");
+        const workbenchId = String(wb.id);
+        const count = this.store.get("SELECT count(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='pending'", workbenchId);
+        if (Number(count?.n) >= CLI_LIMITS.requestsPerSession) throw new CliOpError("busy");
+        this.clearStaleStoppedPause(workbenchId);
+        this.images?.publish(text, String(wb.device_id));
+        this.insertEntry(workbenchId, key, { text, delivery: "queue", requestId: "bot-trust:" + dispatchId, clientMessageId: dispatchId },
+          { status: "pending", actor, trustRequestId: requestId });
+        this.pushQueue(workbenchId);
+      },
+      withdrawEntry: input => this.withdrawEntry(input),
       queueForSessionKey: (key) => this.queueForSessionKey(key),
       autoSendingKeys: (keys) => this.autoSendingKeys(keys),
       list: () => this.list(),
@@ -348,10 +361,17 @@ export class CliAgentWorkbench {
       const row = this.find(message.key);
       if (!row) return;
       const id = String(row.id);
-      if (parseCliKey(message.key)?.engine === "codex" || this.hasQueuedSettings(id)) {
+      const head = this.headEntry(id);
+      if (parseCliKey(message.key)?.engine === "codex" || (head && this.entryBody(head).claudeSettings) || this.isBotDispatch(head)) {
         // A skip/discuss answer can synchronously start its own follow-up after this notification.
         setImmediate(() => { if (!this.closed && this.headEntry(id)) this.pump(id); });
       } else if (this.compactEntry(id)?.status === "pending") this.pump(id);
+    }));
+    this.detach.add(hub.onAutomationPauseChange(paused => {
+      if (paused) return;
+      for (const entry of this.store.all("SELECT * FROM cli_agent_outbox WHERE status='pending' AND request_id LIKE 'bot-trust:%'")) {
+        if (this.isBotDispatch(entry)) this.pump(String(entry.workbench_id));
+      }
     }));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
@@ -2432,7 +2452,7 @@ export class CliAgentWorkbench {
     return row && row.op_id !== null ? String(row.op_id) : null;
   }
 
-  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus; compactFingerprint?: string; actor?: string; fingerprintKey?: string; recoverTerminal?: string }): string {
+  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus; compactFingerprint?: string; actor?: string; trustRequestId?: string; fingerprintKey?: string; recoverTerminal?: string }): string {
     const at = now();
     const entryId = id();
     const next = Number(this.store.get("SELECT next_seq FROM cli_agent_queue_state WHERE workbench_id=?", workbenchId)?.next_seq ?? 1);
@@ -2447,6 +2467,7 @@ export class CliAgentWorkbench {
             ? this.hub.revisedPastes(key, input.revisesMessageId, input.text) : undefined),
           claudeSettings: input.claudeSettings,
           ...(extra.actor ? { actor: extra.actor } : {}),
+          ...(extra.trustRequestId ? { trustRequestId: extra.trustRequestId } : {}),
           ...(extra.recoverTerminal ? { recoverTerminal: extra.recoverTerminal } : {}),
           ...(input.regenerate ? { regenerate: true } : {}),
           ...(input.attachments?.length ? { attachments: input.attachments } : {}),
@@ -2529,7 +2550,7 @@ export class CliAgentWorkbench {
   /** Edits a pending or definitively failed entry. A paused queue still needs to be resumed. */
   editEntry(input: WorkbenchEntryInput, text: string): CliQueueEntryView {
     const row = this.entryRow(input.entryId);
-    if (isCompact(row)) throw new CliOpError("invalid");
+    if (isCompact(row) || this.isBotDispatch(row)) throw new CliOpError("invalid");
     if (row.status !== "pending" && row.status !== "failed") throw new CliOpError("conflict", "条目已投递，可编辑后重发");
     const body = this.entryBody(row);
     const pasteRanges = typeof body.text === "string"
@@ -2590,6 +2611,7 @@ export class CliAgentWorkbench {
     const row = this.entryRow(input.entryId);
     if (isCompact(row)) throw new CliOpError("invalid");
     if (["claimed", "sent", "confirmed"].includes(String(row.status))) return this.entryView(row);
+    if (this.isBotDispatch(row)) throw new CliOpError("invalid");
     if (row.status !== "pending" || Number(row.version) !== input.expectedVersion) throw this.staleEntry(input.entryId);
     const workbenchId = String(row.workbench_id);
     const wb = this.rowOf(workbenchId);
@@ -2796,9 +2818,21 @@ export class CliAgentWorkbench {
     return typeof actor === "string" && actor ? actor : "workbench";
   }
 
+  private isBotDispatch(row?: Row): boolean {
+    return !!row && row.request_id === "bot-trust:" + row.client_message_id && this.entryActor(row).startsWith("bot:");
+  }
+
   // A review assignment may have reached the durable outbox before a pause, a
   // cancellation or a worker pull. A restart must respect the same gate as submit.
   private reviewDelivery(row: Row): "send" | "hold" | "withdraw" {
+    if (this.isBotDispatch(row)) {
+      const dispatch = this.store.get("SELECT status,session_key FROM bot_cli_dispatches WHERE id=?", row.client_message_id);
+      if (dispatch?.status !== "running" || dispatch.session_key !== row.session_key) return "withdraw";
+      const key = String(row.session_key);
+      const trust = this.hub.directoryTrustStatus(key, String(this.entryBody(row).trustRequestId));
+      if (trust !== "allowed" || this.hub.automationPaused() || this.pendingRequests(key).length) return "hold";
+      return "send";
+    }
     if (!String(row.request_id).startsWith("team-mail:")) return "send";
     const mail = this.store.get(`SELECT r.status AS run_status, m.status, w.status AS worker_status
       FROM cli_team_mail m JOIN cli_team_runs r ON r.id=m.run_id
@@ -2813,11 +2847,6 @@ export class CliAgentWorkbench {
 
   private isLegacyOpenEntry(row: Row): boolean {
     return this.entryActor(row) === "team:open";
-  }
-
-  private hasQueuedSettings(workbenchId: string): boolean {
-    const head = this.headEntry(workbenchId);
-    return !!head && !!this.entryBody(head).claudeSettings;
   }
 
   private entryText(row: Row): string {

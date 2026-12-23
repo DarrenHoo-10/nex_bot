@@ -88,10 +88,11 @@ export class DeviceGit {
     if (base !== undefined && !isGitObjectId(base)) return { source: "failed", error: "无效的基线提交" };
     let incomplete = false;
     const diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z"];
+    const teamFile = (name: string) => /(?:^|\/)\.nex-team\//.test(name);
     const counts = (rows: string) => {
       let added = 0, removed = 0, files = 0;
       for (const line of rows.split("\0")) {
-        if (!line) continue;
+        if (!line || teamFile(line.replace(/^[^\t]*\t[^\t]*\t/, ""))) continue;
         files++;
         const match = /^(\d+)\t(\d+)\t/.exec(line);
         if (!match) { incomplete = true; continue; } // Binary files have no line counts.
@@ -119,7 +120,8 @@ export class DeviceGit {
         base ? this.run(cwd, [...diff, base, "HEAD", "--"]).catch(() => undefined) : undefined,
       ]);
       if (!head && !branch) return { source: "none" };
-      const entries = changes?.split("\0").filter(Boolean);
+      const rawEntries = changes?.split("\0").filter(Boolean);
+      const entries = rawEntries?.filter(entry => !teamFile(entry.slice(3)));
       const work = stats === undefined ? undefined : counts(stats);
       const committed = committedStats === undefined ? undefined : counts(committedStats);
       if (!entries || !work || (base && !committed)) incomplete = true;
@@ -135,8 +137,8 @@ export class DeviceGit {
       // Only gate transitions request this. Keep patches on the device. Bound untracked probes
       // and never open their contents (a worktree may contain secrets, symlinks or special files).
       let marker: string | undefined;
-      if (fingerprint && entries && head) {
-        const untracked = entries.filter(e => e.startsWith("?? "));
+      if (fingerprint && rawEntries && head) {
+        const untracked = rawEntries.filter(e => e.startsWith("?? "));
         if (untracked.length <= 500) {
           try {
             const patch = await this.run(cwd, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "HEAD", "--"]);

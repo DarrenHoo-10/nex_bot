@@ -2083,6 +2083,26 @@ describe("Claude hooks and turn ends", () => {
     expect(turns(t)).toMatchObject([{ ref: started.ref, turn: 1, reason: "end" }]);
   });
 
+  it("reports a sub-second Claude API failure once without busy, even if Stop arrives late", async () => {
+    const t = hooked();
+    const started = await startClaude(t);
+    const id = started.ref.slice(7);
+    claudeLive(4242, id, "idle");
+    await t.bridge.refreshSessions();
+    const file = path.join(claudeDir, "projects", "proj", id + ".jsonl");
+    const failure = { type: "assistant", timestamp: new Date().toISOString(), isApiErrorMessage: true, error: "authentication_failed" };
+    appendFileSync(file, JSON.stringify({ ...failure, retryAttempt: 1, maxRetries: 2 }) + "\n");
+    await t.bridge.refreshSessions();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(turns(t)).toEqual([]);
+    appendFileSync(file, JSON.stringify(failure) + "\n");
+    await t.bridge.refreshSessions();
+    await until(() => turns(t).length === 1);
+    await ask(started.terminal.env, "stop", { hook_event_name: "Stop" }).reply;
+    await t.bridge.refreshSessions();
+    expect(turns(t)).toMatchObject([{ ref: started.ref, turn: 1, reason: "error", error: "模型服务的密钥无效或没有权限" }]);
+  });
+
   it("falls back to the status change when no Stop hook came, once", async () => {
     const t = hooked();
     const started = await startClaude(t);

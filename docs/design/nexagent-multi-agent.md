@@ -163,7 +163,7 @@ Orca 也是命令行，下面这些坑都踩过。`nex` 要一开始就处理，
 | 需要的能力 | NexAgent 现在 | 本方案 |
 | --- | --- | --- |
 | 在指定目录启动指定的 CLI | `cli.op start`，支持新 worktree（`DeviceGit.worktree()`）、模型、effort、权限 | 复用，加上 `team` 参数 |
-| 知道一轮结束 | `cli.turn` → `CliTurnEvent` → `hub.onTurnEnd`。来源：Claude 的 Stop 钩子、Codex 的 rollout、AGY 的 ACP 回调 | 复用，并补上断线时丢掉的轮次结束 |
+| 知道一轮结束 | `cli.turn` → `CliTurnEvent` → `hub.onTurnEnd`。来源：Claude 的 Stop 钩子、终局 API 错误或空闲状态兜底、Codex 的 rollout、AGY 的 ACP 回调 | 复用，并补上断线时丢掉的轮次结束 |
 | 空闲后再发、不重复发 | 工作台 outbox：每个会话一个消费者，等轮次结束再发；结果不确定就暂停，不重发 | 复用：一封协作消息就是一条 outbox 条目 |
 | 审批和提问卡 | `cli.request` 和请求卡，手机上可以回答 | 复用。工人的审批仍归用户 |
 | 自动动作前的安全检查 | 监督器：动作前重读会话；用户 120 秒内有输入就不动 | 复用同一套检查 |
@@ -524,7 +524,9 @@ CREATE TABLE cli_team_mail (
 
 ### 8.5 一轮结束却没汇报
 
-调度器订阅 `hub.onTurnEnd`。工人的一轮结束时，按下面的顺序处理：
+调度器订阅 `hub.onTurnEnd`。Claude 的 `assistant/isApiErrorMessage` 和 `system/api_error` 仅在不再重试时结束这一轮。即使未观察到运行状态，设备也从托管会话的记录末尾识别失败，与 Stop 和状态兜底去重。
+
+仍在执行的指派收到 `error` 就按失败处理，不发催促。普通工人和实现者失败会阻塞下游并通知主控，审查者失败交主控裁决。其他轮次按下面的顺序处理：
 
 1. 本轮运行过 `report`、`ask` 或 `escalate`，或者有待处理的审批：不做任何事。
 2. 否则等 10 秒（汇报可能还在路上），再查一遍。

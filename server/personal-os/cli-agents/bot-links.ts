@@ -26,7 +26,7 @@ import { isTeamPromptText, LEADING_MEMORY_CONTEXT } from "../../../shared/cli-tu
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { isHumanSendActor, type CliInputGuard } from "./attention.ts";
-import { CORE_REQUEST_PREFIX, CliOpError, gitChanges, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
+import { CORE_REQUEST_PREFIX, CliOpError, gitChanges, isDirectoryTrust, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
 import { LEADING_BOT_SENDER_HEADER, prependBotSenderHeader } from "./sender-label.ts";
 import { UNCLAIMED_TEAM_RUN } from "./team-links.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX, type ApproveVerdict } from "./tool-args.ts";
@@ -342,6 +342,8 @@ export class BotLinks {
   private readonly offRequestHider: () => void;
   private readonly offRequestCreated: () => void;
   private readonly offRequestClosed: () => void;
+  private readonly offTrust: () => void;
+  private readonly offQueue: () => void;
   private readonly offPause: () => void;
   private readonly sweep: ReturnType<typeof setInterval>;
   private readonly runningStaleMs: number;
@@ -373,6 +375,12 @@ export class BotLinks {
     this.offRequestHider = hub.addRequestHider((request) => this.botHeldApprovals.has(request.id));
     this.offRequestCreated = hub.onRequestCreated((request) => this.onRequestCreated(request));
     this.offRequestClosed = hub.onRequestClosed((requestId) => this.onRequestClosed(requestId));
+    this.offTrust = hub.onRequests(message => {
+      if (message.type === "request.resolved") this.checkTrustQueue(message.key);
+    });
+    this.offQueue = hub.onQueue(message => {
+      if (message.type === "queue") this.checkTrustQueue(message.queue.sessionKey);
+    });
     this.offPause = hub.onAutomationPauseChange((paused) => {
       if (paused) this.releaseAllApprovals("自动派活已暂停，待审批请求已转交用户", "bot.approve.release");
     });
@@ -406,6 +414,8 @@ export class BotLinks {
     this.offRequestHider();
     this.offRequestCreated();
     this.offRequestClosed();
+    this.offTrust();
+    this.offQueue();
     this.offPause();
     clearInterval(this.sweep);
     for (const handle of this.timers.values()) clearTimeout(handle);
@@ -432,9 +442,31 @@ export class BotLinks {
     }));
   }
 
+  private trustEntry(dispatchId: string) {
+    // Look up the outbox via the indexed send receipt. A client-chosen request ID
+    // by itself must never make a user's own message part of a Bot dispatch.
+    const entry = this.store.get(
+      `SELECT o.* FROM cli_agent_send_requests r JOIN cli_agent_outbox o ON o.id=r.outbox_id
+       WHERE r.request_id=? AND o.client_message_id=? AND o.status IN ('pending','claimed','failed','withdrawn')`,
+      "bot-trust:" + dispatchId, dispatchId,
+    );
+    if (!entry) return;
+    const body = JSON.parse(this.store.decrypt(String(entry.body)));
+    if (typeof body.trustRequestId !== "string" || !body.actor?.startsWith("bot:")) return;
+    return { entry, requestId: body.trustRequestId as string };
+  }
+
+  private withdrawTrustEntry(dispatchId: string) {
+    const queued = this.trustEntry(dispatchId)?.entry;
+    if (queued?.status === "pending" || queued?.status === "failed") {
+      this.hub.workbench?.withdrawEntry?.({ entryId: String(queued.id), expectedVersion: Number(queued.version) });
+    }
+  }
+
   private notifyCancelled(rows: readonly CancelledDispatch[], reason: string) {
     for (const row of rows) {
       this.clearTimer(row.id);
+      this.withdrawTrustEntry(row.id);
       try {
         this.hooks.publish(
           row.botId,
@@ -649,11 +681,13 @@ export class BotLinks {
     return false;
   }
 
-  private assertNotWaiting(key: string) {
+  assertNotWaiting(key: string, titled = false): CliRequestView | undefined {
     if (this.hasHeldApprovalFor(key)) {
       throw new Error("该会话有待你审核的权限审批请求，请先调用 cli.approve 处理后再继续");
     }
-    if (this.hub.session(key)?.state === "waiting" || this.hub.requests(key, { includeHidden: true }).length) {
+    const requests = this.hub.requests(key, { includeHidden: true });
+    if (titled && requests.length === 1 && isDirectoryTrust(requests[0]) && requests[0].expiresAt > this.clock()) return requests[0];
+    if (this.hub.session(key)?.state === "waiting" || requests.length) {
       throw new Error(WAITING_SESSION_ERROR);
     }
   }
@@ -731,8 +765,8 @@ export class BotLinks {
       const conversationId = task?.conversation_id ?? call.conversation_id ?? null;
       const criteria = Array.isArray(args.doneWhen) ? args.doneWhen.map((item) => String(item).trim()).slice(0, DISPATCH_DONE_WHEN_MAX) : [];
       const dispatchId = id();
-      this.store.transaction(() => {
-        this.assertNotWaiting(key);
+      const queued = this.store.transaction(() => {
+        const trust = this.assertNotWaiting(key, true);
         const active = this.activeDispatch(key);
         if (active) throw new Error(`该会话已有进行中的派活「${String(active.title)}」，同一会话同时只能有一单；补充说明请不带 title 发送`);
         const at = this.clock();
@@ -743,8 +777,13 @@ export class BotLinks {
           title: Array.from(title).slice(0, DISPATCH_TITLE_MAX).join(""), done_when_json: JSON.stringify(criteria), team_runs_json: "[]", status: "running", rework_count: 0,
           after_turn: base.afterTurn, base_turn: base.baseTurn, base_ended_at: base.baseEndedAt, prompt_hash: hash, sent_at: at, created_at: at, updated_at: at,
         });
+        if (!trust) return false;
+        const enqueue = this.hub.workbench?.queueBotDispatch;
+        if (!enqueue) throw new Error(WAITING_SESSION_ERROR);
+        enqueue(`bot:${botId}`, key, prependBotSenderHeader(this.name(botId), textBody), dispatchId, trust.id);
+        return true;
       });
-      try { await deliver(); }
+      try { if (!queued) await deliver(); }
       catch (error) {
         if (definite(error)) {
           this.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
@@ -761,7 +800,7 @@ export class BotLinks {
       const savedTitle = Array.from(title).slice(0, DISPATCH_TITLE_MAX).join("");
       this.hooks.publish(botId, `已派发到 NexAgent：${savedTitle}`, `cli-dispatch-start:${dispatchId}`);
       this.hooks.changed("dispatch");
-      return { sent: true, key, dispatchId };
+      return { sent: true, key, dispatchId, ...(queued && { queued: true }) };
     }
     const { touched, written } = this.store.transaction(() => {
       this.assertNotWaiting(key);
@@ -863,6 +902,7 @@ export class BotLinks {
 
     if (prepared.kind === "cancelled") {
       this.clearTimer(prepared.dispatchId);
+      this.withdrawTrustEntry(prepared.dispatchId);
       this.releaseDispatchApprovals(prepared.dispatchId, "派活已取消，待审批请求已转交用户");
       this.hooks.changed("dispatch");
       return { reviewed: true, key, dispatchId: prepared.dispatchId, status: "cancelled" };
@@ -1417,8 +1457,34 @@ export class BotLinks {
     }
   }
 
+  /** Until the first send leaves the outbox no earlier cli.turn can settle this dispatch. */
+  private checkTrustQueue(key: string, removed = false): boolean {
+    if (this.closed) return false;
+    const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status='running'", key);
+    if (!row || row.sent_at !== row.created_at) return false;
+    const queued = this.trustEntry(String(row.id));
+    if (!queued) return false;
+    const { entry, requestId } = queued;
+    if (entry.status === "claimed") return !entry.op_id;
+    const trust = this.hub.directoryTrustStatus(key, requestId);
+    const session = this.hub.session(key);
+    const exited = removed || !session || (session.online && session.state === "stopped" && !this.hub.isDeviceSyncing(session.deviceId));
+    const error = trust === "denied" ? "用户未信任此目录，任务未发送"
+      : exited ? "确认目录信任时会话已退出，任务未发送"
+      : trust === "closed" ? "目录信任未确认，任务未发送"
+      : entry.status === "failed" ? "确认目录信任后任务发送失败"
+      : entry.status === "withdrawn" ? "等待目录信任的任务已撤回" : "";
+    if (error) {
+      this.failDispatch(row, error);
+      this.withdrawTrustEntry(String(row.id));
+    }
+    return true;
+  }
+
   private onList(delta: ListDelta) {
-    if (this.closed || !delta.upserts.length) return;
+    if (this.closed) return;
+    for (const key of delta.removes) this.checkTrustQueue(key, true);
+    if (!delta.upserts.length) return;
     const byKey = new Map<string, CliSessionView>();
     for (const session of delta.upserts) {
       byKey.set(session.key, session);
@@ -1428,7 +1494,7 @@ export class BotLinks {
     for (const row of runningRows) {
       const key = String(row.session_key);
       const session = byKey.get(key);
-      if (!session) continue;
+      if (!session || this.checkTrustQueue(key)) continue;
       const dispatchId = String(row.id);
       const retry = this.recoveryRetries.get(dispatchId);
       if (!session.online) {
@@ -1460,7 +1526,7 @@ export class BotLinks {
     const previous = this.seen.get(event.key);
     this.seen.set(event.key, { turn: event.turn, endedAt: event.endedAt });
     const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status='running'", event.key);
-    if (!row || this.hasActiveTeamRun(String(row.id))) return;
+    if (!row || this.checkTrustQueue(event.key) || this.hasActiveTeamRun(String(row.id))) return;
     // The computer restarted and counts turns from 1 again: the first turn it reports is a new one.
     const restarted = !!previous && event.turn <= previous.turn && event.endedAt > previous.endedAt;
     if (this.counts(row, event, restarted)) { this.schedule(row, event); return; }
@@ -1628,6 +1694,21 @@ export class BotLinks {
     return null;
   }
 
+  /** A terminal failure can precede even the prompt echo. Never use an unverified reply as evidence. */
+  private failDispatch(row: Row, reason: string, turn?: number) {
+    const text = cut(reason, 200);
+    const changed = this.store.run(
+      `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason='error',result_error=?,result_text=?,
+              checks_json='[]',delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
+       WHERE id=? AND status='running' AND after_turn=? AND sent_at=?`,
+      turn ?? null, text, text, this.clock(), row.id, row.after_turn, row.sent_at,
+    ).changes;
+    if (!changed) return;
+    this.clearTimer(String(row.id));
+    this.hooks.changed("dispatch");
+    this.drain();
+  }
+
   private async collect(dispatchId: string, key: string, expected: { afterTurn: number; sentAt: number }, event?: CliTurnEvent) {
     if (this.closed || this.recovering.has(dispatchId)) return;
     const row = this.store.get(
@@ -1651,6 +1732,8 @@ export class BotLinks {
     };
     try {
       if (!current()) return;
+      const claudeFailure = event?.reason === "error" && parseCliKey(key)?.engine === "claude" && this.counts(row, event)
+        ? event.error || "模型请求失败" : undefined;
       const expectedHash = typeof row.prompt_hash === "string" && row.prompt_hash ? row.prompt_hash : null;
       // An observed turn can use a verified cache. Reconnects and identical consecutive
       // automatic rework prompts need a fresh read to avoid accepting an earlier reply.
@@ -1667,6 +1750,10 @@ export class BotLinks {
           result = await this.readTranscriptForDispatch(row, key, expectedHash, current, !event, event?.endedAt);
         } catch {
           if (!current()) return;
+          if (claudeFailure && cached?.status !== "mismatch") {
+            this.failDispatch(row, claudeFailure, event?.turn);
+            return;
+          }
           // Only legacy turn events without a prompt hash may fall back to cached output.
           if (expectedHash || !cached) {
             this.markPendingRecovery(dispatchId, expected.sentAt);
@@ -1675,6 +1762,10 @@ export class BotLinks {
           result = cached;
         }
         if (!current() || result?.status === "mismatch") return;
+        if (claudeFailure && result?.status === "unverified") {
+          this.failDispatch(row, claudeFailure, event?.turn);
+          return;
+        }
         if (!result || result.status === "pending" || (result.status === "unverified" && (expectedHash || !event))) {
           if (expectedHash) this.markPendingRecovery(dispatchId, expected.sentAt);
           return;
@@ -1734,7 +1825,7 @@ export class BotLinks {
     }
     // A follow-up, cancellation or team launch may have won while the device was checking.
     if (!current()) return;
-    const resultText = this.formatCollectedResult(result.reply, this.latestEndedTeamRun(dispatchId));
+    const resultText = this.formatCollectedResult(event?.reason === "error" ? event.error || result.reply || "会话执行失败" : result.reply, this.latestEndedTeamRun(dispatchId));
     const prepared = this.store.transaction(() => {
       const changed = this.store.run(
         `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,
@@ -1775,6 +1866,7 @@ export class BotLinks {
     for (const row of this.store.all("SELECT * FROM bot_cli_dispatches WHERE status='running'")) {
       const dispatchId = String(row.id);
       const key = String(row.session_key);
+      if (this.checkTrustQueue(key)) continue;
       this.needsTranscriptRecovery.add(dispatchId);
       if (this.hasActiveTeamRun(dispatchId) || this.recovering.has(dispatchId) || this.timers.has(dispatchId)) continue;
       const last = this.hub.lastTurn(key);
