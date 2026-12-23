@@ -1374,12 +1374,20 @@ CREATE TABLE personal_connector_deliveries (
         phase TEXT NOT NULL CHECK (phase IN ('waiting','implementing','reviewing','fixing','accepted','needs_decision','failed','cancelled')),
         round INTEGER NOT NULL DEFAULT 0,
         max_rounds INTEGER NOT NULL,
-        action TEXT CHECK (action IN ('baseline','review','fix')),
+        extensions INTEGER NOT NULL DEFAULT 0 CHECK (extensions BETWEEN 0 AND 2),
+        action TEXT CHECK (action IN ('baseline','review','recheck','fix')),
+        implementer_inputs INTEGER NOT NULL DEFAULT 0,
+        decision_id TEXT,
+        pending_phase TEXT CHECK (pending_phase IN ('waiting','implementing','fixing')),
+        decision_kind TEXT CHECK (decision_kind IN ('fail','error')),
+        decision_reason TEXT,
+        decision_version_json TEXT,
         version_json TEXT,
         stalled_at INTEGER,
         updated_at INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS cli_team_reviews_run ON cli_team_reviews(run_id,phase);
+      ALTER TABLE cli_team_workers ADD COLUMN review_replaced_by TEXT REFERENCES cli_team_workers(id);
       ALTER TABLE cli_team_dispatches ADD COLUMN review_result TEXT;
       ALTER TABLE cli_team_mail ADD COLUMN delivery_request_id TEXT;
       CREATE INDEX IF NOT EXISTS cli_team_mail_delivery ON cli_team_mail(delivery_request_id) WHERE delivery_request_id IS NOT NULL;`;

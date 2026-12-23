@@ -133,7 +133,6 @@ export function readBotCollaborations(
     const currentKeys = new Set<CliSessionKey>();
     if (session) currentKeys.add(session.key);
     const samples = new Map<string, Sample>();
-    const decisions = new Set<string>();
     const workers = groups.get(d.id) ?? [];
     for (const w of workers) {
       if (!w.id) continue;
@@ -142,8 +141,8 @@ export function readBotCollaborations(
       const { worker, round, findings, sampledAt } = teams.dispatchWorkerView(w, d.id, {
         session: current, pending: current && byKey.get(current.key)?.[0], waiting: !!current && waitingWithoutCard(current),
       });
-      if (worker.unused) continue;
-      if (live && worker.phase === "needs_decision") decisions.add(worker.name);
+      // A replaced reviewer hands its place on the card to its successor.
+      if (worker.unused || w.review_replaced_by) continue;
       if (worker.stats?.changes) {
         const key = `${worker.deviceId}:${cwdKey(worker.cwd)}`;
         if (sampledAt >= (samples.get(key)?.at ?? 0)) samples.set(key, { at: sampledAt, changes: worker.stats.changes });
@@ -173,10 +172,9 @@ export function readBotCollaborations(
     };
     const pending = [...currentKeys].flatMap(key => byKey.get(key) ?? [])
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-    const decision = decisions.size ? `${[...decisions].join("、")} 审查已满轮，需裁决是否接受、再给一轮或取消。` : null;
     return {
       id: d.id, botId: d.botId, title: d.title, status: d.status, lead: { type: "session", sessionKey: d.sessionKey },
-      members: [leadMember, ...members.values()], requests: pending, question: [d.question, decision].filter(Boolean).join("\n") || null,
+      members: [leadMember, ...members.values()], requests: pending, question: d.question ?? null,
       changes: totalChanges(samples), createdAt: d.createdAt, endedAt: ended ? d.updatedAt : null,
     };
   });

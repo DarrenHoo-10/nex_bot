@@ -47,7 +47,7 @@ ${NATIVE_SKILL_COMMENT}
 ## 协作规则
 1. **先查指南**：发起协作前先运行 \`${cli} guide\`（或 \`nex_guide\`），严格遵守用户协作开关与模式（关闭时不派活；手动模式仅在用户提出协作后派活）。
 2. **工人禁止嵌套**：协作工人不得再派发子工人或直接调用 \`claude\`/\`codex\`/\`agy\` 绕过协作。
-3. **选模与重用工人**：传 \`--model\` 前先查 \`${cli} agents\` / \`${cli} models <agent>\`；任务正文写入 \`.nex-team/\` 再用 \`--file\`（MCP 直接传 \`body\`）。实现任务自动送审用 \`--review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5>]\`，默认 3 轮。满轮运行 \`nex decide <工人> accept|extend|cancel --assignment <审查指派编号>\`。手动多轮修复与复审用 \`${cli} send <工人>\` 复用已有工人，不要每轮重建。
+3. **选模与重用工人**：传 \`--model\` 前先查 \`${cli} agents\` / \`${cli} models <agent>\`；任务正文写入 \`.nex-team/\` 再用 \`--file\`（MCP 直接传 \`body\`）。实现任务自动送审用 \`--review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5>]\`，默认 3 轮。满轮或无法审查时运行 \`nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>\`。每关最多 extend 两次，可加 \`--review <agent> [--review-model <模型>] [--review-effort <强度>]\` 换人审当前版本。手动多轮修复与复审用 \`${cli} send <工人>\` 复用已有工人，不要每轮重建。
 4. **跨设备派发**：先运行 \`${cli} devices\` 确认在线设备 ID/唯一名称与可用引擎，再查 \`${cli} agents --device <设备>\`，最后用 \`${cli} start <agent> --device <设备> --cwd "<目标目录>" --title "<标题>" --file .nex-team/plan.md\`（\`~/...\` 需加引号）。远端工人看不到本机文件，任务说明需写全，**不得自动执行 \`git pull\`**（仅在用户明确要求时拉取）。
 5. **高危操作须用户确认**：未经用户明确批准，不得要求工人执行 \`git push\`、合并主分支、删分支、部署生产、发包、付款或对外发消息。
 6. **回报与收件箱**：派活或发消息后立即结束本轮，不要轮询 \`status\`。原生会话**不保证自动推送或唤醒**：Claude/Codex 启用钩子时会在用户下一轮自动附带未读汇报；**无原生 prompt hook 的工具（如 AGY / ZCode）或钩子未生效时，在后续轮次开始先运行 \`${cli} inbox\` 查看未读汇报**。

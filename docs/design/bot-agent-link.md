@@ -27,7 +27,7 @@
 - `GET /api/cli-agents/dispatch-defaults` 返回全局和按 Bot 配置的派发默认。保存时在 `global` 或 `config` 内传 `team`，每项含 `role`、`engine`、可选的 `model` 和 `effort`。最多 6 个角色，角色名去掉首尾空白后为 1–12 字且不重复。协作引擎支持 Claude、Codex 和 AGY。
 - 阵容与设备、首选和备选引擎分别继承。只写 `team` 保留已有派发目标。旧客户端未带 `team` 或清除派发目标时保留阵容，显式传 `[]` 清除本级阵容。Bot 没有阵容时使用全局阵容。
 - `cli.start` 的 `team` 是布尔值。设为 `true` 且未指定引擎时，优先用「把关」的引擎、模型和强度。没有「把关」时沿用派发默认。用户明确指定的参数优先。
-- 带标题的 `cli.send` 可以传 `team=true` 使用阵容，或直接传角色数组。Core 在正文末尾写入分工，排除「把关」，没有工人配置时由带队会话自行分工。带队会话须给每个实现任务的 `nex start` 加 `--review`。Core 会把审查角色的引擎、模型和强度写为 `--review`、`--review-model`、`--review-effort`，未配置时由带队会话选择。调度器接管送审、退回与复审，满轮由带队会话用 `nex decide` 裁决。指挥仍负责核对最终结果和 `nex done`，Bot 对整单的 `cli.review` 保持原义。详见[自动审查](nexagent-multi-agent.md#73-命令)。
+- 带标题的 `cli.send` 可以传 `team=true` 使用阵容，或直接传角色数组。Core 在正文末尾写入分工，排除「把关」，没有工人配置时由带队会话自行分工并选择审查引擎。分工含审查角色时，Core 将引擎、模型和强度写为 `--review`、`--review-model`、`--review-effort`。已分工但没有审查角色时，由带队会话自行核对再汇报。启用自动审查后，调度器负责送审、退回与复审，满轮或无法审查时由带队会话用 `nex decide` 裁决，最多追加两次，可换审查者。指挥仍负责核对最终结果和 `nex done`，Bot 对整单的 `cli.review` 保持原义。详见[自动审查](nexagent-multi-agent.md#73-命令)。
 - 协作关闭、角色引擎停用或在目标设备不可用时拒绝协作。已有工人会话不能带队。附件和可选来源提示处理后，协作说明与正文一起校验发送长度、计算 `prompt_hash`，回收沿用现有核对逻辑。
 
 ## 2. 派活与回收
@@ -71,7 +71,7 @@
 - 每单的 `id` 是派活 ID。保留原聊天标记，`cli-dispatch-start:` 及后续 `cli-dispatch*` 消息投影均带 `cli_dispatch_id`。客户端按 `/api/state` 与 SSE 的 `sync.revision` 变化刷新，关联工人和请求变化即使不改变角标数也会通知。
 - `members` 第一位为指挥会话，单人派活也返回。只认 `team_runs_json` 明确关联的协作，合并返工前后的记录。跳过未接到工作的已停工人，同名取最新并保留初次加入的位置。轮次沿用任务的 `rounds`，初始为 1，跟进时递增。审查汇报附最近一次的问题数。
 - 自动审查双方额外返回 `phase`、`reviewRound`、`reviewRounds` 和 `reviewIssues`。轮次在首次送审前为 0，修复期间保持当前轮次。问题最多 5 条，每条只含严重程度 `severity` 和去路径的单行纯文字 `issue`。这些字段也出现在 `CliTeamWorkerView`，不影响既有 `status`、`round` 和 `findings`。
-- `status` 沿用派活状态，`question` 保留 Bot 等用户决定的问题，并附上仍在进行的协作里需要裁决的审查。`requests` 按时间先后列出当前可处理的请求，过滤暂交 Bot 或指挥处理的审批。已结束的单不会带上同一会话后来的请求。
+- `status` 沿用派活状态，`question` 只保留 Bot 真正询问用户的问题。主控裁决期间成员的 `phase` 为 `needs_decision`，不代表正在等待用户。`requests` 按时间先后列出当前可处理的请求，过滤暂交 Bot 或指挥处理的审批。已结束的单不会带上同一会话后来的请求。
 - 汇总只读本地数据。改动按设备和规范化工作目录去重，最终优先取指挥会话本目录的统计。没有统计时 `changes` 为 `null`。
 - `POST /api/bots/dispatches/cancel`：`{ id }` 或 `{ key }`，取消进行中的派活并通知派活方。只对工作区主人开放，其他账号返回 403。
 - `POST /api/bots` 忽略 0.9.94 客户端仍可能发送的 `main` 参数。0.9.94 的 `/api/bots/main`、`/api/bots/links`、`/api/bots/projects/*`、`/api/bots/sessions/*` 已删除。

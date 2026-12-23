@@ -2803,8 +2803,9 @@ export class CliAgentWorkbench {
     const mail = this.store.get(`SELECT r.status AS run_status, m.status, w.status AS worker_status
       FROM cli_team_mail m JOIN cli_team_runs r ON r.id=m.run_id
       JOIN cli_team_workers w ON w.id=substr(m.recipient,8) AND w.run_id=r.id
-      JOIN cli_team_reviews g ON w.id=g.implementer OR w.id=g.reviewer
-      WHERE m.delivery_request_id=? AND m.recipient LIKE 'worker:%' LIMIT 1`, row.request_id);
+      LEFT JOIN cli_team_reviews g ON w.id=g.implementer OR w.id=g.reviewer
+      WHERE m.delivery_request_id=? AND m.recipient LIKE 'worker:%'
+      AND (g.implementer IS NOT NULL OR w.review_replaced_by IS NOT NULL) LIMIT 1`, row.request_id);
     if (!mail) return "send";
     if (mail.worker_status !== "active" || mail.status !== "queued" || !["active", "paused"].includes(String(mail.run_status))) return "withdraw";
     return mail.run_status === "paused" ? "hold" : "send";

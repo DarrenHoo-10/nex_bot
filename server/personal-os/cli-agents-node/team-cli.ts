@@ -744,7 +744,8 @@ function usage() {
     "跨设备派发: 先用 nex devices 查看在线电脑与设备 ID，再加 --device <设备名或ID> --cwd <目标目录>（目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
-    "满轮裁决:   nex decide <工人> accept|extend|cancel --assignment <审查指派编号>",
+    "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
+    "更换审查者: nex decide <实现者> extend --assignment <编号> --review <agent> [--review-model <模型>] [--review-effort <强度>]，每个关卡最多 extend 两次",
     "审查汇报:   nex report [--assignment <指派编号>] [--verdict pass|fail] --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
@@ -845,7 +846,8 @@ function parseCliArgs(argv) {
         continue;
       }
       const target =
-        (positional[0] === "start" && ["review", "review-model", "review-effort", "review-rounds"].includes(name)) ||
+        (["start", "decide"].includes(positional[0]) && ["review", "review-model", "review-effort"].includes(name)) ||
+        (positional[0] === "start" && name === "review-rounds") ||
         (positional[0] === "report" && name === "verdict") ||
         (["decide", "report"].includes(positional[0]) && name === "assignment") ||
         (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in")) ||
@@ -877,19 +879,24 @@ function buildPayload(command, positional, flags) {
     if (flags.device !== undefined) args.device = flags.device;
     return args;
   }
+  if (command === "start" || command === "decide") {
+    if (flags.review !== undefined) args.review = flags.review;
+    if (flags["review-model"] !== undefined) args.reviewModel = flags["review-model"];
+    if (flags["review-effort"] !== undefined) args.reviewEffort = flags["review-effort"];
+    if (command === "decide" && Object.keys(args).length && (positional[1] !== "extend" || !args.review)) {
+      throw new Error("仅 extend 可用 --review <agent> [--review-model <模型>] [--review-effort <强度>] 更换审查者");
+    }
+  }
   if (command === "start" || command === "models") {
     if (positional[0]) args.agent = positional[0];
     if (flags.device !== undefined) args.device = flags.device;
     if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
-    if (flags.review !== undefined) args.review = flags.review;
-    if (flags["review-model"] !== undefined) args.reviewModel = flags["review-model"];
-    if (flags["review-effort"] !== undefined) args.reviewEffort = flags["review-effort"];
     if (flags["review-rounds"] !== undefined) {
       if (!/^[1-5]$/.test(flags["review-rounds"])) throw new Error("--review-rounds 须为 1–5 的整数");
       args.reviewRounds = Number(flags["review-rounds"]);
     }
   } else if (command === "decide") {
-    if (positional.length !== 2 || !flags.assignment) throw new Error("用法: nex decide <工人> accept|extend|cancel --assignment <审查指派编号>");
+    if (positional.length !== 2 || !flags.assignment) throw new Error("用法: nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>");
     args.worker = positional[0];
     args.decision = positional[1];
   } else if (command === "send" || command === "read" || command === "stop") {
@@ -2124,12 +2131,15 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_decide", command: "decide", description: "主会话裁决已满轮的审查，接受、追加一轮或取消。",
+    name: "nex_decide", command: "decide", description: "主会话裁决满轮或无法进行的审查。extend 最多两次，未通过时退回修复，审查出错时重审，指定 review 可换人审当前版本。",
     inputSchema: {
       type: "object",
       properties: {
-        worker: { type: "string" }, assignmentId: { type: "string", description: "满轮通知中的审查指派编号" },
+        worker: { type: "string", description: "实现者名称" }, assignmentId: { type: "string", description: "裁决通知中的编号" },
         decision: { type: "string", enum: ["accept", "extend", "cancel"] },
+        review: { type: "string", enum: ["claude", "codex", "agy"], description: "仅 extend 可更换审查者" },
+        reviewModel: { type: "string" },
+        reviewEffort: { type: "string" },
       },
       required: ["worker", "assignmentId", "decision"],
     },
