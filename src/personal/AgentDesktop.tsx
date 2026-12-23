@@ -3137,7 +3137,7 @@ export function AgentDesktop() {
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
     key={workspaceScope} active={showingAgentWorkspace} keepAlive={!isMobile} prefetch={!isMobile} dark={dark} collapsed={railClosed} canViewTimeline={false}
-    accountScope={state.sync.coreId} createRef={agentCreateRef}
+    accountScope={state.sync.workspaceCoreId ?? state.sync.coreId} createRef={agentCreateRef}
     sidebar={renderSidebar} sidebarList={wide} mobileNavigation={mobileNavigation} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}

@@ -4,7 +4,7 @@ import { toAnthropic, fromAnthropic } from './anthropic-messages.ts';
 import { dayStart, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { tokens } from './token-estimate.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
-import { assertPublicUrlSync, createPublicFetch } from './net-guard.ts';
+import { assertPublicUrlSync, createPublicFetch, patientFetch } from './net-guard.ts';
 export { tokens } from './token-estimate.ts';
 export function jsonObject(value: string): Record<string, unknown> {
   const result = JSON.parse(value.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
@@ -68,6 +68,10 @@ export class TruncatedOutput extends Error {
 export class BudgetSpent extends Error {}
 /** The backup memory model: where a memory or tidy-up call goes once more when its own model fails. */
 export interface FallbackModel { connectionId?: string; model: string }
+/** A model needs minutes for a long answer. This only ends a background request that hangs, since the next one waits for it. */
+export const BACKGROUND_TIMEOUT_MS = 600_000;
+/** Output of a call that names no limit, and what one that may use all of its model's is booked with until its usage is known. */
+const DEFAULT_OUTPUT = 4096;
 type CompletionArgs = {
   taskId?: string;
   conversationId?: string;
@@ -77,7 +81,8 @@ type CompletionArgs = {
   chatFallback?: FallbackModel;
   instruction: string;
   content: string;
-  maxOutput?: number;
+  /** 'model': as much as the settings of the model that answers allow (「最大输出」). Its thinking counts too. */
+  maxOutput?: number | 'model';
   signal?: AbortSignal;
   dailyBudget?: number;
   maintainBudget?: number;
@@ -312,9 +317,10 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     assertPublicUrlSync(model.endpoint, { allowHttp: false });
   }
   const limits = store.modelLimitSettings(model);
-  const maximum = Math.min(args.maxOutput ?? 4096, limits.maxOutputTokens, Math.floor(limits.contextWindow / 4));
-  const reserved = tokens(args.instruction + args.content) + 128 + maximum;
-  if (reserved > limits.contextWindow - 256) throw new Error('待整理内容超出模型窗口，请选择更大窗口的模型');
+  const { maxOutput = DEFAULT_OUTPUT } = args, whole = maxOutput === 'model';
+  const maximum = Math.min(whole ? Infinity : maxOutput, limits.maxOutputTokens, Math.floor(limits.contextWindow / 4));
+  const input = tokens(args.instruction + args.content) + 128, reserved = input + (whole ? Math.min(maximum, DEFAULT_OUTPUT) : maximum);
+  if (input + maximum > limits.contextWindow - 256) throw new Error('待整理内容超出模型窗口，请选择更大窗口的模型');
   const start = new Date(); start.setHours(0, 0, 0, 0);
   const invoice = id();
   store.transaction(() => {
@@ -336,7 +342,7 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     }
   });
   try {
-    const requestSignal = AbortSignal.any([AbortSignal.timeout(args.timeoutMs ?? 90000), ...(args.signal ? [args.signal] : [])]);
+    const requestSignal = AbortSignal.any([AbortSignal.timeout(args.timeoutMs ?? 90_000), ...(args.signal ? [args.signal] : [])]);
     const url = (model.provider === 'anthropic' ? model.endpoint.replace(/\/$/, '') : openAiBase(model.endpoint)) +
       (model.provider === 'anthropic'
         ? (new URL(model.endpoint).pathname.replace(/\/$/, '').endsWith('/v1') ? '/messages' : '/v1/messages')
@@ -365,10 +371,10 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     let changedCompletionTokens: boolean | undefined;
     const requestFetch = store.restrictPrivateNetwork
       ? createPublicFetch({
-          allowHttp: false,
+          allowHttp: false, patient: true,
           ...(store.allowedPrivateModelHosts.length ? { allowPrivateHosts: store.allowedPrivateModelHosts } : {}),
         })
-      : fetch;
+      : patientFetch;
     let payload = buildPayload(withLowEffort, useCompletionTokens);
     let response = await requestFetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal });
     const tried = new Set<string>([`${withLowEffort ? 1 : 0}:${useCompletionTokens ? 1 : 0}`]);

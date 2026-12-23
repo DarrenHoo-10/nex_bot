@@ -105,6 +105,12 @@ struct MemorySettingsSection: View {
     }
 
     @ViewBuilder private var fields: some View {
+        if let summary, !summary.organizers.isEmpty {
+            ToneSelectField(label: "整理 Bot",
+                            selection: Binding(get: { summary.organizerBotId ?? "" }, set: { save(organizerBotId: $0) }),
+                            options: [ToneSelectOption(value: "", title: "不使用")] + summary.organizers.map { ToneSelectOption(value: $0.id, title: $0.name) },
+                            disabled: saving, identifier: "memory-organizer")
+        }
         modelField(backup: false)
         modelField(backup: true)
     }
@@ -157,7 +163,7 @@ struct MemorySettingsSection: View {
     }
 
     private func save(enabled: Bool? = nil, model: String? = nil, modelConnectionId: String? = nil,
-                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil) {
+                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil) {
         guard active, let current = summary, !saving else { return }
         let mine = generation
         saving = true
@@ -167,7 +173,8 @@ struct MemorySettingsSection: View {
             do {
                 let value = try await workspace.saveMemorySettings(enabled: enabled ?? current.enabled, model: model,
                                                                   modelConnectionId: modelConnectionId, fallbackModel: fallbackModel,
-                                                                  fallbackConnectionId: fallbackConnectionId, version: current.version)
+                                                                  fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId,
+                                                                  version: current.version)
                 if generation == mine { summary = value }
             } catch {
                 guard generation == mine else { return }

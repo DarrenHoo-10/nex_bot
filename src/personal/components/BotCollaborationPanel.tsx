@@ -11,7 +11,7 @@ import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
 import { CollaborationRequest } from "./BotCollaborationCard";
 
 /** Refusals that only mean "not in the middle of this round". */
-const QUEUE_INSTEAD: ReadonlySet<CliErrorCode> = new Set<CliErrorCode>(["busy", "turn_changed", "conflict", "invalid"]);
+const QUEUE_INSTEAD: ReadonlySet<CliErrorCode> = new Set<CliErrorCode>(["busy", "turn_changed", "conflict"]);
 
 function Steps({ entry }: { entry: Extract<PanelEntry, { kind: "steps" }> }) {
   const last = entry.steps.at(-1)!, single = entry.steps.length === 1;
@@ -77,14 +77,20 @@ export function BotCollaborationPanel({ item, member: selected, select, openSess
   const deliver = async (target: string, id: string, text: string) => {
     const status = item.members.find((entry) => entry.sessionKey === target)?.status;
     try {
+      // The workbench contract needs both ids. Each attempt, including a retry, is a new send.
+      const attempt = async (delivery: "send" | "steer" | "queue") => {
+        try {
+          const outcome = await sendMessage(target as CliSessionKey, text, { delivery, clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+          return outcome.errorCode ?? (outcome.status === "failed" ? "unknown" : undefined);
+        } catch (failure) {
+          if (failure instanceof CliApiError && failure.code && QUEUE_INSTEAD.has(failure.code)) return failure.code;
+          throw failure;
+        }
+      };
       // An Agent at work hears it in this round. One that cannot take it now, such as while it waits for an answer, gets it next.
-      let queued = false;
-      try { await sendMessage(target as CliSessionKey, text, { requestId: id, delivery: status === "running" || status === "waiting" ? "steer" : "send" }); }
-      catch (failure) {
-        if (!(failure instanceof CliApiError) || !failure.code || !QUEUE_INSTEAD.has(failure.code)) throw failure;
-        await sendMessage(target as CliSessionKey, text, { requestId: `${id}-next`, delivery: "queue" });
-        queued = true;
-      }
+      let refused = await attempt(status === "running" || status === "waiting" ? "steer" : "send"), queued = false;
+      if (refused && QUEUE_INSTEAD.has(refused)) { refused = await attempt("queue"); queued = !refused; }
+      if (refused) throw new Error("没有发出去");
       if (queued) setSent((all) => all.map((entry) => entry.id === id ? { ...entry, queued } : entry));
       setNonce((n) => n + 1);
     } catch (failure) {

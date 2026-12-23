@@ -1270,8 +1270,9 @@ describe("Bot collaborations", () => {
     }
     insertDispatch(store, { ...stamp, id: "other", sessionKey: "dev-1:agy:a", botId: store.createBot("其他"), title: "其他", status: "running" });
     const list = read();
-    expect(list).toHaveLength(43);
-    expect(list.slice(0, 23).every(d => d.endedAt === null)).toBe(true);
+    // 22 solo + "open" + another Bot's open dispatch, then this Bot's 20 newest ended ones.
+    expect(list).toHaveLength(44);
+    expect(list.slice(0, 24).every(d => d.endedAt === null)).toBe(true);
     expect(list.at(-1)?.id).toBe("done2");
   });
 });

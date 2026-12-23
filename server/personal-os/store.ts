@@ -1344,7 +1344,11 @@ CREATE TABLE personal_connector_deliveries (
       try {
         this.transaction(() => {
           if (!groupLeadReady) {
+            const count = () => ["group_roots", "group_handoffs"].map((table) => Number(this.get(`SELECT COUNT(*) n FROM ${table}`)?.n ?? 0));
+            const before = count();
             this.db.exec(groupLeadSchema);
+            const after = count();
+            if (before.some((n, i) => n !== after[i])) throw new Error(`group v128 rebuild lost rows (${before} -> ${after})`);
             if (this.get("PRAGMA foreign_key_check")) throw new Error("group_roots v128 foreign key check failed");
           }
           if (!this.get("SELECT version FROM schema_migrations WHERE version=128")) {
@@ -1366,6 +1370,12 @@ CREATE TABLE personal_connector_deliveries (
       this.insert("schema_migrations", { version: 129, checksum: hash(schema), applied_at: now() });
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=130")) this.transaction(() => {
+      // The external bot that does the background memory work; empty means the memory model does it.
+      const schema = "ALTER TABLE workspace_memory_settings ADD COLUMN organizer_bot_id TEXT;";
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 130, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=131")) this.transaction(() => {
       // No row means the original, ungated acceptance policy, including all in-flight legacy tasks.
       const schema = `CREATE TABLE IF NOT EXISTS cli_team_reviews (
         run_id TEXT NOT NULL REFERENCES cli_team_runs(id),
@@ -1392,11 +1402,11 @@ CREATE TABLE personal_connector_deliveries (
       ALTER TABLE cli_team_mail ADD COLUMN delivery_request_id TEXT;
       CREATE INDEX IF NOT EXISTS cli_team_mail_delivery ON cli_team_mail(delivery_request_id) WHERE delivery_request_id IS NOT NULL;`;
       applyCliAdditions(schema);
-      this.insert("schema_migrations", { version: 130, checksum: hash(schema), applied_at: now() });
+      this.insert("schema_migrations", { version: 131, checksum: hash(schema), applied_at: now() });
     });
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=131")) this.transaction(() => {
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=132")) this.transaction(() => {
       this.db.exec(groupDispatchSchema);
-      this.insert("schema_migrations", { version: 131, checksum: hash(groupDispatchSchema), applied_at: now() });
+      this.insert("schema_migrations", { version: 132, checksum: hash(groupDispatchSchema), applied_at: now() });
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

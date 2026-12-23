@@ -2,12 +2,14 @@ import { DAY_MS, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { replyText, requestText, ROUTINE_REQUESTS, userPromptParts } from '../../shared/cli-turn-text.ts';
 import { isTeamPointerLine } from '../../shared/cli-team.ts';
 import { TEAM_REPORT_HEADER, type PromptSpeaker } from './cli-agents/sender-label.ts';
-import { assistantCompletion, jsonObject } from './assistant-model.ts';
+import { assistantCompletion, BACKGROUND_TIMEOUT_MS, jsonObject } from './assistant-model.ts';
 import {
   createMatterBook, embedMatterPages, matterBook, matterBookDeleted, matterBot, projectKeyOf, relatedMatters, readMatterTurn, unsafeMatter, visibleTurn, writeMatter,
   type MatterHub, type MatterPage, type MatterTurn, type SavedMatter,
 } from './matters.ts';
 import type { MemoryModule } from './memory.ts';
+import { RequestDropped } from './memory-organizer.ts';
+import { documentVisibleSql } from './retrieval-index.ts';
 import { hash, type CoreStore, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { slugify } from './wiki-kb.ts';
@@ -181,7 +183,8 @@ const BACKOFF = [600_000, 3_600_000, 21_600_000];
 // The memory loop waits for this work: a backlog is spread over several rounds, and a slow model still gets time to answer.
 const BATCHES_PER_RUN = 3; // per project
 const RUN_MS = 300_000; // for all projects together
-const ANSWER_TIMEOUT_MS = 600_000;
+const ORGANIZED_RUN_MS = 1_800_000; // an external bot takes minutes for each batch
+const WINDOW = 128_000; // when an external bot does the work and no model is set
 type Complete = (store: CoreStore, args: Parameters<typeof assistantCompletion>[1]) => Promise<string>;
 type Material = NonNullable<Awaited<ReturnType<typeof readMatterTurn>>>;
 
@@ -276,13 +279,13 @@ export class MatterBuilder {
     const { store } = this.memory;
     if (!enabled()) return 0;
     store.run('DELETE FROM matter_lookups WHERE at<?', at - 90 * DAY_MS);
-    const bot = matterBot(store), deadline = Date.now() + RUN_MS;
+    const organized = this.memory.personal.organizing('matters');
+    const bot = matterBot(store), deadline = Date.now() + (organized ? ORGANIZED_RUN_MS : RUN_MS);
     // The project that has waited longest goes first, so a busy one cannot keep the others from being read.
     const served = new Map(store.all('SELECT project_key,last_success FROM matter_state').map(row => [row.project_key, Number(row.last_success ?? 0)]));
     const queue = [...projects].sort(([a], [b]) => (served.get(a) ?? 0) - (served.get(b) ?? 0));
-    let count = 0;
-    for (const [key, sessions] of queue) {
-      if (!enabled()) break;
+    const project = async ([key, sessions]: [string, string[]]) => {
+      if (!enabled()) return 0;
       const embed = async () => {
         const book = matterBook(store, key);
         if (book) await embedMatterPages(this.memory.retrieval, key, () => enabled() && matterBook(store, key)?.id === book.id, signal).catch(() => {});
@@ -291,9 +294,29 @@ export class MatterBuilder {
       await embed();
       const written = bot && sessions.length ? await this.process(key, sessions, String(bot), at, deadline, enabled, signal) : 0;
       if (written) await embed();
-      count += written;
-    }
+      return written;
+    };
+    let count = 0;
+    // An external bot gets the batches of all projects together.
+    if (organized) for (const written of await Promise.all(queue.map(project))) count += written;
+    else for (const entry of queue) count += await project(entry);
     return count;
+  }
+
+  /** The external bot answers first when one is chosen, and the memory model otherwise. */
+  private async answer(args: Parameters<Complete>[1] & { botId: string }, live: () => boolean, check: (answer: unknown[]) => void) {
+    const { store, personal } = this.memory, { botId, purpose, instruction, content, signal } = args;
+    const answer = !personal.organizing('matters') ? undefined : await personal.organize({ botId, purpose, instruction, content, signal, live, check: result => {
+      if (!Array.isArray(result.pages)) throw new Error('缺少 pages 数组');
+      check(result.pages);
+    } });
+    return answer ?? personal.modelTurn(async turn => {
+      if (!live()) throw new RequestDropped();
+      let models: ReturnType<typeof personal.memoryModels>;
+      // Without a memory model the batch waits; a chat model was not chosen to read it.
+      try { models = personal.memoryModels(); } catch { throw new RequestDropped('记忆模型不可用'); }
+      return await this.complete(store, { ...args, ...models, signal: turn });
+    }, signal);
   }
 
   private async process(key: string, sessions: string[], botId: string, at: number, deadline: number, enabled: () => boolean, signal?: AbortSignal) {
@@ -332,12 +355,13 @@ export class MatterBuilder {
           key, last.ended_at, last.turn_id, more ? 3 : 0, more ? state.retry_until : 0, more ? state.retry_turn : '',
           success ? at : state.last_success ?? null, error ?? (state.last_success === at ? state.last_error : null));
       };
-      let models, budget: number;
+      let window = WINDOW;
       try {
-        models = this.memory.personal.memoryModels();
-        const window = (model: { model: string; connectionId: string }) => store.modelConfig(botId, model).contextWindow;
-        budget = Math.floor(Math.min(window(models), models.fallback ? window(models.fallback) : Infinity) / 2) - tokens(MATTER_INSTRUCTION);
-      } catch { break; }
+        const chosen = this.memory.personal.memoryModels();
+        const size = (model: { model: string; connectionId: string }) => store.modelConfig(botId, model).contextWindow;
+        window = Math.min(size(chosen), chosen.fallback ? size(chosen.fallback) : Infinity);
+      } catch { if (!this.memory.personal.organizing('matters')) break; }
+      const budget = Math.floor(window / 2) - tokens(MATTER_INSTRUCTION);
       if (budget <= 256) break;
       const turns: Material[] = [], failures = new Map<string, number>();
       const consumed: Row[] = [];
@@ -371,13 +395,33 @@ export class MatterBuilder {
           WHERE t.session_key=? AND t.turn_id=? AND ${visibleTurn}`, row.session_key, row.turn_id);
         return session && projectKeyOf(session.cwd) === key;
       });
-      if (!stillVisible()) break;
+      const saved = (page: SavedMatter) => store.get(`SELECT d.version,d.title,d.summary FROM memory_documents d WHERE d.id=? AND d.status='active' AND ${documentVisibleSql('d')}`, page.id);
+      // Of most pages only the title and the conclusion are in the material.
+      const standing = () => live() && stillVisible() && pages.every(page => {
+        const latest = saved(page);
+        return shown.has(page.slug) ? latest?.version === page.version : latest?.title === page.title && String(latest.summary ?? '') === page.conclusion;
+      });
+      if (!standing()) break;
+      const inspect = (change: unknown) => {
+        const candidate = (change as { slug?: unknown })?.slug;
+        const old = typeof candidate === 'string' ? bySlug.get(slugify(candidate)) : undefined;
+        const version = old && old.version > old.autoVersion ? store.get(
+          'SELECT content FROM memory_document_versions WHERE document_id=? AND version=?', old.id, old.autoVersion) : undefined;
+        return { old, checked: () => validateMatter(change, batch, old, version ? String(version.content) : undefined, !old || shown.has(old.slug)) };
+      };
       let changes: unknown[];
       batches++;
       try {
-        const answer = await this.complete(store, { botId, purpose: MATTER_PURPOSE, ...models, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: Math.ceil(budget / 2), timeoutMs: ANSWER_TIMEOUT_MS });
+        const answer = await this.answer({ botId, purpose: MATTER_PURPOSE, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: 'model', timeoutMs: BACKGROUND_TIMEOUT_MS }, standing, pages => {
+          const errors = pages.flatMap((page, i) => {
+            try { inspect(page).checked(); return []; }
+            catch (error) { return [`pages[${i}] ${error instanceof Error ? error.message : '无效'}`]; }
+          });
+          if (errors.length) throw new Error(errors.join('；'));
+        });
         changes = answeredPages(answer);
-      } catch {
+      } catch (error) {
+        if (error instanceof RequestDropped) break;
         store.transaction(() => {
           if (!live()) return;
           if (split) { save('单轮重试失败，已跳过该轮', false); return; }
@@ -390,19 +434,21 @@ export class MatterBuilder {
         if (!split) break;
         continue;
       }
-      if (!live() || !stillVisible()) break;
+      if (!standing()) break;
+      // The answer may have taken minutes. If a page it changes was edited meanwhile, the batch is read again.
+      if (changes.some(change => {
+        const { old } = inspect(change);
+        return old && saved(old)?.version !== old.version;
+      })) continue;
       let downgraded = 0, shortAgreements = 0, discarded = 0;
       store.transaction(() => {
         if (!live() || !stillVisible()) return;
         const errors: string[] = [];
         for (const [index, change] of changes.entries()) {
-          const candidate = (change as { slug?: unknown })?.slug;
-          const old = typeof candidate === 'string' ? bySlug.get(slugify(candidate)) : undefined;
+          const { old, checked: validate } = inspect(change);
           store.run('SAVEPOINT change_page');
           try {
-            const version = old && old.version > old.autoVersion ? store.get(
-              'SELECT content FROM memory_document_versions WHERE document_id=? AND version=?', old.id, old.autoVersion) : undefined;
-            const checked = validateMatter(change, batch, old, version ? String(version.content) : undefined, !old || shown.has(old.slug));
+            const checked = validate();
             discarded += checked.discarded;
             if (!checked.changed) continue;
             const target = book ?? createMatterBook(this.memory.kb, key, key, MATTER_PURPOSE).id;

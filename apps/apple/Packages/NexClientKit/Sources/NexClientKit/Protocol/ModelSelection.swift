@@ -40,6 +40,13 @@ public struct MemorySummary: Sendable, Hashable, Codable {
     public var fallbackConnectionId: String?
     /// The backup may use another provider.
     public var fallbackModel: String
+    /// The external bot that does the background work (nil: the memory model does it), and the bots that could.
+    public var organizerBotId: String?
+    public var organizers: [Organizer] = []
+    public struct Organizer: Sendable, Hashable, Codable, Identifiable {
+        public let id: String
+        public let name: String
+    }
     public var version: Int
     public var totalTokens: Int
     /// Some usage could not be measured: show the total as "≥ n".
@@ -55,6 +62,8 @@ public struct MemorySummary: Sendable, Hashable, Codable {
         modelConnectionId = c.lenient(.init("modelConnectionId"))?.stringValue
         fallbackConnectionId = c.lenient(.init("fallbackConnectionId"))?.stringValue
         fallbackModel = c.lenient(.init("fallbackModel"))?.stringValue ?? ""
+        organizerBotId = c.lenient(.init("organizerBotId"))?.stringValue
+        organizers = (try? c.decodeIfPresent([Organizer].self, forKey: .init("organizers"))) ?? []
         version = c.lenient(.init("version"))?.intValue ?? 0
         totalTokens = c.lenient(.init("totalTokens"))?.intValue ?? 0
         incomplete = c.lenient(.init("incomplete"))?.boolValue ?? false
@@ -63,6 +72,7 @@ public struct MemorySummary: Sendable, Hashable, Codable {
         var c = encoder.container(keyedBy: AnyKey.self)
         try c.encodeIfPresent(modelConnectionId, forKey: .init("modelConnectionId"))
         try c.encodeIfPresent(fallbackConnectionId, forKey: .init("fallbackConnectionId"))
+        try c.encodeIfPresent(organizerBotId, forKey: .init("organizerBotId")); try c.encode(organizers, forKey: .init("organizers"))
         try c.encode(enabled, forKey: .init("enabled")); try c.encode(model, forKey: .init("model")); try c.encode(fallbackModel, forKey: .init("fallbackModel"))
         try c.encode(version, forKey: .init("version"))
         try c.encode(totalTokens, forKey: .init("totalTokens")); try c.encode(incomplete, forKey: .init("incomplete"))
@@ -84,7 +94,7 @@ struct ModelVisibilityBody: Encodable {
         try c.encode(version, forKey: .init("version"))
     }
 }
-struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let version: Int }
+struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let organizerBotId: String?; let version: Int }
 
 extension CoreClient {
     /// `POST /api/bots/model`. An empty model follows the selected provider's default for new tasks.
@@ -102,8 +112,8 @@ extension CoreClient {
     /// `POST /api/memory/summary` (owner only).
     public func memorySummary() async throws -> MemorySummary { try await post("/api/memory/summary", body: EmptyBody()) }
     /// `POST /api/memory/settings` (owner only). `model == nil` keeps the stored memory model; `""` follows the default model.
-    /// `fallbackModel == nil` keeps the stored backup model; `""` removes it.
-    public func saveMemorySettings(enabled: Bool, model: String?, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, version: Int) async throws -> MemorySummary {
-        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, version: version))
+    /// `fallbackModel == nil` keeps the stored backup model; `""` removes it. The same goes for `organizerBotId`.
+    public func saveMemorySettings(enabled: Bool, model: String?, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, version: Int) async throws -> MemorySummary {
+        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId, version: version))
     }
 }

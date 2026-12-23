@@ -39,7 +39,7 @@ export function acceptance(store: CoreStore, worker: string): CliTeamPhase {
   if (gate) return gate.phase as CliTeamPhase;
   if (task?.worker_status === "failed") return "failed";
   if (task?.worker_status === "stopped") return "cancelled";
-  // Ungated tasks, including rows predating migration 130, settle in a single step.
+  // Ungated tasks, including rows predating migration 131, settle in a single step.
   switch (task?.status) {
     case "succeeded": return "accepted";
     case "failed":

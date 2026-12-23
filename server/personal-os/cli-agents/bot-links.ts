@@ -2002,7 +2002,7 @@ export class BotLinks {
       this.hooks.groupResult(row);
       return;
     }
-    // Pre-v131 groups had no dispatch metadata. Never fall back to private chat for them.
+    // Pre-v132 groups had no dispatch metadata. Never fall back to private chat for them.
     if (row.conversation_id && this.store.get(`SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id
         WHERE t.conversation_id=? AND o.execution=1`, row.conversation_id)) {
       this.store.audit("group.dispatch.drop", "dispatch", dispatchId, { reason: "legacy_group" });

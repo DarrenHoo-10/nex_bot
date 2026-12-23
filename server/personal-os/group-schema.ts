@@ -114,7 +114,7 @@ CREATE TABLE external_bot_delegations (
 CREATE INDEX external_delegations_open ON external_bot_delegations(bot_id,message_seq) WHERE closed_at IS NULL;
 `;
 
-// v131. The session and dispatch labels deliberately survive group deletion. A late
+// v132. The session and dispatch labels deliberately survive group deletion. A late
 // device event must never turn a former group session into a private or external one.
 export const groupDispatchSchema = `
 CREATE TABLE group_conversations (

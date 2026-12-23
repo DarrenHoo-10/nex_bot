@@ -25,7 +25,7 @@ export class ClientSync {
   revision = 0;
   private retention?: { epoch: number; since: number; tasks: string[] };
   private removed: { epoch: number; ids: string[]; at: number }[] = [];
-  constructor(readonly store: CoreStore) { store.db.exec(removedSchema); }
+  constructor(readonly store: CoreStore, readonly publicCoreId?: string) { store.db.exec(removedSchema); }
   pruneCalls(at = Date.now()) {
     const batch = pruneCoreCalls(this.store, at);
     if (!batch) return false;
@@ -48,9 +48,12 @@ export class ClientSync {
   snapshot() {
     const privacyEpoch = Number(this.store.get("SELECT privacy_epoch FROM sync_state WHERE id=1")!.privacy_epoch);
     const batch = this.retention, removed = this.recentRemovals(privacyEpoch);
+    const workspaceCoreId = String(this.store.get("SELECT core_id FROM workspaces WHERE id=?", this.store.workspace)!.core_id);
+    const coreId = this.publicCoreId ?? workspaceCoreId;
     return {
       cursor: Number(this.store.get("SELECT COALESCE(MAX(seq),0) seq FROM sync_events")!.seq), privacyEpoch,
-      coreId: String(this.store.get("SELECT core_id FROM workspaces WHERE id=?", this.store.workspace)!.core_id),
+      coreId,
+      ...(workspaceCoreId !== coreId ? { workspaceCoreId } : {}),
       bootId: this.bootId, revision: this.revision, at: Date.now(),
       ...(batch?.epoch === privacyEpoch ? { callRetention: { since: batch.since, tasks: batch.tasks } } : {}),
       ...(removed.length ? { removed } : {}),

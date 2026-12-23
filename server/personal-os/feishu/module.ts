@@ -1,5 +1,5 @@
 import { publicFailureText } from "../../../shared/public-errors.ts";
-import { appOnlyApproval, channelOrigin } from "../channel-tasks.ts";
+import { appOnlyApproval, channelOrigin, rememberNativeChannelContext } from "../channel-tasks.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -1747,6 +1747,31 @@ export class FeishuModule {
         this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)", appId, chatId, ref, conversationId, rootId, directJob?.id ?? null);
       }
       this.store.run("UPDATE personal_feishu_messages SET state='routed',task_id=?,conversation_id=?,root_id=?,parent_id=?,thread_id=?,inline=?,trigger_reason=?,error=NULL WHERE app_id=? AND chat_id=? AND message_id=?", taskId, conversationId, rootId, parentId ?? null, threadId ?? null, inline ? 1 : 0, triggerReason, appId, chatId, messageId);
+      const historySender = this.store.get("SELECT sender_name FROM feishu_chat_history WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, messageId)?.sender_name;
+      const cachedSender = !historySender && actor
+        ? this.store.get("SELECT name FROM feishu_users WHERE app_id=? AND open_id=?", appId, actor)?.name
+        : undefined;
+      const senderName = typeof historySender === "string" && historySender.trim()
+        ? historySender.trim()
+        : typeof cachedSender === "string" && cachedSender.trim()
+          ? cachedSender.trim()
+          : undefined;
+      const createdAt = Number(row.created_at);
+      rememberNativeChannelContext(
+        this.store,
+        { taskId, attachmentIds: uploadedIds },
+        {
+          channel: "feishu",
+          chatType: row.chat_type === "group" ? "group" : "p2p",
+          chatId,
+          ...(chatName ? { chatName } : {}),
+          ...(senderName ? { senderName } : {}),
+          ...(actor ? { senderId: actor } : {}),
+          messageId,
+          ...(threadId ? { threadId } : {}),
+          ...(Number.isFinite(createdAt) && createdAt > 0 ? { timestampMs: createdAt } : {}),
+        },
+      );
     });
     if (discardedAttachmentKeys > 0) void this.files.drainPendingDeletions();
     this.changed();
