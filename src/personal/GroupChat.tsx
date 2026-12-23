@@ -1,6 +1,6 @@
 // One group's conversation. It uses the private chat's transcript and composer styles; only the member strip,
 // the names above replies and the inline @ menu are its own.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
 import { ArrowDown, ArrowUp, AtSign, Check, ChevronLeft, Copy, CornerUpLeft, FileText, MoreHorizontal, Plus, Square, X } from "lucide-react";
 import type { GroupDelivery, GroupFile, GroupHistory, GroupMessage } from "../../shared/personal-groups";
 import { useTranscriptScroll } from "../lib/bottom-follow";
@@ -9,6 +9,7 @@ import { RichText } from "./AgentDesktop";
 import { str, type RecordRow } from "./api";
 import { useComposerAutosize } from "./cli-agents/composer-autosize";
 import { AgentAvatar } from "./components/AgentAvatar";
+import { ImageLightbox } from "./components/ImageLightbox";
 import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { DictationButton } from "./dictation/DictationButton";
 import { groupApi, GroupAvatar, refreshGroups, useGroupData, type Input } from "./GroupContacts";
@@ -44,6 +45,57 @@ function dataOf(file: File): Promise<string> {
     reader.onerror = () => reject(new Error("读取文件失败"));
     reader.readAsDataURL(file);
   });
+}
+
+const isImage = (name: string) => /\.(?:png|jpe?g|gif|webp|avif)$/i.test(name);
+const saveFile = (url: string, name: string) => {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+};
+async function fetchGroupFile(groupId: string, id: string): Promise<string> {
+  const result = await groupApi<{ data: string; mime: string }>("file", { groupId, attachmentId: id });
+  return URL.createObjectURL(new Blob([Uint8Array.from(atob(result.data), (ch) => ch.charCodeAt(0))], { type: result.mime }));
+}
+
+/** A picture is shown in the conversation; any other file, or a picture that cannot be read, is a card to save. */
+function GroupAttachment({ groupId, file, disabled, onError }: { groupId: string; file: GroupFile; disabled: boolean; onError(message: string): void }) {
+  const picture = isImage(file.name) && !disabled;
+  const holder = useRef<HTMLButtonElement>(null);
+  const [url, setUrl] = useState(""), [failed, setFailed] = useState(false), [zoomed, setZoomed] = useState(false);
+  useEffect(() => {
+    const element = holder.current;
+    if (!picture || !element) return;
+    let closed = false, made = "";
+    const observer = new IntersectionObserver((changes) => {
+      if (!changes.some((change) => change.isIntersecting)) return;
+      observer.disconnect();
+      void fetchGroupFile(groupId, file.id).then((next) => { made = next; if (closed) URL.revokeObjectURL(next); else setUrl(next); }).catch(() => { if (!closed) setFailed(true); });
+    }, { rootMargin: "400px" });
+    observer.observe(element);
+    return () => { closed = true; observer.disconnect(); if (made) URL.revokeObjectURL(made); };
+  }, [groupId, file.id, picture]);
+  const save = async () => {
+    try {
+      const target = url || await fetchGroupFile(groupId, file.id);
+      saveFile(target, file.name);
+      if (!url) setTimeout(() => URL.revokeObjectURL(target), 30_000);
+    } catch (failure) { onError(userErrorText(failure, "下载失败")); }
+  };
+  if (picture && !failed) return <>
+    <button type="button" ref={holder} className="group-picture" aria-label={`查看图片 ${file.name}`} disabled={!url} onClick={() => setZoomed(true)}>{url ? <img src={url} alt={file.name} onError={() => setFailed(true)}/> : null}</button>
+    {zoomed && url ? <ImageLightbox src={url} alt={file.name} onClose={() => setZoomed(false)}/> : null}
+  </>;
+  return <button type="button" className="message-file-card" title={file.name} disabled={disabled} onClick={() => void save()}><FileText size={15}/><span className="message-file-name">{file.name}</span></button>;
+}
+
+/** How long a member has been at it. Short waits need no number. */
+function Waiting({ since }: { since: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 15_000); return () => window.clearInterval(timer); }, []);
+  const minutes = Math.floor((now - since) / 60_000);
+  return since && minutes >= 1 ? <> · 已等 {minutes >= 60 ? `${Math.floor(minutes / 60)} 小时` : `${minutes} 分钟`}</> : null;
 }
 
 const clock = (at: number) => at ? new Date(at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "";
@@ -89,7 +141,9 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
   const scroll = useTranscriptScroll({ scrollRef, contentRef, observeKey: id });
   const controlOp = useRef<{ digest: string; key: string } | null>(null);
   const sending = useRef(Promise.resolve());
-  const [away, setAway] = useState(false);
+  // The newest message when the reader scrolled up; anything later from a member is announced on the pill.
+  const [awayFrom, setAwayFrom] = useState<number>();
+  const mention = useRef<(bot: RecordRow) => void>(() => {});
 
   const newest = useCallback(() => {
     setBefore(undefined);
@@ -272,19 +326,6 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
       setError(userErrorText(failure, "找不到引用的消息"));
     }
   };
-  const download = async (file: GroupFile) => {
-    try {
-      const result = await groupApi<{ data: string; mime: string }>("file", { groupId: id, attachmentId: file.id });
-      const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(result.data), (ch) => ch.charCodeAt(0))], { type: result.mime }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = file.name;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    } catch (failure) {
-      setError(userErrorText(failure, "下载失败"));
-    }
-  };
   const copy = async (m: GroupMessage) => {
     try {
       await navigator.clipboard.writeText(m.content);
@@ -315,14 +356,14 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
         return nextSet;
       })}>
         <article className={`message ${mine ? "user" : "assistant"} ${joined ? "joined" : ""} ${ends ? "group-end" : ""}`} data-message-id={m.id}>
-          {mine ? null : ends ? <AgentAvatar bot={bot} allBots={bots} size={26}/> : <span className="message-gutter" aria-hidden="true"/>}
+          {mine ? null : ends ? <button type="button" className="message-avatar-button" aria-label={`@${m.author}`} title={`@${m.author}`} disabled={!bot || group.archived} onClick={() => { if (bot) mention.current(bot); }}><AgentAvatar bot={bot} allBots={bots} size={26}/></button> : <span className="message-gutter" aria-hidden="true"/>}
           <div className="message-body" {...(sent && messageActionTarget(m.id, actions, toggleActions))}>
             {!mine && !joined ? <div className="group-sender"><strong>{m.author}</strong>{m.senderId === group.leadId ? <span className="group-lead">负责</span> : null}</div> : null}
             {showQuote ? <button type="button" className="group-quote" onClick={() => void jump(m.quoteId!)}><CornerUpLeft size={11} aria-hidden="true"/><span>{quoted ? `${quoted.senderId ? quoted.author : "我"}：${quoted.content.replace(/\s+/g, " ").slice(0, 80)}` : "查看引用"}</span></button> : null}
             <div className="bubble">
               {unwritten.length ? <div className="group-mentions">{unwritten.map((member) => <span key={member}>@{nameOf(member)}</span>)}</div> : null}
               {m.content ? <RichText value={m.content}/> : null}
-              {m.files.length ? <div className="message-files">{m.files.map((file) => <button type="button" className="message-file-card" key={file.id} title={file.name} disabled={!sent} onClick={() => void download(file)}><FileText size={15}/><span className="message-file-name">{file.name}</span></button>)}</div> : null}
+              {m.files.length ? <div className="message-files">{m.files.map((file) => <GroupAttachment key={file.id} groupId={id} file={file} disabled={!sent} onError={setError}/>)}</div> : null}
             </div>
             {pending?.error ? <div className="group-line is-error" role="alert"><span>{pending.error}</span><button type="button" onClick={() => retry(pending)}>重试</button><button type="button" onClick={() => setOutgoing((list) => list.filter((o) => o !== pending))}>删除</button></div> : null}
             {failures.map((d) => <div className="group-line is-error" key={d.id}><span>{nameOf(d.botId)}{d.detail ? `：${d.detail}` : " 没有回复"}</span>{group.archived ? null : <button type="button" disabled={busy} onClick={() => void control("retry", { messageId: m.id, deliveryId: d.id })}>重试</button>}</div>)}
@@ -345,7 +386,7 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
     return <article className="message assistant group-end group-working" key={d.id}>
       <AgentAvatar bot={bot} allBots={bots} size={26} animate={WORKING.includes(d.status)}/>
       <div className="group-working-row" role="status">
-        <strong>{nameOf(d.botId)}</strong><span>{label}</span>
+        <strong>{nameOf(d.botId)}</strong><span>{label}{WORKING.includes(d.status) ? <Waiting since={messages.find((m) => m.id === d.messageId)?.createdAt ?? 0}/> : null}</span>
         {WORKING.includes(d.status) ? <span className="processing-dots" aria-hidden="true"><span/><span/><span/></span> : null}
         {d.status === "paused" ? <button type="button" disabled={busy} onClick={() => void control("resume", { messageId: d.messageId, deliveryId: d.id })}>继续</button> : null}
         {d.stage === "summary" && d.status === "waiting" ? <button type="button" disabled={busy} onClick={() => void control("summarize", { messageId: d.messageId })}>汇总已有回复</button> : null}
@@ -354,6 +395,7 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
     </article>;
   };
   const atLatest = before === undefined;
+  const unseen = awayFrom === undefined ? 0 : messages.filter((m) => m.senderId && m.seq > awayFrom && m.seq !== Number.MAX_SAFE_INTEGER).length;
   return <>
     <header>
       <div className="header-side"><button type="button" className="icon-button mobile-menu" aria-label="返回助手列表" onClick={menu}><ChevronLeft size={22} aria-hidden="true"/></button></div>
@@ -372,31 +414,40 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
     <div className="transcript" ref={scrollRef} onScroll={(event) => {
       scroll.onScroll();
       const el = event.currentTarget;
-      setAway(el.scrollHeight - el.scrollTop - el.clientHeight > 160);
+      const away = el.scrollHeight - el.scrollTop - el.clientHeight > 160;
+      setAwayFrom((current) => away ? current ?? last ?? 0 : undefined);
     }}>
       <div className="transcript-inner" ref={contentRef}>
         {olderHasMore ?? data.hasMore ? <button type="button" className="older" disabled={loadingOlder} onClick={() => void loadOlder()}>{loadingOlder ? "正在加载…" : "更早的消息"}</button> : null}
+        {!messages.length && !open.length ? <div className="group-start">
+          <div>{members.map((bot) => <button type="button" key={str(bot.id)} disabled={group.archived} onClick={() => mention.current(bot)}>
+            <AgentAvatar bot={bot} allBots={bots} size={52}/><strong>{bot.name}</strong>{bot.id === group.leadId ? <span className="group-lead">负责</span> : null}
+          </button>)}</div>
+          {members.length ? null : <button type="button" className="group-add" onClick={() => edit(group)}>添加成员</button>}
+        </div> : null}
         {messages.map(row)}
         {atLatest ? open.map(working) : null}
       </div>
     </div>
     <div className="composer-dock">
-      {away || !atLatest ? <button type="button" className="scroll-pill" onClick={() => { newest(); scroll.pinToBottom(atLatest ? "smooth" : "auto"); }}><ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/><span>{atLatest ? "回到底部" : "返回最新消息"}</span></button> : null}
+      {awayFrom !== undefined || !atLatest ? <button type="button" className={`scroll-pill ${unseen ? "has-new" : ""}`} onClick={() => { newest(); scroll.pinToBottom(atLatest ? "smooth" : "auto"); }}><ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/><span>{!atLatest ? "返回最新消息" : unseen ? `${unseen} 条新消息` : "回到底部"}</span></button> : null}
       {selection ? <MessageSelectionBar groupId={id} ids={messages.filter((m) => selection.has(m.id)).map((m) => m.id)}
         close={() => setSelection(null)} updated={refreshGroups} deleted={(ids) => {
           setDeleted((previous) => [...previous, ...ids]);
           if (quote && ids.includes(quote.id)) setQuote(undefined);
         }}/>
         : group.archived ? <p className="group-archived">群已归档</p>
-        : <GroupComposer key={id} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId}
+        : <GroupComposer key={id} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId} mention={mention}
             quote={quote} clearQuote={() => setQuote(undefined)} onError={setError} onSend={send}
             onStop={open.length ? stopAll : undefined} stopping={busy}/>}
     </div>
   </>;
 }
 
-function GroupComposer({ groupId, name, members, bots, leadId, quote, clearQuote, onSend, onStop, stopping, onError }: {
+function GroupComposer({ groupId, name, members, bots, leadId, mention, quote, clearQuote, onSend, onStop, stopping, onError }: {
   groupId: string; name: string; members: RecordRow[]; bots: RecordRow[]; leadId: string | null;
+  /** Set here so an avatar in the conversation can put its name into the field. */
+  mention: RefObject<(bot: RecordRow) => void>;
   quote?: GroupMessage; clearQuote(): void; onError(message: string): void;
   onSend(text: string, mentions: string[], files: GroupFile[]): void; onStop?: () => void; stopping: boolean;
 }) {
@@ -444,6 +495,17 @@ function GroupComposer({ groupId, name, members, bots, leadId, quote, clearQuote
     setDismissed("");
     place(draft.slice(0, at) + lead + draft.slice(at), at + lead.length);
   };
+  mention.current = (bot) => {
+    const at = field.current?.selectionStart ?? draft.length;
+    const next = applyMention(`${draft.slice(0, at)}@${draft.slice(at)}`, at + 1, at, str(bot.name));
+    setPicked((ids) => [...ids, str(bot.id)]);
+    setDismissed(`${at}:${str(bot.name)} `);
+    place(next.text, next.caret);
+  };
+  // Who will answer, by the same rule Core uses: the names written, else the quoted Bot, else the lead.
+  const written = mentionedMembers(draft, roster, picked);
+  const answering = (written.length ? written : [members.some((bot) => bot.id === quote?.senderId) ? quote!.senderId! : leadId ?? ""])
+    .map((id) => members.find((bot) => bot.id === id)).filter((bot): bot is RecordRow => !!bot);
   const ready = (!!draft.trim() || files.length > 0) && !uploading && !dictating;
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
@@ -514,7 +576,10 @@ function GroupComposer({ groupId, name, members, bots, leadId, quote, clearQuote
           <button type="button" className="composer-add" aria-label="添加附件" disabled={files.length >= MAX_FILES} onClick={() => fileInput.current?.click()}><Plus size={20} aria-hidden="true"/></button>
           {members.length ? <button type="button" className="composer-add" aria-label="提及成员" onMouseDown={(event) => event.preventDefault()} onClick={startMention}><AtSign size={18} aria-hidden="true"/></button> : null}
         </div>
-        <span className="composer-toolbar-spacer" aria-hidden="true"/>
+        <span className="group-answering" aria-live="polite">{answering.length ? <>
+          {answering.slice(0, 3).map((bot) => <AgentAvatar key={str(bot.id)} bot={bot} allBots={bots} size={18}/>)}
+          <span>{answering.length > 2 ? `${answering.length} 位成员` : answering.map((bot) => str(bot.name)).join("、")}来回复</span>
+        </> : null}</span>
         <DictationButton field={field} change={setDraft} error={onError} activeChange={setDictating} send={submit} canSend={!uploading}/>
         {onStop && !draft.trim() && !files.length
           ? <button type="button" className="send stop" aria-label="停止回复" title="停止回复" disabled={stopping} onClick={onStop}><Square size={12} fill="currentColor" strokeWidth={0}/></button>

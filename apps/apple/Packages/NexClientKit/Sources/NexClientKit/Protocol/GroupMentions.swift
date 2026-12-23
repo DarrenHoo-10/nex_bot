@@ -50,6 +50,12 @@ public enum GroupMentions {
         return text[..<at] + "@\(name) "
     }
 
+    /// Adds a whole mention at the end of a draft.
+    public static func append(_ name: String, to text: String) -> String {
+        let separated = text.last.map { !$0.isASCII || $0.isWhitespace } ?? true
+        return text + (separated ? "" : " ") + "@\(name) "
+    }
+
     private static func latin(_ character: Character) -> Bool {
         character.isASCII && (character.isLetter || character.isNumber || character == "_")
     }

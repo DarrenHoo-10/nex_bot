@@ -3,6 +3,87 @@ import UniformTypeIdentifiers
 import NexClientKit
 
 private struct GroupDownload: Decodable, Sendable { let data: Data }
+
+/// A picture is shown in the conversation; one that cannot be read stays a file to save.
+private struct NativeGroupPicture: View {
+    #if os(macOS)
+    typealias Picture = NSImage
+    typealias Opened = ChatImagePreview
+    #else
+    typealias Picture = UIImage
+    typealias Opened = ImagePreview
+    #endif
+
+    private final class Loaded { let image: Picture, data: Data; init(_ image: Picture, _ data: Data) { self.image = image; self.data = data } }
+    /// Rows leave a lazy stack while scrolling; coming back should not download again.
+    @MainActor private static let cache: NSCache<NSString, Loaded> = {
+        let cache = NSCache<NSString, Loaded>()
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+    static func shows(_ name: String) -> Bool {
+        ["png", "jpg", "jpeg", "gif", "webp", "heic", "avif"].contains((name as NSString).pathExtension.lowercased())
+    }
+
+    let workspace: WorkspaceStore
+    let groupID: String
+    let file: NativeGroupFile
+    let open: (Opened) -> Void
+    let save: () -> Void
+    @State private var loaded: Loaded?
+    @State private var failed = false
+
+    var body: some View {
+        if failed {
+            Button(action: save) { Label(file.name, systemImage: "paperclip").lineLimit(1) }.buttonStyle(.plain)
+        } else {
+            Button { if let loaded { show(loaded) } } label: {
+                Group {
+                    if let loaded {
+                        let size = fitted(loaded.image.size)
+                        image(loaded.image).resizable().frame(width: size.width, height: size.height)
+                    } else { Theme.inset.frame(width: 220, height: 150) }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(loaded == nil).accessibilityLabel("查看图片 \(file.name)")
+            .task(id: file.id) {
+                if let hit = Self.cache.object(forKey: file.id as NSString) { loaded = hit; return }
+                do {
+                    let data = try await groupRequest(workspace, "file", ["groupId": .string(groupID), "attachmentId": .string(file.id)], as: GroupDownload.self).data
+                    guard let picture = Picture(data: data) else { failed = true; return }
+                    let next = Loaded(picture, data)
+                    Self.cache.setObject(next, forKey: file.id as NSString, cost: data.count)
+                    loaded = next
+                } catch { if !Task.isCancelled { failed = true } }
+            }
+        }
+    }
+
+    private func image(_ picture: Picture) -> Image {
+        #if os(macOS)
+        Image(nsImage: picture)
+        #else
+        Image(uiImage: picture)
+        #endif
+    }
+
+    private func fitted(_ size: CGSize) -> CGSize {
+        guard size.width > 0, size.height > 0 else { return CGSize(width: 220, height: 150) }
+        let scale = min(1, 240 / size.width, 280 / size.height)
+        return CGSize(width: max(44, size.width * scale), height: max(44, size.height * scale))
+    }
+
+    private func show(_ loaded: Loaded) {
+        let data = loaded.data, name = file.name
+        let animation = data.starts(with: [0x47, 0x49, 0x46]) ? data : nil
+        #if os(macOS)
+        open(ChatImagePreview(image: loaded.image, animationData: animation, copyData: { data }, save: { save() }))
+        #else
+        open(ImagePreview(image: loaded.image, animationData: animation, copyData: { data }, prepareSave: { try TempFiles.write(data, name: name) }))
+        #endif
+    }
+}
 private struct GroupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.data] }
     var data: Data
@@ -34,6 +115,7 @@ struct NativeGroupPanel: View {
     @State private var exporting = false
     @State private var document: GroupDocument?
     @State private var filename = ""
+    @State private var picture: NativeGroupPicture.Opened?
     @State private var busy = false
     @State private var mutation = NativeGroupMutation()
     @State private var errorText = ""
@@ -142,6 +224,11 @@ struct NativeGroupPanel: View {
                 try? await Task.sleep(for: .seconds(live ? 1.5 : 4))
             } while !Task.isCancelled
         }
+        #if os(macOS)
+        .overlay { if let picture { ChatImageViewer(preview: picture) { self.picture = nil } } }
+        #else
+        .fullScreenCover(item: $picture) { NativeImageViewer(preview: $0) }
+        #endif
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             do { upload(try result.get()) } catch { errorText = error.localizedDescription }
         }
@@ -180,6 +267,7 @@ struct NativeGroupPanel: View {
                         Button("更早的消息") { before = seq }.frame(maxWidth: .infinity)
                     }
                     if before != nil { Button("返回最新消息") { before = nil; following = true }.frame(maxWidth: .infinity) }
+                    if items.isEmpty && open.isEmpty && !page.hasMore { start(page.group) }
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, message in
                         let previous = index > 0 ? items[index - 1] : nil
                         let next = index + 1 < items.count ? items[index + 1] : nil
@@ -187,7 +275,9 @@ struct NativeGroupPanel: View {
                             .padding(.top, joins(previous, message) ? 4 : 14)
                             .id(message.id)
                     }
-                    ForEach(open) { working($0).padding(.top, 14) }
+                    ForEach(open) { delivery in
+                        working(delivery, since: items.first { $0.id == delivery.messageId }?.date).padding(.top, 14)
+                    }
                     Color.clear.frame(height: 1).id("group-bottom")
                         .onAppear { following = true }
                         .onDisappear { following = false }
@@ -234,7 +324,11 @@ struct NativeGroupPanel: View {
                 if !unwritten.isEmpty { Text(unwritten.map { "@" + name($0) }.joined(separator: " ")).font(Theme.font(14, weight: .medium)) }
                 if !m.content.isEmpty { MarkdownText(source: m.content, fontSize: 15, hug: true) }
                 ForEach(m.files) { file in
-                    Button { download(file) } label: { Label(file.name, systemImage: "paperclip").lineLimit(1) }.buttonStyle(.plain)
+                    if pending == nil, NativeGroupPicture.shows(file.name) {
+                        NativeGroupPicture(workspace: workspace, groupID: groupID, file: file, open: { picture = $0 }, save: { download(file) })
+                    } else {
+                        Button { download(file) } label: { Label(file.name, systemImage: "paperclip").lineLimit(1) }.buttonStyle(.plain).disabled(pending != nil)
+                    }
                 }
             }
             .foregroundStyle(mine ? Theme.onUserBubble : Theme.foreground)
@@ -265,7 +359,10 @@ struct NativeGroupPanel: View {
         }
         return HStack(alignment: .top, spacing: 8) {
             if mine { Spacer(minLength: 44) } else {
-                if joined { Color.clear.frame(width: 28, height: 1) } else { avatar(bot(m.senderId)) }
+                if joined { Color.clear.frame(width: 28, height: 1) }
+                else if let sender = bot(m.senderId), !page.group.archived {
+                    Button { mention(sender) } label: { avatar(sender) }.plainActionFeedback().accessibilityLabel("@\(sender.name)")
+                } else { avatar(bot(m.senderId)) }
             }
             if pending == nil {
                 bubble.chatActionTrigger(m.id, active: $actionMessageID).chatSelectable(m.id, selection: $messageSelection)
@@ -284,20 +381,29 @@ struct NativeGroupPanel: View {
         else { Color.clear.frame(width: 28, height: 28) }
     }
 
-    private func working(_ delivery: NativeGroupDelivery) -> some View {
+    private func working(_ delivery: NativeGroupDelivery, since: Date?) -> some View {
         let bot = bot(delivery.botId)
         let label = ["paused": "已暂停", "needs_reconciliation": "结果待核对", "awaiting_approval": "等你批准", "waiting": "等待汇总"][delivery.status]
             ?? (bot?.isExternalBot == true ? "等待回复" : delivery.status == "queued" ? "排队中" : "正在回复")
         return HStack(spacing: 8) {
             avatar(bot)
             Text(name(delivery.botId)).font(Theme.font(13, weight: .medium))
-            Text(label).font(Theme.font(13)).foregroundStyle(Theme.muted)
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                Text(label + (delivery.working ? Self.waited(since, at: context.date) : "")).foregroundStyle(Theme.muted)
+            }
             if delivery.working { ProgressView().controlSize(.mini) }
             if delivery.status == "paused" { Button("继续") { action("resume", delivery.messageId, delivery) } }
             if delivery.stage == "summary" && delivery.status == "waiting" { Button("汇总已有回复") { action("summarize", delivery.messageId) } }
             Button("停止") { action("stop", delivery.messageId, delivery) }.accessibilityLabel("停止 \(name(delivery.botId))")
         }
         .font(Theme.font(13)).buttonStyle(.plain).disabled(busy)
+    }
+
+    /// Short waits need no number.
+    private static func waited(_ since: Date?, at now: Date) -> String {
+        guard let since else { return "" }
+        let minutes = Int(now.timeIntervalSince(since) / 60)
+        return minutes < 1 ? "" : " · 已等 " + (minutes >= 60 ? "\(minutes / 60) 小时" : "\(minutes) 分钟")
     }
 
     private func composer(_ page: NativeGroupHistory) -> some View {
@@ -344,7 +450,8 @@ struct NativeGroupPanel: View {
                             Button { startMention() } label: { Image(systemName: "at").font(.system(size: 15, weight: .medium)).chatHitTarget() }
                                 .buttonStyle(.plain).accessibilityLabel("提及成员")
                         }
-                        Spacer()
+                        let responders = answering(roster, lead: page.group.leadId)
+                        if responders.isEmpty { Spacer() } else { answerHint(responders).padding(.trailing, 6) }
                         DictationButton(controller: dictation, client: workspace.client, draft: $draft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
                         ComposerSendButton(mode: empty && !open.isEmpty ? .stop : empty || dictating || busy ? .disabled : .ready) {
                             if empty { stopAll(open) } else { send() }
@@ -385,6 +492,54 @@ struct NativeGroupPanel: View {
         let separated = draft.last.map { !$0.isASCII || $0.isWhitespace } ?? true
         draft += separated ? "@" : " @"
         composerFocused = true
+    }
+
+    private func mention(_ bot: Bot) {
+        draft = GroupMentions.append(bot.name, to: draft)
+        picked.append(bot.id)
+        composerFocused = true
+    }
+
+    /// Who will answer, by the same rule Core uses: the names written, else the quoted Bot, else the lead.
+    private func answering(_ roster: [Bot], lead: String?) -> [Bot] {
+        var ids = GroupMentions.mentioned(in: draft, members: roster.map { .init(id: $0.id, name: $0.name) }, picked: picked)
+        if ids.isEmpty {
+            let quoted = reply?.senderId
+            ids = [roster.contains { $0.id == quoted } ? quoted : lead].compactMap { $0 }
+        }
+        return ids.compactMap { id in roster.first { $0.id == id } }
+    }
+
+    private func answerHint(_ bots: [Bot]) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: -5) {
+                ForEach(bots.prefix(3)) { AgentAvatar(appearance: .of($0, firstID: workspace.firstCreatedBotID), size: 18) }
+            }
+            Text((bots.count > 2 ? "\(bots.count) 位成员" : bots.map(\.name).joined(separator: "、")) + "来回复")
+                .font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing).accessibilityElement(children: .combine)
+    }
+
+    private func start(_ group: NativeGroup) -> some View {
+        let roster = members(group)
+        return VStack(spacing: 18) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 12)], spacing: 18) {
+                ForEach(roster) { bot in
+                    Button { mention(bot) } label: {
+                        VStack(spacing: 6) {
+                            AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: 52)
+                            Text(bot.name).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                            if bot.id == group.leadId { leadBadge }
+                        }.frame(maxWidth: .infinity, alignment: .top).contentShape(Rectangle())
+                    }
+                    .plainActionFeedback().disabled(group.archived).accessibilityLabel("@\(bot.name)")
+                }
+            }
+            .frame(maxWidth: CGFloat(max(1, min(roster.count, 4))) * 108)
+            if roster.isEmpty { Button("添加成员") { editing = group }.buttonStyle(.plain).font(Theme.font(14, weight: .medium)).foregroundStyle(Theme.brand) }
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 56)
     }
 
     private func jump(to id: String) {

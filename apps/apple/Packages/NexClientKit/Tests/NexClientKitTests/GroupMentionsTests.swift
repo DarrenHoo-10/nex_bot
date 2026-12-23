@@ -29,5 +29,7 @@ final class GroupMentionsTests: XCTestCase {
         XCTAssertNil(GroupMentions.query(in: "@研究伙伴 看看", members: members))
         XCTAssertNil(GroupMentions.query(in: "a@m", members: members))
         XCTAssertEqual(GroupMentions.complete("请@研", with: "研究伙伴"), "请@研究伙伴 ")
+        XCTAssertEqual(GroupMentions.append("Grok", to: "请"), "请@Grok ")
+        XCTAssertEqual(GroupMentions.append("Grok", to: "ask"), "ask @Grok ")
     }
 }

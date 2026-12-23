@@ -12,8 +12,8 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { BotTeamSettings } from "./cli-agents/BotTeamSettings";
 import { DictationButton } from "./dictation/DictationButton";
 import "./groups.css";
-import { answerCollaboration, CollaborationContext, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
-import { BotCollaborationCard } from "./components/BotCollaborationCard";
+import { answerCollaboration, collaborationState, CollaborationContext, currentStep, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
+import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
 import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent as ReactFocusEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
@@ -2896,7 +2896,14 @@ export function AgentDesktop() {
   }, []);
 
   const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
-  const collaborations = useBotCollaborations(botId, showingChat && !isExternalBot, messages.at(-1)?.id);
+  const collaborations = useBotCollaborations(agentSection, botId, state?.sync.revision);
+  const openHere = useMemo(() => openCollaborations(collaborations.list, botId), [collaborations.list, botId]);
+  // One line per Bot in the contact list, so whoever waits for the user is found without opening each chat.
+  const contactWork = useMemo(() => {
+    const map = new Map<string, { text: string; wait: boolean }>();
+    for (const item of openCollaborations(collaborations.list)) if (!map.has(item.botId)) map.set(item.botId, { text: currentStep(item), wait: collaborationState(item).tone === "wait" });
+    return map;
+  }, [collaborations.list]);
   const [collabFocus, setCollabFocus] = useState<{ id: string; member: string }>();
   useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
   const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
@@ -2905,6 +2912,12 @@ export function AgentDesktop() {
     byId: collaborations.byId, placed: placedDispatches,
     open: (id, member) => setCollabFocus({ id, member }),
     answer: async (request, decision, answers) => { await answerCollaboration(request, decision, answers); reloadCollaborations(); },
+    stop: async (id) => { await stopCollaboration(id); reloadCollaborations(); },
+    reply: (item) => {
+      bumpDraftRevision(destination.current);
+      setQuote({ author: str(botsRef.current.find((entry) => entry.id === item.botId)?.name), text: item.question ?? item.title, isSelection: false });
+      composerRef.current?.focus();
+    },
     openSession: (key) => openCliSession(key as CliSessionKey),
   }), [collaborations.byId, placedDispatches, reloadCollaborations, openCliSession]);
 
@@ -3088,7 +3101,7 @@ export function AgentDesktop() {
 
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar work={contactWork} visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -3264,6 +3277,12 @@ export function AgentDesktop() {
             ++serial.current; loaded.current = undefined; localHistory.current.clear();
             setMessages(rows => rows.filter(row => !ids.includes(str(row.id))));
           }} updated={reload}/> : <div className="composer-area">
+          <CollaborationDock key={botId} items={openHere} revision={messages.length} onOpen={(item) => {
+            const card = document.getElementById(collaborationAnchor(item.id));
+            if (!card) { setCollabFocus({ id: item.id, member: item.members[0].name }); return; }
+            transcriptScroll.detach();
+            card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
+          }}/>
           {activeComputerTask ? <ComputerPreviewEntry deviceName={activeComputerTask.deviceName} subtitle={activeComputerTask.taskSummary} onOpen={() => setComputerPreview(activeComputerTask)}/> : null}
           {visibleApprovals.map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); const approvalBotName = state.bots.find((entry) => entry.id === a.bot_id)?.name ?? (a.bot_id === botId ? (bot?.name ?? "Agent") : "Agent"); const approvalJob = state.jobs?.find((item) => item.taskId === a.task_id); return <section className="approval" key={str(a.id)}><strong>{approvalBotName} 需要你的批准{approvalJob ? ` · 后台任务「${approvalJob.title}」` : ""}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small>{a.review_reason ? <small>转人工：{a.review_reason}</small> : null}<details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
             <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(async () => {

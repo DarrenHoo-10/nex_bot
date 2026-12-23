@@ -73,6 +73,10 @@ struct ConversationView: View {
                     onOpenVideo: { videoPreview = $0 },
                     onOpenTopic: { ui.openTopic(botID: botID, topicID: $0) }
                 )
+                if messageSelection == nil {
+                    CollaborationDock(workspace: workspace, conversation: conv) { AgentNotifier.shared.onOpenCliSession?($0) }
+                        .frame(maxWidth: Theme.readingWidth).padding(.horizontal, 10)
+                }
                 VStack(spacing: 10) {
                     if let task = activeComputerTask, let deviceID = task.computerDeviceId {
                         let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
@@ -751,6 +755,12 @@ private struct MessageList: View {
                     proxy.scrollTo(hit.scrollID, anchor: .center)
                 }
             }
+            .modifier(CollaborationJump(workspace: workspace, botID: botID) { id in
+                atBottom = false
+                expandHold = false
+                scrollCoalescer.cancel()
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+            })
             .onChange(of: showsScrollPill, initial: true) { _, next in
                 if scrollPillVisible != next { scrollPillVisible = next }
             }
@@ -1167,7 +1177,10 @@ private struct MessageRow: View {
         if message.isJobStart {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isCliDispatch {
-            BotDispatchRow(message: message, workspace: workspace) { AgentNotifier.shared.onOpenCliSession?($0) }
+            BotDispatchRow(message: message, workspace: workspace, reply: { item in
+                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "Agent", text: item.question ?? item.title)
+                ui.composerFocusTick += 1
+            }) { AgentNotifier.shared.onOpenCliSession?($0) }
         } else if message.isJobReport {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {

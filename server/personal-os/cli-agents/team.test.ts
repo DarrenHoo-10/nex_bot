@@ -1295,6 +1295,13 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     );
   });
 
+  it("survives stopping a worker whose computer was removed", async () => {
+    const { f } = await launchFixture();
+    const teams = f.app.cliTeams as unknown as { stopWorkerSession(actor: string, key: string): Promise<void> };
+    // The hub throws before returning a promise here, and cancelRun does not await this call.
+    await expect(teams.stopWorkerSession("user", "removed-device:codex:w-1")).resolves.toBeUndefined();
+  });
+
   it("supports nex start --cwd for cross-repo/worktree tasks without inheriting the lead repo git branch", async () => {
     const { dev, leadRef } = await launchFixture();
     const baseOnOp = dev.onOp;

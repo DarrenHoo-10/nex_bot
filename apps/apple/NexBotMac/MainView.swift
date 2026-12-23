@@ -416,6 +416,7 @@ struct MainView: View {
         // A tab click should not animate the transcript, rail and inspector as they swap.
         .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
+        .background { CollaborationFollower(workspace: workspace) }
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)

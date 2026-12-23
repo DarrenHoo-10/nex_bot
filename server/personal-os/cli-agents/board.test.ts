@@ -1212,6 +1212,12 @@ describe("Bot collaborations", () => {
     insertDispatch(store, { ...stamp, id: "old", botId, title: "无显式关联", sessionKey: leadKey, status: "accepted" });
     insertRun(store, { ...stamp, id: "overlap", leadKey, title: "旧协作", status: "finished" });
     insertWorker(store, { runId: "overlap", id: "stranger", name: "stranger" });
+    // Other Bots' open work is included for the contact list; their finished work never pushes out this Bot's.
+    const other = store.createBot("别的助手");
+    for (let i = 0; i < 25; i++) insertDispatch(store, { createdAt: NOW, updatedAt: NOW + 1, id: `other-${i}`, botId: other, title: "其他", sessionKey: leadKey, status: "accepted" });
+    insertDispatch(store, { ...stamp, id: "other-open", botId: other, title: "其他", sessionKey: "dev-1:claude:other", status: "running" });
+    expect(read().map(item => item.id)).toEqual(["other-open", "old"]);
+    store.run("DELETE FROM bot_cli_dispatches WHERE bot_id=?", other);
     insertDispatch(store, { ...stamp, id: "open", botId, title: "修复导航", sessionKey: leadKey, status: "running" });
     insertRun(store, { ...stamp, id: "run1", leadKey, title: "第一轮", status: "finished" });
     insertWorker(store, { runId: "run1", id: "z", name: "writer", role: "实现" });

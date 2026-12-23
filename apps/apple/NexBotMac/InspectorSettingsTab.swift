@@ -30,6 +30,10 @@ struct InspectorSettingsTab: View {
                 .fieldCard(padding: 12)
             }
 
+            group("分工") {
+                BotTeamSection(workspace: workspace, botID: botID).fieldCard(padding: 12)
+            }
+
             group("用量") {
                 HStack {
                     stat("累计调用", "\(usage?.calls ?? 0) 次")

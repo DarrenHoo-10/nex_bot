@@ -67,15 +67,16 @@ function totalChanges(samples: Map<string, Sample>): BotCollaboration["changes"]
   return total;
 }
 
+/** Every Bot's open work, for the contact list, and the finished work of the chat on screen. */
 function dispatchRows(store: CoreStore, botId?: string): Row[] {
   const read = (ended: boolean) => store.all(
     `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.result_text,d.result_reason,d.git_changes_json,
             d.created_at,d.updated_at
      FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
-     WHERE b.workspace_id=? AND b.owner_user_id=? ${botId ? "AND d.bot_id=?" : ""}
+     WHERE b.workspace_id=? AND b.owner_user_id=? ${ended && botId ? "AND d.bot_id=?" : ""}
        AND d.status IN ${ended ? "('accepted','cancelled')" : "('running','reviewing','needs_user')"}
      ORDER BY d.updated_at DESC,d.rowid DESC ${ended ? "LIMIT 20" : ""}`,
-    store.workspace, store.owner, ...(botId ? [botId] : []),
+    store.workspace, store.owner, ...(ended && botId ? [botId] : []),
   );
   return [...read(false), ...read(true)];
 }

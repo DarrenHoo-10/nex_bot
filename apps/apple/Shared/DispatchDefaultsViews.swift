@@ -610,3 +610,152 @@ struct BotDispatchDefaultsSection: View {
         }
     }
 }
+
+/// Who this Bot puts on work that takes several Agents: one row per role, saved as it changes.
+struct BotTeamSection: View {
+    let workspace: WorkspaceStore
+    let botID: String
+
+    @State private var defaults: CliDispatchDefaults = .empty
+    @State private var devices: [CliDevice] = []
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var naming = false
+    @State private var newRole = ""
+    @State private var error = ""
+
+    private var team: [CliTeamRole] {
+        let own = defaults.bots[botID]?.team ?? []
+        return own.isEmpty ? defaults.global.team : own
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if loaded {
+                ForEach(team) { member in
+                    BotTeamRow(workspace: workspace, member: member, devices: devices,
+                               change: { next in save(team.map { $0.role == member.role ? next : $0 }) },
+                               remove: { save(team.filter { $0.role != member.role }) })
+                }
+                if team.isEmpty {
+                    Button("设置分工") { save(CliTeamRole.usual) }
+                } else if team.count < CliTeamRole.limit {
+                    Button("加一个角色") { newRole = ""; naming = true }
+                }
+                if !error.isEmpty { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger) }
+            }
+        }
+        .buttonStyle(.plain).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentAccent)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .disabled(busy)
+        .alert("加一个角色", isPresented: $naming) {
+            TextField("如 测试", text: $newRole)
+            Button("取消", role: .cancel) {}
+            Button("添加", action: add)
+        }
+        .task(id: botID) {
+            async let loadedDefaults = try? workspace.client.cliDispatchDefaults()
+            async let loadedSnapshot = try? workspace.client.cliSnapshot()
+            let (d, s) = await (loadedDefaults, loadedSnapshot)
+            guard !Task.isCancelled else { return }
+            if let d { defaults = d; loaded = true }
+            if let s { devices = s.devices }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nexDispatchDefaultsChanged)) { note in
+            if let next = note.object as? CliDispatchDefaults { defaults = next; loaded = true }
+        }
+    }
+
+    private func add() {
+        let role = newRole.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !role.isEmpty else { return }
+        guard role.count <= 12 else { error = "角色名称最多 12 个字"; return }
+        guard !team.contains(where: { $0.role == role }) else { error = "已经有「\(role)」了"; return }
+        save(team + [CliTeamRole(role: role, engine: CliTeamRole.usual.first { $0.role == role }?.engine ?? .claude)])
+    }
+
+    private func save(_ next: [CliTeamRole]) {
+        let previous = defaults
+        defaults.bots[botID, default: .empty].team = next
+        error = ""
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let saved = try await workspace.client.saveBotTeam(botID: botID, team: next)
+                defaults = saved
+                broadcastDispatchDefaults(saved)
+            } catch {
+                defaults = previous
+                self.error = CoreError.wrap(error).message
+            }
+        }
+    }
+}
+
+private struct BotTeamRow: View {
+    let workspace: WorkspaceStore
+    let member: CliTeamRole
+    let devices: [CliDevice]
+    let change: (CliTeamRole) -> Void
+    let remove: () -> Void
+    @State private var catalog: [CliModelOption] = []
+
+    private var device: CliDevice? { pickCatalogDevice(in: devices, deviceID: nil, engine: member.engine) }
+    private var efforts: [String] { CliLaunches.efforts(engine: member.engine, models: catalog, model: member.model).filter { !$0.isEmpty } }
+    private func label(_ engine: CliEngine) -> String { engine == .agy ? "AGY" : dispatchEngineLabel(engine) }
+    private var detail: String {
+        let model = member.model.isEmpty ? "默认模型" : catalog.first { $0.id == member.model }.map { $0.label.isEmpty ? $0.id : $0.label } ?? member.model
+        return ([label(member.engine), model] + (member.effort.isEmpty ? [] : [CliLaunches.effortLabel(member.effort)])).joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 11) {
+            AgentEngineIcon(engine: member.engine, size: 26, showStatusDot: false)
+            Menu {
+                Picker("Agent", selection: Binding(get: { member.engine }, set: { engine in
+                    if engine != member.engine { change(CliTeamRole(role: member.role, engine: engine)) }
+                })) {
+                    ForEach(CliTeamRole.engines, id: \.self) { Text(label($0)).tag($0) }
+                }
+                Picker("模型", selection: Binding(get: { member.model }, set: { model in
+                    let allowed = CliLaunches.efforts(engine: member.engine, models: catalog, model: model)
+                    change(CliTeamRole(role: member.role, engine: member.engine, model: model, effort: allowed.contains(member.effort) ? member.effort : ""))
+                })) {
+                    Text("默认模型").tag("")
+                    ForEach(catalog.filter { !$0.id.isEmpty }, id: \.id) { Text($0.label.isEmpty ? $0.id : $0.label).tag($0.id) }
+                    if !member.model.isEmpty, !catalog.contains(where: { $0.id == member.model }) { Text(member.model).tag(member.model) }
+                }.pickerStyle(.menu)
+                if !efforts.isEmpty {
+                    Picker("思考强度", selection: Binding(get: { member.effort }, set: { effort in
+                        change(CliTeamRole(role: member.role, engine: member.engine, model: member.model, effort: effort))
+                    })) {
+                        Text("默认").tag("")
+                        ForEach(efforts, id: \.self) { Text(CliLaunches.effortLabel($0)).tag($0) }
+                    }.pickerStyle(.menu)
+                }
+                Divider()
+                Button("移除\(member.role)", role: .destructive, action: remove)
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(member.role).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                        Text(detail).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
+                }
+                .frame(minHeight: 40).contentShape(Rectangle())
+            }
+            .menuIndicator(.hidden).buttonStyle(.plain)
+            .accessibilityLabel("\(member.role)，\(detail)")
+        }
+        .task(id: "\(member.engine.rawValue)|\(device?.id ?? "")") {
+            catalog = CliLaunches.fallbackModels[member.engine] ?? []
+            guard let device, device.cliAgents?.features.contains("models") ?? false,
+                  let fetched = try? await workspace.client.cliModels(deviceId: device.id, engine: member.engine), !fetched.models.isEmpty,
+                  !Task.isCancelled else { return }
+            catalog = fetched.models
+        }
+    }
+}

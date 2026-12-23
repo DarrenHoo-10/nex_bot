@@ -44,7 +44,7 @@ export interface BotCollaboration {
   endedAt: number | null;
 }
 
-/** GET /api/bots/collaborations?botId= : every open one, then the most recently ended. */
+/** GET /api/bots/collaborations?botId= : every Bot's open ones, then the most recently ended of that Bot. */
 export interface BotCollaborationList {
   collaborations: BotCollaboration[];
 }
