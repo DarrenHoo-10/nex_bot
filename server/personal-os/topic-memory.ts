@@ -385,7 +385,7 @@ export class TopicMemory {
           return !(meta?.indexed_title === entry.title && meta?.indexed_summary === entry.line);
         });
         if (due) {
-          lines = lines.filter((entry) => all.get(entry.ref)?.status !== 'retired' && !hidden(all.get(entry.ref)) && !muted(all.get(entry.ref)));
+          lines = lines.filter((entry) => !['retired', 'deleted'].includes(String(all.get(entry.ref)?.status)) && !hidden(all.get(entry.ref)) && !muted(all.get(entry.ref)));
           lines = lines.map((entry) => {
             const row = all.get(entry.ref), meta = row && metas.get(String(row.id)), wanted = row?.status === 'active' ? lineOf(row) : undefined;
             if (!wanted || !meta || meta.indexed_title !== entry.title || meta.indexed_summary !== entry.line || (wanted.title === entry.title && wanted.line === entry.line)) return entry;

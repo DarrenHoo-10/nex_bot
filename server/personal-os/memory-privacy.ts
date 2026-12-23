@@ -4,6 +4,7 @@ import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts"
 import { Episodes } from "./episodes.ts";
 import { CoreMemory } from "./core-memory.ts";
 import { dropVectors } from "./retrieval-index.ts";
+import { memoryId } from "./memory-delete.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
 import { expandSupersedeChain, findDocMirrorMemoryIds, retractWorkspaceMemoriesTx } from "./unified-memory.ts";
 import { refreshBookLinksTx } from "./wiki-kb.ts";
@@ -20,7 +21,7 @@ export class MemoryPrivacy {
   constructor(readonly store: CoreStore) { this.episodes = new Episodes(store); }
   preview(botId: string, selector: Record<string, unknown>): ForgetPlan {
     if (!this.store.get("SELECT id FROM bots WHERE id=?", botId)) throw new Error("Agent 不存在");
-    const document = typeof selector.documentId === "string" ? text(selector.documentId, 100) : undefined;
+    const document = typeof selector.documentId === "string" ? memoryId(text(selector.documentId, 100)) : undefined;
     const query = document ? "" : text(selector.query, 200).normalize("NFKC").toLocaleLowerCase();
     const docs = document
       ? this.store.all("SELECT d.*,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.workspace_id=? AND d.owner_user_id=?", this.store.workspace, this.store.owner)

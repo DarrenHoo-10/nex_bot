@@ -33,6 +33,8 @@ import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletio
 import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
 import { publicItem, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
+import { memoryId } from './memory-delete.ts';
+import { channelOrigin } from './channel-tasks.ts';
 import { opensDocument, sharedPrompt } from './memory-shares.ts';
 import { projectQuery, type ProjectMemoryItem } from './hindsight-bridge.ts';
 import { WORKING_NOTE_TARGET, WORKING_NOTE_TOKENS } from './recall-schema.ts';
@@ -898,7 +900,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 可用连接器：${JSON.stringify(this.connectorDirectory?.(String(bot.id)) ?? [])}。需要时查询 connector 工具用法。
 内置通用技能目录：${JSON.stringify(skillList())}。用 skill.list 查找自己的自定义技能，与任务相关时用 skill.read 阅读操作说明。
 可求助的 Agent 最新公开目录（传稳定 id 作为 botId）：\n${JSON.stringify(peers)}
-长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.write / memory.core.update / memory.topic，不要主动归组，需要过去的细节时先用 memory.search 查，不要猜）：\n${this.memory.prompt(String(bot.id), audience)}${opened ? "\n" + opened : ""}`;
+长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.write / memory.core.update / memory.topic，用户要求删除时用 memory.delete（documentId 填搜到的 ref 或完整标题，任何助手的都能删），不要主动归组，需要过去的细节时先用 memory.search 查，不要猜）：\n${this.memory.prompt(String(bot.id), audience)}${opened ? "\n" + opened : ""}`;
     // The memories recalled for this task's input: fixed when the task's first request is made, never recomputed here.
     const recalled = this.recalls.block(taskId);
     const topicVolatile = topic ? `\n当前话题上下文：${JSON.stringify({
@@ -1377,6 +1379,14 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const topic=this.isTopicTask(taskId);
     if(topic) this.store.run('INSERT OR IGNORE INTO agent_topic_children VALUES(?,?)',conversationId,topic.conversation_id);
   }
+  /** An automatic memory is deleted only on a request made in NexBot itself: an outside channel has no trusted senders yet. */
+  private assertMemoryDeletable(taskId: string, args: Record<string, unknown>) {
+    if (args.action !== "memory.delete" && args.action !== "memory.forget") return;
+    if (this.store.get("SELECT 1 AS ok FROM memory_documents WHERE id=? AND status='active'", memoryId(text(args.documentId, 200)))) return;
+    // A routine is no message of the user's either, and may have been set up from an outside chat.
+    const routine = channelOrigin(this.store, taskId, (current) => this.store.get("SELECT task_id FROM agent_task_links WHERE task_id=? AND origin='routine'", current));
+    if (routine || this.isExternalTask(taskId) || taskAudience(this.store, taskId) === "public") throw new Error("删除自动记忆目前只接受用户在 NexBot 里发消息提出的要求，请用户在 NexBot 里说");
+  }
   /** A group chat may use a document the owner opened to it, but only changes the documents written in public. */
   private assertDocumentEditable(call: Row, documentId: string) {
     if (taskAudience(this.store, call.task_id) !== "public") return;
@@ -1451,6 +1461,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (action === "device.phone" && !this.phoneAllowed?.(worker.taskId)) throw new Error("仅允许从本人登录的 NexBot 私聊操作手机");
     if (action === "user.avatar" && !this.userAvatarAllowed?.(worker.taskId)) throw new Error("仅本人可在 NexBot 私聊中修改头像");
     if (opensDocument(args) && taskAudience(this.store, worker.taskId) === "public") throw new Error("群聊里不能授权文档，请主人在私聊或 NexBot 里操作");
+    this.assertMemoryDeletable(worker.taskId, args);
     this.assertTopicTool(worker.taskId,action,args);
     this.groupScope?.(worker.taskId, action, args);
     const old = this.store.get("SELECT * FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, event.entryId, event.providerId);
@@ -1868,8 +1879,9 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         }
       }
       else if (call.tool_name === "memory.read") {
-        const documentId = text(args.documentId, 100);
+        const documentId = memoryId(text(args.documentId, 100));
         if (taskAudience(this.store, String(call.task_id)) === "public" && !publicItem(this.store, "document", this.store.get("SELECT id,source_json FROM memory_documents WHERE id=?", documentId) ?? {}, taskGroup(this.store, call.task_id))) throw new Error("群聊中不能读取私人记忆；主人可以在私聊或 NexBot 里把文档授权给本群");
+        if (this.store.get("SELECT 1 AS ok FROM assistant_memories WHERE id=? AND status='active'", documentId)) throw new Error(`这是自动记忆，不是文档：用 memory.search(query="memory:${documentId}") 展开，用户要求删除时用 memory.delete`);
         result = this.memory.read(String(call.bot_id), documentId); this.memory.consume(String(call.task_id), [documentId]);
       }
       else if (call.tool_name === "memory.reflect") result = await this.memory.reflect(String(call.bot_id), text(args.query, 1000), String(call.task_id));
@@ -1892,8 +1904,16 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       }
       else if (call.tool_name === "memory.core.update") result = this.memory.core.update(String(call.bot_id), args, String(call.id), (ref) => this.memory.refExists(String(call.bot_id), ref));
       else if (call.tool_name === "memory.write") { this.assertDocumentEditable(call, String(call.target_id)); result = this.memory.write(String(call.bot_id), { ...args, documentId: call.target_id }, String(call.id)); }
-      else if (call.tool_name === "memory.delete") { this.assertDocumentEditable(call, text(args.documentId, 100)); this.memory.remove(text(args.documentId, 100), Number(args.expectedVersion)); result = { deleted: true }; }
-      else if (call.tool_name === "memory.forget") result = this.memory.forget(String(call.bot_id), args, String(JSON.parse(String(call.authorization_snapshot_json)).forgetRevision));
+      else if (call.tool_name === "memory.delete") {
+        const reference = text(args.documentId, 200), documentId = memoryId(reference);
+        if (this.store.get("SELECT 1 AS ok FROM memory_documents WHERE id=? AND status='active'", documentId)) {
+          this.assertDocumentEditable(call, documentId); this.memory.remove(documentId, Number(args.expectedVersion)); result = { deleted: true };
+        } else {
+          this.assertMemoryDeletable(String(call.task_id), args);
+          result = this.memory.personal.withdraw(String(call.bot_id), reference, args.expectedVersion, String(call.id));
+        }
+      }
+      else if (call.tool_name === "memory.forget") { this.assertDocumentEditable(call, memoryId(text(args.documentId, 200))); result = this.memory.forget(String(call.bot_id), args, String(JSON.parse(String(call.authorization_snapshot_json)).forgetRevision)); }
       else if (call.tool_name === "agent.directory") {
         const shown = taskAudience(this.store, String(call.task_id)) === "public" ? withoutDuties : <T,>(peer: T) => peer;
         result = { agents: directory(this.store).filter((peer) => peer.id !== call.bot_id).map(shown) };
