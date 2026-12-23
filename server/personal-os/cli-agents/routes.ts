@@ -55,6 +55,7 @@ import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
+import type { CliTeamRunView } from "../../../shared/cli-team.ts";
 import type { CliNextStepService } from "./next-step.ts";
 import {
   resolveOwnerNexIdentity,
@@ -125,6 +126,8 @@ export interface CliRouteExtras {
   images?: CliImages;
   /** multi-agent collaboration scheduler */
   teams?: CliAgentTeamScheduler;
+  /** Ends any linked Bot dispatch together with a user-initiated team cancel. */
+  onCancelTeamRun?: (actor: string, runId: string, cancelRun: () => Promise<CliTeamRunView>) => Promise<CliTeamRunView>;
   /** TokenDance unified stats & quota client */
   tokendance?: TokenDanceClient;
   /** Core device inventory mapper for deviceId <-> installationId enrichment */
@@ -655,7 +658,11 @@ export class CliAgentRoutes {
     }
     if (route.action === "pause") return { status: 200, body: { run: teams.pauseRun(request.sessionId, route.runId) } };
     if (route.action === "resume") return { status: 200, body: { run: teams.resumeRun(request.sessionId, route.runId) } };
-    return { status: 200, body: { run: await teams.cancelRun(request.sessionId, route.runId) } };
+    const cancelRun = () => teams.cancelRun(request.sessionId, route.runId);
+    const run = this.extras.onCancelTeamRun
+      ? await this.extras.onCancelTeamRun(request.sessionId, route.runId, cancelRun)
+      : await cancelRun();
+    return { status: 200, body: { run } };
   }
 
   private supervision(): CliRouteResult {
