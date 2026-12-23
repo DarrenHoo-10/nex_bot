@@ -59,7 +59,15 @@
 .rk-workspace .workspace-brand.side-switch { gap: 5px; padding: 0; }
 .rk-workspace .workspace-brand.side-switch > .icon-button { width: 34px; height: 34px; flex-basis: 34px; }
 .rk-workspace .side-switch .mode-switch { flex: 1; min-width: 0; }
-.rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 42px; padding: 0 6px; gap: 6px; font-size: 15px; }
+.rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 42px; padding: 0 6px; gap: 6px; font-size: 15px; overflow: hidden; }
+.rk-workspace .mode-switch > button > span:not(.mode-badge) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container sidebar (max-width: 280px) {
+  .rk-workspace .workspace-brand.side-switch { gap: 3px; }
+  .rk-workspace .workspace-brand.side-switch > .icon-button { width: 30px; height: 30px; flex-basis: 30px; }
+  .rk-workspace .mode-switch:not(.is-compact) > button { height: 38px; padding: 0 4px; gap: 4px; font-size: 13.5px; }
+  .rk-workspace .mode-switch:not(.is-compact) .workspace-tab-plush { --tab-plush-size: 22px; }
+  .rk-workspace .mode-switch:not(.is-compact) .mode-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; }
+}
 .rk-workspace .mode-switch > button[aria-pressed="true"] { font-weight: 600; }
 .mode-switch > button[aria-pressed="true"] .workspace-tab-plush { transform: scale(1.06); }
 .mode-switch > button[aria-pressed="false"] .workspace-tab-plush { opacity: 0.8; filter: saturate(0.84); }

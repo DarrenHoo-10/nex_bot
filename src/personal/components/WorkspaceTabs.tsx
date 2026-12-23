@@ -61,7 +61,7 @@ export function PlushTabMark({ variant, size }: { variant: WorkspaceTab; size: n
   return (
     <span
       className="workspace-tab-plush"
-      style={{ width: size, height: size }}
+      style={{ width: `var(--tab-plush-size, ${size}px)`, height: `var(--tab-plush-size, ${size}px)` }}
       aria-hidden="true"
     >
       <img className="workspace-tab-plush-body" src={spec.body} alt="" draggable={false} decoding="sync" />
