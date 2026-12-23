@@ -13,11 +13,19 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         public let activity: String
         public let round: Int
         public let findings: Int?
+        public let phase: String?
+        public let reviewRound, reviewRounds: Int?
+        public let reviewIssues: [CliReviewIssue]?
+        var gate: CliReviewGate? { CliReviewGate(role: role, phase: phase, round: reviewRound, rounds: reviewRounds, issues: reviewIssues) }
+        /// What the reviewer sent back, until it is fixed.
+        public var openIssues: [CliReviewIssue] { gate?.openIssues ?? [] }
         public var id: String { name }
         /// The name people use in a sentence.
         public var label: String { engine == .agy ? "AGY" : engine.label }
     }
     public struct Changes: Decodable, Equatable, Sendable { public let files, additions, deletions: Int }
+    /// Started from a group: the lead's message there is where the card belongs, and the private chat shows none.
+    public struct Group: Decodable, Equatable, Sendable { public let id, messageId: String }
     public enum Tone: Sendable { case running, waiting, done, failed, idle }
 
     public let id, botId, title, status: String
@@ -27,8 +35,9 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     public let changes: Changes?
     public let createdAt: Double
     public let endedAt: Double?
+    public let group: Group?
 
-    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, changes, createdAt, endedAt }
+    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, changes, createdAt, endedAt, group }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -41,9 +50,11 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         changes = try c.decodeIfPresent(Changes.self, forKey: .changes)
         createdAt = try c.decode(Double.self, forKey: .createdAt)
         endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
+        group = try? c.decodeIfPresent(Group.self, forKey: .group)
     }
 
     public var open: Bool { endedAt == nil }
+    public var scope: BotCollaborationFeed.Scope { group.map { .group($0.id) } ?? .bot(botId) }
     /// One Agent on its own: roles would say nothing.
     public var alone: Bool { members.count == 1 }
     public var state: (label: String, tone: Tone) {
@@ -52,11 +63,17 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         case "accepted": return ("已完成", .done)
         case "cancelled": return ("已停止", .idle)
         case "reviewing": return ("验收中", .running)
-        default: return (alone ? "进行中" : "协作中", .running)
+        default:
+            // With one piece under review the card can say exactly where it is.
+            let gates = members.compactMap(\.gate).filter { !$0.isReviewer }
+            if gates.count == 1, let label = ["reviewing": "审查中", "fixing": "修改中", "needs_decision": "裁决中"][gates[0].phase] { return (label, .running) }
+            return (alone ? "进行中" : "协作中", .running)
         }
     }
     public func state(of member: Member) -> (label: String, tone: Tone) {
         if member.status == "waiting" || requests.contains(where: { $0.key == member.sessionKey }) { return ("等你决定", .waiting) }
+        if member.lead, member.status == "running", members.contains(where: { $0.phase == "needs_decision" }) { return ("裁决中", .running) }
+        if member.status != "failed", member.status != "stopped", let review = member.gate?.state { return review }
         switch member.status {
         case "starting": return ("准备中", .idle)
         case "running": return (member.round > 1 ? "第 \(member.round) 轮" : member.lead && !alone ? "带队中" : "进行中", .running)
@@ -72,14 +89,26 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     public var currentStep: String {
         if let request = requests.first { return request.inlineTitle }
         if status == "needs_user", let question { return question }
+        let reviewers = members.filter { $0.gate?.isReviewer == true }
+        if reviewers.count == 1, let reviewer = reviewers.first, let gate = reviewer.gate {
+            switch gate.phase {
+            case "reviewing": return "\(reviewer.label) 第 \(max(1, gate.round)) 轮审查"
+            case "needs_decision": return "\(members[0].label) " + (gate.issues.isEmpty ? "决定怎么审" : "裁决剩下的问题")
+            case "fixing":
+                if let writer = members.first(where: { $0.phase == "fixing" && $0.gate?.isReviewer == false }) {
+                    return "\(writer.label) " + (gate.issues.isEmpty ? "按审查意见修改" : "修改 \(gate.issues.count) 个问题")
+                }
+            default: break
+            }
+        }
         let running = members.filter { $0.status == "running" }
         guard let member = running.last(where: { !$0.lead }) ?? running.first else { return state.label }
         return "\(member.label) \(member.activity)"
     }
     /// "6 个文件 · 审查 2 轮"
     public var facts: String {
-        let rounds = members.filter { $0.findings != nil }.map(\.round).max()
-        return [changes.map { "\($0.files) 个文件" }, rounds.map { "审查 \($0) 轮" }].compactMap { $0 }.joined(separator: " · ")
+        let rounds = members.compactMap { $0.gate.map { $0.round > 0 ? $0.round : nil } ?? ($0.findings != nil ? $0.round : nil) }.max()
+        return [changes.flatMap { $0.files > 0 ? "\($0.files) 个文件" : nil }, rounds.map { "审查 \($0) 轮" }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -92,10 +121,35 @@ public extension CliRequest {
         case .permission: return [Choice(label: "允许", decision: .allow, answers: nil), Choice(label: "拒绝", decision: .deny, answers: nil)]
         case .question:
             guard let questions, questions.count == 1, !questions[0].multiSelect, (1...4).contains(questions[0].options.count) else { return nil }
-            return questions[0].options.map { Choice(label: $0.label, decision: .allow, answers: [questions[0].question: $0.label]) }
+            return questions[0].options.map { option in
+                Choice(label: asksTrust ? (Self.refuses(option.label) ? "不信任" : "信任") : option.label, decision: .allow, answers: [questions[0].question: option.label])
+            }
         }
     }
-    var inlineTitle: String { questions?.first?.question ?? (summary.isEmpty ? tool : summary) }
+    /// The filled button. The CLIs list "No, exit" first in some dialogs, and it must never be the one that backs out.
+    var primaryChoice: Int? {
+        kind == .permission ? 0 : questions?.first?.options.firstIndex { !Self.refuses($0.label) }
+    }
+    /// A CLI asking whether it may work in a folder: always two answers, in English, with the path in the text.
+    private var asksTrust: Bool {
+        guard let question = questions?.first, question.header == "目录信任", question.options.count == 2 else { return false }
+        return question.options.filter { Self.refuses($0.label) }.count == 1
+    }
+    private static func refuses(_ label: String) -> Bool {
+        label.range(of: #"^(?:no\b|cancel|exit|back\b|quit|don.t|不|否|取消|退出|返回)"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    private var questionLines: [String] {
+        (questions?.first?.question ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+    var inlineTitle: String { asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary) }
+    /// What the user should see before answering: the command, the folder, or the rest of a long question.
+    var inlineDetail: String? {
+        let text: String
+        if kind == .permission { text = detail ?? "" }
+        else if asksTrust { text = questionLines.first { $0.range(of: #"^(?:[\\/~]|[A-Za-z]:[\\/])"#, options: .regularExpression) != nil } ?? "" }
+        else { text = questionLines.dropFirst().joined(separator: "\n") }
+        return text.isEmpty ? nil : String(text.prefix(600))
+    }
 }
 
 /// Every Bot's open collaborations and the finished ones of the chats opened so far. Cards, the bar above the composer
@@ -113,7 +167,9 @@ public extension CliRequest {
     }
     /// The message a chat should scroll to. That chat clears it.
     public var jump: Jump?
-    @ObservationIgnored private var loading: (botID: String, task: Task<Void, Never>)?
+    /// Whose finished work comes along with everyone's open work.
+    public enum Scope: Equatable, Sendable { case bot(String), group(String) }
+    @ObservationIgnored private var loading: (scope: Scope, task: Task<Void, Never>)?
     @ObservationIgnored private var loadedAt = Date.distantPast
     public init() {}
 
@@ -123,21 +179,30 @@ public extension CliRequest {
     }
 
     /// Open ones, whoever waits for the user first, then the newest.
-    public func open(_ botID: String) -> [BotCollaboration] {
-        byID.values.filter { $0.open && $0.botId == botID }.sorted {
+    public func open(_ scope: Scope) -> [BotCollaboration] {
+        byID.values.filter { item in
+            guard item.open else { return false }
+            switch scope {
+            case .bot(let id): return item.botId == id && item.group == nil
+            case .group(let id): return item.group?.id == id
+            }
+        }.sorted {
             let (a, b) = ($0.state.tone == .waiting, $1.state.tone == .waiting)
             return a == b ? $0.createdAt > $1.createdAt : a
         }
     }
 
-    public func load(_ botID: String, client: CoreClient) async {
+    public func load(_ scope: Scope, client: CoreClient) async {
         if let loading {
             await loading.task.value
-            if loading.botID == botID { return }
+            if loading.scope == scope { return }
         }
         let task = Task {
             // An older Core has no such route: the chat keeps its plain markers.
-            let query = botID.isEmpty ? [] : [("botId", botID)]
+            let query = switch scope {
+            case .bot(let id): id.isEmpty ? [] : [("botId", id)]
+            case .group(let id): [("groupId", id)]
+            }
             guard let page: Page = try? await client.get("/api/bots/collaborations", query: query) else { return }
             var next = byID
             let ids = Set(page.collaborations.map(\.id))
@@ -145,18 +210,18 @@ public extension CliRequest {
             for item in page.collaborations { next[item.id] = item }
             if next != byID { byID = next }
         }
-        loading = (botID, task)
+        loading = (scope, task)
         loadedAt = Date()
         await task.value
         if loading?.task == task { loading = nil }
     }
 
     /// Restarted by every workspace change, so changes arriving together share one request.
-    public func follow(_ botID: String, client: CoreClient) async {
+    public func follow(_ scope: Scope, client: CoreClient) async {
         let early = 1 - Date().timeIntervalSince(loadedAt)
         if early > 0 { try? await Task.sleep(for: .seconds(early)) }
         while !Task.isCancelled {
-            await load(botID, client: client)
+            await load(scope, client: client)
             guard byID.values.contains(where: \.open) else { return }
             try? await Task.sleep(for: .seconds(3))
         }
@@ -164,6 +229,6 @@ public extension CliRequest {
 
     public func stop(_ item: BotCollaboration, client: CoreClient) async throws {
         try await client.post("/api/bots/collaborations/stop", body: ["id": item.id])
-        await load(item.botId, client: client)
+        await load(item.scope, client: client)
     }
 }

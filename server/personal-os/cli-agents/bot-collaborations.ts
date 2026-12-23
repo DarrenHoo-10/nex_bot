@@ -1,35 +1,16 @@
+import { plainLine } from "./progress-line.ts";
 import { BOT_TEAM_LEAD_ROLE, type BotCollaboration, type BotCollaborationList, type BotCollaborationMember } from "../../../shared/bot-collaboration.ts";
 import { parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents.ts";
-import { isRunLive, type CliTeamRunStatus, type CliTeamWorkerStats } from "../../../shared/cli-team.ts";
+import { isRunLive, isWorkerLive, type CliTeamRunStatus, type CliTeamWorkerStats } from "../../../shared/cli-team.ts";
 import { activityLabel } from "../cli-conversation.ts";
 import type { CoreStore, Row } from "../store.ts";
 import { boardUserActions, decryptBoardText, dispatchOverview } from "./board.ts";
 import { cwdKey } from "./bot-links.ts";
-import type { CliAgentHub } from "./hub.ts";
+import { isDirectoryTrust, type CliAgentHub } from "./hub.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
 
 type Changes = NonNullable<CliTeamWorkerStats["changes"]>;
 type Sample = { at: number; changes: Changes };
-
-/** A status line may come from an untrusted report. Drop code, links, paths and shell commands
- * before clipping, including when the fallback is the Bot's own task title. */
-function plainLine(raw?: string): string {
-  if (!raw) return "";
-  const text = raw.slice(0, 4000)
-    .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
-    .replace(/`[^`\n]*(?:`|$)/gm, " ")
-    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
-    .replace(/<[^>\n]+>/g, " ")
-    .replace(/^\s*(?:#{1,6}|>+|[-+*]|\d+[.)])\s+/gm, "")
-    .replace(/^\s*(?:[$%] |PS [^>]*>).*$/gmi, "")
-    .replace(/\b(?:git|nex|bash|sh|zsh|cmd|powershell|node|python3?|npm|pnpm|yarn|npx|bun|cargo|go|tsc|vitest|oxlint|make|curl|sudo|cd|ls|cat|rg|grep|rm|echo|ssh|xcodebuild|swift|gradlew)\s+[^，。；！？\n]*/gi, " ")
-    .replace(/[^\s，。；、！？（）【】"'<>]+/g, word => /[\\/]/.test(word) ? " " : word)
-    .replace(/(?:^|\s)--?[\w-]+(?:=\S+)?/g, " ")
-    .replace(/[*_~#`>|[\]]|（\s*）|\(\s*\)/g, "")
-    .replace(/[\s\p{Cc}]+/gu, " ").trim()
-    .replace(/^[，。；、：: -]+|[，；、：: -]+$/g, "");
-  return Array.from(text).slice(0, 60).join("");
-}
 
 function activity(hub: CliAgentHub, session: CliSessionView | undefined, summary: string | undefined, title: string, fallback: string) {
   const report = plainLine(summary);
@@ -44,14 +25,14 @@ function activity(hub: CliAgentHub, session: CliSessionView | undefined, summary
       if (item.kind === "turn" || item.kind === "user" || item.turnInfo) break;
     }
   }
-  return plainLine(title) || fallback;
+  return plainLine(title, true) || fallback;
 }
 
 function leadStatus(status: BotCollaboration["status"], reason: unknown, waiting: boolean): BotCollaborationMember["status"] {
   if (status === "cancelled") return "stopped";
+  if (status === "reviewing" && reason === "error") return "failed";
   if (waiting || status === "needs_user") return "waiting";
   if (status === "running") return "running";
-  if (status === "reviewing" && reason === "error") return "failed";
   if (status === "reviewing" && reason === "interrupted") return "stopped";
   return "reported";
 }
@@ -68,15 +49,16 @@ function totalChanges(samples: Map<string, Sample>): BotCollaboration["changes"]
 }
 
 /** Every Bot's open work, for the contact list, and the finished work of the chat on screen. */
-function dispatchRows(store: CoreStore, botId?: string): Row[] {
+function dispatchRows(store: CoreStore, botId?: string, groupId?: string): Row[] {
   const read = (ended: boolean) => store.all(
     `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.result_text,d.result_reason,d.git_changes_json,
-            d.created_at,d.updated_at
+            d.created_at,d.updated_at,d.group_id,d.group_message_id
      FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
-     WHERE b.workspace_id=? AND b.owner_user_id=? ${ended && botId ? "AND d.bot_id=?" : ""}
+     WHERE b.workspace_id=? AND b.owner_user_id=? ${!ended ? "" : groupId ? "AND d.group_id=?" : botId ? "AND d.bot_id=?" : ""}
+       AND (d.group_id IS NULL OR EXISTS (SELECT 1 FROM group_messages m WHERE m.id=d.group_message_id AND m.deleted_at IS NULL))
        AND d.status IN ${ended ? "('accepted','cancelled')" : "('running','reviewing','needs_user')"}
      ORDER BY d.updated_at DESC,d.rowid DESC ${ended ? "LIMIT 20" : ""}`,
-    store.workspace, store.owner, ...(ended && botId ? [botId] : []),
+    store.workspace, store.owner, ...(!ended ? [] : groupId ? [groupId] : botId ? [botId] : []),
   );
   return [...read(false), ...read(true)];
 }
@@ -107,9 +89,9 @@ function linkedWorkers(store: CoreStore, ids: string[]) {
 /** One local snapshot, independent of device availability. The scheduler does one indexed task
  * lookup per worker, sharing its status, follow-up, findings and cached Git projection with nex. */
 export function readBotCollaborations(
-  store: CoreStore, hub: CliAgentHub, teams: CliAgentTeamScheduler, botId?: string, at = Date.now(),
+  store: CoreStore, hub: CliAgentHub, teams: CliAgentTeamScheduler, botId?: string, at = Date.now(), groupId?: string,
 ): BotCollaborationList {
-  const rows = dispatchRows(store, botId);
+  const rows = dispatchRows(store, botId, groupId);
   if (!rows.length) return { collaborations: [] };
   const groups = linkedWorkers(store, rows.map(row => String(row.id)));
   const liveKeys = new Set<string>();
@@ -120,8 +102,12 @@ export function readBotCollaborations(
       if (w.session_key && isRunLive(w.run_status as CliTeamRunStatus)) liveKeys.add(String(w.session_key));
     }
   }
-  const { eligible, requests, waitingWithoutCard } = boardUserActions(store, hub, hub.sessionsByKey([...liveKeys]), at);
-  const byKey = hub.requestsByKey(requests);
+  const sessions = hub.sessionsByKey([...liveKeys]);
+  const listed = new Set<string>(sessions.map(session => session.key));
+  for (const key of liveKeys) if (!listed.has(key)) sessions.push(...(hub.startingSession?.(key) ? [hub.startingSession(key)!] : []));
+  const { eligible, requests, waitingWithoutCard } = boardUserActions(store, hub, sessions, at);
+  const byKey = hub.requestsByKey(requests.filter(request =>
+    eligible.get(request.key)?.session.state !== "stopped" || !isDirectoryTrust(request)));
 
   const collaborations = rows.map((row): BotCollaboration => {
     const d = dispatchOverview(row);
@@ -141,16 +127,22 @@ export function readBotCollaborations(
       const { worker, round, findings, sampledAt } = teams.dispatchWorkerView(w, d.id, {
         session: current, pending: current && byKey.get(current.key)?.[0], waiting: !!current && waitingWithoutCard(current),
       });
-      if (worker.unused) continue;
+      // A replaced reviewer hands its place on the card to its successor.
+      if (worker.unused || w.review_replaced_by) continue;
       if (worker.stats?.changes) {
         const key = `${worker.deviceId}:${cwdKey(worker.cwd)}`;
         if (sampledAt >= (samples.get(key)?.at ?? 0)) samples.set(key, { at: sampledAt, changes: worker.stats.changes });
       }
+      const active = isWorkerLive(worker.status);
+      const task = worker.phase === "fixing" ? "按意见修改"
+        : worker.phase === "reviewing" && (worker.reviewRound ?? round) > 1 ? "复查修改"
+        : worker.title;
       // Replacing an existing Map value keeps its original join position.
       members.set(worker.name, {
         name: worker.name, lead: false, engine: worker.engine, role: worker.role || "工人", sessionKey: worker.sessionKey,
+        ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
         status: worker.status, round, ...(findings !== undefined && { findings }),
-        activity: activity(hub, current, worker.summary, worker.title, "协作任务"),
+        activity: activity(hub, current, active ? undefined : worker.summary, active ? task : worker.title, "协作任务"),
       });
       if (current) currentKeys.add(current.key);
     }
@@ -160,7 +152,7 @@ export function readBotCollaborations(
       const key = `${lead.deviceId}:${cwdKey(directory)}`;
       if (d.status !== "running" || !samples.has(key)) samples.set(key, { at: d.updatedAt, changes: JSON.parse(String(row.git_changes_json)) });
     }
-    const result = d.status !== "running" && row.result_text ? String(row.result_text)
+    const result = d.status === "running" ? undefined : row.result_text ? String(row.result_text)
       : decryptBoardText(store, workers.at(-1)?.run_summary);
     const leadMember: BotCollaborationMember = {
       name: "lead", lead: true, role: BOT_TEAM_LEAD_ROLE, engine: lead.engine, sessionKey: d.sessionKey,
@@ -171,6 +163,7 @@ export function readBotCollaborations(
     const pending = [...currentKeys].flatMap(key => byKey.get(key) ?? [])
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     return {
+      ...(row.group_id && row.group_message_id ? { group: { id: String(row.group_id), messageId: String(row.group_message_id) } } : {}),
       id: d.id, botId: d.botId, title: d.title, status: d.status, lead: { type: "session", sessionKey: d.sessionKey },
       members: [leadMember, ...members.values()], requests: pending, question: d.question ?? null,
       changes: totalChanges(samples), createdAt: d.createdAt, endedAt: ended ? d.updatedAt : null,

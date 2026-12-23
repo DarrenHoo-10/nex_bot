@@ -37,6 +37,23 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertEqual(item.currentStep, "Codex 正在读取文件")
     }
 
+    func testReviewGateReadsFromBothSides() throws {
+        let gate = #""phase":"fixing","reviewRound":1,"reviewRounds":3,"reviewIssues":[{"severity":"high","issue":"来源地址可伪造"},{"severity":"low","issue":"缺一条测试"}]"#
+        let json = #"""
+        {"id":"d3","botId":"b1","title":"限流","status":"running","members":[
+          {"name":"lead","lead":true,"engine":"claude","role":"把关","sessionKey":null,"status":"running","activity":"","round":1},
+          {"name":"agy-1","lead":false,"engine":"agy","role":"实现","sessionKey":null,"status":"running","activity":"","round":2,\#(gate)},
+          {"name":"codex-1","lead":false,"engine":"codex","role":"审查","sessionKey":null,"status":"reported","activity":"","round":1,"findings":2,\#(gate)}],
+         "requests":[],"question":null,"changes":null,"createdAt":1000,"endedAt":null}
+        """#.replacingOccurrences(of: "\\#(gate)", with: gate)
+        let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+        XCTAssertEqual(item.state.label, "修改中")
+        XCTAssertEqual(item.members.map { item.state(of: $0).label }, ["带队中", "第 1 次修改", "2 个问题"])
+        XCTAssertEqual(item.members.map(\.openIssues.count), [0, 0, 2])
+        XCTAssertEqual(item.currentStep, "AGY 修改 2 个问题")
+        XCTAssertEqual(item.facts, "审查 1 轮")
+    }
+
     func testTeamRolesAreReadButNotSentWithTargets() throws {
         let json = #"{"primary":{"deviceId":null,"engine":null,"model":"","effort":""},"fallback":null,"team":[{"role":"审查","engine":"codex","model":"","effort":""}]}"#
         let config = try JSONDecoder().decode(CliDispatchConfig.self, from: Data(json.utf8))

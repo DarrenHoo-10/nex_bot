@@ -2,8 +2,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreStore, hash } from "./store.ts";
+import { undoGroupDispatch } from "./group-schema-test-utils.ts";
+import { taskAudience } from "./memory-scope.ts";
 import { commonToolPrompt } from "./tool-catalog.ts";
 import { GroupChats } from "./groups.ts";
 import type { GroupHistory, PersonalGroup } from "../../shared/personal-groups.ts";
@@ -62,6 +65,107 @@ function fixture() {
 const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe("native group routing", () => {
+  it("serializes a pair across recovery, isolates other pairs and gives retries fresh task IDs", async () => {
+    const f = fixture();
+    const first = f.send("第一条"), second = f.send("第二条"), third = f.send("第三条");
+    const other = f.send("另一位", [f.a]);
+    await drain();
+    const original = f.deliveryTask(first.id, f.b);
+    expect(original).toBeTruthy();
+    expect(f.deliveryTask(other.id, f.a)).toBeTruthy();
+    expect(f.deliveryTask(second.id, f.b)).toBe("");
+    expect(taskAudience(f.store, original)).toBe("private");
+    const task = (key: string) => f.store.get("SELECT conversation_id,objective FROM tasks WHERE id=?", key)!;
+    f.finish(original, "第一次回答");
+    f.service.recover();
+    await drain();
+    const next = f.deliveryTask(second.id, f.b);
+    expect(task(next).conversation_id).toBe(task(original).conversation_id);
+    expect(task(next).objective).not.toMatch(/第一条|第一次回答/);
+    expect(f.deliveryTask(third.id, f.b)).toBe("");
+    f.finish(next, "暂不可用", "failed");
+    const deliveryId = f.history().deliveries.find(d => d.messageId === second.id)!.id;
+    f.mutate("retry", { groupId: f.groupId, messageId: second.id, deliveryId });
+    await drain();
+    const retry = f.deliveryTask(second.id, f.b);
+    expect(retry).not.toBe(next);
+    expect(task(retry).conversation_id).toBe(task(original).conversation_id);
+    f.finish(retry, "重试成功");
+    await drain();
+    expect(f.deliveryTask(third.id, f.b)).toBeTruthy();
+  });
+
+  it.each([true, false])("records one owner-only dispatch decision (%s) and resumes once per root", async allow => {
+    const f = fixture(), groupId = f.groupId, external = f.external("dot");
+    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, external] });
+    const root = f.send("请开发", [f.b, f.a]);
+    await drain();
+    const lead = f.deliveryTask(root.id, f.b), member = f.deliveryTask(root.id, f.a);
+    const check = (task: string, action = "cli.start") => f.service.checkToolScope(task, action, { team: true });
+    expect(taskAudience(f.store, lead)).toBe("public");
+    for (const action of ["cli.start", "cli.send", "cli.read", "cli.list", "cli.review", "cli.interrupt", "cli.approve"])
+      expect(() => check(member, action)).toThrow(/负责 Bot/);
+    expect(() => check(lead, "memory.read")).toThrow();
+    expect(() => check(lead)).toThrow(/等主人确认/);
+    expect(() => check(lead)).toThrow(/等主人确认/);
+    expect(f.history().dispatchConsent).toEqual({ botId: f.b, externalIds: [external] });
+    const actor = { ...f.actor, bot: external };
+    expect(f.service.handle("history", { groupId }, actor)).not.toHaveProperty("dispatchConsent");
+    expect(() => f.service.handle("dispatch-consent", { groupId, allow }, actor)).toThrow();
+    for (let i = 0; i < 2; i++) f.service.handle("dispatch-consent", { groupId, allow }, f.actor);
+    expect(f.history().dispatchConsent).toBeUndefined();
+    f.finish(lead, "等待确认");
+    await drain();
+    const rows = f.store.all(`SELECT t.id,t.objective FROM tasks t JOIN group_deliveries d ON t.id=d.task_id
+      WHERE d.stage LIKE 'consent:%' AND d.root_id=?`, root.rootId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].objective).toContain(allow ? "已允许" : "文字方式");
+    const resumed = String(rows[0].id);
+    if (allow) expect(() => check(resumed)).not.toThrow();
+    else expect(() => check(resumed)).toThrow(/文字方式/);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b, external, f.external("grok")] });
+    expect(() => check(resumed)).toThrow(allow ? /等主人确认/ : /文字方式/);
+    // With every outside Bot gone nobody else reads the group, so an earlier refusal no longer applies.
+    f.mutate("update", { groupId, version: 3, memberIds: [f.b, f.a] });
+    expect(() => check(resumed)).not.toThrow();
+  });
+
+  it.each([true, false])("cleans a dispatch conclusion only where outside Bots read the group (%s)", async outside => {
+    const f = fixture(), groupId = f.groupId;
+    if (outside) f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, f.external("dot")] });
+    f.store.insert("group_cli_sessions", { session_key: "device:codex:session", group_id: groupId });
+    const root = f.send("请开发", [f.b]);
+    await drain();
+    const raw = "限流已完成，改了 /Users/张三/项目/limit.ts。git diff /repo";
+    f.finish(f.deliveryTask(root.id, f.b), raw);
+    expect(f.history().messages.at(-1)?.content).toBe(outside ? "限流已完成，改了 limit.ts。" : raw);
+  });
+
+  it("does not authorize dispatch from a private Bot's group.send root", async () => {
+    const f = fixture();
+    const source = f.store.accept(f.store.createConversation(f.a), "转发", randomUUID());
+    const sent = f.tool("send", f.a, source, { groupId: f.groupId, content: "请派活", mentions: [f.b] });
+    await drain();
+    expect(() => f.service.checkToolScope(f.deliveryTask(sent.id, f.b), "cli.start", {})).toThrow(/主人在本群/);
+  });
+
+  it("preserves the owner's root and distinguishes a direct external request from authorization", async () => {
+    const f = fixture(), groupId = f.groupId, external = f.external("dot");
+    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, external] });
+    const root = f.send("先看看方案", [external]);
+    await drain();
+    const reply = f.service.externalSend(external, groupId, { opKey: randomUUID(), content: "直接动手", mentions: [f.b] });
+    await drain();
+    const task = f.deliveryTask(reply.id, f.b);
+    expect(reply.rootId).toBe(root.rootId);
+    expect(f.service.prompt(task)).toContain("本次由 Bot 消息触发");
+    expect(f.service.prompt(task)).toContain(root.id);
+    expect(() => f.service.checkToolScope(task, "cli.start", {})).toThrow(/等主人确认/);
+    f.mutate("stop", { groupId, messageId: root.id });
+    expect(f.history().dispatchConsent).toBeUndefined();
+    expect(() => f.service.handle("dispatch-consent", { groupId, allow: true }, f.actor)).toThrow(/没有待确认/);
+  });
+
   it("selects the first local Bot in submitted order and replaces inaccessible leads", () => {
     const f = fixture(), ext = f.external("dot");
     const members = [ext, ...[f.a, f.b].sort().reverse()];
@@ -328,12 +432,15 @@ describe("native group routing", () => {
     expect(f.service.prompt(lead)).toContain("分工示例");
     expect(f.service.prompt(lead)).toContain("定时查看");
     const prompt = f.service.prompt(lead) + commonToolPrompt(["cli.start", "cli.send", "device.exec", "agent.delegate"], "group");
-    expect(prompt).not.toMatch(/NexAgent|cli\.send|agent\.delegate/);
+    expect(prompt).toContain("cli.send");
+    expect(prompt).toContain("主人本轮没有要求动手");
+    expect(prompt).not.toContain("agent.delegate");
     expect(() => f.service.checkToolScope(lead, "agent.delegate", {})).toThrow();
     const request = f.tool("send", f.b, lead, { groupId, content: "分工", mentions: [dot, grok, f.a] });
     await drain();
     const peer = f.deliveryTask(request.id, f.a);
     expect(f.service.prompt(peer)).not.toContain("分工示例");
+    f.finish(lead, "已分工");
     f.finish(peer, "本地结果");
     const reply = { opKey: randomUUID(), content: "外部结果" };
     f.service.externalSend(dot, groupId, reply);
@@ -344,6 +451,11 @@ describe("native group routing", () => {
     expect(result).toContain("外部结果");
     expect(result).toContain("grok · 外部 Bot 未回复");
     expect(f.history().messages.filter(m => m.senderId === dot)).toHaveLength(1);
+    f.finish(f.deliveryTask(request.id, f.b), "已汇总");
+    const next = f.send("另一个问题");
+    await drain();
+    const following = f.store.get("SELECT objective FROM tasks WHERE id=?", f.deliveryTask(next.id, f.b));
+    expect(following?.objective).not.toMatch(/本地结果|外部结果/);
   });
 });
 
@@ -406,6 +518,73 @@ it("migrates historical groups and cursors once and reopens a restored copy with
     expect(store.get("PRAGMA foreign_keys")?.foreign_keys).toBe(1);
   } finally {
     store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("upgrades 130 to 132 in place, keeps existing groups and dispatches, and rolls a failed step back whole", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "nex-group-upgrade-"));
+  const key = randomBytes(32), at = Date.now();
+  let store = new CoreStore(root, key, "fixture");
+  const versions = () => store.all("SELECT version FROM schema_migrations WHERE version BETWEEN 130 AND 132 ORDER BY version").map(row => row.version);
+  try {
+    const bot = store.createBot("本地");
+    store.insert("native_groups", { id: "g", name: "群", rules: "{}", lead_bot_id: bot, updated_at: at });
+    store.insert("group_members", { group_id: "g", bot_id: bot, position: 1 });
+    store.insert("group_roots", { id: "root", session_id: store.session });
+    store.insert("group_messages", { id: "m", root_id: "root", group_id: "g", author: "我", content: "旧问题",
+      route: "quiet", mentions: "[]", created_at: at });
+    store.insert("group_deliveries", { id: "d", group_id: "g", root_id: "root", message_id: "m", bot_id: bot, stage: "reply", status: "done" });
+    store.insert("bot_cli_dispatches", { id: "old", bot_id: bot, session_key: "dev:claude:s", title: "旧单",
+      status: "accepted", sent_at: at, created_at: at, updated_at: at });
+    store.insert("cli_team_runs", { id: "run", lead_key: "dev:claude:s", device_id: "dev", title: "旧协作", cwd: "/repo",
+      status: "finished", limits_json: "{}", created_at: at, updated_at: at });
+    store.insert("cli_team_workers", { id: "w", run_id: "run", name: "codex-1", engine: "codex", device_id: "dev", cwd: "/repo",
+      permissions: "full", status: "stopped", created_at: at, updated_at: at });
+    // Back to the shapes of 130. A leftover table makes the first attempt at 132 fail half-way.
+    store.db.exec(`${undoGroupDispatch}
+      DROP INDEX group_dispatch_history;
+      ALTER TABLE bot_cli_dispatches DROP COLUMN group_id;
+      ALTER TABLE bot_cli_dispatches DROP COLUMN group_root_id;
+      ALTER TABLE bot_cli_dispatches DROP COLUMN group_message_id;
+      DROP TABLE cli_team_reviews;
+      DROP INDEX cli_team_mail_delivery;
+      ALTER TABLE cli_team_workers DROP COLUMN review_replaced_by;
+      ALTER TABLE cli_team_dispatches DROP COLUMN review_result;
+      ALTER TABLE cli_team_mail DROP COLUMN delivery_request_id;
+      DELETE FROM schema_migrations WHERE version=131;
+      CREATE TABLE group_cli_sessions(leftover TEXT);`);
+    expect(versions()).toEqual([130]);
+    store.close();
+    // The failed open keeps its handle, which would lock the folder on Windows.
+    const exec = vi.spyOn(DatabaseSync.prototype, "exec");
+    expect(() => new CoreStore(root, key, "fixture")).toThrow(/group_cli_sessions/);
+    const failed = exec.mock.contexts[0] as DatabaseSync;
+    exec.mockRestore();
+    failed.close();
+    const raw = new DatabaseSync(path.join(root, "core.db"));
+    expect(raw.prepare("SELECT max(version) v FROM schema_migrations").get()?.v).toBe(131);
+    expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE name='group_conversations'").get()).toBeUndefined();
+    expect(raw.prepare("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='dispatch_consent'").get()).toBeUndefined();
+    raw.exec("DROP TABLE group_cli_sessions");
+    raw.close();
+
+    store = new CoreStore(root, key, "fixture");
+    expect(versions()).toEqual([130, 131, 132]);
+    const applied = store.all("SELECT * FROM schema_migrations ORDER BY version");
+    expect(store.get("SELECT name,lead_bot_id,dispatch_consent FROM native_groups")).toEqual({ name: "群", lead_bot_id: bot, dispatch_consent: null });
+    expect(store.get("SELECT content FROM group_messages")?.content).toBe("旧问题");
+    expect(store.get("SELECT status,attempt,dispatch_id FROM group_deliveries")).toEqual({ status: "done", attempt: 0, dispatch_id: null });
+    expect(store.get("SELECT title,status,group_id FROM bot_cli_dispatches")).toEqual({ title: "旧单", status: "accepted", group_id: null });
+    expect(store.get("SELECT name,review_replaced_by FROM cli_team_workers")).toEqual({ name: "codex-1", review_replaced_by: null });
+    expect(store.all("SELECT * FROM cli_team_reviews")).toEqual([]);
+    expect(store.all("SELECT * FROM group_cli_scope")).toEqual([]);
+    expect(store.all("PRAGMA foreign_key_check")).toEqual([]);
+    store.close();
+    store = new CoreStore(root, key, "fixture");
+    expect(store.all("SELECT * FROM schema_migrations ORDER BY version")).toEqual(applied);
+  } finally {
+    try { store.close(); } catch { /* Already closed when an upgrade failed. */ }
     rmSync(root, { recursive: true, force: true });
   }
 });

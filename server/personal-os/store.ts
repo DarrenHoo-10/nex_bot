@@ -34,7 +34,7 @@ import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
-import { groupLeadSchema, groupSchema } from "./group-schema.ts";
+import { groupDispatchSchema, groupLeadSchema, groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { matterSchema } from "./matter-schema.ts";
@@ -1374,6 +1374,39 @@ CREATE TABLE personal_connector_deliveries (
       const schema = "ALTER TABLE workspace_memory_settings ADD COLUMN organizer_bot_id TEXT;";
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 130, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=131")) this.transaction(() => {
+      // No row means the original, ungated acceptance policy, including all in-flight legacy tasks.
+      const schema = `CREATE TABLE IF NOT EXISTS cli_team_reviews (
+        run_id TEXT NOT NULL REFERENCES cli_team_runs(id),
+        implementer TEXT PRIMARY KEY REFERENCES cli_team_workers(id),
+        reviewer TEXT NOT NULL UNIQUE REFERENCES cli_team_workers(id),
+        phase TEXT NOT NULL CHECK (phase IN ('waiting','implementing','reviewing','fixing','accepted','needs_decision','failed','cancelled')),
+        round INTEGER NOT NULL DEFAULT 0,
+        max_rounds INTEGER NOT NULL,
+        extensions INTEGER NOT NULL DEFAULT 0 CHECK (extensions BETWEEN 0 AND 2),
+        action TEXT CHECK (action IN ('baseline','review','recheck','fix')),
+        implementer_inputs INTEGER NOT NULL DEFAULT 0,
+        decision_id TEXT,
+        pending_phase TEXT CHECK (pending_phase IN ('waiting','implementing','fixing')),
+        decision_kind TEXT CHECK (decision_kind IN ('fail','error')),
+        decision_reason TEXT,
+        decision_version_json TEXT,
+        version_json TEXT,
+        stalled_at INTEGER,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS cli_team_reviews_run ON cli_team_reviews(run_id,phase);
+      ALTER TABLE cli_team_workers ADD COLUMN review_replaced_by TEXT REFERENCES cli_team_workers(id);
+      ALTER TABLE cli_team_dispatches ADD COLUMN review_result TEXT;
+      ALTER TABLE cli_team_mail ADD COLUMN delivery_request_id TEXT;
+      CREATE INDEX IF NOT EXISTS cli_team_mail_delivery ON cli_team_mail(delivery_request_id) WHERE delivery_request_id IS NOT NULL;`;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 131, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=132")) this.transaction(() => {
+      this.db.exec(groupDispatchSchema);
+      this.insert("schema_migrations", { version: 132, checksum: hash(groupDispatchSchema), applied_at: now() });
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

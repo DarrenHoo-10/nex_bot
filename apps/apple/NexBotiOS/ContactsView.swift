@@ -793,7 +793,7 @@ struct ContactRow: View {
     let workspace: WorkspaceStore
 
     var body: some View {
-        let work = workspace.collaborationLine(bot.id)
+        let work = workspace.collaborationLine(.bot(bot.id))
         let phrase = work?.waiting == true ? work!.text : workspace.state?.workingPhrase(botID: bot.id).flatMap { $0.isEmpty ? nil : $0 } ?? work?.text ?? ""
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: 46)

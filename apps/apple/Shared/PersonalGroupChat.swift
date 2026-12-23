@@ -125,6 +125,7 @@ struct NativeGroupPanel: View {
     @State private var delivering: Task<Void, Never>?
     @State private var scrollToBottomTick = 0
     @State private var following = true
+    @State private var cardTarget: String?
     @Environment(\.scenePhase) private var phase
 
     /// A message on its way to Core. The copy goes away when the history holds the accepted one.
@@ -178,7 +179,7 @@ struct NativeGroupPanel: View {
                         if let reply, ids.contains(reply.id) { self.reply = nil }
                         revision += 1
                     }
-                } else if history.group.archived { Text("已归档").padding() } else { composer(history) }
+                } else if history.group.archived { Text("已归档").padding() } else { dock(history); composer(history) }
             } else if loadError.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -229,6 +230,10 @@ struct NativeGroupPanel: View {
         #else
         .fullScreenCover(item: $picture) { NativeImageViewer(preview: $0) }
         #endif
+        .task(id: "\(groupID)|\(workspace.sync?.cursor ?? 0)|\(phase == .active)") {
+            guard !groupID.isEmpty, phase == .active else { return }
+            await workspace.collaborations.follow(.group(groupID), client: workspace.client)
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             do { upload(try result.get()) } catch { errorText = error.localizedDescription }
         }
@@ -287,6 +292,12 @@ struct NativeGroupPanel: View {
             .onTapGesture { actionMessageID = nil }
             .onChange(of: messageSelection != nil) { actionMessageID = nil }
             .onChange(of: groupID) { actionMessageID = nil }
+            .onChange(of: cardTarget) { _, target in
+                guard let target else { return }
+                cardTarget = nil
+                following = false
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(target, anchor: .center) }
+            }
             .onChange(of: scrollToBottomTick) { _, _ in
                 following = true
                 proxy.scrollTo("group-bottom", anchor: .bottom)
@@ -301,6 +312,7 @@ struct NativeGroupPanel: View {
                      page: NativeGroupHistory, proxy: ScrollViewProxy) -> some View {
         let mine = m.senderId == nil, joined = joins(previous, m), last = next.map { !joins(m, $0) } ?? true
         let pending = outgoing.first { $0.message.id == m.id }
+        let work = mine ? nil : workspace.collaborations.byID.values.first { $0.group?.messageId == m.id }
         let bubble = VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
             if !mine && !joined {
                 HStack(spacing: 6) {
@@ -319,7 +331,7 @@ struct NativeGroupPanel: View {
                         .lineLimit(1).font(Theme.font(12)).foregroundStyle(Theme.muted)
                 }.buttonStyle(.plain)
             }
-            VStack(alignment: .leading, spacing: 8) {
+            if let work { card(work, message: m) } else { VStack(alignment: .leading, spacing: 8) {
                 let unwritten = m.mentions.filter { !m.content.contains("@" + name($0)) }
                 if !unwritten.isEmpty { Text(unwritten.map { "@" + name($0) }.joined(separator: " ")).font(Theme.font(14, weight: .medium)) }
                 if !m.content.isEmpty { MarkdownText(source: m.content, fontSize: 15, hug: true) }
@@ -333,7 +345,7 @@ struct NativeGroupPanel: View {
             }
             .foregroundStyle(mine ? Theme.onUserBubble : Theme.foreground)
             .padding(.horizontal, 14).padding(.vertical, 9)
-            .background(mine ? Theme.userBubble : Theme.assistantBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(mine ? Theme.userBubble : Theme.assistantBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous)) }
             if let pending, let error = pending.error {
                 HStack(spacing: 10) {
                     Text(error).foregroundStyle(Theme.danger)
@@ -364,10 +376,55 @@ struct NativeGroupPanel: View {
                     Button { mention(sender) } label: { avatar(sender) }.plainActionFeedback().accessibilityLabel("@\(sender.name)")
                 } else { avatar(bot(m.senderId)) }
             }
-            if pending == nil {
+            if work != nil { bubble } else if pending == nil {
                 bubble.chatActionTrigger(m.id, active: $actionMessageID).chatSelectable(m.id, selection: $messageSelection)
             } else { bubble }
             if !mine { Spacer(minLength: 24) }
+        }
+    }
+
+    private func openSession(_ key: String) {
+        dismiss()
+        AgentNotifier.shared.onOpenCliSession?(key)
+    }
+
+    private func card(_ item: BotCollaboration, message: NativeGroupMessage) -> some View {
+        BotCollaborationCard(item: item, workspace: workspace, reply: { item in
+            reply = message.quoting(item.question ?? item.title)
+            composerFocused = true
+        }, open: openSession)
+        .modifier(ReportsVisibility { workspace.collaborations.setVisible(item.id, $0) })
+    }
+
+    @ViewBuilder private func dock(_ page: NativeGroupHistory) -> some View {
+        if let consent = page.dispatchConsent {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("让 Agent 在这个群干活？").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                Text(consent.externalIds.map(name).joined(separator: "、") + " 能看到群里的消息").font(Theme.font(13)).foregroundStyle(Theme.muted)
+                HStack(spacing: 8) {
+                    CollaborationChoice(title: "允许", primary: true) { decideWork(true) }
+                    CollaborationChoice(title: "不允许") { decideWork(false) }
+                }
+            }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.approval.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal).padding(.top, 8).disabled(busy)
+        }
+        CollaborationDock(workspace: workspace, scope: .group(groupID), loaded: true) { item in
+            if let id = item.group?.messageId, page.messages.contains(where: { $0.id == id }) { cardTarget = id }
+            else if let key = item.members.first?.sessionKey { openSession(key) }
+        }
+        .padding(.horizontal).padding(.top, 6)
+    }
+
+    private func decideWork(_ allow: Bool) {
+        guard !busy else { return }
+        busy = true
+        errorText = ""
+        Task {
+            defer { busy = false; revision += 1 }
+            do { _ = try await request("dispatch-consent", ["allow": .bool(allow)]); mutation = NativeGroupMutation() }
+            catch { errorText = CoreError.wrap(error).message }
         }
     }
 

@@ -1241,7 +1241,13 @@ describe("Bot collaborations", () => {
     expect(open.members[1].sessionKey).toBe(writer);
     expect(open.members[2].status).toBe("failed");
     expect(open.members[3]).toMatchObject({ round: 3, findings: 2, status: "reported" });
-    expect(open.members[3].activity).toBe("已复审 " + "好".repeat(56));
+    expect(open.members[3].activity).toBe("已复审");
+    const summary = (brief: string) => {
+      store.run("UPDATE cli_team_tasks SET result=? WHERE id='review-task'", store.encrypt(JSON.stringify({ brief })));
+      return read()[0].members[3].activity;
+    };
+    expect(summary("`code`。 ，无新增依赖。导出 `fn`，满足条件！已通过复审。另有建议")).toBe("已通过复审");
+    expect(summary("只剩 `fn`。检查，，遇到问题？/repo/ui.ts")).toBe("review");
     expect(open.changes).toEqual({ files: 3, additions: 11, deletions: 2 });
     expect(git).not.toHaveBeenCalled();
     expect(items).not.toHaveBeenCalled();

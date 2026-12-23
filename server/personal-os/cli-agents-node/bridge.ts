@@ -141,6 +141,7 @@ import {
 } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
+import { latestClaudeFailure } from "./claude.ts";
 import { TurnLedger } from "./turn-ledger.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
 import {
@@ -670,6 +671,7 @@ export class CliAgentBridge {
   private readonly pendingKbCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
+  private readonly observeErrorsSince = Date.now();
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
   private readonly codexTails = new Map<string, TranscriptReader>();
   private readonly codexDaemons: CodexDaemons;
@@ -3025,7 +3027,8 @@ export class CliAgentBridge {
 
   // -- internals: turn ends ---------------------------------------------------------------------
 
-  /** Claude: a nex_bot session that was running and stays idle reports a turn end, in case no Stop hook did.
+  /** Claude API failures can skip both busy and Stop. Check the idle tail independently
+   * of the ordinary running-to-idle fallback and of ledger replay.
    * Codex: the session file tells (see `syncCodexTails`). */
   private observeTurns(diff: SessionsDiff): void {
     for (const ref of diff.removes) this.dropObserved(ref);
@@ -3037,6 +3040,7 @@ export class CliAgentBridge {
       if (this.settingHolds.has(ref)) continue;
       const before = this.states.get(ref);
       this.states.set(ref, row.state);
+      if (row.engine === "claude" && row.state === "idle" && mine.has(ref)) this.track(this.checkClaudeEnd(ref, false));
       if (row.state === "running") this.cancelFallback(ref);
       else if (before === "running" && row.state === "idle" && mine.has(ref)) this.armFallback(ref);
       else if (row.state === "stopped") this.cancelFallback(ref);
@@ -3057,15 +3061,25 @@ export class CliAgentBridge {
     this.fallbackTimers.delete(ref);
   }
 
+  private async checkClaudeEnd(ref: CliSessionRef, fallback: boolean): Promise<void> {
+    const link = this.link_;
+    const file = ref.startsWith("claude:") ? this.discovery.transcriptFor(ref) : null;
+    const failure = file ? await latestClaudeFailure(file).catch(() => undefined) : undefined;
+    if (!link || link !== this.link_ || this.detached || !this.addressFor(ref)) return;
+    const row = this.discovery.get(ref);
+    const idle = row && this.settingHolds.has(ref) ? this.discovery.claudeLive(row.nativeId)?.state !== "running" : row?.state === "idle";
+    if (!idle || failure === "retrying") return;
+    if (failure && failure.endedAt >= this.observeErrorsSince) {
+      this.cancelFallback(ref);
+      this.turns.report(ref, "error", "claude-error", failure);
+    } else if (fallback) this.turns.report(ref, "end", "status");
+  }
+
   private armFallback(ref: CliSessionRef): void {
     if (this.detached || this.fallbackTimers.has(ref)) return;
     const timer = setTimeout(() => {
       this.fallbackTimers.delete(ref);
-      const row = this.discovery.get(ref);
-      // The turn before a settings change still ended.
-      const idle = row && this.settingHolds.has(ref) ? this.discovery.claudeLive(row.nativeId)?.state !== "running" : row?.state === "idle";
-      if (this.detached || !idle) return;
-      this.turns.report(ref, "end", "status");
+      this.track(this.checkClaudeEnd(ref, true));
     }, this.options.turnFallbackMs ?? 3000);
     timer.unref?.();
     this.fallbackTimers.set(ref, timer);
@@ -8109,7 +8123,7 @@ export class CliAgentBridge {
   private async opGit(args: CliOpArgs["git"]): Promise<unknown> {
     const row = this.session(args.ref);
     if (args.action === "worktree") return this.git.worktree(row.cwd, args.branch, args.requestId, { platform: this.platform });
-    return this.git.info(row.cwd, args.base);
+    return this.git.info(row.cwd, args.base, args.fingerprint);
   }
 
   /** Every listed session, newest first, hidden and archived ones included: the

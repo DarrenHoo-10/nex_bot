@@ -2,13 +2,16 @@
 // the names above replies and the inline @ menu are its own.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
 import { ArrowDown, ArrowUp, AtSign, Check, ChevronLeft, Copy, CornerUpLeft, FileText, MoreHorizontal, Plus, Square, X } from "lucide-react";
+import type { BotCollaboration } from "../../shared/bot-collaboration";
 import type { GroupDelivery, GroupFile, GroupHistory, GroupMessage } from "../../shared/personal-groups";
 import { useTranscriptScroll } from "../lib/bottom-follow";
 import { userErrorText } from "../lib/http-errors";
 import { RichText } from "./AgentDesktop";
 import { str, type RecordRow } from "./api";
 import { useComposerAutosize } from "./cli-agents/composer-autosize";
+import { openCollaborations, useCollaborations } from "./bot-collaborations";
 import { AgentAvatar } from "./components/AgentAvatar";
+import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { DictationButton } from "./dictation/DictationButton";
@@ -113,8 +116,12 @@ function joins(previous: GroupMessage | undefined, message: GroupMessage): boole
   return gap >= 0 && gap <= JOIN_MS && dayOf(previous.createdAt) === dayOf(message.createdAt);
 }
 
-export function GroupChat({ id, focus, bots, initial, menu, edit }: {
+export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }: {
   id: string;
+  /** The Agents this group put to work. */
+  work: readonly BotCollaboration[];
+  /** Set here so a card can bring the Bot's question to the composer. */
+  reply: RefObject<(item: BotCollaboration) => void>;
   focus?: number;
   bots: RecordRow[];
   initial: string;
@@ -132,18 +139,22 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const store = useCollaborations();
   const [live, setLive] = useState(false);
   const [sendPin, setSendPin] = useState(0);
   const { active: actionMessage, toggle: toggleActions } = useMessageActions(id, !!selection);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before },
     { keepPreviousData: true, interval: live ? 1500 : 5000 });
   const scrollRef = useRef<HTMLDivElement>(null), contentRef = useRef<HTMLDivElement>(null);
-  const scroll = useTranscriptScroll({ scrollRef, contentRef, observeKey: id });
+  // The transcript exists only once the group has loaded; watching starts then, so late pictures and cards keep the end in view.
+  const scroll = useTranscriptScroll({ scrollRef, contentRef, observeKey: data ? id : "" });
   const controlOp = useRef<{ digest: string; key: string } | null>(null);
   const sending = useRef(Promise.resolve());
   // The newest message when the reader scrolled up; anything later from a member is announced on the pill.
   const [awayFrom, setAwayFrom] = useState<number>();
   const mention = useRef<(bot: RecordRow) => void>(() => {});
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const [consent, setConsent] = useState<boolean>();
 
   const newest = useCallback(() => {
     setBefore(undefined);
@@ -268,6 +279,18 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
   const group = data.group;
   const botOf = (member: string | null) => bots.find((bot) => bot.id === member);
   const nameOf = (member: string) => str(botOf(member)?.name) || "已离群助手";
+  const workAt = new Map(work.map((item) => [item.group!.messageId, item]));
+  reply.current = (item) => {
+    const from = messages.find((m) => m.id === item.group?.messageId);
+    if (from) setQuote({ ...from, content: item.question ?? item.title });
+    composer.current?.focus();
+  };
+  const decideWork = async (allow: boolean) => {
+    setConsent(allow);
+    await control("dispatch-consent", { allow });
+    setConsent(undefined);
+  };
+  const consenting = data.dispatchConsent;
   const failedCopy = new Map(outgoing.map((o) => [o.message.id, o]));
 
   const send = (text: string, mentions: string[], files: GroupFile[]) => {
@@ -348,6 +371,7 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
     const showQuote = !!m.quoteId && m.quoteId !== previous?.id;
     const unwritten = m.mentions.filter((member) => !m.content.includes(`@${nameOf(member)}`));
     const failures = data.deliveries.filter((d) => d.messageId === m.id && d.status === "failed");
+    const item = workAt.get(m.id);
     return <div key={m.id} id={`group-message-${m.id}`}>
       {day && day !== dayOf(previous?.createdAt ?? 0) ? <div className="day-divider"><span>{day}</span></div> : null}
       <SelectableMessage id={m.id} disabled={!sent} selection={selection} toggle={(key) => setSelection((current) => {
@@ -357,14 +381,14 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
       })}>
         <article className={`message ${mine ? "user" : "assistant"} ${joined ? "joined" : ""} ${ends ? "group-end" : ""}`} data-message-id={m.id}>
           {mine ? null : ends ? <button type="button" className="message-avatar-button" aria-label={`@${m.author}`} title={`@${m.author}`} disabled={!bot || group.archived} onClick={() => { if (bot) mention.current(bot); }}><AgentAvatar bot={bot} allBots={bots} size={26}/></button> : <span className="message-gutter" aria-hidden="true"/>}
-          <div className="message-body" {...(sent && messageActionTarget(m.id, actions, toggleActions))}>
+          <div className="message-body" {...(sent && !item && messageActionTarget(m.id, actions, toggleActions))}>
             {!mine && !joined ? <div className="group-sender"><strong>{m.author}</strong>{m.senderId === group.leadId ? <span className="group-lead">负责</span> : null}</div> : null}
             {showQuote ? <button type="button" className="group-quote" onClick={() => void jump(m.quoteId!)}><CornerUpLeft size={11} aria-hidden="true"/><span>{quoted ? `${quoted.senderId ? quoted.author : "我"}：${quoted.content.replace(/\s+/g, " ").slice(0, 80)}` : "查看引用"}</span></button> : null}
-            <div className="bubble">
+            {item ? <BotCollaborationCard item={item}/> : <div className="bubble">
               {unwritten.length ? <div className="group-mentions">{unwritten.map((member) => <span key={member}>@{nameOf(member)}</span>)}</div> : null}
               {m.content ? <RichText value={m.content}/> : null}
               {m.files.length ? <div className="message-files">{m.files.map((file) => <GroupAttachment key={file.id} groupId={id} file={file} disabled={!sent} onError={setError}/>)}</div> : null}
-            </div>
+            </div>}
             {pending?.error ? <div className="group-line is-error" role="alert"><span>{pending.error}</span><button type="button" onClick={() => retry(pending)}>重试</button><button type="button" onClick={() => setOutgoing((list) => list.filter((o) => o !== pending))}>删除</button></div> : null}
             {failures.map((d) => <div className="group-line is-error" key={d.id}><span>{nameOf(d.botId)}{d.detail ? `：${d.detail}` : " 没有回复"}</span>{group.archived ? null : <button type="button" disabled={busy} onClick={() => void control("retry", { messageId: m.id, deliveryId: d.id })}>重试</button>}</div>)}
             {m.note ? <div className="group-line">{m.note}</div> : null}
@@ -437,21 +461,37 @@ export function GroupChat({ id, focus, bots, initial, menu, edit }: {
           if (quote && ids.includes(quote.id)) setQuote(undefined);
         }}/>
         : group.archived ? <p className="group-archived">群已归档</p>
-        : <GroupComposer key={id} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId} mention={mention}
+        : <>
+          {consenting ? <div className="collab-ask group-consent" role="group" aria-label="允许在这个群派活">
+            <strong>让 Agent 在这个群干活？</strong>
+            <p>{consenting.externalIds.map(nameOf).join("、")} 能看到群里的消息</p>
+            <div>
+              <button type="button" data-primary disabled={consent !== undefined} onClick={() => void decideWork(true)}>允许</button>
+              <button type="button" disabled={consent !== undefined} onClick={() => void decideWork(false)}>不允许</button>
+            </div>
+          </div> : null}
+          <CollaborationDock items={openCollaborations(work)} revision={messages.length} onOpen={(entry) => {
+            const card = document.getElementById(collaborationAnchor(entry.id));
+            if (!card) { store?.open(entry.id, entry.members[0].name); return; }
+            scroll.detach();
+            card.scrollIntoView({ block: "center", behavior: "smooth" });
+          }}/>
+          <GroupComposer key={id} composer={composer} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId} mention={mention}
             quote={quote} clearQuote={() => setQuote(undefined)} onError={setError} onSend={send}
-            onStop={open.length ? stopAll : undefined} stopping={busy}/>}
+            onStop={open.length ? stopAll : undefined} stopping={busy}/></>}
     </div>
   </>;
 }
 
-function GroupComposer({ groupId, name, members, bots, leadId, mention, quote, clearQuote, onSend, onStop, stopping, onError }: {
+function GroupComposer({ composer, groupId, name, members, bots, leadId, mention, quote, clearQuote, onSend, onStop, stopping, onError }: {
+  composer: RefObject<HTMLTextAreaElement | null>;
   groupId: string; name: string; members: RecordRow[]; bots: RecordRow[]; leadId: string | null;
   /** Set here so an avatar in the conversation can put its name into the field. */
   mention: RefObject<(bot: RecordRow) => void>;
   quote?: GroupMessage; clearQuote(): void; onError(message: string): void;
   onSend(text: string, mentions: string[], files: GroupFile[]): void; onStop?: () => void; stopping: boolean;
 }) {
-  const field = useRef<HTMLTextAreaElement>(null), fileInput = useRef<HTMLInputElement>(null);
+  const field = composer, fileInput = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState("");
   const [caret, setCaret] = useState(0);
   const [picked, setPicked] = useState<string[]>([]);
