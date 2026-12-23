@@ -229,6 +229,12 @@ describe('stricter extraction', () => {
     const instruction = instructionOf(calls(chat, RETAIN)[0]);
     for (const phrase of ['宁缺毋滥', '关于用户的长期信息', '项目与环境的稳定事实', '用户做出的决定及原因', '反复出现的问题及其解决方法', '助手自己的叙述和过程汇报', '进程号、临时路径', '拿不准就不记', '“记住…”的内容一定要记', '密码、密钥']) expect(instruction).toContain(phrase);
     expect(instruction).toContain(RETAIN_INSTRUCTION);
+    for (const phrase of ['助手自己说的流程、惯例或约定', '不要推成“每天”']) expect(instruction).toContain(phrase);
+    // The merge is told who said each fact, so that an assistant's claim is not written down as the user's decision.
+    const merged = calls(chat, MERGE).flatMap((body) => JSON.parse(inputOf(body)).facts as Array<{ by?: string; content: string }>);
+    expect(merged.find((fact) => fact.content.startsWith('我的服务器在东京'))?.by).toBe('user');
+    expect(merged.find((fact) => fact.content.startsWith('遇到端口占用'))?.by).toBe('assistant');
+    expect(instructionOf(calls(chat, MERGE)[0])).toContain('助手的说法不能写成用户的决定');
     expect(app.agents.search(bot, '进程号 4821').length).toBeGreaterThan(0);
     expect(worthKeeping('user', '临时文件 /tmp/x')).toBe(false); expect(worthKeeping('user', '记住 /tmp/x')).toBe(true); expect(worthKeeping('assistant', '好的，我来处理')).toBe(false);
   }, 60000);
