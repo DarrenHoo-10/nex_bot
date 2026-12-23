@@ -900,6 +900,35 @@ describe("operations", () => {
     expect(parseCoreCliMessage(upgrades[0])).toMatchObject({ args: { engine }, deadlineMs });
   });
 
+  it("passes an account's key to its computer and keeps it out of every record", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "keys", { cap: { ...CAP, features: ["accounts", "accountApi", "accountShell"] } });
+    const key = "sk-synthetic-000000000abcd";
+    const view = {
+      id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "",
+      status: "ok", api: { baseUrl: "https://glm.example.com", keyHint: "abcd", model: "glm-5" }, team: true,
+    };
+    device.onOp = (message) => message.op === "account_upsert" ? { ok: true, result: { account: view } }
+      : message.op === "account_shell_import" ? { ok: true, result: { accounts: [view] } } : defaultOp(message);
+    const input = { engine: "claude", name: "GLM", team: true, api: { baseUrl: "https://glm.example.com", key, model: "glm-5" } };
+    expect(await f.call("cli-agents/accounts/upsert", { deviceId: device.id, ...input })).toMatchObject({ status: 200, data: { account: view } });
+    expect(device.ops("account_upsert")[0].args).toEqual(input);
+    expect(JSON.stringify([
+      f.app.store.all("SELECT args_json FROM cli_agent_ops"), f.app.store.all("SELECT details_json FROM audit_records"),
+    ])).not.toContain(key);
+
+    expect((await f.call("cli-agents/accounts/shell-import", { deviceId: device.id, ids: ["a"] })).status).toBe(200);
+    expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toEqual({ accounts: [{ ...view, deviceId: device.id }], api: true, shell: true });
+  });
+
+  it("refuses an endpoint and key for a computer whose NexBot would drop them", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "old", { cap: { ...CAP, features: ["accounts"] } });
+    const answer = await f.call("cli-agents/accounts/upsert", { deviceId: device.id, engine: "claude", name: "GLM", api: { baseUrl: "https://glm.example.com", key: "sk-1" } });
+    expect(answer.status).not.toBe(200);
+    expect(device.ops("account_upsert")).toHaveLength(0);
+  });
+
   it("returns the device result and maps a device error to its code", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "ops");

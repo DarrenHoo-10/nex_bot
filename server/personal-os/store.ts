@@ -27,7 +27,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountApiSchema, cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobArchiveSchema, jobSchema } from "./job-schema.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
@@ -1407,6 +1407,13 @@ CREATE TABLE personal_connector_deliveries (
     if (!this.get("SELECT version FROM schema_migrations WHERE version=132")) this.transaction(() => {
       this.db.exec(groupDispatchSchema);
       this.insert("schema_migrations", { version: 132, checksum: hash(groupDispatchSchema), applied_at: now() });
+    });
+    const accountApiReady = this.get("SELECT COUNT(*) n FROM pragma_table_info('cli_agent_accounts') WHERE name IN ('api_json','team')")?.n === 2;
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=133") || !accountApiReady) this.transaction(() => {
+      applyCliAdditions(cliAccountApiSchema);
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=133")) {
+        this.insert("schema_migrations", { version: 133, checksum: hash(cliAccountApiSchema), applied_at: now() });
+      }
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

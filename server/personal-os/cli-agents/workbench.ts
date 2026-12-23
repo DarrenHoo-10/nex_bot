@@ -1309,7 +1309,8 @@ export class CliAgentWorkbench {
       const accounts = this.hub.accounts(session.deviceId);
       const target = accounts.find((a) => a.id === targetAccountId);
       if (!target || target.engine !== session.engine) throw new CliOpError("not_found", "账号不存在");
-      if (target.status !== "ok") throw new CliOpError("conflict", target.statusDetail || "目标账号尚未登录或不可用");
+      // An API account's check only warns; its endpoint may refuse the model list and still answer messages.
+      if (target.status !== "ok" && !(target.api && target.status === "unknown")) throw new CliOpError("conflict", target.statusDetail || "目标账号尚未登录或不可用");
       const externalRunning = session.liveIn !== "nexbot" && session.sendVia !== "acp" && session.state !== "stopped";
       if (externalRunning) throw new CliOpError("conflict", "该会话正在外部终端运行，请先在外部结束");
 

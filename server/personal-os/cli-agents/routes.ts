@@ -27,6 +27,7 @@ import {
   parseClaudeSettings,
   parseCliPasteRanges,
   parseCliAccountUpsertInput,
+  parseCliShellImportIds,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
   parseCliKey,
@@ -287,6 +288,8 @@ export class CliAgentRoutes {
         case "/api/cli-agents/accounts/remove": return await this.removeAccount(request, data);
         case "/api/cli-agents/accounts/default": return await this.setDefaultAccount(request, data);
         case "/api/cli-agents/accounts/probe": return await this.probeAccounts(request, data);
+        case "/api/cli-agents/accounts/shell-scan": return await this.shellAccounts(request, data);
+        case "/api/cli-agents/accounts/shell-import": return await this.shellAccounts(request, data, true);
         case "/api/cli-agents/harnesses/status": return await this.harnessStatus(request, data);
         case "/api/cli-agents/harnesses/install": return await this.installHarness(request, data);
         case "/api/cli-agents/harnesses/upgrade": return await this.upgradeHarness(request, data);
@@ -1029,7 +1032,10 @@ export class CliAgentRoutes {
   private listAccounts(request: CliRouteRequest): CliRouteResult {
     const deviceId = request.search.get("deviceId");
     if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
-    return { status: 200, body: { accounts: this.hub.accounts(deviceId) } };
+    return { status: 200, body: {
+      accounts: this.hub.accounts(deviceId),
+      api: this.hub.hasFeature(deviceId, "accountApi"), shell: this.hub.hasFeature(deviceId, "accountShell"),
+    } };
   }
 
   private async upsertAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
@@ -1046,9 +1052,21 @@ export class CliAgentRoutes {
         return cliErrorResult("conflict", "该账号仍有绑定会话，仅支持修改名称；如需更改目录请新建账号");
       }
     }
-    this.store.audit("cli.account_upsert", "device", deviceId, { sessionId: request.sessionId, engine: input.engine, id: input.id });
+    // Never log the key.
+    this.store.audit("cli.account_upsert", "device", deviceId, { sessionId: request.sessionId, engine: input.engine, id: input.id, ...(input.api ? { baseUrl: input.api.baseUrl } : {}) });
     const result = await this.hub.upsertAccount(request.sessionId, deviceId, input);
     return { status: 200, body: result };
+  }
+
+  /** Endpoint and key pairs in the computer's shell aliases: what is there, or saving the chosen ones. */
+  private async shellAccounts(request: CliRouteRequest, data: Record<string, unknown>, save = false): Promise<CliRouteResult> {
+    const { deviceId } = data;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    if (!save) return { status: 200, body: await this.hub.scanShellAccounts(request.sessionId, deviceId) };
+    const ids = parseCliShellImportIds(data.ids);
+    if (!ids) return cliErrorResult("invalid");
+    this.store.audit("cli.account_shell_import", "device", deviceId, { sessionId: request.sessionId, count: ids.length });
+    return { status: 200, body: await this.hub.importShellAccounts(request.sessionId, deviceId, ids) };
   }
 
   private async removeAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
@@ -1785,6 +1803,8 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/accounts/remove",
   "/api/cli-agents/accounts/default",
   "/api/cli-agents/accounts/probe",
+  "/api/cli-agents/accounts/shell-scan",
+  "/api/cli-agents/accounts/shell-import",
   "/api/cli-agents/harnesses/status",
   "/api/cli-agents/harnesses/install",
   "/api/cli-agents/harnesses/upgrade",

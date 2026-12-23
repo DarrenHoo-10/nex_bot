@@ -300,7 +300,8 @@ async function connectCodexProcess(
 
 /** Give a new CLI chat a durable ID before the terminal waits for its first message. */
 export async function prepareCodexThread(
-  input: { executable: string; home: string; cwd: string },
+  // A chat keeps the provider it starts with, so a launch that sets one has to start the chat with it too.
+  input: { executable: string; home: string; cwd: string; modelProvider?: string },
   options: Pick<ProxyConnectorOptions, "platform" | "env"> = {},
 ): Promise<string> {
   const peer = await connectCodexProcess({ ...options, codexPath: async () => input.executable }, input.home, "stdio", input.cwd);
@@ -310,7 +311,7 @@ export async function prepareCodexThread(
     const timeout = 6_000;
     await rpc.request("initialize", { clientInfo: { name: "nexbot", title: "NexBot", version: "1" }, capabilities: null }, timeout);
     rpc.notify("initialized");
-    const result = await rpc.request("thread/start", { cwd: input.cwd }, timeout);
+    const result = await rpc.request("thread/start", { cwd: input.cwd, ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}) }, timeout);
     const id = rec(result.thread)?.id;
     if (!isCliNativeId(id)) throw new DaemonError("unknown", "Codex 没有返回会话 ID");
     // Codex lazily creates the rollout. Naming the blank thread persists it without submitting a turn.

@@ -25,6 +25,23 @@ describe("cli-accounts protocol contracts", () => {
     expect(isCliAccountId("a".repeat(129))).toBe(false);
   });
 
+  it("accepts an endpoint and key on the way in and never passes a key on", () => {
+    const api = { baseUrl: "https://api.example.com/anthropic/", key: " sk-1 ", model: "glm-5" };
+    expect(parseCliAccountUpsertInput({ engine: "claude", name: "GLM", api, team: true })).toEqual({
+      engine: "claude", name: "GLM", api: { baseUrl: "https://api.example.com/anthropic", key: "sk-1", model: "glm-5" }, team: true,
+    });
+    for (const bad of [
+      { ...api, baseUrl: "ftp://x" }, { ...api, baseUrl: "https://u:p@x.com" }, { ...api, baseUrl: "https://x.com?k=1" },
+      { ...api, key: "sk 1" }, { ...api, key: "sk-1\nx: y" }, { ...api, model: "a b" },
+    ]) expect(parseCliAccountUpsertInput({ engine: "claude", name: "GLM", api: bad })).toBeNull();
+    expect(parseCliAccountUpsertInput({ engine: "agy", name: "GLM", api })).toBeNull();
+
+    const view = { id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "", status: "ok" };
+    expect(parseCliAccountView({ ...view, team: false, api: { ...api, keyHint: "abcd" } })).toEqual({
+      ...view, api: { baseUrl: "https://api.example.com/anthropic", keyHint: "abcd", model: "glm-5" },
+    });
+  });
+
   it("parses upsert, auth start, and auth submit payloads strictly", () => {
     expect(parseCliAccountUpsertInput({ engine: "claude", name: "  Work  " })).toEqual({
       engine: "claude",

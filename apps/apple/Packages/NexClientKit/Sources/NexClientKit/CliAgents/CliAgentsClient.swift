@@ -476,14 +476,38 @@ extension CoreClient {
         return r.accounts?.values ?? []
     }
 
+    /// What this computer's NexBot can do besides sign-ins; an older one can do neither.
+    public func cliAccountSupport(deviceId: String) async throws -> (api: Bool, shell: Bool) {
+        struct Response: Decodable, Sendable { let api: Bool?; let shell: Bool? }
+        let r: Response = try await get(Self.cliBase + "/accounts", query: [("deviceId", deviceId)])
+        return (r.api == true, r.shell == true)
+    }
+
+    /// Endpoint and key pairs in the computer's shell aliases, without the keys.
+    public func cliScanShellAccounts(deviceId: String) async throws -> [CliShellImport] {
+        struct Body: Encodable { let deviceId: String }
+        struct Response: Decodable, Sendable { let imports: LossyList<CliShellImport>? }
+        let r: Response = try await post(Self.cliBase + "/accounts/shell-scan", body: Body(deviceId: deviceId), timeout: 30)
+        return r.imports?.values ?? []
+    }
+
+    public func cliImportShellAccounts(deviceId: String, ids: [String]) async throws -> [CliAccountView] {
+        struct Body: Encodable { let deviceId: String; let ids: [String] }
+        struct Response: Decodable, Sendable { let accounts: LossyList<CliAccountView>? }
+        let r: Response = try await post(Self.cliBase + "/accounts/shell-import", body: Body(deviceId: deviceId, ids: ids), timeout: 45)
+        return r.accounts?.values ?? []
+    }
+
     public func cliUpsertAccount(deviceId: String, input: CliAccountUpsertInput) async throws -> CliAccountView {
         struct Body: Encodable {
             let deviceId: String; let id: String?; let engine: String; let name: String
             let sharedHome: Bool?; let configDir: String?; let mainDir: String?
+            let api: CliAccountApiInput?; let team: Bool?
         }
         struct Response: Decodable, Sendable { let account: CliAccountView }
         let body = Body(deviceId: deviceId, id: input.id, engine: input.engine.rawValue, name: input.name,
-                        sharedHome: input.sharedHome, configDir: input.configDir, mainDir: input.mainDir)
+                        sharedHome: input.sharedHome, configDir: input.configDir, mainDir: input.mainDir,
+                        api: input.api, team: input.team)
         let r: Response = try await post(Self.cliBase + "/accounts/upsert", body: body)
         return r.account
     }

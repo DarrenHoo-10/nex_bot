@@ -372,7 +372,8 @@ struct AgentNewSessionPage: View {
     #endif
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
-    @State private var accountByKey: [String: String] = [:]
+    /// The account last picked for each computer and CLI.
+    @State private var accountByKey = savedCliAccounts()
     @State private var managingAccounts = false
     @State private var managingAuthAccountId: String? = nil
     @State private var dir: AgentDirChoice?
@@ -482,6 +483,7 @@ struct AgentNewSessionPage: View {
     }
     private var accountError: String? {
         guard accountUnauth, let acc = activeAccount else { return nil }
+        if acc.api != nil { return "\(agentName(engine))「\(acc.name)」\(acc.statusDetail ?? "配置不可用")" }
         let suffix = acc.status == .unauth ? "未登录" : acc.status == .missing ? "目录缺失" : "配置冲突"
         return "\(agentName(engine))「\(acc.name)」\(suffix)"
     }
@@ -918,7 +920,7 @@ struct AgentNewSessionPage: View {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
                     } else if accountUnauth, let acc = activeAccount, supportsAccounts {
-                        Button("前往登录") {
+                        Button(acc.api != nil ? "编辑配置" : "前往登录") {
                             managingAuthAccountId = acc.id
                             managingAccounts = true
                         }
@@ -1179,7 +1181,7 @@ struct AgentNewSessionPage: View {
     }
 
     private var accountStatusColor: Color? {
-        activeAccount.flatMap { cliAccountStatusLabel($0.status)?.color }
+        activeAccount.flatMap { cliAccountStatusLabel($0)?.color }
     }
 
     private var desktopBranchLabel: String {
@@ -1251,6 +1253,8 @@ struct AgentNewSessionPage: View {
                     chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
                 }
                 accountByKey["\(deviceId)\n\(engine.rawValue)"] = acc.id
+                // The default is not a pick: a later change of default should reach the next form too.
+                saveCliAccount(acc.isDefault ? nil : acc.id, deviceId: deviceId, engine: engine)
                 picker = nil
             },
             onManageAccounts: {
@@ -2725,7 +2729,7 @@ struct AgentMacModelPopover: View {
                         HStack(spacing: 6) {
                             Image(systemName: "key")
                                 .font(.system(size: 12, weight: .medium))
-                            Text("管理账号…")
+                            Text("管理账号与 API…")
                                 .font(Theme.font(12.5, weight: .medium))
                             Spacer(minLength: 0)
                         }
@@ -3101,7 +3105,7 @@ struct AgentComposerModelOptions: View {
                         HStack(spacing: 7) {
                             Image(systemName: "key")
                                 .font(.system(size: 12.5, weight: .medium))
-                            Text("管理账号…")
+                            Text("管理账号与 API…")
                                 .font(Theme.font(13, weight: .medium))
                             Spacer(minLength: 0)
                         }

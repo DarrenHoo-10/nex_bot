@@ -39,6 +39,41 @@ public struct CliAccountWeeklyWindow: Sendable, Hashable, Codable {
     }
 }
 
+/// An API configuration as other devices see it. The key itself stays on the computer that runs it.
+public struct CliAccountApi: Sendable, Hashable, Codable {
+    public var baseUrl: String
+    public var keyHint: String
+    public var model: String?
+
+    public init(baseUrl: String, keyHint: String = "", model: String? = nil) {
+        self.baseUrl = baseUrl
+        self.keyHint = keyHint
+        self.model = model
+    }
+
+    public var host: String {
+        guard let url = URL(string: baseUrl), let host = url.host() else { return baseUrl }
+        return url.port.map { "\(host):\($0)" } ?? host
+    }
+
+    public var summary: String {
+        [host, model].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+/// One shell alias or function on the computer that starts a CLI with its own endpoint and key.
+public struct CliShellImport: Sendable, Hashable, Identifiable, Decodable {
+    public var id: String
+    public var name: String
+    public var engine: CliEngine
+    public var baseUrl: String
+    public var keyHint: String
+    public var model: String?
+    public var added: Bool
+
+    public var api: CliAccountApi { .init(baseUrl: baseUrl, keyHint: keyHint, model: model) }
+}
+
 public struct CliAccountView: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var deviceId: String?
@@ -52,6 +87,10 @@ public struct CliAccountView: Sendable, Hashable, Identifiable, Codable {
     public var status: CliAccountStatus
     public var statusDetail: String?
     public var weekly: [CliAccountWeeklyWindow]?
+    /// Set when this account is an endpoint and key rather than a sign-in.
+    public var api: CliAccountApi?
+    /// Lead agents may pick this account for their workers.
+    public var team: Bool?
 
     public init(
         id: String,
@@ -65,7 +104,9 @@ public struct CliAccountView: Sendable, Hashable, Identifiable, Codable {
         dirLabel: String = "",
         status: CliAccountStatus = .unknown,
         statusDetail: String? = nil,
-        weekly: [CliAccountWeeklyWindow]? = nil
+        weekly: [CliAccountWeeklyWindow]? = nil,
+        api: CliAccountApi? = nil,
+        team: Bool? = nil
     ) {
         self.id = id
         self.deviceId = deviceId
@@ -79,6 +120,8 @@ public struct CliAccountView: Sendable, Hashable, Identifiable, Codable {
         self.status = status
         self.statusDetail = statusDetail
         self.weekly = weekly
+        self.api = api
+        self.team = team
     }
 }
 
@@ -102,6 +145,19 @@ public struct CliAuthFlowView: Sendable, Hashable, Identifiable, Codable {
     }
 }
 
+public struct CliAccountApiInput: Sendable, Encodable {
+    public var baseUrl: String
+    /// Nil keeps the saved key.
+    public var key: String?
+    public var model: String
+
+    public init(baseUrl: String, key: String? = nil, model: String = "") {
+        self.baseUrl = baseUrl
+        self.key = key
+        self.model = model
+    }
+}
+
 public struct CliAccountUpsertInput: Sendable, Encodable {
     public var id: String?
     public var engine: CliEngine
@@ -109,14 +165,19 @@ public struct CliAccountUpsertInput: Sendable, Encodable {
     public var sharedHome: Bool?
     public var configDir: String?
     public var mainDir: String?
+    public var api: CliAccountApiInput?
+    public var team: Bool?
 
-    public init(id: String? = nil, engine: CliEngine, name: String, sharedHome: Bool? = nil, configDir: String? = nil, mainDir: String? = nil) {
+    public init(id: String? = nil, engine: CliEngine, name: String, sharedHome: Bool? = nil, configDir: String? = nil, mainDir: String? = nil,
+                api: CliAccountApiInput? = nil, team: Bool? = nil) {
         self.id = id
         self.engine = engine
         self.name = name
         self.sharedHome = sharedHome
         self.configDir = configDir
         self.mainDir = mainDir
+        self.api = api
+        self.team = team
     }
 }
 
