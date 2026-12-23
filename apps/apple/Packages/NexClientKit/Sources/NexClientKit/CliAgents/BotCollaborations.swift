@@ -44,26 +44,37 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var open: Bool { endedAt == nil }
+    /// One Agent on its own: roles would say nothing.
+    public var alone: Bool { members.count == 1 }
     public var state: (label: String, tone: Tone) {
         if !requests.isEmpty || status == "needs_user" { return ("等你决定", .waiting) }
         switch status {
         case "accepted": return ("已完成", .done)
-        case "cancelled": return ("已取消", .idle)
+        case "cancelled": return ("已停止", .idle)
         case "reviewing": return ("验收中", .running)
-        default: return ("协作中", .running)
+        default: return (alone ? "进行中" : "协作中", .running)
         }
     }
     public func state(of member: Member) -> (label: String, tone: Tone) {
         if member.status == "waiting" || requests.contains(where: { $0.key == member.sessionKey }) { return ("等你决定", .waiting) }
         switch member.status {
         case "starting": return ("准备中", .idle)
-        case "running": return (member.round > 1 ? "第 \(member.round) 轮" : member.lead ? "带队中" : "进行中", .running)
+        case "running": return (member.round > 1 ? "第 \(member.round) 轮" : member.lead && !alone ? "带队中" : "进行中", .running)
         case "failed": return ("失败", .failed)
         case "stopped": return ("已停止", .idle)
         default:
-            if let findings = member.findings, findings > 0 { return ("\(findings) 个问题", .waiting) }
+            // The waiting colour means the user must act. A reviewer's findings go back to the worker by themselves.
+            if let findings = member.findings, findings > 0 { return ("\(findings) 个问题", .running) }
             return ("已完成", .done)
         }
+    }
+    /// Who is moving the work right now, for one line outside the card: the last worker still running, else the lead.
+    public var currentStep: String {
+        if let request = requests.first { return request.inlineTitle }
+        if status == "needs_user", let question { return question }
+        let running = members.filter { $0.status == "running" }
+        guard let member = running.last(where: { !$0.lead }) ?? running.first else { return state.label }
+        return "\(member.label) \(member.activity)"
     }
     /// "6 个文件 · 审查 2 轮"
     public var facts: String {
@@ -87,27 +98,72 @@ public extension CliRequest {
     var inlineTitle: String { questions?.first?.question ?? (summary.isEmpty ? tool : summary) }
 }
 
-/// The collaborations of the Bots on screen. Cards read it; one loop per Bot refreshes it while any is open.
+/// Every Bot's open collaborations and the finished ones of the chats opened so far. Cards, the bar above the composer
+/// and the contact list read it; one loop refreshes it while any is open.
 @MainActor @Observable public final class BotCollaborationFeed {
     private struct Page: Decodable, Sendable { let collaborations: [BotCollaboration] }
     public private(set) var byID: [String: BotCollaboration] = [:]
     /// Dispatches whose first message has been shown: their later markers fold into that card.
     public private(set) var placed: Set<String> = []
-    @ObservationIgnored private var loading: [String: Task<Void, Never>] = [:]
+    /// Cards the reader can see right now.
+    public private(set) var visible: Set<String> = []
+    public struct Jump: Equatable, Sendable {
+        public let botID, messageID: String
+        public init(botID: String, messageID: String) { self.botID = botID; self.messageID = messageID }
+    }
+    /// The message a chat should scroll to. That chat clears it.
+    public var jump: Jump?
+    @ObservationIgnored private var loading: (botID: String, task: Task<Void, Never>)?
+    @ObservationIgnored private var loadedAt = Date.distantPast
     public init() {}
 
     public func place(_ id: String) { if !placed.contains(id) { placed.insert(id) } }
+    public func setVisible(_ id: String, _ value: Bool) {
+        if value { if !visible.contains(id) { visible.insert(id) } } else if visible.contains(id) { visible.remove(id) }
+    }
+
+    /// Open ones, whoever waits for the user first, then the newest.
+    public func open(_ botID: String) -> [BotCollaboration] {
+        byID.values.filter { $0.open && $0.botId == botID }.sorted {
+            let (a, b) = ($0.state.tone == .waiting, $1.state.tone == .waiting)
+            return a == b ? $0.createdAt > $1.createdAt : a
+        }
+    }
 
     public func load(_ botID: String, client: CoreClient) async {
-        if let task = loading[botID] { return await task.value }
+        if let loading {
+            await loading.task.value
+            if loading.botID == botID { return }
+        }
         let task = Task {
             // An older Core has no such route: the chat keeps its plain markers.
-            guard let page: Page = try? await client.get("/api/bots/collaborations", query: [("botId", botID)]) else { return }
-            for item in page.collaborations where byID[item.id] != item { byID[item.id] = item }
+            let query = botID.isEmpty ? [] : [("botId", botID)]
+            guard let page: Page = try? await client.get("/api/bots/collaborations", query: query) else { return }
+            var next = byID
+            let ids = Set(page.collaborations.map(\.id))
+            for item in byID.values where item.open && !ids.contains(item.id) { next[item.id] = nil }
+            for item in page.collaborations { next[item.id] = item }
+            if next != byID { byID = next }
         }
-        loading[botID] = task
+        loading = (botID, task)
+        loadedAt = Date()
         await task.value
-        loading[botID] = nil
+        if loading?.task == task { loading = nil }
     }
-    public func hasOpen(_ botID: String) -> Bool { byID.values.contains { $0.botId == botID && $0.open } }
+
+    /// Restarted by every workspace change, so changes arriving together share one request.
+    public func follow(_ botID: String, client: CoreClient) async {
+        let early = 1 - Date().timeIntervalSince(loadedAt)
+        if early > 0 { try? await Task.sleep(for: .seconds(early)) }
+        while !Task.isCancelled {
+            await load(botID, client: client)
+            guard byID.values.contains(where: \.open) else { return }
+            try? await Task.sleep(for: .seconds(3))
+        }
+    }
+
+    public func stop(_ item: BotCollaboration, client: CoreClient) async throws {
+        try await client.post("/api/bots/collaborations/stop", body: ["id": item.id])
+        await load(item.botId, client: client)
+    }
 }

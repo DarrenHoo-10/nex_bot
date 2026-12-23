@@ -28,8 +28,14 @@ export const CollaborationContext = createContext<CollaborationStore | null>(nul
 export const useCollaborations = () => useContext(CollaborationContext);
 
 const EMPTY: BotCollaboration[] = [];
+/** Finished work seen earlier stays, so returning to a chat shows its cards at once. */
+function merge(current: BotCollaboration[], next: BotCollaboration[]): BotCollaboration[] {
+  const ids = new Set(next.map((item) => item.id));
+  return [...next, ...current.filter((item) => !collaborationOpen(item) && !ids.has(item.id))];
+}
+
 /** `revision` changes when a chat does, which is when a dispatch starts or ends. */
-export function useBotCollaborations(enabled: boolean, revision: unknown) {
+export function useBotCollaborations(enabled: boolean, botId: string, revision: unknown) {
   const [list, setList] = useState(EMPTY);
   const signature = useRef("[]");
   const [nonce, setNonce] = useState(0);
@@ -42,12 +48,12 @@ export function useBotCollaborations(enabled: boolean, revision: unknown) {
     const load = async () => {
       window.clearTimeout(timer);
       try {
-        const next = await api<BotCollaborationList>("bots/collaborations", undefined, controller.signal);
+        const next = await api<BotCollaborationList>(`bots/collaborations${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, undefined, controller.signal);
         if (controller.signal.aborted || !Array.isArray(next.collaborations)) return;
         const text = JSON.stringify(next.collaborations);
         if (text !== signature.current) {
           signature.current = text;
-          setList(next.collaborations);
+          setList((current) => merge(current, next.collaborations));
         }
       } catch { /* An older Core has no such route: the chat keeps its plain markers. */ }
       if (!controller.signal.aborted && active && !document.hidden) timer = window.setTimeout(() => void load(), 2500);
@@ -56,7 +62,7 @@ export function useBotCollaborations(enabled: boolean, revision: unknown) {
     document.addEventListener("visibilitychange", visible, { signal: controller.signal });
     void load();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [enabled, revision, active, nonce]);
+  }, [enabled, botId, revision, active, nonce]);
   const byId = useMemo(() => new Map(list.map((item) => [item.id, item])), [list]);
   return { list, byId, reload };
 }

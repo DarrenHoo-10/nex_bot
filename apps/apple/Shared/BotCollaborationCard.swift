@@ -5,36 +5,145 @@ import NexClientKit
 struct BotDispatchRow: View {
     let message: AgentMessage
     let workspace: WorkspaceStore
+    /// Answers the Bot's own question from the composer.
+    let reply: (BotCollaboration) -> Void
     let open: (String) -> Void
-    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         let feed = workspace.collaborations
         let item = message.cliDispatchID.flatMap { feed.byID[$0] }
-        Group {
-            if let item, message.cliDispatchEvent == "start" {
-                BotCollaborationCard(item: item, workspace: workspace, open: open)
-            } else if let item, feed.placed.contains(item.id) {
-                EmptyView()
-            } else if let key = message.cliSessionKey {
-                CliDispatchMarkerView(message: message) { open(key) }
+        if let item, message.cliDispatchEvent == "start" {
+            BotCollaborationCard(item: item, workspace: workspace, reply: reply, open: open)
+                .modifier(ReportsVisibility { feed.setVisible(item.id, $0) })
+                .onAppear { feed.place(item.id) }
+        } else if let item, feed.placed.contains(item.id) {
+            EmptyView()
+        } else if let key = message.cliSessionKey {
+            CliDispatchMarkerView(message: message) { open(key) }
+        }
+    }
+}
+
+private struct ReportsVisibility: ViewModifier {
+    let change: (Bool) -> Void
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.onScrollVisibilityChange(threshold: 0.35, change).onDisappear { change(false) }
+        } else {
+            content.onAppear { change(true) }.onDisappear { change(false) }
+        }
+    }
+}
+
+/// Keeps the collaborations fresh for the whole workspace. A view of its own, so a poll redraws nothing else.
+struct CollaborationFollower: View {
+    let workspace: WorkspaceStore
+    @Environment(\.scenePhase) private var phase
+
+    private struct Key: Equatable { let sync: SyncIdentity?, botID: String, active: Bool }
+
+    var body: some View {
+        let key = Key(sync: workspace.sync, botID: workspace.selectedBotID ?? "", active: phase != .background)
+        Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+            .task(id: key) {
+                guard key.active, key.sync != nil else { return }
+                await workspace.collaborations.follow(key.botID, client: workspace.client)
             }
+    }
+}
+
+/// What this Bot still has running, above the composer while its card is out of sight.
+struct CollaborationDock: View {
+    let workspace: WorkspaceStore
+    let conversation: ConversationStore
+    let open: (String) -> Void
+    /// The first visibility report comes after layout; until then a card on screen would flash its bar.
+    @State private var ready = false
+
+    var body: some View {
+        let feed = workspace.collaborations
+        let items = feed.open(conversation.botID).filter { !feed.visible.contains($0.id) }
+        VStack(spacing: 0) {
+            if ready, let first = items.first { bar(first, more: items.count - 1) }
         }
-        .task(id: "\(message.id)|\(message.cliDispatchStatus ?? "")|\(phase == .active)") {
-            guard message.cliDispatchEvent == "start", phase == .active else { return }
-            repeat {
-                await feed.load(message.botID, client: workspace.client)
-                if let id = message.cliDispatchID, feed.byID[id] != nil { feed.place(id) }
-                guard let id = message.cliDispatchID, feed.byID[id]?.open == true else { return }
-                try? await Task.sleep(for: .seconds(3))
-            } while !Task.isCancelled
+        .task(id: "\(conversation.botID)|\(conversation.isLoaded)") {
+            ready = false
+            guard conversation.isLoaded else { return }
+            try? await Task.sleep(for: .milliseconds(450))
+            if !Task.isCancelled { ready = true }
         }
+    }
+
+    private func bar(_ item: BotCollaboration, more: Int) -> some View {
+        let waiting = item.state.tone == .waiting
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return Button { show(item) } label: {
+            HStack(spacing: 10) {
+                CollaborationMarks(members: item.members.prefix(4))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.title).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
+                    Text(item.currentStep).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if more > 0 { Text("还有 \(more) 个").font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize() }
+                Text(waiting ? "去决定" : item.state.label).font(Theme.font(13, weight: .semibold))
+                    .foregroundStyle(waiting ? Theme.approval : Theme.foreground).fixedSize()
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8).frame(minHeight: 50)
+            .glass(shape, strong: true, lift: .card).contentShape(shape)
+        }
+        .plainActionFeedback()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(item.title)，\(item.state.label)，\(item.currentStep)")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func show(_ item: BotCollaboration) {
+        if let message = conversation.messages.last(where: { $0.cliDispatchID == item.id && $0.cliDispatchEvent == "start" }) {
+            workspace.collaborations.jump = .init(botID: conversation.botID, messageID: message.id)
+        } else if let key = item.members.first?.sessionKey { open(key) }
+    }
+}
+
+/// Brings the card a bar points at into view.
+struct CollaborationJump: ViewModifier {
+    let workspace: WorkspaceStore
+    let botID: String
+    let scroll: (String) -> Void
+    func body(content: Content) -> some View {
+        content.onChange(of: workspace.collaborations.jump) { _, target in
+            guard let target, target.botID == botID else { return }
+            workspace.collaborations.jump = nil
+            scroll("msg:\(target.messageID)")
+        }
+    }
+}
+
+/// Who is on it, overlapping, without names.
+private struct CollaborationMarks: View {
+    let members: ArraySlice<BotCollaboration.Member>
+    var body: some View {
+        HStack(spacing: -7) {
+            ForEach(members) { member in
+                AgentEngineIcon(engine: member.engine, size: 18, showStatusDot: false)
+                    .padding(3).background(Theme.card, in: Circle())
+            }
+        }.accessibilityHidden(true)
+    }
+}
+
+/// The contact list's second line while a Bot has work open.
+extension WorkspaceStore {
+    func collaborationLine(_ botID: String) -> (text: String, waiting: Bool)? {
+        guard let item = collaborations.open(botID).first else { return nil }
+        return item.state.tone == .waiting ? ("等你决定：" + item.currentStep, true) : (item.currentStep, false)
     }
 }
 
 struct BotCollaborationCard: View {
     let item: BotCollaboration
     let workspace: WorkspaceStore
+    let reply: (BotCollaboration) -> Void
     let open: (String) -> Void
     @State private var toggled: Bool?
 
@@ -46,9 +155,12 @@ struct BotCollaborationCard: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(item.title).font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
-                        if !expanded { facts }
+                        if !expanded {
+                            if item.open { Text(item.currentStep).font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(1) } else { facts }
+                        }
                     }
                     Spacer(minLength: 4)
+                    if !expanded { CollaborationMarks(members: item.members.prefix(3)) }
                     Text(item.state.label).font(Theme.font(13, weight: .medium)).foregroundStyle(color(item.state.tone)).fixedSize()
                     clock
                     Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
@@ -62,17 +174,26 @@ struct BotCollaborationCard: View {
                 BotCollaborationAsk(request: request, who: item.members.first { $0.sessionKey == request.key }?.label, workspace: workspace,
                                     answered: { await workspace.collaborations.load(item.botId, client: workspace.client) }, open: open)
             }
-            if item.status == "needs_user", let question = item.question {
-                Text(question).font(Theme.font(14, weight: .semibold)).padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.approval.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            if item.status == "needs_user", item.requests.isEmpty, let question = item.question {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(question).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                    CollaborationChoice(title: "回复", primary: true) { reply(item) }
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.approval.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            if expanded && !item.open { facts.padding(.horizontal, 10).padding(.bottom, 8) }
+            if expanded {
+                if item.open { StopCollaboration(item: item, workspace: workspace) }
+                else { facts.padding(.horizontal, 10).padding(.bottom, 8) }
+            }
         }
         .padding(6)
         .frame(maxWidth: 600, alignment: .leading)
         .background(Theme.inset, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 6)
+        // Finishing folds the card, also for someone who had opened it by hand.
+        .onChange(of: item.open) { toggled = nil }
     }
 
     @ViewBuilder private var facts: some View {
@@ -107,7 +228,7 @@ struct BotCollaborationCard: View {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 7) {
                         Text(member.label).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
-                        Text(member.role).font(Theme.font(13)).foregroundStyle(Theme.muted)
+                        if !item.alone { Text(member.role).font(Theme.font(13)).foregroundStyle(Theme.muted) }
                     }
                     Text(member.activity).font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(1)
                 }
@@ -121,7 +242,8 @@ struct BotCollaborationCard: View {
         }
         .buttonStyle(.plain).disabled(member.sessionKey == nil)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(member.label)，\(member.role)，\(member.activity)，\(state.label)")
+        .accessibilityLabel("\(member.label)，\(item.alone ? "" : member.role + "，")\(member.activity)，\(state.label)")
+        .accessibilityHint("查看会话")
         .accessibilityAddTraits(.isButton)
     }
 
@@ -136,13 +258,73 @@ struct BotCollaborationCard: View {
     }
 }
 
+private struct CollaborationChoice: View {
+    let title: String
+    var primary = false
+    var chosen = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if chosen { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
+                Text(title).font(Theme.font(14, weight: .medium)).multilineTextAlignment(.leading)
+            }
+            .foregroundStyle(primary ? Theme.primaryForeground : Theme.foreground)
+            .padding(.horizontal, 14).padding(.vertical, 8).frame(minHeight: 44)
+            .background(primary ? Theme.primary : Theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }.plainActionFeedback()
+    }
+}
+
+/// Asks once in place, then stops everyone on it.
+private struct StopCollaboration: View {
+    let item: BotCollaboration
+    let workspace: WorkspaceStore
+    @State private var asking = false
+    @State private var busy = false
+    @State private var error = ""
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(asking ? (item.alone ? "停下来？" : "停下所有成员？") : error).font(Theme.font(13))
+                .foregroundStyle(asking ? Theme.muted : Theme.danger)
+            Spacer(minLength: 8)
+            if asking {
+                action("不停", Theme.foreground) { asking = false }
+                action(busy ? "正在停止…" : "停止", Theme.danger, run: stop)
+            } else {
+                action("停止", Theme.muted) { error = ""; asking = true }
+            }
+        }
+        .padding(.leading, 10).disabled(busy)
+    }
+
+    private func action(_ title: String, _ color: Color, run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            Text(title).font(Theme.font(13, weight: .medium)).foregroundStyle(color)
+                .padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
+        }.plainActionFeedback()
+    }
+
+    private func stop() {
+        busy = true
+        Task {
+            defer { busy = false; asking = false }
+            do { try await workspace.collaborations.stop(item, client: workspace.client) }
+            catch { self.error = CoreError.wrap(error).message }
+        }
+    }
+}
+
 private struct BotCollaborationAsk: View {
     let request: CliRequest
     let who: String?
     let workspace: WorkspaceStore
     let answered: () async -> Void
     let open: (String) -> Void
-    @State private var busy = false
+    /// Stays marked until Core drops the request, so nothing jumps back between the tap and the next refresh.
+    @State private var chosen: String?
     @State private var error = ""
 
     var body: some View {
@@ -160,36 +342,27 @@ private struct BotCollaborationAsk: View {
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.approval.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .disabled(busy)
+        .disabled(chosen != nil)
     }
 
     @ViewBuilder private var buttons: some View {
         if let choices = request.inlineChoices {
             ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
-                button(choice.label, primary: index == 0) { answer(choice) }
+                CollaborationChoice(title: choice.label, primary: chosen.map { $0 == choice.label } ?? (index == 0), chosen: chosen == choice.label) { answer(choice) }
             }
         } else {
-            button("去处理", primary: true) { open(request.key) }
+            CollaborationChoice(title: "去处理", primary: true) { open(request.key) }
         }
     }
 
-    private func button(_ title: String, primary: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(Theme.font(14, weight: .medium)).foregroundStyle(primary ? Theme.primaryForeground : Theme.foreground)
-                .padding(.horizontal, 14).frame(minHeight: 44)
-                .background(primary ? Theme.primary : Theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }.buttonStyle(.plain)
-    }
-
     private func answer(_ choice: CliRequest.Choice) {
-        busy = true
+        chosen = choice.label
         error = ""
         Task {
-            defer { busy = false }
             do {
                 try await workspace.client.cliAnswer(id: request.id, decision: choice.decision, answers: choice.answers)
                 await answered()
-            } catch { self.error = CoreError.wrap(error).message }
+            } catch { self.error = CoreError.wrap(error).message; chosen = nil }
         }
     }
 }

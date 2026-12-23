@@ -332,6 +332,10 @@ struct ChatView: View {
                         } else {
                             transcriptReader(conv)
                         }
+                        if messageSelection == nil {
+                            CollaborationDock(workspace: workspace, conversation: conv) { AgentNotifier.shared.onOpenCliSession?($0) }
+                                .padding(.horizontal, 12).background(Theme.canvas)
+                        }
                         bottomInsetBar(conv)
                             .iosKeyboardDismissScope(bridge: keyboardDismissGuard)
                             .background(Theme.canvas.ignoresSafeArea(edges: .bottom))
@@ -638,6 +642,7 @@ struct ChatView: View {
                 .onChange(of: conv.sendRevision) { follow.latest(proxy) }
                 .task(id: unreadKey) { applyUnreadScroll(conv, proxy: proxy) }
                 .task(id: focusKey) { await scrollToFocused(proxy) }
+                .modifier(CollaborationJump(workspace: workspace, botID: botID) { follow.jump(proxy, to: $0, anchor: .center, animation: .easeOut(duration: 0.2)) })
                 .debugCommand { command, arg in
                     switch command {
                     case "scroll":
@@ -903,6 +908,10 @@ struct ChatView: View {
                            },
                            onConnectAsk: { nav.openSettings(for: $0) },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
+                           onReplyCollaboration: { item in
+                               quote = QuoteDraft(author: bot?.name ?? "Agent", text: item.question ?? item.title)
+                               nav.composerFocusBotID = botID
+                           },
                            onOpenStep: { step in Task { await openStep(step) } },
                            onOpenFile: { path in openFile(path) },
                            onOpenPeer: { nav.openChat($0) },

@@ -2896,7 +2896,7 @@ export function AgentDesktop() {
   }, []);
 
   const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
-  const collaborations = useBotCollaborations(agentSection, state?.sync.revision);
+  const collaborations = useBotCollaborations(agentSection, botId, state?.sync.revision);
   const openHere = useMemo(() => openCollaborations(collaborations.list, botId), [collaborations.list, botId]);
   // One line per Bot in the contact list, so whoever waits for the user is found without opening each chat.
   const contactWork = useMemo(() => {

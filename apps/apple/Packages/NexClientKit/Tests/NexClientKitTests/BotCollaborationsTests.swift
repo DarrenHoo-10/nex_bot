@@ -18,7 +18,30 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertEqual(item.state.label, "等你决定")
         XCTAssertEqual(item.members.map(\.label), ["Claude", "AGY", "Codex"])
         XCTAssertEqual(item.members.map { item.state(of: $0).label }, ["带队中", "等你决定", "2 个问题"])
+        // Findings return to the worker by themselves, so they never use the colour that asks for the user.
+        XCTAssertEqual(item.state(of: item.members[2]).tone, .running)
+        XCTAssertEqual(item.currentStep, "429 还是排队？")
         XCTAssertEqual(item.facts, "6 个文件 · 审查 1 轮")
         XCTAssertEqual(item.requests.first?.inlineChoices?.first?.answers, ["429 还是排队？": "429"])
+    }
+
+    func testOneAgentHasNoTeamWords() throws {
+        let json = #"""
+        {"id":"d2","botId":"b1","title":"查日志","status":"running","members":[
+          {"name":"lead","lead":true,"engine":"codex","role":"把关","sessionKey":"dev:codex:a","status":"running","activity":"正在读取文件","round":1}],
+         "requests":[],"question":null,"changes":null,"createdAt":1000,"endedAt":null}
+        """#
+        let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+        XCTAssertEqual(item.state.label, "进行中")
+        XCTAssertEqual(item.state(of: item.members[0]).label, "进行中")
+        XCTAssertEqual(item.currentStep, "Codex 正在读取文件")
+    }
+
+    func testTeamRolesAreReadButNotSentWithTargets() throws {
+        let json = #"{"primary":{"deviceId":null,"engine":null,"model":"","effort":""},"fallback":null,"team":[{"role":"审查","engine":"codex","model":"","effort":""}]}"#
+        let config = try JSONDecoder().decode(CliDispatchConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(config.team.map(\.role), ["审查"])
+        XCTAssertTrue(config.isEmpty, "a Bot that only sets roles still follows the global target")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(config), as: UTF8.self).contains("team"))
     }
 }
