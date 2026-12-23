@@ -1,5 +1,5 @@
 /* NexBot identity: a quiet, expressive companion with state-driven motion. */
-.nex-brand-mark { display: block; flex-shrink: 0; border-radius: 24%; }
+.nex-agent-mark { display: inline-flex; flex: none; }
 .agent-glyph .companion-badge { width: 8px; height: 8px; box-sizing: content-box; z-index: 2; background: #398b76; }
 .agent-glyph .state-approval { background: #d79a37; }
 .agent-glyph .state-failed { background: #c15f55; }
