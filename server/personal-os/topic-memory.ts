@@ -4,6 +4,7 @@ import { CORE_MEMORY_TOKENS, CoreMemory, parseTopic, type CoreContent, type Core
 import { embeddingHash, matchExpression, queryTerms, unpackVector } from './retrieval-index.ts';
 import type { EmbeddingSettings } from './retrieval-config.ts';
 import type { AssistantMemory } from './assistant-memory.ts';
+import { TruncatedOutput } from './assistant-model.ts';
 import { RequestDropped } from './memory-organizer.ts';
 
 // Topic entries (docs/plans/memory-recall.md sections 4.5, 4.9 and 5). A topic is the unit of recall: a title, a short
@@ -203,13 +204,13 @@ export class TopicMemory {
     const apart = (items: Item[]) => [items.filter((item) => sensitivity(item.row) === 'normal'), items.filter((item) => sensitivity(item.row) === 'restricted')].flatMap(group);
     const groups = apart(loose), factGroups = apart(looseFacts);
     // What fits one request: the instruction, the topic's body and the facts, leaving room for the answer.
-    const room = Math.max(1000, window - 2500);
+    const step = legacy ? 'migrate' : 'consolidate', most = this.memory.smaller(botId, step, JOB_FACTS), room = this.memory.smaller(botId, step, Math.max(1000, window - 2500), 1000);
     const fit = (items: Item[]) => {
       const kept: Item[] = [];
       let used = 0;
       for (const item of items) {
         const size = tokens(item.text) + 40;
-        if (kept.length && (used + size > room || kept.length >= JOB_FACTS)) break;
+        if (kept.length && (used + size > room || kept.length >= most)) break;
         kept.push(item); used += size;
       }
       return kept;
@@ -226,9 +227,10 @@ export class TopicMemory {
   /**
    * One pass of merging: up to a few model calls, each committed on its own, so a failure keeps what earlier calls
    * did and the facts it did not reach stay pending. `snapshot` is set by the migration (which also takes old
-   * observations and works only on the rows that existed when it began). Returns the number of calls made.
+   * observations and works only on the rows that existed when it began). `onProgress` hears of every commit. Returns the
+   * number of jobs.
    */
-  async merge(settings: Row, signal: AbortSignal, snapshot?: number): Promise<number> {
+  async merge(settings: Row, signal: AbortSignal, snapshot?: number, onProgress?: () => void): Promise<number> {
     const botId = String(settings.bot_id);
     // Topics of facts become user topics before new facts look for them (promotion is deterministic and free).
     if (snapshot === undefined) this.memory.tree.promote(botId);
@@ -237,9 +239,9 @@ export class TopicMemory {
     const jobs = this.plan(botId, pending, foreign, this.memory.window(settings), snapshot !== undefined).filter((job) => !this.memory.underReview(this.origins(job))).slice(0, snapshot === undefined ? MERGE_JOBS_PER_PASS : MIGRATION_JOBS_PER_PASS);
     if (this.memory.organizing(botId)) {
       // An external bot gets the jobs together. Each is still committed on its own, whatever becomes of the others.
-      const errors = (await Promise.allSettled(jobs.map((job) => this.run(settings, signal, job)))).flatMap((result) => result.status === 'rejected' ? [result.reason as unknown] : []);
+      const errors = (await Promise.allSettled(jobs.map((job) => this.attempt(settings, signal, job, onProgress)))).flatMap((result) => result.status === 'rejected' ? [result.reason as unknown] : []);
       if (errors.length) throw errors.find((error) => !(error instanceof RequestDropped)) ?? errors[0];
-    } else for (const job of jobs) await this.run(settings, signal, job);
+    } else for (const job of jobs) await this.attempt(settings, signal, job, onProgress);
     return jobs.length;
   }
 
@@ -265,6 +267,15 @@ export class TopicMemory {
       const summary = typeof entry.summary === 'string' && entry.summary.trim() ? entry.summary.replace(/\s+/g, ' ').trim().slice(0, SUMMARY_CHARS) : body.replace(/\s+/g, ' ').slice(0, 60);
       return { title, summary, body, facts };
     });
+  }
+
+  /** Runs a job, with half its facts when the answer was cut off; the others are taken up in a later pass. */
+  private async attempt(settings: Row, signal: AbortSignal, job: Job, onProgress?: () => void): Promise<void> {
+    try { await this.run(settings, signal, job); onProgress?.(); }
+    catch (error) {
+      if (!(error instanceof TruncatedOutput) || job.items.length < 2) throw error;
+      await this.attempt(settings, signal, { ...job, items: job.items.slice(0, Math.ceil(job.items.length / 2)) }, onProgress);
+    }
   }
 
   private async run(settings: Row, signal: AbortSignal, job: Job) {

@@ -1,6 +1,6 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP, type LookupFunction } from "node:net";
-import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
+import { Agent, fetch as undiciFetch, getGlobalDispatcher, type Dispatcher, type RequestInit as UndiciRequestInit } from "undici";
 
 export type HostLookup = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
 
@@ -401,8 +401,21 @@ function getPublicAgent(allowPrivateHosts?: readonly string[]): Agent {
   return agent;
 }
 
+/**
+ * undici gives up after 300 s without a byte. A model that answers in one piece is silent until it has finished, so a
+ * request that may take longer is ended by its own signal alone.
+ */
+const patient = (dispatcher: Dispatcher): Dispatcher =>
+  dispatcher.compose((dispatch) => (request, handler) => dispatch({ ...request, headersTimeout: 0, bodyTimeout: 0 }, handler));
+
+/** The plain `fetch` for a request that only its signal ends. */
+export const patientFetch = ((input: string, init?: RequestInit) =>
+  fetch(input, { ...init, dispatcher: patient(getGlobalDispatcher()) } as RequestInit)) as typeof fetch;
+
 export interface PublicFetchOptions {
   allowHttp?: boolean;
+  /** Only the signal of the request ends it, however long the answer takes. */
+  patient?: boolean;
   timeoutMs?: number;
   lookup?: HostLookup;
   allowPrivateHosts?: readonly string[];
@@ -453,7 +466,7 @@ export async function publicFetch(
         },
       })
     : undefined;
-  const dispatcher = customAgent ?? getPublicAgent(options?.allowPrivateHosts);
+  const agent = customAgent ?? getPublicAgent(options?.allowPrivateHosts), dispatcher = options?.patient ? patient(agent) : agent;
 
   const undiciInit: UndiciRequestInit = {
     ...(method ? { method } : {}),
