@@ -138,7 +138,13 @@ function teamInstructions(workers: BotTeamRole[]): string {
     ? ["请用协作模式（nex）派给下列 Agent：", ...workers.map(({ role, engine, model, effort }) =>
       `- 角色 ${role}，引擎 ${engine}，模型 ${model || "默认"}，强度 ${effort || "默认"}`)].join("\n")
     : "请用协作模式（nex）自行安排 Agent 分工实现和审查。";
-  return `\n\n你负责带队和把关。${assignments}\n审查有问题就退回原来的工人改，改完由同一个审查工人复审，直到通过。完成后自己核对再汇报。`;
+  const reviewer = workers.find(w => w.role === "审查") ?? workers.find(w => /审查|评审|复核|review/i.test(w.role));
+  const flags = [
+    "--review", reviewer?.engine ?? "<审查引擎>",
+    ...(reviewer?.model ? ["--review-model", reviewer.model] : []),
+    ...(reviewer?.effort ? ["--review-effort", reviewer.effort] : []),
+  ].join(" ");
+  return `\n\n你负责带队和把关。${assignments}\n每个实现类任务必须用 nex start 并带 ${flags}。调度器把问题退回原来的工人改，改完由同一个审查工人复审，无需另派审查者。满轮按通知用 nex decide 裁决。全部验收后自己核对再用 nex done 汇报。`;
 }
 
 /** The executor the runtime calls for an approved (or never dangerous) cli.* call. */

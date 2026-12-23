@@ -23,6 +23,7 @@ import {
   parseTeamWorker,
   summarizeFindingCounts,
 } from "../../../shared/cli-team.ts";
+import { readBotCollaborations } from "./bot-collaborations.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
@@ -346,6 +347,11 @@ describe("worker statistics", () => {
 describe("pure nex command validator & worktree trust fixes", () => {
   it("allows only standalone pure nex commands and rejects all shell chaining/metacharacters", () => {
     expect(isPureNexCommand("nex status")).toBe(true);
+    expect(isPureNexCommand("nex start agy --review codex --review-rounds 3 --review-model gpt-5.4 --review-effort high")).toBe(true);
+    expect(isPureNexCommand("nex report --assignment example --verdict pass")).toBe(true);
+    expect(isPureNexCommand("nex decide agy-1 extend --assignment example")).toBe(true);
+    expect(isPureNexCommand("nex start agy --review codex --review-rounds 6")).toBe(false);
+    expect(isPureNexCommand("nex report --verdict unknown")).toBe(false);
     expect(isPureNexCommand("nex start agy --role 实现 --title \"登录限流\" --file C:\\tmp\\plan.md")).toBe(true);
     expect(isPureNexCommand("nex start agy --cwd D:\\work\\other --title \"跨仓评审\" --file .nex-team\\review.md")).toBe(true);
     expect(isPureNexCommand("nex.cmd report --outcome=succeeded --file report.md")).toBe(true);
@@ -706,6 +712,14 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
       expect((await report(args)).code).toBe(0);
       expect(seen.at(-1)).toMatchObject({ command: "report", args: { findings } });
     }
+    expect((await report(["--assignment", "example", "--verdict", "pass"])).code).toBe(0);
+    expect(seen.at(-1)).toMatchObject({ command: "report", args: { assignmentId: "example", verdict: "pass" } });
+    const cli = (args: string[]) => runNode(path.join(binDir, "nex.mjs"), args,
+      { ...process.env, NEX_PIPE: server.pipe, NEX_SESSION: agyToken });
+    expect((await cli(["start", "agy", "--review", "codex", "--review-model", "gpt-5.4", "--review-effort", "high", "--review-rounds", "2"])).code).toBe(0);
+    expect(seen.at(-1)).toMatchObject({ command: "start", args: { review: "codex", reviewModel: "gpt-5.4", reviewEffort: "high", reviewRounds: 2 } });
+    expect((await cli(["decide", "agy-1", "extend", "--assignment", "example"])).code).toBe(0);
+    expect(seen.at(-1)).toMatchObject({ command: "decide", args: { worker: "agy-1", decision: "extend", assignmentId: "example" } });
     const beforeInvalid = seen.length;
     for (const invalid of ["[broken", "{}", specFile]) {
       const failure = await report(["--findings", invalid]);
@@ -746,6 +760,9 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     expect(mcpLines.find((m) => m.id === 1)?.result?.serverInfo?.name).toBe("nex");
     expect(mcpLines.find((m) => m.id === 2)?.result?.tools?.length).toBeGreaterThanOrEqual(15);
     expect(mcpLines.find((m) => m.id === 3)?.result?.content?.[0]?.text).toContain("OK:codex:x1:status:");
+    const tools = mcpLines.find(m => m.id === 2).result.tools;
+    expect(tools).toContainEqual(expect.objectContaining({ name: "nex_decide" }));
+    expect(tools.find((t: { name: string }) => t.name === "nex_start").inputSchema.properties.reviewRounds).toMatchObject({ minimum: 1, maximum: 5 });
     const mcpFileAttempt = mcpLines.find((m) => m.id === 4)?.result;
     expect(mcpFileAttempt?.isError).toBe(true);
     expect(mcpFileAttempt?.content?.[0]?.text).not.toContain("TOP_SECRET_DO_NOT_LEAK");
@@ -836,6 +853,168 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
     return { f, dev, leadRef, leadKey } as const;
   }
+
+  const gated = { agent: "agy", title: "实现", body: "原任务要求", review: "codex", reviewModel: "gpt-5.4", reviewEffort: "high" };
+  const issues = Array.from({ length: 6 }, (_, i) => ({ severity: "P1", issue: `**异常**\n/repo/src/a.ts 问题${i}`, file: "src/a.ts", line: i + 1 }));
+  const completed = { outcome: "succeeded", brief: "已核对" };
+
+  it("reserves both workers up front and rejects malformed review declarations", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    for (const invalid of [{ reviewRounds: 0 }, { reviewRounds: 6 }, { reviewRounds: 1.5 }, { review: "unknown" }, { reviewEffort: "bad" }]) {
+      expect((await dev.teamCall(leadRef, "start", { ...gated, ...invalid })).ok).toBe(false);
+    }
+    f.app.cliTeams.saveSettings({ maxWorkers: 1 });
+    expect((await dev.teamCall(leadRef, "start", gated)).error).toContain("两个工人名额");
+    expect(dev.started).toHaveLength(0);
+    f.app.cliTeams.saveSettings({ maxWorkers: 2 });
+    expect((await dev.teamCall(leadRef, "start", gated)).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "额外", body: "检查" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(1);
+    expect(f.app.cliTeams.listRuns()[0].workers.every(w => w.reviewRounds === 3)).toBe(true);
+  });
+
+  it("keeps after closed across restart and sends fixes and rechecks only to the original two sessions", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    const { store, cliTeams: teams, cliHub: hub } = f.app;
+    const bot_id = store.createBot("带队");
+    await f.app.botLinks.send({ bot_id, task_id: null, conversation_id: null }, leadKey, { title: "协作", text: "实现" }, async () => undefined);
+    const { runId, worker } = (await dev.teamCall(leadRef, "start", { ...gated, in: "worktree", reviewRounds: 1 })).data;
+    const leadMail = () => store.all("SELECT * FROM cli_team_mail WHERE run_id=? AND recipient='lead'", runId);
+    const phase = () => store.get("SELECT * FROM cli_team_reviews WHERE run_id=?", runId);
+    const count = (ref: string) => dev.sentTexts.filter(t => t.ref === ref).length;
+    const impl = dev.started[0].ref as CliSessionRef;
+    await until(() => count(impl) === 1);
+    const first = (await dev.teamCall(impl, "task")).data.assignmentId;
+    expect((await dev.teamCall(impl, "report", completed)).ok).toBe(false);
+    const changeState = (state: "running" | "idle") => dev.sessions([{
+      engine: "agy", nativeId: impl.split(":")[1], configDir: "C:/cfg", cwd: dev.started[0].cwd,
+      title: "实现", state, liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }]);
+    changeState("running");
+    await until(() => hub.session(`${dev.id}:${impl}`)?.state === "running");
+    expect((await dev.teamCall(impl, "report", { ...completed, assignmentId: first })).ok).toBe(true);
+    expect(phase()).toMatchObject({ phase: "reviewing", round: 1, action: "review" });
+    expect((await dev.teamCall(leadRef, "start", { agent: "claude", title: "后续", body: "检查", after: worker })).data.status).toBe("waiting");
+    teams.recover();
+    expect(dev.started).toHaveLength(1);
+    changeState("idle");
+    await until(() => dev.started[1] && count(dev.started[1].ref) === 1);
+    expect(dev.started[1]).toMatchObject({ cwd: dev.started[0].cwd, engine: "codex", model: "gpt-5.4", effort: "high" });
+    const reviewer = dev.started[1].ref as CliSessionRef;
+    const task = await dev.teamCall(reviewer, "task");
+    for (const text of ["原任务要求", "改动统计", "abc1234", "--verdict"]) expect(task.text).toContain(text);
+    const assignmentId = task.data.assignmentId;
+    for (const invalid of [{}, { verdict: "ok" }, { verdict: "fail", findings: [{}] }, { verdict: "pass", findings: issues }]) {
+      expect((await dev.teamCall(reviewer, "report", { ...completed, assignmentId, ...invalid })).ok).toBe(false);
+    }
+    expect(leadMail()).toHaveLength(0);
+    const reject = { ...completed, assignmentId, verdict: "fail", findings: issues };
+    expect((await dev.teamCall(reviewer, "report", reject)).ok).toBe(true);
+    expect((await dev.teamCall(reviewer, "report", reject)).data?.idempotent).toBe(true);
+    expect(leadMail()).toHaveLength(1);
+    expect(phase()?.phase).toBe("needs_decision");
+    expect((await dev.teamCall(leadRef, "done", { body: "提前结束" })).ok).toBe(false);
+    const card = readBotCollaborations(store, hub, teams, bot_id).collaborations[0];
+    expect(card.question).toContain("裁决");
+    const member = card.members.find(m => m.name === worker)!;
+    expect(member).toMatchObject({ phase: "needs_decision", reviewRound: 1, reviewRounds: 1 });
+    expect(member.reviewIssues).toHaveLength(5);
+    expect(member.reviewIssues![0]).toEqual({ severity: "p1", issue: "异常 问题0" });
+    expect((await dev.teamCall(leadRef, "decide", { worker, assignmentId: first, decision: "accept" })).ok).toBe(false);
+    expect((await dev.teamCall(leadRef, "decide", { worker, assignmentId, decision: "extend" })).ok).toBe(true);
+    await until(() => count(impl) === 2);
+    const fix = await dev.teamCall(impl, "task");
+    expect(fix.text).toContain("src/a.ts:6");
+    expect((await dev.teamCall(impl, "report", { ...completed, assignmentId: first })).ok).toBe(false);
+    teams.pauseRun("owner", runId);
+    expect((await dev.teamCall(impl, "report", { ...completed, assignmentId: fix.data.assignmentId })).ok).toBe(true);
+    teams.recover();
+    expect(phase()).toMatchObject({ phase: "reviewing", round: 2, action: "review" });
+    expect(count(reviewer)).toBe(1);
+    teams.resumeRun("owner", runId);
+    await until(() => count(reviewer) === 2);
+    const recheck = await dev.teamCall(reviewer, "task");
+    expect(recheck.text).toContain("上轮问题");
+    expect((await dev.teamCall(reviewer, "report", { ...completed, assignmentId, verdict: "pass" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(2);
+    expect(leadMail()).toHaveLength(1);
+    expect((await dev.teamCall(reviewer, "report", { ...completed, assignmentId: recheck.data.assignmentId, verdict: "pass" })).ok).toBe(true);
+    expect(phase()?.phase).toBe("accepted");
+    expect(dev.started).toHaveLength(3);
+    expect(leadMail()).toHaveLength(2);
+    expect(store.all("SELECT id FROM cli_team_dispatches WHERE review_result IS NOT NULL")).toHaveLength(4);
+  });
+
+  it.each(["stop", "takeover", "cancelRun", "failure", "automaticFix"])("settles a paired task on %s without bypassing review", async mode => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams: teams, store } = f.app;
+    const { runId, worker } = (await dev.teamCall(leadRef, "start", gated)).data;
+    const impl = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === impl));
+    const assignmentId = (await dev.teamCall(impl, "task")).data.assignmentId;
+    await dev.teamCall(impl, "report", { ...completed, assignmentId });
+    await until(() => dev.started[1] && dev.sentTexts.some(t => t.ref === dev.started[1].ref));
+    const reviewer = dev.started[1].ref as CliSessionRef;
+    const id = (await dev.teamCall(reviewer, "task")).data.assignmentId;
+    if (mode === "stop") await dev.teamCall(leadRef, "stop", { worker });
+    if (mode === "takeover") teams.recordUserInput(`${dev.id}:${reviewer}`);
+    if (mode === "cancelRun") await teams.cancelRun("owner", runId);
+    if (mode === "failure") await dev.teamCall(reviewer, "report", { outcome: "failed", assignmentId: id, brief: "设备错误" });
+    if (mode === "automaticFix") {
+      await dev.teamCall(reviewer, "report", { ...completed, assignmentId: id, verdict: "fail", findings: issues });
+      await until(() => dev.sentTexts.filter(t => t.ref === impl).length === 2);
+      expect(store.all("SELECT * FROM cli_team_mail WHERE recipient='lead'")).toHaveLength(0);
+    }
+    const expected = mode === "automaticFix" ? "fixing" : mode === "failure" ? "failed" : "cancelled";
+    expect(teams.runView(runId)!.workers.map(w => w.phase)).toEqual([expected, expected]);
+    if (mode === "takeover") expect(dev.interruptedRefs).not.toContain(reviewer);
+    if (mode === "failure") {
+      await teams.retryWorkerByUser("owner", runId, "codex-1", { requestId: "retry-pair" });
+      expect(teams.runView(runId)!.workers.filter(w => w.phase === "implementing")).toHaveLength(2);
+    }
+  });
+
+  it.each(["accept", "cancel"])("allows only one %s decision on the final review assignment", async decision => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { worker, runId } = (await dev.teamCall(leadRef, "start", { ...gated, reviewRounds: 1 })).data;
+    const submit = async (index: number, extra: Record<string, unknown>) => {
+      const ref = await until(() => dev.started[index]?.ref as CliSessionRef | undefined);
+      await until(() => dev.sentTexts.some(t => t.ref === ref));
+      const { assignmentId } = (await dev.teamCall(ref, "task")).data;
+      expect((await dev.teamCall(ref, "report", { ...completed, assignmentId, ...extra })).ok).toBe(true);
+      return assignmentId;
+    };
+    await submit(0, {});
+    const assignmentId = await submit(1, { verdict: "fail", findings: issues });
+    const args = { worker, decision, assignmentId };
+    expect((await dev.teamCall(leadRef, "decide", args)).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "decide", { ...args, decision: "extend" })).ok).toBe(false);
+    expect(f.app.cliTeams.runView(runId)?.workers[0].phase).toBe(decision === "accept" ? "accepted" : "cancelled");
+    expect(dev.started).toHaveLength(2);
+  });
+
+  it("escalates a stalled review after recovery without releasing dependents", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, store } = f.app;
+    const { runId, worker } = (await dev.teamCall(leadRef, "start", gated)).data;
+    const impl = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === impl));
+    const { assignmentId } = (await dev.teamCall(impl, "task")).data;
+    await dev.teamCall(leadRef, "start", { agent: "agy", title: "下游", after: worker, body: "验收后启动" });
+    await dev.teamCall(impl, "report", { ...completed, assignmentId });
+    await until(() => dev.started[1] && dev.sentTexts.some(t => t.ref === dev.started[1].ref));
+    await dev.disconnect();
+    await until(() => !f.app.cliHub.deviceCapability(dev.id));
+    store.run("UPDATE cli_team_reviews SET stalled_at=? WHERE run_id=?", Date.now() - 3_600_000, runId);
+    cliTeams.recover();
+    const clock = cliTeams as unknown as { sweep(): void };
+    clock.sweep();
+    clock.sweep();
+    expect(store.get("SELECT phase FROM cli_team_reviews WHERE run_id=?", runId)?.phase).toBe("failed");
+    expect(store.get("SELECT status FROM cli_team_tasks WHERE title='下游'")?.status).toBe("blocked");
+    expect(store.all("SELECT 1 FROM cli_team_mail WHERE subject LIKE '%审查流程失败'")).toHaveLength(1);
+    expect(dev.started).toHaveLength(2);
+  });
 
   it("never forwards a legacy Claude classifier or the owner's approval script to executors", async () => {
     const { f, dev } = await launchFixture();

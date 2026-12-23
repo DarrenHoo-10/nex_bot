@@ -132,6 +132,7 @@ export function readBotCollaborations(
     const currentKeys = new Set<CliSessionKey>();
     if (session) currentKeys.add(session.key);
     const samples = new Map<string, Sample>();
+    const decisions = new Set<string>();
     const workers = groups.get(d.id) ?? [];
     for (const w of workers) {
       if (!w.id) continue;
@@ -141,6 +142,7 @@ export function readBotCollaborations(
         session: current, pending: current && byKey.get(current.key)?.[0], waiting: !!current && waitingWithoutCard(current),
       });
       if (worker.unused) continue;
+      if (live && worker.phase === "needs_decision") decisions.add(worker.name);
       if (worker.stats?.changes) {
         const key = `${worker.deviceId}:${cwdKey(worker.cwd)}`;
         if (sampledAt >= (samples.get(key)?.at ?? 0)) samples.set(key, { at: sampledAt, changes: worker.stats.changes });
@@ -148,6 +150,7 @@ export function readBotCollaborations(
       // Replacing an existing Map value keeps its original join position.
       members.set(worker.name, {
         name: worker.name, lead: false, engine: worker.engine, role: worker.role || "工人", sessionKey: worker.sessionKey,
+        ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
         status: worker.status, round, ...(findings !== undefined && { findings }),
         activity: activity(hub, current, worker.summary, worker.title, "协作任务"),
       });
@@ -169,9 +172,10 @@ export function readBotCollaborations(
     };
     const pending = [...currentKeys].flatMap(key => byKey.get(key) ?? [])
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    const decision = decisions.size ? `${[...decisions].join("、")} 审查已满轮，需裁决是否接受、再给一轮或取消。` : null;
     return {
       id: d.id, botId: d.botId, title: d.title, status: d.status, lead: { type: "session", sessionKey: d.sessionKey },
-      members: [leadMember, ...members.values()], requests: pending, question: d.question ?? null,
+      members: [leadMember, ...members.values()], requests: pending, question: [d.question, decision].filter(Boolean).join("\n") || null,
       changes: totalChanges(samples), createdAt: d.createdAt, endedAt: ended ? d.updatedAt : null,
     };
   });

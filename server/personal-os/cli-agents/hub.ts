@@ -3375,11 +3375,11 @@ export class CliAgentHub {
 
   /** The Git snapshot of a session's repository, gathered on the device that
    * owns it. An offline device answers "failed" instead of failing the page. */
-  async git(actor: string, key: string, base?: unknown): Promise<CliGitInfo> {
+  async git(actor: string, key: string, base?: unknown, fingerprint = false): Promise<CliGitInfo> {
     const parsed = this.requireKey(key);
     try {
       return await this.op(actor, parsed.deviceId, key, "git", {
-        ref: parsed.ref, action: "info", ...(isGitObjectId(base) && { base }),
+        ref: parsed.ref, action: "info", ...(isGitObjectId(base) && { base }), ...(fingerprint && { fingerprint }),
       });
     } catch (error) {
       if (error instanceof CliOpError && (error.code === "device_offline" || error.code === "unknown")) {

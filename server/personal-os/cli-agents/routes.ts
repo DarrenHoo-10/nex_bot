@@ -1456,7 +1456,6 @@ export class CliAgentRoutes {
     if (data.pasteRanges !== undefined && !pasteRanges) return cliErrorResult("invalid");
     // The audit row records how much was sent, never the text itself.
     this.store.audit("cli.send", "cli_session", key, { sessionId: request.sessionId, length: text.length });
-    this.extras.teams?.recordUserInput(key);
     const workbench = this.extras.workbench;
     const delivery = data.delivery;
     const contract = typeof data.clientMessageId === "string" || typeof data.requestId === "string" || delivery !== undefined;
@@ -1473,6 +1472,7 @@ export class CliAgentRoutes {
       if (revisesMessageId !== undefined && (typeof revisesMessageId !== "string" || revisesMessageId.length < 1 || revisesMessageId.length > 200)) return cliErrorResult("invalid");
       const attachments = data.attachments;
       if (attachments !== undefined && (!Array.isArray(attachments) || attachments.length > 20 || attachments.some((entry) => typeof entry !== "string" || entry.length > 4096))) return cliErrorResult("invalid");
+      this.extras.teams?.recordUserInput(key);
       const result = await workbench.submit(request.sessionId, key, {
         text,
         pasteRanges,
@@ -1488,6 +1488,7 @@ export class CliAgentRoutes {
       this.touchWorktreeForSession(key);
       return { status: 200, body: { ...result, messageId: result.messageId } };
     }
+    this.extras.teams?.recordUserInput(key);
     if (!contract && workbench?.hasPendingHandoff(key)) {
       const result = await workbench.submit(request.sessionId, key, {
         text,

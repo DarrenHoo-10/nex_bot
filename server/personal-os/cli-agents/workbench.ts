@@ -2335,6 +2335,7 @@ export class CliAgentWorkbench {
       }
       const before = regenerate ? this.hub.lastTurn(targetKey) : undefined;
       const recordOpId = (id: string) => {
+        if (this.reviewDelivery(entry) !== "send") throw new CliOpError("paused");
         if (!compact && !regenerate && !targetRef.startsWith("codex:")) {
           const knownUserIds = new Set<string>();
           for (const item of this.hub.recentItems(targetKey, 50)) {
@@ -2795,6 +2796,20 @@ export class CliAgentWorkbench {
     return typeof actor === "string" && actor ? actor : "workbench";
   }
 
+  // A review assignment may have reached the durable outbox before a pause, a
+  // cancellation or a worker pull. A restart must respect the same gate as submit.
+  private reviewDelivery(row: Row): "send" | "hold" | "withdraw" {
+    if (!String(row.request_id).startsWith("team-mail:")) return "send";
+    const mail = this.store.get(`SELECT r.status AS run_status, m.status, w.status AS worker_status
+      FROM cli_team_mail m JOIN cli_team_runs r ON r.id=m.run_id
+      JOIN cli_team_workers w ON w.id=substr(m.recipient,8) AND w.run_id=r.id
+      JOIN cli_team_reviews g ON w.id=g.implementer OR w.id=g.reviewer
+      WHERE m.delivery_request_id=? AND m.recipient LIKE 'worker:%' LIMIT 1`, row.request_id);
+    if (!mail) return "send";
+    if (mail.worker_status !== "active" || mail.status !== "queued" || !["active", "paused"].includes(String(mail.run_status))) return "withdraw";
+    return mail.run_status === "paused" ? "hold" : "send";
+  }
+
   private isLegacyOpenEntry(row: Row): boolean {
     return this.entryActor(row) === "team:open";
   }
@@ -2919,7 +2934,9 @@ export class CliAgentWorkbench {
     if (this.awaitingTurnEnd.has(workbenchId) && this.hub.session(key)?.state !== "stopped") return;
     const head = this.headEntry(workbenchId);
     if (!head) return;
-    if (this.isLegacyOpenEntry(head)) {
+    const review = this.reviewDelivery(head);
+    if (review === "hold") return;
+    if (review === "withdraw" || this.isLegacyOpenEntry(head)) {
       const ch = Number(this.store.run(
         "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
         now(), head.id, head.version,

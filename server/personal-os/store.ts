@@ -1365,6 +1365,27 @@ CREATE TABLE personal_connector_deliveries (
       applyCliAdditions(schema);
       this.insert("schema_migrations", { version: 129, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=130")) this.transaction(() => {
+      // No row means the original, ungated acceptance policy, including all in-flight legacy tasks.
+      const schema = `CREATE TABLE IF NOT EXISTS cli_team_reviews (
+        run_id TEXT NOT NULL REFERENCES cli_team_runs(id),
+        implementer TEXT PRIMARY KEY REFERENCES cli_team_workers(id),
+        reviewer TEXT NOT NULL UNIQUE REFERENCES cli_team_workers(id),
+        phase TEXT NOT NULL CHECK (phase IN ('waiting','implementing','reviewing','fixing','accepted','needs_decision','failed','cancelled')),
+        round INTEGER NOT NULL DEFAULT 0,
+        max_rounds INTEGER NOT NULL,
+        action TEXT CHECK (action IN ('baseline','review','fix')),
+        version_json TEXT,
+        stalled_at INTEGER,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS cli_team_reviews_run ON cli_team_reviews(run_id,phase);
+      ALTER TABLE cli_team_dispatches ADD COLUMN review_result TEXT;
+      ALTER TABLE cli_team_mail ADD COLUMN delivery_request_id TEXT;
+      CREATE INDEX IF NOT EXISTS cli_team_mail_delivery ON cli_team_mail(delivery_request_id) WHERE delivery_request_id IS NOT NULL;`;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 130, checksum: hash(schema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

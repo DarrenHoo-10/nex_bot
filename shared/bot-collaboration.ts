@@ -1,7 +1,7 @@
 // One piece of work a Bot handed to NexAgent, with everyone working on it. Core joins the dispatch, the session that
 // leads it, that session's `nex` workers and whatever waits for the user, so clients draw one card and never join these.
 import type { CliEngine, CliRequestView, CliSessionKey } from "./cli-agents.ts";
-import type { CliTeamWorkerStatus } from "./cli-team.ts";
+import type { CliTeamReviewView, CliTeamWorkerStatus } from "./cli-team.ts";
 
 export type BotCollaborationStatus = "running" | "reviewing" | "needs_user" | "accepted" | "cancelled";
 
@@ -10,7 +10,7 @@ export type BotCollaborationLead =
   | { type: "session"; sessionKey: CliSessionKey }
   | { type: "bot"; botId: string; conversationId: string };
 
-export interface BotCollaborationMember {
+export interface BotCollaborationMember extends CliTeamReviewView {
   /** `lead`, or the worker's name in the run (agy-1). Unique within a collaboration. */
   name: string;
   lead: boolean;

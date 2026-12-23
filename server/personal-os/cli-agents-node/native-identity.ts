@@ -33,6 +33,7 @@ export const NATIVE_PUBLIC_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "approve",
   "read",
   "stop",
+  "decide",
   "done",
 ]);
 
@@ -49,6 +50,7 @@ export const NATIVE_MUTATING_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "reply",
   "approve",
   "stop",
+  "decide",
   "done",
   "pull-ack",
 ]);

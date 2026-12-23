@@ -102,6 +102,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_approve",
   "nex_read",
   "nex_stop",
+  "nex_decide",
   "nex_done",
   "nex_guide",
   "nex_task",
@@ -145,7 +146,7 @@ export const NEX_MCP_TOOL_NAMES = [
 export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
   const guard =
-    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线电脑再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），多轮评审优先用 `nex send <工人名>` 复用已有工人。";
+    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线电脑再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），自动审查用 `--review <agent>`，手动多轮评审优先用 `nex send <工人名>` 复用已有工人。";
   if (mode === "auto") {
     return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
   }
@@ -571,9 +572,9 @@ import net from "node:net";
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate", "note"]);
+const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
-const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "done"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done"]);
 const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const HOOK_STDIN_LIMIT = 256 * 1024;
@@ -739,10 +740,12 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices",
-    "主会话命令: devices | agents [--device <设备>] | models [agent] [--device <设备>] | start [--device <设备>] [--cwd <目标目录>] | status | inbox | send | reply | approve | read | stop | done | guide",
+    "主会话命令: devices | agents [--device <设备>] | models [agent] [--device <设备>] | start [--device <设备>] [--cwd <目标目录>] | status | inbox | send | reply | approve | read | stop | decide | done | guide",
     "跨设备派发: 先用 nex devices 查看在线电脑与设备 ID，再加 --device <设备名或ID> --cwd <目标目录>（目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
-    "审查汇报:   nex report --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
+    "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
+    "满轮裁决:   nex decide <工人> accept|extend|cancel --assignment <审查指派编号>",
+    "审查汇报:   nex report [--assignment <指派编号>] [--verdict pass|fail] --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
     "查找事项:   find <问题> | find --open <标识> | find --source <轮次> [--json]",
@@ -842,6 +845,9 @@ function parseCliArgs(argv) {
         continue;
       }
       const target =
+        (positional[0] === "start" && ["review", "review-model", "review-effort", "review-rounds"].includes(name)) ||
+        (positional[0] === "report" && name === "verdict") ||
+        (["decide", "report"].includes(positional[0]) && name === "assignment") ||
         (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in")) ||
         ((positional[0] === "agents" || positional[0] === "models") && name === "device");
       if (valueFlags.has(name) || target) {
@@ -875,6 +881,17 @@ function buildPayload(command, positional, flags) {
     if (positional[0]) args.agent = positional[0];
     if (flags.device !== undefined) args.device = flags.device;
     if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
+    if (flags.review !== undefined) args.review = flags.review;
+    if (flags["review-model"] !== undefined) args.reviewModel = flags["review-model"];
+    if (flags["review-effort"] !== undefined) args.reviewEffort = flags["review-effort"];
+    if (flags["review-rounds"] !== undefined) {
+      if (!/^[1-5]$/.test(flags["review-rounds"])) throw new Error("--review-rounds 须为 1–5 的整数");
+      args.reviewRounds = Number(flags["review-rounds"]);
+    }
+  } else if (command === "decide") {
+    if (positional.length !== 2 || !flags.assignment) throw new Error("用法: nex decide <工人> accept|extend|cancel --assignment <审查指派编号>");
+    args.worker = positional[0];
+    args.decision = positional[1];
   } else if (command === "send" || command === "read" || command === "stop") {
     if (positional[0]) args.worker = positional[0];
   } else if (command === "reply") {
@@ -890,6 +907,8 @@ function buildPayload(command, positional, flags) {
   for (const key of ["title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason"]) {
     if (flags[key] !== undefined) args[key] = flags[key];
   }
+  if (flags.assignment !== undefined) args.assignmentId = flags.assignment;
+  if (flags.verdict !== undefined) args.verdict = flags.verdict;
   if (flags.limit !== undefined) {
     const n = Number(flags.limit);
     if (!Number.isFinite(n) || n < 1) throw new Error("--limit 须为正整数");
@@ -1976,6 +1995,7 @@ const NATIVE_LEAD_TOOL_NAMES = new Set([
   "nex_approve",
   "nex_read",
   "nex_stop",
+  "nex_decide",
   "nex_done",
 ]);
 const NATIVE_CODEX_FLAG = process.argv.includes("--native-codex");
@@ -2030,7 +2050,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；多轮评审优先用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
+    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；用 review 自动送审、修复和复审，手动多轮评审用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2041,7 +2061,11 @@ const TOOLS = [
         device: { type: "string", description: "可选：目标电脑的设备 ID 或唯一名称（先通过 nex_devices 查看；跨设备时 cwd 必填）" },
         in: { type: "string", description: "here | worktree | <工人名>" },
         cwd: { type: "string", description: "目标设备上的绝对目录（本机跨仓库/已有工作树可选；跨设备时必填，也支持 ~/...；不能与 in=<工人名> 同时使用）" },
-        after: { type: "string", description: "逗号分隔的依赖工人名" },
+        after: { type: "string", description: "逗号分隔的依赖工人名，验收后才启动" },
+        review: { type: "string", enum: ["claude", "codex", "agy"], description: "在实现者目录自动审查，预留一个工人名额" },
+        reviewModel: { type: "string" },
+        reviewEffort: { type: "string" },
+        reviewRounds: { type: "integer", minimum: 1, maximum: 5, description: "启用 review 时默认 3 轮" },
         model: { type: "string", description: "来自 nex_agents / nex_models 的精确模型 ID" },
         effort: { type: "string" },
       },
@@ -2100,6 +2124,17 @@ const TOOLS = [
     },
   },
   {
+    name: "nex_decide", command: "decide", description: "主会话裁决已满轮的审查，接受、追加一轮或取消。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        worker: { type: "string" }, assignmentId: { type: "string", description: "满轮通知中的审查指派编号" },
+        decision: { type: "string", enum: ["accept", "extend", "cancel"] },
+      },
+      required: ["worker", "assignmentId", "decision"],
+    },
+  },
+  {
     name: "nex_done", command: "done", description: "所有工人结算后结束协作并保存交付摘要（仅主会话可用）。",
     inputSchema: {
       type: "object",
@@ -2122,6 +2157,8 @@ const TOOLS = [
       type: "object",
       properties: {
         outcome: { type: "string", enum: ["succeeded", "failed"] },
+        assignmentId: { type: "string", description: "自动审查流程必传，取自当前 nex_task" },
+        verdict: { type: "string", enum: ["pass", "fail"], description: "审查完成必传，fail 必须附具体 findings，pass 不得附问题" },
         brief: { type: "string", description: "面向用户展示的 1–3 句精炼简报（实现者说明实现了哪些功能/修复了哪些 bug；审查员说明发现了几个 P1/P2 问题）" },
         body: { type: "string", description: "汇报正文（直接传 UTF-8 字符串，供主会话决策使用）" },
         files: { type: "array", items: { type: "string" } },
