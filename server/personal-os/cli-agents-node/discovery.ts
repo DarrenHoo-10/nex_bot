@@ -619,7 +619,11 @@ export class SessionDiscovery {
     const upserts: CliSessionWire[] = [];
     for (const [ref, row] of this.rows) {
       const wire = toWire(row, this.options.resolveAccountId);
-      const json = JSON.stringify(wire);
+      // A newer live timestamp can hide an entire sub-second Claude turn. Include
+      // transcript growth in local change detection without putting it on the wire.
+      const history = row.engine === "claude" && row.terminal && row.state === "idle"
+        ? this.history.get(row.configDir)?.find(entry => entry.sessionId === row.nativeId) : undefined;
+      const json = JSON.stringify(wire) + (history?.size ?? "");
       current.set(ref, json);
       if (full || this.reported.get(ref) !== json) upserts.push(wire);
     }

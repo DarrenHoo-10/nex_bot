@@ -1,11 +1,11 @@
 import { BOT_TEAM_LEAD_ROLE, type BotCollaboration, type BotCollaborationList, type BotCollaborationMember } from "../../../shared/bot-collaboration.ts";
 import { parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents.ts";
-import { isRunLive, type CliTeamRunStatus, type CliTeamWorkerStats } from "../../../shared/cli-team.ts";
+import { isRunLive, isWorkerLive, type CliTeamRunStatus, type CliTeamWorkerStats } from "../../../shared/cli-team.ts";
 import { activityLabel } from "../cli-conversation.ts";
 import type { CoreStore, Row } from "../store.ts";
 import { boardUserActions, decryptBoardText, dispatchOverview } from "./board.ts";
 import { cwdKey } from "./bot-links.ts";
-import type { CliAgentHub } from "./hub.ts";
+import { isDirectoryTrust, type CliAgentHub } from "./hub.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
 
 type Changes = NonNullable<CliTeamWorkerStats["changes"]>;
@@ -13,7 +13,7 @@ type Sample = { at: number; changes: Changes };
 
 /** A status line may come from an untrusted report. Drop code, links, paths and shell commands
  * before clipping, including when the fallback is the Bot's own task title. */
-function plainLine(raw?: string): string {
+function plainLine(raw?: string, title = false): string {
   if (!raw) return "";
   const text = raw.slice(0, 4000)
     .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
@@ -26,9 +26,14 @@ function plainLine(raw?: string): string {
     .replace(/[^\s，。；、！？（）【】"'<>]+/g, word => /[\\/]/.test(word) ? " " : word)
     .replace(/(?:^|\s)--?[\w-]+(?:=\S+)?/g, " ")
     .replace(/[*_~#`>|[\]]|（\s*）|\(\s*\)/g, "")
-    .replace(/[\s\p{Cc}]+/gu, " ").trim()
-    .replace(/^[，。；、：: -]+|[，；、：: -]+$/g, "");
-  return Array.from(text).slice(0, 60).join("");
+    .split(/[。！？\r\n]+/);
+  for (const part of text) {
+    const line = part.replace(/[\s\p{Cc}]+/gu, " ").trim();
+    if (!line || /^[\p{P}]/u.test(line) || /\s[,，；;、：:！!?？.]|\p{P}\s*\p{P}/u.test(line)) continue;
+    const clipped = Array.from(line).slice(0, 60).join("").replace(/[\p{P}\s]+$/u, "");
+    if ((clipped.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= (title ? 1 : 3)) return clipped;
+  }
+  return "";
 }
 
 function activity(hub: CliAgentHub, session: CliSessionView | undefined, summary: string | undefined, title: string, fallback: string) {
@@ -44,14 +49,14 @@ function activity(hub: CliAgentHub, session: CliSessionView | undefined, summary
       if (item.kind === "turn" || item.kind === "user" || item.turnInfo) break;
     }
   }
-  return plainLine(title) || fallback;
+  return plainLine(title, true) || fallback;
 }
 
 function leadStatus(status: BotCollaboration["status"], reason: unknown, waiting: boolean): BotCollaborationMember["status"] {
   if (status === "cancelled") return "stopped";
+  if (status === "reviewing" && reason === "error") return "failed";
   if (waiting || status === "needs_user") return "waiting";
   if (status === "running") return "running";
-  if (status === "reviewing" && reason === "error") return "failed";
   if (status === "reviewing" && reason === "interrupted") return "stopped";
   return "reported";
 }
@@ -121,7 +126,8 @@ export function readBotCollaborations(
     }
   }
   const { eligible, requests, waitingWithoutCard } = boardUserActions(store, hub, hub.sessionsByKey([...liveKeys]), at);
-  const byKey = hub.requestsByKey(requests);
+  const byKey = hub.requestsByKey(requests.filter(request =>
+    eligible.get(request.key)?.session.state !== "stopped" || !isDirectoryTrust(request)));
 
   const collaborations = rows.map((row): BotCollaboration => {
     const d = dispatchOverview(row);
@@ -147,12 +153,16 @@ export function readBotCollaborations(
         const key = `${worker.deviceId}:${cwdKey(worker.cwd)}`;
         if (sampledAt >= (samples.get(key)?.at ?? 0)) samples.set(key, { at: sampledAt, changes: worker.stats.changes });
       }
+      const active = isWorkerLive(worker.status);
+      const task = worker.phase === "fixing" ? "按意见修改"
+        : worker.phase === "reviewing" && (worker.reviewRound ?? round) > 1 ? "复查修改"
+        : worker.title;
       // Replacing an existing Map value keeps its original join position.
       members.set(worker.name, {
         name: worker.name, lead: false, engine: worker.engine, role: worker.role || "工人", sessionKey: worker.sessionKey,
         ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
         status: worker.status, round, ...(findings !== undefined && { findings }),
-        activity: activity(hub, current, worker.summary, worker.title, "协作任务"),
+        activity: activity(hub, current, active ? undefined : worker.summary, active ? task : worker.title, "协作任务"),
       });
       if (current) currentKeys.add(current.key);
     }
@@ -162,7 +172,7 @@ export function readBotCollaborations(
       const key = `${lead.deviceId}:${cwdKey(directory)}`;
       if (d.status !== "running" || !samples.has(key)) samples.set(key, { at: d.updatedAt, changes: JSON.parse(String(row.git_changes_json)) });
     }
-    const result = d.status !== "running" && row.result_text ? String(row.result_text)
+    const result = d.status === "running" ? undefined : row.result_text ? String(row.result_text)
       : decryptBoardText(store, workers.at(-1)?.run_summary);
     const leadMember: BotCollaborationMember = {
       name: "lead", lead: true, role: BOT_TEAM_LEAD_ROLE, engine: lead.engine, sessionKey: d.sessionKey,

@@ -150,12 +150,19 @@ export interface CliOpSettledEvent {
   errorCode?: CliErrorCode;
 }
 
+export function isDirectoryTrust(request: CliRequestView) {
+  return request.kind === "question" && request.tool === "TerminalPrompt" &&
+    request.questions?.length === 1 && request.questions[0].header === "目录信任";
+}
+
 /** Keep a clean tree distinct from missing diff data. Never expose the filenames. */
 export function gitChanges(info?: CliGitInfo) {
   if (info?.source !== "worktree" || !info.files || info.added === undefined || info.removed === undefined) return undefined;
+  // Older executors include untracked team scratch files in the filename preview.
+  const scratch = info.files.filter(name => /(?:^|[\\/])\.nex-team[\\/]/.test(name)).length;
   return {
-    files: info.fileCount ?? info.files.length, added: info.added, removed: info.removed,
-    ...(info.untracked !== undefined && { untracked: info.untracked }),
+    files: Math.max(0, (info.fileCount ?? info.files.length) - scratch), added: info.added, removed: info.removed,
+    ...(info.untracked !== undefined && { untracked: Math.max(0, info.untracked - scratch) }),
     ...(info.committed && { committed: info.committed }),
     ...((info.incomplete || info.fileCount === undefined || !info.committed) && { incomplete: true }),
   };
@@ -303,6 +310,8 @@ type KbCallMessage = Extract<DeviceCliMessage, { type: "cli.kb.call" }>;
 /** The workbench module answers this for the hub: which outbox belongs to a
  * native session key, so a browser that just subscribed gets the queue too. */
 export interface WorkbenchSink {
+  queueBotDispatch?(actor: string, key: string, text: string, dispatchId: string, requestId: string): void;
+  withdrawEntry?(input: { entryId: string; expectedVersion: number }): void;
   queueForSessionKey(key: string): CliQueueView | null;
   autoSendingKeys(keys: readonly string[]): Set<string>;
   list?(): CliWorkbenchSessionView[];
@@ -439,6 +448,7 @@ export class CliAgentHub {
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   // A terminal cancellation can arrive while the claim temporarily hides the card.
+  private readonly answeringTrust = new Set<string>();
   private readonly answeringCodex = new Map<string, CliRequestResolvedBy | undefined>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
   private autoContextProvider: ((cwd: string, prompt: string, signal: AbortSignal) => Promise<string>) | null = null;
@@ -2074,6 +2084,16 @@ export class CliAgentHub {
     return groups;
   }
 
+  directoryTrustStatus(key: string, requestId: string): "allowed" | "pending" | "denied" | "closed" {
+    const row = this.store.get("SELECT status,decision_json FROM cli_agent_requests WHERE id=? AND session_key=?", requestId, key);
+    if (row?.status === "pending") return "pending";
+    if (row?.status !== "answered" || !row.decision_json) return "closed";
+    const { trusted } = JSON.parse(this.store.decrypt(String(row.decision_json)));
+    if (trusted === true) return "allowed";
+    if (trusted === false) return "denied";
+    return this.answeringTrust.has(requestId) ? "pending" : "closed";
+  }
+
   /** Answers a pending request on the device. The request is claimed first, so
    * two answers cannot both reach the device; a definite failure gives it back,
    * an unknown outcome keeps it closed (the device may have acted). */
@@ -2128,6 +2148,8 @@ export class CliAgentHub {
     if (!claimed) throw new CliOpError("not_found", "request is closed");
     let result: { outcome: string };
     if (asyncAnswer) this.answeringCodex.set(requestId, undefined);
+    const directoryTrust = isDirectoryTrust(view);
+    if (directoryTrust) this.answeringTrust.add(requestId);
     try {
       if (guidance) this.store.audit("cli.answer", "cli_request", requestId, { sessionId: actor, decision });
       const reason = guidance ?? message;
@@ -2136,6 +2158,15 @@ export class CliAgentHub {
         : await this.beginOp(actor, parsed.deviceId, key, "answer", {
           id: requestId, decision: nativeDecision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(reason ? { message: reason } : {}),
         }, undefined, view).promise;
+      if (directoryTrust) {
+        // The screen prompt uses "allow" for *both* options. A claim alone is not a receipt.
+        const question = view.questions![0];
+        const label = chosen?.[question.question] ?? "";
+        const trusted = decision === "allow" && result.outcome === "ok" && question.options.some(option => option.label === label) &&
+          /^(?:yes\b|trust\b|continue\b|是|信任|继续|确认)/iu.test(label) && !/without trusting|不信任/iu.test(label);
+        this.store.run("UPDATE cli_agent_requests SET decision_json=? WHERE id=? AND session_key=? AND status='answered'",
+          this.store.encrypt(JSON.stringify({ ...choice, trusted })), requestId, key);
+      }
       if (asyncAnswer) {
         if (result.outcome !== "ok" && result.outcome !== "queued") throw new CliOpError("unknown");
         this.store.run("UPDATE cli_agent_requests SET decision_json=? WHERE id=? AND session_key=? AND status='answered'",
@@ -2161,12 +2192,14 @@ export class CliAgentHub {
           }
         }
       } else {
+        if (directoryTrust) this.answeringTrust.delete(requestId);
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
         if (asyncAnswer) throw new CliOpError("unknown", "回答送达待确认，请勿重复发送。");
       }
       throw error;
     } finally {
+      if (directoryTrust) this.answeringTrust.delete(requestId);
       if (asyncAnswer) this.answeringCodex.delete(requestId);
     }
     // Once declined, even a failed follow-up must never make this grant available again.

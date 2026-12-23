@@ -16,7 +16,8 @@ import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.
 import type { CliAgentsCapability, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
 import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, REWORK_MAX, TRANSCRIPT_VERIFY_MAX_PAGES, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
-import { CliAgentHub, CliOpError } from "./hub.ts";
+import { readBotCollaborations } from "./bot-collaborations.ts";
+import { CliAgentHub, CliOpError, gitChanges } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
 import { dispatchChecksSchema } from "./bot-link-schema.ts";
@@ -179,6 +180,11 @@ async function fixture() {
 }
 
 describe("paths, arguments and the wake-up text", () => {
+  it("discounts old device scratch files without treating similar names as scratch", () => {
+    expect(gitChanges({ source: "worktree", files: [".nex-team/task", "sub\\.nex-team\\run", ".nex-team-other/file"],
+      fileCount: 3, untracked: 3, added: 0, removed: 0 })).toMatchObject({ files: 1, untracked: 1 });
+  });
+
   it("stores directories without trailing separators and matches whole path segments", () => {
     expect(normalizeCwd("/w/app/")).toBe("/w/app");
     expect(normalizeCwd("/")).toBe("/");
@@ -1353,6 +1359,62 @@ describe("scheduling fixes and directory isolation", () => {
     await wait(80);
     expect(f.dispatch(id4)?.status).toBe("running");
   }, 90_000);
+
+  it("does not queue a dispatch when directory trust is accompanied by another prompt", async () => {
+    const f = await fixture();
+    const device = await f.connect("主机", [wire("s1", "/repo", "waiting")]);
+    const key = device.key("s1");
+    for (const header of ["目录信任", "选择设置"]) {
+      device.send({ type: "cli.request", ref: "claude:s1", id: randomUUID(), kind: "question", tool: "TerminalPrompt",
+        summary: header, questions: [{ header, question: header, options: [{ label: "是" }, { label: "否" }], multiSelect: false }],
+        expiresAt: Date.now() + 90_000 });
+    }
+    await until(() => f.app.cliHub.requests(key).length === 2);
+    await expect(f.links.send({ bot_id: f.bot("助手"), task_id: null }, key, { text: "处理", title: "任务" }, async () => undefined))
+      .rejects.toThrow(WAITING_SESSION_ERROR);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries ?? []).toEqual([]);
+  });
+
+  it.each(["accept", "deny", "exit"] as const)("queues a titled dispatch behind only directory trust (%s)", async mode => {
+    const f = await fixture();
+    const device = await f.connect("主机", [wire("s1", "/repo", mode === "exit" ? "waiting" : "idle")]);
+    const botId = f.bot("开发助手"), key = device.key("s1");
+    const { cliHub: hub, cliTeams: teams, store } = f.app;
+    const question = "是否信任此文件夹？", no = "No, exit", yes = "Yes, I trust this folder";
+    const prompt = { type: "cli.request", ref: "claude:s1", id: "trust", kind: "question", tool: "TerminalPrompt",
+      summary: question, questions: [{ header: "目录信任", question, options: [{ label: no }, { label: yes }], multiSelect: false, allowOther: false }],
+      expiresAt: Date.now() + 90_000 };
+    device.send(prompt);
+    await until(() => hub.requests(key).length === 1);
+    const caller = { bot_id: botId, task_id: null, id: randomUUID(), tool_name: "cli.send" };
+    const execute = cliToolExecutor(hub, store, f.links);
+    await expect(execute(caller, { key, text: "补充" })).rejects.toThrow(WAITING_SESSION_ERROR);
+    const sent = await execute(caller, { key, title: "修复", text: "修复导航" }) as { dispatchId: string; queued: boolean };
+    expect(sent.queued).toBe(true);
+    expect(readBotCollaborations(store, hub, teams, botId).collaborations[0].requests).toMatchObject([{ id: "trust" }]);
+    expect(device.ops("send")).toHaveLength(0);
+    f.fake.scripts.push(f.say("已收到失败原因"));
+    if (mode === "exit") {
+      device.send({ type: "cli.sessions", full: false, seq: ++seq, removes: [], upserts: [{ ...wire("s1", "/repo"), state: "stopped" }] });
+    } else {
+      await hub.answer(OWNER, "trust", "allow", { [question]: mode === "accept" ? yes : no });
+    }
+    if (mode === "accept") {
+      await until(() => device.ops("send").length === 1);
+      expect(device.ops("send")[0].args.text).toContain("修复导航");
+      device.readItems["claude:s1"] = [];
+      device.send({ type: "cli.turn", ref: "claude:s1", turn: 1, endedAt: Date.now(), reason: "error", error: "模型服务的密钥无效或没有权限" });
+    }
+    const id = sent.dispatchId;
+    await until(() => f.dispatch(id)?.delivered_at);
+    expect(f.dispatch(id)).toMatchObject({ status: "reviewing", result_reason: "error" });
+    expect(f.dispatch(id)?.result_text).toContain(mode === "accept" ? "权限" : "目录");
+    const card = readBotCollaborations(store, hub, teams, botId).collaborations[0];
+    expect(card.requests).toEqual([]);
+    expect(card.members[0].status).toBe("failed");
+    expect(device.ops("send")).toHaveLength(mode === "accept" ? 1 : 0);
+    expect(store.get("SELECT id FROM cli_agent_outbox WHERE session_key=? AND status='pending'", key)).toBeUndefined();
+  }, 60_000);
 
   it("refuses Bot cli.send (titled/untitled) and cli.review rework when session state is waiting, while allowing accepted/needs_user", async () => {
     const f = await fixture();

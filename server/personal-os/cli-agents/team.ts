@@ -66,7 +66,7 @@ import { isHumanSendActor } from "./attention.ts";
 import { cwdKey } from "./bot-links.ts";
 import { classifyError } from "./supervisor.ts";
 import { extractResultSummary } from "./board.ts";
-import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, DISPATCH_PERMISSIONS, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, DISPATCH_PERMISSIONS, gitChanges, isDirectoryTrust, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import {
   SUPPORTED_TEAM_ENGINES,
   accountDeviceTargets,
@@ -304,7 +304,7 @@ function truncateUtf8(value: string, maxBytes: number): string {
 function pendingRequestView(request: CliRequestView): CliTeamPendingRequest {
   const { id, kind, tool, summary } = request;
   // screen-prompts.ts carries the trust flag in the terminal choice card's header.
-  const trust = kind === "question" && tool === "TerminalPrompt" && request.questions?.[0]?.header === "目录信任";
+  const trust = isDirectoryTrust(request);
   return { id, kind, tool, summary, ...(trust ? { trust: true } : {}) };
 }
 
@@ -5857,15 +5857,17 @@ export class CliAgentTeamScheduler {
     const dispatch = this.store.get("SELECT * FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", workerId);
     if (!dispatch || dispatch.status !== "running") return;
     this.refreshWorkerGit(worker);
-    if (event.reason === "error" && classifyError(event.error) === "usage_limit") {
+    if (dispatch.last_action_turn !== null && Number(dispatch.last_action_turn) >= event.turn) return;
+    const failure = event.reason === "error" ? classifyError(event.error) : undefined;
+    // An overloaded or unreachable model gets the usual nudge, which is its retry. A second failure ends it there.
+    if (failure && failure !== "transient" && failure !== "rate_limit") {
+      const reason = failure === "usage_limit" ? "当前 Agent 额度已用完" : event.error?.trim().slice(0, 200) || "模型请求失败";
       const gate = reviewFor(this.store, workerId);
-      if (gate && !terminal(gate)) {
-        this.failReview(gate, worker, "当前 Agent 额度已用完");
-        return;
-      }
+      if (gate && !terminal(gate)) this.failReview(gate, worker, reason);
+      else this.failUnreportedWorker(runId, worker, dispatch, event.key, reason);
+      return;
     }
     if (worker.run_status !== "active") return;
-    if (dispatch.last_action_turn !== null && Number(dispatch.last_action_turn) >= event.turn) return;
     if (this.hub.requests(event.key, { includeHidden: true }).length > 0) return;
 
     this.clearNudge(workerId);
@@ -6058,6 +6060,11 @@ export class CliAgentTeamScheduler {
     if (!run || run.status !== "active" || !worker || worker.status !== "active") return;
     const dispatch = this.store.get("SELECT * FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", workerId);
     if (!dispatch || (dispatch.status !== "running" && dispatch.status !== "starting")) return;
+    this.failUnreportedWorker(runId, worker, dispatch, sessionKey);
+  }
+
+  private failUnreportedWorker(runId: string, worker: Row, dispatch: Row, sessionKey: CliSessionKey, error?: string): void {
+    const workerId = String(worker.id);
     const ts = this.clock();
     this.clearNudge(workerId);
     this.store.transaction(() => {
@@ -6070,8 +6077,8 @@ export class CliAgentTeamScheduler {
         sender: "nex",
         recipient: "lead",
         type: "escalation",
-        subject: `${String(worker.name)} 会话已意外停止`,
-        body: `工人 ${String(worker.name)} 的会话在汇报前停止，本次指派已记为 failed。`,
+        subject: error ? `${worker.name} 执行失败` : `${String(worker.name)} 会话已意外停止`,
+        body: error ? `工人 ${worker.name} 执行失败：${error}` : `工人 ${String(worker.name)} 的会话在汇报前停止，本次指派已记为 failed。`,
         payload: {
           cardKind: "escalation",
           actorEngine: String(worker.engine),
@@ -6079,8 +6086,8 @@ export class CliAgentTeamScheduler {
           sourceSessionKey: sessionKey,
           workerName: String(worker.name),
           taskTitle: String(worker.title || worker.name),
-          brief: `工人 ${String(worker.name)} 的会话在汇报前意外停止。`,
-          blocker: "工人会话在汇报前意外停止",
+          brief: error || `工人 ${String(worker.name)} 的会话在汇报前意外停止。`,
+          blocker: error || "工人会话在汇报前意外停止",
           needsHelp: "检查会话记录，决定重新派发或停止工人",
         },
       });

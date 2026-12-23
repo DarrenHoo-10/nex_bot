@@ -601,6 +601,18 @@ export function isRetryingApiError(record: Rec): boolean {
   return attempt !== undefined && attempt > 0 && typeof record.retryInMs === "number" && record.retryInMs > 0;
 }
 
+/** Only send a short, classified reason to Core. API bodies can contain credentials. */
+export function claudeApiFailure(record: Rec): string | undefined {
+  if (record.isSidechain === true || isRetryingApiError(record)) return;
+  if (record.type === "assistant" && record.isApiErrorMessage === true) {
+    const message = isRec(record.message) ? blocksText(record.message.content) : "";
+    return modelFailureReason("API error: " + (asStr(record.error) ?? "") + " " + message) ?? "模型请求失败";
+  }
+  if (record.type === "system" && record.subtype === "api_error") {
+    return modelFailureReason("API error: " + systemErrorText(record)) ?? "模型请求失败";
+  }
+}
+
 function systemErrorText(record: Rec): string {
   const direct = nonEmpty(record.content) ?? nonEmpty(record.message);
   if (direct) return direct;
@@ -702,7 +714,8 @@ function claudeAssistant(record: Rec, message: Rec | undefined, ctx: ItemContext
   const idFor = (index: number) => clipId(uuid ? `${uuid}:${index}` : fallbackId(ctx, index));
 
   if (record.isApiErrorMessage === true) {
-    const text = blocksText(content) || "API error";
+    const text = blocksText(content) || asStr(record.error) || "API error";
+    if (isRetryingApiError(record)) return result([notice(idFor(0), ts, "info", "模型请求重试中")]);
     return result([notice(idFor(0), ts, "error", text)]);
   }
   const blocks: unknown[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];

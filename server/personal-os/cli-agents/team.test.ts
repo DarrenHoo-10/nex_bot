@@ -866,6 +866,20 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   const issues = Array.from({ length: 6 }, (_, i) => ({ severity: "P1", issue: `**异常**\n/repo/src/a.ts 问题${i}`, file: "src/a.ts", line: i + 1 }));
   const completed = { outcome: "succeeded", brief: "已核对" };
 
+  it("fails a worker on an API error without nudging or releasing dependencies", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const start = await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "修复问题" });
+    const ref = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === ref));
+    await dev.teamCall(leadRef, "start", { agent: "agy", title: "下游", body: "核对", after: start.data.worker });
+    dev.send({ type: "cli.turn", ref, turn: 1, endedAt: Date.now(), reason: "error", error: "模型服务的密钥无效或没有权限" });
+    const { store } = f.app;
+    await until(() => store.get("SELECT status FROM cli_team_tasks WHERE title='实现'")?.status === "failed");
+    expect(store.get("SELECT status FROM cli_team_tasks WHERE title='下游'")?.status).toBe("blocked");
+    expect(store.get("SELECT status,nudged_turn FROM cli_team_dispatches WHERE status='failed'")).toMatchObject({ nudged_turn: null });
+    expect(dev.started).toHaveLength(1);
+  });
+
   it("reserves both workers up front and rejects malformed review declarations", async () => {
     const { f, dev, leadRef } = await launchFixture();
     for (const invalid of [{ reviewRounds: 0 }, { reviewRounds: 6 }, { reviewRounds: 1.5 }, { review: "unknown" }, { reviewEffort: "bad" }]) {
@@ -931,6 +945,9 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await dev.teamCall(leadRef, "decide", { worker, assignmentId: first, decision: "accept" })).ok).toBe(false);
     expect((await dev.teamCall(leadRef, "decide", { worker, assignmentId, decision: "extend" })).ok).toBe(true);
     await until(() => count(impl) === 2);
+    const activity = (ref: string) => readBotCollaborations(store, hub, teams, bot_id).collaborations[0].members
+      .find(m => m.sessionKey === `${dev.id}:${ref}`)?.activity;
+    expect(activity(impl)).toBe("按意见修改");
     const fix = await dev.teamCall(impl, "task");
     expect(fix.text).toContain("src/a.ts:6");
     expect((await dev.teamCall(impl, "report", { ...completed, assignmentId: first })).ok).toBe(false);
@@ -941,6 +958,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(count(reviewer)).toBe(1);
     teams.resumeRun("owner", runId);
     await until(() => count(reviewer) === 2);
+    expect(activity(reviewer)).toBe("复查修改");
     const recheck = await dev.teamCall(reviewer, "task");
     expect(recheck.text).toContain("上轮问题");
     expect((await dev.teamCall(reviewer, "report", { ...completed, assignmentId, verdict: "pass" })).ok).toBe(false);
