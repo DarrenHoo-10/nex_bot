@@ -7,7 +7,7 @@ import type { EmbeddingSettings } from './retrieval-config.ts';
 import type { Routing } from './retrieval.ts';
 import type { AssistantMemory } from './assistant-memory.ts';
 import { effectiveDailyBudget, memoryUsage } from './assistant-model.ts';
-import { JOB_FACTS, MERGE_INSTRUCTION, MIGRATION_NAME, TOPIC_BODY_TOKENS, sourceRefs, type Job, type Source } from './topic-memory.ts';
+import { JOB_FACTS, MERGE_INSTRUCTION, MIGRATION_NAME, TOPIC_BODY_TOKENS, mergeFact, sourceRefs, type Job, type Source } from './topic-memory.ts';
 import { RequestDropped } from './memory-organizer.ts';
 import { vectorCache } from './vector-cache.ts';
 
@@ -587,7 +587,7 @@ export class TopicTree {
     const [keep, drop] = pair, valid = (row: Row) => this.memory.valid(sourceRefs(row), String(row.bot_id));
     const own = this.topics.evidence(String(keep.row.id)).filter(valid), moved = this.topics.evidence(String(drop.row.id)).filter(valid);
     const job: Job = { topic: this.topics.item(keep.row), items: moved.slice(0, JOB_FACTS).map((row) => this.topics.item(row)), user: true };
-    const input = { topic: { id: keep.row.id, title: keep.row.title, summary: this.topics.summary(keep.row), body: keep.row.content }, facts: job.items.map(({ row }) => ({ id: row.id, kind: row.kind, title: row.title, content: row.content })) };
+    const input = { topic: { id: keep.row.id, title: keep.row.title, summary: this.topics.summary(keep.row), body: keep.row.content }, facts: job.items.map(({ row }) => mergeFact(row)) };
     const written = this.topics.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, input, signal), job);
     if (written.length !== 1) throw new Error('合并同名主题应只得到一个主题');
     const body = clipTokens(written[0].body, TOPIC_BODY_TOKENS).trimEnd();
