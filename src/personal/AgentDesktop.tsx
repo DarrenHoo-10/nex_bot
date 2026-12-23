@@ -3120,7 +3120,7 @@ export function AgentDesktop() {
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
-    : page === "groups" ? <GroupWorkspace key={viewCacheScope} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>
+    : page === "groups" ? <GroupWorkspace key={viewCacheScope} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <WorkspaceFrame className={panelOpen ? "with-detail" : ""} data-file-open={preview && page === "agent" ? "1" : undefined}

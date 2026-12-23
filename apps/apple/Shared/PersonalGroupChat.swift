@@ -27,11 +27,8 @@ struct NativeGroupPanel: View {
     @FocusState private var composerFocused: Bool
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
-    @State private var targets: [String] = []
+    @State private var picked: [String] = []
     @State private var reply: NativeGroupMessage?
-    @State private var assigning: NativeGroupMessage?
-    @State private var discussion = false
-    @State private var summarizer = ""
     @State private var attachments: [NativeGroupFile] = []
     @State private var importing = false
     @State private var exporting = false
@@ -40,13 +37,22 @@ struct NativeGroupPanel: View {
     @State private var busy = false
     @State private var mutation = NativeGroupMutation()
     @State private var errorText = ""
-    @State private var lastSendFailed = false
     @State private var loadError = ""
     @State private var revision = 0
-    @State private var optimisticMessages: [(afterSeq: Int, message: NativeGroupMessage)] = []
+    @State private var outgoing: [Outgoing] = []
+    @State private var delivering: Task<Void, Never>?
     @State private var scrollToBottomTick = 0
     @State private var following = true
     @Environment(\.scenePhase) private var phase
+
+    /// A message on its way to Core. The copy goes away when the history holds the accepted one.
+    private struct Outgoing: Identifiable {
+        let id: String
+        let message: NativeGroupMessage
+        let fields: GroupFields
+        var sentID: String?
+        var error: String?
+    }
 
     init(workspace: WorkspaceStore, target: NativeGroupTarget) {
         self.workspace = workspace
@@ -88,7 +94,6 @@ struct NativeGroupPanel: View {
                     ChatSelectionBar(workspace: workspace, groupID: groupID, selection: $messageSelection) { ids in
                         self.history?.messages.removeAll { ids.contains($0.id) }
                         if let reply, ids.contains(reply.id) { self.reply = nil }
-                        if let assigning, ids.contains(assigning.id) { self.assigning = nil }
                         revision += 1
                     }
                 } else if history.group.archived { Text("已归档").padding() } else { composer(history) }
@@ -96,16 +101,7 @@ struct NativeGroupPanel: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if !errorText.isEmpty || !loadError.isEmpty {
-                HStack(spacing: 8) {
-                    Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(.red)
-                    if lastSendFailed && !errorText.isEmpty && !busy && canSubmitSend {
-                        Button("重试") { send() }
-                            .font(.footnote.weight(.medium))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Theme.brand)
-                    }
-                }
-                .padding(8)
+                Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(Theme.danger).padding(8)
             }
         }
         #if os(macOS)
@@ -117,7 +113,6 @@ struct NativeGroupPanel: View {
             if !removed.isEmpty {
                 history?.messages.removeAll { removed.contains($0.id) }
                 if let reply, removed.contains(reply.id) { self.reply = nil }
-                if let assigning, removed.contains(assigning.id) { self.assigning = nil }
             }
             revision += 1
         }
@@ -130,10 +125,9 @@ struct NativeGroupPanel: View {
                     let page = try await groupRequest(workspace, "history", fields, as: NativeGroupHistory.self)
                     try Task.checkCancellation()
                     if history != page { history = page }
-                    if !optimisticMessages.isEmpty {
-                        optimisticMessages.removeAll { opt in
-                            page.messages.contains { $0.senderId == nil && $0.seq > opt.afterSeq && $0.content == opt.message.content }
-                        }
+                    if !outgoing.isEmpty {
+                        let held = Set(page.messages.map(\.id))
+                        outgoing.removeAll { $0.sentID.map(held.contains) == true }
                     }
                     loadError = ""
                     if before == nil, let last = page.messages.last?.seq, page.group.readSeq < last {
@@ -144,7 +138,8 @@ struct NativeGroupPanel: View {
                     if [401, 403, 404].contains((error as? CoreError)?.status ?? 0) { history = nil; editing = nil }
                     loadError = error.localizedDescription
                 }
-                try? await Task.sleep(for: .seconds(4))
+                let live = history?.deliveries.contains(where: \.working) == true
+                try? await Task.sleep(for: .seconds(live ? 1.5 : 4))
             } while !Task.isCancelled
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
@@ -157,54 +152,46 @@ struct NativeGroupPanel: View {
 
     private func name(_ id: String) -> String { workspace.bots.first { $0.id == id }?.name ?? "已离群助手" }
 
+    private func bot(_ id: String?) -> Bot? { id.flatMap { id in workspace.bots.first { $0.id == id } } }
+
+    private func members(_ group: NativeGroup) -> [Bot] {
+        let list = group.memberIds.compactMap { bot($0) }
+        return list.filter { $0.id == group.leadId } + list.filter { $0.id != group.leadId }
+    }
+
     private func displayedMessages(_ page: NativeGroupHistory) -> [NativeGroupMessage] {
-        guard !optimisticMessages.isEmpty else { return page.messages }
-        let pending = optimisticMessages.compactMap { opt -> NativeGroupMessage? in
-            page.messages.contains { $0.senderId == nil && $0.seq > opt.afterSeq && $0.content == opt.message.content } ? nil : opt.message
-        }
-        return pending.isEmpty ? page.messages : page.messages + pending
+        guard !outgoing.isEmpty else { return page.messages }
+        let held = Set(page.messages.map(\.id))
+        return page.messages + outgoing.filter { $0.sentID.map(held.contains) != true }.map(\.message)
+    }
+
+    private func joins(_ previous: NativeGroupMessage?, _ message: NativeGroupMessage) -> Bool {
+        guard let previous, previous.senderId == message.senderId, let from = previous.date, let to = message.date else { return false }
+        return to.timeIntervalSince(from) <= 300 && Calendar.current.isDate(from, inSameDayAs: to)
     }
 
     private func messages(_ page: NativeGroupHistory) -> some View {
         let items = displayedMessages(page)
+        let open = before == nil ? page.deliveries.filter(\.open) : []
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     if page.hasMore, let seq = page.messages.first?.seq {
-                        Button("较早消息") { before = seq }
+                        Button("更早的消息") { before = seq }.frame(maxWidth: .infinity)
                     }
-                    if before != nil { Button("返回最新消息") { before = nil; following = true } }
-                    ForEach(items) { message in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                if let bot = workspace.bots.first(where: { $0.id == message.senderId }) {
-                                    AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: 22)
-                                }
-                                Text(message.author).font(.caption.weight(.bold))
-                            }
-                            if let quote = message.quoteId {
-                                Button {
-                                    if items.contains(where: { $0.id == quote }) { following = false; proxy.scrollTo(quote, anchor: .center) }
-                                    else { jump(to: quote) }
-                                } label: {
-                                    Text("↩ " + (items.first { $0.id == quote }?.content ?? "查看引用原文"))
-                                        .lineLimit(1).font(.caption)
-                                }
-                            }
-                            if !message.mentions.isEmpty { Text(message.mentions.map { "@" + name($0) }.joined(separator: " ")).foregroundStyle(Theme.brand) }
-                            if !message.content.isEmpty { Text(message.content).textSelection(.enabled) }
-                            ForEach(message.files) { file in
-                                Button { download(file) } label: { Label(file.name, systemImage: "paperclip") }
-                            }
-                            messageActions(message, page)
-                        }
-                        .chatActionTrigger(message.id, active: $actionMessageID)
-                        .chatSelectable(message.id, selection: $messageSelection).id(message.id)
+                    if before != nil { Button("返回最新消息") { before = nil; following = true }.frame(maxWidth: .infinity) }
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, message in
+                        let previous = index > 0 ? items[index - 1] : nil
+                        let next = index + 1 < items.count ? items[index + 1] : nil
+                        row(message, previous: previous, next: next, items: items, page: page, proxy: proxy)
+                            .padding(.top, joins(previous, message) ? 4 : 14)
+                            .id(message.id)
                     }
+                    ForEach(open) { working($0).padding(.top, 14) }
                     Color.clear.frame(height: 1).id("group-bottom")
                         .onAppear { following = true }
                         .onDisappear { following = false }
-                }.padding().frame(maxWidth: .infinity, alignment: .leading)
+                }.padding().frame(maxWidth: 760).frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
             .onTapGesture { actionMessageID = nil }
@@ -214,116 +201,190 @@ struct NativeGroupPanel: View {
                 following = true
                 proxy.scrollTo("group-bottom", anchor: .bottom)
             }
-            .onChange(of: items.last?.id) { _, _ in
+            .onChange(of: [items.last?.id ?? "", "\(open.count)"]) { _, _ in
                 if following { proxy.scrollTo("group-bottom", anchor: .bottom) }
             }
         }
     }
 
-    @ViewBuilder private func messageActions(_ m: NativeGroupMessage, _ page: NativeGroupHistory) -> some View {
-        HStack {
-            let labels = ["pending": "Jev 正在选人", "choose": "请选择回复助手", "manual": "请 @ 助手", "stopped": "已停止"]
-            if let note = m.note.isEmpty ? labels[m.route] : m.note { Text(note).foregroundStyle(.secondary) }
-            if !page.group.archived {
-                if actionMessageID == m.id {
-                    Button("引用") { actionMessageID = nil; reply = m; assigning = nil }
-                }
-                if m.senderId == nil && ["manual", "quiet", "pending", "choose"].contains(m.route) {
-                    Button("补 @") { assigning = m; reply = nil; targets = []; discussion = false }
+    private func row(_ m: NativeGroupMessage, previous: NativeGroupMessage?, next: NativeGroupMessage?, items: [NativeGroupMessage],
+                     page: NativeGroupHistory, proxy: ScrollViewProxy) -> some View {
+        let mine = m.senderId == nil, joined = joins(previous, m), last = next.map { !joins(m, $0) } ?? true
+        let pending = outgoing.first { $0.message.id == m.id }
+        let bubble = VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
+            if !mine && !joined {
+                HStack(spacing: 6) {
+                    Text(m.author).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
+                    if m.senderId == page.group.leadId { leadBadge }
                 }
             }
-        }.font(.caption)
-        let deliveries = page.deliveries.filter { $0.messageId == m.id }
-        ForEach(deliveries) { delivery in
-            HStack {
-                Text("\(name(delivery.botId)) · \(delivery.label) \(delivery.detail)").foregroundStyle(.secondary)
-                if delivery.status == "failed" { Button("重试") { action("retry", m, delivery) } }
-                if delivery.status == "paused" { Button("继续") { action("resume", m, delivery) } }
-                if ["running", "paused", "queued", "awaiting_approval", "needs_reconciliation"].contains(delivery.status) {
-                    Button("停止") { action("stop", m, delivery) }
+            // Core quotes the message being answered; repeat it only when something came in between.
+            if let quote = m.quoteId, quote != previous?.id {
+                Button {
+                    if items.contains(where: { $0.id == quote }) { following = false; proxy.scrollTo(quote, anchor: .center) }
+                    else { jump(to: quote) }
+                } label: {
+                    Label(items.first { $0.id == quote }.map { ($0.senderId == nil ? "我" : $0.author) + "：" + $0.content } ?? "查看引用",
+                          systemImage: "arrowshape.turn.up.left")
+                        .lineLimit(1).font(Theme.font(12)).foregroundStyle(Theme.muted)
+                }.buttonStyle(.plain)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                let unwritten = m.mentions.filter { !m.content.contains("@" + name($0)) }
+                if !unwritten.isEmpty { Text(unwritten.map { "@" + name($0) }.joined(separator: " ")).font(Theme.font(14, weight: .medium)) }
+                if !m.content.isEmpty { MarkdownText(source: m.content, fontSize: 15, hug: true) }
+                ForEach(m.files) { file in
+                    Button { download(file) } label: { Label(file.name, systemImage: "paperclip").lineLimit(1) }.buttonStyle(.plain)
                 }
-                if delivery.stage == "summary" && delivery.status == "waiting" {
-                    Button("汇总已有回复") { action("summarize", m) }
-                }
-            }.font(.caption).disabled(busy || page.group.archived)
+            }
+            .foregroundStyle(mine ? Theme.onUserBubble : Theme.foreground)
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(mine ? Theme.userBubble : Theme.assistantBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            if let pending, let error = pending.error {
+                HStack(spacing: 10) {
+                    Text(error).foregroundStyle(Theme.danger)
+                    Button("重试") { retry(pending) }
+                    Button("删除") { outgoing.removeAll { $0.id == pending.id } }
+                }.font(Theme.font(12)).buttonStyle(.plain)
+            }
+            ForEach(page.deliveries.filter { $0.messageId == m.id && $0.status == "failed" }) { delivery in
+                HStack(spacing: 10) {
+                    Text(name(delivery.botId) + (delivery.detail.isEmpty ? " 没有回复" : "：" + delivery.detail)).foregroundStyle(Theme.danger)
+                    if !page.group.archived { Button("重试") { action("retry", m.id, delivery) }.disabled(busy) }
+                }.font(Theme.font(12)).buttonStyle(.plain)
+            }
+            if !m.note.isEmpty { Text(m.note).font(Theme.font(12)).foregroundStyle(Theme.muted) }
+            if last || actionMessageID == m.id {
+                HStack(spacing: 10) {
+                    if let date = m.date { Text(date, style: .time) }
+                    if actionMessageID == m.id && !page.group.archived {
+                        Button("引用") { actionMessageID = nil; reply = m; composerFocused = true }
+                    }
+                }.font(Theme.font(12)).foregroundStyle(Theme.muted).buttonStyle(.plain)
+            }
         }
-        if m.route == "pending" || deliveries.contains(where: { ["running", "paused", "queued", "awaiting_approval", "needs_reconciliation", "waiting"].contains($0.status) }) {
-            Button("停止本轮") { action("stop", m) }.font(.caption).disabled(busy || page.group.archived)
+        return HStack(alignment: .top, spacing: 8) {
+            if mine { Spacer(minLength: 44) } else {
+                if joined { Color.clear.frame(width: 28, height: 1) } else { avatar(bot(m.senderId)) }
+            }
+            if pending == nil {
+                bubble.chatActionTrigger(m.id, active: $actionMessageID).chatSelectable(m.id, selection: $messageSelection)
+            } else { bubble }
+            if !mine { Spacer(minLength: 24) }
         }
+    }
+
+    private var leadBadge: some View {
+        Text("负责").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.muted)
+            .padding(.horizontal, 6).padding(.vertical, 1).background(Theme.inset, in: Capsule())
+    }
+
+    @ViewBuilder private func avatar(_ bot: Bot?) -> some View {
+        if let bot { AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: 28) }
+        else { Color.clear.frame(width: 28, height: 28) }
+    }
+
+    private func working(_ delivery: NativeGroupDelivery) -> some View {
+        let bot = bot(delivery.botId)
+        let label = ["paused": "已暂停", "needs_reconciliation": "结果待核对", "awaiting_approval": "等你批准", "waiting": "等待汇总"][delivery.status]
+            ?? (bot?.isExternalBot == true ? "等待回复" : delivery.status == "queued" ? "排队中" : "正在回复")
+        return HStack(spacing: 8) {
+            avatar(bot)
+            Text(name(delivery.botId)).font(Theme.font(13, weight: .medium))
+            Text(label).font(Theme.font(13)).foregroundStyle(Theme.muted)
+            if delivery.working { ProgressView().controlSize(.mini) }
+            if delivery.status == "paused" { Button("继续") { action("resume", delivery.messageId, delivery) } }
+            if delivery.stage == "summary" && delivery.status == "waiting" { Button("汇总已有回复") { action("summarize", delivery.messageId) } }
+            Button("停止") { action("stop", delivery.messageId, delivery) }.accessibilityLabel("停止 \(name(delivery.botId))")
+        }
+        .font(Theme.font(13)).buttonStyle(.plain).disabled(busy)
     }
 
     private func composer(_ page: NativeGroupHistory) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let reference = assigning ?? reply {
-                HStack {
-                    Text((assigning == nil ? "引用 · " : "指定接手助手 · ") + reference.content).lineLimit(1)
-                    Button("取消") { assigning = nil; reply = nil }
-                }.font(.caption)
+        let roster = members(page.group)
+        let query = GroupMentions.query(in: draft, members: roster.map { .init(id: $0.id, name: $0.name) })
+        let matches = query.map { query in roster.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) } } ?? []
+        let open = page.deliveries.filter(\.open)
+        let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
+            if !matches.isEmpty && composerFocused { mentionMenu(matches, lead: page.group.leadId) }
+            if let reply {
+                HStack(spacing: 8) {
+                    Text("引用 \(reply.senderId == nil ? "我" : reply.author)：\(reply.content)").lineLimit(1).foregroundStyle(Theme.muted)
+                    Spacer(minLength: 0)
+                    Button { self.reply = nil } label: { Image(systemName: "xmark").chatHitTarget() }
+                        .buttonStyle(.plain).accessibilityLabel("取消引用")
+                }.font(Theme.font(12.5))
             }
-            if !targets.isEmpty { Text(targets.map { "@" + name($0) }.joined(separator: " ")).font(.caption).foregroundStyle(Theme.brand) }
-            ForEach(attachments) { file in Button(file.name + " ×") { attachments.removeAll { $0.id == file.id } } }
-            DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !busy && (!discussion || (!summarizer.isEmpty && !targets.isEmpty))) {
+            DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: !busy) {
                 VStack(alignment: .leading, spacing: 6) {
-                    if assigning == nil {
-                        TextField(page.manualOnly ? "自动分配暂不可用，请 @ 助手" : "发消息或 @ 助手", text: $draft, axis: .vertical)
-                            .focused($composerFocused)
-                            .lineLimit(1...5).textFieldStyle(.roundedBorder)
-                            .dictationHoldField(
-                                controller: dictation,
-                                client: workspace.client,
-                                draft: $draft,
-                                focused: composerFocused,
-                                disabled: busy,
-                                onTapToType: { composerFocused = true },
-                                onSend: send,
-                                onError: { errorText = $0 }
-                            )
+                    ForEach(attachments) { file in
+                        Button { attachments.removeAll { $0.id == file.id } } label: { Label(file.name, systemImage: "xmark.circle.fill").lineLimit(1) }
+                            .buttonStyle(.plain).font(Theme.font(13)).accessibilityLabel("移除 \(file.name)")
                     }
-                    if discussion {
-                        Picker("汇总人", selection: $summarizer) {
-                            Text("选择助手").tag("")
-                            ForEach(page.group.memberIds, id: \.self) { Text(name($0)).tag($0) }
-                        }
-                    }
-                    if draft.hasSuffix("@") || assigning != nil || discussion {
-                        ScrollView(.horizontal) {
-                            HStack { ForEach(page.group.memberIds, id: \.self) { id in Button(memberLabel(id)) { toggle(id) } } }
-                        }
-                    }
-                    HStack {
-                        Menu {
-                            ForEach(page.group.memberIds, id: \.self) { id in Button(memberLabel(id)) { toggle(id) } }
-                        } label: { Image(systemName: "at") }.accessibilityLabel("点名助手")
-                        if assigning == nil {
-                            Button { importing = true } label: { Image(systemName: "paperclip") }.accessibilityLabel("添加群文件")
-                                .disabled(attachments.count >= 5)
-                            Button(discussion ? "取消讨论" : "讨论一轮") { discussion.toggle() }
+                    TextField("给 \(page.group.name) 发消息…", text: $draft, axis: .vertical)
+                        .textFieldStyle(.plain).font(Theme.font(15)).lineLimit(1...6)
+                        .focused($composerFocused)
+                        .onSubmit(send)
+                        .dictationHoldField(
+                            controller: dictation,
+                            client: workspace.client,
+                            draft: $draft,
+                            focused: composerFocused,
+                            disabled: busy,
+                            onTapToType: { composerFocused = true },
+                            onSend: send,
+                            onError: { errorText = $0 }
+                        )
+                        .padding(.horizontal, 6).padding(.top, 6)
+                    HStack(spacing: 2) {
+                        Button { importing = true } label: { ComposerAddIcon() }
+                            .buttonStyle(.plain).disabled(attachments.count >= 5 || busy).accessibilityLabel("添加附件")
+                        if !roster.isEmpty {
+                            Button { startMention() } label: { Image(systemName: "at").font(.system(size: 15, weight: .medium)).chatHitTarget() }
+                                .buttonStyle(.plain).accessibilityLabel("提及成员")
                         }
                         Spacer()
-                        if assigning == nil {
-                            DictationButton(controller: dictation, client: workspace.client, draft: $draft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
+                        DictationButton(controller: dictation, client: workspace.client, draft: $draft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
+                        ComposerSendButton(mode: empty && !open.isEmpty ? .stop : empty || dictating || busy ? .disabled : .ready) {
+                            if empty { stopAll(open) } else { send() }
                         }
-                        Button("发送") { send() }
-                            .disabled(dictating)
-                            .disabled(assigning != nil ? targets.isEmpty : (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty) || (discussion && (summarizer.isEmpty || targets.isEmpty)))
                     }
-                }
+                }.padding(8)
             }
-            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 16)
+            .messageComposerSurface(focused: composerFocused, dictation: dictation)
             .onChange(of: groupID) { dictation.cancel() }
-            .onChange(of: assigning?.id) { dictation.cancel() }
-        }.padding().disabled(busy)
+        }.padding()
     }
 
-    private func memberLabel(_ id: String) -> String {
-        let label = name(id)
-        let sameName = workspace.bots.filter { history?.group.memberIds.contains($0.id) == true && $0.name == label }
-        let duties = sameName.first { $0.id == id }?.instructions ?? ""
-        let suffix = sameName.count > 1 ? " · " + (duties.isEmpty ? String(id.suffix(6)) : String(duties.prefix(24))) : ""
-        return (targets.contains(id) ? "✓ " : "") + label + suffix
+    private func mentionMenu(_ matches: [Bot], lead: String?) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(matches) { bot in
+                    Button {
+                        draft = GroupMentions.complete(draft, with: bot.name)
+                        picked.append(bot.id)
+                    } label: {
+                        HStack(spacing: 10) {
+                            avatar(bot)
+                            Text(bot.name).font(Theme.font(14, weight: .medium))
+                            if bot.id == lead { leadBadge }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(TonePressStyle(.row))
+                }
+            }.padding(4)
+        }
+        .frame(maxHeight: min(CGFloat(matches.count) * 46 + 8, 240))
+        .background(Theme.popover, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
     }
-    private func toggle(_ id: String) {
-        if targets.contains(id) { targets.removeAll { $0 == id } } else { targets.append(id) }
+
+    private func startMention() {
+        let separated = draft.last.map { !$0.isASCII || $0.isWhitespace } ?? true
+        draft += separated ? "@" : " @"
+        composerFocused = true
     }
 
     private func jump(to id: String) {
@@ -336,75 +397,75 @@ struct NativeGroupPanel: View {
     }
 
     private func send() {
-        guard !dictating, !busy else { return }
-        let fields: GroupFields = ["mentions": .array(targets.map(JSONValue.string))]
-        if let assigning { submit("mention", fields.merging(["messageId": .string(assigning.id)]) { _, v in v }, clear: true); return }
-        var body = fields
-        let content = draft
-        let chosenTargets = targets
-        let chosenReply = reply
-        let chosenFiles = attachments
-        body["content"] = .string(content)
-        body["fileIds"] = .array(chosenFiles.map { .string($0.id) })
-        if let chosenReply { body["quoteId"] = .string(chosenReply.id) }
-        if discussion { body["summaryBotId"] = .string(summarizer) }
-        let afterSeq = history?.messages.last?.seq ?? 0
-        let tempID = "optimistic:\(UUID().uuidString)"
-        let optimistic = NativeGroupMessage(
-            id: tempID,
-            author: "我",
-            content: content,
-            route: "pending",
-            note: "",
-            seq: afterSeq + 1,
-            senderId: nil,
-            quoteId: chosenReply?.id,
-            mentions: chosenTargets,
-            files: chosenFiles
-        )
-        optimisticMessages.append((afterSeq: afterSeq, message: optimistic))
+        guard !dictating, !busy, let group = history?.group else { return }
+        let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty || !attachments.isEmpty else { return }
+        let mentions = GroupMentions.mentioned(in: content, members: members(group).map { .init(id: $0.id, name: $0.name) }, picked: picked)
+        let clientID = UUID().uuidString
+        var fields: GroupFields = [
+            "groupId": .string(groupID), "clientId": .string(clientID), "content": .string(content),
+            "mentions": .array(mentions.map(JSONValue.string)), "fileIds": .array(attachments.map { .string($0.id) }),
+        ]
+        if let reply { fields["quoteId"] = .string(reply.id) }
+        let message = NativeGroupMessage(
+            id: "optimistic:\(clientID)", author: "我", content: content, route: "sending", note: "", seq: .max, senderId: nil,
+            quoteId: reply?.id, mentions: mentions, files: attachments, createdAt: Date().timeIntervalSince1970 * 1000)
+        let item = Outgoing(id: clientID, message: message, fields: fields)
+        outgoing.append(item)
+        draft = ""; picked = []; reply = nil; attachments = []; before = nil; errorText = ""
         scrollToBottomTick += 1
-        submit("send", body, clear: true, optimisticID: tempID)
+        deliver(item)
     }
 
-    private func action(_ op: String, _ message: NativeGroupMessage, _ delivery: NativeGroupDelivery? = nil) {
-        var fields: GroupFields = ["messageId": .string(message.id)]
-        if let delivery { fields["deliveryId"] = .string(delivery.id) }
-        submit(op, fields)
-    }
-
-    private var canSubmitSend: Bool {
-        if assigning != nil { return !targets.isEmpty }
-        let hasBody = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
-        return hasBody && (!discussion || (!summarizer.isEmpty && !targets.isEmpty))
-    }
-
-    private func submit(_ op: String, _ fields: GroupFields, clear: Bool = false, optimisticID: String? = nil) {
-        guard !busy else { return }
-        busy = true
-        errorText = ""
-        lastSendFailed = false
-        let submittedDraft = draft
-        let body = mutation.body(op, fields.merging(["groupId": .string(groupID)]) { _, value in value })
-        Task {
-            defer { busy = false }
+    /// Messages leave in the order they were written; a retry repeats the same operation ID.
+    private func deliver(_ item: Outgoing) {
+        let previous = delivering
+        delivering = Task {
+            await previous?.value
             do {
-                _ = try await groupRequest(workspace, op, body, as: NativeGroupAck.self)
-                mutation = NativeGroupMutation()
-                if clear {
-                    if draft == submittedDraft { draft = "" }
-                    targets = []; reply = nil; assigning = nil
-                    discussion = false; summarizer = ""; attachments = []; before = nil
-                }
+                let ack = try await groupRequest(workspace, "send", item.fields, as: NativeGroupAck.self)
+                if let index = outgoing.firstIndex(where: { $0.id == item.id }) { outgoing[index].sentID = ack.id }
                 revision += 1
             } catch {
-                if let optimisticID {
-                    optimisticMessages.removeAll { $0.message.id == optimisticID }
-                }
-                if clear { lastSendFailed = true }
-                errorText = CoreError.wrap(error).message
+                if let index = outgoing.firstIndex(where: { $0.id == item.id }) { outgoing[index].error = CoreError.wrap(error).message }
             }
         }
+    }
+
+    private func retry(_ item: Outgoing) {
+        guard let index = outgoing.firstIndex(where: { $0.id == item.id }) else { return }
+        outgoing[index].error = nil
+        deliver(outgoing[index])
+    }
+
+    private func stopAll(_ open: [NativeGroupDelivery]) {
+        var roots = Set<String>()
+        let messages = open.filter { roots.insert($0.rootId).inserted }.map(\.messageId)
+        guard !busy, !messages.isEmpty else { return }
+        busy = true
+        Task {
+            defer { busy = false; revision += 1 }
+            for id in messages {
+                do { _ = try await request("stop", ["messageId": .string(id)]) } catch { errorText = CoreError.wrap(error).message }
+            }
+        }
+    }
+
+    private func action(_ op: String, _ messageID: String, _ delivery: NativeGroupDelivery? = nil) {
+        guard !busy else { return }
+        var fields: GroupFields = ["messageId": .string(messageID)]
+        if let delivery { fields["deliveryId"] = .string(delivery.id) }
+        busy = true
+        errorText = ""
+        Task {
+            defer { busy = false; revision += 1 }
+            do { _ = try await request(op, fields); mutation = NativeGroupMutation() } catch { errorText = CoreError.wrap(error).message }
+        }
+    }
+
+    private func request(_ op: String, _ fields: GroupFields) async throws -> NativeGroupAck {
+        let body = mutation.body(op, fields.merging(["groupId": .string(groupID)]) { _, value in value })
+        return try await groupRequest(workspace, op, body, as: NativeGroupAck.self)
     }
 
     private func upload(_ url: URL) {

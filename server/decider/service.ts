@@ -26,7 +26,6 @@ interface Lane {
 export const DECISION_POLICIES = {
   keyCheck:          { timeout: 10_000, limit: 2, failures: 0, cooldown: 0 },
   roomRouting:       { timeout: 1_500, limit: 8, failures: 3, cooldown: 15_000 },
-  groupRouting:      { timeout: 6_000, limit: 8, failures: 1, cooldown: 15_000 },
   feishuInteraction: { timeout: 6_000, limit: 8, failures: 3, cooldown: 30_000 },
   agentTranslation:  { timeout: 5_000, limit: 3, failures: 11, cooldown: 3_600_000 },
 } satisfies Record<DecisionScene, { timeout: number; limit: number; failures: number; cooldown: number }>;

@@ -33,9 +33,9 @@ it("bounds a stalled response, then isolates the eleventh-failure pause by crede
   await vi.advanceTimersByTimeAsync(3_600_000);
   request.mockResolvedValueOnce(yes());
   expect((await run()).ok).toBe(true);
-  await service.ask("groupRouting", auth, question);
-  expect(service.resumeAt("groupRouting", auth)).toBeGreaterThan(Date.now());
-  expect(service.resumeAt("groupRouting", { key: "new-key" })).toBe(0);
+  for (let i = 0; i < 3; i++) await service.ask("feishuInteraction", auth, question);
+  expect(service.resumeAt("feishuInteraction", auth)).toBeGreaterThan(Date.now());
+  expect(service.resumeAt("feishuInteraction", { key: "new-key" })).toBe(0);
 });
 
 it("shares an in-flight request, bounds concurrency and never turns cancellation into an outage", async () => {

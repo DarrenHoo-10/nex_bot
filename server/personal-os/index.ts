@@ -101,7 +101,6 @@ import { ExternalBotEcosystem } from "./external-bot-ecosystem.ts";
 import { isExternalBotPlatform } from "../../shared/external-bots.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import { GroupChats } from "./groups.ts";
-import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 import type { ApnsProvider } from "./apns.ts";
@@ -116,7 +115,7 @@ export interface AppOptions {
   dictationGlobalLimit?: DictationConcurrencyLimit;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; hostComputer?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; hostComputer?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -258,7 +257,7 @@ export async function createPersonalApp(options: AppOptions) {
 
   const agents = new AgentModule(store, runtime);
   const messageActions = new MessageActions(store,agents);
-  const groups = new GroupChats(store, runtime, changed, options.groupJudge, runtimeId => runtime.projection.clear(runtimeId));
+  const groups = new GroupChats(store, runtime, changed, runtimeId => runtime.projection.clear(runtimeId));
   runtime.groupPrompt = taskId => groups.prompt(taskId);
   runtime.groupScope = (taskId, action, args) => groups.checkToolScope(taskId, action, args);
   const privateResult = runtime.onResult;
@@ -400,6 +399,7 @@ export async function createPersonalApp(options: AppOptions) {
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
   runtime.delegateExternal = (req) => externalBots.delegateFromAssistant(req);
   lifecycle.onExternalDeleted = (botId, deviceId) => {
+    groups.schedule();
     externalBots.notifySignal(botId);
     if (deviceId) externalBots.forgetDevice(deviceId);
   };
@@ -407,7 +407,6 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.onWakeDevice = (deviceId, waitOnlineMs) => externalBots.wakeDevice(deviceId, { waitOnlineMs });
   cliHub.wakeableDevicesProvider = () => externalBots.wakeableDevices();
   cliHub.onWakeDevice = gateway.onWakeDevice;
-  groups.isExternalBot = botId => store.isExternalBot(botId);
   groups.onExternalDelivery = (botId, groupId, preview) => externalBots.notifyGroupActivity(botId, groupId, preview);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
@@ -428,7 +427,7 @@ export async function createPersonalApp(options: AppOptions) {
     store.run("UPDATE external_bots SET linked_device_id=NULL WHERE linked_device_id=?", deviceId);
     botLinks.retireDevice(deviceId);
   };
-  agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
+  agents.onArchive = (botId) => { groups.schedule(); botLinks.retire(botId); cliAttention.notify(); };
   const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
@@ -625,6 +624,7 @@ export async function createPersonalApp(options: AppOptions) {
   const previousOnSettled = runtime.onSettled;
   runtime.onSettled = (taskId) => {
     try { previousOnSettled?.(taskId); } finally {
+      queueMicrotask(() => externalBots.drainDelegations());
       try { computerPreview.onTaskSettled(taskId); } catch { /* never roll back task settlement */ }
     }
   };
@@ -2615,6 +2615,7 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.memory.personal.start();
   jobs.recover();
   groups.recover();
+  externalBots.drainDelegations();
   cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();

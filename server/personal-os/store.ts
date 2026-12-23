@@ -34,7 +34,7 @@ import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
-import { groupSchema } from "./group-schema.ts";
+import { groupLeadSchema, groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { matterSchema } from "./matter-schema.ts";
@@ -1337,6 +1337,24 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 127, checksum: hash(schema), applied_at: now() });
     });
+    const groupLeadReady = !!this.get("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='lead_bot_id'");
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=128") || !groupLeadReady) {
+      // group_roots is referenced by messages, deliveries and task origins. Rebuild it in place.
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          if (!groupLeadReady) {
+            this.db.exec(groupLeadSchema);
+            if (this.get("PRAGMA foreign_key_check")) throw new Error("group_roots v128 foreign key check failed");
+          }
+          if (!this.get("SELECT version FROM schema_migrations WHERE version=128")) {
+            this.insert("schema_migrations", { version: 128, checksum: hash(groupLeadSchema), applied_at: now() });
+          }
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

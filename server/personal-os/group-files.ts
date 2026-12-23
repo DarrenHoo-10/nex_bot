@@ -61,11 +61,11 @@ export class GroupFiles {
         throw new Error("附件不属于这条群消息");
     }
   }
-  async read(group: string, file: string, download: boolean) {
+  async read(group: string, file: string, download: boolean, joined = 0) {
     const row = this.store.get(
-      "SELECT * FROM group_files WHERE group_id=? AND id=? AND message_id IN (SELECT id FROM group_messages WHERE deleted_at IS NULL)",
+      "SELECT * FROM group_files WHERE group_id=? AND id=? AND message_id IN (SELECT id FROM group_messages WHERE deleted_at IS NULL AND seq>?)",
       group,
-      file,
+      file, joined,
     );
     if (!row) throw new Error("群文件不可用");
     const data = this.store.decrypt(String(row.ciphertext));

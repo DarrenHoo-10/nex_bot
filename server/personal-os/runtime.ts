@@ -316,6 +316,7 @@ export class TaskRuntime {
   /** Delivers an `agent.delegate` call to an external bot (Grok Bot / Muse / Dot) asynchronously. */
   delegateExternal?: (request: {
     callId: string;
+    taskId: string;
     senderBotId: string;
     targetBotId: string;
     message: string;
@@ -870,7 +871,8 @@ export class TaskRuntime {
     const peerStatus = { directory_version: others[0]?.directory_version ?? allDirectory[0]?.directory_version ?? null, peers: others.map((peer) => ({ id: peer.id, availability: peer.availability })) };
     // The origin of a conversation's tasks never changes, so the role block keeps the cached prefix stable.
     const group = this.groupPrompt?.(taskId);
-    if (group) return { systemPrompt: [group, SECRET_SYSTEM_RULE, JSON.stringify(profile), commonToolPrompt(allDirectory.find(peer => peer.id === bot.id)?.capabilities ?? [])].join("\n"), volatilePrompt: "" };
+    if (group) return { systemPrompt: [group, SECRET_SYSTEM_RULE, JSON.stringify(profile),
+      commonToolPrompt(allDirectory.find(peer => peer.id === bot.id)?.capabilities ?? [], "group")].join("\n"), volatilePrompt: "" };
     const origin = this.taskOrigin(taskId);
     const granted = allDirectory.find((peer) => peer.id === bot.id)?.capabilities ?? [];
     const capabilities = [...new Set([...granted, "job.start", "job.list", "job.message", "job.stop", ...(origin === "owner" && audience === "private" ? ["job.archive","job.restore"] : []), ...(origin === "job" ? ["job.report", "job.progress"] : [])])];
@@ -1895,7 +1897,8 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       else if (call.tool_name === "memory.delete") { this.assertDocumentEditable(call, text(args.documentId, 100)); this.memory.remove(text(args.documentId, 100), Number(args.expectedVersion)); result = { deleted: true }; }
       else if (call.tool_name === "memory.forget") result = this.memory.forget(String(call.bot_id), args, String(JSON.parse(String(call.authorization_snapshot_json)).forgetRevision));
       else if (call.tool_name === "agent.directory") {
-        const shown = taskAudience(this.store, String(call.task_id)) === "public" ? withoutDuties : <T,>(peer: T) => peer;
+        const inGroup = this.store.get("SELECT 1 FROM group_task_origins WHERE task_id=? AND execution=1", call.task_id);
+        const shown = inGroup || taskAudience(this.store, String(call.task_id)) === "public" ? withoutDuties : <T,>(peer: T) => peer;
         result = { agents: directory(this.store).filter((peer) => peer.id !== call.bot_id).map(shown) };
       }
       else if (String(call.tool_name).startsWith("group.") && this.groupExecutor) result = await this.groupExecutor(call, args);
@@ -2063,6 +2066,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         try {
           const result = await this.delegateExternal({
             callId: String(call.id),
+            taskId: String(call.task_id),
             senderBotId: String(call.bot_id),
             targetBotId: target,
             message,
