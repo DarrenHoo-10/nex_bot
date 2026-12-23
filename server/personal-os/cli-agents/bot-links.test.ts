@@ -1416,6 +1416,28 @@ describe("scheduling fixes and directory isolation", () => {
     expect(store.get("SELECT id FROM cli_agent_outbox WHERE session_key=? AND status='pending'", key)).toBeUndefined();
   }, 60_000);
 
+  it("holds a dispatch for a session its CLI has not listed yet, because the folder question comes first", async () => {
+    const f = await fixture();
+    const device = await f.connect("主机", []);
+    const botId = f.bot("开发助手");
+    const { cliHub: hub, cliTeams: teams, store } = f.app;
+    const { key } = await hub.start(OWNER, device.id, "claude", "/repo");
+    const ref = key.slice(device.id.length + 1), question = "Trust this folder?", yes = "Yes, I trust this folder";
+    device.send({ type: "cli.request", ref, id: "trust-new", kind: "question", tool: "TerminalPrompt", summary: question,
+      questions: [{ header: "目录信任", question, options: [{ label: "No, exit" }, { label: yes }], multiSelect: false, allowOther: false }], expiresAt: Date.now() + 90_000 });
+    await until(() => hub.requests(key).length === 1);
+    expect(hub.session(key)).toBeUndefined();
+    const sent = await cliToolExecutor(hub, store, f.links)({ bot_id: botId, task_id: null, id: randomUUID(), tool_name: "cli.send" }, { key, title: "看目录", text: "列出文件" }) as { dispatchId: string };
+    expect(readBotCollaborations(store, hub, teams, botId).collaborations[0].requests).toMatchObject([{ id: "trust-new" }]);
+    await hub.answer(OWNER, "trust-new", "allow", { [question]: yes });
+    await wait(200);
+    expect(device.ops("send")).toHaveLength(0);
+    expect(f.dispatch(sent.dispatchId)?.status).toBe("running");
+    device.send({ type: "cli.sessions", full: false, seq: ++seq, removes: [], upserts: [wire(ref.slice("claude:".length), "/repo")] });
+    await until(() => device.ops("send").length === 1);
+    expect(device.ops("send")[0].args.text).toContain("列出文件");
+  }, 60_000);
+
   it("refuses Bot cli.send (titled/untitled) and cli.review rework when session state is waiting, while allowing accepted/needs_user", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [

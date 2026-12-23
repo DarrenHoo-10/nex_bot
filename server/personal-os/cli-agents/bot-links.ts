@@ -1468,7 +1468,8 @@ export class BotLinks {
     if (entry.status === "claimed") return !entry.op_id;
     const trust = this.hub.directoryTrustStatus(key, requestId);
     const session = this.hub.session(key);
-    const exited = removed || !session || (session.online && session.state === "stopped" && !this.hub.isDeviceSyncing(session.deviceId));
+    // Not listed yet is not gone: the CLI asked about the folder before anything else.
+    const exited = removed || (!!session && session.online && session.state === "stopped" && !this.hub.isDeviceSyncing(session.deviceId));
     const error = trust === "denied" ? "用户未信任此目录，任务未发送"
       : exited ? "确认目录信任时会话已退出，任务未发送"
       : trust === "closed" ? "目录信任未确认，任务未发送"

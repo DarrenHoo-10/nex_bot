@@ -454,6 +454,8 @@ export class CliAgentHub {
   private autoContextProvider: ((cwd: string, prompt: string, signal: AbortSignal) => Promise<string>) | null = null;
   /** Newly started sessions eligible for first-turn auto-context, mapped to their start cwd as a fallback before `cli.sessions` lands. */
   private readonly freshAutoContextKeys = new Map<string, string>();
+  /** Where each session started here runs. A CLI that first asks about the folder is not in the device's list yet. */
+  private readonly startedCwds = new Map<string, string>();
   /** Per-session lock held while awaiting first-turn automatic memory recall, preventing concurrent sends from overtaking or double-injecting. */
   private readonly firstTurnInFlight = new Set<string>();
   /** Active syncProtocol=2 reconciliation state per device until Core marks the connection `synced`. */
@@ -882,6 +884,7 @@ export class CliAgentHub {
     this.releaseHeldMemoryCalls(deviceId, false);
     this.releaseHeldKbCalls(deviceId, false);
     for (const key of [...this.freshAutoContextKeys.keys()]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
+    for (const key of [...this.startedCwds.keys()]) if (key.startsWith(deviceId + ":") && this.session(key)) this.startedCwds.delete(key);
     for (const row of this.store.all(
       "SELECT id, session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending' AND (tool LIKE 'nexbot:memory:%' OR tool LIKE 'nexbot:kb:%')",
       deviceId.length + 1,
@@ -3095,6 +3098,7 @@ export class CliAgentHub {
     const options = this.launchOptions(deviceId, effectiveLaunch);
     const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(forkFrom && forkAt ? { forkAt } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...(accountId ? { accountId } : {}), ...(handoffContext ? { handoffContext } : {}), ...options }, onOpId).promise;
     const startedKey = cliKey(deviceId, result.ref);
+    this.startedCwds.set(startedKey, result.cwd || cwd);
     if (!forkFrom && !team) this.freshAutoContextKeys.set(startedKey, result.cwd || cwd);
     return { key: startedKey, terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
   }
@@ -3129,6 +3133,7 @@ export class CliAgentHub {
     }, onOpId).promise
       .then((result) => {
         const started = { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
+        this.startedCwds.set(started.key, started.cwd || cwd);
         if (!team) this.freshAutoContextKeys.set(started.key, started.cwd || cwd);
         this.startRequests.set(dedupKey, { fingerprint, result: started, expiresAt: now() + START_DEDUP_MS });
         return started;
@@ -4008,6 +4013,19 @@ export class CliAgentHub {
   sessionsByKey(keys: string[]): CliSessionView[] {
     const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(keys));
     return rows.map(row => this.view(row));
+  }
+
+  /** A session that was started but is not listed yet, with whatever its CLI asks first. Undefined once it is listed. */
+  startingSession(key: string): CliSessionView | undefined {
+    const parsed = parseCliKey(key);
+    if (!parsed || this.session(key)) return;
+    // The queue made for it keeps the folder across a Core restart.
+    const cwd = this.startedCwds.get(key) ?? this.store.get("SELECT cwd FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", key)?.cwd;
+    if (typeof cwd !== "string") return;
+    return {
+      key: asKey(key), deviceId: parsed.deviceId, engine: parsed.engine, nativeId: parsed.nativeId, configDir: "", cwd, title: "",
+      state: this.requests(key, { includeHidden: true }).length ? "waiting" : "idle", online: this.isDeviceOnline(parsed.deviceId), hidden: false, lastActivityAt: now(),
+    };
   }
 
   mobileRoots(keys: string[]) {

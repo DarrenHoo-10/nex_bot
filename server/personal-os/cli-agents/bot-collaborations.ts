@@ -125,7 +125,10 @@ export function readBotCollaborations(
       if (w.session_key && isRunLive(w.run_status as CliTeamRunStatus)) liveKeys.add(String(w.session_key));
     }
   }
-  const { eligible, requests, waitingWithoutCard } = boardUserActions(store, hub, hub.sessionsByKey([...liveKeys]), at);
+  const sessions = hub.sessionsByKey([...liveKeys]);
+  const listed = new Set<string>(sessions.map(session => session.key));
+  for (const key of liveKeys) if (!listed.has(key)) sessions.push(...(hub.startingSession?.(key) ? [hub.startingSession(key)!] : []));
+  const { eligible, requests, waitingWithoutCard } = boardUserActions(store, hub, sessions, at);
   const byKey = hub.requestsByKey(requests.filter(request =>
     eligible.get(request.key)?.session.state !== "stopped" || !isDirectoryTrust(request)));
 

@@ -275,7 +275,7 @@ export class CliAgentWorkbench {
   ) {
     hub.workbench = {
       queueBotDispatch: (actor, key, text, dispatchId, requestId) => {
-        const wb = this.ensureSession(key);
+        const wb = this.ensureSession(key, true);
         if (wb.session_key !== key || wb.pending_handoff_json) throw new CliOpError("turn_changed");
         const workbenchId = String(wb.id);
         const count = this.store.get("SELECT count(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='pending'", workbenchId);
@@ -408,12 +408,12 @@ export class CliAgentWorkbench {
   /** The logical session bound to a native key, created as a root `main` when
    * the workbench touches the session for the first time. Old data keeps
    * working this way; nothing guesses a parent from the folder. */
-  ensureSession(key: string): Row {
+  ensureSession(key: string, starting = false): Row {
     const parsed = parseCliKey(key);
     if (!parsed) throw new CliOpError("invalid");
     const existing = this.findBySessionKey(key);
     if (existing) return existing;
-    const session = this.hub.session(key);
+    const session = this.hub.session(key) ?? (starting ? this.hub.startingSession(key) : undefined);
     if (!session) throw new CliOpError("not_found");
     if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     const at = now();
@@ -2984,6 +2984,8 @@ export class CliAgentWorkbench {
     const hasHandoff = typeof wb.pending_handoff_json === "string" && wb.pending_handoff_json.length > 0;
     const session = this.hub.session(key) ?? (hasHandoff ? this.syntheticStoppedSession(wb, key) : null);
     if (!session) {
+      // Listing the session pumps again. Until then its CLI may still be drawing the first screen after the folder question.
+      if (this.isBotDispatch(head)) return;
       this.pause(workbenchId, "not_found");
       this.pushQueue(workbenchId);
       return;
