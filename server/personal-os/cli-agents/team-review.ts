@@ -35,10 +35,10 @@ export function reviewFor(store: CoreStore, worker: string): Row | undefined {
 export function acceptance(store: CoreStore, worker: string): CliTeamPhase {
   const task = store.get(`SELECT w.status AS worker_status, t.status FROM cli_team_workers w
     LEFT JOIN cli_team_tasks t ON t.worker_id=w.id WHERE w.id=? ORDER BY t.rowid DESC LIMIT 1`, worker);
-  if (task?.worker_status === "failed") return "failed";
-  if (task?.worker_status === "stopped") return "cancelled";
   const gate = reviewFor(store, worker);
   if (gate) return gate.phase as CliTeamPhase;
+  if (task?.worker_status === "failed") return "failed";
+  if (task?.worker_status === "stopped") return "cancelled";
   // Ungated tasks, including rows predating migration 130, settle in a single step.
   switch (task?.status) {
     case "succeeded": return "accepted";

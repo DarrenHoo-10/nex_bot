@@ -400,6 +400,7 @@ describe("dispatches", () => {
     expect(body).toContain("带队和把关");
     expect(body).not.toContain("角色 把关");
     expect(body).toContain("角色 审查，引擎 codex");
+    expect(body).toContain("--review codex");
     expect(f.dispatch(dispatchId)?.prompt_hash).toBe(dispatchPromptHash(body));
     expect(dispatchPromptHash(body)).not.toBe(dispatchPromptHash(send.text));
     f.fake.scripts.push(f.say("已收到汇报"));
@@ -410,6 +411,23 @@ describe("dispatches", () => {
       .map(kind => ({ source_key: `cli-dispatch${kind && "-" + kind}:${dispatchId}:1`, role: "system" })));
     expect(projected.every(row => row.cli_dispatch_id === dispatchId)).toBe(true);
   }, 60_000);
+
+  it("only chooses a reviewer automatically when the roster leaves the work unassigned", async () => {
+    const f = await fixture();
+    const device = await f.connect("协作机", [wire("one", "/repo"), wire("two", "/repo")],
+      { ...CAP, features: ["permissions", "team", "launchOptions"] });
+    const bot = f.bot("甲");
+    const execute = cliToolExecutor(f.app.cliHub, f.app.store, f.links, undefined, undefined, undefined, f.app.cliTeams);
+    for (const name of ["one", "two"]) {
+      const team = name === "one" ? [{ role: "实现", engine: "claude" }] : true;
+      await execute({ id: randomUUID(), bot_id: bot, tool_name: "cli.send", task_id: null },
+        { key: device.key(name), title: "交付", text: "修复错误", team });
+      expect(device.prompts[`claude:${name}`]).toContain("你负责带队和把关。");
+    }
+    expect(device.prompts["claude:one"]).toContain("完成后自己核对再汇报。");
+    expect(device.prompts["claude:one"]).not.toContain("--review");
+    expect(device.prompts["claude:two"]).toContain("--review <审查引擎>");
+  });
 
   it("allows one open dispatch per session and holds sends while a result waits for review", async () => {
     const f = await fixture();

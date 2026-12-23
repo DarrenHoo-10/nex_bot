@@ -1061,7 +1061,9 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       } else if (["review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
         if (reviewFlags.has(name)) return null;
         reviewFlags.add(name);
-        if (name === "assignment" ? sub !== "report" && sub !== "decide" : sub !== (name === "verdict" ? "report" : "start")) return null;
+        const allowed = name === "assignment" ? ["report", "decide"] : name === "verdict" ? ["report"]
+          : name === "review-rounds" ? ["start"] : ["start", "decide"];
+        if (!allowed.includes(sub)) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || value.startsWith("--") || (name === "review-rounds" && !/^[1-5]$/.test(value))) return null;
         if (name === "verdict" && !["pass", "fail"].includes(value)) return null;

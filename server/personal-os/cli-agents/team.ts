@@ -63,6 +63,8 @@ import {
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
+import { cwdKey } from "./bot-links.ts";
+import { classifyError } from "./supervisor.ts";
 import { extractResultSummary } from "./board.ts";
 import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, DISPATCH_PERMISSIONS, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import {
@@ -77,7 +79,7 @@ import {
   type DeviceTarget,
 } from "./device-target.ts";
 import { prependTeamSenderHeader, TEAM_REPORT_HEADER } from "./sender-label.ts";
-import { acceptance, assignmentHint, findingList, reviewFor, reviewSnapshot, reviewSpec, terminal, validVerdict } from "./team-review.ts";
+import { acceptance, assignmentHint, findingList, reviewFor, reviewSnapshot, reviewSpec, terminal, validVerdict, type ReviewSpec } from "./team-review.ts";
 import { teamDispatchLink } from "./team-links.ts";
 import { readView } from "./tools.ts";
 import type { CliAgentWorkbench } from "./workbench.ts";
@@ -348,6 +350,12 @@ function buildTeamEnvelope(meta: Record<string, unknown>, body: string): string 
   return `<!-- nexagent-team:${safeJson} -->\n${body}`;
 }
 
+// All detached scheduler operations go through a rejection handler. A
+// device link can disappear between the availability check and the call.
+function background(operation: Promise<unknown>): void {
+  void operation.catch((error) => console.warn(`Team background operation failed: ${error instanceof Error ? error.message : String(error)}`));
+}
+
 export class CliAgentTeamScheduler {
   private readonly clock: () => number;
   private readonly userInputGuardMs: number;
@@ -449,11 +457,21 @@ export class CliAgentTeamScheduler {
   /** Called by HTTP routes whenever the human user sends a message to a session. */
   recordUserInput(key: string): void {
     this.userInputAt.set(key, this.clock());
-    const worker = this.store.get(`SELECT w.* FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+    const member = this.store.get(`SELECT w.id, g.implementer, g.phase FROM cli_team_workers w
+      JOIN cli_team_reviews g ON w.id=g.implementer OR w.id=g.reviewer
+      JOIN cli_team_runs r ON r.id=w.run_id
       WHERE w.session_key=? AND w.status='active' AND r.status IN ('active','paused')`, key);
-    const gate = worker && reviewFor(this.store, String(worker.id));
-    if (worker && gate && !terminal(gate)) {
-      void this.stopWorkerInternal("user-takeover", String(worker.run_id), worker, "用户接手工人会话", true);
+    if (!member || terminal(member)) return;
+    // Do not fire the previous turn's timer while the human's message is
+    // entering the queue. The next turn and the sweep use the same dispatch.
+    this.clearNudge(String(member.id));
+    if (member.id === member.implementer && ["reviewing", "needs_decision"].includes(String(member.phase))) {
+      // A concurrent snapshot cannot clear a newer input.
+      this.store.run(`UPDATE cli_team_reviews SET implementer_inputs=implementer_inputs+1,
+        decision_version_json=NULL, stalled_at=NULL WHERE implementer=?`, member.id);
+    } else {
+      this.store.run(`UPDATE cli_team_reviews SET stalled_at=NULL WHERE implementer=? AND stalled_at IS NOT NULL
+        AND EXISTS (SELECT 1 FROM cli_team_dispatches WHERE worker_id=? AND status='running')`, member.implementer, member.id);
     }
   }
 
@@ -461,7 +479,7 @@ export class CliAgentTeamScheduler {
     if (this.closed) return;
     this.automationResumedAt = this.clock();
     for (const run of this.store.all("SELECT id FROM cli_team_runs WHERE status='active'")) {
-      void this.launchReadyTasks(String(run.id));
+      background(this.launchReadyTasks(String(run.id)));
     }
     this.scheduleDeliveryScan();
   }
@@ -650,7 +668,7 @@ export class CliAgentTeamScheduler {
 
     this.pushConfigToAllDevices();
     for (const run of this.store.all("SELECT id FROM cli_team_runs WHERE status='active'")) {
-      void this.launchReadyTasks(String(run.id));
+      background(this.launchReadyTasks(String(run.id)));
     }
     try {
       this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
@@ -742,7 +760,7 @@ export class CliAgentTeamScheduler {
            AND NOT EXISTS (SELECT 1 FROM cli_team_dispatches d WHERE d.task_id = t.id AND d.status IN ('starting','running','unknown'))`,
       );
       for (const run of runnableRuns) {
-        void this.launchReadyTasks(String(run.id));
+        background(this.launchReadyTasks(String(run.id)));
       }
     }
     return nextSettings;
@@ -943,7 +961,10 @@ export class CliAgentTeamScheduler {
     this.workerGit.delete(workerId);
     this.workerGit.set(workerId, entry);
     if (this.workerGit.size > 1000) this.workerGit.delete(this.workerGit.keys().next().value!);
-    void this.hub.git(`team:${runId}`, String(worker.session_key), worker.base_ref).catch(() => undefined).then((info) => {
+    background((async () => {
+      let info;
+      try { info = await this.hub.git(`team:${runId}`, String(worker.session_key), worker.base_ref); }
+      catch { /* optional statistics */ }
       if (this.closed || this.workerGit.get(workerId) !== entry) return;
       entry.changes = gitChanges(info);
       if (final && entry.changes) {
@@ -952,7 +973,7 @@ export class CliAgentTeamScheduler {
       }
       entry.unavailable = !entry.changes && info?.source !== "none" && info?.source !== "folder";
       if (entry.changes || prior?.changes || entry.unavailable || prior?.unavailable) this.notifyRun(runId);
-    });
+    })());
   }
 
   /** Same projection as nex status, using the card's batch of eligible sessions and visible requests.
@@ -994,8 +1015,9 @@ export class CliAgentTeamScheduler {
     const dbStatus = String(row.status);
     const dispStatus = latestTask?.assignment_status;
     let status: CliTeamWorkerStatus;
-    if (dbStatus === "stopped" || dispStatus === "stopped") status = "stopped";
-    else if (dbStatus === "failed" || dispStatus === "failed") status = "failed";
+    if (dbStatus === "failed") status = "failed";
+    else if (dbStatus === "stopped" || dispStatus === "stopped") status = "stopped";
+    else if (dispStatus === "failed") status = "failed";
     else if (dbStatus === "starting" || dispStatus === "starting") status = "starting";
     else if (pending || waitingForUser) status = "waiting";
     else if (dispStatus === "reported" || latestTask?.status === "succeeded" || latestTask?.status === "failed") {
@@ -1113,7 +1135,7 @@ export class CliAgentTeamScheduler {
     });
     this.store.audit("team.resume", "cli_team_run", runId, { actor });
     this.notifyRun(runId);
-    void this.launchReadyTasks(runId);
+    background(this.launchReadyTasks(runId));
     this.scheduleDeliveryScan();
     return this.runView(runId)!;
   }
@@ -1131,7 +1153,7 @@ export class CliAgentTeamScheduler {
         const key = String(worker.session_key);
         this.withdrawTeamOutboxEntries(key);
         if (!sessionsDeleted && (worker.status === "active" || worker.status === "starting")) {
-          void this.stopWorkerSession(`team:${runId}:user`, key, "协作已结束");
+          background(this.stopWorkerSession(`team:${runId}:user`, key, "协作已结束"));
         }
       }
     }
@@ -1169,6 +1191,9 @@ export class CliAgentTeamScheduler {
   private failedWorkerTask(runId: string, workerName: string) {
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) throw new CliOpError("not_found", `找不到工人 ${workerName}`);
+    const gate = reviewFor(this.store, String(worker.id));
+    if (worker.review_replaced_by) throw new CliOpError("conflict", "审查工人已被替换");
+    if (gate && !terminal(gate)) throw new CliOpError("conflict", "审查流程尚未结束，请由主会话裁决");
     const task = this.workerTask(runId, String(worker.id));
     if (!task) throw new CliOpError("not_found", "找不到原任务");
     // A failed report leaves the session active, unlike a failed launch or a crash.
@@ -1663,6 +1688,7 @@ export class CliAgentTeamScheduler {
       throw new CliOpError("conflict", "无法确定当前工人任务，请确认 taskId");
     }
     if (worker) {
+      if (worker.review_replaced_by) throw new CliOpError("conflict", "本次审查已改派，请勿继续执行");
       const run = this.store.get("SELECT * FROM cli_team_runs WHERE id=?", String(worker.run_id));
       if (run) return { worker, run };
     }
@@ -1767,7 +1793,7 @@ export class CliAgentTeamScheduler {
       "- 主会话以规划、派发、决策和审查闭环为主。实现工作和审查发现的问题通常交给工人。需要时，主会话可以直接修改文件，例如更新方案、文档或记忆，或做小幅修正。",
       "- **凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）派发，严禁在终端/PowerShell 直接调用 `claude`/`codex`/`agy` CLI 绕过协作。**",
       "- 自动审查：实现任务加 `--review <agent> [--review-model <模型ID>] [--review-effort <强度>] [--review-rounds <1–5>]`（默认 3 轮，MCP 为 review、reviewModel、reviewEffort、reviewRounds），预留两个名额。由调度器在同一目录送审、退回原实现者、交同一审查者复审，验收后才启动 --after 下游。中间无需手动 send。",
-      "- 满轮用 `nex decide <工人> accept|extend|cancel --assignment <审查指派编号>` 接受、追加一轮或取消。指派编号见通知或 nex status。",
+      "- 满轮或审查无法进行，用 `nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>`。extend 最多两次，未通过时退回修复，审查出错时重审。可加 `--review <agent> [--review-model <模型>] [--review-effort <强度>]` 换人审当前版本。",
       "- 自动审查双方用 `nex task` 取当前编号，汇报加 `--assignment <编号>`（MCP assignmentId）。审查完成用 `--outcome succeeded --verdict pass|fail`，fail 必须附 --findings，pass 不得附问题。无法完成用 --outcome failed。",
       "- 手动多轮评审/修复优先复用已有工人：用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者；收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请同一审查员复审，不要每轮重新 `nex start` 消耗工人名额。通过后用 `nex done` 收尾；对仍有分歧的问题，主会话可以决定接受或询问用户。",
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
@@ -2331,7 +2357,11 @@ export class CliAgentTeamScheduler {
       const existingWorkers = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=?", runId);
       const failedWorkers = existingWorkers.filter((w) => String(w.status) === "failed").length;
       // Failed starts and workers that ended without ever being used do not take a place under the limit.
-      const liveOrSettledWorkers = existingWorkers.filter((w) => String(w.status) !== "failed" && !this.workerUnused(w));
+      const liveOrSettledWorkers = existingWorkers.filter(w => {
+        if (w.status !== "failed" && !this.workerUnused(w)) return true;
+        const gate = reviewFor(this.store, String(w.id));
+        return gate && !terminal(gate); // A decision still owns its replacement seat.
+      });
       if (liveOrSettledWorkers.length + (review ? 2 : 1) > limits.maxWorkers) {
         limitHitReason = review ? `自动审查需要两个工人名额（实现者和审查者各一个），当前剩余 ${limits.maxWorkers - liveOrSettledWorkers.length} 个`
           : `已达到单次协作工人上限（${limits.maxWorkers} 个）`;
@@ -2426,16 +2456,7 @@ export class CliAgentTeamScheduler {
         updated_at: ts,
       });
       if (review) {
-        // Reserve a real worker now, but create its task only when the first snapshot is ready.
-        const reviewer = id();
-        let suffix = 1;
-        while (this.store.get("SELECT 1 FROM cli_team_workers WHERE run_id=? AND name=?", runId, `${review.engine}-${suffix}`)) suffix++;
-        this.store.insert("cli_team_workers", {
-          id: reviewer, run_id: runId, name: `${review.engine}-${suffix}`, role: "审查", title: `审查 · ${title}`,
-          engine: review.engine, model: review.model ?? null, effort: review.effort ?? null,
-          device_id: targetDeviceId, cwd: initialCwd, permissions: effectivePermissions,
-          status: "starting", created_at: ts, updated_at: ts,
-        });
+        const reviewer = this.reserveReviewerTx(runId, review, targetDeviceId, initialCwd, title, ts);
         this.store.insert("cli_team_reviews", {
           run_id: runId, implementer: workerId, reviewer, max_rounds: review.rounds,
           phase: unmetDeps.length ? "waiting" : "implementing", action: "baseline", updated_at: ts,
@@ -2528,6 +2549,19 @@ export class CliAgentTeamScheduler {
     };
   }
 
+  private reserveReviewerTx(runId: string, review: Pick<ReviewSpec, "engine" | "model" | "effort">, deviceId: string, cwd: string, title: string, ts: number): string {
+    const reviewer = id();
+    let suffix = 1;
+    while (this.store.get("SELECT 1 FROM cli_team_workers WHERE run_id=? AND name=?", runId, `${review.engine}-${suffix}`)) suffix++;
+    this.store.insert("cli_team_workers", {
+      id: reviewer, run_id: runId, name: `${review.engine}-${suffix}`, role: "审查", title: `审查 · ${title}`,
+      engine: review.engine, model: review.model ?? null, effort: review.effort ?? null,
+      device_id: deviceId, cwd, permissions: DISPATCH_PERMISSIONS,
+      status: "starting", created_at: ts, updated_at: ts,
+    });
+    return reviewer;
+  }
+
   private isDeviceOnline(deviceId: string): boolean {
     return Boolean(this.hub.deviceCapability(deviceId));
   }
@@ -2602,10 +2636,12 @@ export class CliAgentTeamScheduler {
       const launchSpec = this.parseLaunchSpec(task.launch_json, worker);
       if (!currentSettings.enabledEngines.includes(launchSpec.engine)) continue;
       needRefresh = true;
+      const wasGated = reviewFor(this.store, workerId);
       const launched = await this.launchTask(runId, String(task.id), workerId);
       if (!launched.ok && !launched.alreadyClaimed && !launched.deferred) {
         const gate = reviewFor(this.store, workerId);
-        if (gate && (terminal(gate) || launched.unknown)) continue; // gate failure mail committed with settlement
+        // A stopped or superseded launch no longer owns a failure notification.
+        if (wasGated && (!gate || terminal(gate) || gate.phase === "needs_decision" || launched.unknown)) continue;
         if (gate) {
           const member = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId)!;
           this.failReview(gate, member, launched.error);
@@ -2786,7 +2822,9 @@ export class CliAgentTeamScheduler {
     if (previousTree) {
       baseRef = worker.base_ref ? String(worker.base_ref) : null;
     } else if (gate?.reviewer !== workerId && !baseRef && deviceId === String(run.device_id) && !launchSpec.cwd && targetCwd === String(run.cwd)) {
-      const git = await this.hub.git(`team:${runId}:lead`, leadKey).catch(() => null);
+      let git;
+      try { git = await this.hub.git(`team:${runId}:lead`, leadKey); }
+      catch { /* A gated task probes its actual cwd again before delivery. */ }
       if (git?.head) baseRef = git.head;
       if (git?.source === "worktree") leadBranch = git.branch;
     }
@@ -2921,7 +2959,7 @@ export class CliAgentTeamScheduler {
       if (abortedDuringLaunch) {
         this.store.transaction(() => {
           this.store.run(
-            "UPDATE cli_team_workers SET session_key=?, cwd=?, base_ref=?, status='stopped', updated_at=? WHERE id=?",
+            "UPDATE cli_team_workers SET session_key=?, cwd=?, base_ref=?, status=CASE WHEN status='failed' THEN status ELSE 'stopped' END, updated_at=? WHERE id=?",
             started.key,
             finalCwd,
             baseRef,
@@ -2931,7 +2969,7 @@ export class CliAgentTeamScheduler {
           this.store.run("UPDATE cli_team_tasks SET status='cancelled', updated_at=? WHERE id=? AND status IN ('waiting','ready','running')", doneAt, taskId);
           this.store.run("UPDATE cli_team_dispatches SET status='stopped', updated_at=?, settled_at=COALESCE(settled_at, ?) WHERE id=?", doneAt, doneAt, dispatchId);
         });
-        void this.stopWorkerSession(actor, started.key, "启动期间已停止");
+        background(this.stopWorkerSession(actor, started.key, "启动期间已停止"));
         this.notifyRun(runId);
         return { ok: false, error: `工人 ${workerName} 在启动期间已被停止` };
       }
@@ -2991,7 +3029,8 @@ export class CliAgentTeamScheduler {
       const nextFailures = priorFailures + 1;
       const tripped = nextFailures >= limits.circuitBreakerFailures;
       const freshWorker = this.store.get("SELECT status FROM cli_team_workers WHERE id=?", workerId);
-      const alreadyStopped = freshWorker?.status === "stopped" || freshWorker?.status === "failed";
+      const alreadyStopped = freshWorker?.status === "stopped" || freshWorker?.status === "failed"
+        || this.store.get("SELECT status FROM cli_team_dispatches WHERE id=?", dispatchId)?.status === "stopped";
       if (!alreadyStopped) {
         if (code === "device_offline" || (gate && code === "paused" && !startDispatched)) {
           // Request never left Core: keep the task retryable (`ready`) so `onDeviceOnline` launches it on reconnect.
@@ -3006,8 +3045,12 @@ export class CliAgentTeamScheduler {
             this.store.run("UPDATE cli_team_dispatches SET status='failed', failures=?, updated_at=?, settled_at=? WHERE id=?", nextFailures, failAt, failAt, dispatchId);
             this.store.run("UPDATE cli_team_workers SET status='failed', updated_at=? WHERE id=?", failAt, workerId);
             this.store.run("UPDATE cli_team_tasks SET status='failed', updated_at=? WHERE id=?", failAt, taskId);
-            this.applyWorkerSettledTx(runId, workerName, "failed");
-            if (gate) {
+            if (gate?.reviewer === workerId) {
+              this.reviewerErrorTx(gate, `启动失败：${message}`, dispatchId);
+            } else {
+              this.applyWorkerSettledTx(runId, workerName, "failed");
+            }
+            if (gate && gate.implementer === workerId) {
               this.enqueueMail({
                 runId, sender: "nex", recipient: "lead", type: "escalation", subject: `${workerName} 启动失败`,
                 body: `${workerName} 启动失败：${message}。审查流程失败，下游未放行。`,
@@ -3097,7 +3140,7 @@ export class CliAgentTeamScheduler {
       this.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND read_at IS NULL AND status!='held'", view.id)?.n ?? 0,
     );
     if (unreadLead > 0) lines.push(`未读消息：${unreadLead} 条，运行 \`nex inbox\` 读取。`);
-    else if (view.workers.some(w => w.phase === "needs_decision")) lines.push("请先裁决未通过的审查。");
+    else if (view.workers.some(w => w.phase === "needs_decision")) lines.push("请先裁决待处理的审查。");
     else if (isRunLive(view.status)) {
       lines.push(
         pushable
@@ -3395,6 +3438,7 @@ export class CliAgentTeamScheduler {
 
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) return { ok: false, error: `找不到工人 ${workerName}` };
+    if (worker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
     if (!worker.session_key) return { ok: false, error: `工人 ${workerName} 尚未启动完成，无法发送消息` };
 
     const workerId = String(worker.id);
@@ -3402,7 +3446,7 @@ export class CliAgentTeamScheduler {
     const latestTask = this.workerTask(runId, workerId);
     const link = this.taskLink(runId, latestTask, args);
     if (reviewFor(this.store, workerId) && latestTask?.assignment_status !== "running") {
-      return { ok: false, error: "该工人由审查流程调度，不能手动开启新一轮。满轮请用 nex decide。" };
+      return { ok: false, error: "该工人由审查流程调度，不能手动开启新一轮。待裁决时请用 nex decide。" };
     }
     this.leadDispatchedAt.set(leadKey, ts);
     const needsFollowUp = Boolean(
@@ -3683,10 +3727,82 @@ export class CliAgentTeamScheduler {
     });
   }
 
+  private extensionLimit(gate: Row): string {
+    const ask = teamDispatchLink(this.store, String(gate.run_id)).dispatchId ? "请让 Bot 询问用户" : "请主会话询问用户";
+    return `本关卡已追加两次，不能再 extend。${ask}决定，或选择 accept / cancel。`;
+  }
+
   private decisionMessage(gate: Row): string {
     const worker = this.store.get("SELECT name FROM cli_team_workers WHERE id=?", gate.implementer)!;
-    const review = this.workerTask(String(gate.run_id), String(gate.reviewer))!;
-    return `${worker.name} 第 ${gate.round} 轮审查未通过，需裁决。运行 nex decide ${worker.name} accept|extend|cancel --assignment ${review.assignment_id}（接受、追加一轮或取消）。`;
+    const failed = gate.decision_kind === "fail";
+    const limited = Number(gate.extensions) >= 2;
+    const progress = gate.pending_phase ? "实现尚未完成，" : `第 ${gate.round} 轮`;
+    return [
+      `${worker.name} ${progress}${failed ? "审查没通过" : "审查没能进行"}，需裁决。原因：${this.decryptText(gate.decision_reason)}`,
+      `运行 nex decide ${worker.name} ${limited ? "accept|cancel" : "accept|extend|cancel"} --assignment ${gate.decision_id}。`,
+      ...(gate.pending_phase ? ["实现者仍会继续原指派，完成后才能 accept。"] : []),
+      limited ? this.extensionLimit(gate)
+        : `extend 将${failed ? "退回实现者修复" : "重新送审"}，加 --review <agent> [--review-model <模型>] [--review-effort <强度>] 可换人审当前版本。`,
+    ].join("\n");
+  }
+
+  /** An error can precede the first dispatch. Give that decision its own
+   * token and never reuse a previous round's reported assignment. */
+  private requestDecisionTx(gate: Row, kind: "fail" | "error", reason: string, assignmentId?: string, details = ""): string {
+    const runId = String(gate.run_id);
+    const ts = this.clock();
+    const token = assignmentId ?? id();
+    const encrypted = this.store.encrypt(reason);
+    // Stopping a reserved reviewer must neither stop the implementer nor
+    // permit acceptance before it has reported. Preserve its pending action.
+    const pending = ["waiting", "implementing", "fixing"].includes(String(gate.phase)) ? gate.phase : null;
+    this.store.run(`UPDATE cli_team_reviews SET phase='needs_decision', pending_phase=?, action=?, stalled_at=NULL,
+      decision_id=?, decision_kind=?, decision_reason=?, decision_version_json=NULL, updated_at=? WHERE implementer=?`,
+      pending, pending ? gate.action : null, token, kind, encrypted, ts, gate.implementer);
+    this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+    const decision = this.decisionMessage({ ...gate, pending_phase: pending, decision_id: token, decision_kind: kind, decision_reason: encrypted });
+    const reviewer = this.store.get("SELECT name FROM cli_team_workers WHERE id=?", gate.reviewer)!;
+    return this.enqueueMail({
+      runId, sender: "nex", recipient: "lead", type: "escalation",
+      subject: kind === "fail" ? "审查没通过，需裁决" : "审查没能进行，需裁决",
+      body: [decision, details].filter(Boolean).join("\n"),
+      payload: { cardKind: "escalation", workerName: reviewer.name, brief: decision, needsHelp: decision, assignmentId: token },
+    });
+  }
+
+  private reviewerErrorTx(gate: Row, reason: string, reportedId?: string): string {
+    const ts = this.clock();
+    const task = this.workerTask(String(gate.run_id), String(gate.reviewer));
+    const active = task && ["starting", "unknown", "running"].includes(String(task.assignment_status));
+    if (active) {
+      // A late start must only stop its own session, even after replacement.
+      this.store.run(`UPDATE cli_team_dispatches SET status=CASE WHEN status='running' THEN 'failed' ELSE 'stopped' END,
+        settled_at=?, updated_at=? WHERE id=?`, ts, ts, task.assignment_id);
+    }
+    this.store.run("UPDATE cli_team_workers SET status='failed', updated_at=? WHERE id=? AND status='starting'", ts, gate.reviewer);
+    this.store.run("UPDATE cli_team_tasks SET status='failed', updated_at=? WHERE worker_id=? AND status IN ('ready','running')", ts, gate.reviewer);
+    this.store.run(`UPDATE cli_team_mail SET status='read', hold_reason='cancelled', read_at=?
+      WHERE run_id=? AND recipient=? AND status IN ('pending','held','queued')`, ts, gate.run_id, `worker:${gate.reviewer}`);
+    return this.requestDecisionTx(gate, "error", reason, reportedId ?? (active ? String(task.assignment_id) : undefined));
+  }
+
+  private replaceReviewerTx(gate: Row, impl: Row, old: Row, spec: Pick<ReviewSpec, "engine" | "model" | "effort">, ts: number): string {
+    const runId = String(gate.run_id);
+    const reviewer = this.reserveReviewerTx(runId, spec, String(impl.device_id), String(impl.cwd), String(impl.title), ts);
+    this.store.run("UPDATE cli_team_workers SET status='failed', review_replaced_by=?, updated_at=? WHERE id=?", reviewer, ts, old.id);
+    this.store.run("UPDATE cli_team_reviews SET reviewer=? WHERE implementer=?", reviewer, impl.id);
+    // Existing dependents are waiting for the gate, including those named
+    // after the old reviewer. Recovery must not block them on its failed row.
+    const next = this.store.get("SELECT name FROM cli_team_workers WHERE id=?", reviewer)!;
+    for (const task of this.store.all("SELECT id, after_json, launch_json FROM cli_team_tasks WHERE run_id=? AND status='waiting'", runId)) {
+      const deps = this.parseJson<string[]>(task.after_json) ?? [];
+      const launch = this.parseJson<PlannedLaunchSpec>(task.launch_json);
+      if (!deps.includes(String(old.name)) && launch?.inTarget !== old.name) continue;
+      this.store.run("UPDATE cli_team_tasks SET after_json=?, launch_json=? WHERE id=?",
+        JSON.stringify(deps.map(name => name === old.name ? next.name : name)),
+        launch && launch.inTarget === old.name ? JSON.stringify({ ...launch, inTarget: next.name }) : task.launch_json, task.id);
+    }
+    return reviewer;
   }
 
   private async cmdDecide(leadKey: CliSessionKey, args: Record<string, unknown>): Promise<TeamCallResult> {
@@ -3695,22 +3811,74 @@ export class CliAgentTeamScheduler {
     const runId = String(run.id);
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, asStr(args.worker, 64));
     const gate = worker && reviewFor(this.store, String(worker.id));
-    if (!worker || gate?.phase !== "needs_decision") return { ok: false, error: "没有待裁决的审查" };
-    const review = this.workerTask(runId, String(gate.reviewer))!;
-    if (!review.assignment_id || args.assignmentId !== review.assignment_id) return { ok: false, error: this.decisionMessage(gate) };
+    if (!worker || gate?.phase !== "needs_decision" || worker.id !== gate.implementer) return { ok: false, error: "请指定待裁决的实现者" };
     const decision = args.decision;
-    if (decision !== "accept" && decision !== "extend" && decision !== "cancel") {
+    if (!gate.decision_id || args.assignmentId !== gate.decision_id || (decision !== "accept" && decision !== "extend" && decision !== "cancel")) {
       return { ok: false, error: this.decisionMessage(gate) };
     }
+    if (decision === "extend" && Number(gate.extensions) >= 2) return { ok: false, error: this.extensionLimit(gate) };
+    if (args.reviewRounds !== undefined) return { ok: false, error: "裁决不能指定 --review-rounds" };
+    const replacement = reviewSpec(args);
+    if (replacement && decision !== "extend") return { ok: false, error: "仅 extend 可更换审查者" };
+    const current = () => {
+      const fresh = reviewFor(this.store, String(worker.id));
+      return !this.closed && this.activeRunRow(leadKey)?.status === "active" && fresh?.phase === "needs_decision"
+        && fresh.decision_id === gate.decision_id && fresh.decision_version_json === gate.decision_version_json
+        && fresh.implementer_inputs === gate.implementer_inputs && fresh.pending_phase === gate.pending_phase && fresh.action === gate.action;
+    };
     if (decision === "cancel") {
-      await this.stopWorkerInternal(`team:${runId}:lead`, runId, worker, "满轮取消");
+      await this.stopWorkerInternal(`team:${runId}:lead`, runId, worker, "裁决取消");
     } else {
+      if (replacement) {
+        const deviceId = String(worker.device_id);
+        const check = () => this.checkLaunchTarget(String(run.device_id), deviceId, replacement.engine, this.settings());
+        const target = check();
+        if (!target.ok) return target;
+        if (replacement.model) {
+          const catalog = await this.fetchModelsForEngine(deviceId, replacement.engine);
+          if (catalog?.models.length) {
+            const matched = matchHarnessModel(catalog, replacement.model);
+            if (!matched.ok) return { ok: false, error: "未找到唯一的审查模型，请用 nex models 核对 --review-model" };
+            replacement.model = matched.model;
+          }
+          const refreshed = check();
+          if (!refreshed.ok) return refreshed;
+        }
+      }
+      if (decision === "accept") {
+        if (gate.pending_phase) return { ok: false, error: "实现者尚未完成指派，不能验收" };
+        const busy = { ok: false, error: "无法确认实现者空闲或目录版本，请等待空闲后重新核对再裁决" };
+        if (!this.reviewIdle(worker)) return busy;
+        let snapshot;
+        try { snapshot = await this.hub.git(`team:${runId}`, String(worker.session_key), worker.base_ref, true); }
+        catch { return busy; }
+        if (!current() || !this.reviewIdle(worker) || snapshot.source === "failed") return busy;
+        const version = reviewSnapshot(snapshot, worker);
+        const incomplete = gate.implementer_inputs && !snapshot.fingerprint && !gate.decision_version_json;
+        if (incomplete || version.json !== (gate.decision_version_json ?? gate.version_json)) {
+          // Preserve the sent snapshot and compare any later accept with the
+          // exact version shown to the lead on this rejected attempt.
+          this.store.run("UPDATE cli_team_reviews SET decision_version_json=? WHERE implementer=?", version.json, worker.id);
+          const reason = incomplete ? "用户补充要求后缺少完整内容指纹" : "当前版本与送审或上次核对的版本不一致";
+          return { ok: false, error: `${reason}，请重新核对后再裁决。\n${version.text}\n${this.decisionMessage(gate)}` };
+        }
+      }
+      if (!current()) return { ok: false, error: "关卡已变化，请用 nex status 重新核对" };
       const ts = this.clock();
       this.store.transaction(() => {
         this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
         this.closeDecisionTx(gate);
         if (decision === "extend") {
-          this.store.run("UPDATE cli_team_reviews SET phase='fixing', action='fix', max_rounds=max_rounds+1, stalled_at=NULL, updated_at=? WHERE implementer=?", ts, gate.implementer);
+          const fix = !replacement && gate.decision_kind === "fail";
+          if (replacement) {
+            const old = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.reviewer)!;
+            this.replaceReviewerTx(gate, worker, old, replacement, ts);
+          }
+          this.store.run(`UPDATE cli_team_reviews SET phase=?, action=?, pending_phase=NULL, round=round+?, extensions=extensions+1,
+            max_rounds=max_rounds+1, stalled_at=NULL, decision_id=NULL, decision_kind=NULL, decision_reason=NULL,
+            decision_version_json=NULL, updated_at=? WHERE implementer=?`,
+            gate.pending_phase ?? (fix ? "fixing" : "reviewing"), gate.pending_phase ? gate.action : fix ? "fix" : "review",
+            gate.pending_phase || fix ? 0 : 1, ts, gate.implementer);
         } else {
           this.acceptReviewTx(gate);
         }
@@ -3719,7 +3887,7 @@ export class CliAgentTeamScheduler {
       this.scheduleDeliveryScan();
       if (decision === "accept") await this.launchReadyTasks(runId);
     }
-    this.store.audit("team.decide", "cli_team_worker", String(worker.id), { runId, decision, assignmentId: review.assignment_id });
+    this.store.audit("team.decide", "cli_team_worker", String(worker.id), { runId, decision, assignmentId: gate.decision_id });
     return { ok: true, text: `已裁决：${decision}。` };
   }
 
@@ -3733,11 +3901,10 @@ export class CliAgentTeamScheduler {
   }
 
   private closeDecisionTx(gate: Row): void {
-    const review = this.workerTask(String(gate.run_id), String(gate.reviewer));
-    if (!review?.assignment_id) return;
+    if (!gate.decision_id) return;
     this.store.run(`UPDATE cli_team_mail SET status='read', read_at=?
       WHERE run_id=? AND recipient='lead' AND type='escalation' AND status!='read'
-      AND json_extract(payload_json,'$.assignmentId')=?`, this.clock(), gate.run_id, review.assignment_id);
+      AND json_extract(payload_json,'$.assignmentId')=?`, this.clock(), gate.run_id, gate.decision_id);
   }
 
   private endReviewTx(gate: Row, phase: "failed" | "cancelled"): void {
@@ -3760,7 +3927,7 @@ export class CliAgentTeamScheduler {
   private reviewIdle(worker: Row): boolean {
     const key = String(worker.session_key);
     const session = this.hub.session(key);
-    if (!session?.online || session.state !== "idle" || session.archived || session.cwd !== worker.cwd
+    if (!session?.online || session.state !== "idle" || session.archived || cwdKey(session.cwd) !== cwdKey(String(worker.cwd))
       || this.hub.isDeviceSyncing(String(worker.device_id)) || this.hub.busy(key)
       || this.hub.requests(key, { includeHidden: true }).length) return false;
     const queue = this.workbench.queueForSessionKey(key);
@@ -3772,20 +3939,40 @@ export class CliAgentTeamScheduler {
     if (this.advancing.has(owner) || this.closed || this.hub.automationPaused()) return;
     const runId = String(gate.run_id);
     const impl = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", owner)!;
-    const reviewer = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.reviewer)!;
-    const idle = () => this.reviewIdle(impl) && (!reviewer.session_key || this.reviewIdle(reviewer));
-    if (!impl.session_key || this.settings().dispatchMode === "off") return;
+    let reviewer = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.reviewer)!;
+    const reviewing = gate.phase === "reviewing";
+    const deviceId = String(impl.device_id);
+    if (!impl.session_key || this.settings().dispatchMode === "off" || !this.isDeviceOnline(deviceId) || this.hub.isDeviceSyncing(deviceId)) return;
+    if (reviewing && reviewer.status !== "starting") {
+      if (reviewer.session_key && !this.hub.isSessionsSynced(deviceId)) return;
+      const session = reviewer.session_key ? this.hub.session(String(reviewer.session_key)) : undefined;
+      const queue = session && this.workbench.queueForSessionKey(session.key);
+      if (reviewer.status !== "active" || !session?.online || session.archived || session.state === "stopped"
+        || queue?.paused || queue?.entries.some(entry => entry.status === "uncertain")
+        || cwdKey(session.cwd) !== cwdKey(String(impl.cwd))) {
+        // Replace the reservation before sampling. On restart the new worker
+        // has no task yet and the gate still owns exactly one review action.
+        const next = this.store.transaction(() => this.replaceReviewerTx(gate, impl, reviewer, {
+          engine: reviewer.engine as CliEngine,
+          model: reviewer.model ? String(reviewer.model) : undefined,
+          effort: reviewer.effort ? String(reviewer.effort) : undefined,
+        }, this.clock()));
+        reviewer = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", next)!;
+      }
+    }
+    const idle = () => this.reviewIdle(impl) && (!reviewing || !reviewer.session_key || this.reviewIdle(reviewer));
     if (gate.action === "baseline") {
       // A recovered worktree launch may only have an op receipt and the parent cwd.
       // Use the synced device session before recording a baseline or exposing the task.
       const session = this.hub.session(String(impl.session_key));
-      if (session?.online && session.cwd && session.cwd !== impl.cwd && !this.hub.isDeviceSyncing(String(impl.device_id))
+      if (session?.online && session.cwd && cwdKey(session.cwd) !== cwdKey(String(impl.cwd)) && !this.hub.isDeviceSyncing(String(impl.device_id))
         && this.parseJson<PlannedLaunchSpec>(this.workerTask(runId, owner)?.launch_json)?.worktree) {
         impl.cwd = session.cwd;
       }
     }
     if (!idle()) return;
     this.advancing.add(owner);
+    let launch = false;
     try {
       const baseline = gate.action === "baseline";
       const fixing = gate.action === "fix";
@@ -3793,12 +3980,12 @@ export class CliAgentTeamScheduler {
       if (this.closed || this.hub.automationPaused() || this.settings().dispatchMode === "off" || !idle()) return;
       if (snapshot?.source === "failed") return; // retry on reconnection/sweep, with a bounded stall timeout
       const ts = this.clock();
-      const launch = this.store.transaction(() => {
+      launch = this.store.transaction(() => {
         // Compare the generation as well as the phase after the asynchronous device probe.
         const claimed = this.store.run(`UPDATE cli_team_reviews SET action=NULL, updated_at=?, stalled_at=NULL
-          WHERE implementer=? AND action=? AND round=? AND phase=?
+          WHERE implementer=? AND action=? AND round=? AND phase=? AND reviewer=? AND implementer_inputs=?
           AND EXISTS (SELECT 1 FROM cli_team_runs WHERE id=? AND status='active')`,
-          ts, owner, gate.action, gate.round, gate.phase, runId);
+          ts, owner, gate.action, gate.round, gate.phase, reviewer.id, gate.implementer_inputs, runId);
         if (!Number(claimed.changes)) return false;
         if (baseline) {
           this.store.run("UPDATE cli_team_workers SET cwd=?, base_ref=COALESCE(?,base_ref) WHERE id=?", impl.cwd, snapshot?.head ?? null, owner);
@@ -3809,7 +3996,9 @@ export class CliAgentTeamScheduler {
 
         const current = this.workerTask(runId, owner)!;
         const previous = this.workerTask(runId, String(reviewer.id));
-        const findings = findingList(this.decryptJson<StoredTaskResult>(previous?.result)?.findings);
+        const priorResult = previous?.result ?? this.store.get(`SELECT t.result FROM cli_team_workers w
+          JOIN cli_team_tasks t ON t.worker_id=w.id WHERE w.run_id=? AND w.review_replaced_by=?`, runId, reviewer.id)?.result;
+        const findings = findingList(this.decryptJson<StoredTaskResult>(priorResult)?.findings);
         const original = this.decryptText(current.spec);
         const version = snapshot && reviewSnapshot(snapshot, impl);
         const round = `第 ${gate.round}/${gate.max_rounds} 轮`;
@@ -3817,6 +4006,7 @@ export class CliAgentTeamScheduler {
           ? `${round}审查未通过。请按原任务逐项修复并汇报，说明未解决的问题。\n${findings}\n\n原任务：\n${original}`
           : [
               `${round}只读审查。请核对当前目录的实际改动，禁止写入。${version!.text}`,
+              ...(gate.action === "recheck" ? ["用户在审查期间给实现者补充了要求，文件可能已修改，上次通过结论作废。请重新核对当前版本，本次加审不占轮次。"] : []),
               ...(gate.version_json && gate.version_json !== version!.json
                 ? ["目录自上次送审后有变化，可能包含外部改动，不能假定全部来自修复，请重新核对。"] : []),
               `实现者简报：${this.decryptJson<StoredTaskResult>(current.result)?.summary ?? ""}`,
@@ -3824,7 +4014,7 @@ export class CliAgentTeamScheduler {
               `原任务：\n${original}`,
             ].join("\n\n");
         if (version) {
-          this.store.run("UPDATE cli_team_reviews SET version_json=? WHERE implementer=?", version.json, owner);
+          this.store.run("UPDATE cli_team_reviews SET version_json=?, implementer_inputs=0 WHERE implementer=?", version.json, owner);
           this.store.run("UPDATE cli_team_workers SET cwd=?, base_ref=? WHERE id=?", impl.cwd, impl.base_ref, reviewer.id);
         }
         if (!fixing && !previous) {
@@ -3845,12 +4035,15 @@ export class CliAgentTeamScheduler {
         });
         return false;
       });
-      if (launch) await this.launchReadyTasks(runId);
-      this.notifyRun(runId);
-      this.scheduleDeliveryScan();
     } finally {
+      // The durable claim is complete. A superseded start must not hold
+      // up the next reviewer while its device reply is still outstanding.
       this.advancing.delete(owner);
     }
+    if (launch) await this.launchReadyTasks(runId);
+    if (this.closed) return;
+    this.notifyRun(runId);
+    this.scheduleDeliveryScan();
   }
 
   private cmdDone(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false): TeamCallResult {
@@ -4071,11 +4264,12 @@ export class CliAgentTeamScheduler {
       if (reviewer && outcome === "succeeded") {
         const session = this.hub.session(String(worker.session_key));
         const impl = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.implementer);
-        if (!session?.online || session.state === "stopped" || session.cwd !== impl?.cwd || !impl || !this.reviewIdle(impl)) {
+        if (!session?.online || session.state === "stopped" || !impl || cwdKey(session.cwd) !== cwdKey(String(impl.cwd))
+          || (!gate.implementer_inputs && !this.reviewIdle(impl))) {
           return { ok: false, error: "无法确认审查目录或实现者仍在工作，请核对设备和会话后再审查" };
         }
       }
-      if (gate.action || (reviewer ? gate.phase !== "reviewing" : !["implementing", "fixing"].includes(String(gate.phase)))) {
+      if (gate.action || (reviewer ? gate.phase !== "reviewing" : !["implementing", "fixing"].includes(String(gate.pending_phase ?? gate.phase)))) {
         return { ok: false, error: "当前阶段不接受该指派的报告" };
       }
       if (reviewer && outcome === "succeeded" && !validVerdict(args, findings)) {
@@ -4150,27 +4344,36 @@ export class CliAgentTeamScheduler {
         // A pull may beat the push. Never deliver old task/nudge mail into a later assignment.
         this.store.run(`UPDATE cli_team_mail SET status='read', read_at=? WHERE run_id=? AND recipient=?
           AND status IN ('pending','queued','held')`, ts, runId, `worker:${workerId}`);
+        if (outcome === "failed" && workerId === gate.reviewer) {
+          mailId = this.reviewerErrorTx(gate, rawBlocker || summary, String(task.assignment_id));
+          return;
+        }
         if (outcome === "succeeded") {
           if (workerId === gate.implementer) {
+            if (gate.pending_phase) {
+              this.closeDecisionTx(gate);
+              // The lead stopped the reserved reviewer before the work was ready.
+              this.store.run("UPDATE cli_team_reviews SET round=round+1 WHERE implementer=?", workerId);
+              mailId = this.requestDecisionTx({ ...gate, pending_phase: null, round: Number(gate.round) + 1 }, "error", this.decryptText(gate.decision_reason));
+              return;
+            }
             this.store.run(`UPDATE cli_team_reviews SET phase='reviewing', action='review', round=round+1,
               stalled_at=NULL, updated_at=? WHERE implementer=?`, ts, workerId);
             return;
           }
           if (storedResult.verdict === "fail") {
-            const full = Number(gate.round) >= Number(gate.max_rounds);
-            this.store.run("UPDATE cli_team_reviews SET phase=?, action=?, stalled_at=NULL, updated_at=? WHERE reviewer=?",
-              full ? "needs_decision" : "fixing", full ? null : "fix", ts, workerId);
-            if (full) {
-              const decision = this.decisionMessage(gate);
-              mailId = this.enqueueMail({
-                runId, sender: "nex", recipient: "lead", type: "escalation", subject: "审查满轮，需裁决",
-                body: `${decision}\n${summary}\n${findingList(findings)}`,
-                payload: { cardKind: "escalation", workerName: worker.name, brief: decision, needsHelp: decision, assignmentId: task.assignment_id },
-              });
+            if (Number(gate.round) >= Number(gate.max_rounds)) {
+              mailId = this.requestDecisionTx(gate, "fail", summary, String(task.assignment_id), findingList(findings));
+            } else {
+              this.store.run("UPDATE cli_team_reviews SET phase='fixing', action='fix', stalled_at=NULL, updated_at=? WHERE reviewer=?", ts, workerId);
             }
             return;
           }
           if (storedResult.verdict !== "pass") throw new CliOpError("invalid", "缺少审查通过结论");
+          if (gate.implementer_inputs) {
+            this.store.run("UPDATE cli_team_reviews SET action='recheck', stalled_at=NULL, updated_at=? WHERE reviewer=?", ts, workerId);
+            return;
+          }
           readyDownstream = this.acceptReviewTx(gate);
         }
       }
@@ -4380,7 +4583,10 @@ export class CliAgentTeamScheduler {
       if (allReady && task.worker_id) {
         const changed = Number(this.store.run("UPDATE cli_team_tasks SET status='ready', updated_at=? WHERE id=? AND status='waiting'", ts, String(task.id)).changes);
         if (changed > 0) {
-          this.store.run("UPDATE cli_team_reviews SET phase='implementing', updated_at=? WHERE implementer=? AND phase='waiting'", ts, task.worker_id);
+          this.store.run(`UPDATE cli_team_reviews SET
+            phase=CASE WHEN phase='waiting' THEN 'implementing' ELSE phase END,
+            pending_phase=CASE WHEN pending_phase='waiting' THEN 'implementing' ELSE pending_phase END,
+            updated_at=? WHERE implementer=? AND (phase='waiting' OR pending_phase='waiting')`, ts, task.worker_id);
           markedReady = true;
         }
       }
@@ -4417,6 +4623,7 @@ export class CliAgentTeamScheduler {
     const workerId = String(worker.id);
     const workerName = String(worker.name);
     const freshWorker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId) ?? worker;
+    if (freshWorker.review_replaced_by) throw new CliOpError("conflict", "审查工人已被替换");
     const unsettledDispatch = this.store.get(
       "SELECT id FROM cli_team_dispatches WHERE worker_id=? AND status IN ('starting','running','unknown') LIMIT 1",
       workerId,
@@ -4426,6 +4633,29 @@ export class CliAgentTeamScheduler {
       workerId,
     );
     const gate = reviewFor(this.store, workerId);
+    // An explicit user stop still cancels the pair. A lead can retire
+    // just the reviewer without discarding work in progress or its result.
+    if (!notifyLead && gate?.reviewer === workerId && !terminal(gate)) {
+      this.clearNudge(workerId);
+      this.clearStopped(workerId);
+      this.store.transaction(() => {
+        this.store.run("UPDATE cli_team_workers SET status='stopped', updated_at=? WHERE id=?", this.clock(), workerId);
+        const message = `主会话停止审查工人 ${workerName}（${reason}）`;
+        if (gate.phase === "reviewing") this.reviewerErrorTx(gate, message);
+        else if (gate.phase !== "needs_decision") {
+          this.requestDecisionTx(gate, "error", message);
+        }
+      });
+      if (freshWorker.session_key) {
+        this.withdrawTeamOutboxEntries(String(freshWorker.session_key));
+        await this.stopWorkerSession(actor, String(freshWorker.session_key), reason);
+      }
+      this.store.audit("team.stop", "cli_team_worker", workerId, { actor, runId, workerName, reason, native: isNative });
+      this.pushConfigToDevice(String(freshWorker.device_id));
+      this.notifyRun(runId);
+      this.scheduleDeliveryScan();
+      return;
+    }
     const pair = gate && !terminal(gate) ? this.store.all("SELECT * FROM cli_team_workers WHERE id IN (?,?)", gate.implementer, gate.reviewer) : [];
     const hadUnsettled = Boolean(unsettledDispatch || unsettledTask || pair.length);
 
@@ -4473,9 +4703,9 @@ export class CliAgentTeamScheduler {
       this.clearNudge(String(other.id));
       this.clearStopped(String(other.id));
       this.withdrawTeamOutboxEntries(String(other.session_key));
-      void this.stopWorkerSession(actor, String(other.session_key), reason);
+      background(this.stopWorkerSession(actor, String(other.session_key), reason));
     }
-    if (sessionKey && actor !== "user-takeover") {
+    if (sessionKey) {
       if (hadUnsettled) this.refreshWorkerGit(freshWorker, true);
       await this.stopWorkerSession(actor, sessionKey, reason);
     }
@@ -4559,7 +4789,7 @@ export class CliAgentTeamScheduler {
     if (this.deliveryTimers.has(key)) return;
     const timer = setTimeout(() => {
       this.deliveryTimers.delete(key);
-      void this.deliverPending();
+      background(this.deliverPending());
     }, delayMs);
     timer.unref?.();
     this.deliveryTimers.set(key, timer);
@@ -4573,7 +4803,7 @@ export class CliAgentTeamScheduler {
     if (this.closed || this.deliveryTimers.has(targetKey)) return;
     const timer = setTimeout(() => {
       this.deliveryTimers.delete(targetKey);
-      void this.deliverForTarget(targetKey);
+      background(this.deliverForTarget(targetKey));
     }, delayMs);
     timer.unref?.();
     this.deliveryTimers.set(targetKey, timer);
@@ -4582,7 +4812,7 @@ export class CliAgentTeamScheduler {
   private async deliverPending(): Promise<void> {
     if (this.closed) return;
     for (const gate of this.store.all(`SELECT g.* FROM cli_team_reviews g JOIN cli_team_runs r ON r.id=g.run_id
-      WHERE r.status='active' AND g.action IS NOT NULL AND g.phase!='waiting'`)) {
+      WHERE r.status='active' AND g.action IS NOT NULL AND COALESCE(g.pending_phase,g.phase)!='waiting'`)) {
       void this.advanceReview(gate).catch(() => this.scheduleDeliveryScan(this.deliveryRetryMs));
     }
     const rows = this.store.all(
@@ -4595,7 +4825,7 @@ export class CliAgentTeamScheduler {
     );
     for (const row of rows) {
       const targetKey = this.resolveRecipientKey(String(row.run_id), String(row.recipient));
-      if (targetKey) void this.deliverForTarget(targetKey);
+      if (targetKey) background(this.deliverForTarget(targetKey));
     }
   }
 
@@ -4636,8 +4866,8 @@ export class CliAgentTeamScheduler {
         const workerId = String(mails[0]!.recipient).slice("worker:".length);
         const gate = reviewFor(this.store, workerId);
         if (gate?.action) return;
-        if (gate && session && session.cwd !== this.store.get("SELECT cwd FROM cli_team_workers WHERE id=?", workerId)?.cwd) return;
-        if (gate?.reviewer === workerId && gate.phase === "reviewing") {
+        if (gate && session && cwdKey(session.cwd) !== cwdKey(String(this.store.get("SELECT cwd FROM cli_team_workers WHERE id=?", workerId)?.cwd))) return;
+        if (gate?.reviewer === workerId && gate.phase === "reviewing" && mails[0]!.type === "task") {
           const impl = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.implementer);
           if (!impl || !this.reviewIdle(impl)) return;
         }
@@ -4844,6 +5074,8 @@ export class CliAgentTeamScheduler {
   }
 
   private deliveryExpired(mail: Row, key: string, ts: number): boolean {
+    // Gate delivery uses the online-only stall clock, never wall time since enqueue.
+    if (String(mail.recipient).startsWith("worker:") && reviewFor(this.store, String(mail.recipient).slice(7))) return false;
     return (
       ts -
       Math.max(
@@ -5380,6 +5612,10 @@ export class CliAgentTeamScheduler {
     for (const key of this.pushRouteBroken.keys()) {
       if (key.startsWith(`${deviceId}:`)) this.pushRouteBroken.delete(key);
     }
+    // A disconnected laptop may have slept through every sweep. Never use
+    // its pre-disconnect timestamp, including when Core itself restarted.
+    this.store.run(`UPDATE cli_team_reviews SET stalled_at=NULL WHERE stalled_at IS NOT NULL
+      AND implementer IN (SELECT id FROM cli_team_workers WHERE device_id=?)`, deviceId);
     this.pushConfigToDevice(deviceId);
     this.reconcileUnknownDispatches(deviceId);
     const ts = this.clock();
@@ -5395,7 +5631,7 @@ export class CliAgentTeamScheduler {
         this.leadUnavailable.delete(leadKey);
         this.pushRecoveredAt.set(leadKey, ts);
       }
-      void this.launchReadyTasks(String(run.id));
+      background(this.launchReadyTasks(String(run.id)));
     }
     try {
       this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", Date.now() - TEAM_RECEIPT_RETENTION_MS);
@@ -5491,7 +5727,7 @@ export class CliAgentTeamScheduler {
           this.store.run("UPDATE cli_team_workers SET session_key=?, cwd=?, updated_at=? WHERE id=? AND session_key IS NULL", sessionKey, finalCwd, ts, workerId);
         }
         // The user or lead stopped this worker while start receipt was missing: stop the real live session on the device now.
-        void this.stopWorkerSession(`team:${runId}:reconcile`, sessionKey, "启动回执到达前工人已停止");
+        background(this.stopWorkerSession(`team:${runId}:reconcile`, sessionKey, "启动回执到达前工人已停止"));
         this.notifyRun(runId);
         return;
       }
@@ -5564,7 +5800,7 @@ export class CliAgentTeamScheduler {
         this.notifyRun(runId);
         const workerDeviceId = String(row.worker_device_id ?? "");
         if (runStatus === "active" && workerDeviceId && this.isDeviceOnline(workerDeviceId)) {
-          void this.launchReadyTasks(runId);
+          background(this.launchReadyTasks(runId));
         }
         return;
       }
@@ -5574,6 +5810,11 @@ export class CliAgentTeamScheduler {
         this.store.run("UPDATE cli_team_workers SET status='failed', updated_at=? WHERE id=?", ts, workerId);
         this.store.run("UPDATE cli_team_tasks SET status='failed', updated_at=? WHERE id=?", ts, taskId);
         this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+        const gate = reviewFor(this.store, workerId);
+        if (gate?.reviewer === workerId) {
+          this.reviewerErrorTx(gate, `延迟启动回执失败（${errorCode ?? "unknown"}）`, dispatchId);
+          return;
+        }
         this.enqueueMail({
           runId,
           sender: "nex",
@@ -5604,9 +5845,9 @@ export class CliAgentTeamScheduler {
 
     // Check if an active worker ended a turn without calling report/ask/escalate (design §8.5)
     const worker = this.store.get(
-      `SELECT w.*, r.id AS live_run_id FROM cli_team_workers w
+      `SELECT w.*, r.id AS live_run_id, r.status AS run_status FROM cli_team_workers w
        JOIN cli_team_runs r ON r.id = w.run_id
-       WHERE w.session_key=? AND r.status='active' AND w.status='active'
+       WHERE w.session_key=? AND r.status IN ('active','paused') AND w.status='active'
        LIMIT 1`,
       event.key,
     );
@@ -5616,6 +5857,14 @@ export class CliAgentTeamScheduler {
     const dispatch = this.store.get("SELECT * FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", workerId);
     if (!dispatch || dispatch.status !== "running") return;
     this.refreshWorkerGit(worker);
+    if (event.reason === "error" && classifyError(event.error) === "usage_limit") {
+      const gate = reviewFor(this.store, workerId);
+      if (gate && !terminal(gate)) {
+        this.failReview(gate, worker, "当前 Agent 额度已用完");
+        return;
+      }
+    }
+    if (worker.run_status !== "active") return;
     if (dispatch.last_action_turn !== null && Number(dispatch.last_action_turn) >= event.turn) return;
     if (this.hub.requests(event.key, { includeHidden: true }).length > 0) return;
 
@@ -5640,6 +5889,7 @@ export class CliAgentTeamScheduler {
     if (!session || session.state !== "idle") return;
 
     const gate = reviewFor(this.store, workerId);
+    if (gate && (!session.online || !this.isDeviceOnline(String(worker.device_id)))) return;
     if (gate?.action || (gate && this.store.get("SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('queued','pending','held') LIMIT 1", runId, `worker:${workerId}`))) return;
     const nudgedTurn = dispatch.nudged_turn === null ? null : Number(dispatch.nudged_turn);
     if (nudgedTurn === null) {
@@ -5802,6 +6052,7 @@ export class CliAgentTeamScheduler {
     if (this.closed) return;
     const liveSession = this.hub.session(sessionKey);
     if (!liveSession || !liveSession.online || liveSession.state !== "stopped") return;
+    if (reviewFor(this.store, workerId)) return; // Gated sessions use the ten-minute online clock.
     const run = this.store.get("SELECT status FROM cli_team_runs WHERE id=?", runId);
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId);
     if (!run || run.status !== "active" || !worker || worker.status !== "active") return;
@@ -6021,15 +6272,28 @@ export class CliAgentTeamScheduler {
   }
 
   // Reconstruct lost turn timers from the durable assignment and last delivery.
-  // Pending user/lead questions and active work have no deadline. Unreachable
-  // workers, unknown starts, lost deliveries and idle non-reporters do.
+  // Only online devices accrue time. A missing or stopped session on an
+  // online device still counts, as do unknown starts and lost deliveries.
   private sweepReviews(runId: string, ts: number): void {
     if (this.hub.automationPaused() || this.settings().dispatchMode === "off") return;
     const gates = this.store.all(`SELECT * FROM cli_team_reviews WHERE run_id=?
-      AND phase IN ('implementing','reviewing','fixing')`, runId);
+      AND (phase IN ('implementing','reviewing','fixing') OR (phase='needs_decision' AND pending_phase IN ('implementing','fixing')))`, runId);
     for (const gate of gates) {
-      const workerId = String(gate.phase === "reviewing" ? gate.reviewer : gate.implementer);
-      const worker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId)!;
+      const impl = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.implementer)!;
+      const resetStall = () => {
+        if (gate.stalled_at !== null) this.store.run("UPDATE cli_team_reviews SET stalled_at=NULL WHERE implementer=?", gate.implementer);
+      };
+      if (!this.isDeviceOnline(String(impl.device_id)) || this.hub.isDeviceSyncing(String(impl.device_id))) {
+        resetStall();
+        continue;
+      }
+      // While a pass is invalidated, the next snapshot can only be taken
+      // after the human's turn on the implementer finishes.
+      const implSession = impl.session_key ? this.hub.session(String(impl.session_key)) : undefined;
+      const waitingOnImpl = gate.phase === "reviewing" && gate.action && !this.reviewIdle(impl);
+      const worker = gate.phase === "reviewing" && !waitingOnImpl
+        ? this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.reviewer)! : impl;
+      const workerId = String(worker.id);
       const task = this.workerTask(runId, workerId);
       const key = worker.session_key as CliSessionKey | null;
       const session = key ? this.hub.session(key) : undefined;
@@ -6039,17 +6303,23 @@ export class CliAgentTeamScheduler {
       const awaitingLead = lastMail?.sender === `worker:${workerId}` && ["question", "escalation"].includes(String(lastMail.type));
       const pendingApproval = this.store.all("SELECT session_key FROM cli_team_workers WHERE id IN (?,?) AND session_key IS NOT NULL",
         gate.implementer, gate.reviewer).some(row => this.hub.requests(String(row.session_key), { includeHidden: true }).length > 0);
-      if (pendingApproval || (online && !gate.action && (session.state === "running" || awaitingLead))) {
-        if (gate.stalled_at !== null) this.store.run("UPDATE cli_team_reviews SET stalled_at=NULL WHERE implementer=?", gate.implementer);
+      if ((pendingApproval && session?.state !== "stopped") || (online && (session.state === "running" || (!gate.action && awaitingLead)))
+        || (gate.phase === "reviewing" && implSession?.online && implSession.state === "running" && !gate.action && task?.status === "ready")) {
+        resetStall();
         continue;
       }
       const stalledAt = Math.max(Number(gate.stalled_at ?? ts), this.automationResumedAt);
       if (gate.stalled_at === null) this.store.run("UPDATE cli_team_reviews SET stalled_at=? WHERE implementer=?", ts, gate.implementer);
       if (ts - stalledAt >= this.maxHoldMs) {
-        this.failReview(gate, worker, "审查流程超时，设备或目录不可用、投递未确认，或未收到有效汇报");
+        const reason = task?.assignment_status === "unknown" ? "启动结果未知"
+          : session?.state === "stopped" ? "会话已停止"
+          : !online ? "会话不可用或未能启动"
+          : gate.action ? "未能确认工作目录或会话空闲"
+          : lastMail && ["pending", "queued", "held"].includes(String(lastMail.status)) ? "投递未确认" : "空闲且未收到有效汇报";
+        this.failReview(gate, worker, `审查流程停滞超时：${reason}`);
         continue;
       }
-      if (task?.status === "ready" && !key) void this.launchReadyTasks(runId);
+      if (task?.status === "ready" && !key) background(this.launchReadyTasks(runId));
       if (!gate.action && key && online && session.state === "idle" && task?.assignment_status === "running"
         && lastMail && (lastMail.status === "delivered" || lastMail.status === "read")
         && ts - Math.max(Number(lastMail.delivered_at ?? lastMail.read_at), Number(task.assignment_created_at)) >= this.nudgeDelayMs) {
@@ -6060,7 +6330,12 @@ export class CliAgentTeamScheduler {
 
   private failReview(gate: Row, worker: Row, reason: string): void {
     const runId = String(gate.run_id);
+    const reviewer = worker.id === gate.reviewer;
     this.store.transaction(() => {
+      if (reviewer) {
+        this.reviewerErrorTx(gate, reason);
+        return;
+      }
       this.applyWorkerSettledTx(runId, String(worker.name), "failed");
       this.enqueueMail({
         runId, sender: "nex", recipient: "lead", type: "escalation", subject: `${worker.name} 审查流程失败`,
@@ -6069,6 +6344,7 @@ export class CliAgentTeamScheduler {
       });
     });
     for (const w of this.store.all("SELECT id,session_key FROM cli_team_workers WHERE id IN (?,?)", gate.implementer, gate.reviewer)) {
+      if (reviewer && w.id !== gate.reviewer) continue;
       this.clearNudge(String(w.id));
       if (w.session_key) this.withdrawTeamOutboxEntries(String(w.session_key));
     }
@@ -6097,10 +6373,10 @@ export class CliAgentTeamScheduler {
       const limits = this.parseLimits(run.limits_json);
       const idleMs = limits.idlePauseHours * 3_600_000;
       if (ts - Number(run.updated_at) >= idleMs) {
-        const runningWorkers = Number(
-          this.store.get("SELECT COUNT(*) n FROM cli_team_dispatches d JOIN cli_team_tasks t ON t.id=d.task_id WHERE t.run_id=? AND d.status IN ('starting','running')", String(run.id))?.n ?? 0,
-        );
-        if (runningWorkers === 0) {
+        const runningWorkers = this.store.all(`SELECT w.id, w.device_id FROM cli_team_dispatches d
+          JOIN cli_team_workers w ON w.id=d.worker_id WHERE w.run_id=? AND d.status IN ('starting','running')`, run.id)
+          .some(w => this.isDeviceOnline(String(w.device_id)) || !reviewFor(this.store, String(w.id)));
+        if (!runningWorkers && Number(this.requireRun(String(run.id)).updated_at) <= ts - idleMs) {
           this.store.run("UPDATE cli_team_runs SET status='paused', updated_at=? WHERE id=?", ts, String(run.id));
           this.releaseRunApprovals(String(run.id), "协作已空闲暂停，待审批请求已转交用户");
           this.notifyRun(String(run.id));
@@ -6180,11 +6456,14 @@ export class CliAgentTeamScheduler {
 
   private async stopWorkerSession(actor: string, sessionKey: string, reason: string): Promise<void> {
     // Deny any pending device approval/question cards on the worker so blocked hooks/prompts unwind cleanly.
-    for (const req of this.hub.requests(sessionKey, { includeHidden: true })) {
-      if (!req.tool.startsWith("nexbot:")) {
-        void this.hub.answer(actor, req.id, "deny", undefined, reason).catch(() => undefined);
+    try {
+      for (const req of this.hub.requests(sessionKey, { includeHidden: true })) {
+        if (!req.tool.startsWith("nexbot:")) {
+          try { void this.hub.answer(actor, req.id, "deny", undefined, reason).catch(() => undefined); }
+          catch { /* Already closed or disconnected. */ }
+        }
       }
-    }
+    } catch { /* Continue stopping even if the session disappeared. */ }
     try {
       await this.workbench.stop(actor, sessionKey);
     } catch {
