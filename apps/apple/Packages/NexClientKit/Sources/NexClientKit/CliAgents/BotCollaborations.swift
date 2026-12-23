@@ -13,6 +13,12 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         public let activity: String
         public let round: Int
         public let findings: Int?
+        public let phase: String?
+        public let reviewRound, reviewRounds: Int?
+        public let reviewIssues: [CliReviewIssue]?
+        var gate: CliReviewGate? { CliReviewGate(role: role, phase: phase, round: reviewRound, rounds: reviewRounds, issues: reviewIssues) }
+        /// What the reviewer sent back, until it is fixed.
+        public var openIssues: [CliReviewIssue] { gate?.openIssues ?? [] }
         public var id: String { name }
         /// The name people use in a sentence.
         public var label: String { engine == .agy ? "AGY" : engine.label }
@@ -52,11 +58,17 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         case "accepted": return ("已完成", .done)
         case "cancelled": return ("已停止", .idle)
         case "reviewing": return ("验收中", .running)
-        default: return (alone ? "进行中" : "协作中", .running)
+        default:
+            // With one piece under review the card can say exactly where it is.
+            let gates = members.compactMap(\.gate).filter { !$0.isReviewer }
+            if gates.count == 1, let label = ["reviewing": "审查中", "fixing": "修改中", "needs_decision": "裁决中"][gates[0].phase] { return (label, .running) }
+            return (alone ? "进行中" : "协作中", .running)
         }
     }
     public func state(of member: Member) -> (label: String, tone: Tone) {
         if member.status == "waiting" || requests.contains(where: { $0.key == member.sessionKey }) { return ("等你决定", .waiting) }
+        if member.lead, member.status == "running", members.contains(where: { $0.phase == "needs_decision" }) { return ("裁决中", .running) }
+        if member.status != "failed", member.status != "stopped", let review = member.gate?.state { return review }
         switch member.status {
         case "starting": return ("准备中", .idle)
         case "running": return (member.round > 1 ? "第 \(member.round) 轮" : member.lead && !alone ? "带队中" : "进行中", .running)
@@ -72,13 +84,25 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     public var currentStep: String {
         if let request = requests.first { return request.inlineTitle }
         if status == "needs_user", let question { return question }
+        let reviewers = members.filter { $0.gate?.isReviewer == true }
+        if reviewers.count == 1, let reviewer = reviewers.first, let gate = reviewer.gate {
+            switch gate.phase {
+            case "reviewing": return "\(reviewer.label) 第 \(max(1, gate.round)) 轮审查"
+            case "needs_decision": return "\(members[0].label) " + (gate.issues.isEmpty ? "决定怎么审" : "裁决剩下的问题")
+            case "fixing":
+                if let writer = members.first(where: { $0.phase == "fixing" && $0.gate?.isReviewer == false }) {
+                    return "\(writer.label) " + (gate.issues.isEmpty ? "按审查意见修改" : "修改 \(gate.issues.count) 个问题")
+                }
+            default: break
+            }
+        }
         let running = members.filter { $0.status == "running" }
         guard let member = running.last(where: { !$0.lead }) ?? running.first else { return state.label }
         return "\(member.label) \(member.activity)"
     }
     /// "6 个文件 · 审查 2 轮"
     public var facts: String {
-        let rounds = members.filter { $0.findings != nil }.map(\.round).max()
+        let rounds = members.compactMap { $0.gate.map { $0.round > 0 ? $0.round : nil } ?? ($0.findings != nil ? $0.round : nil) }.max()
         return [changes.map { "\($0.files) 个文件" }, rounds.map { "审查 \($0) 轮" }].compactMap { $0 }.joined(separator: " · ")
     }
 }

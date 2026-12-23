@@ -3,11 +3,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCollaboration, BotCollaborationList, BotCollaborationMember } from "../../shared/bot-collaboration";
 import { stripLeadingMemoryContext, unwrapPastedContent, type CliAnswerDecision, type CliItem, type CliRequestView } from "../../shared/cli-agents";
+import type { CliTeamPhase } from "../../shared/cli-team";
 import { isTeamPromptText } from "../../shared/cli-turn-text";
 import { api } from "./api";
 import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
 import { parseTeamCard } from "./cli-agents/team";
+import { isGateReviewer, reviewState } from "./review-phase";
 
 /** The names people use in a sentence. */
 export const MEMBER_LABEL = { ...ENGINE_LABEL, agy: "AGY" };
@@ -90,6 +92,8 @@ export interface CollaborationState { label: string; tone: CollaborationTone }
 
 export function memberState(member: BotCollaborationMember, waiting: boolean, alone = false): CollaborationState {
   if (waiting || member.status === "waiting") return { label: "等你决定", tone: "wait" };
+  const review = member.status === "failed" || member.status === "stopped" ? undefined : reviewState(member);
+  if (review) return review;
   if (member.status === "starting") return { label: "准备中", tone: "idle" };
   if (member.status === "running") return { label: member.round > 1 ? `第 ${member.round} 轮` : member.lead && !alone ? "带队中" : "进行中", tone: "run" };
   if (member.status === "failed") return { label: "失败", tone: "fail" };
@@ -99,11 +103,17 @@ export function memberState(member: BotCollaborationMember, waiting: boolean, al
   return { label: "已完成", tone: "done" };
 }
 
+const PHASE_LABEL: Partial<Record<CliTeamPhase, string>> = { reviewing: "审查中", fixing: "修改中", needs_decision: "裁决中" };
+
 export function collaborationState(item: BotCollaboration): CollaborationState {
   if (item.requests.length || item.status === "needs_user") return { label: "等你决定", tone: "wait" };
   if (item.status === "accepted") return { label: "已完成", tone: "done" };
   if (item.status === "cancelled") return { label: "已停止", tone: "idle" };
   if (item.status === "reviewing") return { label: "验收中", tone: "run" };
+  // With one piece under review the card can say exactly where it is. Several at once are just a collaboration.
+  const gates = item.members.filter((member) => member.phase && !isGateReviewer(member));
+  const label = gates.length === 1 ? PHASE_LABEL[gates[0].phase!] : undefined;
+  if (label) return { label, tone: "run" };
   return { label: item.members.length > 1 ? "协作中" : "进行中", tone: "run" };
 }
 
@@ -112,10 +122,22 @@ export function currentStep(item: BotCollaboration): string {
   const [request] = item.requests;
   if (request) return requestTitle(request);
   if (item.status === "needs_user" && item.question) return item.question;
+  const gated = item.members.filter((member) => member.phase && isGateReviewer(member));
+  if (gated.length === 1) {
+    const [reviewer] = gated, issues = reviewer.reviewIssues?.length ?? 0;
+    if (reviewer.phase === "reviewing") return `${MEMBER_LABEL[reviewer.engine]} 第 ${reviewer.reviewRound ?? 1} 轮审查`;
+    if (reviewer.phase === "needs_decision") return `${MEMBER_LABEL[item.members[0].engine]} ${issues ? "裁决剩下的问题" : "决定怎么审"}`;
+    const writer = item.members.find((member) => member.phase === "fixing" && !isGateReviewer(member));
+    if (writer) return `${MEMBER_LABEL[writer.engine]} ${issues ? `修改 ${issues} 个问题` : "按审查意见修改"}`;
+  }
   const running = item.members.filter((member) => member.status === "running");
   const member = running.filter((entry) => !entry.lead).at(-1) ?? running[0];
   return member ? `${MEMBER_LABEL[member.engine]} ${member.activity}` : collaborationState(item).label;
 }
+
+/** How many times the work was reviewed, for the line that sums it up. */
+export const reviewRounds = (item: BotCollaboration) =>
+  Math.max(0, ...item.members.map((member) => member.phase ? member.reviewRound ?? 0 : member.findings !== undefined ? member.round : 0));
 
 /** Open ones, whoever waits for the user first, then the newest. */
 export function openCollaborations(list: readonly BotCollaboration[], botId?: string): BotCollaboration[] {

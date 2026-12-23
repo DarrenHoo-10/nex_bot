@@ -1,13 +1,14 @@
 // One card per collaboration, updated in place: who is on it, what each is doing, and anything the user must decide.
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Square } from "lucide-react";
 import type { BotCollaboration } from "../../../shared/bot-collaboration";
 import type { CliRequestView } from "../../../shared/cli-agents";
 import { userErrorText } from "../../lib/http-errors";
 import {
-  collaborationOpen, collaborationState, currentStep, elapsed, MEMBER_LABEL, memberState, requestChoices, requestTitle, useCollaborations, type RequestChoice,
+  collaborationOpen, collaborationState, currentStep, elapsed, MEMBER_LABEL, memberState, requestChoices, requestTitle, reviewRounds, useCollaborations, type RequestChoice,
 } from "../bot-collaborations";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
+import { ReviewIssues } from "./ReviewIssues";
 import "./bot-collaboration.css";
 
 export const collaborationAnchor = (id: string) => `collaboration-${id}`;
@@ -68,7 +69,7 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
   useEffect(() => { setExpanded(running); }, [running]);
   const state = collaborationState(item);
   const waiting = new Set(item.requests.map((request) => request.key as string));
-  const rounds = Math.max(0, ...item.members.filter((member) => member.findings !== undefined).map((member) => member.round));
+  const rounds = reviewRounds(item);
   const facts = [item.changes ? `${item.changes.files} 个文件` : "", rounds ? `审查 ${rounds} 轮` : ""].filter(Boolean).join(" · ");
   const outcome = facts ? <span className="collab-facts">{facts}{item.changes ? <> <ins>+{item.changes.additions}</ins> <del>−{item.changes.deletions}</del></> : null}</span> : null;
   const nameOf = (key: string) => {
@@ -85,14 +86,16 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
     </button>
     {expanded ? <div className="collab-members">
       {item.members.map((member) => {
-        const row = memberState(member, !!member.sessionKey && waiting.has(member.sessionKey), alone);
-        return <button type="button" className="collab-member" key={member.name} data-tone={row.tone} disabled={!member.sessionKey}
+        const own = memberState(member, !!member.sessionKey && waiting.has(member.sessionKey), alone);
+        // While a review waits for a ruling, the lead is the one working on it.
+        const row = member.lead && own.tone === "run" && item.members.some((entry) => entry.phase === "needs_decision") ? { label: "裁决中", tone: "run" } : own;
+        return <Fragment key={member.name}><button type="button" className="collab-member" data-tone={row.tone} disabled={!member.sessionKey}
           aria-label={`${MEMBER_LABEL[member.engine]}，${alone ? "" : `${member.role}，`}${member.activity}，${row.label}，查看会话`} onClick={() => store?.open(item.id, member.name)}>
           <HarnessMark agentId={member.engine} size="md"/>
           <span className="collab-member-copy"><span><strong>{MEMBER_LABEL[member.engine]}</strong>{alone ? null : <small>{member.role}</small>}</span><span>{member.activity}</span></span>
           <span className="collab-state">{row.label}</span>
           <ChevronRight size={14} aria-hidden="true"/>
-        </button>;
+        </button><ReviewIssues member={member}/></Fragment>;
       })}
     </div> : null}
     {item.requests.map((request) => <CollaborationRequest key={request.id} request={request} who={nameOf(request.key)}/>)}

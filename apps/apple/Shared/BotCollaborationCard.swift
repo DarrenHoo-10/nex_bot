@@ -169,7 +169,14 @@ struct BotCollaborationCard: View {
                 .padding(.horizontal, 10).frame(minHeight: 46).contentShape(Rectangle())
             }
             .buttonStyle(.plain).accessibilityLabel("\(item.title)，\(item.state.label)").accessibilityHint(expanded ? "收起" : "展开")
-            if expanded { ForEach(item.members) { row($0) } }
+            if expanded {
+                ForEach(item.members) { member in
+                    row(member)
+                    if !member.openIssues.isEmpty {
+                        CliReviewIssueList(issues: member.openIssues).padding(.leading, 49).padding(.trailing, 10).padding(.bottom, 6)
+                    }
+                }
+            }
             ForEach(item.requests) { request in
                 BotCollaborationAsk(request: request, who: item.members.first { $0.sessionKey == request.key }?.label, workspace: workspace,
                                     answered: { await workspace.collaborations.load(item.botId, client: workspace.client) }, open: open)
@@ -254,6 +261,23 @@ struct BotCollaborationCard: View {
         case .failed: Theme.danger
         case .idle: Theme.muted
         }
+    }
+}
+
+/// What the reviewer sent back, under the reviewer.
+struct CliReviewIssueList: View {
+    let issues: [CliReviewIssue]
+    var size: CGFloat = 13
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(issues.prefix(3).enumerated()), id: \.offset) { _, entry in
+                (Text(entry.severe ? "严重 " : "").foregroundColor(Theme.danger).fontWeight(.semibold) + Text(entry.issue))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if issues.count > 3 { Text("还有 \(issues.count - 3) 个").foregroundStyle(Theme.muted) }
+        }
+        .font(Theme.font(size)).foregroundStyle(Theme.foreground)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

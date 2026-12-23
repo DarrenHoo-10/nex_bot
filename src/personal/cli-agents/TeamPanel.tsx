@@ -8,11 +8,14 @@ import { fetchTeamSettings } from "./api";
 import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
+import { ReviewIssues } from "../components/ReviewIssues";
+import { reviewState } from "../review-phase";
 import { useCliSessionActions } from "./session-actions";
 import {
   buildTeamReportBrief,
   isRunLive,
   isWorkerLive,
+  isWorkerWorking,
   remoteWorkerDeviceLabel,
   resolveWorkerRetryOptions,
   resolveWorkerRetryTarget,
@@ -200,7 +203,7 @@ function WorkerRow({
         <span className="na-team-worker-body">
           <span className="na-team-worker-top">
             <strong title={worker.title}>{worker.title}</strong>
-            <span className="na-team-status" data-tone={tone}>{TEAM_WORKER_STATUS_LABEL[worker.status]}</span>
+            <span className="na-team-status" data-tone={tone}>{(isWorkerWorking(worker.status) || worker.status === "reported" ? reviewState(worker)?.label : undefined) ?? TEAM_WORKER_STATUS_LABEL[worker.status]}</span>
           </span>
           <span className="na-team-worker-meta">
             {worker.role ? <><span>{worker.role}</span><span className="na-team-meta-sep" aria-hidden="true">·</span></> : null}
@@ -208,7 +211,7 @@ function WorkerRow({
             <span className="na-team-meta-sep" aria-hidden="true">·</span>
             <code>{worker.name}</code>
             {remoteDeviceName ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span className="na-team-worker-device" title={remoteDeviceName}>{remoteDeviceName}</span></> : null}
-            {worker.findingsCount ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{worker.findingsCount} 个问题</span></> : null}
+            {worker.findingsCount && !worker.phase ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{worker.findingsCount} 个问题</span></> : null}
             {ctx ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{ctx}</span></> : null}
           </span>
           {stats ? <span className="na-team-worker-meta">{stats}</span> : null}
@@ -255,6 +258,7 @@ function WorkerRow({
           <ChevronRight size={14} className="na-team-worker-chevron" aria-hidden="true" />
         ) : null}
       </div>
+      <ReviewIssues member={worker}/>
       {pendingRequest && sessionKey ? (
         <div className="na-team-approval">
           <div className="na-team-worker-top">
