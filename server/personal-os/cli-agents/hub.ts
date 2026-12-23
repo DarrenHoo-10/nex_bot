@@ -2789,6 +2789,41 @@ export class CliAgentHub {
     return row.state === "stopped" && /(?:^|[\\/])\.gemini[\\/]antigravity[\\/]?$/i.test(String(row.config_dir));
   }
 
+  /** A stale Windows writer report can leave a formerly managed Codex thread
+   * idle with no address. Reconcile before the first write, never on a lost ACK. */
+  private async resumeDetachedWindowsCodex(actor: string, deviceId: string, key: string, args: Record<string, unknown>) {
+    if (!isHumanSendActor(actor) || this.sendVia.has(key) || args.recoverTerminal !== undefined ||
+        typeof args.text !== "string" || /^(?:[!/]|<!-- nexagent-team:)/.test(args.text.trimStart())) return;
+    const row = this.sessionRow(key);
+    if (!row || row.state !== "idle" || row.live_in || row.terminal || row.waiting_for ||
+        this.requests(key, { includeHidden: true }).length ||
+        this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform !== "windows") return;
+    const send = parseCliOpArgs("send", args);
+    if (!send || cliKey(deviceId, send.ref) !== key) throw new CliOpError("invalid");
+    if (!this.isActiveSessionOnCurrentLink(deviceId, send.ref)) return;
+    const launch = this.store.get(
+      `SELECT args_json FROM cli_agent_ops WHERE session_key=? AND device_id=?
+       AND op IN ('start','continue') AND status='succeeded' ORDER BY created_at DESC LIMIT 1`, key, deviceId);
+    if (!launch) return;
+    const permissions = this.permissionFromArgs(launch.args_json) ?? this.sessionPermissions.get(key) ?? "ask";
+    if (!this.supportsPermission(deviceId, permissions)) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    const link = this.linkGens.get(deviceId);
+    const account = typeof row.account_id === "string" ? row.account_id : undefined;
+    const resumed = await this.continueSession(actor, key, { permissions }, account).catch((error: unknown) => {
+      // The terminal may have started, but the message has not left Core.
+      // Don't mark the outbox entry as an uncertain delivery.
+      if (error instanceof CliOpError && error.code === "unknown") throw new CliOpError("hc_unavailable");
+      throw error;
+    });
+    const current = this.sessionRow(key);
+    if (!this.isCallContextLive(deviceId, send.ref, link) || resumed.key !== key || !resumed.terminal ||
+        current?.terminal !== resumed.terminal || current.live_in !== "nexbot" || current.state !== "idle" ||
+        current.config_dir !== row.config_dir || current.cwd !== row.cwd || current.account_id !== row.account_id ||
+        this.sendVia.get(key) !== "terminal" || this.requests(key, { includeHidden: true }).length) {
+      throw new CliOpError("stopped");
+    }
+  }
+
   /** Both direct sends and workbench dispatches pass here before committing the send. */
   private async prepareSendArgs<K extends CliOp>(
     actor: string,
@@ -2801,6 +2836,9 @@ export class CliAgentHub {
     if (!args || typeof args !== "object") return { args };
     const rec = args as Record<string, unknown>;
     if (rec.regenerateFrom !== undefined || typeof rec.text !== "string") return { args };
+    if (typeof rec.ref === "string" && rec.ref.startsWith("codex:")) {
+      await this.resumeDetachedWindowsCodex(actor, deviceId, sessionKey, rec);
+    }
     // Sending directly to an idle App session normally resumes it on the device
     // with empty settings. Use the normal acknowledged continue so the very first
     // tool call and the permission picker both see the takeover policy.

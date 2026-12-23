@@ -104,7 +104,7 @@ import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, t
 import { ScreenPromptError, ScreenPrompts, parsePromptScreen, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
 import { stopHerdrCoreIfIdle, type IdleStopOutcome } from "./hc-sweep.ts";
-import { codexWriterPid, isPidAlive } from "./liveness.ts";
+import { codexWriter, codexWriterPid, isPidAlive } from "./liveness.ts";
 import {
   currentOsUser,
   deriveScopeKey,
@@ -6871,10 +6871,17 @@ export class CliAgentBridge {
     }
 
     // One more look right before launching: single writer (plan 3.5).
+    const detachedCodex = this.platform === "win32" && parsed.engine === "codex" &&
+      existing.state === "idle" && !existing.liveIn && !existing.sendVia;
+    const originalFile = detachedCodex ? this.discovery.transcriptFor(args.ref) : undefined;
     await this.discovery.refresh({ flush: true });
     const row = this.session(args.ref);
     const writer = this.otherWriter(row);
     if (writer === "yes") throw new OpFailure("open_elsewhere");
+    if (detachedCodex && (!originalFile || !this.discovery.lastRefreshOk || writer !== "no" ||
+        row.configDir !== existing.configDir || row.cwd !== existing.cwd || row.archived || this.isWorkerSession(args.ref))) {
+      throw new OpFailure("stopped");
+    }
 
     const resolvedContinueAccount = this.resolveContinueAccount(parsed.engine, args.ref, row.configDir, args.accountId);
     if (resolvedContinueAccount && !resolvedContinueAccount.row.builtIn) {
@@ -6967,6 +6974,21 @@ export class CliAgentBridge {
                 if (this.hc === hc) this.dropHc();
                 throw new OpFailure("hc_unavailable", "终端管理器端点已被回收，请重试");
               }
+            }
+            // Account preparation and endpoint locking can take seconds. A
+            // desktop window may have re-opened since the discovery round.
+            if (detachedCodex && originalFile) {
+              const current = this.session(args.ref);
+              if (current.state !== "stopped" || current.sendVia || current.waitingFor || current.archived ||
+                  current.configDir !== row.configDir || current.cwd !== row.cwd || this.addressFor(args.ref) ||
+                  this.discovery.transcriptFor(args.ref) !== originalFile || this.codexDialogPending(args.ref) ||
+                  this.codexQuestions.hasPendingFor(args.ref) || this.codexDaemons.threads(row.configDir)?.has(row.nativeId)) {
+                throw new OpFailure("stopped");
+              }
+              const file = lstatSync(originalFile, { throwIfNoEntry: false });
+              if (!file?.isFile()) throw new OpFailure("stopped");
+              const owner = codexWriter(row.configDir, row.nativeId, { platform: this.platform, rolloutMtimeMs: file.mtimeMs });
+              if (owner !== "no") throw new OpFailure(owner === "yes" ? "open_elsewhere" : "stopped");
             }
             beforeRecoveryLaunch?.();
             const hcContext = {
