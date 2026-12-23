@@ -237,7 +237,6 @@ struct BotCollaborationCard: View {
                 Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 10).frame(minHeight: 56)
-            .background(state.tone == .waiting ? Theme.approval.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(member.sessionKey == nil)
