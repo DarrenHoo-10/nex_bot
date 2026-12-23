@@ -34,12 +34,16 @@ export class NexAgentMemory {
       const settings = this.readMemorySettings();
       return !signal?.aborted && !this.memory.personal.closing && settings.enabled && settings.version === version;
     };
+    const { personal } = this.memory;
     let changed = 0;
-    if (at - this.checkedAt >= NEXAGENT_INTERVAL_MS) {
+    if (at - this.checkedAt >= NEXAGENT_INTERVAL_MS && !personal.busy('matters')) {
       this.checkedAt = at;
       // The decision documents of the former extraction stay readable: lines whose memory was superseded or deleted leave them.
       try { reconcileNexAgentSummaryDocs(this.store); } catch { /* retried on the next tick */ }
-      changed = await new MatterBuilder(this.memory, this.complete, this.hub).run(matterProjects(this.store), at, current, signal);
+      const build = () => new MatterBuilder(this.memory, this.complete, this.hub).run(matterProjects(this.store), at, current, signal);
+      // An external bot takes minutes; new memories must not wait that long for their vectors.
+      if (personal.organizing()) personal.lane('matters', build);
+      else changed = await build();
     }
     if (current()) await this.memory.unified.embedPending(32, signal, current).catch(() => {});
     return changed;

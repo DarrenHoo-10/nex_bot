@@ -77,6 +77,7 @@ import { ClientSync } from "./sync.ts";
 import { directory } from "./policy.ts";
 import { taskPlans } from "./task-plans.ts";
 import { ConnectorModule } from "./connectors.ts";
+import { MemoryOrganizer } from "./memory-organizer.ts";
 import { FeishuModule, feishuScanPrefix, feishuScanToken, type FeishuModuleOptions } from "./feishu/module.ts";
 import { sdkRegisterApp, wsTransportFactory } from "./feishu/transport.ts";
 import { GOOGLE_CALLBACK, type GmailConfiguration } from "./gmail-provider.ts";
@@ -399,7 +400,14 @@ export async function createPersonalApp(options: AppOptions) {
   externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
   runtime.delegateExternal = (req) => externalBots.delegateFromAssistant(req);
+  const organizer = new MemoryOrganizer({
+    chosen: () => runtime.memory.personal.globalSettings().organizerBotId as string | null ?? undefined,
+    reachable: botId => externalBots.reachable(botId),
+    wake: (botId, chatId) => externalBots.wakeForTask(botId, chatId),
+  });
+  runtime.memory.personal.organizer = externalBots.tasks = organizer;
   lifecycle.onExternalDeleted = (botId, deviceId) => {
+    organizer.release(botId);
     externalBots.notifySignal(botId);
     if (deviceId) externalBots.forgetDevice(deviceId);
   };

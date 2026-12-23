@@ -234,7 +234,11 @@ export class TopicMemory {
     const pending = this.pending(botId, snapshot, MERGE_FACTS_PER_PASS), foreign = snapshot === undefined ? this.pendingForeign(botId, MERGE_FACTS_PER_PASS) : [];
     if (!pending.length && !foreign.length) return 0;
     const jobs = this.plan(botId, pending, foreign, this.memory.window(settings), snapshot !== undefined).slice(0, snapshot === undefined ? MERGE_JOBS_PER_PASS : MIGRATION_JOBS_PER_PASS);
-    for (const job of jobs) await this.run(settings, signal, job);
+    if (this.memory.organizing()) {
+      // An external bot gets the jobs together. Each is still committed on its own, whatever becomes of the others.
+      const failed = (await Promise.allSettled(jobs.map((job) => this.run(settings, signal, job)))).find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    } else for (const job of jobs) await this.run(settings, signal, job);
     return jobs.length;
   }
 
@@ -269,7 +273,11 @@ export class TopicMemory {
       topic: job.topic ? { id: job.topic.row.id, title: job.topic.row.title, summary: this.summary(job.topic.row), body: job.topic.row.content } : null,
       facts: job.items.map(({ row }) => ({ id: row.id, kind: row.kind, title: row.title, content: row.content })),
     };
-    let written = this.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, input, signal), job);
+    const check = (answer: Record<string, unknown>) => {
+      const long = this.parse(answer, job).findIndex((entry) => tokens(entry.body) > TOPIC_BODY_TOKENS);
+      if (long >= 0) throw new Error(`第 ${long + 1} 个主题的正文超过 ${TOPIC_BODY_TOKENS} Token，请精简，或把无关内容拆成子主题`);
+    };
+    let written = this.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, input, signal, { check }), job);
     const sizes = written.map((entry) => tokens(entry.body));
     // One correction when the model overran the limit; whatever is still over is cut, so a stubborn answer never wedges the step.
     if (sizes.some((size) => size > TOPIC_BODY_TOKENS)) written = this.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, { ...input, correction: `上次第 ${sizes.findIndex((size) => size > TOPIC_BODY_TOKENS) + 1} 个主题的正文约 ${Math.max(...sizes)} Token，超过 ${TOPIC_BODY_TOKENS}。请精简正文，或把无关内容拆成子主题。` }, signal), job);
@@ -284,7 +292,10 @@ export class TopicMemory {
     const members = written.map((entry, index) => new Set(index === 0 ? (entry.facts?.length ? entry.facts : [...byId.keys()].filter((key) => !claimed.has(key))) : entry.facts));
     for (const key of byId.keys()) if (!members.some((set) => set.has(key))) members[0].add(key);
     const rowsOf = (index: number) => [...(index === 0 ? supported : []), ...[...members[index]].map((key) => byId.get(key)!)];
+    const unchanged = (row: Row) => { const current = this.store.get('SELECT status,version FROM assistant_memories WHERE id=?', row.id); return current?.status === 'active' && current.version === row.version; };
     this.store.transaction(() => {
+      // The answer may have taken minutes: what was edited, merged or deleted meanwhile must not be written over.
+      if (![...(job.topic ? [job.topic] : []), ...job.items].every((item) => unchanged(item.row))) throw new Error('主题或事实已变化');
       this.memory.check(settings, signal, unique(written.flatMap((_, index) => rowsOf(index).flatMap(sourceRefs))));
       let origin: string | undefined;
       written.forEach((entry, index) => {

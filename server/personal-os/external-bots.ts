@@ -7,6 +7,7 @@ import { assertPublicUrlSync, publicFetch } from "./net-guard.ts";
 import type { GroupChats } from "./groups.ts";
 import type { AgentModule } from "./agents.ts";
 import { chatAttachmentReference } from "../../shared/chat-attachments.ts";
+import { TASK_CHAT, type MemoryOrganizer } from "./memory-organizer.ts";
 import {
   externalBotPlatformMeta,
   isExternalBotPlatform,
@@ -29,6 +30,8 @@ const MAX_SIGNAL_WAIT_SEC = 25;
 const MAX_SIGNAL_WAITERS_PER_BOT = 3;
 const SIGNAL_HEARTBEAT_WRITE_MS = 45_000;
 const EXTERNAL_DELEGATE_WAIT_MS = 45_000;
+/** A bot heard from this recently can be given background work. */
+const TASK_REACH_MS = 10 * 60_000;
 const WAKE_ERROR = "唤醒暂时失败，请稍后重试";
 const WAKE_EXPIRED = "唤醒已失效，请重新绑定";
 const retryDelay = (failures: number) => 60_000 * 2 ** Math.min(4, Math.max(0, failures - 1));
@@ -89,6 +92,8 @@ export class ExternalBotModule {
   private closed = false;
   /** Optional provider returning active CLI/NexAgent sessions on a device for lease renewal. */
   workloadOnDevice?: (deviceId: string) => { activeSessions: number; runningSessions: number } | undefined;
+  /** Background work the bots find in their inbox as `task:` chats. */
+  tasks?: MemoryOrganizer;
 
   constructor(
     readonly store: CoreStore,
@@ -239,6 +244,20 @@ export class ExternalBotModule {
     );
   }
 
+  /** Whether a background task would be picked up soon: the bot can be woken, or it has looked in lately. */
+  reachable(botId: string): boolean {
+    const row = this.store.get("SELECT e.* FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE e.bot_id=? AND b.status='active'", botId);
+    if (!row) return false;
+    if (row.wake_url && row.wake_status === "active" && !Number(row.wake_failures)) return true;
+    if (row.signal_key_hash === null && row.checkin_every_minutes === null) return false;
+    return now() - Math.max(Number(row.signal_last_seen_at ?? 0), Number(row.last_seen_at ?? 0)) < TASK_REACH_MS;
+  }
+
+  wakeForTask(botId: string, chatId: string) {
+    this.notifySignal(botId);
+    void this.sendWebhook(botId, { mode: "chat", chatId, botId, preview: "后台整理任务" });
+  }
+
   notifySignal(botId: string) {
     const waiters = this.signalWaiters.get(botId);
     if (!waiters?.size) return;
@@ -274,10 +293,11 @@ export class ExternalBotModule {
     const grpUnread = Number(grp?.n ?? 0);
     const grpMax = Number(grp?.max_seq ?? 0);
     const total = dmUnread + grpUnread;
-    const wake = total > 0;
+    const task = this.tasks?.unread(botId);
+    const wake = total > 0 || task !== undefined;
     return {
       wake,
-      token: wake ? `${dmMax}:${grpMax}:${total}` : "",
+      token: wake ? `${dmMax}:${grpMax}:${total}${task ? `:${task.slice(TASK_CHAT.length)}` : ""}` : "",
       seq: Math.max(dmMax, grpMax),
     };
   }
@@ -933,7 +953,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
       )?.n ?? 0,
     );
 
-    const chats: Array<{ chatId: string; kind: "dm" | "group"; name: string; unread: number }> = [];
+    const chats: Array<{ chatId: string; kind: "dm" | "group" | "task"; name: string; unread: number }> = [];
     if (dmUnread > 0) {
       chats.push({ chatId: "dm", kind: "dm", name: "主人私聊", unread: dmUnread });
     }
@@ -963,6 +983,9 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
       }
     }
 
+    const task = this.tasks?.unread(botId);
+    if (task) chats.push({ chatId: task, kind: "task", name: "后台整理任务", unread: 1 });
+
     return {
       botId,
       you: String(ext.bot_name),
@@ -974,6 +997,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
   readMessages(ext: Row, chatId: string, limit = 30) {
     const botId = String(ext.bot_id);
     const count = Math.min(100, Math.max(1, Math.trunc(limit)));
+    if (chatId.startsWith(TASK_CHAT) && this.tasks) return this.tasks.read(botId, chatId, count);
     if (chatId === "dm") {
       const prev = Number(this.store.get("SELECT inbox_read_seq FROM external_bots WHERE bot_id=?", botId)!.inbox_read_seq);
       const rows = this.store.all(
@@ -1057,6 +1081,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
 
   sendMessage(ext: Row, chatId: string, input: Record<string, unknown>) {
     const botId = String(ext.bot_id);
+    if (chatId.startsWith(TASK_CHAT) && this.tasks) return this.tasks.submit(botId, chatId, input.text ?? input);
     const rawAttachments = input.attachments ?? input.fileIds;
     const attachmentIds: string[] = [];
     if (rawAttachments !== undefined) {

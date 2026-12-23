@@ -12,6 +12,7 @@ import { useMemorySettings, type MemorySettings } from "./MemoryDashboard";
 import { ProviderSettings } from "./ProviderSettings";
 import { RetrievalSettings } from "./RetrievalSettings";
 import { Fold } from "./ui/fold";
+import { Select } from "./ui/Select";
 
 type ModelRoute = "root" | "providers" | "memory" | "images" | "approval";
 
@@ -135,7 +136,7 @@ function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props
   const memFallbackId = memory.summary?.fallbackConnectionId ?? defaultProvider?.id ?? "";
   const memPrimaryBad = !!memory.summary?.model && isModelUnavailable(connections, memPrimaryId, memory.summary.model);
   const memFallbackBad = !!memory.summary?.fallbackModel && isModelUnavailable(connections, memFallbackId, memory.summary.fallbackModel);
-  const memStatus = !usable.length
+  const memStatus = !usable.length && !memory.summary?.organizerBotId
     ? { text: "未配置", cls: "is-empty" }
     : !memory.summary
       ? { text: memory.error ? "未加载" : "读取中…", cls: "is-empty" }
@@ -316,6 +317,12 @@ function MemoryModelSettings({ state, memory }: Pick<Props, "state" | "memory">)
         <input type="checkbox" role="switch" name="personalMemoryEnabled" checked={!!summary?.enabled} disabled={!summary || busy} onChange={event => void save({ enabled: event.target.checked })}/>
       </label>
       <Fold open={!!summary?.enabled} className="ms-row-fold">
+        {summary?.organizers?.length ? <div className="ms-row">
+          <span className="ms-row-left"><span className="ms-row-title">整理 Bot</span></span>
+          <Select aria-label="选择整理 Bot" value={summary.organizerBotId ?? ""} disabled={busy}
+            options={[{ value: "", label: "不使用" }, ...summary.organizers.map(bot => ({ value: bot.id, label: bot.name }))]}
+            onChange={value => void save({ organizerBotId: value || null })}/>
+        </div> : null}
         {field(false)}
         {field(true)}
       </Fold>
