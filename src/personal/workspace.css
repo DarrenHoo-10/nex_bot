@@ -28,7 +28,7 @@
 .rk-workspace .danger-link { color: var(--destructive); }
 
 /* Contacts */
-.contact-sidebar { min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.contact-sidebar { min-width: 0; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; container-name: sidebar; }
 .workspace-brand { display: flex; align-items: center; gap: 9px; height: 64px; flex-shrink: 0; padding: 0 7px; }
 .workspace-brand strong { font-size: 16px; letter-spacing: -.6px; flex: 1; font-weight: 650; }
 .workspace-home-link { display: flex; align-items: center; gap: inherit; flex: 1; min-width: 0; color: inherit; text-decoration: none; border-radius: 6px; }
