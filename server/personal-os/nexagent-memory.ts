@@ -42,7 +42,7 @@ export class NexAgentMemory {
       try { reconcileNexAgentSummaryDocs(this.store); } catch { /* retried on the next tick */ }
       const build = () => new MatterBuilder(this.memory, this.complete, this.hub).run(matterProjects(this.store), at, current, signal);
       // An external bot takes minutes; new memories must not wait that long for their vectors.
-      if (personal.organizing()) personal.lane('matters', build);
+      if (personal.organizer?.ready()) personal.lane('matters', build);
       else changed = await build();
     }
     if (current()) await this.memory.unified.embedPending(32, signal, current).catch(() => {});

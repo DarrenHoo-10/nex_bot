@@ -23,8 +23,12 @@ const REST_MS = [30 * 60_000, 60 * 60_000, 3 * 60 * 60_000];
 const MESSAGE_CHARS = 6_000, PAGE_CHARS = 12_000;
 export const TASK_CHAT = 'task:';
 
-/** The bot did not deliver; the request can still be answered by the model. Any other failure is a cancellation. */
+/** The bot did not deliver; the request can still be answered by the model. */
 export class TaskUndelivered extends Error {}
+/** The request no longer stands: it was cancelled, or what it was made from changed. Nothing failed; the pass starts over later. */
+export class RequestDropped extends Error {
+  constructor(message = '资料已变化，稍后重新整理') { super(message); }
+}
 
 export interface OrganizerBots {
   /** The external bot chosen for this work, while it exists. */
@@ -40,6 +44,8 @@ export interface OrganizerRequest {
   signal?: AbortSignal;
   /** Throws what is wrong with an answer. The bot is told and may correct it. */
   check?: (answer: Record<string, unknown>) => void;
+  /** Whether the material still stands. Asked whenever it would be shown or its answer taken, since that can be much later. */
+  live?: () => boolean;
 }
 
 interface Item extends OrganizerRequest {
@@ -49,7 +55,8 @@ interface Item extends OrganizerRequest {
   settle: (error: Error | undefined, answer?: string) => void;
 }
 
-interface Message { text: string; item?: Item }
+/** `items`: whose material this is; it is shown while one of them is open. */
+interface Message { text: string; items?: Item[] }
 
 interface Task {
   id: string;
@@ -79,10 +86,10 @@ function compose(chatId: string, items: Item[]): Message[] {
 - 每件按它对应的说明写出一个 JSON 对象。
 - 写好后发到本会话（chatId 是 ${chatId}），text 是一段 JSON：{"results":{"1":{…},"2":{…}}}，键是第几件。内容长就先写成文件再发，也可以分几次交。
 - 返回的 done 为 true 就结束。errors 里列出的要改好后重新交。全程不用给主人发消息。` },
-    ...instructions.map((text, i) => ({ text: `说明 ${i + 1}：\n${text}` })),
+    ...instructions.map((text, i) => ({ text: `说明 ${i + 1}：\n${text}`, items: items.filter((item) => item.instruction === text) })),
     ...items.flatMap((item, i) => {
       const parts = pieces(item.content), which = instructions.indexOf(item.instruction) + 1;
-      return parts.map((part, n) => ({ item, text: `第 ${i + 1} 件，按说明 ${which}${parts.length > 1 ? `，资料第 ${n + 1}/${parts.length} 段` : '，资料'}：\n${part}` }));
+      return parts.map((part, n) => ({ items: [item], text: `第 ${i + 1} 件，按说明 ${which}${parts.length > 1 ? `，资料第 ${n + 1}/${parts.length} 段` : '，资料'}：\n${part}` }));
     }),
   ];
 }
@@ -122,8 +129,8 @@ export class MemoryOrganizer {
   /** The answer as JSON text. */
   request(request: OrganizerRequest): Promise<string> {
     return new Promise((resolve, reject) => {
-      if (request.signal?.aborted) { reject(new Error('整理已取消')); return; }
-      const abort = () => { item.settle(new Error('整理已取消')); this.tidy(); };
+      if (request.signal?.aborted) { reject(new RequestDropped('整理已取消')); return; }
+      const abort = () => { item.settle(new RequestDropped('整理已取消')); this.tidy(); };
       const item: Item = {
         ...request, size: tokens(request.instruction) + tokens(request.content), tries: 0, settled: false,
         settle: (error, answer) => {
@@ -149,7 +156,9 @@ export class MemoryOrganizer {
   }
 
   private dispatch() {
-    if (this.task || !this.waiting.length) return;
+    if (this.task) return;
+    this.tidy();
+    if (!this.waiting.length) return;
     const botId = this.ready();
     if (!botId) { this.giveUp(this.waiting.splice(0)); return; }
     let size = 0, count = 0;
@@ -187,8 +196,14 @@ export class MemoryOrganizer {
     this.schedule();
   }
 
-  /** Lets go of requests that were cancelled. */
+  /** Lets go of requests that were cancelled or whose material no longer stands. */
   private tidy() {
+    for (const item of [...this.waiting, ...this.task?.items ?? []]) {
+      if (item.settled || !item.live) continue;
+      let live = false;
+      try { live = item.live(); } catch { /* what cannot be verified is not shown */ }
+      if (!live) item.settle(new RequestDropped());
+    }
     this.waiting = this.waiting.filter((item) => !item.settled);
     if (this.task?.items.every((item) => item.settled)) this.finish(this.task, false);
     else this.schedule();
@@ -197,7 +212,7 @@ export class MemoryOrganizer {
   /** Drops everything: the setting changed, so the passes start over. */
   cancel() {
     const items = [...this.waiting.splice(0), ...this.task?.items ?? []];
-    for (const item of items) item.settle(new Error('整理已取消'));
+    for (const item of items) item.settle(new RequestDropped('整理已取消'));
     this.failures = this.restUntil = 0;
     this.tidy();
   }
@@ -229,7 +244,7 @@ export class MemoryOrganizer {
     if (!task) return { chatId, kind: 'task', hasMore: false, messages: [] };
     if (!task.read) { task.read = true; this.expire(task, TASK_ANSWER_MS); }
     // Material that is done with or was withdrawn is not shown (again).
-    const open = task.messages.flatMap(({ text, item }, i) => item?.settled ? [] : [{ seq: i + 1, text }]);
+    const open = task.messages.flatMap(({ text, items }, i) => items?.every((item) => item.settled) ? [] : [{ seq: i + 1, text }]);
     let rest = open.filter(({ seq }) => seq > task.position);
     // Asking again after the last page starts over.
     if (!rest.length) rest = open;
@@ -271,6 +286,7 @@ export class MemoryOrganizer {
   }
 
   private open(botId: string, chatId: string): Task | undefined {
+    this.tidy();
     return this.task && this.task.botId === botId && chatId === TASK_CHAT + this.task.id ? this.task : undefined;
   }
 }

@@ -35,6 +35,8 @@ const TASK_REACH_MS = 10 * 60_000;
 const WAKE_ERROR = "唤醒暂时失败，请稍后重试";
 const WAKE_EXPIRED = "唤醒已失效，请重新绑定";
 const retryDelay = (failures: number) => 60_000 * 2 ** Math.min(4, Math.max(0, failures - 1));
+/** Whether a webhook may be called: at once while it works, after a pause when it failed. */
+const wakeDue = (row: Row) => !Number(row.wake_failures) || now() >= Number(row.last_wake_at) + retryDelay(Number(row.wake_failures));
 
 interface HoldLease {
   leaseId: string;
@@ -248,7 +250,7 @@ export class ExternalBotModule {
   reachable(botId: string): boolean {
     const row = this.store.get("SELECT e.* FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE e.bot_id=? AND b.status='active'", botId);
     if (!row) return false;
-    if (row.wake_url && row.wake_status === "active" && !Number(row.wake_failures)) return true;
+    if (row.wake_url && row.wake_status === "active" && wakeDue(row)) return true;
     if (row.signal_key_hash === null && row.checkin_every_minutes === null) return false;
     return now() - Math.max(Number(row.signal_last_seen_at ?? 0), Number(row.last_seen_at ?? 0)) < TASK_REACH_MS;
   }
@@ -1391,8 +1393,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
     if (!row?.wake_url || !row.wake_secret_enc || row.wake_status !== "active") {
       return { ok: false, detail: row?.wake_status === "failed" ? WAKE_EXPIRED : "未配置唤醒 Webhook" };
     }
-    const failures = Number(row.wake_failures);
-    if (!force && failures && now() < Number(row.last_wake_at) + retryDelay(failures)) return { ok: false, detail: WAKE_ERROR };
+    if (!force && !wakeDue(row)) return { ok: false, detail: WAKE_ERROR };
     const result = await this.postWebhook(String(row.wake_url), String(row.wake_secret_enc), payload);
     if (!this.closed && this.store.run(
       `UPDATE external_bots SET wake_status=?,wake_error=?,wake_failures=CASE WHEN ? THEN 0 ELSE wake_failures+1 END,

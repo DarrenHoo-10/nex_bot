@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPersonalApp } from './index.ts';
-import { MemoryOrganizer, TASK_ANSWER_MS, TASK_PICKUP_MS, TaskUndelivered } from './memory-organizer.ts';
+import { MemoryOrganizer, RequestDropped, TASK_ANSWER_MS, TASK_PICKUP_MS, TaskUndelivered } from './memory-organizer.ts';
 
 const BOT = 'muse';
 function organizer() {
@@ -74,6 +74,21 @@ describe('memory work for an external bot', () => {
     expect(desk.ready()).toBe(BOT);
   });
 
+  it('shows neither material nor instruction of a request that no longer stands', async () => {
+    const { it: desk, woken } = organizer();
+    let live = true;
+    const gone = ask(desk, '旧页面', { instruction: '含有已删标题的说明', live: () => live }), kept = ask(desk, '乙');
+    vi.advanceTimersByTime(15_000);
+    live = false;
+    const texts = readAll(desk, woken[0]!).join('\n');
+    expect(texts).not.toContain('旧页面');
+    expect(texts).not.toContain('已删标题');
+    expect(texts).toContain('提取事实');
+    await expect(gone).rejects.toBeInstanceOf(RequestDropped);
+    expect(desk.submit(BOT, woken[0]!, '{"results":{"1":{},"2":{}}}')).toMatchObject({ ok: true, done: true });
+    await expect(kept).resolves.toBe('{}');
+  });
+
   it('gives a task back when the bot does not come or does not answer, and then rests', async () => {
     const { it: desk, woken } = organizer();
     const missed = ask(desk, '甲');
@@ -131,11 +146,17 @@ it('gives the extraction to a paired bot through its inbox and stores what it an
 
     // A single new message is held back until it is half an hour old.
     app.agents.publish(bot, 'user', 'message', '记住：审批卡片放在右侧', 'organizer-1');
-    await memory.flush();
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    const round = async () => {
+      app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?', bot);
+      await memory.flush();
+    };
+    // The first round only finds that there is nothing to move over from an earlier memory version.
+    await round();
+    await round();
+    await vi.waitFor(() => { expect(memory.busy(bot)).toBe(false); }, 5_000);
     expect((await call('/api/ext/v1/inbox', asBot)).chats).toEqual([]);
     app.store.run('UPDATE agent_messages SET created_at=created_at-3600000 WHERE bot_id=?', bot);
-    await memory.flush();
+    await round();
     await vi.waitFor(async () => { expect((await call('/api/ext/v1/signal', { 'X-NexBot-Signal-Key': muse.signalKey })).wake).toBe(true); }, 5_000);
 
     const [chat] = (await call('/api/ext/v1/inbox', asBot)).chats;

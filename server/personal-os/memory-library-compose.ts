@@ -3,6 +3,7 @@ import { effectiveDailyBudget, MEMORY_BUDGET_EXHAUSTED, memoryUsage } from "./as
 import type { MemoryModule } from "./memory.ts";
 import { arrangeLibrary, type ChapterInput, type Passage } from "./memory-library-content.ts";
 import { libraryMaterials } from "./memory-library.ts";
+import { RequestDropped } from "./memory-organizer.ts";
 import { sensitivityOf } from "./memory-scope.ts";
 import { now, type CoreStore, type Row } from "./store.ts";
 import { tokens } from "./token-estimate.ts";
@@ -113,7 +114,7 @@ export class LibraryComposer {
 
   async process(settings: Row, parent: AbortSignal) {
     const { store, personal } = this.memory, bot = String(settings.bot_id), at = now();
-    const organized = personal.organizing();
+    const organized = personal.organizing(bot);
     if (parent.aborted || this.active.has(bot) || (!organized && (this.active.size || this.due > at))) return;
     const options = librarySettings(store);
     if (!options.composeEnabled || !personal.enabled(bot)) return;
@@ -155,19 +156,26 @@ export class LibraryComposer {
     });
     try {
       const materials = inputsFor(input);
-      // What failed before goes to the model.
-      const model = priorFailures > 0;
+      // Arranging the library to see whether the chapter still stands is only needed after something was removed.
+      const epoch = () => store.get("SELECT privacy_epoch FROM sync_state WHERE id=1")?.privacy_epoch;
+      let seen = epoch();
+      const live = () => {
+        const latest = epoch();
+        if (latest !== seen && !current()) return false;
+        seen = latest;
+        return true;
+      };
       const check = (answer: unknown) => { if (!checkEdition(input, answer)) throw new Error("章节缺少依据"); };
-      const draft = await personal.call(settings, "library-compose", writeChapter, materials, signal, { model, check });
+      const draft = await personal.call(settings, "library-compose", writeChapter, materials, signal, { live, check });
       check(draft);
       if (!current()) return;
       if (!organized && !this.idle()) throw new Error("工作区有进行中的任务");
-      const review = await personal.call(settings, "library-review", reviewChapter, { ...materials, draft }, signal, { model,
+      const review = await personal.call(settings, "library-review", reviewChapter, { ...materials, draft }, signal, { live,
         check: answer => { if (typeof answer.supported !== "boolean") throw new Error("缺少 supported"); } });
       if (review.supported !== true) throw new Error("章节核对未通过");
       save(store.encrypt(JSON.stringify(draft)), 0, 0);
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || error instanceof RequestDropped) return;
       const spent = error instanceof Error && error.message === MEMORY_BUDGET_EXHAUSTED;
       const midnight = new Date(at); midnight.setHours(24, 0, 0, 0);
       save(null, priorFailures + (spent ? 0 : 1), spent ? midnight.getTime() : at + (retry[priorFailures] ?? 0));

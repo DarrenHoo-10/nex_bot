@@ -8,6 +8,7 @@ import {
   type MatterHub, type MatterPage, type MatterTurn, type SavedMatter,
 } from './matters.ts';
 import type { MemoryModule } from './memory.ts';
+import { RequestDropped } from './memory-organizer.ts';
 import { hash, type CoreStore, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { slugify } from './wiki-kb.ts';
@@ -278,7 +279,7 @@ export class MatterBuilder {
     const { store } = this.memory;
     if (!enabled()) return 0;
     store.run('DELETE FROM matter_lookups WHERE at<?', at - 90 * DAY_MS);
-    const organized = this.memory.personal.organizing();
+    const organized = this.memory.personal.organizing('matters');
     const bot = matterBot(store), deadline = Date.now() + (organized ? ORGANIZED_RUN_MS : RUN_MS);
     // The project that has waited longest goes first, so a busy one cannot keep the others from being read.
     const served = new Map(store.all('SELECT project_key,last_success FROM matter_state').map(row => [row.project_key, Number(row.last_success ?? 0)]));
@@ -302,17 +303,20 @@ export class MatterBuilder {
     return count;
   }
 
-  /** The external bot answers first when one is chosen; a batch that failed before goes to the model. */
-  private async answer(args: Parameters<Complete>[1] & { botId: string }, failed: boolean, live: () => boolean, check: (answer: unknown[]) => void) {
+  /** The external bot answers first when one is chosen, and the memory model otherwise. */
+  private async answer(args: Parameters<Complete>[1] & { botId: string }, live: () => boolean, check: (answer: unknown[]) => void) {
     const { store, personal } = this.memory, { botId, purpose, instruction, content, signal } = args;
-    const answer = failed ? undefined : await personal.organize({ botId, purpose, instruction, content, signal, check: result => {
+    const answer = !personal.organizing('matters') ? undefined : await personal.organize({ botId, purpose, instruction, content, signal, live, check: result => {
       if (!Array.isArray(result.pages)) throw new Error('缺少 pages 数组');
       check(result.pages);
     } });
-    return answer ?? personal.modelTurn(async () => {
-      if (!live()) throw new Error('整理已取消');
-      return await this.complete(store, args);
-    });
+    return answer ?? personal.modelTurn(async turn => {
+      if (!live()) throw new RequestDropped();
+      let models: ReturnType<typeof personal.memoryModels>;
+      // Without a memory model the batch waits; a chat model was not chosen to read it.
+      try { models = personal.memoryModels(); } catch { throw new RequestDropped('记忆模型不可用'); }
+      return await this.complete(store, { ...args, ...models, signal: turn });
+    }, signal);
   }
 
   private async process(key: string, sessions: string[], botId: string, at: number, deadline: number, enabled: () => boolean, signal?: AbortSignal) {
@@ -351,13 +355,12 @@ export class MatterBuilder {
           key, last.ended_at, last.turn_id, more ? 3 : 0, more ? state.retry_until : 0, more ? state.retry_turn : '',
           success ? at : state.last_success ?? null, error ?? (state.last_success === at ? state.last_error : null));
       };
-      let models: Partial<ReturnType<MemoryModule['personal']['memoryModels']>> = {}, window = WINDOW;
+      let window = WINDOW;
       try {
         const chosen = this.memory.personal.memoryModels();
         const size = (model: { model: string; connectionId: string }) => store.modelConfig(botId, model).contextWindow;
         window = Math.min(size(chosen), chosen.fallback ? size(chosen.fallback) : Infinity);
-        models = chosen;
-      } catch { if (!this.memory.personal.organizing()) break; }
+      } catch { if (!this.memory.personal.organizing('matters')) break; }
       const budget = Math.floor(window / 2) - tokens(MATTER_INSTRUCTION);
       if (budget <= 256) break;
       const turns: Material[] = [], failures = new Map<string, number>();
@@ -392,7 +395,9 @@ export class MatterBuilder {
           WHERE t.session_key=? AND t.turn_id=? AND ${visibleTurn}`, row.session_key, row.turn_id);
         return session && projectKeyOf(session.cwd) === key;
       });
-      if (!stillVisible()) break;
+      const versionOf = (page: SavedMatter) => store.get("SELECT version FROM memory_documents WHERE id=? AND status='active'", page.id)?.version;
+      const standing = () => live() && stillVisible() && pages.every(page => shown.has(page.slug) ? versionOf(page) === page.version : versionOf(page) !== undefined);
+      if (!standing()) break;
       const inspect = (change: unknown) => {
         const candidate = (change as { slug?: unknown })?.slug;
         const old = typeof candidate === 'string' ? bySlug.get(slugify(candidate)) : undefined;
@@ -403,7 +408,7 @@ export class MatterBuilder {
       let changes: unknown[];
       batches++;
       try {
-        const answer = await this.answer({ botId, purpose: MATTER_PURPOSE, ...models, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: Math.ceil(budget / 2), timeoutMs: ANSWER_TIMEOUT_MS }, Number(state.failures) > 0 && !!models.model, live, pages => {
+        const answer = await this.answer({ botId, purpose: MATTER_PURPOSE, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: Math.ceil(budget / 2), timeoutMs: ANSWER_TIMEOUT_MS }, standing, pages => {
           const errors = pages.flatMap((page, i) => {
             try { inspect(page).checked(); return []; }
             catch (error) { return [`pages[${i}] ${error instanceof Error ? error.message : '无效'}`]; }
@@ -411,7 +416,8 @@ export class MatterBuilder {
           if (errors.length) throw new Error(errors.join('；'));
         });
         changes = answeredPages(answer);
-      } catch {
+      } catch (error) {
+        if (error instanceof RequestDropped) break;
         store.transaction(() => {
           if (!live()) return;
           if (split) { save('单轮重试失败，已跳过该轮', false); return; }
@@ -428,7 +434,7 @@ export class MatterBuilder {
       // The answer may have taken minutes. If a page it changes was edited meanwhile, the batch is read again.
       if (changes.some(change => {
         const { old } = inspect(change);
-        return old && store.get("SELECT version FROM memory_documents WHERE id=? AND status='active'", old.id)?.version !== old.version;
+        return old && versionOf(old) !== old.version;
       })) continue;
       let downgraded = 0, shortAgreements = 0, discarded = 0;
       store.transaction(() => {

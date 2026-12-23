@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { CoreStore, hash, id, now, text, type Row } from './store.ts';
 import { assistantCompletion, BudgetSpent, effectiveDailyBudget, jsonObject, MEMORY_BUDGET_EXHAUSTED, MEMORY_DAILY_BUDGET_UNLIMITED, MEMORY_SUMMARY_EXCLUDED_SQL, tokens, TruncatedOutput, type FallbackModel } from './assistant-model.ts';
 import { policyTools } from './policy.ts';
@@ -15,7 +16,7 @@ import { assertDeletable, automaticMemory, deletedNotice } from './memory-delete
 import { CLASS_RULES, classifyItem, sourceClassOf } from './memory-classes.ts';
 import { MemoryCleanup } from './memory-cleanup.ts';
 import type { MemoryHealth } from './memory-health.ts';
-import { TaskUndelivered, type MemoryOrganizer, type OrganizerRequest } from './memory-organizer.ts';
+import { RequestDropped, TaskUndelivered, type MemoryOrganizer, type OrganizerRequest } from './memory-organizer.ts';
 
 /** Text that must never reach the memory model, whatever its origin (message, episode archive). */
 const secret = { test: looksSecret };
@@ -57,12 +58,8 @@ export const EMBED_BUDGET_EXHAUSTED = '今日向量化预算已用完';
 const backoff = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 /** Kinds that were recalled before topics replaced them; they are only migrated (folded into topics), never recalled. */
 const SUPERSEDED = ['observation', 'understanding'];
-interface CallOptions {
-  /** Throws what is wrong with an answer, so an external bot can correct it at once. */
-  check?: OrganizerRequest['check'];
-  /** Keeps the request with the model. */
-  model?: boolean;
-}
+/** `check` lets an external bot correct an answer at once; `live` tells whether the material still stands. */
+type CallOptions = Pick<OrganizerRequest, 'check' | 'live'>;
 export class AssistantMemory {
   timer?: NodeJS.Timeout;
   pending?: Promise<void>;
@@ -75,6 +72,8 @@ export class AssistantMemory {
   /** User topics are shared, so assistants merge one after another. */
   private readonly merging = queue();
   private readonly turns = queue();
+  /** The request a lane is making to the model, and the assistant whose tasks it makes way for. */
+  private turn?: { botId?: string; controller: AbortController };
   readonly requests=new Map<AbortController,{botId:string;job:Promise<unknown>}>();
   closing = false;
   authorize?: () => Promise<boolean>;
@@ -262,6 +261,10 @@ export class AssistantMemory {
       try { return hash(String(this.sourceAny(ref.id).content)) === ref.hash; } catch { return false; }
     });
   }
+  /** Whether originals about to be read for new memories are still as they were and in the chat. */
+  private standing(refs: Source[]) {
+    return this.validAny(refs) && !this.store.get('SELECT id FROM agent_messages WHERE deleted_at IS NOT NULL AND id IN (SELECT value FROM json_each(?)) LIMIT 1', JSON.stringify(refs.map(ref => ref.id)));
+  }
   /** Whether a memory row may be shown to the assistant: it rests on its sources (a user topic or another assistant's fact on theirs, whoever's they are). */
   rowValid(botId: string, row: Row): boolean {
     const shared = String(row.bot_id) !== botId || (row.kind === 'topic' && this.access.isUser(String(row.id)));
@@ -307,7 +310,10 @@ export class AssistantMemory {
   private stopPasses(botId?: string) { for (const [controller, bot] of this.active) if (!botId || bot === botId) controller.abort(); }
   pause(botId?: string) { this.stopPasses(botId);for(const [controller,request] of this.requests)if(!botId||request.botId===botId)controller.abort(); }
   /** A task of the assistant begins and wants the model. Work an external bot does is not in its way and goes on. */
-  makeWay(botId: string) { if (!this.lanes.has(botId)) this.pause(botId); }
+  makeWay(botId: string) {
+    if (!this.lanes.has(botId)) this.pause(botId);
+    else if (this.turn?.botId === botId) this.turn.controller.abort();
+  }
   async reflect(botId:string,query:string,taskId?:string) {
     const settings=this.settings(botId);
     if(!this.enabled(botId))return {status:'disabled',answers:[]};
@@ -342,24 +348,39 @@ export class AssistantMemory {
     if (this.closing || !this.globalSettings().enabled || this.store.get("SELECT id FROM tasks WHERE status='running' AND ended_at IS NULL")) return;
     try { await this.external?.(this.externalStop.signal); } catch { /* it keeps its own backoff */ }
     if (this.closing) return;
-    const organized = this.organizing();
+    const organized = !!this.organizer?.ready();
+    // The bot was lost: what it still has is given back first.
+    if (!organized && this.lanes.size) return;
+    let moved = false;
     for (const candidate of this.store.all("SELECT s.* FROM assistant_memory_settings s JOIN bots b ON b.id=s.bot_id WHERE s.enabled=1 AND b.status='active' AND s.next_attempt<=? ORDER BY COALESCE(s.last_success,0)", now())) {
       const settings = this.settings(String(candidate.bot_id));
       const botId = String(settings.bot_id);
       if (!this.enabled(botId) || this.lanes.has(botId)) continue;
-      // An external bot gets the work of all assistants together.
-      if (organized) { this.lane(botId, () => this.pass(settings)); continue; }
+      // An external bot gets the work of all assistants together, once their one-time moves are done.
+      if (organized) {
+        if (!this.moving(botId)) this.lane(botId, () => this.pass(settings));
+        else if (!moved) { moved = true; await this.pass(settings, true); }
+        continue;
+      }
       await this.pass(settings);
       break; // One bank per tick; round-robin by last_success.
     }
   }
-  private async pass(settings: Row) {
+  /**
+   * Whether a one-time move from an earlier memory version (to topics, and the cleanup after it) is due. The model does these
+   * and the pump waits for them: they rewrite rows others rely on. While one fails, the rest goes on.
+   */
+  private moving(botId: string): boolean {
+    const step = !this.topics.migrated(botId) ? 'migrate' : this.cleanup.pending(botId) ? 'cleanup' : undefined;
+    return !!step && Number(this.store.get('SELECT next_at FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, step)?.next_at ?? 0) <= now();
+  }
+  private async pass(settings: Row, onlyMove = false) {
     const botId = String(settings.bot_id), controller = new AbortController(), { signal } = controller;
     this.active.set(controller, botId);
     try {
-      await this.process(settings, signal);
+      await this.process(settings, signal, onlyMove);
       // A failed reading edition must not roll back the extraction checkpoint or trigger extraction backoff.
-      if (!signal.aborted && !this.closing) await this.composeLibrary?.(settings, signal).catch(() => {});
+      if (!onlyMove && !signal.aborted && !this.closing) await this.composeLibrary?.(settings, signal).catch(() => {});
     }
     catch (error) { this.store.run('UPDATE assistant_memory_settings SET last_error=?,next_attempt=? WHERE bot_id=? AND version=?', signal.aborted ? null : error instanceof Error ? error.message : '记忆整理失败', now()+60000, botId, settings.version); }
     finally { this.active.delete(controller); }
@@ -367,14 +388,33 @@ export class AssistantMemory {
   /** Starts work the pump does not wait for, unless the same work is still going on. */
   lane(name: string, run: () => Promise<unknown>) {
     if (this.closing || this.lanes.has(name)) return;
-    this.lanes.set(name, run().then(() => {}, () => {}).finally(() => {
+    const before = this.store.totalChanges;
+    // It begins on the next turn, so that it finds itself in its lane.
+    this.lanes.set(name, Promise.resolve().then(run).then(() => {}, () => {}).finally(() => {
       this.lanes.delete(name);
-      if (!this.closing) this.changed();
+      if (!this.closing && this.store.totalChanges !== before) this.changed();
     }));
   }
   busy(name: string) { return this.lanes.has(name); }
-  /** A request to the model. The lanes run side by side, but what they leave to the model reaches it one by one, not all at once. */
-  modelTurn<T>(run: () => Promise<T>): Promise<T> { return this.lanes.size ? this.turns(run) : run(); }
+  /**
+   * A request to the model. The lanes run side by side, but what they leave to the model reaches it one by one, and only while
+   * no task is running: a task of `botId` ends the request, which is made again afterwards.
+   */
+  async modelTurn<T>(run: (signal?: AbortSignal) => Promise<T>, signal?: AbortSignal, botId?: string): Promise<T> {
+    if (!this.lanes.size) return run(signal);
+    return this.turns(async () => {
+      for (;;) {
+        while (this.store.get("SELECT id FROM tasks WHERE status='running' AND ended_at IS NULL")) await delay(5_000, undefined, { signal, ref: false });
+        const controller = new AbortController();
+        this.turn = { botId, controller };
+        try { return await run(signal ? AbortSignal.any([signal, controller.signal]) : controller.signal); }
+        catch (error) { if (!controller.signal.aborted || signal?.aborted) throw error; }
+        finally { this.turn = undefined; }
+        // The task is about to be marked as running.
+        await delay(5_000, undefined, { signal, ref: false });
+      }
+    });
+  }
   /** One affected knowledge entry per tick. Commit its decision and the cursor together so a restart can resume. */
   private async reviewDeletion() {
     const job = this.store.get("SELECT * FROM message_deletion_jobs WHERE completed_at IS NULL AND next_attempt<=? ORDER BY next_attempt,created_at LIMIT 1", now());
@@ -455,9 +495,8 @@ export class AssistantMemory {
     const current = this.settings(String(settings.bot_id));
     if (signal.aborted || this.closing || !this.enabled(String(settings.bot_id)) || current.version !== settings.version || (refs.length && !this.validAny(refs))) throw new Error('记忆设置或来源已变化');
   }
-  private hasModel(settings: Row) { try { this.memoryModels(settings); return true; } catch { return false; } }
-  /** Whether an external bot takes the background work now. */
-  organizing() { return !!this.organizer?.ready(); }
+  /** Whether an external bot takes the work of this lane now. Only lanes can wait for it. */
+  organizing(lane: string) { return this.lanes.has(lane) && !!this.organizer?.ready(); }
   /** The external bot's answer to a background request; undefined when the model has to do it. */
   async organize(request: OrganizerRequest & { botId: string; purpose: string }): Promise<string | undefined> {
     const helper = this.organizer?.ready();
@@ -475,13 +514,16 @@ export class AssistantMemory {
   }
   private async answer(settings: Row, purpose: string, instruction: string, content: string, signal: AbortSignal, options: CallOptions): Promise<string> {
     const botId = String(settings.bot_id), background = BACKGROUND.has(purpose);
-    const complete = () => assistantCompletion(this.store, { botId, purpose, ...this.memoryModels(settings), dailyBudget: Number(settings.daily_budget), instruction, content, signal,
+    const complete = (signal?: AbortSignal) => assistantCompletion(this.store, { botId, purpose, ...this.memoryModels(settings), dailyBudget: Number(settings.daily_budget), instruction, content, signal,
       ...(background ? { maxOutput: BACKGROUND_MAX_OUTPUT, timeoutMs: BACKGROUND_TIMEOUT_MS } : {}) });
-    if (!background) return complete();
-    // What failed last time goes to the model, if there is one.
-    const failed = (options.model || this.store.get("SELECT 1 FROM assistant_memory_steps WHERE bot_id=? AND step IN (?,?) AND failures>0", botId, purpose, purpose === 'migrate' ? 'cleanup' : purpose)) && this.hasModel(settings);
-    const answer = failed ? undefined : await this.organize({ botId, purpose, instruction, content, signal, check: options.check });
-    return answer ?? this.modelTurn(async () => { this.check(settings, signal); return await complete(); });
+    // The review of a deletion is not background work: what the user has just deleted does not go to an external bot.
+    if (!background) return complete(signal);
+    const answer = this.organizing(botId) ? await this.organize({ botId, purpose, instruction, content, signal, ...options }) : undefined;
+    return answer ?? this.modelTurn(async turn => {
+      this.check(settings, signal);
+      if (options.live && !options.live()) throw new RequestDropped();
+      return await complete(turn);
+    }, signal, botId);
   }
   async call(settings: Row, purpose: string, instruction: string, content: unknown, signal: AbortSignal, options: CallOptions = {}) {
     this.check(settings, signal);
@@ -494,8 +536,9 @@ export class AssistantMemory {
   }
   /** Tokens of input one background model call may carry: a quarter of the model's window, at most 12,000. */
   window(settings: Row): number {
-    if (this.organizing() && !this.hasModel(settings)) return WINDOW;
-    const primary = this.memoryModels(settings);
+    let primary: ReturnType<AssistantMemory['memoryModels']>;
+    try { primary = this.memoryModels(settings); }
+    catch (error) { if (this.organizing(String(settings.bot_id))) return WINDOW; throw error; }
     const size = (choice: Required<FallbackModel>) => this.store.modelConfig(undefined, choice).contextWindow;
     return Math.min(WINDOW, Math.floor(Math.min(size(primary), primary.fallback ? size(primary.fallback) : Infinity) / 4));
   }
@@ -560,6 +603,7 @@ export class AssistantMemory {
     try { await run(() => { progressed = true; }, () => { progressed = false; }); this.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, name); }
     catch (error) {
       if (signal.aborted || this.closing || this.settings(botId).version !== settings.version) throw error;
+      if (error instanceof RequestDropped) return;
       const message = (error instanceof Error ? error.message : '记忆整理失败').slice(0, 300);
       // Running out of the day's budget is not a fault of the step: wait, but do not escalate.
       // If this pass already committed partial progress, reset consecutive failures to 1 so the next retry uses the shortest (10 min) interval.
@@ -581,18 +625,24 @@ export class AssistantMemory {
     const error = rows.find(row => row.error)?.error ?? null;
     this.store.run('UPDATE assistant_memory_settings SET last_success=COALESCE(?,last_success),last_error=?,next_attempt=? WHERE bot_id=? AND version=?', error === null ? at : null, error, next, botId, settings.version);
   }
-  async process(settings: Row, signal: AbortSignal) {
+  async process(settings: Row, signal: AbortSignal, onlyMove = false) {
     const botId = String(settings.bot_id);
-    // The one-time migration takes the memories that exist now, so it begins before anything new is extracted under the stricter rules.
-    await this.step(settings, 'migrate', signal, () => this.topics.migrate(settings, signal));
-    // The cleanup of rows from before memory v2 waits for the move to topics and runs only while there is some left.
-    if (this.topics.migrated(botId) && this.cleanup.pending(botId)) await this.step(settings, 'cleanup', signal, () => this.cleanup.run(settings, signal));
+    if (!this.lanes.has(botId)) {
+      // The one-time migration takes the memories that exist now, so it begins before anything new is extracted under the stricter rules.
+      await this.step(settings, 'migrate', signal, () => this.topics.migrate(settings, signal));
+      // The cleanup of rows from before memory v2 waits for the move to topics and runs only while there is some left.
+      if (this.topics.migrated(botId) && this.cleanup.pending(botId)) await this.step(settings, 'cleanup', signal, () => this.cleanup.run(settings, signal));
+    }
+    if (onlyMove) return;
     await this.step(settings, 'retain', signal, (markProgress, resetProgress) => this.retainPending(settings, signal, markProgress, resetProgress));
     // New facts get their vectors first: the closest topic is found by them.
     await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
     // The regular merge waits for the assistant's one-time migration.
     if (this.topics.migrated(botId)) {
-      await this.step(settings, 'consolidate', signal, () => this.merging(() => this.topics.merge(settings, signal)).then(() => {}));
+      await this.step(settings, 'consolidate', signal, () => this.merging(async () => {
+        this.check(settings, signal);
+        await this.topics.merge(settings, signal);
+      }));
       if (!TOPIC_TREE_FROZEN) await this.step(settings, 'organize', signal, () => this.tree.organize(settings, signal).then(() => {}));
       try { this.topics.indexTopics(botId); } catch { /* the core memory index follows the topics on a later pass */ }
       try { this.tree.fitResidents(botId); } catch { /* a resident topic is fitted on a later pass */ }
@@ -629,7 +679,7 @@ export class AssistantMemory {
     const imported = this.store.get('SELECT * FROM assistant_memory_imports WHERE bot_id=? ORDER BY rowid LIMIT 1', botId);
     const cursor = imported ? Number(imported.from_seq)-1 : Number(settings.cursor_seq), offset = imported ? Number(imported.offset) : Number(settings.cursor_offset);
     let messages = this.store.all("SELECT * FROM visible_agent_messages WHERE bot_id=? AND seq>=? AND seq<=? AND role IN ('user','assistant','peer') AND (source_key NOT LIKE 'stock-history:%' OR ?) ORDER BY seq LIMIT 20", botId, cursor+(offset ? 0 : 1), imported?.to_seq ?? Number.MAX_SAFE_INTEGER, imported?1:0);
-    if (!imported && messages.length && messages.length < GATHER_MESSAGES && now() - Number(messages[0].created_at) < GATHER_WAIT_MS && this.organizing()) messages = [];
+    if (!imported && messages.length && messages.length < GATHER_MESSAGES && now() - Number(messages[0].created_at) < GATHER_WAIT_MS && this.organizing(botId)) messages = [];
     const batch: Array<{ id: string; role: string; text: string; at: number }> = []; const refs: Source[] = [];
     const cursors: Array<{ seq: number; offset: number }> = [];
     let remaining = this.window(settings);
@@ -774,7 +824,7 @@ export class AssistantMemory {
         extraCalls += 1;
         const singleBatch = [{ ...entry, text: segment }];
         try {
-          const result = await this.call(settings, 'retain', instruction, singleBatch, signal, { check: (answer) => { this.parseRetainItems(answer, singleBatch, [ref]); } });
+          const result = await this.call(settings, 'retain', instruction, singleBatch, signal, { live: () => this.standing([ref]), check: (answer) => { this.parseRetainItems(answer, singleBatch, [ref]); } });
           collected.push(...this.parseRetainItems(result, singleBatch, [ref]));
         } catch (error) {
           if (!(error instanceof TruncatedOutput)) throw error;
@@ -803,7 +853,7 @@ export class AssistantMemory {
           instruction,
           chunkBatch,
           signal,
-          { check: (answer) => { this.parseRetainItems(answer, chunkBatch, chunkRefs); } },
+          { live: () => this.standing(chunkRefs), check: (answer) => { this.parseRetainItems(answer, chunkBatch, chunkRefs); } },
         );
       } catch (error) {
         if (!(error instanceof TruncatedOutput)) throw error;
@@ -835,7 +885,7 @@ export class AssistantMemory {
   async retainEpisodes(settings: Row, signal: AbortSignal, onProgress?: () => void) {
     const botId = String(settings.bot_id), cursor = Number(this.settings(botId).episode_cursor ?? 0);
     const rows = this.store.all('SELECT * FROM conversation_episodes WHERE bot_id=? AND created_at>? ORDER BY created_at LIMIT 10', botId, cursor);
-    if (!rows.length || (rows.length < 10 && now() - Number(rows[0].created_at) < GATHER_WAIT_MS && this.organizing())) return;
+    if (!rows.length || (rows.length < 10 && now() - Number(rows[0].created_at) < GATHER_WAIT_MS && this.organizing(botId))) return;
     const batch: Array<{ id: string; role: string; text: string; at: number }> = [], refs: Source[] = [];
     const episodeCursors: number[] = [];
     let remaining = this.window(settings), last = cursor;
