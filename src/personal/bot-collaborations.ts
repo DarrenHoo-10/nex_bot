@@ -36,8 +36,9 @@ function merge(current: BotCollaboration[], next: BotCollaboration[]): BotCollab
   return [...next, ...current.filter((item) => !collaborationOpen(item) && !ids.has(item.id))];
 }
 
-/** `revision` changes when a chat does, which is when a dispatch starts or ends. */
-export function useBotCollaborations(enabled: boolean, botId: string, revision: unknown) {
+/** Every Bot's open work plus the finished work of the chat on screen, a Bot's or a group's. `revision` changes when a chat does, which is when a dispatch starts or ends. */
+export function useBotCollaborations(enabled: boolean, scope: { botId?: string; groupId?: string }, revision: unknown) {
+  const query = scope.groupId ? `?groupId=${encodeURIComponent(scope.groupId)}` : scope.botId ? `?botId=${encodeURIComponent(scope.botId)}` : "";
   const [list, setList] = useState(EMPTY);
   const signature = useRef("[]");
   const [nonce, setNonce] = useState(0);
@@ -50,7 +51,7 @@ export function useBotCollaborations(enabled: boolean, botId: string, revision: 
     const load = async () => {
       window.clearTimeout(timer);
       try {
-        const next = await api<BotCollaborationList>(`bots/collaborations${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, undefined, controller.signal);
+        const next = await api<BotCollaborationList>(`bots/collaborations${query}`, undefined, controller.signal);
         if (controller.signal.aborted || !Array.isArray(next.collaborations)) return;
         const text = JSON.stringify(next.collaborations);
         if (text !== signature.current) {
@@ -64,7 +65,7 @@ export function useBotCollaborations(enabled: boolean, botId: string, revision: 
     document.addEventListener("visibilitychange", visible, { signal: controller.signal });
     void load();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [enabled, botId, revision, active, nonce]);
+  }, [enabled, query, revision, active, nonce]);
   const byId = useMemo(() => new Map(list.map((item) => [item.id, item])), [list]);
   return { list, byId, reload };
 }
@@ -160,8 +161,18 @@ export const reviewRounds = (item: BotCollaboration) =>
 /** Open ones, whoever waits for the user first, then the newest. */
 export function openCollaborations(list: readonly BotCollaboration[], botId?: string): BotCollaboration[] {
   const waits = (item: BotCollaboration) => Number(collaborationState(item).tone === "wait");
-  return list.filter((item) => collaborationOpen(item) && (!botId || item.botId === botId))
+  return list.filter((item) => collaborationOpen(item) && (!botId || (item.botId === botId && !item.group)))
     .sort((a, b) => waits(b) - waits(a) || b.createdAt - a.createdAt);
+}
+
+/** One line per Bot or group for the contact list, so whoever waits for the user is found without opening each chat. */
+export function contactLines(list: readonly BotCollaboration[]) {
+  const lines = new Map<string, { text: string; wait: boolean }>();
+  for (const item of openCollaborations(list)) {
+    const owner = item.group ? `group:${item.group.id}` : item.botId;
+    if (!lines.has(owner)) lines.set(owner, { text: currentStep(item), wait: collaborationState(item).tone === "wait" });
+  }
+  return lines;
 }
 
 export function elapsed(ms: number): string {

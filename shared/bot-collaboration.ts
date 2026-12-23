@@ -42,6 +42,8 @@ export interface BotCollaboration {
   changes: { files: number; additions: number; deletions: number } | null;
   createdAt: number;
   endedAt: number | null;
+  /** Started from a group: the lead's message there is where the card belongs, and the private chat shows none. */
+  group?: { id: string; messageId: string };
 }
 
 /** GET /api/bots/collaborations?botId= : every Bot's open ones, then the most recently ended of that Bot. */

@@ -214,3 +214,9 @@
   color: inherit;
 }
 .group-editor [role="alert"] { color: var(--destructive); }
+
+/* The owner decides once whether Agents may work where outside Bots can read. */
+.rk-workspace .group-consent { margin: 0 0 8px; }
+.rk-workspace .group-consent > p { font-size: 13px; color: var(--muted-foreground); }
+.group-workspace .message-body:has(> .collab-card) { width: 100%; max-width: 600px; }
+.rk-workspace.group-workspace .collab-card { width: 100%; margin: 0; }

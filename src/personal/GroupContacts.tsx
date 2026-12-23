@@ -184,6 +184,12 @@ function GroupSearch({
   );
 }
 
+function GroupLine({ group, work }: { group: PersonalGroup; work?: { text: string; wait: boolean } }) {
+  if (group.archived) return <span>已归档</span>;
+  if (work) return <span className={work.wait ? "is-waiting" : "is-working"}>{work.wait ? `等你决定：${work.text}` : work.text}</span>;
+  return <span>{group.preview.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ")}</span>;
+}
+
 export function GroupContacts({
   appearances,
   visible,
@@ -192,9 +198,12 @@ export function GroupContacts({
   query,
   collapsed,
   open,
+  work,
 }: {
   appearances: ContactAppearances;
   visible: boolean;
+  /** What the Agents working for a group are doing, by `group:<id>`. */
+  work?: ReadonlyMap<string, { text: string; wait: boolean }>;
   initial: string;
   selected?: string;
   query: string;
@@ -221,7 +230,7 @@ export function GroupContacts({
                 <span className="contact-item-copy">
                   <strong>{g.name}</strong>
                   <span className="contact-item-preview">
-                    <span>{g.archived ? "已归档" : g.preview.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ")}</span>
+                    <GroupLine group={g} work={work?.get(`group:${g.id}`)} />
                     {g.unread > 0 && <b className="contact-unread">{g.unread}</b>}
                   </span>
                 </span>

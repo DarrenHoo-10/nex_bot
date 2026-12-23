@@ -29,7 +29,7 @@ interface Props {
   onExternalDevice?(botId: string, anchor: HTMLElement): void;
   onSearchResult(match: ConversationMatch): void;
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateMenu?(): void;
-  /** What each Bot's Agents are doing, and whether they wait for the user. */
+  /** What the Agents of each Bot, or of `group:<id>`, are doing, and whether they wait for the user. */
   work?: ReadonlyMap<string, { text: string; wait: boolean }>;
   onCreate(): void; onClose(): void; onToggle(): void;
   /** NexAgent mode: the session list and "new session" take the place of the contacts */
@@ -220,7 +220,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
         </div>
       ) : null}
       <div className="contact-groups">
-        {props.onGroup && <GroupContacts key={state.sync.coreId} visible={props.visible} appearances={appearances} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={railCollapsed} open={props.onGroup}/>}
+        {props.onGroup && <GroupContacts key={state.sync.coreId} work={props.work} visible={props.visible} appearances={appearances} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={railCollapsed} open={props.onGroup}/>}
         {!railCollapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{railCollapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
           // Working: the main chat has an unfinished non-group task, or a non-group background job is running or queued.
           const chat = chats.get(bot.id);
