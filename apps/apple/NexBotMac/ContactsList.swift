@@ -955,7 +955,7 @@ struct ContactRow: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    let work = workspace.collaborationLine(bot.id)
+                    let work = workspace.collaborationLine(.bot(bot.id))
                     if let work, work.waiting || phrase.isEmpty {
                         Text(work.text).font(Theme.font(12.5)).foregroundStyle(work.waiting ? Theme.approval : Theme.muted).lineLimit(1)
                     } else if !phrase.isEmpty {

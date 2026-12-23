@@ -24,6 +24,8 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         public var label: String { engine == .agy ? "AGY" : engine.label }
     }
     public struct Changes: Decodable, Equatable, Sendable { public let files, additions, deletions: Int }
+    /// Started from a group: the lead's message there is where the card belongs, and the private chat shows none.
+    public struct Group: Decodable, Equatable, Sendable { public let id, messageId: String }
     public enum Tone: Sendable { case running, waiting, done, failed, idle }
 
     public let id, botId, title, status: String
@@ -33,8 +35,9 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     public let changes: Changes?
     public let createdAt: Double
     public let endedAt: Double?
+    public let group: Group?
 
-    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, changes, createdAt, endedAt }
+    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, changes, createdAt, endedAt, group }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -47,9 +50,11 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         changes = try c.decodeIfPresent(Changes.self, forKey: .changes)
         createdAt = try c.decode(Double.self, forKey: .createdAt)
         endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
+        group = try? c.decodeIfPresent(Group.self, forKey: .group)
     }
 
     public var open: Bool { endedAt == nil }
+    public var scope: BotCollaborationFeed.Scope { group.map { .group($0.id) } ?? .bot(botId) }
     /// One Agent on its own: roles would say nothing.
     public var alone: Bool { members.count == 1 }
     public var state: (label: String, tone: Tone) {
@@ -162,7 +167,9 @@ public extension CliRequest {
     }
     /// The message a chat should scroll to. That chat clears it.
     public var jump: Jump?
-    @ObservationIgnored private var loading: (botID: String, task: Task<Void, Never>)?
+    /// Whose finished work comes along with everyone's open work.
+    public enum Scope: Equatable, Sendable { case bot(String), group(String) }
+    @ObservationIgnored private var loading: (scope: Scope, task: Task<Void, Never>)?
     @ObservationIgnored private var loadedAt = Date.distantPast
     public init() {}
 
@@ -172,21 +179,30 @@ public extension CliRequest {
     }
 
     /// Open ones, whoever waits for the user first, then the newest.
-    public func open(_ botID: String) -> [BotCollaboration] {
-        byID.values.filter { $0.open && $0.botId == botID }.sorted {
+    public func open(_ scope: Scope) -> [BotCollaboration] {
+        byID.values.filter { item in
+            guard item.open else { return false }
+            switch scope {
+            case .bot(let id): return item.botId == id && item.group == nil
+            case .group(let id): return item.group?.id == id
+            }
+        }.sorted {
             let (a, b) = ($0.state.tone == .waiting, $1.state.tone == .waiting)
             return a == b ? $0.createdAt > $1.createdAt : a
         }
     }
 
-    public func load(_ botID: String, client: CoreClient) async {
+    public func load(_ scope: Scope, client: CoreClient) async {
         if let loading {
             await loading.task.value
-            if loading.botID == botID { return }
+            if loading.scope == scope { return }
         }
         let task = Task {
             // An older Core has no such route: the chat keeps its plain markers.
-            let query = botID.isEmpty ? [] : [("botId", botID)]
+            let query = switch scope {
+            case .bot(let id): id.isEmpty ? [] : [("botId", id)]
+            case .group(let id): [("groupId", id)]
+            }
             guard let page: Page = try? await client.get("/api/bots/collaborations", query: query) else { return }
             var next = byID
             let ids = Set(page.collaborations.map(\.id))
@@ -194,18 +210,18 @@ public extension CliRequest {
             for item in page.collaborations { next[item.id] = item }
             if next != byID { byID = next }
         }
-        loading = (botID, task)
+        loading = (scope, task)
         loadedAt = Date()
         await task.value
         if loading?.task == task { loading = nil }
     }
 
     /// Restarted by every workspace change, so changes arriving together share one request.
-    public func follow(_ botID: String, client: CoreClient) async {
+    public func follow(_ scope: Scope, client: CoreClient) async {
         let early = 1 - Date().timeIntervalSince(loadedAt)
         if early > 0 { try? await Task.sleep(for: .seconds(early)) }
         while !Task.isCancelled {
-            await load(botID, client: client)
+            await load(scope, client: client)
             guard byID.values.contains(where: \.open) else { return }
             try? await Task.sleep(for: .seconds(3))
         }
@@ -213,6 +229,6 @@ public extension CliRequest {
 
     public func stop(_ item: BotCollaboration, client: CoreClient) async throws {
         try await client.post("/api/bots/collaborations/stop", body: ["id": item.id])
-        await load(item.botId, client: client)
+        await load(item.scope, client: client)
     }
 }

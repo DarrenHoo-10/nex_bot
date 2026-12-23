@@ -24,7 +24,7 @@ struct BotDispatchRow: View {
     }
 }
 
-private struct ReportsVisibility: ViewModifier {
+struct ReportsVisibility: ViewModifier {
     let change: (Bool) -> Void
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
@@ -47,28 +47,30 @@ struct CollaborationFollower: View {
         Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
             .task(id: key) {
                 guard key.active, key.sync != nil else { return }
-                await workspace.collaborations.follow(key.botID, client: workspace.client)
+                await workspace.collaborations.follow(.bot(key.botID), client: workspace.client)
             }
     }
 }
 
-/// What this Bot still has running, above the composer while its card is out of sight.
+/// What this Bot or group still has running, above the composer while its card is out of sight.
 struct CollaborationDock: View {
     let workspace: WorkspaceStore
-    let conversation: ConversationStore
-    let open: (String) -> Void
+    let scope: BotCollaborationFeed.Scope
+    /// The chat has its messages, so a card that belongs on screen is there.
+    let loaded: Bool
+    let show: (BotCollaboration) -> Void
     /// The first visibility report comes after layout; until then a card on screen would flash its bar.
     @State private var ready = false
 
     var body: some View {
         let feed = workspace.collaborations
-        let items = feed.open(conversation.botID).filter { !feed.visible.contains($0.id) }
+        let items = feed.open(scope).filter { !feed.visible.contains($0.id) }
         VStack(spacing: 0) {
             if ready, let first = items.first { bar(first, more: items.count - 1) }
         }
-        .task(id: "\(conversation.botID)|\(conversation.isLoaded)") {
+        .task(id: "\(scope)|\(loaded)") {
             ready = false
-            guard conversation.isLoaded else { return }
+            guard loaded else { return }
             try? await Task.sleep(for: .milliseconds(450))
             if !Task.isCancelled { ready = true }
         }
@@ -98,10 +100,16 @@ struct CollaborationDock: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    private func show(_ item: BotCollaboration) {
-        if let message = conversation.messages.last(where: { $0.cliDispatchID == item.id && $0.cliDispatchEvent == "start" }) {
-            workspace.collaborations.jump = .init(botID: conversation.botID, messageID: message.id)
-        } else if let key = item.members.first?.sessionKey { open(key) }
+}
+
+extension CollaborationDock {
+    /// The dock of a private chat: to the card, or to the lead's session when the card is on an older page.
+    init(workspace: WorkspaceStore, conversation: ConversationStore, open: @escaping (String) -> Void) {
+        self.init(workspace: workspace, scope: .bot(conversation.botID), loaded: conversation.isLoaded) { item in
+            if let message = conversation.messages.last(where: { $0.cliDispatchID == item.id && $0.cliDispatchEvent == "start" }) {
+                workspace.collaborations.jump = .init(botID: conversation.botID, messageID: message.id)
+            } else if let key = item.members.first?.sessionKey { open(key) }
+        }
     }
 }
 
@@ -134,8 +142,8 @@ private struct CollaborationMarks: View {
 
 /// The contact list's second line while a Bot has work open.
 extension WorkspaceStore {
-    func collaborationLine(_ botID: String) -> (text: String, waiting: Bool)? {
-        guard let item = collaborations.open(botID).first else { return nil }
+    func collaborationLine(_ scope: BotCollaborationFeed.Scope) -> (text: String, waiting: Bool)? {
+        guard let item = collaborations.open(scope).first else { return nil }
         return item.state.tone == .waiting ? ("等你决定：" + item.currentStep, true) : (item.currentStep, false)
     }
 }
@@ -179,7 +187,7 @@ struct BotCollaborationCard: View {
             }
             ForEach(item.requests) { request in
                 BotCollaborationAsk(request: request, who: item.members.first { $0.sessionKey == request.key }?.label, workspace: workspace,
-                                    answered: { await workspace.collaborations.load(item.botId, client: workspace.client) }, open: open)
+                                    answered: { await workspace.collaborations.load(item.scope, client: workspace.client) }, open: open)
             }
             if item.status == "needs_user", item.requests.isEmpty, let question = item.question {
                 VStack(alignment: .leading, spacing: 10) {
@@ -281,7 +289,7 @@ struct CliReviewIssueList: View {
     }
 }
 
-private struct CollaborationChoice: View {
+struct CollaborationChoice: View {
     let title: String
     var primary = false
     var chosen = false
