@@ -20,6 +20,7 @@ interface FixtureBody {
   token: string; sessionId: string; coreId: string; id: string; taskId: string;
   deviceId: string; documentId: string; version: number; authenticated: boolean;
   bots: Array<{ id: string; name: string }>; connectors: unknown[];
+  sync?: { coreId: string; workspaceCoreId?: string };
   node: { connected: boolean }; onlineDevices: string[];
 }
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -60,11 +61,15 @@ it("preserves the original owner, provisions only after verification, and keeps 
   expect(f.app.workspaces.size).toBe(1);
   expect(a.data.coreId).toBe(f.owner.coreId);
   expect((await f.api("session", "", { token: a.data.token })).data).toMatchObject({ authenticated: true, coreId: f.owner.coreId });
-  expect((await f.api("state", a.data.token)).data.bots).toEqual([]);
+  const aState = (await f.api("state", a.data.token)).data;
+  expect(aState.bots).toEqual([]);
   const child = [...f.app.workspaces.values()][0];
   expect(child.store.key.equals(f.options.key)).toBe(false);
   expect(child.server.listening).toBe(false);
-  expect(child.store.get("SELECT core_id FROM workspaces")!.core_id).not.toBe(f.owner.coreId);
+  const childWorkspaceCoreId = String(child.store.get("SELECT core_id FROM workspaces")!.core_id);
+  expect(childWorkspaceCoreId).not.toBe(f.owner.coreId);
+  expect(aState.sync?.coreId).toBe(f.owner.coreId);
+  expect(aState.sync?.workspaceCoreId).toBe(childWorkspaceCoreId);
   expect(f.app.store.get("SELECT subject FROM external_identities")!.subject).toBe("synthetic-owner-uid");
   expect(child.store.get("SELECT subject FROM external_identities")!.subject).toBe("synthetic-other-uid");
   expect((await f.api("state", a.data.token)).data.node.connected).toBe(false);
@@ -217,8 +222,9 @@ it("routes cookies and SSE to the correct workspace and does not accept cross-or
   const stream = await fetch(f.app.origin + "/api/events", { headers: { Cookie: "nex=" + other.token }, signal: controller.signal });
   const reader = stream.body!.getReader();
   const first = new TextDecoder().decode((await reader.read()).value);
-  expect(first).toContain(String([...f.app.workspaces.values()][0].store.get("SELECT core_id FROM workspaces")!.core_id));
-  expect(first).not.toContain(f.owner.coreId);
+  const childWorkspaceCoreId = String([...f.app.workspaces.values()][0].store.get("SELECT core_id FROM workspaces")!.core_id);
+  expect(first).toContain(`"workspaceCoreId":"${childWorkspaceCoreId}"`);
+  expect(first).toContain(`"coreId":"${f.owner.coreId}"`);
   controller.abort(); await reader.cancel().catch(() => {});
 });
 

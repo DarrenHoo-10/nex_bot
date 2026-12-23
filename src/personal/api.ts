@@ -155,7 +155,7 @@ export interface State {
   connectorMonitors?: ConnectorMonitorView[];
   feishu?: FeishuState;
   wecom?: WecomState;
-  sync: { cursor: number; privacyEpoch: number; coreId: string; bootId: string; revision?: number; at?: number;
+  sync: { cursor: number; privacyEpoch: number; coreId: string; workspaceCoreId?: string; bootId: string; revision?: number; at?: number;
     callRetention?: { since: number; tasks: string[] };
     /** Messages withdrawn lately, under the privacy epoch that announced them. */
     removed?: Array<{ epoch: number; ids: string[] }> };

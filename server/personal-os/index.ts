@@ -137,7 +137,7 @@ export async function createPersonalApp(options: AppOptions) {
   store.isInternal = initialIsInternal;
   store.restrictPrivateNetwork = !initialIsInternal && baseRestrictPrivateNetwork;
   store.allowedPrivateModelHosts = allowedPrivateModelHosts;
-  const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
+  const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store, options.publicCoreId);
   const rawStock = options.stock ?? stockConnectionFromEnv();
   const stockConfig = rawStock && options.isAdmin === false ? { ...rawStock, managedAppId: undefined } : rawStock;
   const sharedFeishuAppId = options.sharedFeishuAppId ?? rawStock?.managedAppId ?? (process.env.NEX_CORE_STOCK_FEISHU_APP_ID?.trim() || undefined);
