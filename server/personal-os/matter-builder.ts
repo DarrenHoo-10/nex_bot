@@ -2,7 +2,7 @@ import { DAY_MS, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { replyText, requestText, ROUTINE_REQUESTS, userPromptParts } from '../../shared/cli-turn-text.ts';
 import { isTeamPointerLine } from '../../shared/cli-team.ts';
 import { TEAM_REPORT_HEADER, type PromptSpeaker } from './cli-agents/sender-label.ts';
-import { assistantCompletion, jsonObject } from './assistant-model.ts';
+import { assistantCompletion, BACKGROUND_TIMEOUT_MS, jsonObject } from './assistant-model.ts';
 import {
   createMatterBook, embedMatterPages, matterBook, matterBookDeleted, matterBot, projectKeyOf, relatedMatters, readMatterTurn, unsafeMatter, visibleTurn, writeMatter,
   type MatterHub, type MatterPage, type MatterTurn, type SavedMatter,
@@ -184,7 +184,6 @@ const BACKOFF = [600_000, 3_600_000, 21_600_000];
 const BATCHES_PER_RUN = 3; // per project
 const RUN_MS = 300_000; // for all projects together
 const ORGANIZED_RUN_MS = 1_800_000; // an external bot takes minutes for each batch
-const ANSWER_TIMEOUT_MS = 600_000;
 const WINDOW = 128_000; // when an external bot does the work and no model is set
 type Complete = (store: CoreStore, args: Parameters<typeof assistantCompletion>[1]) => Promise<string>;
 type Material = NonNullable<Awaited<ReturnType<typeof readMatterTurn>>>;
@@ -413,7 +412,7 @@ export class MatterBuilder {
       let changes: unknown[];
       batches++;
       try {
-        const answer = await this.answer({ botId, purpose: MATTER_PURPOSE, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: Math.ceil(budget / 2), timeoutMs: ANSWER_TIMEOUT_MS }, standing, pages => {
+        const answer = await this.answer({ botId, purpose: MATTER_PURPOSE, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: 'model', timeoutMs: BACKGROUND_TIMEOUT_MS }, standing, pages => {
           const errors = pages.flatMap((page, i) => {
             try { inspect(page).checked(); return []; }
             catch (error) { return [`pages[${i}] ${error instanceof Error ? error.message : '无效'}`]; }
