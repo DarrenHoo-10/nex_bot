@@ -16,6 +16,7 @@ import {
   emptyDispatchConfig,
   emptyDispatchDefaults,
   isDispatchConfigEmpty,
+  isDispatchTargetEmpty,
   type CliDispatchConfig,
   type CliDispatchDefaults,
   type CliDispatchTarget,
@@ -42,11 +43,11 @@ const MODE_OPTIONS = [
 
 type SaveState = "idle" | "saving" | "saved";
 
-function broadcast(next: CliDispatchDefaults) {
+export function broadcast(next: CliDispatchDefaults) {
   window.dispatchEvent(new CustomEvent<CliDispatchDefaults>(SYNC_EVENT, { detail: next }));
 }
 
-function useDispatchDefaultsState(active: boolean) {
+export function useDispatchDefaultsState(active: boolean) {
   const [defaults, setDefaults] = useState<CliDispatchDefaults>(emptyDispatchDefaults);
   const [devices, setDevices] = useState<readonly CliDeviceView[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -93,7 +94,7 @@ function useSaveFlash() {
   return { saveState, begin, done, fail };
 }
 
-function pickCatalogDevice(
+export function pickCatalogDevice(
   devices: readonly CliDeviceView[],
   deviceId: string | null,
   engine: CliEngine,
@@ -513,7 +514,9 @@ export function BotDispatchDefaults({
   const { saveState, begin, done, fail } = useSaveFlash();
   const [modalScope, setModalScope] = useState<"bot" | "global" | null>(null);
   const [error, setError] = useState("");
-  const override = defaults.bots[botId] && !isDispatchConfigEmpty(defaults.bots[botId]) ? defaults.bots[botId] : null;
+  // A Bot that only sets its team still follows the global device and Harness.
+  const saved = defaults.bots[botId];
+  const override = saved && !(isDispatchTargetEmpty(saved.primary) && isDispatchTargetEmpty(saved.fallback)) ? saved : null;
   const isCustom = override !== null;
   const displayed = isCustom ? override : defaults.global;
   const summary = targetSummary(displayed.primary, devices);
@@ -528,9 +531,9 @@ export function BotDispatchDefaults({
     setError("");
     begin();
     try {
-      const saved = await saveBotDispatchDefaults(botId, next);
-      setDefaults(saved);
-      broadcast(saved);
+      const stored = await saveBotDispatchDefaults(botId, next);
+      setDefaults(stored);
+      broadcast(stored);
       done();
     } catch (cause) {
       setDefaults(prev);

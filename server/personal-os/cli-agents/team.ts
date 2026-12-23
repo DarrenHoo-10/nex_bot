@@ -6,6 +6,7 @@
 //
 // Design: docs/design/nexagent-multi-agent.md §§7–10.
 import { createHash } from "node:crypto";
+import { BOT_TEAM_LEAD_ROLE, type BotTeamRole } from "../../../shared/bot-collaboration.ts";
 import {
   CLI_ERROR_TEXT,
   CLI_OUTDATED_TEXT,
@@ -61,11 +62,13 @@ import {
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
+import { extractResultSummary } from "./board.ts";
 import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, DISPATCH_PERMISSIONS, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import {
   SUPPORTED_TEAM_ENGINES,
   accountDeviceTargets,
   deviceTargets,
+  mapDeviceTarget,
   remoteCwd,
   selectDevice,
   selectDeviceById,
@@ -254,6 +257,12 @@ interface StoredTaskResult {
   files?: string[];
   findings?: CliTeamFinding[];
   findingCounts?: CliTeamFindingCount[];
+}
+
+interface WorkerSessionSnapshot {
+  session?: CliSessionView;
+  pending?: CliRequestView;
+  waiting: boolean;
 }
 
 function asRec(value: unknown): Record<string, unknown> {
@@ -927,26 +936,48 @@ export class CliAgentTeamScheduler {
     void this.hub.git(`team:${runId}`, String(worker.session_key), worker.base_ref).catch(() => undefined).then((info) => {
       if (this.closed || this.workerGit.get(workerId) !== entry) return;
       entry.changes = gitChanges(info);
+      if (final && entry.changes) {
+        try { this.store.run("UPDATE cli_team_workers SET git_changes_json=? WHERE id=?", JSON.stringify(entry.changes), workerId); }
+        catch { console.warn("Could not persist worker Git counts"); }
+      }
       entry.unavailable = !entry.changes && info?.source !== "none" && info?.source !== "folder";
       if (entry.changes || prior?.changes || entry.unavailable || prior?.unavailable) this.notifyRun(runId);
     });
   }
 
+  /** Same projection as nex status, using the card's batch of eligible sessions and visible requests.
+   * Do not re-read a reused session for an ended run. Task rounds start at one and advance on follow-up. */
+  dispatchWorkerView(row: Row, dispatchId: string, snapshot: WorkerSessionSnapshot) {
+    const task = this.workerTask(String(row.run_id), String(row.id));
+    const worker = this.workerView(row, { dispatchId }, task ?? null, snapshot);
+    if (!worker.summary && task?.result) worker.summary = extractResultSummary(this.store, task.result);
+    if (!worker.role && task?.role) worker.role = String(task.role);
+    const review = worker.findingsCount !== undefined || (worker.role
+      ? REVIEW_ROLE_RE.test(worker.role) || /审/.test(worker.role)
+      : this.isReviewWorkerRow(row));
+    return {
+      worker, round: Math.max(1, Number(task?.rounds ?? 1)),
+      sampledAt: this.workerGit.get(worker.id)?.at ?? worker.updatedAt,
+      ...(review && task?.result ? { findings: worker.findingsCount ?? 0 } : {}),
+    };
+  }
+
   private workerView(
-    row: Row, link: CliDispatchLink, latestTask = this.workerTask(String(row.run_id), String(row.id)),
+    row: Row, link: CliDispatchLink, latestTask: Row | null | undefined = this.workerTask(String(row.run_id), String(row.id)),
+    snapshot?: WorkerSessionSnapshot,
   ): CliTeamWorkerView {
     const workerId = String(row.id);
     const runId = String(row.run_id);
     const sessionKey = row.session_key ? String(row.session_key) as CliSessionKey : null;
-    const liveSession = sessionKey ? this.hub.session(sessionKey) : null;
-    const pending = sessionKey ? this.hub.requests(sessionKey)[0] : undefined;
-    const waitingForUser = liveSession?.online && liveSession.state === "waiting"
-      && ![...this.leadHeldApprovals.values()].some((held) => held.workerKey === sessionKey);
+    const liveSession = snapshot ? snapshot.session : sessionKey ? this.hub.session(sessionKey) : null;
+    const pending = snapshot ? snapshot.pending : sessionKey ? this.hub.requests(sessionKey)[0] : undefined;
+    const waitingForUser = snapshot?.waiting ?? (liveSession?.online && liveSession.state === "waiting"
+      && ![...this.leadHeldApprovals.values()].some((held) => held.workerKey === sessionKey));
     const result = latestTask?.result ? this.decryptJson<StoredTaskResult>(latestTask.result) : null;
     const findingsCount = result?.findings?.length
       || result?.findingCounts?.reduce((sum, entry) => sum + entry.count, 0)
       || 0;
-    const unreadCount = Number(
+    const unreadCount = snapshot ? 0 : Number(
       this.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND read_at IS NULL AND status!='held'", runId, `worker:${workerId}`)?.n ?? 0,
     );
 
@@ -971,6 +1002,7 @@ export class CliAgentTeamScheduler {
     if (liveSession?.context?.totalTokens !== undefined) stats.tokens = liveSession.context.totalTokens;
     const git = this.workerGit.get(workerId);
     if (git?.changes) stats.changes = git.changes;
+    else if (row.git_changes_json) stats.changes = JSON.parse(String(row.git_changes_json));
     if (git?.unavailable) stats.gitUnavailable = true;
 
     const deviceId = typeof row.device_id === "string" && row.device_id.trim()
@@ -1184,6 +1216,19 @@ export class CliAgentTeamScheduler {
       (session.engine === "agy" && session.sendVia === "acp" && session.liveIn === "background") ||
       (session.engine === "zcode" && session.sendVia === "host" && session.liveIn === "background")
     );
+  }
+
+  /** Check the actual lead and requested workers on its device before the Bot opens a dispatch. */
+  assertBotTeam(deviceId: string, engine: CliEngine, workers: BotTeamRole[] = [], key?: string): void {
+    if (key && this.isWorkerSession(key)) throw new Error("该会话已是协作工人，不能带队");
+    const { dispatchMode, enabledEngines } = this.settings();
+    if (dispatchMode === "off") throw new Error("协作派活已关闭，无法安排把关和工人");
+    const capability = this.hub.deviceCapability(deviceId);
+    const target = mapDeviceTarget({ id: deviceId, name: deviceId, platform: "", capability }, deviceId, enabledEngines);
+    for (const member of [{ role: BOT_TEAM_LEAD_ROLE, engine }, ...workers]) {
+      const checked = validateTargetEngine(target, capability, member.engine, enabledEngines, member.engine);
+      if (!checked.ok) throw new Error(`角色「${member.role}」无法使用 ${member.engine}：${checked.error}`);
+    }
   }
 
   private isWorkerSession(sessionKey: string): boolean {

@@ -9,8 +9,11 @@ import { AssistantActionDialog } from "./components/AssistantActions";
 import { MemoryUpdateDetail, type MemoryUpdateNotice } from "./components/MemoryUpdateDetail";
 import { useComposerAutosize } from "./cli-agents/composer-autosize";
 import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
+import { BotTeamSettings } from "./cli-agents/BotTeamSettings";
 import { DictationButton } from "./dictation/DictationButton";
 import "./groups.css";
+import { answerCollaboration, CollaborationContext, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
+import { BotCollaborationCard } from "./components/BotCollaborationCard";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
 import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent as ReactFocusEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
@@ -142,6 +145,7 @@ const ProviderSettings = lazy(() => import("./ProviderSettings").then(module => 
 const SettingsPage = lazy(() => loadSettings().then(module => ({ default: module.SettingsPage })));
 const TodoWorkspace = lazy(() => loadTodos().then(module => ({ default: module.TodoWorkspace })));
 const MemoryLibrary = lazy(() => loadLibrary().then(module => ({ default: module.MemoryLibrary })));
+const BotCollaborationPanel = lazy(() => import("./components/BotCollaborationPanel").then(module => ({ default: module.BotCollaborationPanel })));
 const GroupWorkspace = lazy(() => import("./groups").then(module => ({ default: module.GroupWorkspace })));
 const ComputerPreviewViewer = lazy(() => import("./computer-preview/ComputerPreviewViewer").then(module => ({ default: module.ComputerPreviewViewer })));
 
@@ -2891,6 +2895,19 @@ export function AgentDesktop() {
     startTransition(() => { setPage("cli"); setSidebarOpen(false); });
   }, []);
 
+  const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
+  const collaborations = useBotCollaborations(botId, showingChat && !isExternalBot, messages.at(-1)?.id);
+  const [collabFocus, setCollabFocus] = useState<{ id: string; member: string }>();
+  useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
+  const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
+  const reloadCollaborations = collaborations.reload;
+  const collaborationStore = useMemo<CollaborationStore>(() => ({
+    byId: collaborations.byId, placed: placedDispatches,
+    open: (id, member) => setCollabFocus({ id, member }),
+    answer: async (request, decision, answers) => { await answerCollaboration(request, decision, answers); reloadCollaborations(); },
+    openSession: (key) => openCliSession(key as CliSessionKey),
+  }), [collaborations.byId, placedDispatches, reloadCollaborations, openCliSession]);
+
   // Composer-only changes, including a model choice, can reuse the history subtree.
   // A finished plan sits right before the first reply of its task; open ones follow the transcript.
   const botPlans = useMemo(() => (state?.plans ?? []).filter((plan) => plan.botId === botId), [state?.plans, botId]);
@@ -3065,7 +3082,7 @@ export function AgentDesktop() {
       closeDialog();
     })}/>);
   };
-  const panelOpen = page === "agent" && detail && !!displayBot, railClosed = !rail && wide;
+  const panelOpen = page === "agent" && (detail || !!collabItem) && !!displayBot, railClosed = !rail && wide;
   const routines = state.routines.filter((r) => r.bot_id === botId);
   const heroState = !connected ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : externalPending ? "等待回复" : externalWakeFailed ? "唤醒失败" : avatarState === "idle" ? "在线" : companionLabels[avatarState];
 
@@ -3160,7 +3177,7 @@ export function AgentDesktop() {
           {page === "agent" && displayBot ? <button type="button" className="bt-round glass assistant-inspector-toggle"
             data-jobs={badgeJobs.length > 0 && !panelOpen ? badgeJobs.length : undefined}
             aria-label={panelOpen ? "收起助手详情" : "助手详情"} title={panelOpen ? "收起助手详情" : "打开助手详情"}
-            aria-expanded={panelOpen} aria-controls="assistant-inspector" onClick={() => setDetail(!detail)}><PanelRight size={18} aria-hidden="true"/></button> : null}
+            aria-expanded={panelOpen} aria-controls="assistant-inspector" onClick={() => { if (collabFocus) { setCollabFocus(undefined); setDetail(false); } else setDetail(!detail); }}><PanelRight size={18} aria-hidden="true"/></button> : null}
         </div>
       </header>
 
@@ -3219,7 +3236,7 @@ export function AgentDesktop() {
               {peers.length ? <button type="button" onClick={() => { changeDraft(`@${peers[0].name} `); composerRef.current?.focus(); }}><AtSign size={13}/>让 {peers[0].name} 协作</button> : null}
             </div>
             <OnboardingChecklist state={state} botId={bot ? str(bot.id) : undefined} onSettings={(category) => openSettings(category)} onWrite={() => composerRef.current?.focus()}/>
-          </div> : historyRows}
+          </div> : <CollaborationContext.Provider value={collaborationStore}>{historyRows}</CollaborationContext.Provider>}
           {liveStreaming.map((s) => {
             const link = state.delegations.find((d) => d.child_task_id === s.taskId), peer = state.bots.find((b) => b.id === link?.sender_bot_id);
             return <article className={`message assistant streaming ${link ? "a2a-reply" : ""}`} key={s.taskId}>
@@ -3350,7 +3367,9 @@ export function AgentDesktop() {
     {pastePreview && page === "agent" && <PastedTextPreviewPane className="paste-drawer-side glass" card={pastePreview} onExpand={() => expandPasteCard(pastePreview)} onClose={() => setPastePreview(null)}/>}
     {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, viewCacheScope])} botId={botId} {...preview} mobile={!wide} close={closeFilePreview} open={openFilePreview}
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
-    {page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
+    {page === "agent" && collabItem && collabFocus ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`协作：${collabItem.title}`}>
+      <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} select={(member) => setCollabFocus({ id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>
+    </aside> : page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
         <button type="button" className="profile-avatar-button" title={(linkedDeviceId || isExternalBot) ? "连接状态或更换头像" : "更换头像"} aria-label={(linkedDeviceId || isExternalBot) ? `${displayBot.name} 操作` : `更换 ${displayBot.name} 的头像`} aria-haspopup={(linkedDeviceId || isExternalBot) ? "menu" : undefined} disabled={!bot} onClick={(e) => (linkedDeviceId || isExternalBot) ? openExternalDeviceMenu(botId, e.currentTarget, true) : editAvatar()}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
         <button type="button" className="profile-name-button" title="修改名称" aria-label={`修改 ${displayBot.name} 的名称`} disabled={!bot} onClick={() => editBot(bot)}>{displayBot.name}</button>
@@ -3396,6 +3415,12 @@ export function AgentDesktop() {
             </div>
           </div>
 
+          {agentSection ? (
+            <div className="ds-field-group">
+              <div className="ds-field-label">协作分工</div>
+              <div className="ds-field-card"><BotTeamSettings key={str(bot.id)} botId={str(bot.id)} active={panelOpen && tab === "settings"}/></div>
+            </div>
+          ) : null}
           {agentSection ? (
             <div className="ds-field-group">
               <div className="ds-field-label">NexAgent 派发</div>
@@ -3589,6 +3614,11 @@ function cliDispatchMeta(message: RecordRow): { label: string; tone: "running" |
 function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key: CliSessionKey) => void }) {
   const key = str(message.cli_session_key) as CliSessionKey;
   const title = str(message.cli_dispatch_title) || "NexAgent 会话";
+  const store = useCollaborations(), collaboration = store?.byId.get(str(message.cli_dispatch_id));
+  if (collaboration && store) {
+    if (message.cli_dispatch_event === "start") return <BotCollaborationCard item={collaboration}/>;
+    if (store.placed.has(collaboration.id)) return null;
+  }
   const { label, tone, detail } = cliDispatchMeta(message);
   return <div className="a2a-marker cli-dispatch-marker" data-tone={tone}>
     <div className="cli-dispatch-row">

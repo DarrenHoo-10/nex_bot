@@ -3,6 +3,9 @@ import { Type } from "typebox";
 // Shared field types for the provider declaration and local validation. Detailed
 // action-specific requirements and operating instructions are still discovered on demand.
 export const toolFields = Type.Object({ action: Type.String(),
+  team: Type.Optional(Type.Union([Type.Boolean(), Type.Array(Type.Object({
+    role: Type.String(), engine: Type.String(), model: Type.Optional(Type.String()), effort: Type.Optional(Type.String()),
+  }))])),
   stage: Type.Optional(Type.String()), since: Type.Optional(Type.Integer()), until: Type.Optional(Type.Integer()),
   taskId: Type.Optional(Type.String()), batchId: Type.Optional(Type.String()),
   targets: Type.Optional(Type.Array(Type.Object({ id: Type.String(), taskId: Type.String(), version: Type.Integer() }), { minItems: 1, maxItems: 100 })),

@@ -1,6 +1,6 @@
 # Bot 指挥多个 Agent：协作与群组重做
 
-状态：方向已由用户确认（2026-12-23）。第 1 期已在分支 `fan/collab-redesign` 实现，第 2 期进行中。现状分析基于 `origin/dev` ea8ab1283（2026-12-22）。
+状态：方向已由用户确认（2026-12-23）。第 1、2 期已在分支 `fan/collab-redesign` 实现（Apple 端暂无分工设置入口），第 3、4 期未开始。现状分析基于 `origin/dev` ea8ab1283（2026-12-22）。
 
 相关：[Bot 与 Agent 会话的联动](bot-agent-link.md)、[多 Agent 协作](nexagent-multi-agent.md)、[群组](nexbot-groups.md)。
 

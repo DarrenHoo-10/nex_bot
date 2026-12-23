@@ -1,0 +1,24 @@
+import XCTest
+@testable import NexClientKit
+
+final class BotCollaborationsTests: XCTestCase {
+    func testDecodesCardStatesAndChoices() throws {
+        let json = #"""
+        {"id":"d1","botId":"b1","title":"登录接口限流","status":"running","lead":{"type":"session","sessionKey":"dev:claude:lead"},"question":null,
+         "members":[
+          {"name":"lead","lead":true,"engine":"claude","role":"把关","sessionKey":"dev:claude:lead","status":"running","activity":"已拆成实现和审查","round":1},
+          {"name":"agy-1","lead":false,"engine":"agy","role":"实现","sessionKey":"dev:agy:w","status":"running","activity":"计数已写好","round":2},
+          {"name":"codex-1","lead":false,"engine":"codex","role":"审查","sessionKey":null,"status":"reported","activity":"有问题","round":1,"findings":2}],
+         "requests":[{"id":"q","key":"dev:agy:w","kind":"question","tool":"ask","summary":"","createdAt":1,"expiresAt":2,
+          "questions":[{"question":"429 还是排队？","options":[{"label":"429"},{"label":"排队"}]}]}],
+         "changes":{"files":6,"additions":214,"deletions":38},"createdAt":1000,"endedAt":null}
+        """#
+        let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+        XCTAssertTrue(item.open)
+        XCTAssertEqual(item.state.label, "等你决定")
+        XCTAssertEqual(item.members.map(\.label), ["Claude", "AGY", "Codex"])
+        XCTAssertEqual(item.members.map { item.state(of: $0).label }, ["带队中", "等你决定", "2 个问题"])
+        XCTAssertEqual(item.facts, "6 个文件 · 审查 1 轮")
+        XCTAssertEqual(item.requests.first?.inlineChoices?.first?.answers, ["429 还是排队？": "429"])
+    }
+}

@@ -432,6 +432,7 @@ export class GroupChats {
     if (!row || row.stopped || row.status !== "running") throw new IdentityError(403, inactive);
     const group = this.access(String(row.group_id), { session: "", bot: String(row.bot_id) });
     if (group.archived) throw new IdentityError(403, inactive);
+    if ((action === "cli.start" || action === "cli.send") && input.team) throw new Error("多 Agent 协作派活仅限私聊");
     if (action === "agent.delegate" || action.startsWith("job."))
       throw new Error("群内交接请使用 group.send 点名，任务将沿同一回合投递");
     if (action.startsWith("memory.") || action === "attachment.read")

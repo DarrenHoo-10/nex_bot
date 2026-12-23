@@ -1355,6 +1355,16 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=129")) this.transaction(() => {
+      // Preserve only the counts already sampled on settlement, never filenames or a transcript.
+      const schema = `ALTER TABLE bot_cli_dispatches ADD COLUMN git_changes_json TEXT CHECK (git_changes_json IS NULL OR json_valid(git_changes_json));
+        ALTER TABLE cli_team_workers ADD COLUMN git_changes_json TEXT CHECK (git_changes_json IS NULL OR json_valid(git_changes_json));
+        CREATE INDEX IF NOT EXISTS bot_dispatch_open ON bot_cli_dispatches(updated_at) WHERE status IN ('running','reviewing','needs_user');
+        CREATE INDEX IF NOT EXISTS bot_dispatch_ended ON bot_cli_dispatches(updated_at) WHERE status IN ('accepted','cancelled');
+        CREATE INDEX IF NOT EXISTS bot_dispatch_bot_ended ON bot_cli_dispatches(bot_id,updated_at) WHERE status IN ('accepted','cancelled');`;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 129, checksum: hash(schema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

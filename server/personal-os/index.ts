@@ -48,6 +48,7 @@ import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
+import { readBotCollaborations } from "./cli-agents/bot-collaborations.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { AutoApproval } from "./auto-approval.ts";
 import { CliNextStepService } from "./cli-agents/next-step.ts";
@@ -412,12 +413,39 @@ export async function createPersonalApp(options: AppOptions) {
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
   // The work Agents hand to Agent sessions (bot-links.ts).
   let notifyAttention: (() => void) | undefined;
+  // Attention normally publishes only badge-count changes. A report, follow-up or replaced card
+  // can leave those counts unchanged. Coalesce these events into the existing SSE sync.revision.
+  // Tool-by-tool activity is left to the open card's own polling: every client reloads its state on a revision.
+  let collaborationTimer: NodeJS.Timeout | undefined;
+  const collaborationChanged = () => {
+    if (closing || collaborationTimer) return;
+    collaborationTimer = setTimeout(() => {
+      collaborationTimer = undefined;
+      if (!closing) changed();
+    }, 1000);
+    collaborationTimer.unref();
+  };
+  cliHub.onTeam(message => {
+    if (message.type === "cli.team" && (message.run?.dispatchId || message.runs?.some(run => run.dispatchId))) collaborationChanged();
+  });
+  const memberChanged = (key: string) => {
+    if (closing || collaborationTimer) return;
+    if (store.get(`SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND status IN ('running','reviewing','needs_user')
+      UNION ALL SELECT 1 FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+      JOIN bot_cli_dispatches d ON d.session_key=r.lead_key
+      WHERE w.session_key=? AND d.status IN ('running','reviewing','needs_user')
+        AND EXISTS (SELECT 1 FROM json_each(d.team_runs_json) j WHERE json_extract(j.value,'$.id')=r.id)
+      LIMIT 1`, key, key)) collaborationChanged();
+  };
+  cliHub.onRequests(message => {
+    if (message.type === "requests" || message.type === "request.resolved") memberChanged(message.key);
+  });
   const botLinks = new BotLinks(store, cliHub, {
     inputGuard: cliInputGuard,
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
-    changed: (scope) => { notifyAttention?.(); if (scope !== "dispatch") changed(); },
+    changed: (scope) => { notifyAttention?.(); if (scope === "dispatch") collaborationChanged(); else changed(); },
   });
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
@@ -590,7 +618,7 @@ export async function createPersonalApp(options: AppOptions) {
     images: cliImages,
     files,
     imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
-  });
+  }, cliTeams);
   // Model choices are per task. Only changing the transport of a live run can mix credentials or endpoints.
   function protectRunningConnection(connection: Row | undefined, change?: Record<string, unknown>) {
     if (!connection || !store.get("SELECT 1 FROM task_runs WHERE model_connection_id=? AND ended_at IS NULL LIMIT 1", connection.id)) return;
@@ -1892,6 +1920,11 @@ export async function createPersonalApp(options: AppOptions) {
         const view = requested === "summary" || requested === "workspace" ? requested : "full";
         json(response, 200, stateBody(session, view, requestOrigin, url.searchParams.get("page") ?? "", optionalText(url.searchParams.get("bot"), 100), optionalText(url.searchParams.get("conversationId"), 100), optionalText(url.searchParams.get("resources"), 40))); return;
       }
+      if (url.pathname === "/api/bots/collaborations" && request.method === "GET") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const botId = optionalText(url.searchParams.get("botId"), 128);
+        json(response, 200, readBotCollaborations(store, cliHub, cliTeams, botId)); return;
+      }
       if (url.pathname === "/api/agents/messages/destinations" && request.method === "GET") {
         if (session.user_id !== store.owner) throw new IdentityError(403, "无权转发聊天记录");
         json(response, 200, { destinations: messageActions.destinations() }); return;
@@ -2669,6 +2702,7 @@ export async function createPersonalApp(options: AppOptions) {
   }
   return { server, store, stateBody, vault, push, runtime, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
+    clearTimeout(collaborationTimer);
     closing = true; externalBots.close(); clearInterval(reminderTimer); autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
     await reminderJob;
     await identity?.close();
