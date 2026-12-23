@@ -171,13 +171,13 @@ export class TopicMemory {
   private pendingForeign(botId: string, limit: number): Row[] {
     const rows = this.store.all("SELECT m.rowid AS rid,m.* FROM assistant_memories m WHERE m.bot_id<>? AND m.status='active' AND m.kind='fact' AND NOT EXISTS (SELECT 1 FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=m.id AND t.status='active') ORDER BY m.rowid LIMIT 500", botId);
     const done = new Map<string, boolean>();
-    return rows.filter((row) => { const owner = String(row.bot_id); if (!done.has(owner)) done.set(owner, this.migrated(owner)); return done.get(owner) && this.memory.valid(sourceRefs(row), owner); }).slice(0, limit);
+    return rows.filter((row) => { const owner = String(row.bot_id); if (!done.has(owner)) done.set(owner, this.migrated(owner)); return done.get(owner) && this.memory.valid(sourceRefs(row), owner) && !this.memory.underReview(sourceRefs(row)); }).slice(0, limit);
   }
-  /** Facts (and, during the migration, old observations) not yet part of an active topic, oldest first. */
-  private pending(botId: string, snapshot: number | undefined, limit: number): Row[] {
+  /** Facts (and, during the migration, old observations) not yet part of an active topic, oldest first; those waiting for a deletion review only when `all`. */
+  private pending(botId: string, snapshot: number | undefined, limit: number, all = false): Row[] {
     const kinds = snapshot === undefined ? "'fact','experience'" : "'fact','experience','observation'";
     const rows = this.store.all(`SELECT m.rowid AS rid,m.* FROM assistant_memories m WHERE m.bot_id=? AND m.status='active' AND m.kind IN (${kinds}) AND m.rowid<=? AND NOT EXISTS (SELECT 1 FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=m.id AND t.status='active') ORDER BY m.rowid LIMIT 500`, botId, snapshot ?? Number.MAX_SAFE_INTEGER);
-    return rows.filter((row) => this.memory.valid(sourceRefs(row), botId)).slice(0, limit);
+    return rows.filter((row) => this.memory.valid(sourceRefs(row), botId) && (all || !this.memory.underReview(sourceRefs(row)))).slice(0, limit);
   }
 
   /** Who goes where: one job per affected topic, then one per group of new facts that belong together. */
@@ -475,6 +475,8 @@ export class TopicMemory {
   /** Whether the assistant's one-time migration is complete (the regular merge waits for it). */
   migrated(botId: string): boolean { return this.migration(botId)?.state === 'done'; }
 
+  /** The state of the migration, which begins with this. An assistant without older memories is done at once. */
+  begin(botId: string): Row { return this.migration(botId) ?? this.start(botId); }
   private start(botId: string): Row {
     return this.store.transaction(() => {
       // The rows that exist now are the migration's work; later ones were extracted under the stricter rules.
@@ -497,7 +499,7 @@ export class TopicMemory {
    */
   async migrate(settings: Row, signal: AbortSignal): Promise<void> {
     const botId = String(settings.bot_id);
-    let state = this.migration(botId) ?? this.start(botId);
+    let state = this.begin(botId);
     if (state.state === 'done') return;
     let calls = 0;
     while (Number(state.triaged_rowid) < Number(state.snapshot_rowid)) {
@@ -508,7 +510,7 @@ export class TopicMemory {
     // Triage was this pass's work: merging waits for the next one, after the pass has vectorized the memories (the closest topic is found by vector).
     if (calls) return;
     await this.merge(settings, signal, Number(state.snapshot_rowid));
-    if (this.pending(botId, Number(state.snapshot_rowid), 1).length) return;
+    if (this.pending(botId, Number(state.snapshot_rowid), 1, true).length) return;
     this.memory.check(settings, signal);
     this.store.transaction(() => {
       this.indexTopics(botId, true);

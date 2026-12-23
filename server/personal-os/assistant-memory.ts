@@ -377,7 +377,7 @@ export class AssistantMemory {
    * with everything else of that assistant, and the pump waits for it. While a move fails, the rest goes on in the lane.
    */
   private moving(botId: string): boolean {
-    const step = !this.topics.migrated(botId) ? 'migrate' : this.cleanup.pending(botId) ? 'cleanup' : undefined;
+    const step = this.topics.begin(botId).state !== 'done' ? 'migrate' : this.cleanup.pending(botId) ? 'cleanup' : undefined;
     return !!step && Number(this.store.get('SELECT next_at FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, step)?.next_at ?? 0) <= now();
   }
   private async pass(settings: Row) {
@@ -615,15 +615,16 @@ export class AssistantMemory {
     try { await run(() => { progressed = true; }, () => { progressed = false; }); this.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, name); }
     catch (error) {
       if (signal.aborted || this.closing || this.settings(botId).version !== settings.version) throw error;
-      // A one-time move waits as after a failure, or the pump would take it up again at once.
-      if (error instanceof RequestDropped && name !== 'migrate' && name !== 'cleanup') return;
+      // Nothing failed. A one-time move still pauses, or the pump would take it up again at once.
+      const dropped = error instanceof RequestDropped;
+      if (dropped && name !== 'migrate' && name !== 'cleanup') return;
       const message = (error instanceof Error ? error.message : '记忆整理失败').slice(0, 300);
       // Running out of the day's budget is not a fault of the step: wait, but do not escalate.
       // If this pass already committed partial progress, reset consecutive failures to 1 so the next retry uses the shortest (10 min) interval.
       const budgetError = error instanceof BudgetSpent || message === MEMORY_BUDGET_EXHAUSTED || message === EMBED_BUDGET_EXHAUSTED;
       const baseFailures = progressed ? 0 : Number(prior?.failures ?? 0);
-      const failures = baseFailures + (budgetError ? 0 : 1);
-      this.store.run('INSERT INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,step) DO UPDATE SET failures=excluded.failures,next_at=excluded.next_at,error=excluded.error,updated_at=excluded.updated_at', botId, name, failures, now() + backoff[Math.min(Math.max(failures, 1), backoff.length) - 1], `${name}: ${message}`, now());
+      const failures = baseFailures + (budgetError || dropped ? 0 : 1);
+      this.store.run('INSERT INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,step) DO UPDATE SET failures=excluded.failures,next_at=excluded.next_at,error=excluded.error,updated_at=excluded.updated_at', botId, name, failures, now() + backoff[Math.min(Math.max(failures, 1), backoff.length) - 1], dropped ? null : `${name}: ${message}`, now());
     }
   }
   /**

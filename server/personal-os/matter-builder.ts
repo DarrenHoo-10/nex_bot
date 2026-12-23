@@ -9,6 +9,7 @@ import {
 } from './matters.ts';
 import type { MemoryModule } from './memory.ts';
 import { RequestDropped } from './memory-organizer.ts';
+import { documentVisibleSql } from './retrieval-index.ts';
 import { hash, type CoreStore, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { slugify } from './wiki-kb.ts';
@@ -395,7 +396,7 @@ export class MatterBuilder {
           WHERE t.session_key=? AND t.turn_id=? AND ${visibleTurn}`, row.session_key, row.turn_id);
         return session && projectKeyOf(session.cwd) === key;
       });
-      const saved = (page: SavedMatter) => store.get("SELECT version,title,summary FROM memory_documents WHERE id=? AND status='active'", page.id);
+      const saved = (page: SavedMatter) => store.get(`SELECT d.version,d.title,d.summary FROM memory_documents d WHERE d.id=? AND d.status='active' AND ${documentVisibleSql('d')}`, page.id);
       // Of most pages only the title and the conclusion are in the material.
       const standing = () => live() && stillVisible() && pages.every(page => {
         const latest = saved(page);
@@ -434,7 +435,7 @@ export class MatterBuilder {
         if (!split) break;
         continue;
       }
-      if (!live() || !stillVisible()) break;
+      if (!standing()) break;
       // The answer may have taken minutes. If a page it changes was edited meanwhile, the batch is read again.
       if (changes.some(change => {
         const { old } = inspect(change);
