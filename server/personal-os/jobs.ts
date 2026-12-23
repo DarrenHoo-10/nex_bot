@@ -1,6 +1,6 @@
 import { CoreStore, id, now, optionalText, text, type Row } from "./store.ts";
 import type { AgentModule } from "./agents.ts";
-import { formatNativeChannelHint, resolveNativeChannelContext } from "./channel-tasks.ts";
+import { formatNativeChannelHint, propagateNativeChannelContext, resolveNativeChannelContext } from "./channel-tasks.ts";
 import { resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts";
 import { publicModelFailure } from "./model-errors.ts";
 import { JobArchive } from "./job-archive.ts";
@@ -102,7 +102,14 @@ export class JobModule {
       this.agents.publish(botId, "system", "activity", `已交给后台：${title}`, `job-start:${jobId}`, input.originTaskId ?? null);
       return { jobId, taskId, replay: false as const, conversation, brief, clientId, sessionId };
     });
-    if (!created.replay) this.runtime.input(created.conversation, created.brief, created.clientId, created.sessionId);
+    if (!created.replay) {
+      propagateNativeChannelContext(
+        this.store,
+        { taskId: input.originTaskId, todoId: input.todoId },
+        { jobConversationId: created.conversation, taskId: created.taskId },
+      );
+      this.runtime.input(created.conversation, created.brief, created.clientId, created.sessionId);
+    }
     this.runtime.changed();
     return { jobId: created.jobId, taskId: created.taskId };
   }
@@ -144,6 +151,7 @@ export class JobModule {
       if (via === "direct") this.agents.publish(String(job.bot_id), "user", "message", value, `job-input:${job.id}:${client}`, taskId);
       return taskId;
     });
+    propagateNativeChannelContext(this.store, { conversationId: String(job.conversation_id) }, { taskId });
     this.runtime.input(String(job.conversation_id), value, client, session, inputRole);
     return { jobId: String(job.id), taskId };
   }

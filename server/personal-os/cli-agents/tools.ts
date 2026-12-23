@@ -519,14 +519,11 @@ export function cliToolExecutor(
         assertCanSend();
         const instructions = workers ? teamInstructions(workers) : "";
         let privateBody = preparedMedia.privateBody;
-        if (isDispatch && store.get) {
-          const channelCtx = resolveNativeChannelContext(
-            { get: (sql, ...params) => store.get!(sql, ...params) },
-            {
-              taskId: typeof call.task_id === "string" ? call.task_id : null,
-              conversationId: typeof call.conversation_id === "string" ? call.conversation_id : null,
-            },
-          );
+        if (isDispatch) {
+          const channelCtx = resolveNativeChannelContext(store, {
+            taskId: typeof call.task_id === "string" ? call.task_id : null,
+            conversationId: typeof call.conversation_id === "string" ? call.conversation_id : null,
+          });
           if (channelCtx && !privateBody.includes(channelCtx.chatId) && !privateBody.includes("来源通道：")) {
             const candidate = `${privateBody.trimEnd()}\n\n${formatNativeChannelHint(channelCtx)}`;
             const ticketHeadroom = preparedMedia.hasCliMedia ? MAX_CLI_ATTACHMENTS * 200 : 0;

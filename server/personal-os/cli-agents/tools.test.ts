@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPersonalApp } from "../index.ts";
+import { rememberNativeChannelContext } from "../channel-tasks.ts";
 import { ChatFiles } from "../chat-files.ts";
 import { CoreStore } from "../store.ts";
 import { evaluateTool, ownerMayCall, policyTools } from "../policy.ts";
@@ -562,27 +563,23 @@ describe("the main chat", () => {
     expect(String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text)).not.toContain("/api/cli-agents/images/");
 
     // 6. Native channel context (e.g. Feishu group chat_id, sender, approximate time range, message_id)
-    //    flows from originating Feishu message -> todo -> todo job -> titled cli.send without duplicating if already in text.
+    //    flows from originating Feishu message -> todo job -> titled cli.send without duplicating if already in text.
     f.app.botLinks.cancelDispatch({ key: f.key });
-    const feishuConv = f.app.store.createConversation(f.bot, "飞书反馈群");
-    const feishuTaskId = f.app.store.accept(feishuConv, "这个弹窗样式歪了", "feishu-origin-1");
     const feishuTs = Date.UTC(2026, 11, 19, 6, 30, 0); // 2026-12-19 14:30 CST
-    f.app.store.run(
-      "INSERT INTO personal_feishu_messages(message_id,app_id,chat_id,chat_type,sender_open_id,task_id,conversation_id,state,created_at) VALUES(?,?,?,?,?,?,?,'routed',?)",
-      "om_fb_ui_1", "cli_app_1", "oc_feedback_group", "group", "ou_zhangsan", feishuTaskId, feishuConv, feishuTs,
+    rememberNativeChannelContext(
+      f.app.store,
+      { jobConversationId: String(todoJob.conversation_id) },
+      {
+        channel: "feishu",
+        chatType: "group",
+        chatId: "oc_feedback_group",
+        chatName: "产品反馈群",
+        senderName: "张三",
+        senderId: "ou_zhangsan",
+        messageId: "om_fb_ui_1",
+        timestampMs: feishuTs,
+      },
     );
-    f.app.store.run(
-      "INSERT OR REPLACE INTO feishu_group_settings(app_id,chat_id,name,updated_at) VALUES(?,?,?,?)",
-      "cli_app_1", "oc_feedback_group", "产品反馈群", feishuTs,
-    );
-    f.app.store.run(
-      "INSERT OR REPLACE INTO feishu_users(app_id,open_id,name,updated_at) VALUES(?,?,?,?)",
-      "cli_app_1", "ou_zhangsan", "张三", feishuTs,
-    );
-    const feishuMsgId = f.app.agents.publish(
-      f.bot, "user", "message", `![shot1.png](/api/attachments/${shot1.id})`, "feishu-origin-msg-1", feishuTaskId, null, feishuTs, feishuConv,
-    )!;
-    f.app.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", feishuMsgId, shot1.id);
 
     const withChannelRes = await reviewExec(
       { id: "call-todo-channel-hint", bot_id: f.bot, tool_name: "cli.send", task_id: null, conversation_id: String(todoJob.conversation_id) },
@@ -605,6 +602,34 @@ describe("the main chat", () => {
     );
     const sentDedup = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
     expect(sentDedup).not.toContain("来源通道：");
+
+    // Regression: a bot's shared main conversation that once received a Feishu task must NOT
+    // poison later non-Feishu App/routine tasks with a stale Feishu group footer.
+    f.app.botLinks.cancelDispatch({ key: f.key });
+    const mainConv = f.app.agents.mainConversation(f.bot);
+    const legacyFeishuTask = f.app.store.accept(mainConv, "历史飞书消息", "legacy-feishu-in-main");
+    rememberNativeChannelContext(
+      f.app.store,
+      { taskId: legacyFeishuTask },
+      {
+        channel: "feishu",
+        chatType: "group",
+        chatId: "oc_feedback_group",
+        chatName: "产品反馈群",
+        senderName: "张三",
+        senderId: "ou_zhangsan",
+        messageId: "om_legacy_main_1",
+        timestampMs: feishuTs,
+      },
+    );
+    const appTaskInMain = f.app.store.accept(mainConv, "审查 PR #134", "owner-app-task-in-main");
+    await reviewExec(
+      { id: "call-main-non-feishu", bot_id: f.bot, tool_name: "cli.send", task_id: appTaskInMain, conversation_id: mainConv },
+      { key: f.key, title: "主对话普通派发", text: "审查处置 PR #134", attachmentIds: [] },
+    );
+    const sentMainApp = String(f.ops().filter((op) => op.op === "send").at(-1)!.args.text);
+    expect(sentMainApp).not.toContain("来源通道：");
+    expect(sentMainApp).not.toContain("oc_feedback_group");
   }, 60_000);
 
   it("refuses Bot launches rather than letting an older executor choose its own permissions", async () => {

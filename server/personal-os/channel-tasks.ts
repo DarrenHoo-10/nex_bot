@@ -30,9 +30,33 @@ export interface NativeChannelContext {
   timestampMs?: number;
 }
 
-type ReadableStore = {
-  get(sql: string, ...params: unknown[]): Row | undefined;
-};
+export interface ChannelContextKeys {
+  taskId?: string | null;
+  todoId?: string | null;
+  jobConversationId?: string | null;
+  attachmentIds?: readonly string[];
+}
+
+export interface ChannelContextSeed {
+  taskId?: string | null;
+  conversationId?: string | null;
+  todoId?: string | null;
+  attachmentIds?: readonly string[];
+}
+
+export interface ChannelContextCacheOptions {
+  nowMs?: number;
+  maxEntries?: number;
+  ttlMs?: number;
+}
+
+export const CHANNEL_CONTEXT_MAX_ENTRIES = 512;
+export const CHANNEL_CONTEXT_TTL_MS = 24 * 60 * 60_000;
+
+interface CacheEntry {
+  ctx: NativeChannelContext;
+  expiresAt: number;
+}
 
 const CHANNEL_TIME_WINDOW_MS = 15 * 60_000;
 const shanghaiParts = new Intl.DateTimeFormat("en-CA", {
@@ -61,42 +85,26 @@ function formatApproxTimeRange(timestampMs: number): string {
     : `${start.date} ${start.time}–${end.date} ${end.time} CST`;
 }
 
-function safeGet(store: ReadableStore, sql: string, ...params: unknown[]): Row | undefined {
-  try {
-    return store.get(sql, ...params);
-  } catch {
-    return undefined;
-  }
-}
-
 function cleanString(value: unknown, max = 160): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.replace(/\s+/g, " ").trim();
   return trimmed ? trimmed.slice(0, max) : undefined;
 }
 
-function feishuContextFromRow(store: ReadableStore, row: Row): NativeChannelContext | undefined {
-  const appId = cleanString(row.app_id, 128);
-  const chatId = cleanString(row.chat_id, 128);
+function sanitizeContext(ctx: NativeChannelContext): NativeChannelContext | undefined {
+  const chatId = cleanString(ctx.chatId, 128);
   if (!chatId) return undefined;
-  const chatType: "group" | "p2p" = row.chat_type === "group" ? "group" : "p2p";
-  const senderId = cleanString(row.sender_open_id, 128);
-  const messageId = cleanString(row.message_id, 128);
-  const threadId = cleanString(row.thread_id, 128);
-  const timestampMs = Number.isFinite(Number(row.created_at)) && Number(row.created_at) > 0 ? Number(row.created_at) : undefined;
-  const chatName = appId && chatType === "group"
-    ? cleanString(safeGet(store, "SELECT name FROM feishu_group_settings WHERE app_id=? AND chat_id=?", appId, chatId)?.name, 80)
+  const chatName = cleanString(ctx.chatName, 80);
+  const senderName = cleanString(ctx.senderName, 80);
+  const senderId = cleanString(ctx.senderId, 128);
+  const messageId = cleanString(ctx.messageId, 128);
+  const threadId = cleanString(ctx.threadId, 128);
+  const timestampMs = typeof ctx.timestampMs === "number" && Number.isFinite(ctx.timestampMs) && ctx.timestampMs > 0
+    ? ctx.timestampMs
     : undefined;
-  const historySender = appId && messageId
-    ? cleanString(safeGet(store, "SELECT sender_name FROM feishu_chat_history WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, messageId)?.sender_name, 80)
-    : undefined;
-  const cachedSender = !historySender && appId && senderId
-    ? cleanString(safeGet(store, "SELECT name FROM feishu_users WHERE app_id=? AND open_id=?", appId, senderId)?.name, 80)
-    : undefined;
-  const senderName = historySender ?? cachedSender;
   return {
-    channel: "feishu",
-    chatType,
+    channel: ctx.channel,
+    chatType: ctx.chatType,
     chatId,
     ...(chatName ? { chatName } : {}),
     ...(senderName ? { senderName } : {}),
@@ -107,221 +115,126 @@ function feishuContextFromRow(store: ReadableStore, row: Row): NativeChannelCont
   };
 }
 
-function contextFromTopic(store: ReadableStore, conversationId: string): NativeChannelContext | undefined {
-  const topic = safeGet(store, "SELECT source_context, created_at FROM agent_topics WHERE conversation_id=?", conversationId);
-  if (!topic || typeof topic.source_context !== "string") return undefined;
-  let source: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(topic.source_context) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    source = parsed as Record<string, unknown>;
-  } catch {
-    return undefined;
+// Per-store bounded LRU/TTL cache. Channel hints are a weak dependency: if an entry is evicted
+// or Core restarts, callers simply omit the hint rather than querying historical DB rows.
+const caches = new WeakMap<object, Map<string, CacheEntry>>();
+
+function cacheFor(store: object, create: true): Map<string, CacheEntry>;
+function cacheFor(store: object, create: false): Map<string, CacheEntry> | undefined;
+function cacheFor(store: object, create: boolean): Map<string, CacheEntry> | undefined {
+  let cache = caches.get(store);
+  if (!cache && create) {
+    cache = new Map();
+    caches.set(store, cache);
   }
-  const channel = source.channel;
-  const chatId = cleanString(source.chatId, 128);
-  if (!chatId) return undefined;
-  const createdAt = Number.isFinite(Number(topic.created_at)) && Number(topic.created_at) > 0 ? Number(topic.created_at) : undefined;
-  if (channel === "feishu") {
-    const appId = cleanString(source.appId, 128);
-    const chatType: "group" | "p2p" = source.chatType === "group" ? "group" : "p2p";
-    const senderId = cleanString(source.actorOpenId, 128);
-    const chatName = cleanString(source.chatName, 80)
-      ?? (appId && chatType === "group"
-        ? cleanString(safeGet(store, "SELECT name FROM feishu_group_settings WHERE app_id=? AND chat_id=?", appId, chatId)?.name, 80)
-        : undefined);
-    const senderName = appId && senderId
-      ? cleanString(safeGet(store, "SELECT name FROM feishu_users WHERE app_id=? AND open_id=?", appId, senderId)?.name, 80)
-      : undefined;
-    return {
-      channel: "feishu",
-      chatType,
-      chatId,
-      ...(chatName ? { chatName } : {}),
-      ...(senderName ? { senderName } : {}),
-      ...(senderId ? { senderId } : {}),
-      ...(createdAt !== undefined ? { timestampMs: createdAt } : {}),
-    };
+  return cache;
+}
+
+function pruneCache(cache: Map<string, CacheEntry>, nowMs: number, maxEntries: number) {
+  if (cache.size <= maxEntries) return;
+  for (const [key, entry] of cache) {
+    if (entry.expiresAt <= nowMs) cache.delete(key);
   }
-  if (channel === "wecom") {
-    return {
-      channel: "wecom",
-      chatType: source.chatType === "group" ? "group" : "p2p",
-      chatId,
-      ...(createdAt !== undefined ? { timestampMs: createdAt } : {}),
-    };
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function collectWriteKeys(keys: ChannelContextKeys): string[] {
+  const out: string[] = [];
+  const taskId = cleanString(keys.taskId, 128);
+  if (taskId) out.push(`task:${taskId}`);
+  const todoId = cleanString(keys.todoId, 128);
+  if (todoId) out.push(`todo:${todoId}`);
+  const jobConvId = cleanString(keys.jobConversationId, 128);
+  if (jobConvId) out.push(`job:${jobConvId}`);
+  if (keys.attachmentIds) {
+    for (const raw of keys.attachmentIds) {
+      const attId = cleanString(raw, 128);
+      if (attId) out.push(`att:${attId}`);
+    }
+  }
+  return out;
+}
+
+function collectReadKeys(seed: ChannelContextSeed): string[] {
+  const out: string[] = [];
+  const taskId = cleanString(seed.taskId, 128);
+  if (taskId) out.push(`task:${taskId}`);
+  const todoId = cleanString(seed.todoId, 128);
+  if (todoId) out.push(`todo:${todoId}`);
+  const convId = cleanString(seed.conversationId, 128);
+  if (convId) out.push(`job:${convId}`);
+  if (seed.attachmentIds) {
+    for (const raw of seed.attachmentIds) {
+      const attId = cleanString(raw, 128);
+      if (attId) out.push(`att:${attId}`);
+    }
+  }
+  return out;
+}
+
+/** Records a compact native-channel pointer in the bounded in-memory cache when an inbound message arrives. */
+export function rememberNativeChannelContext(
+  store: object,
+  keys: ChannelContextKeys,
+  ctx: NativeChannelContext,
+  options: ChannelContextCacheOptions = {},
+): void {
+  const sanitized = sanitizeContext(ctx);
+  if (!sanitized) return;
+  const writeKeys = collectWriteKeys(keys);
+  if (!writeKeys.length) return;
+  const nowMs = options.nowMs ?? Date.now();
+  const maxEntries = Math.max(1, Math.trunc(options.maxEntries ?? CHANNEL_CONTEXT_MAX_ENTRIES));
+  const ttlMs = Math.max(1, Math.trunc(options.ttlMs ?? CHANNEL_CONTEXT_TTL_MS));
+  const expiresAt = nowMs + ttlMs;
+  const cache = cacheFor(store, true);
+  for (const key of writeKeys) {
+    cache.delete(key);
+    cache.set(key, { ctx: sanitized, expiresAt });
+  }
+  pruneCache(cache, nowMs, maxEntries);
+}
+
+/**
+ * Looks up a cached native-channel pointer in O(1) memory with zero DB queries.
+ * Returns undefined when the task/todo/job did not originate from a native channel or the weak cache entry expired/evicted.
+ */
+export function resolveNativeChannelContext(
+  store: object,
+  seed: ChannelContextSeed,
+  nowMs = Date.now(),
+): NativeChannelContext | undefined {
+  const cache = cacheFor(store, false);
+  if (!cache || cache.size === 0) return undefined;
+  for (const key of collectReadKeys(seed)) {
+    const entry = cache.get(key);
+    if (!entry) continue;
+    if (entry.expiresAt <= nowMs) {
+      cache.delete(key);
+      continue;
+    }
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry.ctx;
   }
   return undefined;
 }
 
-/**
- * Resolves a compact pointer back to the originating native channel (Feishu, WeCom, or NexBot native group)
- * by walking existing task, job, delegation, todo receipt, and topic records without mutating state.
- */
-export function resolveNativeChannelContext(
-  store: ReadableStore,
-  seed: { taskId?: string | null; conversationId?: string | null; todoId?: string | null },
+/** Propagates an existing in-memory channel pointer across a task -> todo / job / A2A child boundary. */
+export function propagateNativeChannelContext(
+  store: object,
+  from: ChannelContextSeed,
+  to: ChannelContextKeys,
+  options: ChannelContextCacheOptions = {},
 ): NativeChannelContext | undefined {
-  const taskQueue: string[] = [];
-  const convQueue: string[] = [];
-  const todoQueue: string[] = [];
-  const seenTasks = new Set<string>();
-  const seenConvs = new Set<string>();
-  const seenTodos = new Set<string>();
-
-  const pushTask = (value: unknown) => {
-    const item = cleanString(value, 128);
-    if (item && !seenTasks.has(item)) { seenTasks.add(item); taskQueue.push(item); }
-  };
-  const pushConv = (value: unknown) => {
-    const item = cleanString(value, 128);
-    if (item && !seenConvs.has(item)) { seenConvs.add(item); convQueue.push(item); }
-  };
-  const pushTodo = (value: unknown) => {
-    const item = cleanString(value, 128);
-    if (item && !seenTodos.has(item)) { seenTodos.add(item); todoQueue.push(item); }
-  };
-
-  pushTask(seed.taskId);
-  pushConv(seed.conversationId);
-  pushTodo(seed.todoId);
-
-  let steps = 0;
-  while ((taskQueue.length || todoQueue.length || convQueue.length) && steps < 32) {
-    steps += 1;
-    if (todoQueue.length) {
-      const todoId = todoQueue.shift()!;
-      const receipt = safeGet(
-        store,
-        `SELECT c.task_id, c.conversation_id FROM todo_tool_receipts r
-         JOIN tool_calls c ON c.id = r.call_id
-         WHERE r.todo_id = ?
-         ORDER BY c.created_at ASC, c.rowid ASC LIMIT 1`,
-        todoId,
-      );
-      if (receipt) {
-        pushTask(receipt.task_id);
-        pushConv(receipt.conversation_id);
-      }
-      const attOrigin = safeGet(
-        store,
-        `SELECT m.task_id, m.conversation_id FROM todo_attachments ta
-         JOIN chat_attachments a ON a.id = ta.attachment_id
-         JOIN agent_messages m ON m.id = a.message_id
-         WHERE ta.todo_id = ?
-         ORDER BY ta.sort_order ASC, ta.created_at ASC LIMIT 1`,
-        todoId,
-      );
-      if (attOrigin) {
-        pushTask(attOrigin.task_id);
-        pushConv(attOrigin.conversation_id);
-      }
-      continue;
-    }
-
-    if (taskQueue.length) {
-      const taskId = taskQueue.shift()!;
-      const feishu = safeGet(
-        store,
-        "SELECT message_id, app_id, chat_id, chat_type, sender_open_id, thread_id, created_at FROM personal_feishu_messages WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        taskId,
-      );
-      if (feishu) {
-        const ctx = feishuContextFromRow(store, feishu);
-        if (ctx) return ctx;
-      }
-
-      const wecom = safeGet(
-        store,
-        `SELECT o.chat_id, o.chat_type, o.sender_userid, m.message_id, m.created_at
-         FROM personal_wecom_task_origins o
-         LEFT JOIN personal_wecom_messages m ON m.task_id = o.task_id
-         WHERE o.task_id = ?
-         ORDER BY m.created_at DESC LIMIT 1`,
-        taskId,
-      );
-      if (wecom && cleanString(wecom.chat_id, 128)) {
-        const senderId = cleanString(wecom.sender_userid, 128);
-        const messageId = cleanString(wecom.message_id, 128);
-        const timestampMs = Number.isFinite(Number(wecom.created_at)) && Number(wecom.created_at) > 0 ? Number(wecom.created_at) : undefined;
-        return {
-          channel: "wecom",
-          chatType: wecom.chat_type === "group" ? "group" : "p2p",
-          chatId: cleanString(wecom.chat_id, 128)!,
-          ...(senderId ? { senderId } : {}),
-          ...(messageId ? { messageId } : {}),
-          ...(timestampMs !== undefined ? { timestampMs } : {}),
-        };
-      }
-
-      const group = safeGet(
-        store,
-        `SELECT o.group_id, o.root_id, g.name
-         FROM group_task_origins o
-         LEFT JOIN native_groups g ON g.id = o.group_id
-         WHERE o.task_id = ? LIMIT 1`,
-        taskId,
-      );
-      if (group && cleanString(group.group_id, 128)) {
-        const groupId = cleanString(group.group_id, 128)!;
-        const msg = safeGet(
-          store,
-          "SELECT id, author, sender_id, created_at FROM group_messages WHERE group_id=? AND root_id=? ORDER BY seq DESC LIMIT 1",
-          groupId,
-          group.root_id,
-        );
-        const chatName = cleanString(group.name, 80);
-        const senderName = cleanString(msg?.author, 80);
-        const senderId = cleanString(msg?.sender_id, 128);
-        const messageId = cleanString(msg?.id, 128);
-        const timestampMs = Number.isFinite(Number(msg?.created_at)) && Number(msg?.created_at) > 0 ? Number(msg?.created_at) : undefined;
-        return {
-          channel: "group",
-          chatType: "group",
-          chatId: groupId,
-          ...(chatName ? { chatName } : {}),
-          ...(senderName ? { senderName } : {}),
-          ...(senderId ? { senderId } : {}),
-          ...(messageId ? { messageId } : {}),
-          ...(timestampMs !== undefined ? { timestampMs } : {}),
-        };
-      }
-
-      const link = safeGet(store, "SELECT parent_task_id, root_task_id FROM a2a_messages WHERE child_task_id=? LIMIT 1", taskId);
-      if (link) {
-        pushTask(link.parent_task_id);
-        pushTask(link.root_task_id);
-      }
-      const taskRow = safeGet(store, "SELECT conversation_id FROM tasks WHERE id=?", taskId);
-      if (taskRow?.conversation_id) {
-        pushConv(taskRow.conversation_id);
-      }
-      continue;
-    }
-
-    const conversationId = convQueue.shift()!;
-    const job = safeGet(store, "SELECT origin_task_id, todo_id FROM agent_jobs WHERE conversation_id=? LIMIT 1", conversationId);
-    if (job) {
-      pushTask(job.origin_task_id);
-      pushTodo(job.todo_id);
-      if (taskQueue.length || todoQueue.length) continue;
-    }
-
-    const feishuConv = safeGet(
-      store,
-      "SELECT message_id, app_id, chat_id, chat_type, sender_open_id, thread_id, created_at FROM personal_feishu_messages WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-      conversationId,
-    );
-    if (feishuConv) {
-      const ctx = feishuContextFromRow(store, feishuConv);
-      if (ctx) return ctx;
-    }
-
-    const topicCtx = contextFromTopic(store, conversationId);
-    if (topicCtx) return topicCtx;
-  }
-
-  return undefined;
+  const ctx = resolveNativeChannelContext(store, from, options.nowMs);
+  if (!ctx) return undefined;
+  rememberNativeChannelContext(store, to, ctx, options);
+  return ctx;
 }
 
 /** Compact one-line native channel hint so an assistant or coding agent can fetch original context if needed. */

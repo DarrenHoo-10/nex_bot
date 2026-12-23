@@ -34,7 +34,7 @@ import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
 import { publicItem, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
 import { memoryId } from './memory-delete.ts';
-import { channelOrigin } from './channel-tasks.ts';
+import { channelOrigin, propagateNativeChannelContext } from './channel-tasks.ts';
 import { opensDocument, sharedPrompt } from './memory-shares.ts';
 import { projectQuery, type ProjectMemoryItem } from './hindsight-bridge.ts';
 import { WORKING_NOTE_TARGET, WORKING_NOTE_TOKENS } from './recall-schema.ts';
@@ -2114,6 +2114,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         const inherited = this.store.taskModelOverride(String(call.task_id));
         const childTaskId = this.store.accept(conversation, `这是委派子任务。只处理以下目标，将结果返回主 Agent：\n${message}`, `a2a:${call.id}`, String(this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", call.task_id)!.authorized_session_id), inherited);
         this.store.insert("a2a_messages", { id: id(), call_id: call.id, parent_task_id: call.task_id, sender_bot_id: call.bot_id, receiver_bot_id: target, child_conversation_id: conversation, child_task_id: childTaskId, root_task_id: root, depth, status: "queued", payload: message, created_at: now() });
+        propagateNativeChannelContext(this.store, { taskId: String(call.task_id) }, { taskId: childTaskId });
         if (topic) this.memory.personal.tree.noteDelegation(String(call.task_id), topic, target, String(call.id));
         this.onDelegation?.(this.store.get("SELECT * FROM a2a_messages WHERE call_id=?", call.id)!, false);
         this.store.run("UPDATE tool_calls SET status='executing' WHERE id=?", call.id);

@@ -1,4 +1,5 @@
 import { publicModelFailure } from "./model-errors.ts";
+import { rememberNativeChannelContext } from "./channel-tasks.ts";
 import { canonical, CoreStore, hash, id, now, optionalText, text, type Row } from "./store.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import { IdentityError } from "./identity-provider.ts";
@@ -822,6 +823,17 @@ export class GroupChats {
           execution: 1,
         });
         this.store.run("UPDATE group_deliveries SET status='running',task_id=? WHERE id=?", taskId, d.id);
+        const createdAt = Number(message.created_at);
+        rememberNativeChannelContext(this.store, { taskId }, {
+          channel: "group",
+          chatType: "group",
+          chatId: String(group.id),
+          chatName: String(group.name),
+          ...(typeof message.author === "string" && message.author ? { senderName: message.author } : {}),
+          ...(typeof message.sender_id === "string" && message.sender_id ? { senderId: message.sender_id } : {}),
+          messageId: String(message.id),
+          ...(Number.isFinite(createdAt) && createdAt > 0 ? { timestampMs: createdAt } : {}),
+        });
         return taskId;
       });
     } catch (error) {
