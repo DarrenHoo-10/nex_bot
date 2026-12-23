@@ -417,7 +417,7 @@ describe('Episode archives', () => {
       app.store.run('DELETE FROM assistant_memories WHERE refs_json LIKE ?', `%${ref}%`);
       app.store.run('UPDATE assistant_memory_settings SET episode_cursor=0 WHERE bot_id=?', bot);
       fake.setOverride(body => {
-        if (!body.stream && instructionOf(body).includes('从新增原文提取') && String((body.messages as Wire).at(-1)?.content).includes(ref)) app.store.run("UPDATE conversation_episodes SET title=title||'（改）' WHERE id=?", episode.id);
+        if (!body.stream && instructionOf(body).includes('从新增原文提取') && String((body.messages as Wire).at(-1)?.content).includes('"role":"episode"')) app.store.run("UPDATE conversation_episodes SET title=title||'（改）' WHERE id=?", episode.id);
         return undefined;
       });
       await pump(app);

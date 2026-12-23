@@ -1,5 +1,8 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { expect, it } from "vitest";
-import { assertPublicUrl, canonicalIp, createPublicLookup, isPrivateHostname, isPrivateOrReservedIp, parseAllowedPrivateHosts, publicFetch, rateLimitIpKey } from "./net-guard.ts";
+import { assertPublicUrl, canonicalIp, createPublicLookup, isPrivateHostname, isPrivateOrReservedIp, parseAllowedPrivateHosts, patientFetch, publicFetch, rateLimitIpKey } from "./net-guard.ts";
 
 it("canonicalizes IPv4, IPv4-mapped IPv6 and RFC 5952 IPv6 addresses while rejecting ports and garbage", () => {
   expect(canonicalIp("127.0.0.1")).toBe("127.0.0.1");
@@ -153,4 +156,20 @@ it("parseAllowedPrivateHosts exempts only exact valid public hostnames from priv
       allowLookup("other.example.com", { all: true }, (err, addresses) => (err ? reject(err) : resolve(addresses)));
     }),
   ).rejects.toThrow(/不允许访问本机或私有网络地址/);
+});
+
+it("a patient request outlasts the idle limits of undici and is ended by its signal alone", async () => {
+  const server = createServer((_request, response) => { setTimeout(() => response.end("done"), 1_600); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const before = getGlobalDispatcher(), url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  setGlobalDispatcher(new Agent({ headersTimeout: 300, bodyTimeout: 300 }));
+  try {
+    await expect(fetch(url)).rejects.toThrow();
+    expect(await (await patientFetch(url)).text()).toBe("done");
+    await expect(patientFetch(url, { signal: AbortSignal.timeout(100) })).rejects.toThrow(/timeout/);
+  } finally {
+    setGlobalDispatcher(before);
+    server.closeAllConnections();
+    server.close();
+  }
 });

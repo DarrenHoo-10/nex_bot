@@ -2,7 +2,7 @@ import { DAY_MS, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { replyText, requestText, ROUTINE_REQUESTS, userPromptParts } from '../../shared/cli-turn-text.ts';
 import { isTeamPointerLine } from '../../shared/cli-team.ts';
 import { TEAM_REPORT_HEADER, type PromptSpeaker } from './cli-agents/sender-label.ts';
-import { assistantCompletion, jsonObject } from './assistant-model.ts';
+import { assistantCompletion, BACKGROUND_TIMEOUT_MS, jsonObject } from './assistant-model.ts';
 import {
   createMatterBook, embedMatterPages, matterBook, matterBookDeleted, matterBot, projectKeyOf, relatedMatters, readMatterTurn, unsafeMatter, visibleTurn, writeMatter,
   type MatterHub, type MatterPage, type MatterTurn, type SavedMatter,
@@ -181,7 +181,6 @@ const BACKOFF = [600_000, 3_600_000, 21_600_000];
 // The memory loop waits for this work: a backlog is spread over several rounds, and a slow model still gets time to answer.
 const BATCHES_PER_RUN = 3; // per project
 const RUN_MS = 300_000; // for all projects together
-const ANSWER_TIMEOUT_MS = 600_000;
 type Complete = (store: CoreStore, args: Parameters<typeof assistantCompletion>[1]) => Promise<string>;
 type Material = NonNullable<Awaited<ReturnType<typeof readMatterTurn>>>;
 
@@ -375,7 +374,7 @@ export class MatterBuilder {
       let changes: unknown[];
       batches++;
       try {
-        const answer = await this.complete(store, { botId, purpose: MATTER_PURPOSE, ...models, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: Math.ceil(budget / 2), timeoutMs: ANSWER_TIMEOUT_MS });
+        const answer = await this.complete(store, { botId, purpose: MATTER_PURPOSE, ...models, instruction: MATTER_INSTRUCTION, content, signal, maxOutput: 'model', timeoutMs: BACKGROUND_TIMEOUT_MS });
         changes = answeredPages(answer);
       } catch {
         store.transaction(() => {

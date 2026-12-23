@@ -193,6 +193,23 @@ describe('topic merge', () => {
   }, 60000);
 });
 
+describe('a merge whose answer is cut off', () => {
+  it('is done with half its facts, and the others follow', async () => {
+    const { app, chat, bot } = await fixture();
+    enable(app, bot); await pump(app);
+    for (let n = 0; n < 8; n++) legacy(app, bot, 'fact', '部署约定', `部署约定：每次发布前先在预发环境验证，第 ${n} 条`);
+    // The messages of the facts are not read again.
+    app.store.run('UPDATE assistant_memory_settings SET cursor_seq=(SELECT MAX(seq) FROM agent_messages WHERE bot_id=?) WHERE bot_id=?', bot, bot);
+    chat.setOverride((body) => instructionOf(body).includes(MERGE) && JSON.parse(inputOf(body)).facts.length > 2
+      ? { choices: [{ message: { content: '' }, finish_reason: 'length' }], usage } : undefined);
+    await pump(app);
+    expect(calls(chat, MERGE).map((body) => JSON.parse(inputOf(body)).facts.length)).toEqual([8, 4, 2]);
+    expect(app.store.get("SELECT 1 n FROM assistant_memory_steps WHERE bot_id=? AND step='consolidate'", bot)).toBeUndefined();
+    await pump(app, 4);
+    expect(new Set(topics(app, bot).flatMap((topic) => evidence(app, topic.id))).size).toBe(8);
+  });
+});
+
 describe('stricter extraction', () => {
   it('records long-term information and explicit requests, and nothing of narration, process ids or temporary paths', async () => {
     const { app, chat, bot } = await fixture();
