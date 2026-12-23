@@ -53,11 +53,11 @@ describe('memory work for an external bot', () => {
   });
 
   it('splits long material into pages without losing any of it', () => {
-    const { it: desk, woken } = organizer(), content = '长'.repeat(20_000);
+    const { it: desk, woken } = organizer(), content = '页'.repeat(20_000);
     void ask(desk, content);
     vi.advanceTimersByTime(15_000);
     const texts = readAll(desk, woken[0]!);
-    expect(texts.join('').match(/长/g)).toHaveLength(20_000);
+    expect(texts.join('').match(/页/g)).toHaveLength(20_000);
     expect(Math.max(...texts.map((text) => text.length))).toBeLessThan(6_100);
   });
 

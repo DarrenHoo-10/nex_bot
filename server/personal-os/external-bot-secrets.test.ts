@@ -69,7 +69,7 @@ async function setupExternalBotFixture() {
   const startRes = await fetch(`${app.origin}/api/external-bots/pair/start`, {
     method: "POST",
     headers: ownerHeaders,
-    body: JSON.stringify({ platform: "openclaw", name: "测试外部龙虾" }),
+    body: JSON.stringify({ platform: "muse", name: "测试外部 Bot" }),
   });
   expect(startRes.status).toBe(200);
   const startData = (await startRes.json()) as { code: string };
@@ -77,7 +77,7 @@ async function setupExternalBotFixture() {
   const pairRes = await fetch(`${app.origin}/api/ext/v1/pair`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code: startData.code, platform: "openclaw", name: "测试外部龙虾" }),
+    body: JSON.stringify({ code: startData.code, platform: "muse", name: "测试外部 Bot" }),
   });
   expect(pairRes.status).toBe(200);
   const paired = (await pairRes.json()) as { botId: string; token: string; signalKey?: string };
@@ -321,6 +321,6 @@ describe("External Bot Vault Secrets Parity", () => {
 
     const afterDismissRes = await fetch(`${app.origin}/api/ext/v1/chats/dm/messages?limit=20`, { headers: extHeaders });
     const afterDismiss = (await afterDismissRes.json()) as { messages: Array<{ text: string }> };
-    expect(afterDismiss.messages.some((m) => m.text.includes("[密钥填写已取消]"))).toBe(true);
+    expect(afterDismiss.messages.some((m) => m.text.includes("[用户取消了密钥填写]"))).toBe(true);
   });
 });
