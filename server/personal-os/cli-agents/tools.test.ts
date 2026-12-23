@@ -622,7 +622,11 @@ describe("the main chat", () => {
         timestampMs: feishuTs,
       },
     );
+    // It is over: input to a conversation whose task is still open would join that task.
+    f.app.store.run("UPDATE tasks SET status='succeeded',ended_at=? WHERE id=?", feishuTs, legacyFeishuTask);
     const appTaskInMain = f.app.store.accept(mainConv, "审查 PR #134", "owner-app-task-in-main");
+    expect(appTaskInMain).not.toBe(legacyFeishuTask);
+    f.app.store.run("UPDATE tasks SET status='running' WHERE id=?", appTaskInMain);
     await reviewExec(
       { id: "call-main-non-feishu", bot_id: f.bot, tool_name: "cli.send", task_id: appTaskInMain, conversation_id: mainConv },
       { key: f.key, title: "主对话普通派发", text: "审查处置 PR #134", attachmentIds: [] },

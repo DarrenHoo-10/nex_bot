@@ -1064,8 +1064,8 @@ describe('Continuous personal assistant and memory',()=>{
         return new Response(null,{status:503});
       });
       await memory.flush();
-      // A quarter of the 64,000 window, below the output set for the model.
-      expect(seenMaxTokens).toEqual([16000,16000,16000]);
+      // The memory model has no limits of its own set, so the default maximum output applies.
+      expect(seenMaxTokens).toEqual([32000,32000,32000]);
       expect(memory.rows(bot).filter(row=>row.kind==='fact').map(row=>row.content)).toEqual(['审批卡片放在右侧']);
       const afterFirstHalf=Number(memory.settings(bot).cursor_seq);
       expect(afterFirstHalf).toBeGreaterThan(0);
