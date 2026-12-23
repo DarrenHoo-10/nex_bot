@@ -404,6 +404,7 @@ export async function createPersonalApp(options: AppOptions) {
     chosen: () => runtime.memory.personal.globalSettings().organizerBotId as string | null ?? undefined,
     reachable: botId => externalBots.reachable(botId),
     wake: (botId, chatId) => externalBots.wakeForTask(botId, chatId),
+    report: (botId, taskId, details) => store.audit('memory.organizer.task', 'external_bot', botId, { taskId, ...details }),
   });
   runtime.memory.personal.organizer = externalBots.tasks = organizer;
   lifecycle.onExternalDeleted = (botId, deviceId) => {

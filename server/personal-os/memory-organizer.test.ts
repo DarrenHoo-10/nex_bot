@@ -4,13 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPersonalApp } from './index.ts';
-import { MemoryOrganizer, RequestDropped, TASK_ANSWER_MS, TASK_PICKUP_MS, TaskUndelivered } from './memory-organizer.ts';
+import { MemoryOrganizer, RequestDropped, TASK_ANSWER_MS, TASK_PICKUP_MS, TASK_QUIET_MS, TaskUndelivered, type TaskReport } from './memory-organizer.ts';
 
 const BOT = 'muse';
 function organizer() {
-  const woken: string[] = [], state = { chosen: BOT as string | undefined, reachable: true };
-  const it = new MemoryOrganizer({ chosen: () => state.chosen, reachable: () => state.reachable, wake: (_bot, chat) => { woken.push(chat); } });
-  return { it, woken, state };
+  const woken: string[] = [], reports: TaskReport[] = [], state = { chosen: BOT as string | undefined, reachable: true };
+  const it = new MemoryOrganizer({ chosen: () => state.chosen, reachable: () => state.reachable, wake: (_bot, chat) => { woken.push(chat); }, report: (_bot, _task, details) => { reports.push(details); } });
+  return { it, woken, reports, state };
 }
 const ask = (it: MemoryOrganizer, content: string, more: Partial<Parameters<MemoryOrganizer['request']>[0]> = {}) => {
   const result = it.request({ instruction: '提取事实', content, ...more });
@@ -89,21 +89,57 @@ describe('memory work for an external bot', () => {
     await expect(kept).resolves.toBe('{}');
   });
 
+  it('hands what the bot skips to the model at once and keeps giving it work', async () => {
+    const { it: desk, woken, reports } = organizer();
+    const kept = ask(desk, '甲'), skipped = ask(desk, '机密资料');
+    vi.advanceTimersByTime(15_000);
+    readAll(desk, woken[0]!);
+    expect(desk.submit(BOT, woken[0]!, '{"skip":[2]}')).toMatchObject({ ok: true, done: false, remaining: [1] });
+    await expect(skipped).rejects.toBeInstanceOf(TaskUndelivered);
+    expect(desk.submit(BOT, woken[0]!, '{"results":{"1":{}}}')).toMatchObject({ ok: true, done: true });
+    await expect(kept).resolves.toBe('{}');
+    expect(reports).toMatchObject([{ outcome: 'done', requests: 2, accepted: 1, skipped: 1, errors: [] }]);
+    expect(JSON.stringify(reports)).not.toContain('机密');
+
+    const all = ask(desk, '丙');
+    vi.advanceTimersByTime(15_000);
+    expect(desk.submit(BOT, woken[1]!, { skip: 1 })).toMatchObject({ ok: true, done: true });
+    await expect(all).rejects.toBeInstanceOf(TaskUndelivered);
+    expect(desk.ready()).toBe(BOT);
+  });
+
+  it('waits while the bot is at work, but not beyond the limit for a whole task', async () => {
+    const { it: desk, woken, reports } = organizer();
+    const slow = ask(desk, '甲');
+    vi.advanceTimersByTime(15_000);
+    for (let at = 0; at < TASK_ANSWER_MS; at += TASK_QUIET_MS / 2) {
+      expect(desk.read(BOT, woken[0]!, 30).messages).not.toEqual([]);
+      vi.advanceTimersByTime(TASK_QUIET_MS / 2);
+    }
+    expect(desk.read(BOT, woken[0]!, 30).messages).toEqual([]);
+    await expect(slow).rejects.toBeInstanceOf(TaskUndelivered);
+    expect(reports).toMatchObject([{ outcome: 'overdue', tookMs: TASK_ANSWER_MS }]);
+  });
+
   it('gives a task back when the bot does not come or does not answer, and then rests', async () => {
-    const { it: desk, woken } = organizer();
+    const { it: desk, woken, reports } = organizer();
     const missed = ask(desk, '甲');
     vi.advanceTimersByTime(15_000 + TASK_PICKUP_MS);
     await expect(missed).rejects.toBeInstanceOf(TaskUndelivered);
     expect(desk.ready()).toBeUndefined();
-    vi.advanceTimersByTime(30 * 60_000);
+    vi.advanceTimersByTime(10 * 60_000);
     expect(desk.ready()).toBe(BOT);
     const unanswered = ask(desk, '乙');
     vi.advanceTimersByTime(15_000);
     desk.read(BOT, woken[1]!, 30);
-    vi.advanceTimersByTime(TASK_PICKUP_MS);
+    vi.advanceTimersByTime(TASK_QUIET_MS - 1);
     expect(desk.submit(BOT, woken[1]!, '不是 JSON')).toMatchObject({ ok: false, done: false });
-    vi.advanceTimersByTime(TASK_ANSWER_MS);
+    vi.advanceTimersByTime(TASK_QUIET_MS - 1);
+    expect(desk.ready()).toBe(BOT);
+    vi.advanceTimersByTime(1);
     await expect(unanswered).rejects.toBeInstanceOf(TaskUndelivered);
+    expect(desk.ready()).toBeUndefined();
+    expect(reports).toMatchObject([{ outcome: 'missed', pickedUpMs: null }, { outcome: 'quiet', pickedUpMs: 0, errors: ['无法解析'] }]);
   });
 
   it('keeps one task open at a time and drops cancelled requests', async () => {
