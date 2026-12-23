@@ -4824,7 +4824,6 @@ private struct AgentTranscript: View {
     @State private var findFocusTick = 0
     @State private var findSelectedID: String?
     @State private var findNavTick = 0
-    @State private var macViewportWidth: CGFloat = 0
     #endif
     #if os(macOS)
     private static let turnSpacing: CGFloat = 18
@@ -5255,46 +5254,34 @@ private struct AgentTranscript: View {
             findMatchedScrollIDs: findMatchedScrollIDs,
             proxy: proxy
         )
-        return Group {
-            #if os(iOS)
-            // During a push, a short transcript can receive both the initial bottom
-            // offset and bottom alignment. Give it one viewport to align within.
-            GeometryReader { viewport in
-                let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
-                let columnWidth = floor(min(820, viewport.size.width - Self.padH - trailing))
-                ScrollView {
-                    stack
-                        .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
-                        .frame(minHeight: viewport.size.height, alignment: .bottom)
-                        .contentShape(Rectangle())
-                }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
-                .scrollDismissesKeyboard(.interactively)
-                .iosDismissKeyboardOnTapAndSwipeDown(
-                    bridge: iosFocusBridge,
-                    enabled: canDismissKeyboard,
-                    trailingExclusion: timelineTurns.count >= 2 ? 26 : 0
-                )
-            }
-            #else
+        // Measure Markdown at its final width before the first bottom scroll. Give
+        // short transcripts one viewport so offset and alignment don't stack.
+        return GeometryReader { viewport in
             let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
-            let columnWidth = macViewportWidth > 0 ? floor(min(820, macViewportWidth - Self.padH - trailing)) : 0
+            let columnWidth = floor(min(820, viewport.size.width - Self.padH - trailing))
             ScrollView {
                 stack
                     .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
+                    .frame(minHeight: viewport.size.height, alignment: .bottom)
+                    #if os(iOS)
+                    .contentShape(Rectangle())
+                    #endif
             }
-                .onGeometryChange(for: CGFloat.self) { floor($0.size.width) } action: { width in
-                    if width > 120, abs(width - macViewportWidth) >= 2 {
-                        macViewportWidth = width
-                    }
-                }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
-                .onTapGesture { selectedMessageID = nil }
-                .onKeyPress(.escape) {
-                    guard selectedMessageID != nil else { return .ignored }
-                    selectedMessageID = nil
-                    return .handled
-                }
+            .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            .iosDismissKeyboardOnTapAndSwipeDown(
+                bridge: iosFocusBridge,
+                enabled: canDismissKeyboard,
+                trailingExclusion: timelineTurns.count >= 2 ? 26 : 0
+            )
+            #else
+            .onTapGesture { selectedMessageID = nil }
+            .onKeyPress(.escape) {
+                guard selectedMessageID != nil else { return .ignored }
+                selectedMessageID = nil
+                return .handled
+            }
             #endif
         }
         .onAppear {
@@ -5327,11 +5314,7 @@ private struct AgentTranscript: View {
     private func settleInitialScroll(proxy: ScrollViewProxy, loaded: Bool, hasContent: Bool) async {
         guard hasContent, !follow.reading, !followPaused else { return }
         let generation = follow.generation
-        #if os(iOS)
         let attempts = 4
-        #else
-        let attempts = 3
-        #endif
         // Rely on the bottom anchor and observed geometry instead of fixed-delay sleeps.
         for _ in 0..<attempts {
             if !follow.atBottom {
@@ -5363,6 +5346,13 @@ private struct AgentTranscript: View {
         proxy: ScrollViewProxy
     ) -> some View {
         let turnIndices = display.turnIndices
+        // On Mac the scroll target must include the bottom inset, otherwise
+        // a successful scrollTo still measures 16 points away from the end.
+        #if os(macOS)
+        let targetInset = Self.padV
+        #else
+        let targetInset: CGFloat = 0
+        #endif
         LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
             if t.more {
                 Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") {
@@ -5442,11 +5432,11 @@ private struct AgentTranscript: View {
             if let echo { AgentEchoBubble(text: echo.text, pasteRanges: echo.pasteRanges, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             ForEach(sent) { AgentEchoBubble(text: $0.text, pasteRanges: $0.pasteRanges, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             if progressBefore == nil { progress }
-            Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
+            Color.clear.frame(height: 1 + targetInset).id(TranscriptFollow.bottom)
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
-        .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
+        .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV - targetInset, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
         .transcriptContent(follow, proxy: proxy, anchorSizeChanges: true)
     }
 

@@ -1966,6 +1966,49 @@ describe("search, launch options and attachments", () => {
     expect(device.ops("continue")).toHaveLength(4);
   });
 
+  it("recovers a detached managed Windows Codex only before a human send and waits for the exact terminal", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "win-codex", { cap: { ...FULL, features: [...FULL.features, "permissions", "accounts"] } });
+    const hub = f.app.cliHub;
+    const key = keyOf(device, "lost", "codex");
+    const ref = "codex:lost";
+    const row = wire("lost", { engine: "codex", accountId: "acc1" });
+    f.app.store.run("UPDATE devices SET platform='windows' WHERE id=?", device.id);
+    device.sessions([row], { full: true });
+    await until(() => hub.session(key)?.state === "idle");
+    device.onOp = message => message.op === "continue"
+      ? { ok: false, error: { code: "open_elsewhere" } }
+      : { ok: false, error: { code: "not_in_terminal" } };
+    await expect(hub.send(OWNER, key, "unmanaged")).rejects.toMatchObject({ code: "not_in_terminal" });
+    f.app.store.insert("cli_agent_ops", {
+      id: "managed-start", device_id: device.id, session_key: key, op: "start",
+      args_json: JSON.stringify({ engine: "codex", cwd: row.cwd, permissions: "ask", accountId: "acc1" }),
+      status: "succeeded", created_by: OWNER, created_at: 1, finished_at: 2,
+    });
+    await expect(hub.send("bot:fixture", key, "automatic")).rejects.toMatchObject({ code: "not_in_terminal" });
+    await expect(hub.send(OWNER, key, "/compact")).rejects.toMatchObject({ code: "not_in_terminal" });
+    expect(device.ops("continue")).toHaveLength(0);
+    await expect(hub.send(OWNER, key, "blocked")).rejects.toMatchObject({ code: "open_elsewhere" });
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref, permissions: "ask", accountId: "acc1" });
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    await expect(hub.send(OWNER, key, "resume uncertain")).rejects.toMatchObject({ code: "hc_unavailable" });
+    device.onOp = () => ({ ok: true, result: { ref, terminal: "unconfirmed" } });
+    await expect(hub.send(OWNER, key, "no route")).rejects.toMatchObject({ code: "stopped" });
+    const before = device.ops("send").length;
+    expect(before).toBe(3);
+    device.onOp = message => {
+      if (message.op === "continue") {
+        device.sessions([{ ...row, liveIn: "nexbot", terminal: "new", sendVia: "terminal" }]);
+        return { ok: true, result: { ref, terminal: "new" } };
+      }
+      return defaultOp(message);
+    };
+    await hub.send(OWNER, key, "deliver once");
+    expect(device.ops("send").slice(before).map(message => message.args)).toEqual([{ ref, text: "deliver once" }]);
+    await hub.send(OWNER, key, "already attached");
+    expect(device.ops("continue")).toHaveLength(4);
+  });
+
   it("confirms full access before a direct desktop AGY send, without sending if takeover fails", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "agy-direct", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions"] } });

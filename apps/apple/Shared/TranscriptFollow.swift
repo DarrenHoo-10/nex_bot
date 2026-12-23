@@ -503,27 +503,6 @@ private struct TranscriptGeometry: Equatable {
     }
 }
 
-#if os(macOS)
-@available(macOS 15, *)
-private struct SizeChangeAnchorModifier: ViewModifier {
-    let follow: TranscriptFollow
-    let paused: Bool
-    let enabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.defaultScrollAnchor(
-                !follow.reading && !follow.interacting && !paused ? .bottom : nil,
-                for: .sizeChanges
-            )
-        } else {
-            content
-        }
-    }
-}
-#endif
-
 private struct LegacyTranscriptDrag: ViewModifier {
     let follow: TranscriptFollow
     let proxy: ScrollViewProxy
@@ -549,26 +528,24 @@ extension View {
         Group {
             if #available(iOS 18, macOS 15, *) {
                 let trackContent = anchorSizeChanges
-                // UIKit's UIScrollView + LazyVStack inside a minHeight frame can overshoot or fail to realize
-                // cells when `.defaultScrollAnchor(.bottom, for: .sizeChanges)` runs alongside `scrollTo`.
-                // Keep system size-change anchoring on macOS and drive iOS bottom-follow from geometry updates.
-                #if os(macOS)
-                let useSystemAnchor = anchorSizeChanges
-                #endif
+                // Only TranscriptFollow adjusts the offset after initial layout.
+                // A competing size-change anchor can scroll beyond the realized
+                // LazyVStack rows while their estimated heights are being replaced.
                 self
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor(.bottom, for: .alignment)
-                    #if os(macOS)
-                    .modifier(SizeChangeAnchorModifier(follow: follow, paused: paused, enabled: useSystemAnchor))
-                    #endif
                     .onScrollGeometryChange(for: TranscriptGeometry.self, of: { TranscriptGeometry($0, trackContent: trackContent) }) { old, new in
                         guard new.valid else { return }
                         follow.measured(new.band, atBottom: new.atBottom)
                         let becameReady = !old.valid
                         if trackContent {
                             let resized = old.height > 0 && abs(old.height - new.height) > 0.5
-                            let contentGrew = old.contentHeight > 0 && new.contentHeight > old.contentHeight + 0.5
-                            if (becameReady || resized || contentGrew || new.overshotBottom), !new.atBottom {
+                            #if os(macOS)
+                            let contentChanged = abs(new.contentHeight - old.contentHeight) > 0.5
+                            #else
+                            let contentChanged = old.contentHeight > 0 && new.contentHeight > old.contentHeight + 0.5
+                            #endif
+                            if (becameReady || resized || contentChanged || new.overshotBottom), !new.atBottom {
                                 follow.refreshIfNeeded(proxy, recordIfBusy: resized || becameReady)
                             }
                         } else if old.height != new.height {
@@ -580,16 +557,11 @@ extension View {
                     .onScrollPhaseChange { old, phase, context in
                         #if os(macOS)
                         let isUserScroll = phase == .tracking || phase == .interacting || phase == .decelerating
-                        let isActiveMotion = phase == .interacting || phase == .decelerating
                         #else
                         let isUserScroll = phase == .tracking || phase == .interacting
                         #endif
                         if isUserScroll {
-                            #if os(macOS)
-                            follow.touch(interacting: useSystemAnchor && isActiveMotion)
-                            #else
                             follow.touch()
-                            #endif
                         } else if phase == .animating {
                             follow.animationBegan()
                         } else if phase == .idle {
@@ -664,8 +636,8 @@ extension View {
 }
 
 #if os(macOS)
-/// Mirrors `SizeChangeAnchorModifier` on macOS 14 without changing view identity, so manual
-/// expansion or reading lifts `.defaultScrollAnchor(.bottom)` instead of snapping to the end.
+/// macOS 14 has a single anchor for all roles. Lift it during manual expansion
+/// or reading so the viewport doesn't snap to the end.
 private struct LegacyMacScrollAnchorModifier: ViewModifier {
     let follow: TranscriptFollow
     let paused: Bool
