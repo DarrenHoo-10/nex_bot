@@ -6,6 +6,7 @@ import { mkdirSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts";
+import { executionOrigin } from "./group-dispatch.ts";
 import { groupActions } from "../../shared/personal-groups.ts";
 import { MemoryModule } from "./memory.ts";
 import { ProjectionStore } from "./projection.ts";
@@ -32,7 +33,7 @@ import { retentionKey } from "./call-retention.ts";
 import { BudgetSpent, MAINTAIN_DAILY_TOKENS, TruncatedOutput, assistantCompletion, jsonObject, maintainUsage, tokens } from './assistant-model.ts';
 import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
-import { publicItem, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
+import { publicItem, publicTopic, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
 import { memoryId } from './memory-delete.ts';
 import { channelOrigin } from './channel-tasks.ts';
 import { opensDocument, sharedPrompt } from './memory-shares.ts';
@@ -349,6 +350,7 @@ export class TaskRuntime {
         store.run("UPDATE agent_inboxes SET active_task_id=NULL WHERE active_task_id=?", task.id);
       }
       for (const call of store.all("SELECT * FROM tool_calls WHERE status='executing'")) {
+        if (this.interruptedGroupCli(call)) continue;
         if (String(call.tool_name).startsWith("pi.")) {
           const aborted = JSON.stringify({ error: "扩展工具执行因运行中断未完成" });
           store.run("UPDATE tool_calls SET status='failed',result_json=?,result_hash=? WHERE id=?", aborted, hash(aborted), call.id);
@@ -877,6 +879,10 @@ export class TaskRuntime {
     const group = this.groupPrompt?.(taskId);
     if (group) return { systemPrompt: [group, SECRET_SYSTEM_RULE, JSON.stringify(profile),
       commonToolPrompt(allDirectory.find(peer => peer.id === bot.id)?.capabilities ?? [], "group")].join("\n"), volatilePrompt: "" };
+    // A descendant has no delivery of its own. A recall or working note cached
+    // before an external member joined is not safe to replay in this audience.
+    if (audience === "public" && executionOrigin(this.store, taskId))
+      return { systemPrompt: ["这是公开群任务的子任务，仅使用本次提供的群资料。", SECRET_SYSTEM_RULE, JSON.stringify(profile)].join("\n"), volatilePrompt: "" };
     const origin = this.taskOrigin(taskId);
     const granted = allDirectory.find((peer) => peer.id === bot.id)?.capabilities ?? [];
     const capabilities = [...new Set([...granted, "job.start", "job.list", "job.message", "job.stop", ...(origin === "owner" && audience === "private" ? ["job.archive","job.restore"] : []), ...(origin === "job" ? ["job.report", "job.progress"] : [])])];
@@ -1398,7 +1404,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (document && !publicItem(this.store, "document", document)) throw new Error("群聊中不能修改主人的文档，请主人在私聊或 NexBot 里处理");
   }
   assertTopicTool(taskId: string, action: string, args: Record<string,unknown>) {
-    if ((action === "cli.start" || action === "cli.send") && args.team && taskAudience(this.store, taskId) === "public") {
+    if ((action === "cli.start" || action === "cli.send") && args.team && publicTopic(this.store, taskId)) {
       throw new Error("多 Agent 协作派活仅限私聊");
     }
   }
@@ -1506,6 +1512,17 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (ask) this.onApproval?.(callId);
     this.changed(); return this.store.get("SELECT * FROM tool_calls WHERE id=?", callId)!;
   }
+  // An interrupted CLI operation may already have reached the device. Return an
+  // explicit unknown outcome to the worker instead of replaying it, or blocking
+  // the entire group FIFO behind a private-chat reconciliation UI.
+  private interruptedGroupCli(call: Row) {
+    if (!String(call.tool_name).startsWith("cli.") || !executionOrigin(this.store, call.task_id)) return false;
+    const result = JSON.stringify({ code: "unknown", error: "设备调用中断，操作可能已生效。不要重发，先用 cli.list 和 cli.read 核对本群派活。" });
+    this.store.run(`UPDATE tool_calls SET status='failed',result_json=?,result_hash=?,version=version+1
+      WHERE id=? AND status='executing'`, result, hash(result), call.id);
+    return true;
+  }
+
   private isRecoverableTool(call: Row): boolean {
     const name = String(call.tool_name);
     if (RECOVERABLE_TOOLS.has(name)) return true;
@@ -1524,6 +1541,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (!rows.length) return;
     this.store.transaction(() => {
       for (const call of rows) {
+        if (this.interruptedGroupCli(call)) continue;
         const callId = String(call.id);
         const targetTaskId = String(call.task_id || taskId);
         if (String(call.tool_name).startsWith("pi.")) {

@@ -1,4 +1,5 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
+import { groupSession, publicGroupSession } from "../group-dispatch.ts";
 import { mobileDeviceSubtitle, mobileSessionTitle, requestPreview, type NotificationTextOptions } from "../notification-preview.ts";
 import { markMobileRoots } from "./mobile-notify.ts";
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
@@ -1902,8 +1903,9 @@ export class CliAgentHub {
         ...(message.always === true && message.kind === "permission" ? { always: true } : {}),
         createdAt: at, expiresAt,
       };
-      let claimed = false;
-      if (created.kind === "permission" && this.reviewPermission) {
+      // Group permissions always stay with the owner, including team workers.
+      let claimed = !!groupSession(this.store, created.key);
+      if (!claimed && created.kind === "permission" && this.reviewPermission) {
         try { claimed = message.secret !== undefined || this.reviewPermission(created); }
         catch { claimed = true; /* leave the card to the owner, never a second reviewer */ }
       }
@@ -2812,6 +2814,7 @@ export class CliAgentHub {
     // Inject automatic memory context only on the first plain user send of a new session.
     const provider = this.autoContextProvider;
     if (!provider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
+    if (publicGroupSession(this.store, sessionKey)) return { args, consumedFreshKey: sessionKey };
     const origText = rec.text;
     const trimmedStart = origText.trimStart();
     // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
@@ -2896,7 +2899,7 @@ export class CliAgentHub {
       throw new CliOpError("stopped");
     }
 
-    if (!ctx) return { args, consumedFreshKey: sessionKey };
+    if (!ctx || publicGroupSession(this.store, sessionKey)) return { args, consumedFreshKey: sessionKey };
     const safeCtx = ctx.replace(/<\/nexbot-memory-context\b/gi, "<\\/nexbot-memory-context");
     const clipped = this.clipUtf8(safeCtx, remainingBytes).trim();
     if (!clipped) {

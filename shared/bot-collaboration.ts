@@ -27,6 +27,8 @@ export interface BotCollaborationMember extends CliTeamReviewView {
 }
 
 export interface BotCollaboration {
+  /** Native group card anchor, absent for private work. */
+  group?: { id: string; messageId: string };
   /** The dispatch ID; the chat's `cli-dispatch-start:<id>` message is where the card belongs. */
   id: string;
   botId: string;
@@ -46,7 +48,7 @@ export interface BotCollaboration {
   group?: { id: string; messageId: string };
 }
 
-/** GET /api/bots/collaborations?botId= : every Bot's open ones, then the most recently ended of that Bot. */
+/** Every Bot's open work, for the contact list, then the most recently ended of `groupId` or `botId`: the chat on screen. */
 export interface BotCollaborationList {
   collaborations: BotCollaboration[];
 }

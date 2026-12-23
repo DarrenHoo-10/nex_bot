@@ -1,3 +1,4 @@
+import { publicGroupSession } from "../group-dispatch.ts";
 // NexAgent `nex memory` and `nex kb` Core RPC service.
 // Bridges device-forwarded `cli.memory.call` and `cli.kb.call` RPCs from live
 // NexBot-launched CLI/MCP sessions to `UnifiedMemoryService` and `WikiKnowledgeService`.
@@ -203,6 +204,7 @@ export class CliMemoryKbService {
 
   private handleMemory: MemoryCallHandler = async (deviceId, ref, command, args) => {
     const sessionKey = cliKey(deviceId, ref);
+    if (publicGroupSession(this.store, sessionKey)) return { ok: false, error: "含外部 Bot 的群协作不能访问私人记忆和知识库" };
     const actor = `cli-session:${sessionKey}`;
 
     try {
@@ -588,6 +590,7 @@ export class CliMemoryKbService {
 
   private handleKb: KbCallHandler = async (deviceId, ref, command, args) => {
     const sessionKey = cliKey(deviceId, ref);
+    if (publicGroupSession(this.store, sessionKey)) return { ok: false, error: "含外部 Bot 的群协作不能访问私人记忆和知识库" };
     const actor = `cli-session:${sessionKey}`;
 
     try {

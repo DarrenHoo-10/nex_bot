@@ -1,9 +1,10 @@
 // The work an Agent hands to an Agent session (design: docs/design/bot-agent-link.md). No Agent owns a session or a
-// directory: every Agent may drive every session, and the only rule is one open dispatch per session.
+// directory in private chats. Native groups have a separate session scope and return queue.
 //
 // A cli.send with a title opens a dispatch. When the session ends a turn after that send, the session's last reply
 // is recorded and the Agent that dispatched it is woken in the conversation it dispatched from, to review the result
 // with cli.review. What the user does in the Agent area is never restricted.
+import { checkGroupCli, createGroupCard, executionOrigin, groupSession } from "../group-dispatch.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -65,6 +66,8 @@ export type BotLinkChangeScope = "state" | "dispatch";
 
 export interface BotLinkHooks {
   inputGuard?: CliInputGuard;
+  groupResult?(row: Row): void;
+  withdrawGroupResult?(dispatchId: string): void;
   /** AgentModule.systemInput: a deduplicated system input that wakes the Agent in a conversation. */
   systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId?: string, display?: string): { taskId: string; conversationId: string } | null;
   /** Returns or creates the Agent's open main conversation (AgentModule.mainConversation). */
@@ -463,10 +466,18 @@ export class BotLinks {
     }
   }
 
+  private groupDispatch(dispatchId: string) {
+    return !!this.store.get("SELECT 1 FROM bot_cli_dispatches WHERE id=? AND group_id IS NOT NULL", dispatchId);
+  }
+
   private notifyCancelled(rows: readonly CancelledDispatch[], reason: string) {
     for (const row of rows) {
       this.clearTimer(row.id);
       this.withdrawTrustEntry(row.id);
+      if (this.groupDispatch(row.id)) {
+        this.hooks.withdrawGroupResult?.(row.id);
+        continue;
+      }
       try {
         this.hooks.publish(
           row.botId,
@@ -521,8 +532,26 @@ export class BotLinks {
     this.hooks.changed("dispatch");
   }
 
+  checkScope(call: Row, args: Record<string, unknown>) {
+    const delivery = checkGroupCli(this.store, call.task_id, String(call.tool_name), args, () => this.hooks.changed());
+    if (delivery && delivery.bot_id !== call.bot_id) throw new Error("请交给本群负责 Bot 操作");
+    return delivery;
+  }
+
+  bindGroupStart(call: Row, args: Record<string, unknown>, opId: string) {
+    const group = this.checkScope(call, args);
+    if (!group || !this.store.run("UPDATE cli_agent_ops SET group_id=? WHERE id=? AND status='sent'", group.group_id, opId).changes)
+      throw new Error("无法登记群会话");
+  }
+
   /** Records a Bot-started or untitled Bot-sent session so permission requests during that turn route to the Bot. */
   recordBotActivity(call: Row, key: string) {
+    const group = executionOrigin(this.store, call.task_id);
+    if (group) {
+      this.store.run("INSERT OR IGNORE INTO group_cli_sessions(session_key,group_id) VALUES(?,?)", key, group.group_id);
+      if (groupSession(this.store, key) !== group.group_id) throw new Error("会话不属于本群");
+      return;
+    }
     if (this.closed) return;
     const botId = String(call.bot_id);
     const task = call.task_id ? this.store.get("SELECT conversation_id,authorized_session_id FROM tasks WHERE id=?", call.task_id) : undefined;
@@ -585,7 +614,7 @@ export class BotLinks {
     });
     if (!accepted) return { accepted: false };
     this.clearTimer(dispatchId);
-    this.hooks.publish(String(accepted.bot_id), `派活「${String(accepted.title)}」用户已确认完成`, `cli-dispatch-accepted:${dispatchId}:${String(accepted.sent_at)}`);
+    if (!this.groupDispatch(dispatchId)) this.hooks.publish(String(accepted.bot_id), `派活「${String(accepted.title)}」用户已确认完成`, `cli-dispatch-accepted:${dispatchId}:${String(accepted.sent_at)}`);
     this.hooks.changed("dispatch");
     return { accepted: true, id: dispatchId, key: String(accepted.session_key) };
   }
@@ -637,11 +666,15 @@ export class BotLinks {
   // cli.list
 
   /** cli.list: every session, with its open dispatch (who sent it, title, status, reworks). */
-  listFor(sessions: CliSessionView[]) {
+  listFor(sessions: CliSessionView[], groupId?: string) {
     const names = new Map(this.store.all("SELECT id,name FROM bots WHERE status='active' AND id NOT IN (SELECT bot_id FROM external_bots)").map((row) => [String(row.id), String(row.name)]));
     const open = new Map<string, Row>();
     for (const row of this.store.all(`SELECT id,bot_id,session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
-    return sessions.map((session) => {
+    // Worker sessions are driven by the team scheduler. Only the lead session takes Bot input.
+    const scoped = new Set((groupId
+      ? this.store.all("SELECT session_key FROM group_cli_sessions WHERE group_id=?", groupId)
+      : this.store.all("SELECT session_key FROM group_cli_scope")).map(row => row.session_key));
+    return sessions.filter(session => scoped.has(session.key) === !!groupId).map((session) => {
       const row = open.get(session.key);
       return { session, ...(row ? { dispatch: { dispatchId: String(row.id), by: { botId: String(row.bot_id), name: names.get(String(row.bot_id)) ?? "" }, title: String(row.title), status: String(row.status), reworks: Number(row.rework_count) } } : {}) };
     });
@@ -728,7 +761,10 @@ export class BotLinks {
       const reviewingRows = this.store.all(
         `SELECT d.id,d.bot_id,d.session_key,d.title,d.sent_at
          FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
-         WHERE b.workspace_id=? AND b.owner_user_id=? AND d.status='reviewing' AND d.updated_at<=?`,
+         WHERE b.workspace_id=? AND b.owner_user_id=? AND d.status='reviewing' AND d.updated_at<=?
+           AND (d.group_id IS NULL OR (d.delivered_at IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM group_deliveries q WHERE q.dispatch_id=d.id AND q.status IN ('queued','running')
+           )))`,
         this.store.workspace, this.store.owner, reviewingCutoff,
       );
       for (const row of reviewingRows) {
@@ -754,6 +790,7 @@ export class BotLinks {
   /** cli.send by an Agent. `deliver` puts the text into the session (hub.send). */
   async send(call: Row, key: string, args: Record<string, unknown>, deliver: () => Promise<unknown>, gitBase?: string): Promise<Record<string, unknown>> {
     const botId = String(call.bot_id);
+    const group = this.checkScope({ ...call, tool_name: "cli.send" }, { ...args, key });
     const title = typeof args.title === "string" ? args.title.trim() : "";
     const textBody = typeof args.text === "string" ? args.text : "";
     const hash = textBody.trim() ? dispatchPromptHash(textBody) : null;
@@ -772,6 +809,7 @@ export class BotLinks {
         const at = this.clock();
         const base = this.turnBase(key);
         this.store.insert("bot_cli_dispatches", {
+          ...(group && createGroupCard(this.store, group, title)),
           id: dispatchId, bot_id: botId, session_key: key, git_base: gitBase ?? null, conversation_id: conversationId === null ? null : String(conversationId),
           session_id: task?.authorized_session_id === undefined || task.authorized_session_id === null ? null : String(task.authorized_session_id),
           title: Array.from(title).slice(0, DISPATCH_TITLE_MAX).join(""), done_when_json: JSON.stringify(criteria), team_runs_json: "[]", status: "running", rework_count: 0,
@@ -786,7 +824,11 @@ export class BotLinks {
       try { if (!queued) await deliver(); }
       catch (error) {
         if (definite(error)) {
-          this.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
+          this.store.transaction(() => {
+            if (group) this.store.run(`UPDATE group_messages SET deleted_at=? WHERE id=(
+              SELECT group_message_id FROM bot_cli_dispatches WHERE id=?)`, now(), dispatchId);
+            this.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
+          });
         } else {
           // A question still waiting for the user on this session is superseded by the new work (which may have gone through).
           this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND status='needs_user' AND id!=?", this.clock(), key, dispatchId);
@@ -798,7 +840,7 @@ export class BotLinks {
       this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND status='needs_user' AND id!=?", this.clock(), key, dispatchId);
       this.activeBotSessions.delete(key);
       const savedTitle = Array.from(title).slice(0, DISPATCH_TITLE_MAX).join("");
-      this.hooks.publish(botId, `已派发到 NexAgent：${savedTitle}`, `cli-dispatch-start:${dispatchId}`);
+      if (!group) this.hooks.publish(botId, `已派发到 NexAgent：${savedTitle}`, `cli-dispatch-start:${dispatchId}`);
       this.hooks.changed("dispatch");
       return { sent: true, key, dispatchId, ...(queued && { queued: true }) };
     }
@@ -855,6 +897,7 @@ export class BotLinks {
 
   /** cli.review by the Agent that dispatched the work. `deliver` sends rework text into the session. */
   async review(call: Row, args: Record<string, unknown>, deliver: (text: string) => Promise<unknown>): Promise<Record<string, unknown>> {
+    this.checkScope({ ...call, tool_name: "cli.review" }, args);
     const botId = String(call.bot_id), key = String(args.key), verdict = String(args.verdict);
     const text = String(args.text ?? "").trim();
     const taskId = typeof call.task_id === "string" && call.task_id.trim() ? call.task_id.trim() : null;
@@ -923,7 +966,7 @@ export class BotLinks {
       return { reviewed: true, key, dispatchId: prepared.dispatchId, status: "running", reworks: Number(prepared.row.rework_count) + 1 };
     }
     // The question shows in the dispatching Agent's own chat (it is not woken again by its own notice).
-    this.hooks.publish(botId, `需要你决定（${String(prepared.row.title)}）：${prepared.question}`, `cli-dispatch-question:${prepared.dispatchId}:${String(prepared.row.sent_at)}`);
+    if (!prepared.row.group_id) this.hooks.publish(botId, `需要你决定（${String(prepared.row.title)}）：${prepared.question}`, `cli-dispatch-question:${prepared.dispatchId}:${String(prepared.row.sent_at)}`);
     this.hooks.changed("dispatch");
     return { reviewed: true, key, dispatchId: prepared.dispatchId, status: "needs_user" };
   }
@@ -932,7 +975,7 @@ export class BotLinks {
   // Bot-mediated approval of NexAgent permission requests
 
   private onRequestCreated(req: CliRequestView) {
-    if (this.closed || this.hub.automationPaused()) return;
+    if (this.closed || this.hub.automationPaused() || groupSession(this.store, req.key)) return;
     if (req.kind !== "permission" || req.tool.startsWith(CORE_REQUEST_PREFIX)) return;
     if (this.botHeldApprovals.has(req.id) || this.seenApprovalRequests.has(req.id)) return;
     // Leave team-worker approvals to their coordinating lead session (CliAgentTeamScheduler).
@@ -1527,6 +1570,11 @@ export class BotLinks {
     const previous = this.seen.get(event.key);
     this.seen.set(event.key, { turn: event.turn, endedAt: event.endedAt });
     const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status='running'", event.key);
+    if (!row && this.store.get(`SELECT 1 FROM group_cli_sessions s WHERE s.session_key=?
+        AND NOT EXISTS(SELECT 1 FROM native_groups g WHERE g.id=s.group_id)`, event.key)) {
+      this.store.audit("group.dispatch.drop", "cli_session", event.key, { turn: event.turn });
+      return;
+    }
     if (!row || this.checkTrustQueue(event.key) || this.hasActiveTeamRun(String(row.id))) return;
     // The computer restarted and counts turns from 1 again: the first turn it reports is a new one.
     const restarted = !!previous && event.turn <= previous.turn && event.endedAt > previous.endedAt;
@@ -1631,7 +1679,7 @@ export class BotLinks {
     ).changes;
     if (!changed) return;
     this.clearTimer(String(row.id));
-    this.hooks.publish(String(row.bot_id), `需要你决定（${row.title}）：${question}`, `cli-dispatch-recovery:${row.id}:${row.sent_at}`);
+    if (!row.group_id) this.hooks.publish(String(row.bot_id), `需要你决定（${row.title}）：${question}`, `cli-dispatch-recovery:${row.id}:${row.sent_at}`);
     this.hooks.changed("dispatch");
   }
 
@@ -1807,7 +1855,7 @@ export class BotLinks {
     const failures = checks.filter((check) => check.ok === false);
     // Only a normal turn end authorizes another automatic round. Recovery may have
     // lost the end reason, and interruption or team cancellation must stay stopped.
-    const canRework = () => event?.reason === "end" && !this.hub.automationPaused()
+    const canRework = () => !row.group_id && event?.reason === "end" && !this.hub.automationPaused()
       && this.latestEndedTeamRun(dispatchId)?.status !== "cancelled"
       && this.hub.session(key)?.state === "idle";
     let rework = failures.length && canRework() && Number(row.rework_count) < REWORK_MAX
@@ -1831,7 +1879,7 @@ export class BotLinks {
       const changed = this.store.run(
         `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,
                 checks_json=?,git_changes_json=COALESCE(?,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
-         WHERE id=? AND status='running' AND after_turn=? AND sent_at=? AND bot_id=?`,
+         WHERE id=? AND status='running' AND after_turn=? AND sent_at=? AND (bot_id=? OR group_id IS NOT NULL)`,
         event?.turn ?? null, event?.reason ?? "end", event?.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError),
         resultText, JSON.stringify(checks), changes ? JSON.stringify(changes) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
       ).changes;
@@ -1949,6 +1997,19 @@ export class BotLinks {
 
   private deliver(row: Row) {
     const dispatchId = String(row.id), botId = String(row.bot_id);
+    if (row.group_id) {
+      if (!this.hooks.groupResult) throw new Error("未配置群协作投递");
+      this.hooks.groupResult(row);
+      return;
+    }
+    // Pre-v131 groups had no dispatch metadata. Never fall back to private chat for them.
+    if (row.conversation_id && this.store.get(`SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id
+        WHERE t.conversation_id=? AND o.execution=1`, row.conversation_id)) {
+      this.store.audit("group.dispatch.drop", "dispatch", dispatchId, { reason: "legacy_group" });
+      this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=?", this.clock(), dispatchId);
+      this.hooks.changed("dispatch");
+      return;
+    }
     const attempts = Number(row.delivery_attempts ?? 0);
     const cancel = () => {
       this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=? AND status='reviewing'", this.clock(), dispatchId);

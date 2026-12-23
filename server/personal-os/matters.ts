@@ -132,6 +132,7 @@ export function importMatters(store: CoreStore, input: { projectKey: string; pag
 
 export type MatterHub = Pick<CliAgentHub, 'items' | 'recentItems'>;
 export const visibleTurn = `s.hidden=0 AND t.ended_at IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM group_cli_scope g WHERE g.session_key=t.session_key)
   AND NOT EXISTS (SELECT 1 FROM cli_team_workers w WHERE w.session_key=t.session_key)`;
 
 function exchange(items: CliItem[], turnId: string, detail = false) {

@@ -34,7 +34,7 @@ import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
-import { groupLeadSchema, groupSchema } from "./group-schema.ts";
+import { groupDispatchSchema, groupLeadSchema, groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { matterSchema } from "./matter-schema.ts";
@@ -1393,6 +1393,10 @@ CREATE TABLE personal_connector_deliveries (
       CREATE INDEX IF NOT EXISTS cli_team_mail_delivery ON cli_team_mail(delivery_request_id) WHERE delivery_request_id IS NOT NULL;`;
       applyCliAdditions(schema);
       this.insert("schema_migrations", { version: 130, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=131")) this.transaction(() => {
+      this.db.exec(groupDispatchSchema);
+      this.insert("schema_migrations", { version: 131, checksum: hash(groupDispatchSchema), applied_at: now() });
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

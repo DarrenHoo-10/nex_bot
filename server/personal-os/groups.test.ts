@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreStore, hash } from "./store.ts";
+import { taskAudience } from "./memory-scope.ts";
 import { commonToolPrompt } from "./tool-catalog.ts";
 import { GroupChats } from "./groups.ts";
 import type { GroupHistory, PersonalGroup } from "../../shared/personal-groups.ts";
@@ -62,6 +63,93 @@ function fixture() {
 const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe("native group routing", () => {
+  it("serializes a pair across recovery, isolates other pairs and gives retries fresh task IDs", async () => {
+    const f = fixture();
+    const first = f.send("第一条"), second = f.send("第二条"), third = f.send("第三条");
+    const other = f.send("另一位", [f.a]);
+    await drain();
+    const original = f.deliveryTask(first.id, f.b);
+    expect(original).toBeTruthy();
+    expect(f.deliveryTask(other.id, f.a)).toBeTruthy();
+    expect(f.deliveryTask(second.id, f.b)).toBe("");
+    expect(taskAudience(f.store, original)).toBe("private");
+    const task = (key: string) => f.store.get("SELECT conversation_id,objective FROM tasks WHERE id=?", key)!;
+    f.finish(original, "第一次回答");
+    f.service.recover();
+    await drain();
+    const next = f.deliveryTask(second.id, f.b);
+    expect(task(next).conversation_id).toBe(task(original).conversation_id);
+    expect(task(next).objective).not.toMatch(/第一条|第一次回答/);
+    expect(f.deliveryTask(third.id, f.b)).toBe("");
+    f.finish(next, "暂不可用", "failed");
+    const deliveryId = f.history().deliveries.find(d => d.messageId === second.id)!.id;
+    f.mutate("retry", { groupId: f.groupId, messageId: second.id, deliveryId });
+    await drain();
+    const retry = f.deliveryTask(second.id, f.b);
+    expect(retry).not.toBe(next);
+    expect(task(retry).conversation_id).toBe(task(original).conversation_id);
+    f.finish(retry, "重试成功");
+    await drain();
+    expect(f.deliveryTask(third.id, f.b)).toBeTruthy();
+  });
+
+  it.each([true, false])("records one owner-only dispatch decision (%s) and resumes once per root", async allow => {
+    const f = fixture(), groupId = f.groupId, external = f.external("dot");
+    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, external] });
+    const root = f.send("请开发", [f.b, f.a]);
+    await drain();
+    const lead = f.deliveryTask(root.id, f.b), member = f.deliveryTask(root.id, f.a);
+    const check = (task: string, action = "cli.start") => f.service.checkToolScope(task, action, { team: true });
+    expect(taskAudience(f.store, lead)).toBe("public");
+    for (const action of ["cli.start", "cli.send", "cli.read", "cli.list", "cli.review", "cli.interrupt", "cli.approve"])
+      expect(() => check(member, action)).toThrow(/负责 Bot/);
+    expect(() => check(lead, "memory.read")).toThrow();
+    expect(() => check(lead)).toThrow(/等主人确认/);
+    expect(() => check(lead)).toThrow(/等主人确认/);
+    expect(f.history().dispatchConsent).toEqual({ botId: f.b, externalIds: [external] });
+    const actor = { ...f.actor, bot: external };
+    expect(f.service.handle("history", { groupId }, actor)).not.toHaveProperty("dispatchConsent");
+    expect(() => f.service.handle("dispatch-consent", { groupId, allow }, actor)).toThrow();
+    for (let i = 0; i < 2; i++) f.service.handle("dispatch-consent", { groupId, allow }, f.actor);
+    expect(f.history().dispatchConsent).toBeUndefined();
+    f.finish(lead, "等待确认");
+    await drain();
+    const rows = f.store.all(`SELECT t.id,t.objective FROM tasks t JOIN group_deliveries d ON t.id=d.task_id
+      WHERE d.stage LIKE 'consent:%' AND d.root_id=?`, root.rootId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].objective).toContain(allow ? "已允许" : "文字方式");
+    const resumed = String(rows[0].id);
+    if (allow) expect(() => check(resumed)).not.toThrow();
+    else expect(() => check(resumed)).toThrow(/文字方式/);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b, external, f.external("grok")] });
+    expect(() => check(resumed)).toThrow(allow ? /等主人确认/ : /文字方式/);
+  });
+
+  it("does not authorize dispatch from a private Bot's group.send root", async () => {
+    const f = fixture();
+    const source = f.store.accept(f.store.createConversation(f.a), "转发", randomUUID());
+    const sent = f.tool("send", f.a, source, { groupId: f.groupId, content: "请派活", mentions: [f.b] });
+    await drain();
+    expect(() => f.service.checkToolScope(f.deliveryTask(sent.id, f.b), "cli.start", {})).toThrow(/主人在本群/);
+  });
+
+  it("preserves the owner's root and distinguishes a direct external request from authorization", async () => {
+    const f = fixture(), groupId = f.groupId, external = f.external("dot");
+    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, external] });
+    const root = f.send("先看看方案", [external]);
+    await drain();
+    const reply = f.service.externalSend(external, groupId, { opKey: randomUUID(), content: "直接动手", mentions: [f.b] });
+    await drain();
+    const task = f.deliveryTask(reply.id, f.b);
+    expect(reply.rootId).toBe(root.rootId);
+    expect(f.service.prompt(task)).toContain("本次由 Bot 消息触发");
+    expect(f.service.prompt(task)).toContain(root.id);
+    expect(() => f.service.checkToolScope(task, "cli.start", {})).toThrow(/等主人确认/);
+    f.mutate("stop", { groupId, messageId: root.id });
+    expect(f.history().dispatchConsent).toBeUndefined();
+    expect(() => f.service.handle("dispatch-consent", { groupId, allow: true }, f.actor)).toThrow(/没有待确认/);
+  });
+
   it("selects the first local Bot in submitted order and replaces inaccessible leads", () => {
     const f = fixture(), ext = f.external("dot");
     const members = [ext, ...[f.a, f.b].sort().reverse()];
@@ -328,12 +416,15 @@ describe("native group routing", () => {
     expect(f.service.prompt(lead)).toContain("分工示例");
     expect(f.service.prompt(lead)).toContain("定时查看");
     const prompt = f.service.prompt(lead) + commonToolPrompt(["cli.start", "cli.send", "device.exec", "agent.delegate"], "group");
-    expect(prompt).not.toMatch(/NexAgent|cli\.send|agent\.delegate/);
+    expect(prompt).toContain("cli.send");
+    expect(prompt).toContain("主人本轮没有要求动手");
+    expect(prompt).not.toContain("agent.delegate");
     expect(() => f.service.checkToolScope(lead, "agent.delegate", {})).toThrow();
     const request = f.tool("send", f.b, lead, { groupId, content: "分工", mentions: [dot, grok, f.a] });
     await drain();
     const peer = f.deliveryTask(request.id, f.a);
     expect(f.service.prompt(peer)).not.toContain("分工示例");
+    f.finish(lead, "已分工");
     f.finish(peer, "本地结果");
     const reply = { opKey: randomUUID(), content: "外部结果" };
     f.service.externalSend(dot, groupId, reply);
@@ -344,6 +435,11 @@ describe("native group routing", () => {
     expect(result).toContain("外部结果");
     expect(result).toContain("grok · 外部 Bot 未回复");
     expect(f.history().messages.filter(m => m.senderId === dot)).toHaveLength(1);
+    f.finish(f.deliveryTask(request.id, f.b), "已汇总");
+    const next = f.send("另一个问题");
+    await drain();
+    const following = f.store.get("SELECT objective FROM tasks WHERE id=?", f.deliveryTask(next.id, f.b));
+    expect(following?.objective).not.toMatch(/本地结果|外部结果/);
   });
 });
 

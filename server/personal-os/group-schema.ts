@@ -113,3 +113,55 @@ CREATE TABLE external_bot_delegations (
 ) STRICT;
 CREATE INDEX external_delegations_open ON external_bot_delegations(bot_id,message_seq) WHERE closed_at IS NULL;
 `;
+
+// v131. The session and dispatch labels deliberately survive group deletion. A late
+// device event must never turn a former group session into a private or external one.
+export const groupDispatchSchema = `
+CREATE TABLE group_conversations (
+  group_id TEXT NOT NULL REFERENCES native_groups(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL REFERENCES bots(id), conversation_id TEXT NOT NULL UNIQUE REFERENCES conversations(id),
+  through_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(group_id,bot_id)
+) STRICT;
+ALTER TABLE group_deliveries ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE group_deliveries ADD COLUMN dispatch_id TEXT;
+ALTER TABLE group_deliveries ADD COLUMN dispatch_sent_at INTEGER;
+CREATE INDEX group_serial ON group_deliveries(group_id,bot_id,status);
+CREATE INDEX group_dispatch_delivery ON group_deliveries(dispatch_id) WHERE dispatch_id IS NOT NULL;
+ALTER TABLE native_groups ADD COLUMN dispatch_consent INTEGER CHECK(dispatch_consent IN (0,1));
+CREATE TABLE group_dispatch_waits (
+  group_id TEXT NOT NULL REFERENCES native_groups(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL, root_id TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
+  PRIMARY KEY(group_id,root_id)
+) STRICT;
+CREATE TRIGGER group_wait_sync AFTER INSERT ON group_dispatch_waits BEGIN
+  INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER));
+END;
+CREATE TRIGGER group_reset_consent AFTER INSERT ON group_members
+WHEN EXISTS(SELECT 1 FROM external_bots WHERE bot_id=NEW.bot_id) BEGIN
+  UPDATE native_groups SET dispatch_consent=NULL WHERE id=NEW.group_id AND dispatch_consent=1;
+END;
+CREATE TABLE group_cli_sessions (session_key TEXT PRIMARY KEY, group_id TEXT NOT NULL) STRICT;
+CREATE INDEX group_cli_group ON group_cli_sessions(group_id);
+-- The device can acknowledge a start after a timeout or Core restart.
+ALTER TABLE cli_agent_ops ADD COLUMN group_id TEXT;
+CREATE TRIGGER group_cli_started AFTER UPDATE OF session_key ON cli_agent_ops
+WHEN NEW.group_id IS NOT NULL AND NEW.status='succeeded' AND NEW.session_key IS NOT NULL BEGIN
+  INSERT OR IGNORE INTO group_cli_sessions(session_key,group_id) VALUES(NEW.session_key,NEW.group_id);
+END;
+-- A worker start may already have succeeded on the device while the scheduler
+-- is still recovering its session key from the operation receipt.
+CREATE INDEX group_worker_start ON cli_team_dispatches(start_op_id) WHERE start_op_id IS NOT NULL;
+CREATE VIEW group_cli_scope AS
+  SELECT session_key,group_id FROM group_cli_sessions
+  UNION ALL
+  SELECT w.session_key,g.group_id FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+    JOIN group_cli_sessions g ON g.session_key=r.lead_key WHERE w.session_key IS NOT NULL
+  UNION ALL
+  SELECT op.session_key,g.group_id FROM cli_agent_ops op JOIN cli_team_dispatches d ON d.start_op_id=op.id
+    JOIN cli_team_workers w ON w.id=d.worker_id JOIN cli_team_runs r ON r.id=w.run_id
+    JOIN group_cli_sessions g ON g.session_key=r.lead_key WHERE op.status='succeeded' AND op.session_key IS NOT NULL;
+ALTER TABLE bot_cli_dispatches ADD COLUMN group_id TEXT;
+ALTER TABLE bot_cli_dispatches ADD COLUMN group_root_id TEXT;
+ALTER TABLE bot_cli_dispatches ADD COLUMN group_message_id TEXT;
+CREATE INDEX group_dispatch_history ON bot_cli_dispatches(group_id,updated_at) WHERE group_id IS NOT NULL;
+`;
