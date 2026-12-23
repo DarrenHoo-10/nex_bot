@@ -58,6 +58,11 @@ public struct LibraryBlock: Decodable, Sendable, Identifiable {
     public let kind: Kind
     public let rows: [[String]]?
     public let sourceIds: [String]
+
+    public init(id: String, text: String, kind: Kind, rows: [[String]]? = nil, sourceIds: [String] = []) {
+        self.id = id; self.text = text; self.kind = kind
+        self.rows = rows; self.sourceIds = sourceIds
+    }
 }
 
 public struct LibraryChapter: Decodable, Sendable, Identifiable {
@@ -458,11 +463,28 @@ extension CoreClient {
         public let count: Int
         public let bookDeleted: Bool
     }
-    public func createLibraryBook(title: String, description: String? = nil, indexContent: String? = nil) async throws -> LibraryCreateBookResult {
+    public func createLibraryBook(title: String, cover: LibraryCover? = nil, description: String? = nil, indexContent: String? = nil) async throws -> LibraryCreateBookResult {
         var payload: [String: String] = ["title": title]
+        payload["cover"] = cover?.rawValue
         if let description, !description.isEmpty { payload["description"] = description }
         if let indexContent, !indexContent.isEmpty { payload["indexContent"] = indexContent }
         return try await post("/api/memory/library/create-book", body: payload)
+    }
+    public struct LibraryUpdateBookResult: Decodable, Sendable {
+        public let ok: Bool
+        public let bookId, documentId: String
+        public let version: Int
+        public let warnings: [String]
+    }
+    public func updateLibraryBook(book: String, title: String? = nil, cover: LibraryCover? = nil,
+                                  content: String? = nil, expectedVersion: Int? = nil) async throws -> LibraryUpdateBookResult {
+        struct Body: Encodable, Sendable {
+            let book: String
+            let title, cover, content: String?
+            let expectedVersion: Int?
+        }
+        let body = Body(book: book, title: title, cover: cover?.rawValue, content: content, expectedVersion: expectedVersion)
+        return try await post("/api/memory/library/update-book", body: body)
     }
     public func createLibraryPage(book: String, targetKind: String? = nil, title: String, slug: String? = nil, summary: String? = nil, content: String) async throws -> LibraryCreatePageResult {
         var payload: [String: String] = ["book": book, "title": title, "content": content]
@@ -471,7 +493,7 @@ extension CoreClient {
         if let summary, !summary.isEmpty { payload["summary"] = summary }
         return try await post("/api/memory/library/create-page", body: payload)
     }
-    public func updateLibraryPage(book: String, targetKind: String? = nil, page: String? = nil, title: String, summary: String? = nil, content: String, expectedVersion: Int? = nil) async throws -> LibraryUpdatePageResult {
+    public func updateLibraryPage(book: String, targetKind: String? = nil, page: String? = nil, title: String? = nil, summary: String? = nil, content: String, expectedVersion: Int? = nil) async throws -> LibraryUpdatePageResult {
         struct Body: Encodable, Sendable {
             let book: String
             let targetKind, page, title, summary, content: String?

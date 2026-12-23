@@ -75,12 +75,6 @@ struct MemoryBookshelf: View {
     @State private var searchError: String?
     @State private var retry = 0
     @State private var selection: ShelfItem?
-    @State private var showingCreateBook = false
-    @State private var newBookTitle = ""
-    @State private var newBookDesc = ""
-    @State private var newBookContent = ""
-    @State private var creatingBook = false
-    @State private var createBookError: String?
     @FocusState private var searching: Bool
 
     private var books: [LibraryBookSummary] {
@@ -131,7 +125,6 @@ struct MemoryBookshelf: View {
         .libraryBack(back)
         .libraryFind(enabled: visible && !browsing && !searching && selection == nil) { searching = true }
         .sheet(item: $selection) { selected in LibraryItemSheet(model: model, itemID: selected.id) }
-        .sheet(isPresented: $showingCreateBook) { createBookSheet }
         .onChange(of: shelf.revision) { _, _ in
             selection = nil
             if case .contributor(let name) = section, !contributors.contains(where: { $0.name == name }) { select(.books) }
@@ -235,53 +228,6 @@ struct MemoryBookshelf: View {
         }
     }
 
-    private var createBookSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("新建知识库").font(.headline)
-                Spacer()
-                Button("取消") { showingCreateBook = false }.buttonStyle(.plain)
-            }
-            TextField("书名（例如：前端规范）", text: $newBookTitle).textFieldStyle(.roundedBorder)
-            TextField("简介（可选）", text: $newBookDesc).textFieldStyle(.roundedBorder)
-            TextEditor(text: $newBookContent)
-                .font(.system(.body, design: .monospaced))
-                .frame(minHeight: 160)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
-            if let createBookError {
-                Text(createBookError).font(.footnote).foregroundStyle(.red)
-            }
-            HStack {
-                Spacer()
-                Button(creatingBook ? "创建中…" : "创建") {
-                    let trimmed = newBookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { createBookError = "请填写书名"; return }
-                    creatingBook = true; createBookError = nil
-                    let desc = newBookDesc.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let body = newBookContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task {
-                        defer { creatingBook = false }
-                        do {
-                            let created = try await model.workspace.client.createLibraryBook(
-                                title: trimmed,
-                                description: desc.isEmpty ? nil : desc,
-                                indexContent: body.isEmpty ? "# \(trimmed)\n\n待补充索引与专题页。" : body
-                            )
-                            showingCreateBook = false
-                            await model.refresh()
-                            open(LibraryRoute(bookID: created.bookId))
-                        } catch {
-                            createBookError = CoreError.wrap(error).message
-                        }
-                    }
-                }
-                .primaryProminentButton().disabled(creatingBook)
-            }
-        }
-        .padding(20)
-        .frame(minWidth: 340, idealWidth: 480)
-    }
-
     private var navigationMenu: some View {
         Menu {
             navigationRows(inMenu: true)
@@ -326,7 +272,8 @@ struct MemoryBookshelf: View {
                     KnowledgeReminderLink(workspace: model.workspace, fromShelf: true)
                 }
                 Button {
-                    newBookTitle = ""; newBookDesc = ""; newBookContent = ""; createBookError = nil; showingCreateBook = true
+                    searching = false
+                    model.beginEditing()
                 } label: { Image(systemName: "plus").frame(width: 35, height: 40).contentShape(Rectangle()) }
                 .buttonStyle(.plain).help("新建知识库").accessibilityLabel("新建知识库")
                 if section == .books && !browsing && term.isEmpty { viewOptions }
@@ -464,7 +411,7 @@ struct MemoryBookshelf: View {
                 let chapter = entry.chapter
                 let date = Date(timeIntervalSince1970: chapter.updatedAt / 1000).formatted(date: .abbreviated, time: .omitted)
                 resultRow(
-                    chapter.title,
+                    chapter.isIndex == true && entry.book.wikiBook == true ? "总览" : chapter.title,
                     caption: entry.book.title + " · " + date,
                     cover: entry.book.cover,
                     unread: chapter.unread,
@@ -537,7 +484,7 @@ struct MemoryBookshelf: View {
                     let label = hit.itemId != nil ? "记忆" : (book?.title ?? "")
                     resultRow(
                         hit.title,
-                        caption: [label, hit.snippet].filter { !$0.isEmpty }.joined(separator: " · "),
+                        caption: [label, LibraryInline(hit.snippet, links: LibraryPageLinks(book)).plain].filter { !$0.isEmpty }.joined(separator: " · "),
                         cover: hit.itemId == nil ? book?.cover : nil,
                         looseMemory: hit.itemId != nil,
                         restricted: book?.scope == .restricted

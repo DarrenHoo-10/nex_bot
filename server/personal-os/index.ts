@@ -1676,7 +1676,7 @@ export async function createPersonalApp(options: AppOptions) {
         }
         const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
         if (written !== undefined) { changed(); json(response, 200, written); return; }
-        json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
+        json(response, 200, await bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
       }
       if (url.pathname === "/api/memory/items" || url.pathname.startsWith("/api/memory/items/") || url.pathname === "/api/memory/auto-context") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有管理记忆的权限");

@@ -3,10 +3,10 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliKey, cliRef, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import { requestText } from "../../shared/cli-turn-text.ts";
-import type { LibraryBook, MemoryShelf } from "../../shared/memory-library.ts";
+import type { LibraryBook, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library.ts";
 import { parseNexKbArgs } from "../../shared/cli-kb-args.mjs";
 import { parseNexMemoryArgs } from "../../shared/cli-memory-args.mjs";
 import { parsePureNexCommand } from "../../shared/cli-team.ts";
@@ -274,6 +274,63 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(del.deleted).toBe(true);
     unified.delete(supersededRestricted.item.id, undefined, "owner");
     expect(unified.list({ projectKey: "nex_bot", status: "active" })).toEqual([]);
+  });
+
+  it("updates only the named wiki and its index, with a single version check", async () => {
+    const { bookshelf, memory } = createFixture();
+    const { book, indexPage } = await memory.kb.createBook({ title: "旧书", cover: "invest", indexContent: "  " });
+    expect(indexPage.content).toBe("# 旧书");
+    const update = (data: Record<string, unknown>) => bookshelf.handleWrite("POST", "update-book", { book: book.id, ...data });
+    await expect(update({ book: book.slug, title: "错误" })).rejects.toMatchObject({ status: 409 });
+    await expect(update({ title: "新书", expectedVersion: indexPage.version, content: "\n" })).resolves.toMatchObject({
+      ok: true, bookId: book.id, documentId: indexPage.id, version: indexPage.version + 1, warnings: [],
+    });
+    await expect(update({ title: "过期", cover: "work", expectedVersion: indexPage.version })).rejects.toMatchObject({ status: 409 });
+    expect(memory.kb.toc(book.id).book).toMatchObject({ title: "新书", slug: book.slug, cover: "invest" });
+    expect(memory.kb.read(book.id, "index")).toMatchObject({ title: "新书 · 总览", content: "# 新书", summary: indexPage.summary });
+    const edited = await memory.kb.updatePage({ book: book.id, page: indexPage.id, title: "独立标题" });
+    await update({ title: "再次改名", cover: "notes", content: "[[missing]]", expectedVersion: edited.page.version });
+    expect(memory.kb.read(book.id, "index")).toMatchObject({ title: "独立标题", content: "[[missing]]" });
+    expect(memory.kb.toc(book.id).book.cover).toBe("notes");
+  });
+
+  it("preserves stars and the read baseline across a multi-section legacy promotion", async () => {
+    const { store, memory, bookshelf } = createFixture();
+    const legacy = memory.write(store.createBot("助手"), {
+      scope: "workspace", title: "发布规范", content: "# 发布规范\n\n## 准备\n检查版本。\n\n## 回滚\n恢复备份。",
+    });
+    const shelf = () => bookshelf.handle("GET", "shelf", new URLSearchParams(), {}) as MemoryShelf;
+    const before = shelf(), original = before.books.find(book => book.title === "发布规范")!;
+    expect(original.chapters).toHaveLength(2);
+    const reading = (body: Record<string, unknown>) => bookshelf.handle("POST", "reading-state", new URLSearchParams(), body);
+    reading({ initialize: before.revision });
+    const second = original.chapters[1];
+    reading({ bookId: original.id, chapterId: second.id, revision: second.revision, saved: true });
+    const result = await memory.kb.createPage({ book: String(legacy.documentId), title: "附录", content: "链接" });
+    const promoted = shelf().books.find(book => book.id === result.book.id)!;
+    expect(promoted.chapters[0]).toMatchObject({ isIndex: true, saved: true, unread: false });
+    expect(promoted.position).toMatchObject({ chapterId: promoted.chapters[0].id, offset: 0 });
+    expect(store.all("SELECT chapter_id FROM library_reading WHERE book_id=?", original.id)).toEqual([]);
+  });
+
+  it("ranks literal, distributed and visible semantic matches and strips wiki markup from snippets", async () => {
+    const { memory, bookshelf } = createFixture();
+    const { book } = await memory.kb.createBook({ title: "回滚手册", indexContent: "核对 [[cert|证书]]" });
+    const { page } = await memory.kb.createPage({ book: book.id, title: "检查", slug: "cert", content: "回滚 证书" });
+    const other = await memory.kb.createPage({ book: book.id, title: "补充", content: "检查签名" });
+    const search = vi.spyOn(memory.kb, "search").mockResolvedValue({
+      vector: true, reranked: false, degraded: [],
+      hits: ["invisible", page.id, other.page.id, other.page.id].map(documentId => ({
+        documentId, bookId: book.id, bookSlug: "", bookTitle: "", pageTitle: "", pageSlug: "",
+        score: 1, stages: ["vector"], version: 1, updatedAt: 1, snippet: "never trust this", summary: "",
+      })),
+    });
+    const { hits } = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "回滚 证书" }) as { hits: LibrarySearchHit[] };
+    expect(search).toHaveBeenCalledWith("回滚 证书", undefined, 10, expect.any(AbortSignal), "all");
+    expect(hits.map(hit => hit.snippet)).toEqual(["回滚 证书", "核对 证书", "检查签名"]);
+    search.mockRejectedValue(new Error("offline"));
+    const fallback = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "回滚，证书" }) as { hits: LibrarySearchHit[] };
+    expect(fallback.hits).toHaveLength(2);
   });
 
   it("extracts [[wiki]] links cleanly and supports multi-page Wiki books, backlinks, legacy promotion, and bookshelf rendering", async () => {

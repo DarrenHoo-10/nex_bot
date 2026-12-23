@@ -155,6 +155,7 @@ export interface LibraryRequests {
   shares: { body: { documentId: string; appId: string; chatId: string; shared: boolean; confirmed?: boolean }; response: LibraryShares };
   "create-book": { body: { title: string; slug?: string; description?: string; cover?: LibraryCover; indexContent?: string }; response: { ok: true; bookId: string; slug: string; warnings: string[] } };
   "create-page": { body: { book: string; targetKind?: "book" | "legacy_doc"; title: string; slug?: string; content: string; summary?: string; isIndex?: boolean; order?: number }; response: { ok: true; bookId: string; documentId: string; chapterId?: string; pageSlug: string; version: number; warnings: string[] } };
+  "update-book": { body: { book: string; title?: string; cover?: LibraryCover; content?: string; expectedVersion?: number }; response: { ok: true; bookId: string; documentId: string; version: number; warnings: string[] } };
   "update-page": { body: { book: string; targetKind?: "book" | "legacy_doc"; page?: string; title?: string; content?: string; summary?: string; order?: number; expectedVersion?: number }; response: { ok: true; documentId: string; version: number; warnings: string[] } };
   delete: { body: { book: string; targetKind?: "book" | "legacy_doc"; page?: string; expectedVersion?: number }; response: { ok: true; kind: "book" | "page"; count: number; bookDeleted: boolean } };
 }

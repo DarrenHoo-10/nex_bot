@@ -14,15 +14,6 @@
   background: var(--card);
 }
 .memory-library {
-  --card: #fff;
-  --background: #fbfbfc;
-  --lib-rail: #f1f4f9;
-  --foreground: #1f2329;
-  --secondary-foreground: #525d70;
-  --muted-foreground: #687383;
-  --brand-ink: #245bdb;
-  --border: #e5e6e8;
-  --muted: #f5f6f7;
   --lib-grid: #dbe0e6;
   --lib-annotation: #f2f7ff;
   --lib-gold: #bc7812;
@@ -30,15 +21,13 @@
   --lib-code: #c23e56;
   --lib-match: #ffe995;
   --lib-chosen: #ffbf68;
-  --wash: color-mix(in srgb, var(--foreground) 4.5%, transparent);
-  --brand-soft: color-mix(in srgb, var(--brand-ink) 10%, transparent);
   container: memory / inline-size;
   position: relative;
   isolation: isolate;
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: var(--background);
+  background: var(--card);
   color: var(--foreground);
   color-scheme: light;
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
@@ -46,15 +35,6 @@
 }
 .memory-library[data-library-dark="true"] {
   color-scheme: dark;
-  --card: #22262e;
-  --background: #1c2028;
-  --lib-rail: #171b23;
-  --foreground: #e8e9ec;
-  --secondary-foreground: #b0b4bc;
-  --muted-foreground: #a2acbe;
-  --brand-ink: #92b5ff;
-  --border: #35383e;
-  --muted: #2a2f39;
   --lib-grid: #454a52;
   --lib-annotation: #202d45;
   --lib-gold: #f6bf59;
@@ -63,7 +43,7 @@
   --lib-match: #625024;
   --lib-chosen: #955215;
 }
-:where(.memory-library) button:where(:not(.kr-sheet *)) {
+:where(.memory-library) button:where(:not(.kr-sheet *, dialog *, .lib-editor .lib-toolbar *)) {
   padding: 0;
   border: 0;
   border-radius: 6px;
@@ -73,7 +53,7 @@
 }
 .memory-library :is(svg, img) { flex: none; }
 .memory-library svg { stroke-width: 1.8; }
-.memory-library :is(input[type="checkbox"]):where(:not(.kr-sheet *)) { accent-color: var(--brand-ink); width: 16px; height: 16px; flex: none; }
+.memory-library :is(input[type="checkbox"]):where(:not(.kr-sheet *, [role="switch"])) { accent-color: var(--brand-ink); width: 16px; height: 16px; flex: none; }
 .memory-library :is(.lib-search, .lib-find, .library-search) input {
   min-width: 0;
   height: 100%;
@@ -120,7 +100,7 @@
 }
 .library-tools, .library-list {
   min-width: 0;
-  background: color-mix(in srgb, var(--background) 60%, var(--card));
+  background: var(--card);
   border-right: 1px solid var(--border);
 }
 .library-tools { grid-area: tools; padding: 14px 16px 8px; }
@@ -287,14 +267,10 @@
 
 /* Bookshelf */
 .lib-shelf {
-  --foreground: #1a1a17;
-  --brand-ink: #191917;
-  --muted-foreground: #706f68;
-  --lib-rail: #f5f6f8;
   --lib-current: #117855;
   --lib-amber: #fff1dc;
   --lib-amber-ink: #824407;
-  background: #fffefa;
+  background: var(--card);
   --rail: 222px;
   --gutter: clamp(32px, 4.3cqi, 78px);
   position: relative;
@@ -304,14 +280,9 @@
   height: 100%;
 }
 .memory-library[data-library-dark="true"] .lib-shelf {
-  --foreground: #f1f0ec;
-  --brand-ink: #eeede9;
-  --muted-foreground: #aaa9a2;
-  --lib-rail: #171715;
   --lib-current: #64d6b0;
   --lib-amber: #37291d;
   --lib-amber-ink: #ffc884;
-  background: #1c1c1b;
 }
 .lib-shelf[hidden], .lib-shelf .lib-mobile { display: none; }
 .lib-rail {
@@ -320,7 +291,7 @@
   min-width: 0;
   padding: max(22px, env(safe-area-inset-top)) 14px max(17px, env(safe-area-inset-bottom));
   border-right: 1px solid var(--border);
-  background: var(--lib-rail);
+  background: var(--sidebar);
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -430,7 +401,7 @@
 .lib-memory-links { gap: 10px 22px; flex-wrap: wrap; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .lib-memory-links button { min-height: 38px; font-weight: 550; color: var(--brand-ink); }
 .lib-memory-links button:hover { text-decoration: underline; text-underline-offset: .23em; }
-.lib-memory-links small { font-size: 12px; font-variant-numeric: tabular-nums; }
+.lib-memory-links small { color: var(--muted-foreground); font-size: 12px; font-variant-numeric: tabular-nums; }
 .lib-result { gap: 16px; border-bottom: 1px solid var(--border); }
 .lib-result-open { flex: 1; min-width: 0; gap: 20px; padding: 14px 0; text-align: left; }
 

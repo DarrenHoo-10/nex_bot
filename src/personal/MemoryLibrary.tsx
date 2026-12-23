@@ -1,6 +1,8 @@
+import { LibraryEditor, type EditTarget, type LeaveRef } from "./LibraryEditor";
+import { withoutWikiMarkup } from "../../shared/library-content";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { ArrowLeft, ChevronLeft, FileText, Layers, List, LockKeyhole, MessageSquare, RefreshCw, Search, Settings, Table2, UserRound, X } from "lucide-react";
-import type { LibraryBook, LibraryReadingUpdate, MemoryLibraryItem, MemoryLibrarySnapshot, MemoryShelf } from "../../shared/memory-library";
+import type { LibraryBook, LibraryChapter, LibraryReadingUpdate, MemoryLibraryItem, MemoryLibrarySnapshot, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { LibraryReader } from "./LibraryReader";
@@ -14,6 +16,7 @@ import { SegmentedControl } from "./ui/motion";
 import { SortHeader, Tag, useSortedRows, type SortValue, type TagTone } from "./ui/records-table";
 
 interface Props {
+  leaveRef: LeaveRef;
   backRef: RefObject<(() => boolean) | undefined>;
   /** NexBot's account row for the shelf's rail; `compact` when the rail is folded. */
   account(compact: boolean): ReactNode;
@@ -29,11 +32,12 @@ interface Props {
 interface MemoryTarget { pending?: boolean; itemId?: string; query?: string; fromReply?: boolean }
 
 // The entire tree is keyed by session and Core in AgentDesktop. Withdrawn memory is read again in place.
-export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSettings, initialItem }: Props) {
+export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExit, onSettings, initialItem }: Props) {
   const [shelf, setShelf] = useState<MemoryShelf | null>(); // null: pre-shelf Core
   const [failure, setFailure] = useState("");
   const [notice, setNotice] = useState("");
   const [refreshId, setRefreshId] = useState(0);
+  const [editor, setEditor] = useState<EditTarget>();
   const [stack, setStack] = useState<ReadingTarget[]>([]);
   const [memories, setMemories] = useState<MemoryTarget | undefined>(() => initialItem ? { itemId: initialItem, fromReply: true } : undefined);
   const controls = useRef<LibraryControls["current"]>(undefined);
@@ -67,7 +71,7 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
     };
   }, [refresh]);
 
-  const watchShelf = !!shelf && !memories;
+  const watchShelf = !!shelf && !memories && !editor;
   useEffect(() => {
     if (!watchShelf) return;
     const timer = setInterval(() => { if (!document.hidden) refresh(); }, 35_000);
@@ -89,6 +93,7 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
   }, [fail]);
 
   useEffect(() => {
+    if (editor) return;
     const controller = new AbortController();
     const { signal } = controller;
     shelfRead.current = controller;
@@ -113,7 +118,7 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       } else fail(error);
     });
     return () => controller.abort();
-  }, [refreshId, fail, checkAccess]);
+  }, [refreshId, fail, checkAccess, editor]);
 
   useEffect(() => {
     if (!notice) return;
@@ -173,6 +178,10 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       return previous ? [...current.slice(0, -1), { bookId: previous.bookId, restore }, next] : current;
     });
   }, []);
+  const editPage = useCallback((restore: NonNullable<ReadingTarget["restore"]>, book: LibraryBook, chapter?: LibraryChapter) => {
+    setStack(current => [...current.slice(0, -1), { bookId: book.id, restore }]);
+    setEditor({ book, chapter });
+  }, []);
   const back = () => {
     if (controls.current?.back()) return true;
     if (target) setStack(current => current.slice(0, -1));
@@ -187,13 +196,14 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
   useEffect(() => {
     if (blocked) return;
     const keyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || document.querySelector("dialog[open]")) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || document.querySelector("dialog[open]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         if (!back()) onExit();
         return;
       }
       const isFind = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f";
+      if (editor) return;
       const slash = event.key === "/" && !event.ctrlKey && !event.metaKey && !(event.target instanceof HTMLInputElement);
       if ((isFind || slash) && controls.current) {
         event.preventDefault();
@@ -209,12 +219,19 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       <button className="lib-link" type="button" onClick={onExit}><ArrowLeft size={17}/>返回 NexBot</button>
       <LibraryStatus error={failure} retry={refresh}/>
     </div> : <>
-      {shelf && <LibraryShelf active={!target && !memories} shelf={shelf} controls={controls} account={account}
-        onExit={onExit} onSettings={onSettings} refresh={refresh} update={update} checkAccess={checkAccess}
+      {shelf && <LibraryShelf active={!target && !memories && !editor} shelf={shelf} controls={controls} account={account}
+        onExit={onExit} onSettings={onSettings} create={() => setEditor({})} update={update} checkAccess={checkAccess}
         open={entry => setStack([entry])} browse={setMemories}/>}
       {(shelf === null || memories) && <MemoryBrowser key={shelf === null ? "legacy" : "all"} revision={refreshId} controls={controls}
         target={memories} onSettings={onSettings} onBack={shelf === null || memories?.fromReply ? onExit : () => setMemories(undefined)} checkAccess={checkAccess}/>}
-      {target && summary && <LibraryReader key={`${stack.length}:${target.bookId}`} target={target} summary={summary} blocked={blocked}
+      {editor && <LibraryEditor {...editor} controls={controls} leaveRef={leaveRef} settings={prefs}
+        cancel={() => setEditor(undefined)}
+        saved={next => {
+          setStack(current => [...current.slice(0, -1), next]);
+          setEditor(undefined);
+        }}/>}
+      {!editor && target && !summary && <LibraryStatus/>}
+      {!editor && target && summary && <LibraryReader edit={editPage} key={`${stack.length}:${target.bookId}`} target={target} summary={summary} blocked={blocked}
         controls={controls} settings={prefs} update={update} opened={opened} checkAccess={checkAccess} refresh={refresh}
         backLabel={stack.length > 1 ? "返回文档" : target.query ? "搜索结果" : target.chapterId ? "返回" : "书架"}
         close={() => setStack(current => current.slice(0, -1))}
@@ -247,7 +264,7 @@ function searchMemories(items: MemoryLibraryItem[], filter: Filter, query: strin
     const evidence = needle && item.evidence.find(part => matches(part.content) || matches(part.assistant));
     const bodyMatch = needle ? item.content.toLowerCase().indexOf(needle) : -1;
     if (needle && bodyMatch < 0 && !evidence && !matches(item.title) && !matches(scopeText(item)) && !matches(origins[item.origin])) return [];
-    const text = bodyMatch >= 0 ? item.content : evidence ? evidence.content : item.preview ?? item.content;
+    const text = withoutWikiMarkup(bodyMatch >= 0 ? item.content : evidence ? evidence.content : item.preview ?? item.content);
     const offset = needle ? Math.max(0, text.toLowerCase().indexOf(needle) - 22) : 0;
     const snippet = offset > 0 ? `…${text.slice(offset)}` : text;
     return [{ item, snippet: snippet.slice(0, 190), showEvidence: !!evidence }];

@@ -488,12 +488,17 @@ export function AgentDesktop() {
   const [state, setState] = useState<State>();
   const [serverStateLoaded, setServerStateLoaded] = useState(false);
   const [groupSelection, setGroupSelection] = useState<{ id?: string; seq?: number }>({});
-  const [page, setPage] = useState(() => {
+  const [page, changePage] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("settings") === "feishu" || params.get("settings") === "team" || params.get("settings") === "stats" || params.get("stats") === "1") return "settings";
     if ((params.get("workspace") === "nexagent-review" || params.get("page") === "cli") && agentSection) return "cli";
     return "agent";
   });
+  const libraryLeave = useRef<((leave: () => void) => void) | undefined>(undefined);
+  const setPage = useCallback<typeof changePage>(next => {
+    if (next !== "library" && libraryLeave.current) libraryLeave.current(() => changePage(next));
+    else changePage(next);
+  }, []);
   const showComposerPets = page === "agent";
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -3159,7 +3164,7 @@ export function AgentDesktop() {
       data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
 
     <main inert={!!preview && !wide} data-inline-input={inlineInputFocused ? "1" : undefined}>
-      {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} dark={dark} initialItem={libraryItem}
+      {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} leaveRef={libraryLeave} dark={dark} initialItem={libraryItem}
         account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
           onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("model")}/>
