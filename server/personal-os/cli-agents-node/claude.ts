@@ -13,7 +13,7 @@ import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { claudeCacheHitRate, claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
-import { clipUnits, type LocalSession } from "./items.ts";
+import { claudeApiFailure, clipUnits, isRetryingApiError, type LocalSession } from "./items.ts";
 import { isPidAlive, processStartTimes, sameProcessStart, type ProcessStartOptions } from "./liveness.ts";
 
 const EDGE_BYTES = 64 * 1024;
@@ -476,6 +476,25 @@ function jsonLines(buf: Buffer, dropFirst: boolean): Rec[] {
     }
   }
   return out;
+}
+
+/** Inspect only the current turn, even when the live scan skipped busy entirely. */
+export async function latestClaudeFailure(file: string) {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const from = Math.max(0, size - EDGE_BYTES);
+    for (const row of jsonLines(await readRange(handle, from, size - from), from > 0).reverse()) {
+      if (row.isSidechain === true) continue;
+      if (row.type !== "user" && row.type !== "assistant" && !(row.type === "system" && row.subtype === "api_error")) continue;
+      if (isRetryingApiError(row)) return "retrying" as const;
+      const error = claudeApiFailure(row);
+      const endedAt = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : epochMs(row.timestamp);
+      return error && endedAt > 0 ? { error, endedAt } : undefined;
+    }
+  } finally {
+    await handle.close();
+  }
 }
 
 /** Head 64 KB and tail 64 KB of one transcript, walking further back (up to 4 MiB)

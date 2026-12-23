@@ -29,6 +29,7 @@ export const CLI_TEAM_COMMANDS = [
   "approve",
   "read",
   "stop",
+  "decide",
   "done",
   "guide",
   "task",
@@ -97,7 +98,39 @@ export function formatWorkerStats(stats?: CliTeamWorkerStats): string {
   return parts.join(" · ");
 }
 
-export interface CliTeamWorkerView extends CliTeamTaskLink {
+export const TEAM_PHASES = ["waiting", "implementing", "reviewing", "fixing", "accepted", "needs_decision", "failed", "cancelled"] as const;
+export type CliTeamPhase = (typeof TEAM_PHASES)[number];
+
+export interface CliTeamReviewView {
+  phase?: CliTeamPhase;
+  reviewRound?: number;
+  reviewRounds?: number;
+  reviewIssues?: Array<Pick<CliTeamFinding, "severity" | "issue">>;
+}
+
+export function teamReviewView(row: Record<string, unknown>): CliTeamReviewView {
+  if (!TEAM_PHASES.includes(row.phase as CliTeamPhase)) return {};
+  const issues = Array.isArray(row.reviewIssues) ? row.reviewIssues.slice(0, 5).flatMap(value => {
+    const item = asRecord(value);
+    if (!item || typeof item.issue !== "string") return [];
+    const severity = typeof item.severity === "string" && /^(?:p[0-3]|critical|high|medium|low)$/i.test(item.severity)
+      ? item.severity.toLowerCase() : "medium";
+    const issue = item.issue.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/`[^`]*`|<[^>]*>/g, " ")
+      .replace(/[^\s，。；、！？（）【】"'<>]+/g, word => /[\\/]/.test(word) ? " " : word)
+      .replace(/[\w.-]+\.[a-z0-9]{1,12}\b(?::\d+)*/gi, " ")
+      .replace(/[*_~#`>|[\]]/g, "").replace(/[\s\p{C}]+/gu, " ").trim().slice(0, 200);
+    return [{ severity, issue: issue || "需核对审查意见" }];
+  }) : undefined;
+  return {
+    phase: row.phase as CliTeamPhase,
+    ...(typeof row.reviewRound === "number" && Number.isSafeInteger(row.reviewRound) && row.reviewRound >= 0 && { reviewRound: row.reviewRound }),
+    ...(typeof row.reviewRounds === "number" && Number.isSafeInteger(row.reviewRounds) && row.reviewRounds > 0 && { reviewRounds: row.reviewRounds }),
+    ...(issues && { reviewIssues: issues }),
+  };
+}
+
+export interface CliTeamWorkerView extends CliTeamTaskLink, CliTeamReviewView {
   id: string;
   runId: string;
   name: string;
@@ -997,6 +1030,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   let cwdArg: string | undefined;
   let deviceArg: string | undefined;
   let inArg: string | undefined;
+  const reviewFlags = new Set<string>();
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
     if (tok === "-h") continue;
@@ -1024,6 +1058,15 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         inArg = value;
+      } else if (["review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
+        if (reviewFlags.has(name)) return null;
+        reviewFlags.add(name);
+        const allowed = name === "assignment" ? ["report", "decide"] : name === "verdict" ? ["report"]
+          : name === "review-rounds" ? ["start"] : ["start", "decide"];
+        if (!allowed.includes(sub)) return null;
+        const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
+        if (!value || value.startsWith("--") || (name === "review-rounds" && !/^[1-5]$/.test(value))) return null;
+        if (name === "verdict" && !["pass", "fail"].includes(value)) return null;
       } else if (name === "findings") {
         if (sub !== "report") return null;
         const prefix = eq > 2 ? "--findings=" : "";
@@ -1599,6 +1642,7 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const stats = parseWorkerStats(row.stats);
   const pendingRequest = parsePendingRequest(row.pendingRequest);
   return {
+    ...teamReviewView(row),
     id: row.id.slice(0, 128),
     runId: row.runId.slice(0, 128),
     ...(validLinkId(row.taskId) ? { taskId: row.taskId } : {}),

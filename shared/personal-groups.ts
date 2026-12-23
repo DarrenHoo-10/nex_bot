@@ -71,4 +71,6 @@ export interface GroupHistory {
   deliveries: GroupDelivery[];
   manualOnly: boolean;
   hasMore: boolean;
+  /** The lead wants to put Agents to work here, and external Bots that read this group make it the owner's call. */
+  dispatchConsent?: { botId: string; externalIds: string[] };
 }

@@ -1299,7 +1299,7 @@ export interface CliOpArgs {
   /** Fixed read-only predicates evaluated in the session's own working directory. */
   dispatch_checks: { ref: CliSessionRef; items: string[] };
   /** a Git query or worktree creation for the session's repository on the device */
-  git: { ref: CliSessionRef; action: "info"; base?: string } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
+  git: { ref: CliSessionRef; action: "info"; base?: string; fingerprint?: boolean } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
   /** every listed session's user and assistant text, newest sessions first */
   search: { query: string; limit?: number };
   /** writes a file next to the session's other attachments; `data` is base64 */
@@ -1370,6 +1370,8 @@ export function isGitObjectId(value: unknown): value is string {
 }
 
 export interface CliGitInfo {
+  /** Optional device-side marker for review snapshots. */
+  fingerprint?: string;
   /** Totals before the file-name preview is capped. Line counts exclude untracked files. */
   fileCount?: number;
   untracked?: number;
@@ -2625,7 +2627,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (action === "info") {
       const base = optStr(o, "base", 64, 7);
       if (base !== undefined && !isGitObjectId(base)) fail();
-      return pick({ ref: ref(o.ref), action, base });
+      return pick({ ref: ref(o.ref), action, base, fingerprint: optBool(o, "fingerprint") });
     }
     const branch = str(o.branch, 120, 1);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch)) fail();
@@ -2701,6 +2703,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
       head: optStr(o, "head", 64, 1),
       files,
+      fingerprint: optStr(o, "fingerprint", 64, 64),
       fileCount: optInt(o, "fileCount", 0, 4_194_304),
       untracked: optInt(o, "untracked", 0, 4_194_304),
       incomplete: optBool(o, "incomplete"),

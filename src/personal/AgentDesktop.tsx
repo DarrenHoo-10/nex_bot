@@ -12,7 +12,7 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { BotTeamSettings } from "./cli-agents/BotTeamSettings";
 import { DictationButton } from "./dictation/DictationButton";
 import "./groups.css";
-import { answerCollaboration, collaborationState, CollaborationContext, currentStep, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
+import { answerCollaboration, CollaborationContext, contactLines, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
 import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
@@ -2901,14 +2901,9 @@ export function AgentDesktop() {
   }, []);
 
   const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
-  const collaborations = useBotCollaborations(agentSection, botId, state?.sync.revision);
+  const collaborations = useBotCollaborations(agentSection, page === "groups" ? { groupId: groupSelection.id } : { botId }, state?.sync.revision);
   const openHere = useMemo(() => openCollaborations(collaborations.list, botId), [collaborations.list, botId]);
-  // One line per Bot in the contact list, so whoever waits for the user is found without opening each chat.
-  const contactWork = useMemo(() => {
-    const map = new Map<string, { text: string; wait: boolean }>();
-    for (const item of openCollaborations(collaborations.list)) if (!map.has(item.botId)) map.set(item.botId, { text: currentStep(item), wait: collaborationState(item).tone === "wait" });
-    return map;
-  }, [collaborations.list]);
+  const contactWork = useMemo(() => contactLines(collaborations.list), [collaborations.list]);
   const [collabFocus, setCollabFocus] = useState<{ id: string; member: string }>();
   useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
   const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
@@ -3155,7 +3150,7 @@ export function AgentDesktop() {
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
-    : page === "groups" ? <GroupWorkspace key={viewCacheScope} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
+    : page === "groups" ? <GroupWorkspace key={viewCacheScope} collaborations={collaborations} openSession={openCliSession} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <WorkspaceFrame className={panelOpen ? "with-detail" : ""} data-file-open={preview && page === "agent" ? "1" : undefined}

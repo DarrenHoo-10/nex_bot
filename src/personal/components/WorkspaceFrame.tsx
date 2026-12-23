@@ -2,7 +2,7 @@ import { useEffect, useState, type ComponentProps, type CSSProperties, type Reac
 
 // Keep the width saved by earlier NexAgent clients when switching directories.
 const widthKey = "nexagent.railWidth";
-const minimum = 220;
+const minimum = 268;
 const maximum = 520;
 // At the Windows client's minimum width the native caption and session actions
 // share a row. Reserve space for both and for a readable title in either mode.
@@ -16,7 +16,7 @@ function widthLimit() {
 function readWidth() {
   try {
     const saved = Number(localStorage.getItem(widthKey));
-    if (Number.isFinite(saved) && saved >= minimum) return Math.min(maximum, Math.round(saved));
+    if (Number.isFinite(saved) && saved > 0) return Math.max(minimum, Math.min(maximum, Math.round(saved)));
   } catch { /* Storage may be disabled in a webview. */ }
   return 320;
 }

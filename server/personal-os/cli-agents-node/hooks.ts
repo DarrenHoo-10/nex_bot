@@ -150,7 +150,7 @@ export function platformPlugin(source: string, dataDir: string, platform: NodeJS
 // ---------------------------------------------------------------------------
 // Turn ends
 
-export type TurnSource = "stop" | "status" | "codex";
+export type TurnSource = "claude-error" | "stop" | "status" | "codex";
 
 /** Numbers the turns of each session and reports `cli.turn` once per turn end,
  * whichever of the hook, the status fallback and the Codex rollout saw it. */
@@ -174,7 +174,7 @@ export class TurnTracker {
       // The status fallback guesses; any report close before it is the real one. A Stop hook that
       // comes right after the fallback is the same turn.
       if (source === "status" && at - previous.at < this.dedupeMs) return false;
-      if (source === "stop" && previous.source === "status" && at - previous.at < 5000) return false;
+      if (source === "stop" && (previous.source === "status" || previous.source === "claude-error") && at - previous.at < 5000) return false;
     }
     const turn = (this.counts.get(ref) ?? 0) + 1;
     const sent = this.emit({

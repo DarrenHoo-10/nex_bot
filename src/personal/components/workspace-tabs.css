@@ -692,6 +692,12 @@
 .contact-sidebar .side-switch { gap: 4px; }
 .contact-sidebar .side-switch .mode-switch { flex: 1; min-width: 0; }
 .contact-sidebar .na-new-session { display: none; }
+@container sidebar (max-width: 276px) {
+  .phone-dir-toolbar { gap: 2px; }
+  .phone-dir-pill { gap: 4px; padding: 0 6px; font-size: 12.5px; }
+  .phone-dir-pill .phone-dir-chev { display: none; }
+  .phone-dir-spacer { min-width: 2px; }
+}
 
 /* ---------- Mobile root adaptations (<= 720px) ---------- */
 @media (max-width: 720px) {

@@ -36,6 +36,11 @@ struct NativeGroupMessage: Decodable, Identifiable, Equatable, Sendable {
     let files: [NativeGroupFile]
     let createdAt: Double?
 
+    /// The same message with only the words being answered, for the quote line.
+    func quoting(_ text: String) -> Self {
+        Self(id: id, author: author, content: text, route: route, note: note, seq: seq, senderId: senderId, quoteId: quoteId, mentions: mentions, files: files, createdAt: createdAt)
+    }
+
     var date: Date? { createdAt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil } }
 }
 
@@ -45,11 +50,15 @@ struct NativeGroupDelivery: Decodable, Identifiable, Equatable, Sendable {
     var open: Bool { working || ["paused", "needs_reconciliation", "awaiting_approval", "waiting"].contains(status) }
 }
 
+/// The lead wants to put Agents to work here, and external Bots that read this group make it the owner's call.
+struct NativeGroupConsent: Decodable, Equatable, Sendable { let botId: String; let externalIds: [String] }
+
 struct NativeGroupHistory: Decodable, Equatable, Sendable {
     let group: NativeGroup
     var messages: [NativeGroupMessage]
     let deliveries: [NativeGroupDelivery]
     let manualOnly, hasMore: Bool
+    let dispatchConsent: NativeGroupConsent?
 }
 
 struct NativeGroupTarget: Identifiable {
@@ -145,7 +154,9 @@ struct NativeGroupRows: View {
                         if !collapsed {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name).lineLimit(1)
-                                Text(group.archived ? "已归档" : group.preview.replacing(/[*_`#>]+/, with: "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                let work = group.archived ? nil : workspace.collaborationLine(.group(group.id))
+                                Text(group.archived ? "已归档" : work?.text ?? group.preview.replacing(/[*_`#>]+/, with: "")).font(.caption)
+                                    .foregroundStyle(work?.waiting == true ? AnyShapeStyle(Theme.approval) : AnyShapeStyle(.secondary)).lineLimit(1)
                             }
                             Spacer(minLength: 0)
                             if group.unread > 0 { Text("\(group.unread)").font(.caption).foregroundStyle(Theme.brand) }

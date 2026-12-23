@@ -291,7 +291,7 @@ struct AgentTeamPanel: View {
                         HStack(spacing: 6) {
                             Text(worker.title).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                             Spacer(minLength: 4)
-                            teamStatusPill(worker.status.label, tone: tone)
+                            teamStatusPill(worker.statusLabel, tone: tone)
                         }
                         HStack(spacing: 4) {
                             if let role = worker.role, !role.isEmpty {
@@ -305,9 +305,9 @@ struct AgentTeamPanel: View {
                                 Text("·")
                                 Text(remoteDevice).lineLimit(1)
                             }
-                            if let findings = worker.findingsCount, findings > 0 {
+                            if let findings = worker.findingsCount, findings > 0, worker.gate == nil {
                                 Text("·")
-                                Text("\(findings) 个问题").foregroundStyle(Theme.approval)
+                                Text("\(findings) 个问题")
                             }
                             if let ctxPct {
                                 Text("·")
@@ -322,6 +322,7 @@ struct AgentTeamPanel: View {
                                 .font(Theme.font(11))
                                 .foregroundStyle(Theme.nexAgentMuted)
                         }
+                        if let issues = worker.gate?.openIssues, !issues.isEmpty { CliReviewIssueList(issues: issues, size: 12) }
                         if let reason = failureReason(for: worker) {
                             Text(reason)
                                 .font(Theme.font(11.5))

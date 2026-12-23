@@ -163,7 +163,7 @@ Orca 也是命令行，下面这些坑都踩过。`nex` 要一开始就处理，
 | 需要的能力 | NexAgent 现在 | 本方案 |
 | --- | --- | --- |
 | 在指定目录启动指定的 CLI | `cli.op start`，支持新 worktree（`DeviceGit.worktree()`）、模型、effort、权限 | 复用，加上 `team` 参数 |
-| 知道一轮结束 | `cli.turn` → `CliTurnEvent` → `hub.onTurnEnd`。来源：Claude 的 Stop 钩子、Codex 的 rollout、AGY 的 ACP 回调 | 复用，并补上断线时丢掉的轮次结束 |
+| 知道一轮结束 | `cli.turn` → `CliTurnEvent` → `hub.onTurnEnd`。来源：Claude 的 Stop 钩子、终局 API 错误或空闲状态兜底、Codex 的 rollout、AGY 的 ACP 回调 | 复用，并补上断线时丢掉的轮次结束 |
 | 空闲后再发、不重复发 | 工作台 outbox：每个会话一个消费者，等轮次结束再发；结果不确定就暂停，不重发 | 复用：一封协作消息就是一条 outbox 条目 |
 | 审批和提问卡 | `cli.request` 和请求卡，手机上可以回答 | 复用。工人的审批仍归用户 |
 | 自动动作前的安全检查 | 监督器：动作前重读会话；用户 120 秒内有输入就不动 | 复用同一套检查 |
@@ -192,7 +192,7 @@ Orca 也是命令行，下面这些坑都踩过。`nex` 要一开始就处理，
 - 用户在提示词里提出协作后，NexBot 启动或接管的会话就可以把工作派给其他会话，并收回结果。派几个、派给谁，由它自己决定，最多 5 个工人。
 - 流程不固定。先后、并行、互审、多轮修改，都由主会话按用户的话决定；NexBot 只提供基本动作和上限。
 - 工人可以是 Claude Code、Codex 或 Antigravity CLI，主控也可以是其中任何一个。
-- 每个工人都是普通的 NexAgent 会话：可以打开、看记录、接手，也能在里面回答它的审批。
+- 每个工人都是普通的 NexAgent 会话：可以打开、看记录、补充要求，也能在里面回答它的审批。
 - 断线、重启或某个工人失败时，不重复派活、不丢汇报，主控和用户都知道发生了什么。
 
 **不做的事**
@@ -285,7 +285,7 @@ Core
 
 - **会话管道**：设备执行器把现有的钩子管道扩展成会话管道。凭据格式和钩子令牌一样（HMAC 加会话引用），claude、codex、agy 三种引擎都认。凭据只在 NexBot 持有这个会话期间有效。
 - **兜底**：环境变量被剥掉时，`nex` 把自己的进程号发给执行器。执行器沿父进程往上找，找到 NexBot 管理的终端或 ACP 进程，就认定是那个会话。都找不到就拒绝，提示“只能在 NexBot 启动的会话里使用”。（第 0 期实测确认三端均未剥离 `NEX_PIPE`/`NEX_SESSION`；且 Windows 11 已移除 `wmic.exe`，PowerShell `Get-CimInstance` 耗时 1.1–3.2 秒，因此常规调用绝不走 WMI 父进程查询，仅在确实缺失环境变量时触发并缓存或使用 Win32 轻量查询。）
-- **命令里不带 ID**：协作、任务、指派的 ID 都不用写。Core 按会话查出调用方是谁、手上是哪个指派，所以冒充不了，上下文压缩后也不会丢。旧指派、别的会话发来的、重复的汇报，一律拒绝或按幂等处理。
+- Core 按会话鉴别身份。普通派活沿用原命令。自动审查的汇报和裁决还要带指派编号，防止同一会话的迟到消息结算新一轮。
 
 ### 7.3 命令
 
@@ -297,10 +297,11 @@ Core
 | `nex start <agent> --title <标题> --file <任务说明> [选项]` | 派出一个工人，返回它的名字（如 `agy-1`）。第一次派活时自动创建协作。选项见下 |
 | `nex status` | 列出所有工人：角色、任务、状态、权限、最近一次汇报的摘要，以及未读消息数 |
 | `nex inbox` | 读取新消息并标为已读 |
-| `nex send <工人> --file <正文>` | 给工人发消息。对方已经汇报过的，自动开一个跟进任务 |
+| `nex send <工人> --file <正文>` | 给工人发消息。普通任务汇报后可开跟进任务，自动审查中的工人只能在当前指派执行时收补充说明 |
 | `nex reply <消息ID> --text <答复>` | 回答工人的提问 |
 | `nex read <工人> [--limit n]` | 读工人最近的记录，截断规则同 `readView` |
 | `nex stop <工人> [--reason <原因>]` | 中断工人，并结束它的指派 |
+| `nex decide <实现者> accept\|extend\|cancel --assignment <通知中的编号>` | 满轮或无法审查时由主控裁决。`extend` 可带 `--review <agent> [--review-model <模型>] [--review-effort <强度>]` 换人 |
 | `nex done --file <交付摘要>` | 声明交付完成：协作结束，并通知用户。还有工人没结算时会拒绝，并列出是哪些 |
 | `nex guide` | 打印与当前版本一致的完整用法 |
 
@@ -308,7 +309,8 @@ Core
 
 - `--role <标签>`：自由填写，只用于显示，比如“实现”“审查”。
 - `--in here|worktree|<工人>`：工作目录。`here` 是主控的目录（默认）；`worktree` 是从主控当前分支新开的 worktree；也可以写某个工人的名字，用它的目录，适合审查。
-- `--after <工人,…>`：等这些工人汇报成功后再启动。
+- `--after <工人,…>` 等全部上游通过验收后才启动。
+- `--review <agent>` 可选，开启自动审查。`--review-model`、`--review-effort` 和 `--review-rounds` 只与它一起使用。轮数默认 3，允许 1–5。MCP `nex_start` 对应 `review`、`reviewModel`、`reviewEffort`、`reviewRounds`。
 - `--model`、`--effort`、`--permissions`：不写就用偏好里的默认值。
 
 工人运行 `start` 一律拒绝，提示“工人不能派活，复杂的部分可以用你自己的子代理”。
@@ -328,6 +330,38 @@ Core
 
 - `failed` 只表示没法完成。做完了但有问题，仍报 `succeeded`，问题写进汇报。
 - 审查类任务用 `--findings` 逐条列出问题，格式是 `[{severity, file, line?, issue}]`。
+
+**自动审查**
+
+例如 `nex start agy --title 登录限流 --file .nex-team/plan.md --in worktree --review codex --review-effort high --review-rounds 3`。主控仍是原会话。派活时检查同一设备的两种引擎和模型，原子预留两个工人名额，名额不足则拒绝。审查者使用实现者的实际工作目录和基线。审查只读沿用协作提示约束。
+
+| 当前阶段 | 事件 | 结果 |
+| --- | --- | --- |
+| waiting | 上游全部 accepted | implementing |
+| implementing | 成功汇报 | 无关卡直接 accepted，有关卡进入 reviewing(1) |
+| reviewing(n) | pass，送审后用户未给实现者补充要求 | accepted |
+| reviewing(n) | pass，送审后用户给实现者发过消息 | 等实现者空闲，重新采样，同轮加审，不扣轮数 |
+| reviewing(n) | fail，有剩余轮次 | fixing(n)，退给原实现者 |
+| fixing(n) | 成功汇报 | reviewing(n+1)，由原审查会话复审 |
+| reviewing(n) | fail，已满轮 | needs_decision |
+| 审查侧 | 启动失败、额度用尽、报告 failed、催促后仍沉默、在线停滞超时或主控停止审查者 | needs_decision，保留实现和下游等待 |
+| needs_decision | accept | 实现者已完成、空闲且版本核对通过才进入 accepted |
+| needs_decision | extend，上次给出 fail | fixing(n)，上限加一 |
+| needs_decision | extend，上次无法审查，或指定新审查者 | reviewing(n+1)，上限加一，直接审当前版本 |
+| 实现或修复侧 | 启动失败、额度用尽、报告 failed、催促后仍沉默或在线停滞超时 | failed，阻塞下游 |
+| 未验收 | 主控停止实现者、裁决 cancel、用户明确停止任一工人或取消协作 | cancelled，阻塞或取消下游 |
+
+双方用 `nex task` 取当前 `assignmentId`，`nex report` 必须带 `--assignment <编号>`。审查完成须报 `--outcome succeeded --verdict pass` 或 `--outcome succeeded --verdict fail --findings <数组或文件>`。pass 不得附问题，fail 至少要有一条有效问题。无法完成用 `--outcome failed`。MCP `nex_report` 用 `assignmentId` 和 `verdict`。编号缺失、过期或格式错误时拒收。同一指派重复汇报只返回已处理。裁决用通知或 `nex status` 中的编号。尚未产生审查指派时，调度器单独生成裁决编号。MCP `nex_decide` 传实现者名称 `worker`、`decision`、`assignmentId`，换人时传 `review` 和可选的 `reviewModel`、`reviewEffort`。
+
+主控收到的裁决通知区分“审查没通过”和“审查没能进行”，附具体原因。同一关卡最多 `extend` 两次，换人也计一次。之后只能接受、取消或请用户决定，Bot 协作由 Bot 询问，普通协作由主会话询问。待裁决本身不触发 Bot 向用户提问。重新送审默认复用原会话，会话不可用时新开。换人会把旧工人标为 failed，原子转移名额和等待依赖。主控若提前停止预留的审查者，实现者照常工作，汇报前不能验收。
+
+迁移 131 新增 `cli_team_reviews`。它独立保存验收阶段、轮次、上限、追加次数、下一动作、用户补充标记、被审版本、裁决编号与原因、待核对版本和停滞时间。无记录的旧任务按无审查处理，成功即验收。`cli_team_dispatches.review_result` 加密保留逐轮报告。汇报、验收变化、下一动作或主控通知、下游放行或阻塞同事务提交。新派活、运行中和重启恢复均按验收状态检查 `--after`。有未决关卡时 `done` 拒绝。
+
+- 首次投递前采样基线。实现者须在汇报前结束写入。调度器检查设备同步、在线空闲状态、请求和队列，采样后再核对，确认后才送审。保存目录、基线、HEAD、统计和版本标记。设备在本地计算已跟踪差异指纹，未跟踪文件使用路径与元数据。旧设备、超大差异和非 Git 目录降级为可得的概要，并提示核对。与上次送审版本有差异时提醒复审者检查外部改动，无法判断具体写入者。关卡不锁文件系统。
+- 用户给执行中的实现者、修复者或审查者补充要求，消息照常送达，指派编号不变，回合结束仍没汇报时照常催促。审查期间发给实现者的消息会使本次 pass 作废，下一次指派写明加审原因。fail 照常退回或交主控裁决。待裁决时给实现者补充要求不改变阶段。accept 前重新采样，版本变化会返回新版本说明，等主控重新核对后再裁决。
+- 中间送审、退回和复审不叫醒主控。设备离线不计停滞，重连重新计时。在线时会话停止、启动结果未知、投递未确认或空闲不汇报，连续 10 分钟升级。正常工作、等待答复和审批不计静默，长时间离线按 `idlePauseHours` 暂停。目录用 `cwdKey` 比较，Windows 忽略大小写和斜杠方向。
+- 暂停期间可结算已发出的指派，未启动的动作和投递等恢复。恢复及重启从记录继续，按阶段和轮次领取动作，首次启动用已有启动回执，后续复用会话并创建新指派。投递按 `cli_team_mail.delivery_request_id` 对账，结果不明时等待原回执，不盲目重发。
+- `cancelRun` 取消未决关卡与消息。用户重试失败工人会按原实现任务和审查配置新建一对，覆盖参数作用于所选角色，按新任务重新计轮。已阻塞的旧下游不会自动改绑。
 
 **输出**
 
@@ -350,7 +384,7 @@ Core
   - 用户提出协作后才派活。设置打开时，也可以自己判断要不要派。
   - 用户一旦提出，派几个、派给谁、怎么安排、来回几轮，都自己决定，不用每一步都问用户。最多 5 个工人。
   - 派完就结束本轮，不要轮询。
-  - 审查类任务用 `--permissions readonly`。
+  - 实现任务可用 `--review` 自动审查，审查工人按任务规则只读。
   - 不要让工人推送、部署或合并。
 
 guide 不规定流程。
@@ -490,7 +524,9 @@ CREATE TABLE cli_team_mail (
 
 ### 8.5 一轮结束却没汇报
 
-调度器订阅 `hub.onTurnEnd`。工人的一轮结束时，按下面的顺序处理：
+调度器订阅 `hub.onTurnEnd`。Claude 的 `assistant/isApiErrorMessage` 和 `system/api_error` 仅在不再重试时结束这一轮。即使未观察到运行状态，设备也从托管会话的记录末尾识别失败，与 Stop 和状态兜底去重。
+
+仍在执行的指派收到 `error` 就按失败处理，不发催促。普通工人和实现者失败会阻塞下游并通知主控，审查者失败交主控裁决。其他轮次按下面的顺序处理：
 
 1. 本轮运行过 `report`、`ask` 或 `escalate`，或者有待处理的审批：不做任何事。
 2. 否则等 10 秒（汇报可能还在路上），再查一遍。
@@ -524,7 +560,7 @@ CREATE TABLE cli_team_mail (
 
 NexBot 不内置任何流程。下面这些是主控按用户的话组合出来的用法；`nex guide` 里也只把它们当作例子。
 
-### 9.1 Claude 出方案 → AGY 实现 → Codex 审查 → Claude 交付
+### 9.1 手动流程示例，Claude 出方案 → AGY 实现 → Codex 审查 → Claude 交付
 
 用户对一个 Claude 会话说：“方案你出，实现交给 agy，做完让 codex 审查，最后给我结果。”
 

@@ -274,6 +274,19 @@ export class CliAgentWorkbench {
     private readonly images?: CliImages,
   ) {
     hub.workbench = {
+      queueBotDispatch: (actor, key, text, dispatchId, requestId) => {
+        const wb = this.ensureSession(key, true);
+        if (wb.session_key !== key || wb.pending_handoff_json) throw new CliOpError("turn_changed");
+        const workbenchId = String(wb.id);
+        const count = this.store.get("SELECT count(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='pending'", workbenchId);
+        if (Number(count?.n) >= CLI_LIMITS.requestsPerSession) throw new CliOpError("busy");
+        this.clearStaleStoppedPause(workbenchId);
+        this.images?.publish(text, String(wb.device_id));
+        this.insertEntry(workbenchId, key, { text, delivery: "queue", requestId: "bot-trust:" + dispatchId, clientMessageId: dispatchId },
+          { status: "pending", actor, trustRequestId: requestId });
+        this.pushQueue(workbenchId);
+      },
+      withdrawEntry: input => this.withdrawEntry(input),
       queueForSessionKey: (key) => this.queueForSessionKey(key),
       autoSendingKeys: (keys) => this.autoSendingKeys(keys),
       list: () => this.list(),
@@ -348,10 +361,17 @@ export class CliAgentWorkbench {
       const row = this.find(message.key);
       if (!row) return;
       const id = String(row.id);
-      if (parseCliKey(message.key)?.engine === "codex" || this.hasQueuedSettings(id)) {
+      const head = this.headEntry(id);
+      if (parseCliKey(message.key)?.engine === "codex" || (head && this.entryBody(head).claudeSettings) || this.isBotDispatch(head)) {
         // A skip/discuss answer can synchronously start its own follow-up after this notification.
         setImmediate(() => { if (!this.closed && this.headEntry(id)) this.pump(id); });
       } else if (this.compactEntry(id)?.status === "pending") this.pump(id);
+    }));
+    this.detach.add(hub.onAutomationPauseChange(paused => {
+      if (paused) return;
+      for (const entry of this.store.all("SELECT * FROM cli_agent_outbox WHERE status='pending' AND request_id LIKE 'bot-trust:%'")) {
+        if (this.isBotDispatch(entry)) this.pump(String(entry.workbench_id));
+      }
     }));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
@@ -388,12 +408,12 @@ export class CliAgentWorkbench {
   /** The logical session bound to a native key, created as a root `main` when
    * the workbench touches the session for the first time. Old data keeps
    * working this way; nothing guesses a parent from the folder. */
-  ensureSession(key: string): Row {
+  ensureSession(key: string, starting = false): Row {
     const parsed = parseCliKey(key);
     if (!parsed) throw new CliOpError("invalid");
     const existing = this.findBySessionKey(key);
     if (existing) return existing;
-    const session = this.hub.session(key);
+    const session = this.hub.session(key) ?? (starting ? this.hub.startingSession(key) : undefined);
     if (!session) throw new CliOpError("not_found");
     if (this.hub.isDeviceSyncing(session.deviceId)) throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     const at = now();
@@ -2335,6 +2355,7 @@ export class CliAgentWorkbench {
       }
       const before = regenerate ? this.hub.lastTurn(targetKey) : undefined;
       const recordOpId = (id: string) => {
+        if (this.reviewDelivery(entry) !== "send") throw new CliOpError("paused");
         if (!compact && !regenerate && !targetRef.startsWith("codex:")) {
           const knownUserIds = new Set<string>();
           for (const item of this.hub.recentItems(targetKey, 50)) {
@@ -2431,7 +2452,7 @@ export class CliAgentWorkbench {
     return row && row.op_id !== null ? String(row.op_id) : null;
   }
 
-  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus; compactFingerprint?: string; actor?: string; fingerprintKey?: string; recoverTerminal?: string }): string {
+  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus; compactFingerprint?: string; actor?: string; trustRequestId?: string; fingerprintKey?: string; recoverTerminal?: string }): string {
     const at = now();
     const entryId = id();
     const next = Number(this.store.get("SELECT next_seq FROM cli_agent_queue_state WHERE workbench_id=?", workbenchId)?.next_seq ?? 1);
@@ -2446,6 +2467,7 @@ export class CliAgentWorkbench {
             ? this.hub.revisedPastes(key, input.revisesMessageId, input.text) : undefined),
           claudeSettings: input.claudeSettings,
           ...(extra.actor ? { actor: extra.actor } : {}),
+          ...(extra.trustRequestId ? { trustRequestId: extra.trustRequestId } : {}),
           ...(extra.recoverTerminal ? { recoverTerminal: extra.recoverTerminal } : {}),
           ...(input.regenerate ? { regenerate: true } : {}),
           ...(input.attachments?.length ? { attachments: input.attachments } : {}),
@@ -2528,7 +2550,7 @@ export class CliAgentWorkbench {
   /** Edits a pending or definitively failed entry. A paused queue still needs to be resumed. */
   editEntry(input: WorkbenchEntryInput, text: string): CliQueueEntryView {
     const row = this.entryRow(input.entryId);
-    if (isCompact(row)) throw new CliOpError("invalid");
+    if (isCompact(row) || this.isBotDispatch(row)) throw new CliOpError("invalid");
     if (row.status !== "pending" && row.status !== "failed") throw new CliOpError("conflict", "条目已投递，可编辑后重发");
     const body = this.entryBody(row);
     const pasteRanges = typeof body.text === "string"
@@ -2589,6 +2611,7 @@ export class CliAgentWorkbench {
     const row = this.entryRow(input.entryId);
     if (isCompact(row)) throw new CliOpError("invalid");
     if (["claimed", "sent", "confirmed"].includes(String(row.status))) return this.entryView(row);
+    if (this.isBotDispatch(row)) throw new CliOpError("invalid");
     if (row.status !== "pending" || Number(row.version) !== input.expectedVersion) throw this.staleEntry(input.entryId);
     const workbenchId = String(row.workbench_id);
     const wb = this.rowOf(workbenchId);
@@ -2795,13 +2818,35 @@ export class CliAgentWorkbench {
     return typeof actor === "string" && actor ? actor : "workbench";
   }
 
-  private isLegacyOpenEntry(row: Row): boolean {
-    return this.entryActor(row) === "team:open";
+  private isBotDispatch(row?: Row): boolean {
+    return !!row && row.request_id === "bot-trust:" + row.client_message_id && this.entryActor(row).startsWith("bot:");
   }
 
-  private hasQueuedSettings(workbenchId: string): boolean {
-    const head = this.headEntry(workbenchId);
-    return !!head && !!this.entryBody(head).claudeSettings;
+  // A review assignment may have reached the durable outbox before a pause, a
+  // cancellation or a worker pull. A restart must respect the same gate as submit.
+  private reviewDelivery(row: Row): "send" | "hold" | "withdraw" {
+    if (this.isBotDispatch(row)) {
+      const dispatch = this.store.get("SELECT status,session_key FROM bot_cli_dispatches WHERE id=?", row.client_message_id);
+      if (dispatch?.status !== "running" || dispatch.session_key !== row.session_key) return "withdraw";
+      const key = String(row.session_key);
+      const trust = this.hub.directoryTrustStatus(key, String(this.entryBody(row).trustRequestId));
+      if (trust !== "allowed" || this.hub.automationPaused() || this.pendingRequests(key).length) return "hold";
+      return "send";
+    }
+    if (!String(row.request_id).startsWith("team-mail:")) return "send";
+    const mail = this.store.get(`SELECT r.status AS run_status, m.status, w.status AS worker_status
+      FROM cli_team_mail m JOIN cli_team_runs r ON r.id=m.run_id
+      JOIN cli_team_workers w ON w.id=substr(m.recipient,8) AND w.run_id=r.id
+      LEFT JOIN cli_team_reviews g ON w.id=g.implementer OR w.id=g.reviewer
+      WHERE m.delivery_request_id=? AND m.recipient LIKE 'worker:%'
+      AND (g.implementer IS NOT NULL OR w.review_replaced_by IS NOT NULL) LIMIT 1`, row.request_id);
+    if (!mail) return "send";
+    if (mail.worker_status !== "active" || mail.status !== "queued" || !["active", "paused"].includes(String(mail.run_status))) return "withdraw";
+    return mail.run_status === "paused" ? "hold" : "send";
+  }
+
+  private isLegacyOpenEntry(row: Row): boolean {
+    return this.entryActor(row) === "team:open";
   }
 
   private entryText(row: Row): string {
@@ -2919,7 +2964,9 @@ export class CliAgentWorkbench {
     if (this.awaitingTurnEnd.has(workbenchId) && this.hub.session(key)?.state !== "stopped") return;
     const head = this.headEntry(workbenchId);
     if (!head) return;
-    if (this.isLegacyOpenEntry(head)) {
+    const review = this.reviewDelivery(head);
+    if (review === "hold") return;
+    if (review === "withdraw" || this.isLegacyOpenEntry(head)) {
       const ch = Number(this.store.run(
         "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
         now(), head.id, head.version,
@@ -2937,6 +2984,8 @@ export class CliAgentWorkbench {
     const hasHandoff = typeof wb.pending_handoff_json === "string" && wb.pending_handoff_json.length > 0;
     const session = this.hub.session(key) ?? (hasHandoff ? this.syntheticStoppedSession(wb, key) : null);
     if (!session) {
+      // Listing the session pumps again. Until then its CLI may still be drawing the first screen after the folder question.
+      if (this.isBotDispatch(head)) return;
       this.pause(workbenchId, "not_found");
       this.pushQueue(workbenchId);
       return;

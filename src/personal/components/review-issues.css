@@ -1,0 +1,6 @@
+/* Used by the Bot chat's card and by the NexAgent team panel, which has its own tokens. */
+.review-issues { display: grid; gap: 5px; margin: 0 10px 8px 44px; padding: 0; list-style: none; font-size: 13px; line-height: 1.5; }
+.review-issues li { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.review-issues b { margin-right: 6px; font-weight: 600; color: var(--destructive, #d9473f); }
+.review-issues .is-more { opacity: 0.62; }
+.na-team-worker-item > .review-issues { grid-column: 1 / -1; margin: 0 6px 6px 38px; font-size: 12px; }
