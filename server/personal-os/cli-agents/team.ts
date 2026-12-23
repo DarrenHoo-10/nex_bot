@@ -5707,7 +5707,9 @@ export class CliAgentTeamScheduler {
     try {
       await this.workbench.stop(actor, sessionKey);
     } catch {
-      await this.hub.interrupt(actor, sessionKey).catch(() => undefined);
+      // hub.interrupt throws before it returns a promise when the device is gone. Callers do not await this
+      // method, so anything escaping here would end the Core process.
+      try { await this.hub.interrupt(actor, sessionKey); } catch { /* Nothing left to stop. */ }
     }
   }
 
