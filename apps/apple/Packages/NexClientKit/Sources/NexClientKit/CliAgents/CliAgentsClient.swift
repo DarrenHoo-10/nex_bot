@@ -160,9 +160,31 @@ public struct CliDispatchTarget: Codable, Sendable, Equatable {
     }
 }
 
+/// Who a Bot puts on one part of the work when it takes several Agents.
+public struct CliTeamRole: Codable, Sendable, Equatable, Identifiable {
+    public var role: String
+    public var engine: CliEngine
+    public var model: String
+    public var effort: String
+    public var id: String { role }
+
+    public init(role: String, engine: CliEngine, model: String = "", effort: String = "") {
+        self.role = role
+        self.engine = engine
+        self.model = model
+        self.effort = effort
+    }
+
+    public static let limit = 6
+    public static let engines: [CliEngine] = [.claude, .codex, .agy]
+    public static let usual = [CliTeamRole(role: "把关", engine: .claude), .init(role: "实现", engine: .agy), .init(role: "审查", engine: .codex)]
+}
+
 public struct CliDispatchConfig: Codable, Sendable, Equatable {
     public var primary: CliDispatchTarget
     public var fallback: CliDispatchTarget?
+    /// Read only here: Core keeps the roles when a saved config leaves them out. `saveBotTeam` changes them.
+    public var team: [CliTeamRole] = []
 
     public init(primary: CliDispatchTarget = .empty, fallback: CliDispatchTarget? = nil) {
         self.primary = primary
@@ -172,10 +194,11 @@ public struct CliDispatchConfig: Codable, Sendable, Equatable {
     public static let empty = CliDispatchConfig()
     public var isEmpty: Bool { primary.isEmpty && (fallback?.isEmpty ?? true) }
 
-    enum CodingKeys: String, CodingKey { case primary, fallback }
+    enum CodingKeys: String, CodingKey { case primary, fallback, team }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        team = (try? c.decodeIfPresent([CliTeamRole].self, forKey: .team)) ?? []
         if c.contains(.primary) || c.contains(.fallback) {
             primary = (try? c.decodeIfPresent(CliDispatchTarget.self, forKey: .primary)) ?? .empty
             let rawFb = try? c.decodeIfPresent(CliDispatchTarget.self, forKey: .fallback)
@@ -279,6 +302,16 @@ extension CoreClient {
             }
         }
         return try await send(request(Self.cliBase + "/dispatch-defaults", query: [], body: JSONEncoder().encode(Body(botId: botID, config: config)), method: "PUT"), as: CliDispatchDefaults.self)
+    }
+
+    /// Changes only the roles; the Bot's device and Harness stay as they are.
+    public func saveBotTeam(botID: String, team: [CliTeamRole]) async throws -> CliDispatchDefaults {
+        struct Body: Encodable {
+            struct Config: Encodable { let team: [CliTeamRole] }
+            let botId: String
+            let config: Config
+        }
+        return try await send(request(Self.cliBase + "/dispatch-defaults", query: [], body: JSONEncoder().encode(Body(botId: botID, config: .init(team: team))), method: "PUT"), as: CliDispatchDefaults.self)
     }
 
     public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int, summary: Bool = false) async throws -> CliTranslationSettings {

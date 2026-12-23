@@ -338,3 +338,15 @@
     border-radius: 20px 20px 0 0;
   }
 }
+
+/* Roles a Bot fills when work takes several Agents. */
+.dd-team { display: grid; gap: 4px; }
+.dd-team-row { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; }
+.dd-team-row > .harness-mark { margin-top: 3px; }
+.dd-team-row > div { display: grid; flex: 1; gap: 3px; min-width: 0; }
+.dd-team-row strong { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-team-row > div > span { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rk-workspace .dd-team-row .nb-select-trigger { width: auto; min-height: 30px; padding: 3px 8px; font-size: 13px; }
+.rk-workspace .dd-team-row .model-picker-trigger { width: 100%; min-width: 0; min-height: 30px; padding: 3px 8px; font-size: 13px; }
+.rk-workspace .dd-team > .text-button { display: inline-flex; align-items: center; gap: 5px; justify-self: start; }
+.rk-workspace .dd-team > input { padding: 8px 11px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--card); font: inherit; font-size: 14px; color: inherit; }

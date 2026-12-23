@@ -24,10 +24,11 @@ export async function groupApi<T>(op: string, input: Input = {}, signal?: AbortS
 export function refreshGroups() {
   window.dispatchEvent(new Event("nex-group-change"));
 }
-export function useGroupData<T>(op: string, input: Input, options?: { keepPreviousData?: boolean; poll?: boolean }) {
+export function useGroupData<T>(op: string, input: Input, options?: { keepPreviousData?: boolean; poll?: boolean; interval?: number }) {
   const key = JSON.stringify(input);
   const keepPrevious = options?.keepPreviousData === true;
   const poll = options?.poll !== false;
+  const interval = options?.interval ?? 5000;
   const [result, setResult] = useState<{ key: string; sig: string; data: T }>();
   const [error, setError] = useState("");
   const lastSigRef = useRef<{ key: string; sig: string }>({ key: "", sig: "" });
@@ -74,7 +75,7 @@ export function useGroupData<T>(op: string, input: Input, options?: { keepPrevio
       window.clearInterval(timer);
       if (!poll || document.hidden) return;
       load();
-      timer = window.setInterval(load, 5000);
+      timer = window.setInterval(load, interval);
     };
     const changed = () => load(true);
     window.addEventListener("nex-group-change", changed);
@@ -89,7 +90,7 @@ export function useGroupData<T>(op: string, input: Input, options?: { keepPrevio
       window.removeEventListener(PRIVACY_CHANGE, changed);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [key, op, poll]);
+  }, [key, op, poll, interval]);
   const data = result && (result.key === key || keepPrevious) ? result.data : undefined;
   return { data, error };
 }
@@ -220,7 +221,7 @@ export function GroupContacts({
                 <span className="contact-item-copy">
                   <strong>{g.name}</strong>
                   <span className="contact-item-preview">
-                    {g.archived ? "已归档" : g.preview}
+                    <span>{g.archived ? "已归档" : g.preview.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ")}</span>
                     {g.unread > 0 && <b className="contact-unread">{g.unread}</b>}
                   </span>
                 </span>

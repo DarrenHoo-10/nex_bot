@@ -405,14 +405,14 @@
   }
   .workspace-frame .agent-session-groups { padding-top: 0; }
   .workspace-frame .cli-list { gap: var(--directory-gap); padding-inline: 0; }
-  .workspace-frame[data-page="agent"] > main > header {
+  .workspace-frame:is([data-page="agent"], [data-page="groups"]) > main > header {
     height: var(--workspace-title-height);
     min-height: var(--workspace-title-height);
     padding-inline: calc(var(--workspace-title-inset) - var(--gap));
     grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);
     column-gap: 10px;
   }
-  .workspace-frame[data-page="agent"] > main > header .who {
+  .workspace-frame:is([data-page="agent"], [data-page="groups"]) > main > header .who {
     justify-self: center;
     margin-inline-start: 0;
   }
@@ -423,7 +423,7 @@
       --directory-action-height: 44px;
       --directory-nav-height: 44px;
     }
-    .workspace-frame[data-page="agent"] > main > header { column-gap: 10px; }
+    .workspace-frame:is([data-page="agent"], [data-page="groups"]) > main > header { column-gap: 10px; }
     .workspace-frame .cli-back { width: 34px; height: 34px; }
     .workspace-frame .cli-main > header.na-workspace-status { padding-inline: 16px; }
     .workspace-frame .cli-side { padding: 0 12px 10px; }

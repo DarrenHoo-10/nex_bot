@@ -3,8 +3,9 @@
 // same device checks, operation records and audit rows as the web client apply.
 // The dispatches a titled cli.send opens are kept in bot-links.ts; every Agent may drive every session.
 import { createHash } from "node:crypto";
+import { BOT_TEAM_LEAD_ROLE, type BotTeamRole } from "../../../shared/bot-collaboration.ts";
 import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, parseCliKey, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
-import { emptyDispatchDefaults, isDispatchConfigEmpty, resolveDispatchCandidates } from "../../../shared/cli-dispatch.ts";
+import { emptyDispatchDefaults, isDispatchConfigEmpty, resolveDispatchCandidates, resolveDispatchConfig, validateDispatchTeam } from "../../../shared/cli-dispatch.ts";
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageReference, cliMediaMime, mapCliImageLinks } from "../../../shared/cli-images.ts";
 import { formatNativeChannelHint, resolveNativeChannelContext } from "../channel-tasks.ts";
 import type { ChatFiles } from "../chat-files.ts";
@@ -15,6 +16,7 @@ import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts"
 import { AUTOMATION_PAUSED_ERROR, CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
+import type { CliAgentTeamScheduler } from "./team.ts";
 import { MAX_CLI_ATTACHMENTS, isCliToolAction, normalizeCliAttachmentIds, validateCliToolArgs } from "./tool-args.ts";
 
 export { CLI_TOOL_ACTIONS, cliToolDevice, isCliToolAction, validateCliToolArgs, type CliToolAction } from "./tool-args.ts";
@@ -131,6 +133,14 @@ function failure(error: unknown, mutating: boolean) {
   throw error;
 }
 
+function teamInstructions(workers: BotTeamRole[]): string {
+  const assignments = workers.length
+    ? ["请用协作模式（nex）派给下列 Agent：", ...workers.map(({ role, engine, model, effort }) =>
+      `- 角色 ${role}，引擎 ${engine}，模型 ${model || "默认"}，强度 ${effort || "默认"}`)].join("\n")
+    : "请用协作模式（nex）自行安排 Agent 分工实现和审查。";
+  return `\n\n你负责带队和把关。${assignments}\n审查有问题就退回原来的工人改，改完由同一个审查工人复审，直到通过。完成后自己核对再汇报。`;
+}
+
 /** The executor the runtime calls for an approved (or never dangerous) cli.* call. */
 export function cliToolExecutor(
   hub: CliAgentHub,
@@ -139,6 +149,7 @@ export function cliToolExecutor(
   guard?: CliInputGuard,
   defaults?: CliDispatchDefaultsStore,
   media?: CliToolMedia,
+  teams?: Pick<CliAgentTeamScheduler, "assertBotTeam">,
 ) {
   return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
@@ -147,6 +158,10 @@ export function cliToolExecutor(
     const botId = String(call.bot_id);
     const actor = `bot:${botId}`;
     const detail = { botId, toolCallId: String(call.id) };
+    const checkTeam = (deviceId: string, engine: CliEngine, workers?: BotTeamRole[], key?: string) => {
+      if (!teams) throw new Error("未配置协作派活");
+      teams.assertBotTeam(deviceId, engine, workers, key);
+    };
     const assertNotPaused = () => {
       if (hub.automationPaused?.()) throw new CliOpError("paused", AUTOMATION_PAUSED_ERROR);
     };
@@ -165,9 +180,7 @@ export function cliToolExecutor(
         // Every Agent sees every session, with the open dispatch on it (who sent it) if any.
         const entries = links ? links.listFor(visible) : visible.map((session) => ({ session, dispatch: undefined }));
         const allDefaults = defaults?.get();
-        const activeDefaults = allDefaults
-          ? (allDefaults.bots[botId] && !isDispatchConfigEmpty(allDefaults.bots[botId]) ? allDefaults.bots[botId] : allDefaults.global)
-          : null;
+        const activeDefaults = allDefaults && resolveDispatchConfig(allDefaults, botId);
         return {
           devices: devices.filter((device) => !only || device.id === only).map((device) => ({ id: device.id, name: device.name, online: device.online, engines: device.cliAgents?.engines ?? [] })),
           ...(activeDefaults && !isDispatchConfigEmpty(activeDefaults) ? { defaults: activeDefaults } : {}),
@@ -190,7 +203,12 @@ export function cliToolExecutor(
         const rawCwd = String(args.cwd);
         if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
         const cwd = normalizeCwd(rawCwd);
-        const candidates = resolveDispatchCandidates(defaults?.get() ?? emptyDispatchDefaults(), botId, {
+        const settings = defaults?.get() ?? emptyDispatchDefaults();
+        const lead = args.team === true && args.engine === undefined
+          ? resolveDispatchConfig(settings, botId).team?.find(member => member.role === BOT_TEAM_LEAD_ROLE)
+          : undefined;
+        const candidates = resolveDispatchCandidates(settings, botId, {
+          ...(lead && { engine: lead.engine, model: lead.model, effort: lead.effort }),
           ...(typeof args.deviceId === "string" && args.deviceId.trim() ? { deviceId: args.deviceId.trim() } : {}),
           ...(args.engine !== undefined ? { engine: args.engine as CliEngine } : {}),
           ...(typeof args.model === "string" ? { model: args.model.trim() } : {}),
@@ -209,6 +227,7 @@ export function cliToolExecutor(
           }
           const engine = cand.engine;
           const deviceId = cand.deviceId;
+          if (args.team === true) checkTeam(deviceId, engine);
           if (cand.effort && !isCliEffort(engine, cand.effort)) {
             reasons.push(`${engine} 不支持思考强度：${cand.effort}`);
             continue;
@@ -291,7 +310,7 @@ export function cliToolExecutor(
           throw new Error(WAITING_SESSION_ERROR);
         }
       };
-      const deviceId = parseCliKey(key)!.deviceId;
+      const { deviceId, engine } = parseCliKey(key)!;
       const prepareCliMedia = async (
         rawText: string,
         rawAttachmentIds: unknown,
@@ -473,6 +492,14 @@ export function cliToolExecutor(
           : reviewed;
       }
       if (action === "cli.send") {
+        const roster = args.team === true
+          ? resolveDispatchConfig(defaults?.get() ?? emptyDispatchDefaults(), botId).team ?? []
+          : args.team === undefined ? undefined : validateDispatchTeam(args.team);
+        const workers = roster?.filter(member => member.role !== BOT_TEAM_LEAD_ROLE);
+        const checkLead = () => {
+          if (workers) checkTeam(deviceId, engine, workers, key);
+        };
+        checkLead();
         assertCanSend();
         const body = String(args.text);
         await guard?.wait(key, { shouldAbort: isTaskStopped });
@@ -487,6 +514,10 @@ export function cliToolExecutor(
         }
         const isDispatch = typeof args.title === "string" && Boolean(args.title.trim());
         const preparedMedia = await prepareCliMedia(body, args.attachmentIds, isDispatch);
+        // Device capabilities, worker identity and settings may change during the input guard or media reads.
+        checkLead();
+        assertCanSend();
+        const instructions = workers ? teamInstructions(workers) : "";
         let privateBody = preparedMedia.privateBody;
         if (isDispatch && store.get) {
           const channelCtx = resolveNativeChannelContext(
@@ -501,7 +532,7 @@ export function cliToolExecutor(
             const ticketHeadroom = preparedMedia.hasCliMedia ? MAX_CLI_ATTACHMENTS * 200 : 0;
             // Keep the optional channel pointer only when it fits inside MAX_SEND_TEXT (leaving headroom for signed media tickets).
             try {
-              if (utf8ByteLength(labelBotBody(candidate)) + ticketHeadroom <= MAX_SEND_TEXT) {
+              if (utf8ByteLength(labelBotBody(candidate + instructions)) + ticketHeadroom <= MAX_SEND_TEXT) {
                 privateBody = candidate;
               }
             } catch {
@@ -509,6 +540,7 @@ export function cliToolExecutor(
             }
           }
         }
+        privateBody += instructions;
         labelBotBody(privateBody);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log

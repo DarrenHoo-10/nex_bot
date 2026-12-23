@@ -42,7 +42,7 @@ function detailSignature(item: CliItem): string {
   return JSON.stringify({ ...item, output: undefined, digest: known.digest });
 }
 
-function activityLabel(tool: Extract<CliItem, { kind: "tool" }>): string {
+export function activityLabel(tool: Extract<CliItem, { kind: "tool" }>): string {
   // Never put command arguments, stdout or private reasoning in a status update.
   if (EDIT.test(tool.name) || READ.test(tool.name)) {
     const edit = EDIT.test(tool.name);

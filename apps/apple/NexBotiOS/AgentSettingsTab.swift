@@ -31,6 +31,10 @@ struct AgentSettingsTab: View {
                 .cardStyle()
             }
 
+            group("分工") {
+                BotTeamSection(workspace: workspace, botID: botID).padding(14).cardStyle()
+            }
+
             group("用量") {
                 let usage = state?.usage(botID: botID)
                 row("累计调用") { Text("\(usage?.calls ?? 0) 次").font(.footnote) }
