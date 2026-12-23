@@ -793,7 +793,8 @@ struct ContactRow: View {
     let workspace: WorkspaceStore
 
     var body: some View {
-        let phrase = workspace.state?.workingPhrase(botID: bot.id) ?? ""
+        let work = workspace.collaborationLine(bot.id)
+        let phrase = work?.waiting == true ? work!.text : workspace.state?.workingPhrase(botID: bot.id).flatMap { $0.isEmpty ? nil : $0 } ?? work?.text ?? ""
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: 46)
             VStack(alignment: .leading, spacing: 3) {
@@ -803,7 +804,7 @@ struct ContactRow: View {
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }
                 HStack(alignment: .center) {
-                    Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                    Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(work?.waiting == true ? Theme.approval : phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
                     Spacer(minLength: 4)
                     if let date = bot.lastMessageAt {
                         Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()

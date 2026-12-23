@@ -34,7 +34,7 @@ import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
-import { groupSchema } from "./group-schema.ts";
+import { groupLeadSchema, groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { matterSchema } from "./matter-schema.ts";
@@ -1337,11 +1337,43 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 127, checksum: hash(schema), applied_at: now() });
     });
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=128")) this.transaction(() => {
+    const groupLeadReady = !!this.get("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='lead_bot_id'");
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=128") || !groupLeadReady) {
+      // group_roots is referenced by messages, deliveries and task origins. Rebuild it in place.
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          if (!groupLeadReady) {
+            const count = () => ["group_roots", "group_handoffs"].map((table) => Number(this.get(`SELECT COUNT(*) n FROM ${table}`)?.n ?? 0));
+            const before = count();
+            this.db.exec(groupLeadSchema);
+            const after = count();
+            if (before.some((n, i) => n !== after[i])) throw new Error(`group v128 rebuild lost rows (${before} -> ${after})`);
+            if (this.get("PRAGMA foreign_key_check")) throw new Error("group_roots v128 foreign key check failed");
+          }
+          if (!this.get("SELECT version FROM schema_migrations WHERE version=128")) {
+            this.insert("schema_migrations", { version: 128, checksum: hash(groupLeadSchema), applied_at: now() });
+          }
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=129")) this.transaction(() => {
+      // Preserve only the counts already sampled on settlement, never filenames or a transcript.
+      const schema = `ALTER TABLE bot_cli_dispatches ADD COLUMN git_changes_json TEXT CHECK (git_changes_json IS NULL OR json_valid(git_changes_json));
+        ALTER TABLE cli_team_workers ADD COLUMN git_changes_json TEXT CHECK (git_changes_json IS NULL OR json_valid(git_changes_json));
+        CREATE INDEX IF NOT EXISTS bot_dispatch_open ON bot_cli_dispatches(updated_at) WHERE status IN ('running','reviewing','needs_user');
+        CREATE INDEX IF NOT EXISTS bot_dispatch_ended ON bot_cli_dispatches(updated_at) WHERE status IN ('accepted','cancelled');
+        CREATE INDEX IF NOT EXISTS bot_dispatch_bot_ended ON bot_cli_dispatches(bot_id,updated_at) WHERE status IN ('accepted','cancelled');`;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 129, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=130")) this.transaction(() => {
       // The external bot that does the background memory work; empty means the memory model does it.
       const schema = "ALTER TABLE workspace_memory_settings ADD COLUMN organizer_bot_id TEXT;";
       this.db.exec(schema);
-      this.insert("schema_migrations", { version: 128, checksum: hash(schema), applied_at: now() });
+      this.insert("schema_migrations", { version: 130, checksum: hash(schema), applied_at: now() });
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

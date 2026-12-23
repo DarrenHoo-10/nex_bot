@@ -1147,6 +1147,11 @@ export async function saveBotDispatchDefaults(botId: string, config: CliDispatch
   return parseDispatchDefaults(data);
 }
 
+/** Changes only the roles; the Bot's device and Harness stay as they are. */
+export async function saveBotTeam(botId: string, team: NonNullable<CliDispatchConfig["team"]>): Promise<CliDispatchDefaults> {
+  return parseDispatchDefaults(await call<unknown>("/dispatch-defaults", { botId, config: { team } }, "PUT"));
+}
+
 // ---------------------------------------------------------------------------
 // Unified Statistics & Quota Monitoring (NexAgent × TokenDance)
 

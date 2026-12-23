@@ -8,7 +8,7 @@ export const groupActions = [
   "group.send",
   "group.file",
 ] as const;
-export const groupHandoffLimit = 8;
+export const groupHandoffLimit = 20;
 export interface GroupRules {
   instructions: string;
   minimum: number;
@@ -23,6 +23,8 @@ export interface PersonalGroup {
   name: string;
   memberIds: string[];
   managerIds: string[];
+  /** The Bot that answers when nobody is mentioned and takes work back from the others. */
+  leadId: string | null;
   rules: GroupRules;
   inheritsRules: boolean;
   version: number;
@@ -49,6 +51,7 @@ export interface GroupMessage {
   quoteId: string | null;
   route: string;
   note: string;
+  createdAt: number;
   files: GroupFile[];
 }
 

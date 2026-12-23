@@ -2064,9 +2064,9 @@ export class CliAgentHub {
   }
 
   /** Pending requests grouped by session, for a browser that just subscribed to the list. */
-  requestsByKey(): Map<CliSessionKey, CliRequestView[]> {
+  requestsByKey(requests = this.requests()): Map<CliSessionKey, CliRequestView[]> {
     const groups = new Map<CliSessionKey, CliRequestView[]>();
-    for (const view of this.requests()) {
+    for (const view of requests) {
       const list = groups.get(view.key) ?? [];
       list.push(view);
       groups.set(view.key, list);
@@ -3972,9 +3972,13 @@ export class CliAgentHub {
   }
 
   /** A batch lookup for the small set of sessions in the activity snapshot. */
-  mobileRoots(keys: string[]) {
+  sessionsByKey(keys: string[]): CliSessionView[] {
     const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(keys));
-    return new Set(markMobileRoots(this.store, rows.map(row => this.view(row))).filter(s => s.mobileNotify).map(s => s.key));
+    return rows.map(row => this.view(row));
+  }
+
+  mobileRoots(keys: string[]) {
+    return new Set(markMobileRoots(this.store, this.sessionsByKey(keys)).filter(s => s.mobileNotify).map(s => s.key));
   }
 
   /** Visible, non-archived sessions without the extra device metadata query. */

@@ -90,7 +90,8 @@ const MCP_TOOLS: readonly McpToolDef[] = [
         text: { type: "string" },
         attachments: { type: "array", items: { type: "string" }, description: "Attachment IDs returned by nex_attachment_upload" },
         opKey: { type: "string" },
-        deliveryId: { type: "string" },
+        deliveryId: { type: "string", description: "Group delivery being answered" },
+        replyTo: { type: "string", description: "For DMs, echo the messageId of the message being answered" },
         mentions: { type: "array", items: { type: "string" } },
       },
       required: ["chatId"],
@@ -657,7 +658,8 @@ export class ExternalBotEcosystem {
     const row = this.store.get(
       `SELECT id, bot_id, conversation_id, status, result_summary, created_at, ended_at
        FROM tasks
-       WHERE id=? AND workspace_id=? AND owner_user_id=?`,
+       WHERE id=? AND workspace_id=? AND owner_user_id=?
+         AND NOT EXISTS(SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1)`,
       cleanId,
       this.store.workspace,
       this.store.owner,
@@ -708,7 +710,7 @@ export class ExternalBotEcosystem {
         .map((r) => String(r.bot_id)),
     );
     const list = this.store.all(
-      `SELECT id, name FROM native_groups
+      `SELECT id, name, lead_bot_id FROM native_groups
        WHERE archived=0
        ORDER BY updated_at DESC, id ASC`,
     );
@@ -730,6 +732,7 @@ export class ExternalBotEcosystem {
           id: groupId,
           chatId: `group:${groupId}`,
           name: String(g.name),
+          leadId: g.lead_bot_id,
           isMember: members.some((m) => m.id === selfId),
           members,
         };
@@ -1400,7 +1403,7 @@ export class ExternalBotEcosystem {
   - Body: \`{"text":"...","opKey":"<唯一ID>","waitSec":30}\`（发给内置助手时可传 \`waitSec\` 0–45 秒同步等待回复）
 - \`GET ${origin}/api/ext/v1/tasks/<taskId>\` — 查询内置助手任务状态与回复
 - \`GET ${origin}/api/ext/v1/groups\` — 查看全部活跃群聊及成员
-- \`GET ${origin}/api/ext/v1/inbox\` / \`GET|POST ${origin}/api/ext/v1/chats/<chatId>/messages\` — 读写自己的私聊（\`dm\`）或群聊（\`group:<id>\`）；消息若包含附件会附带 \`attachments: [{id, name, mime, size, downloadPath}]\`
+- \`GET ${origin}/api/ext/v1/inbox\` / \`GET|POST ${origin}/api/ext/v1/chats/<chatId>/messages\` — 读写自己的私聊（\`dm\`）或群聊（\`group:<id>\`）；私聊回复请用 \`replyTo\` 填原消息的 \`messageId\`，群聊回复带上对应的 \`deliveryId\`。消息若包含附件会附带 \`attachments: [{id, name, mime, size, downloadPath}]\`
 - 收件箱里 \`kind\` 为 \`task\`（\`chatId\` 以 \`task:\` 开头）的是 NexBot 派来的后台整理任务：分页读完，按其中的说明把 JSON 结果发回同一会话，不用告诉主人
 - **下载 / 解析收到的附件**：
   - \`GET ${origin}/api/ext/v1/attachments/<id>\` — 下载私聊/工作区原文件（图片、PDF、压缩包、视频等）
