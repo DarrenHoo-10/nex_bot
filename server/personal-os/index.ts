@@ -375,7 +375,7 @@ export async function createPersonalApp(options: AppOptions) {
       json(response, error.status, { error: error.message, code: error.code, quota: error.quota });
       return;
     }
-    json(response, error instanceof IdentityError || error instanceof TodoConflict ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}) });
+    json(response, error instanceof IdentityError || error instanceof TodoConflict || error instanceof VaultError ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}), ...(error instanceof VaultError && error.code ? { code: error.code } : {}) });
   }); });
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   const revokeClient = async (sessionId: string) => {
@@ -395,7 +395,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliInputGuard = new CliInputGuard(inputGuard);
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
   const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
-  const externalEcosystem = new ExternalBotEcosystem(store, externalBots, agents, gateway, groups, files, runtime.memory, todos, cliHub, changed);
+  const externalEcosystem = new ExternalBotEcosystem(store, externalBots, agents, gateway, groups, files, runtime.memory, todos, cliHub, changed, vault, () => runtime.allowPrivateWebFetch);
   externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
   runtime.delegateExternal = (req) => externalBots.delegateFromAssistant(req);
@@ -472,6 +472,16 @@ export async function createPersonalApp(options: AppOptions) {
         );
         if (!activeBot) {
           vault.markWakeupDead(requestId);
+          continue;
+        }
+        if (store.isExternalBot(targetId)) {
+          try {
+            const delivered = externalBots.deliverSystemNotice(targetId, content, sourceKey);
+            if (delivered) vault.markWakeupDelivered(requestId);
+            else vault.markWakeupDead(requestId);
+          } catch {
+            vault.rescheduleWakeup(requestId, attempts);
+          }
           continue;
         }
         const rawConv = row.conversation_id ? String(row.conversation_id) : null;
@@ -1115,7 +1125,10 @@ export async function createPersonalApp(options: AppOptions) {
       }
       const extToken = /^Bearer (nbext_[A-Za-z0-9_-]+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
       if (!extToken || !externalBots.ownsToken(extToken)) throw new IdentityError(401, "无效的外部 Bot 令牌");
-      const skipBody = url.pathname === "/api/ext/v1/wake/signing-secret" || url.pathname.endsWith("/interrupt");
+      const skipBody = url.pathname === "/api/ext/v1/wake/signing-secret"
+        || url.pathname.endsWith("/interrupt")
+        || url.pathname.endsWith("/reveal")
+        || (request.method === "DELETE" && (url.searchParams.has("expectedVersion") || url.searchParams.has("version")));
       const input = mutating && !skipBody ? await body(request) : {};
       const ext = externalBots.authenticateToken(extToken);
       const ac = new AbortController();
@@ -1297,6 +1310,40 @@ export async function createPersonalApp(options: AppOptions) {
         const cliReadMatch = /^\/api\/ext\/v1\/cli\/sessions\/([^/]+)$/.exec(url.pathname);
         if (cliReadMatch && request.method === "GET") {
           json(response, 200, await externalEcosystem.readCliSession(ext, seg(cliReadMatch[1]!), url.searchParams.get("before") ?? undefined));
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/secrets" && request.method === "GET") {
+          json(response, 200, externalEcosystem.listSecrets(url.searchParams.get("q") ?? undefined));
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/secrets/request" && request.method === "POST") {
+          json(response, 200, externalEcosystem.requestSecret(ext, input));
+          return;
+        }
+        const secretRevealMatch = /^\/api\/ext\/v1\/secrets\/([^/]+)\/reveal$/.exec(url.pathname);
+        if (secretRevealMatch && request.method === "POST") {
+          json(response, 200, externalEcosystem.revealSecret(ext, seg(secretRevealMatch[1]!)));
+          return;
+        }
+        const secretItemMatch = /^\/api\/ext\/v1\/secrets\/([^/]+)$/.exec(url.pathname);
+        if (secretItemMatch) {
+          const secretId = seg(secretItemMatch[1]!);
+          if (request.method === "PATCH") {
+            json(response, 200, externalEcosystem.renameSecret(ext, secretId, input));
+            return;
+          }
+          if (request.method === "DELETE") {
+            const rawVersion = url.searchParams.has("expectedVersion")
+              ? Number(url.searchParams.get("expectedVersion"))
+              : url.searchParams.has("version")
+                ? Number(url.searchParams.get("version"))
+                : input.expectedVersion ?? input.version;
+            json(response, 200, externalEcosystem.deleteSecret(ext, secretId, rawVersion));
+            return;
+          }
+        }
+        if (url.pathname === "/api/ext/v1/web/fetch" && request.method === "POST") {
+          json(response, 200, await externalEcosystem.webFetchWithSecrets(ext, input, ac.signal));
           return;
         }
         json(response, 404, { error: "Not found" });

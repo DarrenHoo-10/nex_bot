@@ -251,7 +251,8 @@ export class ExternalBotModule {
   private signalState(botId: string, dmReadSeq: number): { wake: boolean; token: string; seq: number } {
     const dm = this.store.get(
       `SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS max_seq FROM visible_agent_messages
-       WHERE bot_id=? AND role='user' AND seq>?
+       WHERE bot_id=? AND seq>?
+         AND (role='user' OR (role='system' AND (source_key LIKE 'secret-submit:%' OR source_key LIKE 'secret-dismiss:%')))
          AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=visible_agent_messages.conversation_id)`,
       botId,
       dmReadSeq,
@@ -538,7 +539,7 @@ curl -sS -X PUT "${origin}/api/ext/v1/wake" \\
 
 ## 5. Nex 完整生态能力（可选）
 
-使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
+使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、密钥库（零明文卡片与带密钥请求）、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
 `;
     }
 
@@ -582,7 +583,7 @@ curl -sS -X POST "${origin}/api/ext/v1/pair" \\
 
 ## 4. Nex 完整生态能力（可选）
 
-使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
+使用同一把 Bearer Token，你可直接调用主人的记忆库、知识库、待办、密钥库（零明文卡片与带密钥请求）、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话（REST 与远程 Streamable HTTP MCP \`${origin}/api/ext/v1/mcp\` 均支持），完整接口见 \`${origin}/connect/api.md\`。
 `;
     }
 
@@ -708,7 +709,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
 ## 5. 原生远程 MCP 与完整 Nex 生态能力（可选）
 
 使用同一把 Bearer Token，你可通过两种方式直接访问主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话：
-- **远程 Streamable HTTP MCP（推荐）**：通过自定义连接器添加 \`${origin}/api/ext/v1/mcp\`（Bearer 认证，把 \`token\` 填入安全密钥输入框），即可获得 25 个原生 \`nex_*\` 工具，无需命令行即可协作与读写个人资产。
+- **远程 Streamable HTTP MCP（推荐）**：通过自定义连接器添加 \`${origin}/api/ext/v1/mcp\`（Bearer 认证，把 \`token\` 填入安全密钥输入框），即可获得 33 个原生 \`nex_*\` 工具，无需命令行即可协作、读写个人资产与使用密钥库。
 - **REST API**：完整接口说明见 \`${origin}/connect/api.md\`。
 `;
   }
@@ -924,7 +925,8 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
     const dmUnread = Number(
       this.store.get(
         `SELECT COUNT(*) AS n FROM visible_agent_messages
-         WHERE bot_id=? AND role='user' AND seq>?
+         WHERE bot_id=? AND seq>?
+           AND (role='user' OR (role='system' AND (source_key LIKE 'secret-submit:%' OR source_key LIKE 'secret-dismiss:%')))
            AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=visible_agent_messages.conversation_id)`,
         botId,
         dmReadSeq,
@@ -976,8 +978,9 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
       const prev = Number(this.store.get("SELECT inbox_read_seq FROM external_bots WHERE bot_id=?", botId)!.inbox_read_seq);
       const rows = this.store.all(
         `SELECT id,seq,role,content,created_at FROM visible_agent_messages m
-         WHERE bot_id=? AND seq>? AND role IN ('user','assistant')
-         AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id)
+         WHERE bot_id=? AND seq>?
+           AND (role IN ('user','assistant') OR (role='system' AND (source_key LIKE 'secret-submit:%' OR source_key LIKE 'secret-dismiss:%')))
+           AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id)
          ORDER BY seq LIMIT ?`, botId, prev, count + 1,
       );
       const page = rows.slice(0, count);
@@ -997,9 +1000,13 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
             downloadPath: `/api/ext/v1/attachments/${encodeURIComponent(String(f.id))}`,
           }));
           return {
-            seq: Number(row.seq), text: String(row.content), createdAt: Number(row.created_at), new: row.role === "user",
+            seq: Number(row.seq), text: String(row.content), createdAt: Number(row.created_at), new: row.role === "user" || row.role === "system",
             ...(files.length ? { attachments: files } : {}),
-            author: row.role === "user" ? { role: "owner", human: true, yourOwner: true } : { role: "assistant", name: String(ext.bot_name), you: true },
+            author: row.role === "user"
+              ? { role: "owner", human: true, yourOwner: true }
+              : row.role === "system"
+                ? { role: "system", human: false }
+                : { role: "assistant", name: String(ext.bot_name), you: true },
           };
         }),
       };
@@ -1195,6 +1202,46 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
       timer.unref();
       signal?.addEventListener("abort", onAbort, { once: true });
     });
+  }
+
+  /** Delivers a system event (such as vault secret-card completion) to an external bot's DM inbox and wakes it. */
+  deliverSystemNotice(
+    targetBotId: string,
+    rawMessage: string,
+    sourceKey: string,
+  ): { messageId: string; seq: number; conversationId: string; duplicate: boolean } | null {
+    const target = this.store.get(
+      `SELECT e.bot_id FROM external_bots e JOIN bots b ON b.id=e.bot_id
+       WHERE e.bot_id=? AND b.status='active' AND e.workspace_id=? AND e.owner_user_id=?`,
+      targetBotId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!target) return null;
+    const existing = this.store.get("SELECT id, seq, conversation_id FROM agent_messages WHERE source_key=?", sourceKey);
+    if (existing) {
+      return {
+        messageId: String(existing.id),
+        seq: Number(existing.seq),
+        conversationId: String(existing.conversation_id),
+        duplicate: true,
+      };
+    }
+    const bodyText = text(rawMessage, 16_000);
+    const conversationId = this.agents.mainConversation(targetBotId);
+    const messageId = this.agents.publish(targetBotId, "system", "activity", bodyText, sourceKey, null, null, now(), conversationId);
+    if (!messageId) return null;
+    const seq = Number(this.store.get("SELECT seq FROM agent_messages WHERE id=?", messageId)!.seq);
+    this.changed();
+    this.notifySignal(targetBotId);
+    void this.sendWebhook(targetBotId, {
+      mode: "chat",
+      chatId: "dm",
+      botId: targetBotId,
+      messageId,
+      preview: bodyText.slice(0, 400),
+    });
+    return { messageId, seq, conversationId, duplicate: false };
   }
 
   /** Delivers a message from a built-in or external peer assistant to an external bot's inbox and triggers wake. */
