@@ -234,7 +234,7 @@ export class TopicMemory {
     if (snapshot === undefined) this.memory.tree.promote(botId);
     const pending = this.pending(botId, snapshot, MERGE_FACTS_PER_PASS), foreign = snapshot === undefined ? this.pendingForeign(botId, MERGE_FACTS_PER_PASS) : [];
     if (!pending.length && !foreign.length) return 0;
-    const jobs = this.plan(botId, pending, foreign, this.memory.window(settings), snapshot !== undefined).slice(0, snapshot === undefined ? MERGE_JOBS_PER_PASS : MIGRATION_JOBS_PER_PASS);
+    const jobs = this.plan(botId, pending, foreign, this.memory.window(settings), snapshot !== undefined).filter((job) => !this.memory.underReview(this.origins(job))).slice(0, snapshot === undefined ? MERGE_JOBS_PER_PASS : MIGRATION_JOBS_PER_PASS);
     if (this.memory.organizing(botId)) {
       // An external bot gets the jobs together. Each is still committed on its own, whatever becomes of the others.
       const errors = (await Promise.allSettled(jobs.map((job) => this.run(settings, signal, job)))).flatMap((result) => result.status === 'rejected' ? [result.reason as unknown] : []);
@@ -287,6 +287,9 @@ export class TopicMemory {
     this.commit(settings, signal, job, supported, written);
   }
 
+  /** The originals behind the topic and the facts of a job. */
+  private origins(job: Job): Source[] { return unique([...(job.topic ? [job.topic.row] : []), ...job.items.map((item) => item.row)].flatMap(sourceRefs)); }
+
   /**
    * Whether everything a job was made from still stands. An answer can take many minutes: what was edited, merged, classified
    * anew, handed over or deleted meanwhile must not be written over, nor keep the access it had.
@@ -294,6 +297,8 @@ export class TopicMemory {
   private unchanged(botId: string, job: Job, supported: Row[]): boolean {
     const topic = job.topic && String(job.topic.row.id), { access } = this.memory;
     if (topic && (access.isUser(topic) !== !!job.user || (job.user && !access.stewards(topic).includes(botId)))) return false;
+    const origins = this.origins(job);
+    if (!this.memory.validAny(origins) || this.memory.underReview(origins)) return false;
     return [...(job.topic ? [job.topic.row] : []), ...job.items.map((item) => item.row), ...supported].every((row) => {
       const current = this.store.get('SELECT status,version,kind,sensitivity FROM assistant_memories WHERE id=?', row.id);
       return !!current && Object.entries(current).every(([key, value]) => value === row[key]);

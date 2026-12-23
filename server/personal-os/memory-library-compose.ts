@@ -156,15 +156,9 @@ export class LibraryComposer {
     });
     try {
       const materials = inputsFor(input);
-      // Arranging the library to see whether the chapter still stands is only needed after something was removed.
-      const epoch = () => store.get("SELECT privacy_epoch FROM sync_state WHERE id=1")?.privacy_epoch;
-      let seen = epoch();
-      const live = () => {
-        const latest = epoch();
-        if (latest !== seen && !current()) return false;
-        seen = latest;
-        return true;
-      };
+      // An empty draft stands for the work: the library's triggers remove it as soon as anything it rests on is changed or withdrawn.
+      save(null, priorFailures, at);
+      const live = () => !!store.get("SELECT 1 FROM library_drafts WHERE chapter_id=? AND fingerprint=?", input.id, input.fingerprint);
       const check = (answer: unknown) => { if (!checkEdition(input, answer)) throw new Error("章节缺少依据"); };
       const draft = await personal.call(settings, "library-compose", writeChapter, materials, signal, { live, check });
       check(draft);

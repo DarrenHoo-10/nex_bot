@@ -36,6 +36,8 @@ const BACKGROUND_TIMEOUT_MS = 300_000;
 const GATHER_MESSAGES = 20, GATHER_WAIT_MS = 30 * 60_000;
 /** Input of one call when no memory model sets the limit. */
 const WINDOW = 12_000;
+/** The archive of a deleted conversation is no source any more, like its messages. */
+const KEPT_EPISODE = "NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id=conversation_episodes.conversation_id AND c.status='deleted')";
 /** Runs one job after another. */
 function queue() {
   let last: Promise<unknown> = Promise.resolve();
@@ -237,7 +239,7 @@ export class AssistantMemory {
    */
   source(botId: string, ref: string) {
     if (ref.startsWith('episode:')) {
-      const episode = this.store.get("SELECT * FROM conversation_episodes WHERE id=? AND bot_id=?", ref.slice(8), botId);
+      const episode = this.store.get(`SELECT * FROM conversation_episodes WHERE id=? AND bot_id=? AND ${KEPT_EPISODE}`, ref.slice(8), botId);
       if (!episode) throw new Error('来源不存在或已遗忘');
       return { id: ref, role: 'episode', content: episodeText(episode), created_at: episode.ended_at, task_id: null };
     }
@@ -248,7 +250,7 @@ export class AssistantMemory {
   /** Like `source`, for a memory that rests on the originals of several assistants (a user topic): any assistant's message or archive. */
   sourceAny(ref: string) {
     if (ref.startsWith('episode:')) {
-      const episode = this.store.get("SELECT * FROM conversation_episodes WHERE id=? AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')", ref.slice(8));
+      const episode = this.store.get(`SELECT * FROM conversation_episodes WHERE id=? AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND ${KEPT_EPISODE}`, ref.slice(8));
       if (!episode) throw new Error('来源不存在或已遗忘');
       return { id: ref, role: 'episode', content: episodeText(episode), created_at: episode.ended_at, task_id: null };
     }
@@ -264,6 +266,10 @@ export class AssistantMemory {
   /** Whether originals about to be read for new memories are still as they were and in the chat. */
   private standing(refs: Source[]) {
     return this.validAny(refs) && !this.store.get('SELECT id FROM agent_messages WHERE deleted_at IS NOT NULL AND id IN (SELECT value FROM json_each(?)) LIMIT 1', JSON.stringify(refs.map(ref => ref.id)));
+  }
+  /** Whether messages behind these references were deleted and what rests on them has not been reviewed yet. */
+  underReview(refs: Source[]) {
+    return !!this.store.get('SELECT 1 FROM message_deletion_jobs j,json_each(j.message_ids) d WHERE j.completed_at IS NULL AND d.value IN (SELECT value FROM json_each(?)) LIMIT 1', JSON.stringify(refs.map(ref => ref.id)));
   }
   /** Whether a memory row may be shown to the assistant: it rests on its sources (a user topic or another assistant's fact on theirs, whoever's they are). */
   rowValid(botId: string, row: Row): boolean {
@@ -359,7 +365,7 @@ export class AssistantMemory {
       // An external bot gets the work of all assistants together, once their one-time moves are done.
       if (organized) {
         if (!this.moving(botId)) this.lane(botId, () => this.pass(settings));
-        else if (!moved) { moved = true; await this.pass(settings, true); }
+        else if (!moved) { moved = true; await this.pass(settings); }
         continue;
       }
       await this.pass(settings);
@@ -367,20 +373,20 @@ export class AssistantMemory {
     }
   }
   /**
-   * Whether a one-time move from an earlier memory version (to topics, and the cleanup after it) is due. The model does these
-   * and the pump waits for them: they rewrite rows others rely on. While one fails, the rest goes on.
+   * Whether a one-time move from an earlier memory version (to topics, and the cleanup after it) is due. The model does these,
+   * with everything else of that assistant, and the pump waits for it. While a move fails, the rest goes on in the lane.
    */
   private moving(botId: string): boolean {
     const step = !this.topics.migrated(botId) ? 'migrate' : this.cleanup.pending(botId) ? 'cleanup' : undefined;
     return !!step && Number(this.store.get('SELECT next_at FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, step)?.next_at ?? 0) <= now();
   }
-  private async pass(settings: Row, onlyMove = false) {
+  private async pass(settings: Row) {
     const botId = String(settings.bot_id), controller = new AbortController(), { signal } = controller;
     this.active.set(controller, botId);
     try {
-      await this.process(settings, signal, onlyMove);
+      await this.process(settings, signal);
       // A failed reading edition must not roll back the extraction checkpoint or trigger extraction backoff.
-      if (!onlyMove && !signal.aborted && !this.closing) await this.composeLibrary?.(settings, signal).catch(() => {});
+      if (!signal.aborted && !this.closing) await this.composeLibrary?.(settings, signal).catch(() => {});
     }
     catch (error) { this.store.run('UPDATE assistant_memory_settings SET last_error=?,next_attempt=? WHERE bot_id=? AND version=?', signal.aborted ? null : error instanceof Error ? error.message : '记忆整理失败', now()+60000, botId, settings.version); }
     finally { this.active.delete(controller); }
@@ -398,7 +404,8 @@ export class AssistantMemory {
   busy(name: string) { return this.lanes.has(name); }
   /**
    * A request to the model. The lanes run side by side, but what they leave to the model reaches it one by one, and only while
-   * no task is running: a task of `botId` ends the request, which is made again afterwards.
+   * no task is running: a task of `botId` ends the request, which is made again afterwards. A request of the whole workspace
+   * (matters) names no assistant and is not ended.
    */
   async modelTurn<T>(run: (signal?: AbortSignal) => Promise<T>, signal?: AbortSignal, botId?: string): Promise<T> {
     if (!this.lanes.size) return run(signal);
@@ -495,6 +502,11 @@ export class AssistantMemory {
     const current = this.settings(String(settings.bot_id));
     if (signal.aborted || this.closing || !this.enabled(String(settings.bot_id)) || current.version !== settings.version || (refs.length && !this.validAny(refs))) throw new Error('记忆设置或来源已变化');
   }
+  /** The memory model for background work. Without one the work waits for the external bot chosen for it; that is no failure. */
+  private backgroundModels(settings: Row) {
+    try { return this.memoryModels(settings); }
+    catch (error) { throw this.globalSettings().organizerBotId ? new RequestDropped('等待整理 Bot') : error; }
+  }
   /** Whether an external bot takes the work of this lane now. Only lanes can wait for it. */
   organizing(lane: string) { return this.lanes.has(lane) && !!this.organizer?.ready(); }
   /** The external bot's answer to a background request; undefined when the model has to do it. */
@@ -514,7 +526,7 @@ export class AssistantMemory {
   }
   private async answer(settings: Row, purpose: string, instruction: string, content: string, signal: AbortSignal, options: CallOptions): Promise<string> {
     const botId = String(settings.bot_id), background = BACKGROUND.has(purpose);
-    const complete = (signal?: AbortSignal) => assistantCompletion(this.store, { botId, purpose, ...this.memoryModels(settings), dailyBudget: Number(settings.daily_budget), instruction, content, signal,
+    const complete = (signal?: AbortSignal) => assistantCompletion(this.store, { botId, purpose, ...(background ? this.backgroundModels(settings) : this.memoryModels(settings)), dailyBudget: Number(settings.daily_budget), instruction, content, signal,
       ...(background ? { maxOutput: BACKGROUND_MAX_OUTPUT, timeoutMs: BACKGROUND_TIMEOUT_MS } : {}) });
     // The review of a deletion is not background work: what the user has just deleted does not go to an external bot.
     if (!background) return complete(signal);
@@ -537,7 +549,7 @@ export class AssistantMemory {
   /** Tokens of input one background model call may carry: a quarter of the model's window, at most 12,000. */
   window(settings: Row): number {
     let primary: ReturnType<AssistantMemory['memoryModels']>;
-    try { primary = this.memoryModels(settings); }
+    try { primary = this.backgroundModels(settings); }
     catch (error) { if (this.organizing(String(settings.bot_id))) return WINDOW; throw error; }
     const size = (choice: Required<FallbackModel>) => this.store.modelConfig(undefined, choice).contextWindow;
     return Math.min(WINDOW, Math.floor(Math.min(size(primary), primary.fallback ? size(primary.fallback) : Infinity) / 4));
@@ -603,7 +615,8 @@ export class AssistantMemory {
     try { await run(() => { progressed = true; }, () => { progressed = false; }); this.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, name); }
     catch (error) {
       if (signal.aborted || this.closing || this.settings(botId).version !== settings.version) throw error;
-      if (error instanceof RequestDropped) return;
+      // A one-time move waits as after a failure, or the pump would take it up again at once.
+      if (error instanceof RequestDropped && name !== 'migrate' && name !== 'cleanup') return;
       const message = (error instanceof Error ? error.message : '记忆整理失败').slice(0, 300);
       // Running out of the day's budget is not a fault of the step: wait, but do not escalate.
       // If this pass already committed partial progress, reset consecutive failures to 1 so the next retry uses the shortest (10 min) interval.
@@ -625,20 +638,19 @@ export class AssistantMemory {
     const error = rows.find(row => row.error)?.error ?? null;
     this.store.run('UPDATE assistant_memory_settings SET last_success=COALESCE(?,last_success),last_error=?,next_attempt=? WHERE bot_id=? AND version=?', error === null ? at : null, error, next, botId, settings.version);
   }
-  async process(settings: Row, signal: AbortSignal, onlyMove = false) {
-    const botId = String(settings.bot_id);
-    if (!this.lanes.has(botId)) {
+  async process(settings: Row, signal: AbortSignal) {
+    const botId = String(settings.bot_id), lane = this.lanes.has(botId);
+    if (!lane) {
       // The one-time migration takes the memories that exist now, so it begins before anything new is extracted under the stricter rules.
       await this.step(settings, 'migrate', signal, () => this.topics.migrate(settings, signal));
       // The cleanup of rows from before memory v2 waits for the move to topics and runs only while there is some left.
       if (this.topics.migrated(botId) && this.cleanup.pending(botId)) await this.step(settings, 'cleanup', signal, () => this.cleanup.run(settings, signal));
     }
-    if (onlyMove) return;
     await this.step(settings, 'retain', signal, (markProgress, resetProgress) => this.retainPending(settings, signal, markProgress, resetProgress));
     // New facts get their vectors first: the closest topic is found by them.
     await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
-    // The regular merge waits for the assistant's one-time migration.
-    if (this.topics.migrated(botId)) {
+    // The regular merge waits for the assistant's one-time migration; and outside a lane for no other's merge, which can take long.
+    if (this.topics.migrated(botId) && (lane || !this.lanes.size)) {
       await this.step(settings, 'consolidate', signal, () => this.merging(async () => {
         this.check(settings, signal);
         await this.topics.merge(settings, signal);
@@ -884,7 +896,7 @@ export class AssistantMemory {
    */
   async retainEpisodes(settings: Row, signal: AbortSignal, onProgress?: () => void) {
     const botId = String(settings.bot_id), cursor = Number(this.settings(botId).episode_cursor ?? 0);
-    const rows = this.store.all('SELECT * FROM conversation_episodes WHERE bot_id=? AND created_at>? ORDER BY created_at LIMIT 10', botId, cursor);
+    const rows = this.store.all(`SELECT * FROM conversation_episodes WHERE bot_id=? AND created_at>? AND ${KEPT_EPISODE} ORDER BY created_at LIMIT 10`, botId, cursor);
     if (!rows.length || (rows.length < 10 && now() - Number(rows[0].created_at) < GATHER_WAIT_MS && this.organizing(botId))) return;
     const batch: Array<{ id: string; role: string; text: string; at: number }> = [], refs: Source[] = [];
     const episodeCursors: number[] = [];

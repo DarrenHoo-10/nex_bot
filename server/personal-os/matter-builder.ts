@@ -395,8 +395,12 @@ export class MatterBuilder {
           WHERE t.session_key=? AND t.turn_id=? AND ${visibleTurn}`, row.session_key, row.turn_id);
         return session && projectKeyOf(session.cwd) === key;
       });
-      const versionOf = (page: SavedMatter) => store.get("SELECT version FROM memory_documents WHERE id=? AND status='active'", page.id)?.version;
-      const standing = () => live() && stillVisible() && pages.every(page => shown.has(page.slug) ? versionOf(page) === page.version : versionOf(page) !== undefined);
+      const saved = (page: SavedMatter) => store.get("SELECT version,title,summary FROM memory_documents WHERE id=? AND status='active'", page.id);
+      // Of most pages only the title and the conclusion are in the material.
+      const standing = () => live() && stillVisible() && pages.every(page => {
+        const latest = saved(page);
+        return shown.has(page.slug) ? latest?.version === page.version : latest?.title === page.title && String(latest.summary ?? '') === page.conclusion;
+      });
       if (!standing()) break;
       const inspect = (change: unknown) => {
         const candidate = (change as { slug?: unknown })?.slug;
@@ -434,7 +438,7 @@ export class MatterBuilder {
       // The answer may have taken minutes. If a page it changes was edited meanwhile, the batch is read again.
       if (changes.some(change => {
         const { old } = inspect(change);
-        return old && versionOf(old) !== old.version;
+        return old && saved(old)?.version !== old.version;
       })) continue;
       let downgraded = 0, shortAgreements = 0, discarded = 0;
       store.transaction(() => {

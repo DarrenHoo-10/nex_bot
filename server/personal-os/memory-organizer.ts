@@ -177,6 +177,7 @@ export class MemoryOrganizer {
   private expire(task: Task, after: number) {
     clearTimeout(task.timer);
     task.timer = setTimeout(() => {
+      this.tidy();
       if (this.task !== task) return;
       this.giveUp(task.items);
       this.finish(task, !task.accepted);
