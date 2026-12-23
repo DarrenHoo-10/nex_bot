@@ -598,3 +598,81 @@ describe('a resident topic that grows', () => {
     expect(app.store.all("SELECT after_json FROM assistant_topic_moves WHERE bot_id=? AND action='resident' AND actor='auto' ORDER BY created_at,rowid", b).map((row) => JSON.parse(String(row.after_json)))).toEqual([{ shortened: true }, { shortened: false }]);
   }, 90000);
 });
+
+describe('deleting an automatic memory on the user\'s word', () => {
+  const status = (app: App, key: string) => app.store.get('SELECT status FROM assistant_memories WHERE id=?', key)!.status;
+  const withdraw = (app: App, bot: string, reference: string, version?: number) => personal(app).withdraw(bot, reference, version, 'call');
+  const outcome = (app: App, task: string) => app.store.all("SELECT status,result_json FROM tool_calls WHERE task_id=? AND tool_name LIKE 'memory.%' ORDER BY created_at,rowid", task).map((row) => ({ status: row.status, result: JSON.parse(String(row.result_json)) as Record<string, unknown> }));
+
+  it('lets any assistant delete what another one recorded, by reference or by title, and it stays deleted', async () => {
+    const f = await fixture(), { app, chat, a, b } = f;
+    enable(app, a, b);
+    const code = userTopic(app, a, '暗号验证机制：答错则内容不可信', { days: [-3] }), own = seed(app, a, '浏览器操作经验', { days: [-3], kind: 'experience' }), kept = userTopic(app, a, '部署约定', { days: [-3] });
+    app.runtime.memory.core.replace('bot', a, { about: [], topics: [{ title: '暗号', line: '要对暗号', ref: `memory:${code.key}` }, { title: '部署', line: '走东京', ref: `memory:${kept.key}` }] }, 0);
+    chat.scripts.push(
+      { action: 'memory.read', args: { documentId: `personal:${code.key}` } },
+      { action: 'memory.delete', args: { documentId: '《暗号验证机制：答错则内容不可信》' } },
+      { action: 'memory.delete', args: { documentId: `personal:${own.key}` } },
+      '已删除',
+    );
+    const [read, first, second] = outcome(app, await turn(app, b, '把暗号那条和浏览器那条记忆删掉', 'delete-1'));
+    expect(read.status).toBe('failed'); expect(String(read.result.error)).toContain('memory.delete');
+    expect(first).toMatchObject({ status: 'succeeded', result: { deleted: true, assistant: '开发助手', facts: 1 } });
+    expect(second).toMatchObject({ status: 'succeeded', result: { deleted: true, facts: 1 } });
+    for (const key of [code.key, ...code.facts, own.key, ...own.facts]) expect(status(app, key)).toBe('deleted');
+    expect(status(app, kept.key)).toBe('active');
+    expect(coreText(app, a)).not.toContain('要对暗号'); expect(coreText(app, a)).toContain('走东京');
+    expect(await recalled(app, a, '暗号验证机制')).not.toContain(`memory:${code.key}`);
+    expect(app.store.get("SELECT COUNT(*) n FROM approvals")!.n).toBe(0);
+    // Nothing is left for the background to write it back from, and the extraction step is told to leave it out.
+    app.store.run('UPDATE assistant_memory_settings SET cursor_seq=0');
+    await pump(app, 2);
+    expect(app.store.all("SELECT id FROM assistant_memories WHERE status='active' AND content LIKE '%答错则内容不可信的事实%'")).toEqual([]);
+    const retain = chat.requests.filter((body) => JSON.stringify(body).includes('从新增原文提取')).map((body) => JSON.stringify(body));
+    expect(retain.length).toBeGreaterThan(0);
+    for (const body of retain) { expect(body).toContain('用户已要求删除下列记忆'); expect(body).toContain('暗号验证机制'); }
+  }, 120000);
+
+  it('keeps a fact another topic rests on, and rewrites the topics a deleted fact was in', async () => {
+    const f = await fixture(), { app, a, b } = f;
+    const one = userTopic(app, a, '服务器', { days: [-3, -2] }), two = userTopic(app, a, '备份', { days: [-3] });
+    app.store.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,?)', two.key, one.facts[0], Date.now());
+    expect(withdraw(app, b, one.key)).toMatchObject({ deleted: true, title: '服务器', facts: 1 });
+    expect([status(app, one.key), status(app, one.facts[0]), status(app, one.facts[1])]).toEqual(['deleted', 'active', 'deleted']);
+    expect(withdraw(app, b, two.facts[0])).toMatchObject({ facts: 0, rewriting: ['备份'] });
+    // The topic goes with what it said; the fact it shared waits to be merged again.
+    expect([status(app, two.key), status(app, two.facts[0]), status(app, one.facts[0])]).toEqual(['retired', 'deleted', 'active']);
+    expect(app.store.get("SELECT COUNT(*) n FROM audit_records WHERE action='memory.delete' AND entity_type='assistant_memory'")!.n).toBe(2);
+  }, 60000);
+
+  it('refuses what is not one plain memory, and names the choices', async () => {
+    const f = await fixture(), { app, a, b } = f;
+    const first = userTopic(app, a, '投资', { days: [-3] }), second = seed(app, b, '投资', { days: [-3] });
+    expect(() => withdraw(app, a, '投资')).toThrow(`personal:${second.key}`);
+    expect(() => withdraw(app, a, '投')).toThrow('记忆不存在');
+    expect(() => withdraw(app, a, first.key, 9)).toThrow('版本已变化');
+    const long = userTopic(app, a, '每周定投计划', { days: [-3] });
+    expect(() => withdraw(app, b, '定投计划')).toThrow(`名称相近的有：「每周定投计划」（开发助手，personal:${long.key}）`);
+    app.store.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE title='每周定投计划'");
+    expect(() => withdraw(app, b, '定投计划')).not.toThrow('每周定投计划');
+    app.runtime.memory.core.replace('workspace', '', { about: ['称呼：小明'], topics: [] }, 0);
+    expect(() => withdraw(app, a, tree(app).aboutMe(a))).toThrow('memory.core.update');
+    const document = app.runtime.memory.write(a, { title: '部署手册', content: '走东京' }), args = { action: 'memory.delete', documentId: `memory:${document.documentId}` };
+    expect(() => evaluateTool(app.store, b, args)).toThrow('版本已变化');
+    expect(() => evaluateTool(app.store, b, { ...args, expectedVersion: document.version })).not.toThrow();
+    expect(() => evaluateTool(app.store, b, { action: 'memory.forget', documentId: `personal:${first.key}` })).toThrow('memory.delete');
+    for (const key of [first.key, second.key, long.key]) expect(status(app, key)).toBe('active');
+  }, 60000);
+
+  it('takes no such request from an outside channel or a group chat', async () => {
+    const f = await fixture(), { app, chat, a } = f;
+    const code = userTopic(app, a, '暗号', { days: [-3] });
+    app.runtime.externalChannel = () => 'feishu';
+    chat.scripts.push({ action: 'memory.delete', args: { documentId: `personal:${code.key}` } }, '不行');
+    const [refused] = outcome(app, await turn(app, a, '删掉暗号', 'delete-outside'));
+    app.runtime.externalChannel = undefined;
+    if (refused) expect(refused.status).not.toBe('succeeded');
+    expect(status(app, code.key)).toBe('active');
+    expect(JSON.stringify(chat.requests)).toContain('目前只接受用户在 NexBot 里发消息提出的要求');
+  }, 60000);
+});
