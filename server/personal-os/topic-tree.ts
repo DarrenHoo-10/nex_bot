@@ -8,6 +8,7 @@ import type { Routing } from './retrieval.ts';
 import type { AssistantMemory } from './assistant-memory.ts';
 import { effectiveDailyBudget, memoryUsage } from './assistant-model.ts';
 import { JOB_FACTS, MERGE_INSTRUCTION, MIGRATION_NAME, TOPIC_BODY_TOKENS, sourceRefs, type Job, type Source } from './topic-memory.ts';
+import { RequestDropped } from './memory-organizer.ts';
 import { vectorCache } from './vector-cache.ts';
 
 // The two-level structure of an assistant's topics (docs/plans/user-topics.md sections 4, 8 and 9, phase 1).
@@ -633,6 +634,9 @@ export class TopicTree {
       const refs = [...new Map([...own, ...moved].flatMap(sourceRefs).map((ref) => [ref.id, ref])).values()];
       this.memory.check(settings, signal, refs);
       if (!this.store.get("SELECT 1 n FROM assistant_memories WHERE id=? AND status='active' AND version=?", keepId, keepRow.version) || !this.store.get("SELECT 1 n FROM assistant_memories WHERE id=? AND status='active' AND version=?", dropId, dropRow.version)) throw new Error('主题已变化');
+      // Who may read or look after the two can have been changed while the model answered; their text does not show it.
+      const { access } = this.memory, same = ([[keepId, keepMeta], [dropId, dropMeta]] as const).every(([key, was]) => { const meta = this.meta(key); return meta?.owner === was.owner && meta?.sensitivity === was.sensitivity; });
+      if (!same || (keepMeta.sensitivity === 'restricted' && !access.sameAccess(keepId, dropId)) || (user && ![keepId, dropId].some((key) => access.stewards(key).includes(botId)))) throw new RequestDropped('主题已变化');
       const row = (key: string) => this.store.get('SELECT * FROM assistant_memories WHERE id=?', key)!;
       const was = { keep: { ...row(keepId), summary: this.topics.summary(keepRow) }, drop: { ...row(dropId), summary: this.topics.summary(dropRow), parent: dropMeta.parent_id }, evidence: moved.map((one) => String(one.id)) };
       const members = this.store.all('SELECT kind,ref_id FROM assistant_topic_members WHERE topic_id=?', dropId), splits = this.store.all('SELECT topic_id FROM assistant_topics WHERE split_from=?', dropId).map((one) => String(one.topic_id));

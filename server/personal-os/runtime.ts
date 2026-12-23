@@ -497,7 +497,7 @@ export class TaskRuntime {
       if (idle) this.stopMaintenance(idle.conversationId);
       return;
     }
-    this.memory.personal.pause(botId);
+    this.memory.personal.makeWay(botId);
     let model:ReturnType<CoreStore['modelConfig']>;
     try{model=this.store.taskModelConfig(taskId);}catch(error){
       const detail=this.isTopicTask(taskId)?.audience==='public'?'公开话题模型不可用，请在私人入口核对设置':error instanceof Error?error.message:'模型配置不可用';
