@@ -1,0 +1,417 @@
+// Codex model catalog — official ChatGPT rows stay in the main picker;
+// everything the user already wired in ~/.codex (providers, profiles,
+// cached catalogs, live /v1/models) is tagged `custom` so ModelPicker
+// can hide it behind Custom. `codex app-server` thread/start takes
+// `model` + `modelProvider` separately; picker ids encode both.
+import { readdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { qualifiedModelLabel } from "../contracts.ts";
+import { killCliTree, spawnCli } from "../procs.ts";
+import { codexHome } from "./codex-identity.ts";
+import { mergeLocalInject } from "./local-inject.ts";
+export const STATIC_CODEX_MODELS = {
+    default: "gpt-5.6-sol",
+    options: [
+        // Only used when live discovery fails; these rows do not establish account access.
+        { id: "gpt-6-astra", label: "GPT-6 Astra (availability unverified)" },
+        { id: "gpt-6-sol", label: "GPT-6 Sol (availability unverified)" },
+        { id: "gpt-6-luna", label: "GPT-6 Luna (availability unverified)" },
+        { id: "gpt-5.6-sol", label: "GPT-5.6 Sol" },
+        { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" },
+        { id: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
+        { id: "gpt-5.5", label: "GPT-5.5" },
+        { id: "gpt-5.4", label: "GPT-5.4" },
+        { id: "gpt-5.4-mini", label: "GPT-5.4 Mini" },
+        { id: "gpt-5.3-codex-spark", label: "GPT-5.3 Codex Spark" },
+    ],
+};
+/** Built-in ChatGPT / OpenAI provider id. Official picker rows force this
+ *  so a user's local `model_provider = "omlx"` does not swallow GPT-5.6. */
+export const OFFICIAL_CODEX_PROVIDER = "openai";
+const SEP = "::";
+const MODEL_ID = /^[\w][\w./:+-]*$/;
+const PROVIDER_ID = /^[a-z][a-z0-9_-]*$/i;
+export function encodeCodexSelection(provider, model) {
+    return `${provider}${SEP}${model}`;
+}
+export function decodeCodexSelection(id) {
+    if (!id)
+        return { model: null, modelProvider: null };
+    const sep = id.indexOf(SEP);
+    if (sep > 0) {
+        return { model: id.slice(sep + SEP.length), modelProvider: id.slice(0, sep) };
+    }
+    // Every official app-server picker row has a bare id. Custom providers are
+    // always provider-qualified above, so a newly released cloud model must not
+    // silently fall through to the user's configured local provider.
+    return { model: id, modelProvider: MODEL_ID.test(id) ? OFFICIAL_CODEX_PROVIDER : null };
+}
+/** Ask the installed Codex CLI for the ChatGPT model catalog it can actually
+ * use. This is the authoritative subscription catalog and changes more often
+ * than OpenMausBot releases, so consume every page instead of hard-coding the
+ * current set forever. */
+export function readCodexAppServerModelCatalog(cli, env, timeoutMs = 8_000) {
+    return new Promise((resolve) => {
+        const child = spawnCli(cli, ["app-server"], {
+            cwd: homedir(),
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+        });
+        let settled = false;
+        let buffer = "";
+        let nextId = 1;
+        const models = [];
+        const cursors = new Set();
+        const pending = new Map();
+        const finish = (catalog) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            killCliTree(child);
+            resolve(catalog);
+        };
+        const request = (method, params, kind) => {
+            const id = nextId++;
+            pending.set(id, kind);
+            try {
+                child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+            }
+            catch {
+                finish(null);
+            }
+        };
+        const requestModels = (cursor) => {
+            request("model/list", { cursor, limit: 100 }, "models");
+        };
+        const timer = setTimeout(() => finish(null), timeoutMs);
+        timer.unref?.();
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+            buffer += chunk;
+            let newline;
+            while ((newline = buffer.indexOf("\n")) !== -1) {
+                const line = buffer.slice(0, newline);
+                buffer = buffer.slice(newline + 1);
+                if (!line.trim())
+                    continue;
+                let message;
+                try {
+                    message = JSON.parse(line);
+                }
+                catch {
+                    continue;
+                }
+                const kind = pending.get(message.id);
+                if (!kind)
+                    continue;
+                pending.delete(message.id);
+                if (message.error) {
+                    finish(null);
+                    return;
+                }
+                if (kind === "initialize") {
+                    try {
+                        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} })}\n`);
+                    }
+                    catch {
+                        finish(null);
+                        return;
+                    }
+                    requestModels(null);
+                    continue;
+                }
+                const page = message.result;
+                if (Array.isArray(page?.data))
+                    models.push(...page.data);
+                const cursor = typeof page?.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
+                if (cursor && !cursors.has(cursor)) {
+                    cursors.add(cursor);
+                    requestModels(cursor);
+                    continue;
+                }
+                const options = [];
+                const seen = new Set();
+                let defaultModel = null;
+                for (const row of models) {
+                    if (row.hidden === true || typeof row.id !== "string" || !MODEL_ID.test(row.id) || seen.has(row.id))
+                        continue;
+                    seen.add(row.id);
+                    options.push({
+                        id: row.id,
+                        label: typeof row.displayName === "string" && row.displayName.trim() ? row.displayName : row.id,
+                    });
+                    if (row.isDefault === true)
+                        defaultModel = row.id;
+                }
+                if (!options.length) {
+                    finish(null);
+                    return;
+                }
+                finish({
+                    default: defaultModel && seen.has(defaultModel) ? defaultModel : options[0].id,
+                    options,
+                });
+            }
+        });
+        child.on("error", () => finish(null));
+        child.on("close", () => finish(null));
+        request("initialize", { clientInfo: { name: "openmausbot", version: "1" } }, "initialize");
+    });
+}
+function unquote(raw) {
+    let value = raw.trim();
+    const hash = value.indexOf(" #");
+    if (hash !== -1 && !(value.startsWith('"') || value.startsWith("'"))) {
+        value = value.slice(0, hash).trim();
+    }
+    if (value.length >= 2) {
+        const quote = value[0];
+        if ((quote === '"' || quote === "'") && value.endsWith(quote)) {
+            return value.slice(1, -1).replace(/\\"/g, '"');
+        }
+    }
+    return value;
+}
+function parseCodexToml(text) {
+    const result = { providers: [] };
+    const byId = new Map();
+    let section = "root";
+    const providerFor = (id) => {
+        let provider = byId.get(id);
+        if (!provider) {
+            provider = { id };
+            byId.set(id, provider);
+            result.providers.push(provider);
+        }
+        return provider;
+    };
+    for (const line of text.split(/\r?\n/)) {
+        const stripped = line.trim();
+        if (!stripped || stripped.startsWith("#"))
+            continue;
+        if (stripped.startsWith("[") && stripped.endsWith("]")) {
+            const inner = stripped.slice(1, -1);
+            const match = /^model_providers\.(.+)$/.exec(inner);
+            if (match) {
+                let id = match[1];
+                if (id.startsWith('"') && id.endsWith('"'))
+                    id = id.slice(1, -1);
+                section = PROVIDER_ID.test(id) ? providerFor(id) : "other";
+            }
+            else {
+                section = "other";
+            }
+            continue;
+        }
+        const eq = stripped.indexOf("=");
+        if (eq < 0)
+            continue;
+        const key = stripped.slice(0, eq).trim();
+        const value = unquote(stripped.slice(eq + 1));
+        if (!value)
+            continue;
+        if (section === "root") {
+            if (key === "model")
+                result.model = value;
+            if (key === "model_provider")
+                result.modelProvider = value;
+            continue;
+        }
+        if (section === "other")
+            continue;
+        if (key === "name")
+            section.name = value;
+        if (key === "base_url")
+            section.baseUrl = value;
+        if (key === "env_key")
+            section.envKey = value;
+    }
+    return result;
+}
+function readText(path) {
+    try {
+        return readFileSync(path, "utf8");
+    }
+    catch {
+        return null;
+    }
+}
+function listDir(path) {
+    try {
+        return readdirSync(path);
+    }
+    catch {
+        return [];
+    }
+}
+function providerName(provider, known) {
+    return known.get(provider)?.name || provider;
+}
+function niceLabel(model, provider, known, named) {
+    const encoded = encodeCodexSelection(provider, model);
+    if (named.has(encoded))
+        return named.get(encoded);
+    const host = providerName(provider, known);
+    return qualifiedModelLabel(model, host, {
+        redundantWhen: () => host === provider,
+        decorate: (facet) => ` (${facet})`,
+    });
+}
+function collectCatalogNames(home) {
+    const named = new Map();
+    for (const file of listDir(join(home, "model-catalogs"))) {
+        if (!file.endsWith(".json"))
+            continue;
+        const provider = basename(file, ".json").replace(/-models$/, "");
+        if (!PROVIDER_ID.test(provider))
+            continue;
+        const raw = readText(join(home, "model-catalogs", file));
+        if (!raw)
+            continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            continue;
+        }
+        const records = Array.isArray(parsed)
+            ? parsed
+            : parsed && typeof parsed === "object" && Array.isArray(parsed.models)
+                ? parsed.models
+                : parsed && typeof parsed === "object" && Array.isArray(parsed.data)
+                    ? parsed.data
+                    : [];
+        for (const record of records) {
+            if (!record || typeof record !== "object")
+                continue;
+            const row = record;
+            const slug = typeof row.slug === "string" ? row.slug : typeof row.id === "string" ? row.id : "";
+            if (!MODEL_ID.test(slug))
+                continue;
+            const label = typeof row.display_name === "string" ? row.display_name : typeof row.name === "string" ? row.name : "";
+            if (label)
+                named.set(encodeCodexSelection(provider, slug), label);
+        }
+    }
+    return named;
+}
+function idsFromModelsPayload(payload) {
+    const records = Array.isArray(payload)
+        ? payload
+        : payload && typeof payload === "object" && Array.isArray(payload.data)
+            ? payload.data
+            : payload && typeof payload === "object" && Array.isArray(payload.models)
+                ? payload.models
+                : [];
+    return records.flatMap((record) => {
+        if (typeof record === "string")
+            return MODEL_ID.test(record) ? [record] : [];
+        if (!record || typeof record !== "object")
+            return [];
+        const id = record.id ?? record.slug;
+        return typeof id === "string" && MODEL_ID.test(id) ? [id] : [];
+    });
+}
+async function probeProviderModels(provider, env, fetchImpl) {
+    if (!provider.baseUrl)
+        return [];
+    const url = `${provider.baseUrl.replace(/\/$/, "")}/models`;
+    const headers = {};
+    if (provider.envKey && env[provider.envKey]) {
+        headers.Authorization = `Bearer ${env[provider.envKey]}`;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1000);
+    timer.unref?.();
+    try {
+        const response = await fetchImpl(url, { signal: controller.signal, headers });
+        if (!response.ok)
+            return [];
+        return idsFromModelsPayload(await response.json());
+    }
+    catch {
+        return [];
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
+/** Local slugs Codex already knows, plus the three official cloud rows. */
+export async function readCodexModelCatalog(env = process.env, fetchImpl = fetch, cli) {
+    const official = (cli ? await readCodexAppServerModelCatalog(cli, env) : null) ?? STATIC_CODEX_MODELS;
+    // Match the identity boundary: an explicitly relative CODEX_HOME or user
+    // home must not load a catalog from a different directory.
+    const home = codexHome(env);
+    if (!home)
+        return mergeLocalInject(official, env, fetchImpl);
+    const mainText = readText(join(home, "config.toml"));
+    if (!mainText)
+        return mergeLocalInject(official, env, fetchImpl);
+    const main = parseCodexToml(mainText);
+    const known = new Map(main.providers.map((provider) => [provider.id, provider]));
+    const named = collectCatalogNames(home);
+    const extras = [];
+    const remember = (provider, model) => {
+        if (!provider || !model)
+            return;
+        if (!PROVIDER_ID.test(provider) || !MODEL_ID.test(model))
+            return;
+        // A local provider may expose the same slug as an official OpenAI model.
+        // Keep that provider-qualified row; otherwise selecting the configured
+        // default would decode the bare slug back to the OpenAI provider.
+        if (provider === OFFICIAL_CODEX_PROVIDER &&
+            official.options.some((option) => option.id === model))
+            return;
+        extras.push({ provider, model });
+    };
+    remember(main.modelProvider, main.model);
+    for (const file of listDir(home)) {
+        if (!file.endsWith(".config.toml"))
+            continue;
+        const profile = parseCodexToml(readText(join(home, file)) ?? "");
+        for (const provider of profile.providers) {
+            if (!known.has(provider.id))
+                known.set(provider.id, provider);
+        }
+        remember(profile.modelProvider ?? main.modelProvider, profile.model);
+    }
+    for (const [encoded, _label] of named) {
+        const decoded = decodeCodexSelection(encoded);
+        if (decoded.model && decoded.modelProvider)
+            remember(decoded.modelProvider, decoded.model);
+    }
+    const live = await Promise.all([...known.values()].map(async (provider) => {
+        const ids = await probeProviderModels(provider, env, fetchImpl);
+        return ids.map((model) => ({ provider: provider.id, model }));
+    }));
+    for (const row of live.flat())
+        remember(row.provider, row.model);
+    const options = official.options.map((option) => ({ ...option }));
+    const seen = new Set(options.map((option) => option.id));
+    for (const extra of extras) {
+        const id = encodeCodexSelection(extra.provider, extra.model);
+        if (seen.has(id))
+            continue;
+        seen.add(id);
+        options.push({
+            id,
+            label: niceLabel(extra.model, extra.provider, known, named),
+            custom: true,
+        });
+    }
+    const configured = main.model && main.modelProvider
+        ? main.modelProvider === OFFICIAL_CODEX_PROVIDER &&
+            official.options.some((option) => option.id === main.model)
+            ? main.model
+            : encodeCodexSelection(main.modelProvider, main.model)
+        : main.model && seen.has(main.model)
+            ? main.model
+            : null;
+    return mergeLocalInject({
+        default: configured && seen.has(configured) ? configured : official.default,
+        options,
+    }, env, fetchImpl);
+}

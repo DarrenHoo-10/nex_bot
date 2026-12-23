@@ -1,0 +1,184 @@
+// The model picker rows each CLI shows in its own terminal, read from the CLI's
+// files on this computer, so NexAgent offers the same choices.
+//
+// Claude Code 2.1 (`/model`): the built-in lineup (aliases, renamed through
+// ANTHROPIC_DEFAULT_<ALIAS>_MODEL[_NAME|_DESCRIPTION]), ANTHROPIC_CUSTOM_MODEL_OPTION,
+// then `modelPicker.options` from managed or user settings (the highest source that
+// defines it wins outright; `replaceBuiltInOptions` hides the lineup), all filtered by
+// `availableModels`. Effort levels per model come from CLAUDE_CODE_MODEL_CAPABILITIES.
+//
+// Codex 0.163 (`/model`): `models_cache.json` in CODEX_HOME, rows not hidden, by
+// priority, each with its reasoning levels; `model` / `model_reasoning_effort` in
+// config.toml are the defaults.
+import { readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { CLI_EFFORTS, CLI_MODELS, isCliModel } from "../../../shared/cli-agents.ts";
+const FILE_MAX = 8 * 1024 * 1024;
+async function readJson(file) {
+    try {
+        const text = await readFile(file, "utf8");
+        if (text.length > FILE_MAX)
+            return null;
+        const value = JSON.parse(text.replace(/^\uFEFF/, ""));
+        return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+    }
+    catch {
+        return null;
+    }
+}
+const text = (value) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+function managedSettingsFile(platform, env) {
+    if (platform === "win32")
+        return path.win32.join(env.ProgramFiles || "C:\\Program Files", "ClaudeCode", "managed-settings.json");
+    if (platform === "darwin")
+        return "/Library/Application Support/ClaudeCode/managed-settings.json";
+    return "/etc/claude-code/managed-settings.json";
+}
+/** `claude-opus-5-5[1m]` and `claude-opus-5-5` share their capabilities. */
+const baseModel = (id) => id.replace(/\[[^\]]*\]$/, "").toLowerCase();
+/** CLAUDE_CODE_MODEL_CAPABILITIES: `model=effort,xhigh_effort,max_effort;…`. */
+export function claudeCapabilities(value) {
+    const out = new Map();
+    for (const entry of (value ?? "").split(";")) {
+        const at = entry.indexOf("=");
+        if (at <= 0)
+            continue;
+        const flags = new Set(entry.slice(at + 1).split(",").map((flag) => flag.trim()));
+        const levels = [
+            ...(flags.has("effort") ? ["low", "medium", "high"] : []),
+            ...(flags.has("xhigh_effort") ? ["xhigh"] : []),
+            ...(flags.has("max_effort") ? ["max"] : []),
+        ];
+        out.set(baseModel(entry.slice(0, at).trim()), levels);
+    }
+    return out;
+}
+const CLAUDE_ALIAS_ENV = { fable: "FABLE", opus: "OPUS", sonnet: "SONNET", haiku: "HAIKU" };
+export async function claudeModels(options = {}) {
+    const platform = options.platform ?? process.platform;
+    const processEnv = options.env ?? process.env;
+    const home = options.homedir ?? os.homedir();
+    const configDir = processEnv.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
+    const [user, managed] = await Promise.all([readJson(path.join(configDir, "settings.json")), readJson(managedSettingsFile(platform, processEnv))]);
+    const envOf = (settings) => (settings?.env && typeof settings.env === "object" ? settings.env : {});
+    // settings env is applied over the process environment, managed settings last
+    const env = { ...processEnv, ...envOf(user), ...envOf(managed) };
+    const setting = (key) => (managed && key in managed ? managed[key] : user?.[key]);
+    const picker = (managed?.modelPicker ?? user?.modelPicker);
+    const capabilities = claudeCapabilities(text(env.CLAUDE_CODE_MODEL_CAPABILITIES));
+    const effortsOf = (...ids) => {
+        for (const id of ids)
+            if (id && capabilities.has(baseModel(id)))
+                return capabilities.get(baseModel(id));
+        return undefined;
+    };
+    const rows = [];
+    const add = (row) => { if (isCliModel(row.id) && !rows.some((entry) => entry.id === row.id))
+        rows.push(row); };
+    if (picker?.replaceBuiltInOptions !== true) {
+        for (const builtin of CLI_MODELS.claude) {
+            const name = CLAUDE_ALIAS_ENV[builtin.id];
+            const mapped = name ? text(env[`ANTHROPIC_DEFAULT_${name}_MODEL`]) : undefined;
+            const description = (name ? text(env[`ANTHROPIC_DEFAULT_${name}_MODEL_DESCRIPTION`]) : undefined) ?? mapped;
+            const efforts = effortsOf(mapped, builtin.id) ?? (mapped ? undefined : [...CLI_EFFORTS.claude]);
+            add({ id: builtin.id, label: (name ? text(env[`ANTHROPIC_DEFAULT_${name}_MODEL_NAME`]) : undefined) ?? builtin.label, ...(description ? { description } : {}), ...(efforts ? { efforts } : {}) });
+        }
+        const custom = text(env.ANTHROPIC_CUSTOM_MODEL_OPTION);
+        if (custom) {
+            const description = text(env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION);
+            const efforts = effortsOf(custom);
+            add({ id: custom, label: text(env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME) ?? custom, ...(description ? { description } : {}), ...(efforts ? { efforts } : {}) });
+        }
+    }
+    for (const entry of Array.isArray(picker?.options) ? picker.options : []) {
+        const row = entry && typeof entry === "object" ? entry : {};
+        const id = text(row.model);
+        if (!id)
+            continue;
+        const description = text(row.description);
+        const efforts = effortsOf(id, text(row.behavesAs));
+        add({ id, label: text(row.label) ?? id, ...(description ? { description } : {}), ...(efforts ? { efforts } : {}) });
+    }
+    const allowed = setting("availableModels");
+    const allow = Array.isArray(allowed) ? new Set(allowed.filter((entry) => typeof entry === "string").map(baseModel)) : null;
+    const models = allow ? rows.filter((row) => allow.has(baseModel(row.id))) : rows;
+    const current = text(setting("model")) ?? text(env.ANTHROPIC_MODEL);
+    const effort = text(setting("effortLevel"));
+    return {
+        models,
+        ...(current && isCliModel(current) ? { current } : {}),
+        ...(effort && CLI_EFFORTS.claude.includes(effort) ? { currentEffort: effort } : {}),
+    };
+}
+/** Top-level `key = "value"` of a TOML file, before its first table. Enough for config.toml's `model`. */
+export function tomlTopLevel(source, key) {
+    for (const line of source.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("["))
+            return undefined;
+        const match = new RegExp(`^${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(trimmed);
+        if (match)
+            return match[1] ?? match[2];
+    }
+    return undefined;
+}
+export async function codexModels(options = {}) {
+    const env = options.env ?? process.env;
+    const home = env.CODEX_HOME || path.join(options.homedir ?? os.homedir(), ".codex");
+    const [cache, config] = await Promise.all([
+        readJson(path.join(home, "models_cache.json")),
+        readFile(path.join(home, "config.toml"), "utf8").catch(() => ""),
+    ]);
+    const known = CLI_EFFORTS.codex;
+    const rows = [];
+    for (const entry of Array.isArray(cache?.models) ? cache.models : []) {
+        const row = entry && typeof entry === "object" ? entry : {};
+        const id = text(row.slug);
+        if (!id || !isCliModel(id) || row.visibility === "hide" || rows.some((other) => other.id === id))
+            continue;
+        const levels = Array.isArray(row.supported_reasoning_levels)
+            ? row.supported_reasoning_levels.map((level) => (typeof level === "string" ? level : text(level?.effort))).filter((level) => !!level && known.includes(level))
+            : undefined;
+        const description = text(row.description);
+        rows.push({
+            id,
+            label: text(row.display_name) ?? id,
+            ...(description ? { description } : {}),
+            ...(levels ? { efforts: levels } : {}),
+            priority: typeof row.priority === "number" ? row.priority : Number.MAX_SAFE_INTEGER,
+        });
+    }
+    const models = rows.length
+        ? rows.sort((a, b) => a.priority - b.priority).map(({ priority: _priority, ...row }) => row)
+        : CLI_MODELS.codex.map((row) => ({ ...row }));
+    const current = tomlTopLevel(config, "model");
+    const effort = tomlTopLevel(config, "model_reasoning_effort");
+    return {
+        models,
+        ...(current && isCliModel(current) ? { current } : {}),
+        ...(effort && known.includes(effort) ? { currentEffort: effort } : {}),
+    };
+}
+const MODEL_PROVIDERS = new Map([
+    ["claude", claudeModels],
+    ["codex", codexModels],
+]);
+/** Registers a model catalog provider for a harness; returns a disposer. */
+export function registerModelProvider(engine, provider) {
+    const previous = MODEL_PROVIDERS.get(engine);
+    MODEL_PROVIDERS.set(engine, provider);
+    return () => {
+        if (MODEL_PROVIDERS.get(engine) !== provider)
+            return;
+        if (previous)
+            MODEL_PROVIDERS.set(engine, previous);
+        else
+            MODEL_PROVIDERS.delete(engine);
+    };
+}
+/** The picker rows of `engine` on this computer; harnesses without a file-based catalog return none. */
+export function cliModels(engine, options = {}) {
+    const provider = MODEL_PROVIDERS.get(engine);
+    return provider ? provider(options) : Promise.resolve({ models: [] });
+}

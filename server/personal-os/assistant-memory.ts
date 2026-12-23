@@ -11,6 +11,7 @@ import { TopicAccess } from './topic-access.ts';
 import { vectorCache } from './vector-cache.ts';
 import { looksSecret } from '../../shared/secrets.ts';
 import { isPermissionMemory, publicItem } from './memory-scope.ts';
+import { assertDeletable, automaticMemory, deletedNotice } from './memory-delete.ts';
 import { CLASS_RULES, classifyItem, sourceClassOf } from './memory-classes.ts';
 import { MemoryCleanup } from './memory-cleanup.ts';
 import type { MemoryHealth } from './memory-health.ts';
@@ -418,6 +419,31 @@ export class AssistantMemory {
       dropVectors(this.store, 'memory', key);
     }
   }
+  /**
+   * Deletes one automatic memory because the user said so, whichever assistant holds it (memory-delete.ts). What it says must
+   * not come back, so a topic takes along the facts only it rests on, and a fact takes along the topics written from it (their
+   * other facts are merged afresh by the next pass). The rows stay with status 'deleted': out of recall, and named to the
+   * extraction step as not to be recorded again.
+   */
+  withdraw(byBot: string, reference: string, expectedVersion: unknown, callId: string) {
+    // A background job that has already read the memory would write it back.
+    this.controller?.abort();
+    const result = this.store.transaction(() => {
+      const row = automaticMemory(this.store, byBot, reference), key = String(row.id);
+      assertDeletable(this.store, row, expectedVersion);
+      const facts = row.kind === 'topic' ? this.store.all(`SELECT m.id,m.title FROM assistant_topic_evidence e JOIN assistant_memories m ON m.id=e.memory_id
+        WHERE e.topic_id=? AND m.status='active' AND NOT EXISTS (SELECT 1 FROM assistant_topic_evidence o JOIN assistant_memories t ON t.id=o.topic_id WHERE o.memory_id=m.id AND o.topic_id<>e.topic_id AND t.status='active')`, key) : [];
+      const topics = row.kind === 'topic' ? [] : this.store.all("SELECT t.id,t.title FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=? AND t.status='active'", key);
+      const deleted = [key, ...facts.map((fact) => String(fact.id))], rewritten = topics.map((topic) => String(topic.id));
+      this.retire([...deleted, ...rewritten]);
+      for (const gone of deleted) this.store.run("UPDATE assistant_memories SET status='deleted',updated_at=? WHERE id=?", now(), gone);
+      this.topics.core.dropRefs(new Set([...deleted, ...rewritten].map((gone) => `memory:${gone}`)));
+      this.store.audit('memory.delete', 'assistant_memory', key, { byBot, callId, bot: row.bot_id, kind: row.kind, deleted, rewritten });
+      return { deleted: true, title: String(row.title), assistant: String(row.bot), facts: facts.length, ...(topics.length ? { rewriting: topics.map((topic) => String(topic.title)) } : {}) };
+    });
+    this.changed();
+    return result;
+  }
   /** `container`: a topic container rests on its children, not on sources of its own (topic-tree.ts), so it may have none. */
   put(botId: string, kind: string, title: string, content: string, refs: Source[], existing?: Row, container = false, shared = false): string {
     if (!(container && !refs.length) && !(shared ? this.validAny(refs) : this.valid(refs, botId))) throw new Error('记忆缺少有效原文');
@@ -638,6 +664,7 @@ export class AssistantMemory {
       if (advanceTo) advanceTo(endIndex);
       else if (endIndex >= batch.length - 1) done();
     };
+    const instruction = RETAIN_INSTRUCTION + deletedNotice(this.store, String(settings.bot_id), now());
     let extraCalls = 0;
     let lastTruncated: TruncatedOutput | undefined;
     const retainSingleText = async (
@@ -657,7 +684,7 @@ export class AssistantMemory {
         extraCalls += 1;
         const singleBatch = [{ ...entry, text: segment }];
         try {
-          const result = await this.call(settings, 'retain', RETAIN_INSTRUCTION, singleBatch, signal, { maxOutput: RETAIN_RETRY_MAX_OUTPUT });
+          const result = await this.call(settings, 'retain', instruction, singleBatch, signal, { maxOutput: RETAIN_RETRY_MAX_OUTPUT });
           collected.push(...this.parseRetainItems(result, singleBatch, [ref]));
         } catch (error) {
           if (!(error instanceof TruncatedOutput)) throw error;
@@ -683,7 +710,7 @@ export class AssistantMemory {
         result = await this.call(
           settings,
           'retain',
-          RETAIN_INSTRUCTION,
+          instruction,
           chunkBatch,
           signal,
           retry ? { maxOutput: RETAIN_RETRY_MAX_OUTPUT } : undefined,

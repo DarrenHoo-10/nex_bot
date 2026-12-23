@@ -1,0 +1,129 @@
+import path from "node:path";
+import { CLI_ERROR_TEXT, CLI_LIMITS, CLI_OUTDATED_TEXT, cliPermissionModes, isAbsoluteCwd, } from "../../../shared/cli-agents.ts";
+import { hasDotSegment } from "./bot-links.ts";
+import { CliOpError, DISPATCH_PERMISSIONS } from "./hub.ts";
+export const SUPPORTED_TEAM_ENGINES = ["claude", "codex", "agy"];
+export function mapDeviceTarget({ id, name, platform, capability }, sourceId, enabled) {
+    const online = !!capability;
+    const features = capability?.features ?? [];
+    const supported = online && features.includes("team") && features.includes("permissions");
+    const needsUpgrade = online && !supported;
+    const engines = supported
+        ? capability.engines.filter((engine) => {
+            if (!SUPPORTED_TEAM_ENGINES.includes(engine))
+                return false;
+            if ((engine === "claude" || engine === "codex") && !capability.terminal.ready)
+                return false;
+            if (!enabled.includes(engine))
+                return false;
+            return cliPermissionModes(engine, features).includes(DISPATCH_PERMISSIONS);
+        })
+        : [];
+    return { id, name, platform, current: id === sourceId, online, needsUpgrade, engines };
+}
+export function deviceTargets(hub, sourceId, enabled) {
+    const devices = hub.sessionOpenDevices(sourceId);
+    if (!devices.some((d) => d.id === sourceId && d.capability))
+        throw new CliOpError("device_offline");
+    return devices.map((row) => mapDeviceTarget(row, sourceId, enabled));
+}
+/** Bound desktop devices for the workspace owner without requiring `currentDeviceId` to be online/synced
+ * (used for owner-initiated retries and deferred ready-task launches on reconnect). */
+export function accountDeviceTargets(hub, currentDeviceId, enabled) {
+    return hub.accountDesktopDevices().map((row) => mapDeviceTarget(row, currentDeviceId, enabled));
+}
+export function selectDevice(devices, selector) {
+    if (selector === undefined) {
+        const current = devices.find((d) => d.current);
+        if (!current || !current.online)
+            throw new CliOpError("device_offline");
+        return current;
+    }
+    if (typeof selector !== "string" || !selector.trim() || selector.length > CLI_LIMITS.deviceName || /\p{Cc}/u.test(selector)) {
+        throw new CliOpError("invalid", "请用 nex devices 查看设备名称或 ID");
+    }
+    const value = selector.trim();
+    const byId = devices.find((d) => d.id === value);
+    const matches = byId ? [byId] : devices.filter((d) => d.name.trim().toLowerCase() === value.toLowerCase());
+    if (!matches.length)
+        throw new CliOpError("not_found", "找不到目标设备，请用 nex devices 查看本账号的电脑");
+    if (matches.length !== 1)
+        throw new CliOpError("conflict", "存在同名设备，请用 nex devices 查看并指定设备 ID");
+    if (!matches[0].online)
+        throw new CliOpError("device_offline", "目标电脑离线或未开启 NexAgent");
+    return matches[0];
+}
+/** Strict ID-only lookup for internal persisted `device_id` references (e.g. `--in <worker>`, user retry).
+ * Never falls back to name matching or to the local device. */
+export function selectDeviceById(devices, deviceId) {
+    if (typeof deviceId !== "string" || !deviceId.trim() || deviceId.length > 128 || /\p{Cc}/u.test(deviceId)) {
+        throw new CliOpError("invalid", "无效的目标设备 ID");
+    }
+    const match = devices.find((d) => d.id === deviceId.trim());
+    if (!match)
+        throw new CliOpError("not_found", "找不到目标设备，请用 nex devices 查看本账号的电脑");
+    if (!match.online)
+        throw new CliOpError("device_offline", "目标电脑离线或未开启 NexAgent");
+    return match;
+}
+/** Validates that `engine` is installed, enabled, terminal-ready, and supports full dispatch permissions on `target`. */
+export function validateTargetEngine(target, capability, engine, enabled, displayName) {
+    if (!target.online || !capability) {
+        return { ok: false, error: target.current ? CLI_ERROR_TEXT.device_offline : "目标电脑离线或未开启 NexAgent" };
+    }
+    const features = capability.features ?? [];
+    if (target.needsUpgrade || !features.includes("team") || !features.includes("permissions")) {
+        return { ok: false, error: CLI_OUTDATED_TEXT };
+    }
+    if (!SUPPORTED_TEAM_ENGINES.includes(engine)) {
+        return { ok: false, error: `不支持的 Agent：${engine}。可用：claude, codex, agy` };
+    }
+    if (!enabled.includes(engine)) {
+        return { ok: false, error: `${displayName} 已在协作设置中停用` };
+    }
+    if (!capability.engines.includes(engine)) {
+        return {
+            ok: false,
+            error: target.current
+                ? `${displayName} 未在这台电脑上安装`
+                : `${displayName} 未在目标电脑 ${JSON.stringify(target.name)} 上安装`,
+        };
+    }
+    if ((engine === "claude" || engine === "codex") && !capability.terminal.ready) {
+        return {
+            ok: false,
+            error: target.current ? CLI_ERROR_TEXT.hc_unavailable : `目标电脑 ${JSON.stringify(target.name)} 终端未就绪`,
+        };
+    }
+    if (!cliPermissionModes(engine, features).includes(DISPATCH_PERMISSIONS) || !target.engines.includes(engine)) {
+        return { ok: false, error: CLI_OUTDATED_TEXT };
+    }
+    return { ok: true };
+}
+/** A null result requests the target's roots. Never expand ~ on Core or the calling machine. */
+export function remoteCwd(platform, raw, roots) {
+    if (typeof raw !== "string" || !raw.trim())
+        throw new CliOpError("invalid", "跨设备派发工人时，请用 --cwd 指定目标电脑上的项目目录");
+    const windows = platform === "windows";
+    const api = windows ? path.win32 : path.posix;
+    const localAbsolute = (value) => isAbsoluteCwd(value) && (windows ? /^[A-Za-z]:[\\/]/.test(value) : value.startsWith("/") && !value.startsWith("//"));
+    const invalid = () => new CliOpError("invalid", "--cwd 须为目标电脑上的本地绝对路径或 ~/ 路径，不能含 . 或 .. 路径段");
+    if (raw !== raw.trim() || raw.length > CLI_LIMITS.cwd || /\p{Cc}/u.test(raw) || hasDotSegment(raw.replaceAll("\\", "/")))
+        throw invalid();
+    let cwd = raw;
+    if (raw === "~" || raw.startsWith("~/") || (windows && raw.startsWith("~\\"))) {
+        const suffix = raw.slice(2);
+        if (/^[\\/]|^[A-Za-z]:/.test(suffix))
+            throw invalid();
+        if (!roots)
+            return null;
+        // listDirs("") returns only drive roots (or /) and the home directory, in no guaranteed order.
+        const homes = roots.entries.filter((entry) => localAbsolute(entry.path) && api.dirname(entry.path) !== entry.path);
+        if (roots.path || !roots.exists || homes.length !== 1)
+            throw new CliOpError("invalid", "无法确定目标电脑的主目录，请使用绝对路径");
+        cwd = api.join(homes[0].path, suffix);
+    }
+    if (!localAbsolute(cwd) || hasDotSegment(cwd) || /\p{Cc}/u.test(cwd))
+        throw invalid();
+    return cwd;
+}

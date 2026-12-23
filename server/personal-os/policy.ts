@@ -10,6 +10,7 @@ import { groupActions } from "../../shared/personal-groups.ts";
 import { universalActions } from '../../shared/personal-capabilities.ts';
 import { htmlRenderContent } from '../../shared/html-render.ts';
 import { TopicAccess } from "./topic-access.ts";
+import { assertDeletable, automaticMemory, memoryId } from "./memory-delete.ts";
 import { isCliToolAction, validateCliToolArgs } from "./cli-agents/tool-args.ts";
 import { validateWebFetchArgs } from "./web-fetch.ts";
 import {
@@ -119,9 +120,14 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     if (args.scope !== "workspace" && (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 0)) throw new Error("核心记忆版本无效");
   } else if (action === "memory.read") text(args.documentId, 100);
   else if (action === "memory.delete" || action === "memory.forget") {
-    const doc = store.get("SELECT * FROM memory_documents WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", text(args.documentId, 100), store.workspace, store.owner);
-    if (!doc) throw new Error("记忆不存在");
-    if (!Number.isSafeInteger(args.expectedVersion) || doc.version !== args.expectedVersion) throw new Error("记忆版本已变化");
+    const reference = text(args.documentId, 200), doc = store.get("SELECT * FROM memory_documents WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", memoryId(reference), store.workspace, store.owner);
+    if (doc) {
+      if (!Number.isSafeInteger(args.expectedVersion) || doc.version !== args.expectedVersion) throw new Error("记忆版本已变化");
+    } else {
+      const memory = automaticMemory(store, botId, reference);
+      if (action === "memory.forget") throw new Error(`「${memory.title}」是自动记忆，请用 memory.delete 删除`);
+      assertDeletable(store, memory, args.expectedVersion);
+    }
   }
   else if (action === "memory.search" || action === "memory.reflect") {
     const query = text(args.query, action === "memory.reflect" ? 1000 : 200);

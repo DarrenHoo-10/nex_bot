@@ -1,0 +1,496 @@
+// Codex's non-blocking question tool, `request_user_input_async`, as NexBot
+// question cards. The model calls it with `{questions: [{title, options?}]}`;
+// the call returns `{"accepted":true}` at once and the turn may go on or end.
+// The person's choice reaches the model later as an ordinary user message that
+// the Codex app writes in a fixed envelope:
+//
+//   <send_user_message_question_reply>
+//   [{"questionItemId":"[\"request_user_input_async\",\"call_…\",0]","question":"…","answer":"…"}]
+//   </send_user_message_question_reply>
+//
+// Nothing tells a client that such a question is waiting except the session
+// file, so this reads the end of a Codex rollout when the session changes and
+// keeps one card open for every question that no later user message answered.
+// Answering a card sends the same envelope the Codex app sends.
+import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
+import { CLI_LIMITS, SUMMARY_MAX } from "../../../shared/cli-agents.ts";
+export const CODEX_ASYNC_QUESTION_TOOL = "request_user_input_async";
+const REPLY_OPEN = "<send_user_message_question_reply>";
+const REPLY_CLOSE = "</send_user_message_question_reply>";
+/** Messages the CLI or nex_bot writes as `user` that are not the person speaking. */
+const NOT_THE_PERSON = /^\s*(<environment_context>|<user_instructions>|<turn_aborted>|<permissions instructions>|# AGENTS\.md instructions|<INSTRUCTIONS>|<subagent_notification>|<!-- nexagent-team:)/;
+const READ_CHUNK = 256 * 1024;
+const MAX_RECORD = 4 * 1024 * 1024;
+/** A question older than this gets no card. */
+export const CODEX_QUESTION_MAX_AGE_MS = 24 * 3_600_000;
+/** A card stays open this long (Core caps device requests at two hours). */
+const CARD_TTL_MS = 2 * 3_600_000;
+const HANDLED_KEEP = 500;
+const isRec = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const str = (value) => (typeof value === "string" ? value.trim() : "");
+/** `text` cut to `max` UTF-16 units without splitting a surrogate pair (items.ts imports this module, so not from there). */
+function clipUnits(text, max) {
+    if (text.length <= max)
+        return text;
+    let end = max;
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff)
+        end -= 1;
+    return text.slice(0, end);
+}
+function optionOf(value) {
+    if (typeof value === "string") {
+        const label = clipUnits(value.trim(), CLI_LIMITS.requestOption);
+        return label ? { label } : null;
+    }
+    if (!isRec(value))
+        return null;
+    const label = clipUnits(str(value.label) || str(value.title) || str(value.text), CLI_LIMITS.requestOption);
+    if (!label)
+        return null;
+    const description = clipUnits(str(value.description), CLI_LIMITS.requestDescription);
+    return description ? { label, description } : { label };
+}
+/** The questions of a `request_user_input_async` call, or null when none can be asked. Accepts the
+ * documented `{title, options: string[]}` and the `{question, header, options: [{label, description}]}`
+ * shape of the blocking tool, so either reads the same. */
+export function parseCodexAsyncQuestions(input) {
+    let value = input;
+    if (typeof value === "string") {
+        try {
+            value = JSON.parse(value);
+        }
+        catch {
+            return null;
+        }
+    }
+    if (!isRec(value) || !Array.isArray(value.questions))
+        return null;
+    const entries = [];
+    const used = new Set();
+    for (const raw of value.questions) {
+        if (!isRec(raw))
+            continue;
+        const title = str(raw.title) || str(raw.question);
+        if (!title)
+            continue;
+        const base = clipUnits(title, CLI_LIMITS.requestQuestion);
+        // the card answers by question text, so two equal titles need telling apart
+        let text = base;
+        for (let n = 2; used.has(text) || text === "__proto__"; n++)
+            text = `${clipUnits(base, CLI_LIMITS.requestQuestion - 6)} (${n})`;
+        used.add(text);
+        const options = [];
+        const labels = new Set();
+        for (const rawOption of Array.isArray(raw.options) ? raw.options : []) {
+            const option = optionOf(rawOption);
+            if (!option || labels.has(option.label))
+                continue;
+            labels.add(option.label);
+            options.push(option);
+            if (options.length === CLI_LIMITS.requestOptions)
+                break;
+        }
+        const header = clipUnits(str(raw.header), CLI_LIMITS.requestOption);
+        entries.push({
+            title,
+            ...(typeof raw.id === "string" && raw.id ? { id: raw.id } : {}),
+            card: { question: text, ...(header ? { header } : {}), options, ...(raw.multiSelect === true ? { multiSelect: true } : {}) },
+        });
+        if (entries.length === CLI_LIMITS.requestQuestions)
+            break;
+    }
+    return entries.length ? entries : null;
+}
+/** The text the Codex app sends for answers to one call. */
+export function codexQuestionReply(callId, entries, answers) {
+    const rows = [];
+    entries.forEach((entry, index) => {
+        const answer = answers[entry.card.question]?.trim();
+        if (!answer)
+            return;
+        rows.push({ questionItemId: JSON.stringify([CODEX_ASYNC_QUESTION_TOOL, callId, index]), question: entry.title, answer });
+    });
+    return `${REPLY_OPEN}\n${JSON.stringify(rows)}\n${REPLY_CLOSE}\n`;
+}
+/** The answers in a reply envelope, or null when the text is not one. */
+export function parseCodexQuestionReply(text) {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith(REPLY_OPEN))
+        return null;
+    const end = trimmed.lastIndexOf(REPLY_CLOSE);
+    const body = trimmed.slice(REPLY_OPEN.length, end < 0 ? undefined : end).trim();
+    let rows;
+    try {
+        rows = JSON.parse(body);
+    }
+    catch {
+        return [];
+    }
+    if (!Array.isArray(rows))
+        return [];
+    const out = [];
+    for (const row of rows) {
+        if (!isRec(row))
+            continue;
+        let id;
+        try {
+            id = typeof row.questionItemId === "string" ? JSON.parse(row.questionItemId) : undefined;
+        }
+        catch {
+            id = undefined;
+        }
+        if (!Array.isArray(id) || id[0] !== CODEX_ASYNC_QUESTION_TOOL || typeof id[1] !== "string" || !id[1].trim() ||
+            !Number.isSafeInteger(id[2]) || id[2] < 0 || !str(row.answer))
+            continue;
+        const [, callId, index] = id;
+        out.push({ callId, index, question: typeof row.question === "string" ? row.question : "", answer: typeof row.answer === "string" ? row.answer : "" });
+    }
+    return out;
+}
+function userText(payload) {
+    const parts = Array.isArray(payload.content) ? payload.content : [];
+    const texts = [];
+    for (const part of parts)
+        if (isRec(part) && typeof part.text === "string")
+            texts.push(part.text);
+    return texts.join("\n\n");
+}
+function timeOf(record) {
+    const ts = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
+    return Number.isFinite(ts) ? ts : 0;
+}
+function questionChange(line) {
+    if (!line.includes(CODEX_ASYNC_QUESTION_TOOL) && !/"(?:user|user_message|UserMessage|turn_aborted|thread_rolled_back|task_started|turn_started)"/.test(line))
+        return null;
+    let record;
+    try {
+        record = JSON.parse(line);
+    }
+    catch {
+        return null;
+    }
+    if (!isRec(record) || !isRec(record.payload))
+        return null;
+    const payload = record.payload;
+    if (record.type === "event_msg") {
+        // Completion alone leaves an async question answerable. Cancellation or a new turn invalidates it.
+        if (["turn_aborted", "thread_rolled_back", "task_started", "turn_started"].includes(str(payload.type)))
+            return "clear";
+        if (payload.type === "user_message")
+            return userChange(str(payload.message));
+        if (payload.type === "item_completed" && isRec(payload.item) && payload.item.type === "UserMessage")
+            return userChange(userText(payload.item));
+        return null;
+    }
+    if (record.type !== "response_item")
+        return null;
+    if (payload.type === "function_call" && payload.name === CODEX_ASYNC_QUESTION_TOOL) {
+        const callId = str(payload.call_id);
+        const entries = callId ? parseCodexAsyncQuestions(payload.arguments) : null;
+        if (callId && entries)
+            return { callId, ts: timeOf(record), entries };
+    }
+    else if (payload.type === "message" && payload.role === "user") {
+        return userChange(userText(payload));
+    }
+    return null;
+}
+function userChange(text) {
+    if (text.trimStart().startsWith("<turn_aborted>"))
+        return "clear";
+    const reply = parseCodexQuestionReply(text);
+    if (reply)
+        return { answered: reply.map(row => row.callId) };
+    return text.trim() && !NOT_THE_PERSON.test(text) ? "clear" : null;
+}
+function applyChanges(previous, changes) {
+    const pending = new Map(previous.map(q => [q.callId, q]));
+    for (const change of changes) {
+        if (!change)
+            continue;
+        if (change === "clear")
+            pending.clear();
+        else if ("answered" in change)
+            for (const id of change.answered)
+                pending.delete(id);
+        else
+            pending.set(change.callId, change);
+    }
+    return [...pending.values()];
+}
+export function pendingCodexQuestions(lines) {
+    return applyChanges([], lines.map(questionChange));
+}
+async function readBlock(handle, start, end) {
+    const buf = Buffer.allocUnsafe(end - start);
+    for (let offset = 0; offset < buf.length;) {
+        const { bytesRead } = await handle.read(buf, offset, buf.length - offset, start + offset);
+        if (!bytesRead)
+            throw new Error("Codex rollout changed during read");
+        offset += bytesRead;
+    }
+    return buf;
+}
+async function anchorAt(handle, offset) {
+    return createHash("sha256").update(await readBlock(handle, Math.max(0, offset - 128), offset)).digest("hex");
+}
+/** A missing call in a sliding tail is not a reply. Walk new records backwards to the last
+ * human message or our previous newline; on restart or rewrite rediscover the open calls. */
+async function readChanges(file, oldest, previous) {
+    const handle = await open(file, "r");
+    try {
+        const { size, dev, ino } = await handle.stat();
+        const append = previous?.file === file && previous.dev === dev && previous.ino === ino &&
+            size >= previous.offset && await anchorAt(handle, previous.offset) === previous.anchor;
+        const from = append ? previous.offset : 0;
+        const changes = [];
+        let offset = from;
+        let end = size;
+        let carry = Buffer.alloc(0);
+        scan: while (end > from) {
+            const start = Math.max(from, end - READ_CHUNK);
+            const chunk = await readBlock(handle, start, end);
+            let right = chunk.length;
+            while (right > 0) {
+                const nl = chunk.lastIndexOf(10, right - 1);
+                const part = chunk.subarray(nl + 1, right);
+                if (carry)
+                    carry = part.length + carry.length > MAX_RECORD ? null : carry.length ? Buffer.concat([part, carry]) : part;
+                if (nl < 0)
+                    break;
+                if (offset === from)
+                    offset = start + nl + 1;
+                if (!append && carry) {
+                    const stamp = /^\s*\{\s*"timestamp"\s*:\s*"([^"]+)"/.exec(carry.toString("utf8", 0, 80))?.[1];
+                    if (stamp && Date.parse(stamp) < oldest)
+                        break scan;
+                }
+                const change = carry && questionChange(carry.toString("utf8"));
+                if (change)
+                    changes.push(change);
+                if (change === "clear")
+                    break scan;
+                carry = Buffer.alloc(0);
+                right = nl;
+            }
+            end = start;
+        }
+        if (end === from && carry?.length) {
+            const change = questionChange(carry.toString("utf8"));
+            if (change)
+                changes.push(change);
+        }
+        const cursor = { file, dev, ino, offset, anchor: await anchorAt(handle, offset) };
+        return { cursor, append, changes: changes.reverse(), complete: offset === size };
+    }
+    finally {
+        await handle.close();
+    }
+}
+// ---------------------------------------------------------------------------
+// Cards
+export class CodexQuestionError extends Error {
+    code;
+    constructor(code, message) {
+        super(message ?? code);
+        this.code = code;
+    }
+}
+/** The card id of one call: stable, so a re-read or a restart announces the same card and Core keeps one. */
+export function codexQuestionId(ref, callId) {
+    const id = "codex-ask:" + ref.slice(ref.indexOf(":") + 1) + ":" + callId;
+    // Preserve existing IDs, but never collapse two long calls with the same prefix.
+    return id.length <= CLI_LIMITS.requestId ? id : "codex-ask:" + createHash("sha256").update(id).digest("hex");
+}
+export class CodexQuestions {
+    options;
+    open = new Map();
+    cursors = new Map();
+    /** cards answered or dismissed here; a later read must not raise them again */
+    handled = new Set();
+    /** reads in flight per session, and whether another read was asked for meanwhile */
+    reading = new Map();
+    /** closes Core did not hear because the link was down; sent by relink() */
+    unsent = [];
+    constructor(options) {
+        this.options = options;
+    }
+    now() {
+        return (this.options.now ?? Date.now)();
+    }
+    owns(id) {
+        const card = this.open.get(id);
+        if (!card)
+            return false;
+        if (this.now() < card.message.expiresAt)
+            return true;
+        this.close(card, "timeout");
+        this.remember(id);
+        return false;
+    }
+    hasPendingFor(ref) {
+        for (const card of this.open.values())
+            if (card.ref === ref && this.owns(card.id))
+                return true;
+        return false;
+    }
+    matches(ref, question) {
+        const normalized = question.replace(/\s+/g, "");
+        for (const card of this.open.values()) {
+            if (card.ref === ref && this.owns(card.id) && card.question.entries.some(entry => entry.title.replace(/\s+/g, "") === normalized))
+                return true;
+        }
+        return false;
+    }
+    refOf(id) {
+        return this.open.get(id)?.ref;
+    }
+    get openCount() {
+        return this.open.size;
+    }
+    /** Reads the session file again (the session changed). Overlapping calls for one session collapse into one more read. */
+    check(ref, file) {
+        const running = this.reading.get(ref);
+        if (running) {
+            running.again = true;
+            running.file = file;
+            return running.done;
+        }
+        const state = { again: false, file, done: Promise.resolve(false) };
+        this.reading.set(ref, state);
+        state.done = this.drain(ref, state);
+        return state.done;
+    }
+    async drain(ref, state) {
+        try {
+            let current;
+            do {
+                state.again = false;
+                current = await this.look(ref, state.file, state);
+            } while (state.again && this.reading.get(ref) === state);
+            return current && this.reading.get(ref) === state;
+        }
+        finally {
+            if (this.reading.get(ref) === state)
+                this.reading.delete(ref);
+        }
+    }
+    async look(ref, file, state) {
+        let batch;
+        try {
+            batch = this.options.readTail
+                ? { append: true, complete: true, changes: (await this.options.readTail(file)).map(questionChange), cursor: undefined }
+                : await readChanges(file, this.now() - CODEX_QUESTION_MAX_AGE_MS, this.cursors.get(ref));
+        }
+        catch (error) {
+            this.options.log?.(`codex questions of ${ref}: ${String(error)}`);
+            return false;
+        }
+        if (this.reading.get(ref) !== state || state.file !== file)
+            return false;
+        if (batch.cursor)
+            this.cursors.set(ref, batch.cursor);
+        const previous = batch.append ? Array.from(this.open.values()).filter(card => card.ref === ref).map(card => card.question) : [];
+        const questions = applyChanges(previous, batch.changes);
+        const now = this.now();
+        const pending = questions.filter((question) => !question.ts || now - question.ts <= CODEX_QUESTION_MAX_AGE_MS);
+        const wanted = new Map(pending.map((question) => [codexQuestionId(ref, question.callId), question]));
+        for (const card of Array.from(this.open.values())) {
+            if (card.ref === ref && !wanted.has(card.id))
+                this.close(card, "terminal");
+        }
+        for (const [id, question] of wanted) {
+            if (this.open.has(id) || this.handled.has(id))
+                continue;
+            const summary = clipUnits(question.entries.map((entry) => entry.title).join("\n"), SUMMARY_MAX);
+            const message = {
+                type: "cli.request",
+                ref,
+                id,
+                kind: "question",
+                tool: CODEX_ASYNC_QUESTION_TOOL,
+                summary,
+                questions: question.entries.map((entry) => entry.card),
+                expiresAt: now + CARD_TTL_MS,
+            };
+            this.open.set(id, { id, ref, question, message });
+            if (this.options.linked())
+                this.options.emit(message);
+        }
+        // A partial trailing record may be an answer or cancellation still being written.
+        return batch.complete;
+    }
+    /** The session left the list. */
+    drop(ref) {
+        this.reading.delete(ref);
+        this.cursors.delete(ref);
+        for (const card of Array.from(this.open.values()))
+            if (card.ref === ref)
+                this.close(card, "gone");
+    }
+    close(card, by) {
+        if (this.open.get(card.id) !== card)
+            return;
+        this.open.delete(card.id);
+        if (!this.options.emit({ type: "cli.request.resolved", id: card.id, by }) && this.unsent.length < 200)
+            this.unsent.push({ id: card.id, by });
+    }
+    remember(id) {
+        this.handled.add(id);
+        if (this.handled.size > HANDLED_KEEP)
+            this.handled.delete(this.handled.values().next().value);
+    }
+    /** What answering a card sends: the session and the reply text, or null when the card is dismissed (nothing is sent).
+     * Only a definite pre-write refusal permits retry. Throws when the card is closed or the
+     * answers do not cover every question. */
+    reply(id, decision, answers) {
+        const card = this.open.get(id);
+        if (!card || !this.owns(id))
+            throw new CodexQuestionError("not_found", "request is closed");
+        if (decision === "deny") {
+            this.settle(id);
+            return null;
+        }
+        const entries = card.question.entries;
+        if (!answers || entries.some((entry) => !answers[entry.card.question]?.trim()))
+            throw new CodexQuestionError("invalid");
+        return { ref: card.ref, text: codexQuestionReply(card.question.callId, entries, answers) };
+    }
+    /** Close on dismissal, acceptance or ambiguous delivery. Core owns the durable receipt. */
+    settle(id) {
+        this.open.delete(id);
+        this.remember(id);
+    }
+    /** Core came back: announce the open cards again (Core keeps one card per id). */
+    relink() {
+        if (!this.options.linked())
+            return;
+        for (const closed of this.unsent.splice(0))
+            this.options.emit({ type: "cli.request.resolved", ...closed });
+        for (const card of this.open.values())
+            if (this.owns(card.id))
+                this.options.emit(card.message);
+    }
+    /** Resolves all open Codex question cards as `gone` and returns closed request IDs (S2.35). */
+    resolveAllAsGoneIds() {
+        const ids = [];
+        for (const card of Array.from(this.open.values())) {
+            this.close(card, "gone");
+            ids.push(card.id);
+        }
+        this.open.clear();
+        this.reading.clear();
+        return ids;
+    }
+    /** Resolves all open Codex question cards as `gone` and clears state (R06/F01). */
+    resolveAllAsGone() {
+        return this.resolveAllAsGoneIds().length;
+    }
+    clear() {
+        this.open.clear();
+        this.reading.clear();
+        this.cursors.clear();
+    }
+}

@@ -1,0 +1,447 @@
+// Per-turn MCP transport for the shared Chat Completions runtime. Approval is
+// owned by the caller; only registered, schema-validated calls reach this file.
+import { Ajv } from "ajv";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import formats from "ajv-formats";
+import { stripControlPlaneEnv } from "../config.ts";
+import { augmentedPath } from "../env-path.ts";
+import { killCliTree, spawnCli } from "../procs.ts";
+import { chatImage } from "./chat-images.ts";
+import { mcpStdioServer } from "../mcp-gate-config.ts";
+import { allowsTool, canUseMcpServer, parseToolScope } from "../../shared/tool-scope.ts";
+/** The transport cannot safely continue this turn. A dispatched operation may
+ * already have taken effect, so callers must not retry it through a new round. */
+export class ChatToolSessionError extends Error {
+}
+const STARTUP_MS = 8_000;
+/** Historic per-call ceiling for a bot's MCP tools; a turn can override it
+ * with SendTurnInput.mcpCallTimeoutMs (server config `mcp.callTimeoutMinutes`). */
+const DEFAULT_CALL_MS = 10 * 60_000;
+const FRAME_BYTES = 2 * 1024 * 1024;
+const OUTPUT_BYTES = 50 * 1024;
+const TOOL_COUNT = 128;
+const MAX_PAGES = 100;
+const SCHEMA_BYTES = 64 * 1024;
+const CATALOG_BYTES = 1024 * 1024;
+const MAX_FRAMES = 10_000;
+function object(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function aborted() { return new Error("MCP operation cancelled"); }
+/** These servers are a chat-runtime bot's tools, the counterpart of an engine
+ * CLI's children: the operator's control-plane secrets never ride along. What
+ * the server entry itself names is a deliberate grant and is applied last. */
+export function chatMcpEnvironment(serverEnv, source = process.env) {
+    const env = { ...source, PATH: augmentedPath() };
+    stripControlPlaneEnv(env);
+    return { ...env, ...serverEnv };
+}
+class ChatMcpClient {
+    frameBytes;
+    child;
+    buffer = "";
+    nextId = 1;
+    frames = 0;
+    closed = false;
+    closing;
+    pending = new Map();
+    constructor(server, computerUse = false) {
+        this.frameBytes = computerUse ? 32 * 1024 * 1024 : FRAME_BYTES;
+        try {
+            // The desktop shell inherits Finder's bare PATH, where `npx`-style
+            // servers cannot find `node` and exit at once. Widen it the way the
+            // Claude and Codex drivers do; a PATH the user set on the server wins.
+            this.child = spawnCli(server.command, server.args, {
+                stdio: ["pipe", "pipe", "pipe"], env: chatMcpEnvironment(server.env),
+            });
+        }
+        catch {
+            throw new Error("MCP server could not start; check its command and installation");
+        }
+        this.child.stdout.setEncoding("utf8");
+        this.child.stdout.on("data", (chunk) => this.onData(chunk));
+        // Stderr may contain credentials; drain without recording or returning it.
+        this.child.stderr.on("data", () => { });
+        this.child.on("error", () => this.fail(new Error("MCP server could not start; check its command and installation")));
+        this.child.on("exit", () => this.fail(new Error("MCP server exited before the session closed")));
+        this.child.stdin.on("error", () => this.fail(new Error("MCP server input closed")));
+    }
+    fail(error) {
+        if (this.closed)
+            return;
+        this.closed = true;
+        for (const entry of this.pending.values())
+            entry.reject(error);
+        this.pending.clear();
+        // Capture rejection here; mount/execute finally await close and surface it.
+        void this.close().catch(() => { });
+    }
+    close() {
+        if (this.closing)
+            return this.closing;
+        this.closed = true;
+        for (const entry of this.pending.values())
+            entry.reject(new Error("MCP session closed"));
+        this.pending.clear();
+        this.buffer = "";
+        // Confirm within the codebase-default grace: Windows reaps the tree via
+        // taskkill /T, which can exceed shorter budgets on a loaded machine.
+        this.closing = killCliTree(this.child, 5_000).then((stopped) => {
+            if (!stopped)
+                throw new Error("MCP server shutdown could not be confirmed; execution outcome may be uncertain");
+        });
+        return this.closing;
+    }
+    write(frame) {
+        if (this.closed || !this.child.stdin.writable || this.child.stdin.destroyed)
+            throw new Error("MCP session closed");
+        const encoded = JSON.stringify(frame) + "\n";
+        if (Buffer.byteLength(encoded) > this.frameBytes)
+            throw new Error("MCP request exceeds the frame limit");
+        this.child.stdin.write(encoded);
+    }
+    onData(chunk) {
+        if (this.closed)
+            return;
+        this.buffer += chunk;
+        let newline;
+        while ((newline = this.buffer.indexOf("\n")) !== -1) {
+            const line = this.buffer.slice(0, newline);
+            this.buffer = this.buffer.slice(newline + 1);
+            if (++this.frames > MAX_FRAMES)
+                return this.fail(new Error("MCP session exceeded the response frame count limit"));
+            if (Buffer.byteLength(line) > this.frameBytes)
+                return this.fail(new Error("MCP response exceeds the frame limit"));
+            if (!line.trim())
+                continue;
+            let message;
+            try {
+                message = JSON.parse(line);
+            }
+            catch {
+                return this.fail(new Error("MCP server returned invalid JSON"));
+            }
+            if (!object(message) || message.jsonrpc !== "2.0")
+                return this.fail(new Error("MCP server returned an invalid RPC envelope"));
+            if (typeof message.method === "string") {
+                if (typeof message.id === "number" || typeof message.id === "string") {
+                    try {
+                        this.write({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Client method not supported" } });
+                    }
+                    catch {
+                        return this.fail(new Error("MCP server input closed"));
+                    }
+                }
+                continue;
+            }
+            if (typeof message.id !== "number")
+                return this.fail(new Error("MCP server returned an invalid response ID"));
+            const entry = this.pending.get(message.id);
+            if (!entry)
+                continue;
+            this.pending.delete(message.id);
+            if ("error" in message)
+                entry.reject(new Error("MCP request failed; inspect the configured integration"));
+            else if (!("result" in message))
+                entry.reject(new Error("MCP response has no result"));
+            else
+                entry.resolve(message.result);
+        }
+        if (Buffer.byteLength(this.buffer) > this.frameBytes)
+            this.fail(new Error("MCP response exceeds the frame limit"));
+    }
+    async call(method, params, signal, timeout) {
+        if (signal.aborted) {
+            await this.close();
+            throw aborted();
+        }
+        if (this.closed)
+            throw new Error("MCP session closed");
+        const id = this.nextId++;
+        try {
+            return await new Promise((resolve, reject) => {
+                const finish = (error, value) => {
+                    clearTimeout(timer);
+                    signal.removeEventListener("abort", cancel);
+                    this.pending.delete(id);
+                    if (error)
+                        reject(error);
+                    else
+                        resolve(value);
+                };
+                const cancel = () => {
+                    try {
+                        this.write({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Cancelled" } });
+                    }
+                    catch { /* cleanup owns transport failure */ }
+                    finish(aborted());
+                };
+                const timer = setTimeout(() => finish(new Error("MCP request timed out; execution outcome may be uncertain")), timeout);
+                timer.unref();
+                signal.addEventListener("abort", cancel, { once: true });
+                this.pending.set(id, { resolve: (value) => finish(undefined, value), reject: (error) => finish(error) });
+                try {
+                    this.write({ jsonrpc: "2.0", id, method, params });
+                }
+                catch {
+                    finish(new Error("MCP request could not be sent"));
+                }
+            });
+        }
+        catch (error) {
+            await this.close();
+            throw error;
+        }
+    }
+    async tools(signal, include = () => true) {
+        const deadline = Date.now() + STARTUP_MS;
+        const remaining = () => {
+            if (Date.now() >= deadline)
+                throw new Error("MCP startup timed out");
+            return deadline - Date.now();
+        };
+        const initialized = await this.call("initialize", {
+            protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "openmausbot-chat", version: "1" },
+        }, signal, remaining());
+        if (!object(initialized))
+            throw new Error("MCP initialization returned an invalid result");
+        if (signal.aborted)
+            throw aborted();
+        this.write({ jsonrpc: "2.0", method: "notifications/initialized" });
+        const tools = [];
+        const cursors = new Set();
+        let cursor;
+        for (let page = 0; page < MAX_PAGES; page += 1) {
+            const result = await this.call("tools/list", cursor ? { cursor } : {}, signal, remaining());
+            if (!object(result) || !Array.isArray(result.tools))
+                throw new Error("MCP tools/list returned an invalid result");
+            tools.push(...result.tools.filter(include));
+            if (tools.length > TOOL_COUNT)
+                throw new Error("MCP tool count exceeds the 128-tool limit");
+            if (result.nextCursor === undefined)
+                return tools;
+            if (typeof result.nextCursor !== "string" || !result.nextCursor || cursors.has(result.nextCursor))
+                throw new Error("MCP tools/list returned an invalid pagination cursor");
+            cursors.add(result.nextCursor);
+            cursor = result.nextCursor;
+        }
+        throw new Error("MCP tools/list exceeded the pagination limit");
+    }
+}
+// A schema is a contract, so conversion that drops constraints is not safe.
+// Ajv validates the same schema sent to the provider without coercing values,
+// applying defaults, removing fields, or fetching external references.
+const validatorOptions = {
+    strict: true, allErrors: false, coerceTypes: false, useDefaults: false,
+    removeAdditional: false, validateFormats: true, ownProperties: true, logger: false,
+    // These are style diagnostics, not unsupported validation keywords. Valid
+    // schemas may require undeclared names, use untyped composition branches,
+    // or describe an open tuple. Ajv still enforces every constraint.
+    strictRequired: false, strictTypes: false, strictTuples: false,
+};
+export function compileToolSchema(schema) {
+    const dialect = schema.$schema;
+    if (dialect !== undefined && dialect !== "http://json-schema.org/draft-07/schema#" && dialect !== "https://json-schema.org/draft/2020-12/schema") {
+        throw new Error("MCP tool schema uses an unsupported dialect; use JSON Schema draft-07 or 2020-12");
+    }
+    // One compiler per schema also prevents external IDs from resolving against
+    // unrelated tools or retaining schemas after the turn has closed.
+    const compiler = dialect === "https://json-schema.org/draft/2020-12/schema"
+        ? new Ajv2020(validatorOptions) : new Ajv(validatorOptions);
+    // ajv-formats is CommonJS and exports the plugin as both module.exports
+    // and .default; the latter also matches its NodeNext declaration.
+    formats.default(compiler);
+    compiler.addFormat("uint32", { type: "number", validate: value => Number.isInteger(value) && value >= 0 && value <= 4294967295 });
+    compiler.addFormat("uint64", { type: "number", validate: value => Number.isSafeInteger(value) && value >= 0 });
+    try {
+        return compiler.compile(schema);
+    }
+    catch {
+        throw new Error("MCP tool schema could not be validated; check its constraints, formats, and references");
+    }
+}
+function boundedText(value) {
+    const bytes = Buffer.from(value);
+    if (bytes.length <= OUTPUT_BYTES)
+        return value;
+    let end = OUTPUT_BYTES;
+    while ((bytes[end] & 0xc0) === 0x80)
+        end -= 1;
+    return `${bytes.subarray(0, end).toString()}\n[MCP result truncated at 50KB; request less output.]`;
+}
+/** Optional fields a tool documents as "omit to use the default", where a
+ * blank string is an error instead. Smaller models fill optional fields with
+ * "" rather than leaving them out; dropping the blank restores the documented
+ * call. agent_browser_read: "Omit url to read the active tab." */
+const BUILT_IN_BROWSER_BLANK_MEANS_OMITTED = {
+    agent_browser_read: ["url"],
+};
+function omitBlankDefaults(builtInBrowser, tool, args) {
+    if (!builtInBrowser || !object(args))
+        return;
+    for (const field of BUILT_IN_BROWSER_BLANK_MEANS_OMITTED[tool] ?? []) {
+        const value = args[field];
+        if (typeof value === "string" && !value.trim())
+            delete args[field];
+    }
+}
+export async function mountChatTools(integrations, signal, computerUse = false, toolScope, callTimeoutMs = DEFAULT_CALL_MS) {
+    const parsed = parseToolScope(toolScope);
+    if (!parsed.ok)
+        throw new Error(parsed.error);
+    const scope = parsed.scope;
+    const servers = [];
+    const eligible = (server) => scope === undefined || canUseMcpServer(scope, server);
+    if (computerUse && integrations?.localComputer && eligible("computer"))
+        servers.push(["computer", integrations.localComputer]);
+    if (computerUse && integrations?.browser && eligible("browser"))
+        servers.push(["browser", integrations.browser]);
+    if (integrations?.agents && eligible("agents"))
+        servers.push(["agents", integrations.agents]);
+    if (integrations?.composio && eligible("composio"))
+        servers.push(["composio", integrations.composio]);
+    for (const [name, server] of Object.entries(integrations?.custom ?? {})) {
+        if (!eligible(name))
+            continue;
+        const stdio = mcpStdioServer(server, { nodeEnv: { ELECTRON_RUN_AS_NODE: "1" } });
+        if (!stdio)
+            throw new Error("MCP server configuration is invalid");
+        servers.push([name, { command: stdio.command, args: stdio.args ?? [], env: stdio.env ?? {} }]);
+    }
+    if (servers.length > 32)
+        throw new Error("MCP server count exceeds the 32-server limit");
+    const clients = [];
+    let closed = false;
+    let closing;
+    const close = () => {
+        if (closing)
+            return closing;
+        closed = true;
+        signal.removeEventListener("abort", cancel);
+        closing = Promise.allSettled(clients.map((client) => client.close())).then((results) => {
+            if (results.some((result) => result.status === "rejected"))
+                throw new ChatToolSessionError("MCP server shutdown could not be confirmed; execution outcome may be uncertain");
+        });
+        return closing;
+    };
+    const cancel = () => { void close().catch(() => { }); };
+    signal.addEventListener("abort", cancel, { once: true });
+    const definitions = [];
+    const registered = new Map();
+    try {
+        if (signal.aborted)
+            throw aborted();
+        // Start independent servers concurrently; consume results in config order
+        // so names and collision suffixes remain stable across startup timings.
+        const mounts = await Promise.allSettled(servers.map(async ([name, descriptor]) => {
+            if (signal.aborted || closed)
+                throw aborted();
+            // Every mounted MCP server can return images when the caller enables
+            // image delivery, including custom servers. Text stays bounded below.
+            const client = new ChatMcpClient(descriptor, computerUse);
+            clients.push(client);
+            const include = (tool) => scope === undefined || (object(tool) && typeof tool.name === "string" && allowsTool(scope, { kind: "mcp", server: name, name: tool.name }));
+            const tools = await client.tools(signal, include);
+            return { name, client, builtInBrowser: descriptor === integrations?.browser, tools };
+        }));
+        for (const mount of mounts) {
+            if (mount.status === "rejected")
+                throw mount.reason;
+            const { name: server, client, builtInBrowser, tools } = mount.value;
+            const originalNames = new Set();
+            for (const tool of tools) {
+                if (!object(tool) || typeof tool.name !== "string" || !tool.name.trim() || originalNames.has(tool.name))
+                    throw new Error("MCP server advertised an invalid or duplicate tool name");
+                originalNames.add(tool.name);
+                if (definitions.length >= TOOL_COUNT)
+                    throw new Error("MCP tool count exceeds the 128-tool limit");
+                if (!object(tool.inputSchema) || tool.inputSchema.type !== "object")
+                    throw new Error("MCP tools require an object input schema");
+                if (Buffer.byteLength(JSON.stringify(tool.inputSchema)) > SCHEMA_BYTES)
+                    throw new Error("MCP tool schema exceeds the 64KB limit");
+                const schema = compileToolSchema(tool.inputSchema);
+                const parameters = { ...tool.inputSchema };
+                const constraints = {};
+                if (computerUse) {
+                    for (const key of ["anyOf", "oneOf", "allOf", "not"]) {
+                        if (key in parameters) {
+                            constraints[key] = parameters[key];
+                            delete parameters[key];
+                        }
+                    }
+                }
+                const description = (typeof tool.description === "string" ? tool.description : "Configured MCP tool") +
+                    (Object.keys(constraints).length ? " Additional argument constraints (validated before execution): " + JSON.stringify(constraints) : "");
+                const base = `${server}_${tool.name}`.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64) || "mcp_tool";
+                let name = base;
+                for (let index = 2; registered.has(name); index += 1) {
+                    const suffix = `_${index}`;
+                    name = base.slice(0, 64 - suffix.length) + suffix;
+                }
+                registered.set(name, { client, server, builtInBrowser, name: tool.name, schema });
+                definitions.push({ type: "function", function: { name, description, parameters } });
+                if (Buffer.byteLength(JSON.stringify(definitions)) > CATALOG_BYTES)
+                    throw new Error("MCP tool catalog exceeds the 1MB limit");
+            }
+        }
+        if (signal.aborted || closed)
+            throw aborted();
+    }
+    catch (error) {
+        await close();
+        throw error;
+    }
+    const validate = (name, args) => {
+        if (closed || signal.aborted)
+            throw new ChatToolSessionError("MCP session closed");
+        const tool = registered.get(name);
+        if (!tool)
+            throw new Error("The requested tool was not advertised for this turn");
+        if (scope !== undefined && !allowsTool(scope, { kind: "mcp", server: tool.server, name: tool.name }))
+            throw new Error("Tool selection excludes this tool");
+        omitBlankDefaults(tool.builtInBrowser, tool.name, args);
+        if (!object(args) || !tool.schema(args))
+            throw new Error("Tool arguments do not match the advertised input schema; use its required fields and types");
+    };
+    return {
+        definitions, validate, close,
+        async execute(name, args, callSignal) {
+            validate(name, args);
+            if (callSignal.aborted) {
+                await close();
+                throw aborted();
+            }
+            const tool = registered.get(name);
+            try {
+                const result = await tool.client.call("tools/call", { name: tool.name, arguments: args }, AbortSignal.any([signal, callSignal]), callTimeoutMs);
+                if (signal.aborted || callSignal.aborted)
+                    throw aborted();
+                if (!object(result) || !Array.isArray(result.content) || (result.isError !== undefined && typeof result.isError !== "boolean"))
+                    throw new Error("MCP tool returned an invalid result; execution outcome may be uncertain");
+                const parts = [];
+                const images = [];
+                let unsupported = 0;
+                for (const item of result.content) {
+                    if (!object(item) || typeof item.type !== "string" || (item.type === "text" && typeof item.text !== "string"))
+                        throw new Error("MCP tool returned invalid content; execution outcome may be uncertain");
+                    if (item.type === "text")
+                        parts.push(item.text);
+                    else if (computerUse && item.type === "image")
+                        images.push(chatImage(item));
+                    else
+                        unsupported += 1;
+                }
+                if (result.structuredContent !== undefined)
+                    parts.push(JSON.stringify(result.structuredContent));
+                if (unsupported)
+                    parts.unshift(`[${unsupported} unsupported MCP content item(s) omitted. The operation may have taken effect, but its full result cannot be represented; inspect its state before retrying.]`);
+                return { text: boundedText(parts.join("\n") || (images.length ? "Screenshot captured." : "(empty result)")), ok: result.isError !== true && unsupported === 0,
+                    ...(images.length ? { images } : {}) };
+            }
+            catch (error) {
+                await close();
+                throw new ChatToolSessionError(error instanceof Error ? error.message : "MCP transport failed; execution outcome may be uncertain");
+            }
+        },
+    };
+}

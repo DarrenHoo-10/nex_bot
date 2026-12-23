@@ -1,0 +1,1 @@
+export const APPROVAL_SCRIPT_LIMIT = 16_000;
