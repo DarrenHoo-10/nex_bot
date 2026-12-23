@@ -7,7 +7,7 @@ import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { hash } from './store.ts';
 import { assistantCompletion, BudgetSpent, effectiveDailyBudget, MEMORY_DAILY_BUDGET_UNLIMITED, TruncatedOutput } from './assistant-model.ts';
-import { RETAIN_MAX_EXTRA_CALLS, RETAIN_RETRY_MAX_OUTPUT } from './assistant-memory.ts';
+import { RETAIN_MAX_EXTRA_CALLS } from './assistant-memory.ts';
 import { Episodes } from './episodes.ts';
 import { ChatFiles } from './chat-files.ts';
 import { tokens } from './token-estimate.ts';
@@ -999,7 +999,53 @@ describe('Continuous personal assistant and memory',()=>{
       expect(bothError).toBeInstanceOf(TruncatedOutput);
       expect((bothError as Error).message).toContain('backup-thinking');
     });
-    it('splits truncated retain batches at 8192 tokens, commits completed halves atomically, splits single-source text, caps extra calls, and filters permission grants',async()=>{
+    it('lets a memory call use all the output set for its model, and books only a typical answer until its usage is known',async()=>{
+      const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
+      const limits=(maxOutputTokens:number)=>app.store.saveConfig({provider:'openai',endpoint:fake.origin+'/v1',model:'fixture-memory',contextWindow:1000000,maxOutputTokens});
+      memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100000});
+      const seen:number[]=[];
+      fake.setOverride(body=>{if(!instructionOf(body).includes(marker.retain))return undefined;seen.push(Number(body.max_tokens));return new Response(null,{status:503});});
+      for(const maximum of [128000,20000]){
+        limits(maximum);
+        app.agents.publish(bot,'user','message','以后都先给结论','limit-'+maximum);
+        app.store.run('DELETE FROM assistant_memory_steps WHERE bot_id=?',bot);app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
+        await memory.flush();
+      }
+      expect(seen).toEqual([128000,20000]);
+      for(const row of app.store.all("SELECT reserved_tokens FROM assistant_usage WHERE purpose='retain'"))expect(Number(row.reserved_tokens)).toBeLessThan(8000);
+    });
+    it('halves a batch for every failure in a row and returns to the full size after a success',async()=>{
+      const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
+      memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100000});
+      for(let n=0;n<30;n++)app.agents.publish(bot,'user','message',`第${n}条普通消息`,'batch-'+n);
+      const seen:number[]=[];let failing=2;
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        seen.push((JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as unknown[]).length);
+        return failing-->0?new Response(null,{status:503}):{choices:[{message:{content:'{"items":[]}'},finish_reason:'stop'}],usage};
+      });
+      for(let pass=0;pass<4;pass++){
+        app.store.run('UPDATE assistant_memory_steps SET next_at=0');app.store.run('UPDATE assistant_memory_settings SET next_attempt=0');
+        await memory.flush();
+      }
+      expect(seen).toEqual([20,10,5,20]);
+    });
+    it('gives the sources of an extraction by number and stores their own ids',async()=>{
+      const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
+      memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100000});
+      for(const [n,content] of ['先讨论方案','每周五汇报'].entries())app.agents.publish(bot,'user','message',content,'numbered-'+n);
+      let given:string[]=[];
+      fake.setOverride(body=>{
+        if(!instructionOf(body).includes(marker.retain))return undefined;
+        given=(JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string}>).map(row=>row.id);
+        return {choices:[{message:{content:JSON.stringify({items:[{kind:'fact',title:'汇报',content:'每周五汇报',sources:[2]}]})},finish_reason:'stop'}],usage};
+      });
+      await memory.flush();
+      expect(given).toEqual(['1','2']);
+      const [fact]=memory.rows(bot).filter(row=>row.kind==='fact');
+      expect(JSON.parse(String(fact!.refs_json))).toMatchObject([{id:app.store.get("SELECT id FROM agent_messages WHERE source_key='numbered-1'")!.id}]);
+    });
+    it('splits truncated retain batches, commits completed halves atomically, splits single-source text, caps extra calls, and filters permission grants',async()=>{
       const {app,fake,bot}=await fixture(),memory=app.runtime.memory.personal;
       app.store.saveConfig({provider:'openai',endpoint:fake.origin+'/v1',model:'fixture-chat',apiKey:'synthetic-only',contextWindow:64000,maxOutputTokens:16384});
       memory.save(bot,{version:0,enabled:true,model:'fixture-memory',dailyBudget:100000});
@@ -1018,7 +1064,8 @@ describe('Continuous personal assistant and memory',()=>{
         return new Response(null,{status:503});
       });
       await memory.flush();
-      expect(seenMaxTokens).toEqual([4096,RETAIN_RETRY_MAX_OUTPUT,RETAIN_RETRY_MAX_OUTPUT]);
+      // A quarter of the 64,000 window, below the output set for the model.
+      expect(seenMaxTokens).toEqual([16000,16000,16000]);
       expect(memory.rows(bot).filter(row=>row.kind==='fact').map(row=>row.content)).toEqual(['审批卡片放在右侧']);
       const afterFirstHalf=Number(memory.settings(bot).cursor_seq);
       expect(afterFirstHalf).toBeGreaterThan(0);
@@ -1063,7 +1110,7 @@ describe('Continuous personal assistant and memory',()=>{
         app.store.run('UPDATE assistant_memory_settings SET cursor_seq=0,cursor_offset=0,next_attempt=0 WHERE bot_id=?',bot);
         app.agents.publish(bot,'user','message','第一条会成功提交的稳定约定','prog-1');
         app.agents.publish(bot,'user','message','第二条持续截断的内容。第一部分。第二部分。第三部分。第四部分。','prog-2');
-        app.store.run("INSERT OR REPLACE INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,'retain',5,0,'old',?)",bot,time.start);
+        app.store.run("INSERT OR REPLACE INTO assistant_memory_steps(bot_id,step,failures,next_at,error,updated_at) VALUES(?,'retain',3,0,'old',?)",bot,time.start);
         fake.setOverride(body=>{
           if(!instructionOf(body).includes(marker.retain))return undefined;
           const rows=JSON.parse(String((body.messages as Array<{content:string}>).at(-1)?.content??'[]')) as Array<{id:string;text:string}>;
@@ -1122,7 +1169,8 @@ describe('Continuous personal assistant and memory',()=>{
         expect(state(app,bot,'retain')).toMatchObject({failures:6,next_at:Date.now()+6*HOUR});
 
         // Case B: episode phase commits chunk 1 (首段归档) and fails on chunk 2 (次段归档) -> failures resets to 1 (10 min).
-        app.store.run('UPDATE assistant_memory_steps SET next_at=0 WHERE bot_id=? AND step=?',bot,'retain');
+        // Two failures still leave room for both archives in one batch.
+        app.store.run('UPDATE assistant_memory_steps SET failures=2,next_at=0 WHERE bot_id=? AND step=?',bot,'retain');
         app.store.run('UPDATE assistant_memory_settings SET next_attempt=0 WHERE bot_id=?',bot);
         fake.setOverride(body=>{
           if(!instructionOf(body).includes(marker.retain))return undefined;
