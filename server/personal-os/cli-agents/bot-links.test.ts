@@ -2519,4 +2519,90 @@ describe("native group collaboration", () => {
     expect(store.get("SELECT 1 FROM agent_messages WHERE source_key LIKE 'cli-dispatch%'")).toBeUndefined();
     expect(JSON.stringify(group("history", { groupId }))).not.toMatch(/内部派活指令|内部结果/);
   }, 30_000);
+
+  it("cancelling a team run via HTTP also cancels its linked Bot dispatch and stops the lead", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("工作机", [
+      wire("lead-live", "/w/live", "running"),
+      wire("lead-off", "/w/off", "idle"),
+      wire("lead-solo", "/w/solo", "running"),
+    ]);
+    const botId = f.bot("排查助手");
+    const caller = { bot_id: botId, task_id: null, conversation_id: null };
+    const deliver = async () => undefined;
+    const insertRun = (runId: string, leadKey: string, status: "active" | "paused" = "active") => {
+      const ts = Date.now();
+      f.app.store.insert("cli_team_runs", {
+        id: runId, lead_key: leadKey, device_id: d1.id, title: "协作 " + runId, cwd: "/w",
+        limits_json: "{}", status, limit_hit: null, summary: null,
+        created_at: ts, updated_at: ts, finished_at: null,
+      });
+    };
+
+    // 1. Live lead with linked Bot dispatch: ending collaboration cancels dispatch immediately and interrupts lead.
+    const liveKey = d1.key("lead-live");
+    const liveRes = await f.links.send(caller, liveKey, { title: "回执链路", text: "实现回执" }, deliver);
+    const liveDispatchId = String(liveRes.dispatchId);
+    insertRun("run-live", liveKey, "active");
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=? WHERE id=?", JSON.stringify([{ id: "run-live", round: 0 }]), liveDispatchId);
+
+    const beforeCancel = await f.http("bots/collaborations?botId=" + botId);
+    expect(beforeCancel.data.collaborations.find((c: { id: string }) => c.id === liveDispatchId)).toMatchObject({
+      status: "running",
+      endedAt: null,
+    });
+
+    const cancelLive = await f.http("cli-agents/teams/run-live/cancel", {});
+    expect(cancelLive.status).toBe(200);
+    expect(cancelLive.data.run).toMatchObject({ id: "run-live", status: "cancelled" });
+    expect(f.dispatch(liveDispatchId)?.status).toBe("cancelled");
+    expect(d1.ops("interrupt").some((op) => op.args?.ref === "claude:lead-live")).toBe(true);
+
+    const afterCancel = await f.http("bots/collaborations?botId=" + botId);
+    const cancelledCard = afterCancel.data.collaborations.find((c: { id: string }) => c.id === liveDispatchId);
+    expect(cancelledCard).toMatchObject({ status: "cancelled" });
+    expect(cancelledCard?.endedAt).not.toBeNull();
+
+    // 2. Standalone collaboration (no Bot dispatch): cancels the run without interrupting the lead session.
+    const soloKey = d1.key("lead-solo");
+    insertRun("run-solo", soloKey, "active");
+    const interruptsBeforeSolo = d1.ops("interrupt").length;
+    const cancelSolo = await f.http("cli-agents/teams/run-solo/cancel", {});
+    expect(cancelSolo.status).toBe(200);
+    expect(cancelSolo.data.run).toMatchObject({ id: "run-solo", status: "cancelled" });
+    expect(d1.ops("interrupt").length).toBe(interruptsBeforeSolo);
+
+    // 3. Offline lead with linked Bot dispatch: ending collaboration still cancels dispatch immediately.
+    const offKey = d1.key("lead-off");
+    const offRes = await f.links.send(caller, offKey, { title: "离线协作", text: "排查离线" }, deliver);
+    const offDispatchId = String(offRes.dispatchId);
+    insertRun("run-off", offKey, "active");
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=? WHERE id=?", JSON.stringify([{ id: "run-off", round: 0 }]), offDispatchId);
+    d1.close();
+    await until(() => f.app.cliHub.session(offKey)?.online === false);
+
+    const cancelOff = await f.http("cli-agents/teams/run-off/cancel", {});
+    expect(cancelOff.status).toBe(200);
+    expect(cancelOff.data.run).toMatchObject({ id: "run-off", status: "cancelled" });
+    expect(f.dispatch(offDispatchId)?.status).toBe("cancelled");
+
+    // 4. Stopping via /api/bots/collaborations/stop tolerates missing run ids and legacy null team_runs_json.
+    const legacyRes = await f.links.send(caller, offKey, { title: "旧派活", text: "兼容旧数据" }, deliver);
+    const legacyId = String(legacyRes.dispatchId);
+    insertRun("run-legacy", offKey, "active");
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=NULL WHERE id=?", legacyId);
+    const stopLegacy = await f.http("bots/collaborations/stop", { id: legacyId });
+    expect(stopLegacy.status).toBe(200);
+    expect(stopLegacy.data).toMatchObject({ ok: true, stopped: true });
+    expect(f.dispatch(legacyId)?.status).toBe("cancelled");
+    expect(f.app.store.get("SELECT status FROM cli_team_runs WHERE id='run-legacy'")?.status).toBe("cancelled");
+
+    const missingRunRes = await f.links.send(caller, offKey, { title: "缺失协作行", text: "容错" }, deliver);
+    const missingId = String(missingRunRes.dispatchId);
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=? WHERE id=?", JSON.stringify([{ id: "run-missing", round: 0 }]), missingId);
+    const stopMissing = await f.http("bots/collaborations/stop", { id: missingId });
+    expect(stopMissing.status).toBe(200);
+    expect(stopMissing.data).toMatchObject({ ok: true, stopped: true });
+    expect(f.dispatch(missingId)?.status).toBe("cancelled");
+  }, 30_000);
 });
