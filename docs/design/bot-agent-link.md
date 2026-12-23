@@ -10,7 +10,7 @@
 
 ## 1. Agent 调用 cli.* 的规则
 
-任何 Agent 都能操作任何会话，用户在 Agent 区的操作也不受限制。
+下表适用于普通会话。App 群协作会话按群隔离，仅本群负责 Bot 能操作。主人在 Agent 区的操作保持不变。
 
 | 工具 | 规则 |
 |---|---|
@@ -22,13 +22,19 @@
 
 ### 1.1 私聊中派一组 Agent
 
-用户点名多个 Agent 分工，或工作需要实现加审查时，Bot 用 `cli.start(cwd, team=true)` 开一个指挥会话，再用 `cli.send(key, text, title, team=true)` 派一单。会话用 `nex` 分工，Bot 等系统通知。群任务和公开话题不能使用这个参数。
+用户点名多个 Agent 分工，或工作需要实现加审查时，Bot 用 `cli.start(cwd, team=true)` 开一个指挥会话，再用 `cli.send(key, text, title, team=true)` 派一单。会话用 `nex` 分工，Bot 等系统通知。App 群的负责 Bot 也可按第 1.2 节使用这个参数。飞书等公开话题仍禁用。
 
 - `GET /api/cli-agents/dispatch-defaults` 返回全局和按 Bot 配置的派发默认。保存时在 `global` 或 `config` 内传 `team`，每项含 `role`、`engine`、可选的 `model` 和 `effort`。最多 6 个角色，角色名去掉首尾空白后为 1–12 字且不重复。协作引擎支持 Claude、Codex 和 AGY。
 - 阵容与设备、首选和备选引擎分别继承。只写 `team` 保留已有派发目标。旧客户端未带 `team` 或清除派发目标时保留阵容，显式传 `[]` 清除本级阵容。Bot 没有阵容时使用全局阵容。
 - `cli.start` 的 `team` 是布尔值。设为 `true` 且未指定引擎时，优先用「把关」的引擎、模型和强度。没有「把关」时沿用派发默认。用户明确指定的参数优先。
 - 带标题的 `cli.send` 可以传 `team=true` 使用阵容，或直接传角色数组。Core 在正文末尾写入分工，排除「把关」，没有工人配置时由带队会话自行分工并选择审查引擎。分工含审查角色时，Core 将引擎、模型和强度写为 `--review`、`--review-model`、`--review-effort`。已分工但没有审查角色时，由带队会话自行核对再汇报。启用自动审查后，调度器负责送审、退回与复审，满轮或无法审查时由带队会话用 `nex decide` 裁决，最多追加两次，可换审查者。指挥仍负责核对最终结果和 `nex done`，Bot 对整单的 `cli.review` 保持原义。详见[自动审查](nexagent-multi-agent.md#73-命令)。
 - 协作关闭、角色引擎停用或在目标设备不可用时拒绝协作。已有工人会话不能带队。附件和可选来源提示处理后，协作说明与正文一起校验发送长度、计算 `prompt_hash`，回收沿用现有核对逻辑。
+
+### 1.2 App 群协作
+
+- 仅本地负责 Bot 可以在主人发起的群消息轮次中派活。其他 Bot 的发言不授予权限。群里的 `cli.send` 必须带 `title`，不能转发私聊或待办附件。会话仅在本群的 `cli.list` 中可见。权限审批和设备提问只交给主人。
+- 纯本地群默认允许。含外部 Bot 的群首次派活前等待主人确认，同轮重复调用只登记一次。允许或拒绝都通过群队列续投，拒绝后以文字完成。新外部成员加入时重置已有的允许。
+- 每单在群里只发一条「开始：标题」作为协作卡位置。收尾资料通过群投递送给当前负责 Bot，验收、返工及待决定状态留在协作卡。第 2 节涉及私聊唤醒、私聊通知和无标题续派的规则仅适用于普通会话。
 
 ## 2. 派活与回收
 
@@ -43,7 +49,7 @@
 - 会话结束一轮（`hub.onTurnEnd`）时，只认轮次大于发送时所记轮次的那一轮，并核对本轮最后一条用户消息与派活/返工时记下的 `prompt_hash` 一致（哈希前去掉开头注入的记忆上下文、合并空白）（不匹配的不回收，避免把用户自己发的一轮当成派活结果；不比较 Core 与设备的时钟）。等 2 秒让收尾文字到齐后，做三件事：
   - 记下最后一条回复（最多 4000 字）和结束原因（`end`、`error`、`interrupted`）。
   - 状态从 `running` 改为 `reviewing`。
-  - 用 `systemInput` 投一条系统输入唤醒 Agent。派活所在的对话是该 Agent 的主对话、未停止的后台任务或话题时投到原对话，其余（已停止的后台任务、委派子对话等）投到主对话，没有主对话就新建。对话正忙时先不投，等它空闲后再补；投递默认使用当前工作区活跃会话（不绑定可能已过期的旧客户端会话），唤醒任务失败或被取消时允许重试；`source_key` 按派活和发送时间去重。
+  - App 群通过群投递队列验收。普通会话用 `systemInput` 投一条系统输入唤醒 Agent。派活所在的对话是该 Agent 的主对话、未停止的后台任务或话题时投到原对话，其余（已停止的后台任务、委派子对话等）投到主对话，没有主对话就新建。对话正忙时先不投，等它空闲后再补；投递默认使用当前工作区活跃会话（不绑定可能已过期的旧客户端会话），唤醒任务失败或被取消时允许重试；`source_key` 按派活和发送时间去重。
 - Claude 请求在提示词写入前就失败时，设备仍可上报 `cli.turn`。若轮次符合且没有冲突的提示词，Core 只采纳简短错误原因，按 `error` 转入 `reviewing` 并唤醒 Bot。没有核实的回复不能作为完成证据。
 - Core 重启或设备重连后，若会话已有 `running` 派活且重新上报为空闲（`idle`），Core 读取该会话记录并用 `prompt_hash` 核对补回结果，不让派活永远挂起。
 - 派活时会话显示正在运行的，所等的那一轮结束后，若 10 秒内会话没有开始新一轮，也按这一轮回收。
@@ -69,6 +75,9 @@
 
 ## 4. 接口
 
+- `POST /api/groups/history` 在有待确认的派活时向主人返回可选字段 `dispatchConsent: { botId, externalIds: string[] }`。
+- `POST /api/groups/dispatch-consent` 接收 `{ groupId, allow }`，限主人操作。每个等待中的轮次续投一次，重复相同决定返回 `{ ok: true }`。
+- `GET /api/bots/collaborations?groupId=...` 仅查该群全部未结束及最近结束的 20 单。指定群时优先按群筛选。群单可选字段 `group: { id, messageId }` 指向群和卡片消息。主人沿用 `POST /api/cli-agents/answer` 和 `POST /api/bots/collaborations/stop` 答复与停止。
 - `GET /api/bots/collaborations?botId=...` 仅供工作区主人读取。省略 `botId` 时查全部 Bot。返回 `{ collaborations }`，先列所有未结束的单，再列最近结束的最多 20 单。字段见 [共享协议](../../shared/bot-collaboration.ts)。
 - 每单的 `id` 是派活 ID。保留原聊天标记，`cli-dispatch-start:` 及后续 `cli-dispatch*` 消息投影均带 `cli_dispatch_id`。客户端按 `/api/state` 与 SSE 的 `sync.revision` 变化刷新，关联工人和请求变化即使不改变角标数也会通知。
 - `members` 第一位为指挥会话，单人派活也返回。只认 `team_runs_json` 明确关联的协作，合并返工前后的记录。跳过未接到工作的已停工人，同名取最新并保留初次加入的位置。轮次沿用任务的 `rounds`，初始为 1，跟进时递增。审查汇报附最近一次的问题数。
@@ -85,3 +94,6 @@
 `bot_cli_dispatches`（迁移 98，含 `prompt_hash`、`delivery_task_id`、`delivery_attempts`）记录派活。同迁移建的 `bot_projects`、`bot_cli_sessions` 已不再使用。
 
 迁移 105 的触发器将新协作写入派活的 `team_runs_json`。阵容沿用迁移 106 的 `cli_dispatch_defaults.settings_json`。迁移 129 给 `bot_cli_dispatches` 和 `cli_team_workers` 增加可空的 `git_changes_json`，保存结算时已有的改动数量，不保存文件名。旧单不追溯读取设备。
+
+
+迁移 131 新增群固定对话及历史游标、投递尝试编号与结果关联、三态派活许可及待确认轮次、群会话归属与协作卡关联。群解散后保留会话归属，防止迟到设备事件回退到私聊或暴露给外部 Bot。

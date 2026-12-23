@@ -257,8 +257,8 @@ export async function createPersonalApp(options: AppOptions) {
   }
 
   const agents = new AgentModule(store, runtime);
-  const messageActions = new MessageActions(store,agents);
   const groups = new GroupChats(store, runtime, changed, runtimeId => runtime.projection.clear(runtimeId));
+  const messageActions = new MessageActions(store, agents, (group, rows) => groups.messagesDeleted(group, rows));
   runtime.groupPrompt = taskId => groups.prompt(taskId);
   runtime.groupScope = (taskId, action, args) => groups.checkToolScope(taskId, action, args);
   const privateResult = runtime.onResult;
@@ -442,6 +442,8 @@ export async function createPersonalApp(options: AppOptions) {
   });
   const botLinks = new BotLinks(store, cliHub, {
     inputGuard: cliInputGuard,
+    groupResult: row => groups.queueDispatch(row),
+    withdrawGroupResult: dispatchId => groups.withdrawResult(dispatchId),
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
@@ -455,11 +457,30 @@ export async function createPersonalApp(options: AppOptions) {
     store.run("UPDATE external_bots SET linked_device_id=NULL WHERE linked_device_id=?", deviceId);
     botLinks.retireDevice(deviceId);
   };
-  agents.onArchive = (botId) => { groups.schedule(); botLinks.retire(botId); cliAttention.notify(); };
+  agents.onArchive = (botId) => { groups.retireLead(botId); botLinks.retire(botId); cliAttention.notify(); };
   const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
+  async function stopDispatchSessions(actor: string, dispatch: Row) {
+    const key = String(dispatch.session_key);
+    for (const run of JSON.parse(String(dispatch.team_runs_json ?? "[]")) as Array<{ id: string }>) await cliTeams.cancelRun(actor, run.id);
+    const lead = cliHub.session(key);
+    if (lead?.online && (lead.state === "running" || lead.state === "waiting") &&
+        !store.get("SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND status='running'", key))
+      await cliHub.interrupt(actor, key);
+  }
+  groups.onStopDispatch = row => {
+    if (!botLinks.cancelDispatch({ id: row.id }).cancelled) return;
+    // Only send device commands after the enclosing group mutation commits.
+    setImmediate(() => {
+      if (closing || store.get("SELECT 1 FROM bot_cli_dispatches WHERE id=? AND status!='cancelled'", row.id)) return;
+      void stopDispatchSessions(store.session, row).catch(() => {
+        if (!closing) store.audit("group.dispatch.interrupt_failed", "dispatch", String(row.id), {});
+      });
+    });
+  };
+  lifecycle.onRetire = botId => groups.retireLead(botId);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
   push?.observe(cliHub, cliAttention);
   push?.observeBots(() => botActivityItems(store, vault));
@@ -1970,7 +1991,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/bots/collaborations" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
         const botId = optionalText(url.searchParams.get("botId"), 128);
-        json(response, 200, readBotCollaborations(store, cliHub, cliTeams, botId)); return;
+        json(response, 200, readBotCollaborations(store, cliHub, cliTeams, botId, Date.now(), optionalText(url.searchParams.get("groupId"), 128))); return;
       }
       if (url.pathname === "/api/agents/messages/destinations" && request.method === "GET") {
         if (session.user_id !== store.owner) throw new IdentityError(403, "无权转发聊天记录");
@@ -2444,12 +2465,7 @@ export async function createPersonalApp(options: AppOptions) {
         // End the dispatch first, so the turns that stop now never come back to the Bot as a result to review.
         const { cancelled } = botLinks.cancelDispatch({ id: dispatchId });
         cliAttention.flush();
-        if (cancelled && dispatch) {
-          const actor = String(session.id), key = String(dispatch.session_key);
-          for (const run of JSON.parse(String(dispatch.team_runs_json ?? "[]")) as Array<{ id: string }>) await cliTeams.cancelRun(actor, run.id);
-          const lead = cliHub.session(key);
-          if (lead?.online && (lead.state === "running" || lead.state === "waiting")) await cliHub.interrupt(actor, key);
-        }
+        if (cancelled && dispatch) await stopDispatchSessions(String(session.id), dispatch);
         json(response, 200, { ok: true, stopped: cancelled }); return;
       }
       if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
@@ -2711,6 +2727,12 @@ export async function createPersonalApp(options: AppOptions) {
   jobs.recover();
   groups.recover();
   externalBots.drainDelegations();
+  // A process exit after the group transaction but before the device interrupt
+  // must not restart workers of a cancelled collaboration.
+  for (const run of store.all(`SELECT r.id FROM bot_cli_dispatches d JOIN json_each(d.team_runs_json) j
+      JOIN cli_team_runs r ON r.id=json_extract(j.value,'$.id')
+      WHERE d.group_id IS NOT NULL AND d.status='cancelled' AND r.status IN ('active','paused')`))
+    await cliTeams.cancelRun(store.session, String(run.id));
   cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();

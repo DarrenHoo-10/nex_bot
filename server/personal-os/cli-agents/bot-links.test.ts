@@ -2439,3 +2439,60 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     await f.idle(a);
   }, 60_000);
 });
+
+describe("native group collaboration", () => {
+  it("keeps device results in the group FIFO and transfers review without private notifications", async () => {
+    const f = await fixture();
+    const { groups, store, runtime, agents } = f.app;
+    runtime.kick = () => {};
+    const wake = vi.spyOn(agents, "systemInput");
+    const device = await f.connect("设备", [wire("other", "/private"), wire("shared", "/repo")]);
+    const key = device.key("shared"), first = f.bot("甲"), next = f.bot("乙");
+    const group = (op: string, fields: Record<string, unknown>) => groups.handle(op,
+      { clientId: randomUUID(), ...fields }, { session: store.session }) as { id: string };
+    const groupId = group("create", { name: "群", memberIds: [first, next] }).id;
+    const send = (content: string) => group("send", { groupId, content });
+    const task = () => store.get(`SELECT t.* FROM group_deliveries d JOIN tasks t ON t.id=d.task_id
+      WHERE d.group_id=? AND d.status='running' AND t.ended_at IS NULL`, groupId);
+    const active = async () => {
+      const row = await until(task);
+      store.run("UPDATE tasks SET status='running' WHERE id=?", row.id);
+      return row;
+    };
+    const finish = (taskId: string, content: string) => store.transaction(() => {
+      store.run("UPDATE tasks SET status='succeeded',ended_at=?,result_summary=? WHERE id=?", Date.now(), content, taskId);
+      groups.settle(taskId);
+    });
+    send("请实现登录限流");
+    const t = await active();
+    const call = { id: randomUUID(), bot_id: first, task_id: t.id, conversation_id: t.conversation_id };
+    f.links.recordBotActivity({ ...call, tool_name: "cli.start" }, key);
+    const exec = cliToolExecutor(f.app.cliHub, store, f.links);
+    expect(await exec({ ...call, tool_name: "cli.list" }, {})).toMatchObject({ total: 1, sessions: [{ key }] });
+    await expect(exec({ ...call, tool_name: "cli.read" }, { key: device.key("other") })).rejects.toThrow(/本群/);
+    const result = await exec({ ...call, tool_name: "cli.send" }, { key, title: "登录限流", text: "内部派活指令" }) as { dispatchId: string };
+    finish(String(t.id), "已开始");
+    const card = (await f.http("bots/collaborations?groupId=" + groupId)).data.collaborations[0];
+    expect(card).toMatchObject({ id: result.dispatchId, group: { id: groupId } });
+    expect(store.get("SELECT content FROM group_messages WHERE id=?", card.group.messageId)?.content).toBe("开始：登录限流");
+    send("新的问题");
+    const busy = await active();
+    device.replies["claude:shared"] = "内部结果 /repo";
+    device.turn("shared", 1);
+    await until(() => f.dispatch(result.dispatchId)?.delivered_at);
+    expect(task()?.id).toBe(busy.id);
+    expect(busy.conversation_id).toBe(t.conversation_id);
+    group("update", { groupId, version: 1, leadId: next });
+    finish(String(busy.id), "已答复");
+    const review = await active();
+    expect(review.bot_id).toBe(next);
+    expect(review.objective).toContain("内部结果");
+    await exec({ id: randomUUID(), bot_id: next, task_id: review.id, tool_name: "cli.review" },
+      { key, dispatchId: result.dispatchId, verdict: "accepted" });
+    finish(String(review.id), "限流已完成。git diff /repo");
+    expect(f.dispatch(result.dispatchId)?.status).toBe("accepted");
+    expect(wake).not.toHaveBeenCalled();
+    expect(store.get("SELECT 1 FROM agent_messages WHERE source_key LIKE 'cli-dispatch%'")).toBeUndefined();
+    expect(JSON.stringify(group("history", { groupId }))).not.toMatch(/内部派活指令|内部结果|git diff|\/repo/);
+  }, 30_000);
+});

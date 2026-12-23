@@ -1,10 +1,10 @@
 // Assistant broker tools for Agent sessions: cli.list, cli.read, cli.start,
 // cli.send, cli.interrupt, cli.review and cli.approve. The bot is the actor, so the
 // same device checks, operation records and audit rows as the web client apply.
-// The dispatches a titled cli.send opens are kept in bot-links.ts; every Agent may drive every session.
+// The dispatches a titled cli.send opens are kept in bot-links.ts; native group sessions stay scoped to the group.
 import { createHash } from "node:crypto";
 import { BOT_TEAM_LEAD_ROLE, type BotTeamRole } from "../../../shared/bot-collaboration.ts";
-import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, parseCliKey, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, parseCliKey, stripLeadingMemoryContext, unwrapPastedContent, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
 import { emptyDispatchDefaults, isDispatchConfigEmpty, resolveDispatchCandidates, resolveDispatchConfig, validateDispatchTeam } from "../../../shared/cli-dispatch.ts";
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageReference, cliMediaMime, mapCliImageLinks } from "../../../shared/cli-images.ts";
 import { formatNativeChannelHint, resolveNativeChannelContext } from "../channel-tasks.ts";
@@ -163,6 +163,7 @@ export function cliToolExecutor(
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
     validateCliToolArgs(action, args);
+    const group = links?.checkScope(call, args);
     const botId = String(call.bot_id);
     const actor = `bot:${botId}`;
     const detail = { botId, toolCallId: String(call.id) };
@@ -185,8 +186,8 @@ export function cliToolExecutor(
         const { devices, sessions } = hub.list();
         const only = typeof args.deviceId === "string" ? args.deviceId : undefined;
         const visible = sessions.filter((session) => !session.hidden && (!only || session.deviceId === only));
-        // Every Agent sees every session, with the open dispatch on it (who sent it) if any.
-        const entries = links ? links.listFor(visible) : visible.map((session) => ({ session, dispatch: undefined }));
+        // Scope before pagination so neither counts nor titles disclose other sessions.
+        const entries = links ? links.listFor(visible, group ? String(group.group_id) : undefined) : visible.map((session) => ({ session, dispatch: undefined }));
         const allDefaults = defaults?.get();
         const activeDefaults = allDefaults && resolveDispatchConfig(allDefaults, botId);
         return {
@@ -194,7 +195,7 @@ export function cliToolExecutor(
           ...(activeDefaults && !isDispatchConfigEmpty(activeDefaults) ? { defaults: activeDefaults } : {}),
           sessions: entries.slice(0, LIST_MAX).map(({ session, dispatch }) => ({
             key: session.key, deviceId: session.deviceId, engine: session.engine, title: cut(session.title, 120).text, cwd: session.cwd,
-            state: session.state, ...(session.waitingFor ? { waitingFor: cut(session.waitingFor, 200).text } : {}), ...(session.liveIn ? { liveIn: session.liveIn } : {}),
+            state: session.state, ...(!group && session.waitingFor ? { waitingFor: cut(session.waitingFor, 200).text } : {}), ...(session.liveIn ? { liveIn: session.liveIn } : {}),
             online: session.online, lastActivityAt: session.lastActivityAt,
             ...(dispatch ? { dispatch: { ...dispatch, title: cut(dispatch.title, 120).text } } : {}),
           })),
@@ -204,10 +205,17 @@ export function cliToolExecutor(
       if (action === "cli.read") {
         const key = String(args.key);
         if (!hub.session(key)) throw new CliOpError("not_found");
-        return readView(await hub.items(actor, key, typeof args.before === "string" ? args.before : undefined));
+        const page = await hub.items(actor, key, typeof args.before === "string" ? args.before : undefined);
+        if (!group) return readView(page);
+        links?.checkScope(call, args);
+        // The group may have been local-only when a session received private
+        // automatic context. Never copy that envelope into its fixed conversation.
+        return readView({ ...page, items: page.items.map(item => item.kind === "user"
+          ? { ...item, text: stripLeadingMemoryContext(unwrapPastedContent(item.text)) } : item) });
       }
       if (action === "cli.start") {
         assertNotPaused();
+        const onStart = group && links ? (opId: string) => links.bindGroupStart(call, args, opId) : undefined;
         const rawCwd = String(args.cwd);
         if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
         const cwd = normalizeCwd(rawCwd);
@@ -256,6 +264,7 @@ export function cliToolExecutor(
             permissions: DISPATCH_PERMISSIONS,
           };
           const fallbackMeta = cand.isFallback && reasons[0] ? { usedFallback: true, fallbackReason: reasons[0] } : {};
+          if (group) links?.checkScope(call, args);
           try {
             hub.requireFeature(deviceId, "permissions");
             if (args.worktree === true) {
@@ -265,12 +274,12 @@ export function cliToolExecutor(
               const requestId = cliWorktreeRequestId(cand.isFallback ? `${baseReqId}-fb` : baseReqId);
               const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
               store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}), ...launch, ...fallbackMeta });
-              const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, launch, baseBranch);
+              const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, launch, baseBranch, undefined, onStart);
               links?.recordBotActivity(call, started.key);
               return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), branch, ...fallbackMeta };
             }
             store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, ...launch, ...fallbackMeta });
-            const started = await hub.start(actor, deviceId, engine, cwd, undefined, launch);
+            const started = await hub.start(actor, deviceId, engine, cwd, undefined, launch, false, undefined, undefined, onStart);
             links?.recordBotActivity(call, started.key);
             return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), ...fallbackMeta };
           } catch (error) {
@@ -331,6 +340,10 @@ export function cliToolExecutor(
           return "";
         });
         const explicitIds = rawAttachmentIds !== undefined ? normalizeCliAttachmentIds(rawAttachmentIds) : undefined;
+        if (group) {
+          if (existingCliIds.size || explicitIds?.length) throw new Error("群派活不能引用私聊或待办附件");
+          return { privateBody: rawText, attached: [], hasCliMedia: false };
+        }
         if (!media) {
           if (explicitIds?.length) throw new Error("当前环境不支持向 NexAgent 传递媒体附件");
           return { privateBody: rawText, attached: [], hasCliMedia: existingCliIds.size > 0 };
@@ -482,6 +495,7 @@ export function cliToolExecutor(
           await guard?.wait(key, { shouldAbort: isTaskStopped });
           assertCanSend();
           preparedMedia = await prepareCliMedia(String(args.text), args.attachmentIds, false);
+          assertCanSend();
           labelBotBody(preparedMedia.privateBody);
         }
         const reviewArgs = preparedMedia && preparedMedia.privateBody !== args.text
