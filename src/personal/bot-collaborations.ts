@@ -1,14 +1,16 @@
-// Collaborations a Bot started, polled while any is open and shared with the chat rows and the side panel.
+// Collaborations Bots started: polled while any is open and shared by the chat rows, the side panel, the bar above
+// the composer and the contact list.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCollaboration, BotCollaborationList, BotCollaborationMember } from "../../shared/bot-collaboration";
-import type { CliAnswerDecision, CliRequestView } from "../../shared/cli-agents";
+import { stripLeadingMemoryContext, unwrapPastedContent, type CliAnswerDecision, type CliItem, type CliRequestView } from "../../shared/cli-agents";
+import { isTeamPromptText } from "../../shared/cli-turn-text";
 import { api } from "./api";
 import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
+import { parseTeamCard } from "./cli-agents/team";
 
 /** The names people use in a sentence. */
 export const MEMBER_LABEL = { ...ENGINE_LABEL, agy: "AGY" };
-
 export const collaborationOpen = (item: BotCollaboration) => item.endedAt === null;
 
 export interface CollaborationStore {
@@ -17,78 +19,141 @@ export interface CollaborationStore {
   placed: ReadonlySet<string>;
   open(id: string, member: string): void;
   answer(request: CliRequestView, decision: CliAnswerDecision, answers?: Record<string, string>): Promise<void>;
+  stop(id: string): Promise<void>;
+  /** Answer the Bot's own question in the chat. */
+  reply?(item: BotCollaboration): void;
   openSession?(key: string): void;
 }
 export const CollaborationContext = createContext<CollaborationStore | null>(null);
 export const useCollaborations = () => useContext(CollaborationContext);
 
-/** `revision` changes when the chat does, which is when a dispatch starts or ends. */
-export function useBotCollaborations(botId: string, enabled: boolean, revision: unknown) {
-  const [state, setState] = useState<{ botId: string; list: BotCollaboration[] }>({ botId, list: [] });
-  const signature = useRef("");
-  const list = state.botId === botId ? state.list : [];
-  const active = list.some(collaborationOpen);
+const EMPTY: BotCollaboration[] = [];
+/** `revision` changes when a chat does, which is when a dispatch starts or ends. */
+export function useBotCollaborations(enabled: boolean, revision: unknown) {
+  const [list, setList] = useState(EMPTY);
+  const signature = useRef("[]");
   const [nonce, setNonce] = useState(0);
+  const active = list.some(collaborationOpen);
   const reload = useCallback(() => setNonce((n) => n + 1), []);
   useEffect(() => {
-    if (!enabled || !botId) return;
+    if (!enabled) return;
     const controller = new AbortController();
     let timer: number | undefined;
     const load = async () => {
+      window.clearTimeout(timer);
       try {
-        const next = await api<BotCollaborationList>(`bots/collaborations?botId=${encodeURIComponent(botId)}`, undefined, controller.signal);
+        const next = await api<BotCollaborationList>("bots/collaborations", undefined, controller.signal);
         if (controller.signal.aborted || !Array.isArray(next.collaborations)) return;
-        const text = botId + JSON.stringify(next.collaborations);
+        const text = JSON.stringify(next.collaborations);
         if (text !== signature.current) {
           signature.current = text;
-          setState({ botId, list: next.collaborations });
+          setList(next.collaborations);
         }
       } catch { /* An older Core has no such route: the chat keeps its plain markers. */ }
-      if (!controller.signal.aborted && active) timer = window.setTimeout(() => { if (document.hidden) wait(); else void load(); }, 2500);
+      if (!controller.signal.aborted && active && !document.hidden) timer = window.setTimeout(() => void load(), 2500);
     };
-    const wait = () => document.addEventListener("visibilitychange", () => void load(), { once: true, signal: controller.signal });
+    const visible = () => { if (!document.hidden) void load(); };
+    document.addEventListener("visibilitychange", visible, { signal: controller.signal });
     void load();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [botId, enabled, revision, active, nonce]);
+  }, [enabled, revision, active, nonce]);
   const byId = useMemo(() => new Map(list.map((item) => [item.id, item])), [list]);
-  return { byId, reload };
+  return { list, byId, reload };
 }
 
 export async function answerCollaboration(request: CliRequestView, decision: CliAnswerDecision, answers?: Record<string, string>) {
   await answerRequest(request.id, decision, answers);
 }
+export const stopCollaboration = (id: string) => api<{ stopped: boolean }>("bots/collaborations/stop", { id });
 
+export interface RequestChoice { label: string; hint?: string; decision: CliAnswerDecision; answers?: Record<string, string>; primary?: boolean }
 /** The choices a request offers in place, or undefined when it needs its own session (free text, several questions, secrets). */
-export function requestChoices(request: CliRequestView): Array<{ label: string; decision: CliAnswerDecision; answers?: Record<string, string>; primary?: boolean }> | undefined {
+export function requestChoices(request: CliRequestView): RequestChoice[] | undefined {
   if (request.kind === "secret-fill" || request.kind === "secret-reveal") return;
   if (request.kind === "question") {
     const [question] = request.questions ?? [];
     if (request.questions?.length !== 1 || question.multiSelect || !question.options.length || question.options.length > 4) return;
-    return question.options.map((option, index) => ({ label: option.label, decision: "allow", answers: { [question.question]: option.label }, primary: index === 0 }));
+    return question.options.map((option, index) => ({ label: option.label, hint: option.description, decision: "allow", answers: { [question.question]: option.label }, primary: index === 0 }));
   }
   return [{ label: "允许", decision: "allow", primary: true }, { label: "拒绝", decision: "deny" }];
 }
 export const requestTitle = (request: CliRequestView) => request.questions?.[0]?.question || request.summary || request.tool;
 
-export function memberState(member: BotCollaborationMember, waiting: boolean): { label: string; tone: "run" | "wait" | "done" | "fail" | "idle" } {
+export type CollaborationTone = "run" | "wait" | "done" | "fail" | "idle";
+export interface CollaborationState { label: string; tone: CollaborationTone }
+
+export function memberState(member: BotCollaborationMember, waiting: boolean, alone = false): CollaborationState {
   if (waiting || member.status === "waiting") return { label: "等你决定", tone: "wait" };
   if (member.status === "starting") return { label: "准备中", tone: "idle" };
-  if (member.status === "running") return { label: member.round > 1 ? `第 ${member.round} 轮` : member.lead ? "带队中" : "进行中", tone: "run" };
+  if (member.status === "running") return { label: member.round > 1 ? `第 ${member.round} 轮` : member.lead && !alone ? "带队中" : "进行中", tone: "run" };
   if (member.status === "failed") return { label: "失败", tone: "fail" };
   if (member.status === "stopped") return { label: "已停止", tone: "idle" };
-  if (member.findings) return { label: `${member.findings} 个问题`, tone: "wait" };
+  // Amber means the user must act. A reviewer's findings go back to the worker by themselves.
+  if (member.findings) return { label: `${member.findings} 个问题`, tone: "run" };
   return { label: "已完成", tone: "done" };
 }
 
-export function collaborationState(item: BotCollaboration): { label: string; tone: "run" | "wait" | "done" | "idle" } {
+export function collaborationState(item: BotCollaboration): CollaborationState {
   if (item.requests.length || item.status === "needs_user") return { label: "等你决定", tone: "wait" };
   if (item.status === "accepted") return { label: "已完成", tone: "done" };
-  if (item.status === "cancelled") return { label: "已取消", tone: "idle" };
-  return { label: item.status === "reviewing" ? "验收中" : "协作中", tone: "run" };
+  if (item.status === "cancelled") return { label: "已停止", tone: "idle" };
+  if (item.status === "reviewing") return { label: "验收中", tone: "run" };
+  return { label: item.members.length > 1 ? "协作中" : "进行中", tone: "run" };
+}
+
+/** Who is moving the work right now, for one line outside the card: the last worker still running, else the lead. */
+export function currentStep(item: BotCollaboration): string {
+  const [request] = item.requests;
+  if (request) return requestTitle(request);
+  if (item.status === "needs_user" && item.question) return item.question;
+  const running = item.members.filter((member) => member.status === "running");
+  const member = running.filter((entry) => !entry.lead).at(-1) ?? running[0];
+  return member ? `${MEMBER_LABEL[member.engine]} ${member.activity}` : collaborationState(item).label;
+}
+
+/** Open ones, whoever waits for the user first, then the newest. */
+export function openCollaborations(list: readonly BotCollaboration[], botId?: string): BotCollaboration[] {
+  const waits = (item: BotCollaboration) => Number(collaborationState(item).tone === "wait");
+  return list.filter((item) => collaborationOpen(item) && (!botId || item.botId === botId))
+    .sort((a, b) => waits(b) - waits(a) || b.createdAt - a.createdAt);
 }
 
 export function elapsed(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000)), minutes = Math.floor(seconds / 60);
   if (minutes >= 60) return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
   return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+// ---------------------------------------------------------------------------
+// The side panel's reading of a session: what people said and what was done, without the text Core added.
+
+export type PanelEntry =
+  | { kind: "said"; id: string; text: string }
+  | { kind: "reply"; id: string; text: string }
+  | { kind: "event"; id: string; title: string; text: string }
+  | { kind: "steps"; id: string; steps: Array<{ id: string; name: string; input: string; failed: boolean; running: boolean }> };
+
+const BOT_HEADER = /^\s*\[来自 Bot「[^」\r\n]+」，不是用户本人\](?:\r?\n)*/;
+const TEAM_BRIEF = /\n+你负责带队和把关。[\s\S]*$/;
+const EVENT_LABEL: Record<string, string> = { task: "收到任务", report: "收到汇报", review: "收到审查", followup: "收到修改要求", question: "收到提问", answer: "收到答复", nudge: "提醒", escalation: "出现异常", done: "交付" };
+const line = (text: string, max = 160) => text.replace(/\s+/g, " ").trim().slice(0, max);
+
+export function panelEntries(items: readonly CliItem[]): PanelEntry[] {
+  const out: PanelEntry[] = [];
+  for (const item of items) {
+    if (item.kind === "tool") {
+      const step = { id: item.id, name: item.name, input: line(item.input), failed: item.status === "error", running: item.status === "running" };
+      const last = out.at(-1);
+      if (last?.kind === "steps") last.steps.push(step);
+      else out.push({ kind: "steps", id: item.id, steps: [step] });
+    } else if (item.kind === "user") {
+      const card = parseTeamCard(item.text);
+      if (card) { out.push({ kind: "event", id: item.id, title: [EVENT_LABEL[card.kind], card.workerName ?? card.assignee].filter(Boolean).join(" · "), text: line(card.brief ?? card.goal ?? card.body ?? card.subtitle ?? "", 400) }); continue; }
+      if (isTeamPromptText(item.text)) continue;
+      const text = stripLeadingMemoryContext(unwrapPastedContent(item.text)).replace(BOT_HEADER, "").replace(TEAM_BRIEF, "").trim();
+      if (text) out.push({ kind: "said", id: item.id, text });
+    } else if (item.kind === "assistant" && item.text.trim()) out.push({ kind: "reply", id: item.id, text: item.text });
+    else if (item.kind === "notice" && item.level !== "info") out.push({ kind: "event", id: item.id, title: line(item.text, 200), text: "" });
+  }
+  return out;
 }

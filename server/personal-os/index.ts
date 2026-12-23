@@ -2390,6 +2390,21 @@ export async function createPersonalApp(options: AppOptions) {
       }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
+      if (url.pathname === "/api/bots/collaborations/stop") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const dispatchId = text(data.id, 128);
+        const dispatch = store.get("SELECT session_key,team_runs_json FROM bot_cli_dispatches WHERE id=?", dispatchId);
+        // End the dispatch first, so the turns that stop now never come back to the Bot as a result to review.
+        const { cancelled } = botLinks.cancelDispatch({ id: dispatchId });
+        cliAttention.flush();
+        if (cancelled && dispatch) {
+          const actor = String(session.id), key = String(dispatch.session_key);
+          for (const run of JSON.parse(String(dispatch.team_runs_json ?? "[]")) as Array<{ id: string }>) await cliTeams.cancelRun(actor, run.id);
+          const lead = cliHub.session(key);
+          if (lead?.online && (lead.state === "running" || lead.state === "waiting")) await cliHub.interrupt(actor, key);
+        }
+        json(response, 200, { ok: true, stopped: cancelled }); return;
+      }
       if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
         const result = url.pathname.endsWith("/accept")
