@@ -23,10 +23,6 @@ function closeMenu(root: ParentNode): boolean {
   return true;
 }
 
-export function closePopoverOrMenu(root: ParentNode): boolean {
-  return closePopover(root) || closeMenu(root);
-}
-
 /** Previews and browser top-layer dialogs can cover the peek. Pane requests sit underneath it. */
 export function closeAbovePeek(): boolean {
   const modal = document.querySelector<HTMLDialogElement>("dialog[open]");
@@ -49,6 +45,18 @@ export function closeAbovePeek(): boolean {
   return false;
 }
 
+const steps = new Set<() => boolean>();
+
+/**
+ * Adds a step for something open inside a page (a panel, a sub-page) that closes before the page itself moves; true when it
+ * did. An own `nex-android-back` listener cannot do this: browsers run every listener on `window` in the order it was added,
+ * whatever its phase, so the page's handler answers as well and one gesture goes back twice.
+ */
+export function addBackStep(step: () => boolean): () => void {
+  steps.add(step);
+  return () => { steps.delete(step); };
+}
+
 /** Closes the top layer and says whether there was one. */
 export function closeTopLayer(): boolean {
   if (closeAbovePeek()) return true;
@@ -59,6 +67,7 @@ export function closeTopLayer(): boolean {
   if (closeMenu(document)) return true;
   const layer = document.querySelector<HTMLElement>(ESCAPE_CLOSES);
   if (layer) { escape(layer); return true; }
+  for (const step of [...steps].reverse()) if (step()) return true;
   return false;
 }
 

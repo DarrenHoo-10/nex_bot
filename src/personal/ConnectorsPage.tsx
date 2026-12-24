@@ -9,7 +9,8 @@ import { FeishuCard, FeishuLogo, feishuStatusText } from "./FeishuCard";
 import { FeishuAppDetail, type FeishuGroupCache } from "./FeishuAppDetail";
 import { GmailConnect } from "./GmailConnect";
 import { GithubConnect } from "./GithubConnect";
-import { closePopoverOrMenu } from "./android-back";
+import { addBackStep } from "./android-back";
+import { onScreen } from "./ui/overlay";
 import { useModalFocus } from "./ui/modal-layer";
 import { FormSegmented } from "./ui/motion";
 const DELIVERY_OPTIONS = [{ value: "notify", label: "通知", title: "通知（直达话题）" }, { value: "task", label: "任务", title: "任务（助手处理）" }] as const;
@@ -155,23 +156,19 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const page = useRef<HTMLDivElement>(null);
   const returnTo = useRef("gmail");
   const previousView = useRef(view);
-  useEffect(() => {
-    const back = (event: Event) => {
-      if (page.current && closePopoverOrMenu(page.current)) { event.stopImmediatePropagation(); return; }
-      if (!editing && !monitorEditor && !webhookNote && !confirmRemove && !managedAccount && view === "catalog") return;
-      event.stopImmediatePropagation();
-      if (busy) return;
-      if (editing) setEditing(null);
-      else if (monitorEditor) setMonitorEditor(null);
-      else if (webhookNote) setWebhookNote("");
-      else if (confirmRemove) setConfirmRemove("");
-      else if (managedAccount) setManagedAccount("");
-      else if (feishuAppId) setFeishuAppId("");
-      else { setView("catalog"); setError(""); setNotice(""); }
-    };
-    window.addEventListener("nex-android-back", back, true);
-    return () => window.removeEventListener("nex-android-back", back, true);
-  }, [editing, monitorEditor, webhookNote, confirmRemove, managedAccount, feishuAppId, view, busy]);
+  useEffect(() => addBackStep(() => {
+    if (!onScreen(page.current)) return false;
+    if (!editing && !monitorEditor && !webhookNote && !confirmRemove && !managedAccount && view === "catalog") return false;
+    if (busy) return true;
+    if (editing) setEditing(null);
+    else if (monitorEditor) setMonitorEditor(null);
+    else if (webhookNote) setWebhookNote("");
+    else if (confirmRemove) setConfirmRemove("");
+    else if (managedAccount) setManagedAccount("");
+    else if (feishuAppId) setFeishuAppId("");
+    else { setView("catalog"); setError(""); setNotice(""); }
+    return true;
+  }), [editing, monitorEditor, webhookNote, confirmRemove, managedAccount, feishuAppId, view, busy]);
   useEffect(() => {
     if (previousView.current === view) return;
     previousView.current = view;
