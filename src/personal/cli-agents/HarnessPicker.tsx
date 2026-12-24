@@ -7,7 +7,7 @@ import type { CliAccountView, CliEngine } from "../../../shared/cli-agents";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { AGENT_LABEL } from "./session-model";
-import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
+import { AccountUsage, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 /** The CLIs a new session can start in. */
 export const STARTABLE: readonly CliEngine[] = ["claude", "codex", "zcode", "agy"];
@@ -83,7 +83,7 @@ export function HarnessPicker({
           const installed = engines.includes(engine);
           const list = installed ? engineAccounts(accounts, engine) : [];
           const resolved = list.length ? resolveAccount(accounts, engine, preferredFor(engine)) : undefined;
-          const st = resolved ? accountStatusMeta(resolved.status) : null;
+          const st = resolved ? accountStatusMeta(resolved) : null;
           const unavailableReason = !installed
             ? (engine === "agy" && agyNeedsUpdate ? "需要更新" : missingPickable ? "未安装" : "不可用")
             : null;
@@ -121,7 +121,7 @@ export function HarnessPicker({
       {onManageAccounts ? (
         <button type="button" className="na-acc-manage-btn" onClick={() => { setOpen(false); onManageAccounts(); }}>
           <Settings2 size={13}/>
-          <span>管理账号…</span>
+          <span>管理账号与 API…</span>
         </button>
       ) : null}
     </div>}
@@ -149,7 +149,7 @@ export function AccountPicker({
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
   useAnchoredPopover(open, panel, () => trigger.current, () => [root.current], () => setOpen(false), 308, "start", false, "anchored");
 
-  const st = accountStatusMeta(activeAccount.status);
+  const st = accountStatusMeta(activeAccount);
   const tone = st ? (st.tone === "danger" ? "danger" : "warn") : undefined;
 
   return <div className="model-menu-root na-acc-slot" ref={root}>
@@ -187,7 +187,7 @@ export function AccountPicker({
         {accounts.map((acc) => {
           const selected = activeAccount.id === acc.id;
           const defaultTag = accountDefaultLabel(acc);
-          const accSt = accountStatusMeta(acc.status);
+          const accSt = accountStatusMeta(acc);
           return (
             <button
               key={acc.id}
@@ -207,7 +207,7 @@ export function AccountPicker({
                   {defaultTag ? <span className="na-acc-tag" data-tone="accent">{defaultTag}</span> : null}
                   {accSt ? <span className="na-acc-tag" data-tone={accSt.tone}>{accSt.label}</span> : null}
                 </span>
-                <AccountWeeklyQuota weekly={acc.weekly} compact/>
+                <AccountUsage account={acc} compact/>
               </span>
               {selected ? <Check size={15} className="model-menu-check"/> : null}
             </button>
@@ -217,7 +217,7 @@ export function AccountPicker({
       {onManageAccounts ? (
         <button type="button" className="na-acc-manage-btn" onClick={() => { setOpen(false); onManageAccounts(); }}>
           <Settings2 size={13}/>
-          <span>管理账号…</span>
+          <span>管理账号与 API…</span>
         </button>
       ) : null}
     </div>}

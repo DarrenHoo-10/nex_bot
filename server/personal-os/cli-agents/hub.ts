@@ -55,6 +55,7 @@ import {
   parseDeviceCliMessage,
   type CliAgentsCapability,
   type CliAnswerDecision,
+  type CliAccountApi,
   type CliAccountEngine,
   type CliAccountUpsertInput,
   type CliAccountView,
@@ -3060,6 +3061,8 @@ export class CliAgentHub {
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
           : op === "auth_submit"
             ? { flowId: (parsed as CliOpArgs["auth_submit"]).flowId, redacted: true }
+            : op === "account_upsert" && (parsed as CliOpArgs["account_upsert"]).api?.key
+              ? { ...(parsed as CliOpArgs["account_upsert"]), api: { ...(parsed as CliOpArgs["account_upsert"]).api, key: "redacted" } }
             : op === "start" && (parsed as CliOpArgs["start"]).handoffContext !== undefined
               ? { ...(parsed as CliOpArgs["start"]), handoffContext: `<${(parsed as CliOpArgs["start"]).handoffContext!.length} chars>` }
               : parsed;
@@ -3356,8 +3359,20 @@ export class CliAgentHub {
   }
 
   async upsertAccount(actor: string, deviceId: string, input: CliAccountUpsertInput): Promise<CliOpResult["account_upsert"]> {
-    this.requireFeature(deviceId, "accounts");
+    this.requireFeature(deviceId, input.api || input.team !== undefined ? "accountApi" : "accounts");
     return this.op(actor, deviceId, null, "account_upsert", input);
+  }
+
+  async scanShellAccounts(actor: string, deviceId: string): Promise<CliOpResult["account_shell_scan"]> {
+    this.requireFeature(deviceId, "accountShell");
+    return this.op(actor, deviceId, null, "account_shell_scan", {});
+  }
+
+  async importShellAccounts(actor: string, deviceId: string, ids: string[]): Promise<CliOpResult["account_shell_import"]> {
+    this.requireFeature(deviceId, "accountShell");
+    const result = await this.op(actor, deviceId, null, "account_shell_import", { ids });
+    this.onAccountsMessage(deviceId, result.accounts);
+    return result;
   }
 
   async removeAccount(actor: string, deviceId: string, accountId: string): Promise<CliOpResult["account_remove"]> {
@@ -3910,6 +3925,8 @@ export class CliAgentHub {
         status: row.status as CliAccountView["status"],
         ...(row.status_detail !== null && row.status_detail !== undefined ? { statusDetail: String(row.status_detail) } : {}),
         ...(weekly ? { weekly } : {}),
+        ...(typeof row.api_json === "string" ? { api: JSON.parse(row.api_json) as CliAccountApi } : {}),
+        ...(row.team === 1 ? { team: true } : {}),
       };
     });
   }
@@ -3933,6 +3950,8 @@ export class CliAgentHub {
           status: acc.status,
           status_detail: acc.statusDetail ?? null,
           quota_json: acc.weekly?.length ? JSON.stringify(acc.weekly) : null,
+          api_json: acc.api ? JSON.stringify(acc.api) : null,
+          team: acc.team ? 1 : 0,
           updated_at: ts,
         });
       }

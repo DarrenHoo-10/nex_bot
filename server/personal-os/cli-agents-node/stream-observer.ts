@@ -146,6 +146,16 @@ export interface StreamObserverOptions {
   log?: (level: "debug" | "warn", message: string) => void;
 }
 
+export interface ObserverLaunchContext {
+  claudeConfigDir?: string;
+  cwd?: string;
+  extraSettingsEnv?: Record<string, string>;
+  /** The endpoint of an API account, which wins over every settings file. */
+  anthropicBaseUrl?: string;
+  /** Where the `--settings` file goes. An API account keeps the ones holding its key in its own folder. */
+  settingsDir?: string;
+}
+
 export interface StreamObserverLaunch {
   env: Record<string, string>;
   argv: string[];
@@ -846,7 +856,7 @@ export class StreamObserver {
     engine: CliEngine,
     nativeId: string,
     childEnv: NodeJS.ProcessEnv,
-    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+    context?: ObserverLaunchContext,
   ): Promise<StreamObserverLaunch> {
     if (this.disabled || this.closed) return { env: {}, argv: [] };
     if (engine !== "claude" && engine !== "codex") return { env: {}, argv: [] };
@@ -879,7 +889,7 @@ export class StreamObserver {
         : {};
 
     const anthropicUpstream = sanitizeBaseUrl(
-      claudeSettings.anthropicBaseUrl || envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
+      context?.anthropicBaseUrl || claudeSettings.anthropicBaseUrl || envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
       DEFAULT_ANTHROPIC_UPSTREAM,
     );
     const openaiUpstream = sanitizeBaseUrl(
@@ -905,12 +915,15 @@ export class StreamObserver {
       const settingsEnv: Record<string, string> = { ...context?.extraSettingsEnv, ...env };
       const argv: string[] = [];
       try {
-        await mkdir(this.settingsDir, { recursive: true, mode: 0o700 });
-        const settingsFile = path.join(this.settingsDir, `claude-${token}.json`);
+        const settingsDir = context?.settingsDir ?? this.settingsDir;
+        await mkdir(settingsDir, { recursive: true, mode: 0o700 });
+        const settingsFile = path.join(settingsDir, `claude-${token}.json`);
         await writeFile(settingsFile, JSON.stringify({ env: settingsEnv }), { encoding: "utf8", mode: 0o600 });
         this.createdSettingsFiles.add(settingsFile);
         argv.push("--settings", settingsFile);
       } catch (err) {
+        // Without its settings file an API account would quietly run on the signed-in one.
+        if (context?.anthropicBaseUrl) throw err;
         this.log?.("debug", `stream observer claude settings write failed: ${String(err)}`);
       }
       return { env, argv, port };
@@ -931,7 +944,7 @@ export class StreamObserver {
     engine: CliEngine,
     nativeId: string,
     childEnv: NodeJS.ProcessEnv,
-    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+    context?: ObserverLaunchContext,
   ): Promise<Record<string, string>> {
     return (await this.sessionLaunchFor(engine, nativeId, childEnv, context)).env;
   }

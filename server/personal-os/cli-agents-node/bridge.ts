@@ -507,6 +507,9 @@ function plainCodexInput(text: string): boolean {
 
 const TEAM_TERMINAL_INBOX_LINE = "[NexAgent] You have a new team message. Run `nex inbox`.";
 
+const apiLaunchContext = (settings: { env: Record<string, string>; dir: string } | null) =>
+  settings ? { anthropicBaseUrl: settings.env.ANTHROPIC_BASE_URL, settingsDir: settings.dir } : {};
+
 const normalizeDir = (dir: string, platform: NodeJS.Platform): string => {
   const resolved = (platform === "win32" ? path.win32 : path.posix).resolve(dir).replace(/[\\/]+$/, "");
   return platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -1354,7 +1357,8 @@ export class CliAgentBridge {
       turnLedger: 1,
       engines: this.engines.map((entry) => entry.engine),
       forkEngines: this.engines.map((entry) => entry.engine).filter((engine) => harnessFor(engine)?.features.fork === true),
-      features: [...CLI_FEATURES],
+      // Windows has no login shell whose aliases could be read.
+      features: CLI_FEATURES.filter((feature) => feature !== "accountShell" || this.platform !== "win32"),
       ...(this.agyNeedsUpdate ? { agyNeedsUpdate: true } : {}),
       terminal: {
         name: "herdr-core",
@@ -4375,7 +4379,10 @@ export class CliAgentBridge {
         if (custom) return custom(query.accountId, deadlineAt);
         const resolved = query.accountId ? this.accounts.resolveById(query.accountId, engine) : this.accounts.resolveById(undefined, engine);
         const env = { ...(this.options.env ?? process.env), ...(resolved ? this.accounts.processEnv(resolved, this.options.env) : {}) };
-        return cliModels(engine, { platform: this.platform, env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
+        return cliModels(engine, {
+          platform: this.platform, env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}),
+          ...(resolved?.row.api ? { launchSettings: this.accountSettings(resolved)?.env, apiModels: this.accounts.apiModels(resolved), apiModel: resolved.row.api.model } : {}),
+        });
       }
       case "dirs":
         return listDirs((args as CliOpArgs["dirs"]).path, { platform: this.platform, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
@@ -4457,9 +4464,22 @@ export class CliAgentBridge {
         });
         return { accounts };
       }
+      case "account_shell_scan":
+      case "account_shell_import": {
+        try {
+          if (message.op === "account_shell_scan") return { imports: await this.accounts.scanShell() };
+          const accounts = await this.accounts.importShell((args as CliOpArgs["account_shell_import"]).ids);
+          this.syncAccountRoots();
+          return { accounts };
+        } catch (error) {
+          if (error instanceof AccountConfigError) throw new OpFailure(error.code, error.message);
+          throw error;
+        }
+      }
       case "auth_start": {
         try {
           const input = args as CliOpArgs["auth_start"];
+          if (this.accounts.usesApi(input.accountId)) throw new OpFailure("invalid", "API 配置不需要登录，请编辑地址或 Key");
           if (input.accountId && this.accounts.resolveById(input.accountId, "agy")) {
             this.assertAccountIdle(input.accountId, "该 Antigravity 账号仍有正在运行的会话，请先停止后再登录");
           }
@@ -5904,13 +5924,23 @@ export class CliAgentBridge {
     return proxy;
   }
 
-  private async writeClaudeLaunchSettings(engine: CliEngine, plan: { argv: string[] }, overrides: Record<string, string>): Promise<void> {
+  /** Claude Code settings of an API account; null for every other account. */
+  private accountSettings(resolved: ResolvedAccount | null): { env: Record<string, string>; dir: string } | null {
+    if (!resolved) return null;
+    try {
+      return this.accounts.claudeLaunchSettings(resolved);
+    } catch (error) {
+      throw new OpFailure("conflict", error instanceof Error ? error.message : "账号配置不可用");
+    }
+  }
+
+  private async writeClaudeLaunchSettings(engine: CliEngine, plan: { argv: string[] }, overrides: Record<string, string>, dir = this.options.dir): Promise<void> {
     const settings = engine === "claude" ? claudeNetworkSettings(overrides) : null;
     if (!settings) return;
     // Concurrent launches can have different overrides before either terminal has read its file.
     const key = createHash("sha256").update(settings).digest("hex").slice(0, 16);
-    const file = path.join(this.options.dir, `claude-launch-${key}.json`);
-    await mkdir(this.options.dir, { recursive: true });
+    const file = path.join(dir, `claude-launch-${key}.json`);
+    await mkdir(dir, { recursive: true });
     writeFileAtomicIfChanged(file, settings, { mode: 0o600, durable: false });
     plan.argv.push("--settings", file);
   }
@@ -6587,7 +6617,7 @@ export class CliAgentBridge {
       cwd = await validateCwd(cwd, launchContext);
       codexHome = resolvedAccount?.effectiveDir ?? this.launchEnvironment("codex", undefined).CODEX_HOME ?? path.join(this.options.homedir ?? os.homedir(), ".codex");
       [nativeId, noDaemon] = await Promise.all([
-        (this.options.prepareCodexThread ?? prepareCodexThread)({ executable, home: codexHome, cwd }, launchContext),
+        (this.options.prepareCodexThread ?? prepareCodexThread)({ executable, home: codexHome, cwd, ...(resolvedAccount?.row.api ? { modelProvider: "openai" } : {}) }, launchContext),
         (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext),
       ]);
     }
@@ -6644,7 +6674,8 @@ export class CliAgentBridge {
     if (resolvedAccount) {
       this.applyAccountEnv(plan, args.engine, resolvedAccount);
     }
-    const overrides = await this.applyLaunchOverrides(plan);
+    const accountSettings = this.accountSettings(resolvedAccount);
+    const overrides = { ...await this.applyLaunchOverrides(plan), ...accountSettings?.env };
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
       const isWorker = Boolean(args.team);
@@ -6688,7 +6719,10 @@ export class CliAgentBridge {
         args.engine,
         nativeId,
         { ...observerBase, ...plan.env },
-        { claudeConfigDir: (args.engine === "claude" ? resolvedAccount?.effectiveDir : undefined) ?? fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: overrides },
+        {
+          claudeConfigDir: (args.engine === "claude" ? resolvedAccount?.effectiveDir : undefined) ?? fork?.row.configDir,
+          cwd: plan.cwd, extraSettingsEnv: overrides, ...apiLaunchContext(accountSettings),
+        },
       );
       plan.env = { ...plan.env, ...observer.env };
       relayPort = observer.port;
@@ -6699,7 +6733,7 @@ export class CliAgentBridge {
     }
     plan.labels[RELAY_LABEL] = relayPort ? String(relayPort) : "off";
     if (!claudeSettingsWritten) {
-      await this.writeClaudeLaunchSettings(args.engine, plan, overrides);
+      await this.writeClaudeLaunchSettings(args.engine, plan, overrides, accountSettings?.dir);
     }
     const launchedAt = Date.now();
     const launchConfigDir = targetConfigDir ?? codexHome ?? "";
@@ -6910,8 +6944,14 @@ export class CliAgentBridge {
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, effectiveConfigDir), ...extraEnv, ...teamEnv };
     if (resolvedContinueAccount) {
       this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount);
+      // The shared background server would answer with its own endpoint instead of this account's.
+      if (parsed.engine === "codex" && resolvedContinueAccount.row.api &&
+          await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}) })) {
+        plan.argv.push("--no-daemon");
+      }
     }
-    const overrides = await this.applyLaunchOverrides(plan);
+    const accountSettings = this.accountSettings(resolvedContinueAccount);
+    const overrides = { ...await this.applyLaunchOverrides(plan), ...accountSettings?.env };
     const observerBase = resolvedContinueAccount
       ? this.accounts.buildIsolatedEnv(resolvedContinueAccount, this.options.env ?? process.env)
       : (this.options.env ?? process.env);
@@ -6919,14 +6959,14 @@ export class CliAgentBridge {
       parsed.engine,
       parsed.nativeId,
       { ...observerBase, ...plan.env },
-      { claudeConfigDir: effectiveConfigDir, cwd: plan.cwd, extraSettingsEnv: overrides },
+      { claudeConfigDir: effectiveConfigDir, cwd: plan.cwd, extraSettingsEnv: overrides, ...apiLaunchContext(accountSettings) },
     );
     plan.env = { ...plan.env, ...observer.env };
     plan.labels[RELAY_LABEL] = observer.port ? String(observer.port) : "off";
     if (observer.argv.length) {
       plan.argv.push(...observer.argv);
     } else {
-      await this.writeClaudeLaunchSettings(parsed.engine, plan, overrides);
+      await this.writeClaudeLaunchSettings(parsed.engine, plan, overrides, accountSettings?.dir);
     }
     if (parsed.engine === "claude") {
       await this.writeClaudeTeamArgs(plan, args.ref, teamEnv, isWorker);

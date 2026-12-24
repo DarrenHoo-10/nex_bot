@@ -420,6 +420,7 @@ public final class CliAgentsModel {
         let isDefault: Bool
         let status: CliAccountStatus
         let continuationKey: String
+        let api: CliAccountApi?
     }
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogs: [String: (at: Int, catalog: CliModelCatalog)] = [:]
@@ -2573,7 +2574,7 @@ public final class CliAgentsModel {
         guard let previous else { return accountCatalogEngines }
         func fingerprint(_ list: [CliAccountView], engine: CliEngine) -> [AccountCatalogFingerprint] {
             list.filter { $0.engine == engine }
-                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey) }
+                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey, api: $0.api) }
                 .sorted { $0.id < $1.id }
         }
         var changed: Set<CliEngine> = []

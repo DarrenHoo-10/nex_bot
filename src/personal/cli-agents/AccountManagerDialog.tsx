@@ -1,10 +1,12 @@
 import { userErrorText } from "../../lib/http-errors";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, Copy, ExternalLink, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { ArrowLeft, Check, Copy, ExternalLink, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, SquareTerminal, Trash2, X } from "lucide-react";
 import {
   CLI_ACCOUNT_ENGINES,
+  supportsCliApi,
   type CliAccountEngine,
   type CliAccountView,
+  type CliShellImport,
   type CliAuthFlowView,
   type CliAuthMethod,
 } from "../../../shared/cli-agents";
@@ -14,15 +16,21 @@ import {
   authSubmit,
   cliErrorText,
   fetchAccounts,
+  fetchAccountSupport,
+  importShellAccounts,
   probeAccounts,
   removeAccount,
+  scanShellAccounts,
   setDefaultAccount,
   upsertAccount,
 } from "./api";
 import { CliStream } from "./stream";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta } from "./AccountWeeklyQuota";
+import { AccountUsage, accountDefaultLabel, accountHost, accountStatusMeta } from "./AccountWeeklyQuota";
+import { saveNewSessionAccount } from "./composer-additions";
+import { providerProblem, tidyEndpoint } from "../credential-shapes";
+import { Switch } from "../ui/Switch";
 import "./cli-accounts.css";
 
 export interface AccountManagerDialogProps {
@@ -47,6 +55,7 @@ type View =
   | { kind: "list" }
   | { kind: "form"; engine: CliAccountEngine; editing?: CliAccountView }
   | { kind: "auth"; account: CliAccountView }
+  | { kind: "shell" }
   | { kind: "confirmRemove"; account: CliAccountView };
 
 export function AccountManagerDialog({
@@ -66,7 +75,7 @@ export function AccountManagerDialog({
   const [view, setView] = useState<View>(() => {
     if (initialAuthAccountId && initialAccounts) {
       const found = initialAccounts.find((a) => a.id === initialAuthAccountId);
-      if (found) return { kind: "auth", account: found };
+      if (found) return found.api ? { kind: "form", engine: found.engine, editing: found } : { kind: "auth", account: found };
     }
     return { kind: "list" };
   });
@@ -77,7 +86,15 @@ export function AccountManagerDialog({
   const [copied, setCopied] = useState(false);
 
   // Form state
-  const [name, setName] = useState("");
+  const startsWith = view.kind === "form" ? view.editing : undefined;
+  const [name, setName] = useState(startsWith?.name ?? "");
+  const [useApi, setUseApi] = useState(Boolean(startsWith?.api));
+  const [baseUrl, setBaseUrl] = useState(startsWith?.api?.baseUrl ?? "");
+  const [apiKey, setApiKey] = useState("");
+  const [model, setModel] = useState(startsWith?.api?.model ?? "");
+  const [team, setTeam] = useState(startsWith?.team === true);
+  const [support, setSupport] = useState({ api: false, shell: false });
+  const [shell, setShell] = useState<{ imports: CliShellImport[]; picked: ReadonlySet<string> } | null>(null);
   const [sharedHome, setSharedHome] = useState(true);
   const [configDir, setConfigDir] = useState("");
   const [mainDir, setMainDir] = useState("");
@@ -112,6 +129,12 @@ export function AccountManagerDialog({
   useEffect(() => {
     void refresh(true);
   }, [refresh]);
+
+  useEffect(() => {
+    let live = true;
+    fetchAccountSupport(deviceId).then((next) => { if (live) setSupport(next); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [deviceId]);
 
   const prevRefreshKeyRef = useRef(refreshKey ?? 0);
   useEffect(() => {
@@ -180,6 +203,11 @@ export function AccountManagerDialog({
   const openForm = (engine: CliAccountEngine, editing?: CliAccountView) => {
     setError("");
     setName(editing?.name ?? "");
+    setUseApi(Boolean(editing?.api));
+    setBaseUrl(editing?.api?.baseUrl ?? "");
+    setApiKey("");
+    setModel(editing?.api?.model ?? "");
+    setTeam(editing?.team === true);
     setSharedHome(editing ? editing.sharedHome : engine === "codex");
     setConfigDir("");
     setMainDir("");
@@ -204,6 +232,19 @@ export function AccountManagerDialog({
       setError("请输入账号名称");
       return;
     }
+    const isApi = useApi && supportsCliApi(view.engine);
+    let endpoint = baseUrl.trim();
+    if (isApi) {
+      endpoint = tidyEndpoint(endpoint, "").endpoint;
+      // Claude Code adds /v1/messages itself.
+      if (view.engine === "claude") endpoint = endpoint.replace(/\/v1\/?$/i, "");
+      setBaseUrl(endpoint);
+      const problem = providerProblem("endpoint", endpoint) ?? providerProblem("apiKey", apiKey, Boolean(view.editing?.api));
+      if (problem) {
+        setError(problem);
+        return;
+      }
+    }
     setBusy(true);
     setError("");
     try {
@@ -211,12 +252,15 @@ export function AccountManagerDialog({
         ...(view.editing ? { id: view.editing.id } : {}),
         engine: view.engine,
         name: trimmed,
-        ...(view.engine === "codex" ? { sharedHome } : {}),
+        ...(isApi ? { api: { baseUrl: endpoint, ...(apiKey.trim() ? { key: apiKey.trim() } : {}), model: model.trim() } } : {}),
+        ...(support.api ? { team } : {}),
+        ...(view.engine === "codex" && !isApi ? { sharedHome } : {}),
         ...(configDir.trim() ? { configDir: configDir.trim() } : {}),
         ...(view.engine === "codex" && mainDir.trim() ? { mainDir: mainDir.trim() } : {}),
       });
       await refresh(false);
-      if (!view.editing && saved.status !== "ok") {
+      setApiKey("");
+      if (!view.editing && !saved.api && saved.status !== "ok") {
         openAuth(saved);
       } else {
         setView({ kind: "list" });
@@ -233,6 +277,7 @@ export function AccountManagerDialog({
     setError("");
     try {
       await setDefaultAccount(deviceId, account.id);
+      saveNewSessionAccount(deviceId, account.engine);
       await refresh(false);
     } catch (err) {
       setError(cliErrorText(err, "设置默认失败"));
@@ -250,6 +295,33 @@ export function AccountManagerDialog({
       setView({ kind: "list" });
     } catch (err) {
       setError(cliErrorText(err, "移除账号失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openShell = async () => {
+    setError("");
+    setShell(null);
+    setView({ kind: "shell" });
+    try {
+      const imports = await scanShellAccounts(deviceId);
+      setShell({ imports, picked: new Set(imports.filter((entry) => !entry.added).map((entry) => entry.id)) });
+    } catch (err) {
+      setShell({ imports: [], picked: new Set() });
+      setError(cliErrorText(err, "读取终端配置失败"));
+    }
+  };
+
+  const importShell = async () => {
+    if (!shell?.picked.size || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      updateAccounts(await importShellAccounts(deviceId, [...shell.picked]));
+      setView({ kind: "list" });
+    } catch (err) {
+      setError(cliErrorText(err, "导入失败"));
     } finally {
       setBusy(false);
     }
@@ -328,6 +400,7 @@ export function AccountManagerDialog({
     ? `${deviceName} · 账号`
     : view.kind === "form"
       ? (view.editing ? `编辑 ${view.editing.name}` : `添加 ${AGENT_LABEL[view.engine]} 账号`)
+      : view.kind === "shell" ? "从终端 alias 导入"
       : view.kind === "auth"
         ? `登录 ${view.account.name}`
         : `移除 ${view.account.name}`;
@@ -351,6 +424,12 @@ export function AccountManagerDialog({
       )}
       {error && <div className="na-acc-error" role="alert">{error}</div>}
 
+          {view.kind === "list" && support.shell && (
+            <button type="button" className="na-acc-shell-btn" onClick={() => void openShell()}>
+              <SquareTerminal size={15} />从终端 alias 导入
+            </button>
+          )}
+
           {view.kind === "list" && grouped.map(({ engine, label, items }) => (
             <section key={engine} className="na-acc-group">
               <div className="na-acc-group-head">
@@ -366,22 +445,24 @@ export function AccountManagerDialog({
                 <div className="na-acc-card-sub">{probing ? "检测中…" : "暂无账号"}</div>
               ) : items.map((acc) => {
                 const defaultTag = accountDefaultLabel(acc);
-                const st = accountStatusMeta(acc.status);
+                const st = accountStatusMeta(acc);
                 return (
                   <div key={acc.id} className="na-acc-card">
                     <div className="na-acc-card-main">
                       <div className="na-acc-row-head">
                         <span className="na-acc-row-name">{acc.name}</span>
                         {defaultTag && <span className="na-acc-tag" data-tone="accent">{defaultTag}</span>}
-                        {engine === "codex" && acc.sharedHome && !acc.builtIn && <span className="na-acc-tag">共享会话</span>}
+                        {acc.api && <span className="na-acc-tag">API</span>}
+                        {acc.team && !acc.isDefault && <span className="na-acc-tag">协作可用</span>}
+                        {engine === "codex" && acc.sharedHome && !acc.builtIn && !acc.api && <span className="na-acc-tag">共享会话</span>}
                         {st && <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span>}
                       </div>
-                      {(acc.dirLabel || acc.statusDetail) && (
+                      {!acc.api && (acc.dirLabel || acc.statusDetail) && (
                         <div className="na-acc-card-sub" title={acc.statusDetail || acc.dirLabel}>
                           {acc.statusDetail || acc.dirLabel}
                         </div>
                       )}
-                      <AccountWeeklyQuota weekly={acc.weekly} />
+                      <AccountUsage account={acc} />
                     </div>
                     <div className="na-acc-card-actions">
                       {!acc.isDefault && (
@@ -389,7 +470,7 @@ export function AccountManagerDialog({
                           设为默认
                         </button>
                       )}
-                      <button
+                      {!acc.api && <button
                         type="button"
                         className={`na-acc-btn${acc.status !== "ok" ? " is-primary" : ""}`}
                         disabled={busy}
@@ -398,7 +479,7 @@ export function AccountManagerDialog({
                       >
                         <KeyRound size={13} />
                         {acc.status === "ok" ? "重登" : "登录"}
-                      </button>
+                      </button>}
                       <button type="button" className="na-acc-btn is-icon" aria-label="编辑" disabled={busy} onClick={() => openForm(engine, acc)}>
                         <Pencil size={13} />
                       </button>
@@ -416,17 +497,46 @@ export function AccountManagerDialog({
 
           {view.kind === "form" && (
             <form className="na-acc-form" onSubmit={(e) => void submitForm(e)}>
+              {!view.editing && support.api && supportsCliApi(view.engine) && (
+                <div className="na-dm-tabs na-acc-kind" role="radiogroup" aria-label="账号类型">
+                  {([[false, "原生登录"], [true, "API 配置"]] as const).map(([value, label]) => (
+                    <button key={label} type="button" role="radio" aria-checked={useApi === value} className={`na-dm-tab${useApi === value ? " is-active" : ""}`} onClick={() => { setError(""); setUseApi(value); }}>{label}</button>
+                  ))}
+                </div>
+              )}
               <label className="na-acc-field">
                 <span>名称</span>
-                <input autoFocus maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="如：工作、个人" />
+                <input autoFocus maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder={useApi ? "如：GLM、公司中转" : "如：工作、个人"} />
               </label>
-              {view.engine === "codex" && !view.editing?.builtIn && (
+              {useApi && (
+                <>
+                  <label className="na-acc-field">
+                    <span>接口地址</span>
+                    <input inputMode="url" autoComplete="off" spellCheck={false} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={view.engine === "codex" ? "https://api.example.com/v1" : "https://api.example.com"} />
+                  </label>
+                  <label className="na-acc-field">
+                    <span>API Key</span>
+                    <input type="password" autoComplete="off" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={view.editing?.api ? `已保存${view.editing.api.keyHint ? ` …${view.editing.api.keyHint}` : ""}，留空不改` : "sk-..."} />
+                  </label>
+                  <label className="na-acc-field">
+                    <span>默认模型</span>
+                    <input autoComplete="off" spellCheck={false} value={model} onChange={(e) => setModel(e.target.value)} placeholder="选填" />
+                  </label>
+                </>
+              )}
+              {support.api && (
+                <div className="na-acc-toggle">
+                  <span id="na-acc-team">允许协作使用</span>
+                  <Switch size="sm" aria-labelledby="na-acc-team" checked={team} onChange={(e) => setTeam(e.target.checked)} />
+                </div>
+              )}
+              {view.engine === "codex" && !useApi && !view.editing?.builtIn && (
                 <label className="na-acc-toggle">
                   <span>共享会话历史</span>
                   <input type="checkbox" checked={sharedHome} onChange={(e) => setSharedHome(e.target.checked)} />
                 </label>
               )}
-              {!view.editing?.builtIn && (
+              {!useApi && !view.editing?.builtIn && (
                 <details className="na-acc-advanced">
                   <summary>高级选项</summary>
                   <div className="na-acc-advanced-body">
@@ -448,6 +558,42 @@ export function AccountManagerDialog({
                 <button type="submit" className="na-acc-btn is-primary" disabled={busy}>{busy ? "保存中…" : "保存"}</button>
               </div>
             </form>
+          )}
+
+          {view.kind === "shell" && (
+            <div className="na-acc-form">
+              {!shell ? <div className="na-acc-card-sub"><LoaderCircle size={14} className="na-busy-icon" /> 正在读取终端配置…</div>
+                : !shell.imports.length ? <div className="na-acc-card-sub">没有找到带接口地址和 Key 的 alias</div>
+                : shell.imports.map((entry) => (
+                  <label key={entry.id} className="na-acc-card na-acc-shell-row" data-added={entry.added || undefined}>
+                    <input
+                      type="checkbox"
+                      checked={entry.added || shell.picked.has(entry.id)}
+                      disabled={entry.added || busy}
+                      onChange={(e) => {
+                        const picked = new Set(shell.picked);
+                        if (e.target.checked) picked.add(entry.id);
+                        else picked.delete(entry.id);
+                        setShell({ ...shell, picked });
+                      }}
+                    />
+                    <HarnessMark agentId={entry.engine} size="sm" />
+                    <span className="na-acc-card-main">
+                      <span className="na-acc-row-head">
+                        <span className="na-acc-row-name">{entry.name}</span>
+                        {entry.added && <span className="na-acc-tag">已添加</span>}
+                      </span>
+                      <span className="na-acc-card-sub">{[accountHost(entry.baseUrl), entry.model, entry.keyHint && `Key …${entry.keyHint}`].filter(Boolean).join(" · ")}</span>
+                    </span>
+                  </label>
+                ))}
+              <div className="na-acc-foot">
+                <button type="button" className="na-acc-btn" disabled={busy} onClick={() => setView({ kind: "list" })}>取消</button>
+                <button type="button" className="na-acc-btn is-primary" disabled={busy || !shell?.picked.size} onClick={() => void importShell()}>
+                  {busy ? "导入中…" : shell?.picked.size ? `导入 ${shell.picked.size} 个` : "导入"}
+                </button>
+              </div>
+            </div>
           )}
 
           {view.kind === "auth" && (
@@ -555,7 +701,7 @@ export function AccountManagerDialog({
 
           {view.kind === "confirmRemove" && (
             <div className="na-acc-form">
-              <div className="na-acc-card-sub">仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。</div>
+              <div className="na-acc-card-sub">{view.account.api ? "同时删除这台电脑上保存的 API Key，会话历史保留。" : "仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。"}</div>
               <div className="na-acc-foot">
                 <button type="button" className="na-acc-btn" disabled={busy} onClick={() => setView({ kind: "list" })}>取消</button>
                 <button type="button" className="na-acc-btn is-danger" disabled={busy} onClick={() => void handleRemove(view.account)}>

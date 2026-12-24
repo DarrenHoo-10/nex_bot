@@ -32,11 +32,14 @@ import {
   parseCliAuthFlowView,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
+  parseCliShellImportIds,
+  parseCliShellImports,
   type CliAccountUpsertInput,
   type CliAccountView,
   type CliAuthFlowView,
   type CliAuthStartInput,
   type CliAuthSubmitInput,
+  type CliShellImport,
 } from "./cli-accounts.ts";
 
 export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamWorkerView, CliTeamStartMeta, CliDispatchLink, SecretCardView };
@@ -876,11 +879,13 @@ export interface CliError {
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
- * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall";
+ * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up.
+ * `accountApi`: an account can be a custom endpoint and key, kept on that computer (`account_upsert.api`).
+ * `accountShell`: the executor reads such configurations from the user's shell aliases (`account_shell_scan`). */
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1208,6 +1213,8 @@ export const CLI_OPS = [
   "account_remove",
   "account_set_default",
   "account_probe",
+  "account_shell_scan",
+  "account_shell_import",
   "auth_start",
   "auth_submit",
   "auth_cancel",
@@ -1325,6 +1332,8 @@ export interface CliOpArgs {
   account_remove: { id: string };
   account_set_default: { id: string };
   account_probe: { id?: string; includeQuota?: boolean };
+  account_shell_scan: Record<string, never>;
+  account_shell_import: { ids: string[] };
   auth_start: CliAuthStartInput;
   auth_submit: CliAuthSubmitInput;
   auth_cancel: { flowId: string };
@@ -1522,6 +1531,8 @@ export interface CliOpResult {
   account_remove: { ok: true };
   account_set_default: { ok: true };
   account_probe: { accounts: CliAccountView[] };
+  account_shell_scan: { imports: CliShellImport[] };
+  account_shell_import: { accounts: CliAccountView[] };
   auth_start: { flow: CliAuthFlowView };
   auth_submit: { flow: CliAuthFlowView };
   auth_cancel: { ok: true };
@@ -1572,6 +1583,8 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   account_remove: 10_000,
   account_set_default: 10_000,
   account_probe: 30_000,
+  account_shell_scan: 20_000,
+  account_shell_import: 30_000,
   auth_start: 20_000,
   auth_submit: 20_000,
   auth_cancel: 10_000,
@@ -1598,6 +1611,7 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "account_upsert",
   "account_remove",
   "account_set_default",
+  "account_shell_import",
   "auth_start",
   "auth_submit",
   "auth_cancel",
@@ -2571,6 +2585,8 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   }),
   auth_start: (o) => parseCliAuthStartInput(o) ?? fail(),
   auth_submit: (o) => parseCliAuthSubmitInput(o) ?? fail(),
+  account_shell_scan: () => ({}),
+  account_shell_import: (o) => ({ ids: parseCliShellImportIds(o.ids) ?? fail() }),
   auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
   stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
   harness_status: (o) => pick({ refresh: optBool(o, "refresh") }),
@@ -2751,6 +2767,8 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   account_remove: () => ({ ok: true as const }),
   account_set_default: () => ({ ok: true as const }),
   account_probe: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
+  account_shell_scan: (o) => ({ imports: parseCliShellImports(o.imports) ?? fail() }),
+  account_shell_import: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
   auth_start: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_cancel: () => ({ ok: true as const }),

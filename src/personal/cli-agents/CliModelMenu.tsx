@@ -18,7 +18,7 @@ import { EffortChoices } from "../components/EffortChoices";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchModels } from "./api";
-import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
+import { AccountUsage, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 /** The model and reasoning effort a session runs with; empty strings leave the CLI's own default. */
 export interface LaunchChoice { model: string; effort: string }
@@ -269,7 +269,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
             {list.map((acc) => {
               const selected = activeAcc?.id === acc.id;
               const defaultTag = accountDefaultLabel(acc);
-              const st = accountStatusMeta(acc.status);
+              const st = accountStatusMeta(acc);
               return (
                 <button
                   key={acc.id}
@@ -289,7 +289,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
                       {defaultTag ? <span className="na-acc-tag" data-tone="accent">{defaultTag}</span> : null}
                       {st ? <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span> : null}
                     </span>
-                    <AccountWeeklyQuota weekly={acc.weekly} compact/>
+                    <AccountUsage account={acc} compact/>
                   </span>
                   {selected ? <Check size={15} className="model-menu-check"/> : null}
                 </button>
@@ -299,7 +299,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
           {onManageAccounts ? (
             <button type="button" className="na-acc-manage-btn" onClick={() => { setOpen(false); onManageAccounts(); }}>
               <Settings2 size={13}/>
-              <span>管理账号…</span>
+              <span>管理账号与 API…</span>
             </button>
           ) : null}
         </>

@@ -355,6 +355,8 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(isPureNexCommand("nex start agy --review codex --review-rounds 6")).toBe(false);
     expect(isPureNexCommand("nex report --verdict unknown")).toBe(false);
     expect(isPureNexCommand("nex start agy --role 实现 --title \"登录限流\" --file C:\\tmp\\plan.md")).toBe(true);
+    expect(isPureNexCommand("nex start claude --account GLM --title \"实现\" --file .nex-team/plan.md")).toBe(true);
+    expect(isPureNexCommand("nex send claude-1 --account GLM")).toBe(false);
     expect(isPureNexCommand("nex start agy --cwd D:\\work\\other --title \"跨仓评审\" --file .nex-team\\review.md")).toBe(true);
     expect(isPureNexCommand("nex.cmd report --outcome=succeeded --file report.md")).toBe(true);
     expect(isPureNexCommand("nex --help")).toBe(true);
@@ -865,6 +867,31 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   const gated = { agent: "agy", title: "实现", body: "原任务要求", review: "codex", reviewModel: "gpt-5.4", reviewEffort: "high" };
   const issues = Array.from({ length: 6 }, (_, i) => ({ severity: "P1", issue: `**异常**\n/repo/src/a.ts 问题${i}`, file: "src/a.ts", line: i + 1 }));
   const completed = { outcome: "succeeded", brief: "已核对" };
+
+  it("starts workers only with the default account or one the user allowed", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const account = (id: string, name: string, more = {}) => ({
+      id, engine: "claude", name, builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "", status: "ok", ...more,
+    });
+    dev.send({ type: "cli.accounts", accounts: [
+      account("default:claude", "默认", { builtIn: true, isDefault: true }),
+      account("acc_glm", "GLM", { team: true, api: { baseUrl: "https://glm.example.com", keyHint: "abcd", model: "glm-5" } }),
+      account("acc_cc", "cc", { api: { baseUrl: "https://cc.example.com", keyHint: "wxyz" } }),
+    ] });
+    await until(() => f.app.cliHub.accounts(dev.id).length === 3, "accounts");
+
+    const listed = await dev.teamCall(leadRef, "agents");
+    expect(listed.text).toContain("GLM [API glm.example.com · glm-5]");
+    expect(listed.text).not.toContain("cc.example.com");
+
+    const refused = await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "做", account: "cc" });
+    expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("允许协作使用") });
+    expect(dev.started).toHaveLength(0);
+
+    expect(await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "做", account: "glm" })).toMatchObject({ ok: true });
+    expect(await dev.teamCall(leadRef, "start", { agent: "claude", title: "对照", body: "做" })).toMatchObject({ ok: true });
+    expect(dev.msgs.filter((message) => message.type === "cli.op" && message.op === "start").map((message) => message.args.accountId)).toEqual(["acc_glm", undefined]);
+  });
 
   it("fails a worker on an API error without nudging or releasing dependencies", async () => {
     const { f, dev, leadRef } = await launchFixture();
