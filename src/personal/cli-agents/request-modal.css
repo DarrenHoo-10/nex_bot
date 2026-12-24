@@ -59,6 +59,18 @@
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.22);
 }
 
+.na-stage .cli-app .cli-request.na-island.is-modal:focus {
+  outline: none;
+}
+
+.na-stage .cli-app .na-request-modal-message {
+  margin: 0;
+  padding: 6px 4px 2px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--na-ink);
+}
+
 .na-stage .cli-app .na-request-grabber {
   display: none;
 }

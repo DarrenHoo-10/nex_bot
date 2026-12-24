@@ -88,6 +88,9 @@
 
 .na-perm-body .na-sheet-cwd-btn {
   align-self: flex-start;
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 3px;
   padding: 2px 0;
   border: 0;
   background: transparent;
@@ -98,6 +101,20 @@
   overflow-wrap: anywhere;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+}
+
+.na-perm-body .na-sheet-disclosure-chevron {
+  flex: none;
+  color: currentColor;
+}
+
+.na-perm-body .na-sheet-cwd-btn .na-sheet-disclosure-chevron {
+  margin-top: 2px;
+}
+
+.na-perm-body .na-sheet-cwd-btn:hover,
+.na-perm-body .na-sheet-other-params-btn:hover {
+  color: var(--na-ink, var(--foreground));
 }
 
 .na-perm-body .na-sheet-cwd-btn:active {
@@ -174,6 +191,9 @@
 }
 
 .na-perm-body .na-sheet-other-params-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: 28px;
   padding: 0 4px;
   margin-left: -4px;

@@ -6,6 +6,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
+import { useModalFocus } from "../ui/modal-layer";
 import { TerminalView } from "./TerminalView";
 import { terminalLabels } from "./terminal-i18n";
 import { useSessionView, type SessionView } from "./session-view";
@@ -344,17 +345,31 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     requests.filter(record => record.closed).map(record => record.view.id), true);
   const { state: sheet, send: sendSheet } = modal;
   const sheetStatus = sheet.open ? sheet.status : null;
-  const activeModalCard = modal.item?.record;
+  const liveModalCard = modal.item
+    ? pendingCards.find((record) => record.view.id === modal.item!.id && record.view.createdAt === modal.item!.createdAt)
+    : undefined;
+  const activeModalCard = sheetStatus === "submitting"
+    ? modal.item?.record
+    : sheetStatus === "ready"
+      ? liveModalCard
+      : undefined;
   const inlineCards = visibleCards.filter(record => !isModalRequest(record));
   const modalKey = String(sheet.token);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
   const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === modalKey));
   const locked = useSheetLock(sheet, paneVisible && !modalMinimized);
-  const uncertain = sheetStatus === "uncertain";
+  // A hidden pane or the terminal view must not take the focus, Esc or the Android back press.
+  const uncertainVisible = sheetStatus === "uncertain" && paneVisible && !inTerminal;
+  const dismissUncertain = useCallback(() => {
+    sendSheet({ type: "dismiss" });
+    window.requestAnimationFrame(() => {
+      composerInput.current?.focus({ preventScroll: true });
+    });
+  }, [sendSheet]);
   useEffect(() => {
-    if (!uncertain || !paneVisible || inTerminal) return;
-    return addBackStep(() => { sendSheet({ type: "dismiss" }); return true; });
-  }, [uncertain, paneVisible, inTerminal, sendSheet]);
+    if (!uncertainVisible) return;
+    return addBackStep(() => { dismissUncertain(); return true; });
+  }, [uncertainVisible, dismissUncertain]);
   const [scrollPillVisible, setScrollPillVisible] = useState(false);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
@@ -1035,19 +1050,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
             ))}
           </div>
         ) : null}
-        {uncertain || sheetStatus === "elsewhere" ? (
-          <div className="na-request-modal-overlay">
-            <article className="cli-request na-island is-modal na-ask is-mobile-sheet" role="dialog" aria-modal="true" aria-label="等你处理">
-              <div className="na-sheet-body">
-                {uncertain
-                  ? <div className="na-sheet-status-box is-error" role="alert">{uncertainText(sheet)}</div>
-                  : <div className="na-sheet-status-box is-resolved" role="status">已在其他设备处理</div>}
-              </div>
-              {uncertain && <div className="na-sheet-single">
-                <button type="button" className="na-sheet-act is-yes" onClick={() => sendSheet({ type: "dismiss" })}>知道了</button>
-              </div>}
-            </article>
-          </div>
+        {uncertainVisible ? (
+          <SessionUncertainDialog message={uncertainText(sheet)} phone={phone} onDismiss={dismissUncertain} />
         ) : activeModalCard && onAnswer ? (
           <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
             <RequestCard
@@ -1254,6 +1258,77 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         </div>
       </div>}
     </section>
+  );
+}
+
+function SessionUncertainDialog({
+  message,
+  phone,
+  onDismiss,
+}: {
+  message: string;
+  phone: boolean;
+  onDismiss(): void;
+}) {
+  const cardRef = useRef<HTMLElement>(null);
+  useModalFocus(true, cardRef);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      onDismiss();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onDismiss]);
+
+  return (
+    <div
+      className="na-request-modal-overlay"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onDismiss();
+      }}
+    >
+      {phone ? (
+        <article
+          ref={cardRef}
+          tabIndex={-1}
+          className="cli-request na-island is-modal na-ask is-mobile-sheet"
+          data-state="pending"
+          role="dialog"
+          aria-modal="true"
+          aria-label="等你处理"
+        >
+          <div className="na-sheet-body">
+            <div className="na-sheet-status-box is-error" role="alert">{message}</div>
+          </div>
+          <div className="na-sheet-single">
+            <button type="button" className="na-sheet-act is-yes" onClick={onDismiss}>知道了</button>
+          </div>
+        </article>
+      ) : (
+        <article
+          ref={cardRef}
+          tabIndex={-1}
+          className="cli-request na-island is-modal na-ask"
+          data-state="pending"
+          role="dialog"
+          aria-modal="true"
+          aria-label="等你处理"
+        >
+          <div className="na-request-modal-body">
+            <p className="na-request-modal-message" role="alert">{message}</p>
+          </div>
+          <div className="na-request-modal-foot">
+            <span />
+            <div className="cli-request-actions na-island-pill">
+              <ConversationActionButton onClick={onDismiss}>知道了</ConversationActionButton>
+            </div>
+          </div>
+        </article>
+      )}
+    </div>
   );
 }
 
