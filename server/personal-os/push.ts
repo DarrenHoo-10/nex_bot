@@ -1,4 +1,5 @@
 import { parseCliKey, type CliAttentionView, type CliRequestView } from "../../shared/cli-agents.ts";
+import { defaultAppearance, parseAppearance } from "../../shared/personal-appearance.ts";
 import { looksSecret } from "../../shared/secrets.ts";
 import type { ApnsProvider } from "./apns.ts";
 import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
@@ -285,6 +286,16 @@ export class WorkspacePush {
     }));
   }
 
+  /** The companion shown beside the alert. An uploaded picture never leaves Core, so it has no look. */
+  private botLook(botID: string): string | undefined {
+    const row = this.store.get("SELECT appearance_json FROM bot_appearance WHERE bot_id=?", botID);
+    try {
+      const look = row?.appearance_json ? parseAppearance(JSON.parse(String(row.appearance_json)))
+        : defaultAppearance(botID, String(this.store.get("SELECT id FROM bots ORDER BY created_at,id LIMIT 1")?.id ?? ""));
+      return look.kind === "plush" ? look.id : look.kind === "external" ? "external-" + look.id : undefined;
+    } catch { return undefined; }
+  }
+
   private async send(original: Row, alert: Alert, thread: string, retryPreflight = true): Promise<boolean> {
     if (this.closed) return false;
     let authorized = false;
@@ -328,10 +339,11 @@ export class WorkspacePush {
     const aps = { alert: { title: pushLine(notificationText(this.vault, alert.title), "NexBot"),
       ...(subtitle ? { subtitle } : {}),
       body: pushLine(notificationText(this.vault, alert.body), "有新消息") },
-      "thread-id": thread, ...delivery };
+      "thread-id": thread, "mutable-content": 1, category: "nexbot.message", ...delivery };
+    const look = "cliSessionKey" in alert ? "green" : this.botLook(alert.botID);
     const link = "cliSessionKey" in alert ? { cliSessionKey: alert.cliSessionKey } : { botID: alert.botID, kind: alert.kind };
     const collapseId = "cliSessionKey" in alert || (alert.kind === "reply" && !alert.report) ? thread : hash(alert.event);
-    const payload = JSON.stringify({ aps, ...link, pushSession: device.session_id });
+    const payload = JSON.stringify({ aps, ...link, ...(look ? { look } : {}), pushSession: device.session_id });
     let status = 0, reason: string | undefined;
     try {
       ({ status, reason } = await this.provider.send({

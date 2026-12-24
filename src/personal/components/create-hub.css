@@ -397,6 +397,8 @@
   aspect-ratio: 1;
   border-radius: 11px;
   display: grid;
+  /* The avatar layers are absolute, so an auto track would collapse to zero. */
+  grid-template-columns: 100%;
   place-items: center;
   cursor: pointer;
   padding: 3px;

@@ -44,6 +44,10 @@
 	<string>保存对话中的图片和视频到相册</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>INSendMessageIntent</string>
+	</array>
 	<key>NexBotAPNsEnvironment</key>
 	<string>$(NEXBOT_APNS_ENVIRONMENT)</string>
 	<key>NexBotAppStoreURL</key>

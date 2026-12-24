@@ -61,11 +61,13 @@
 .rk-workspace .icon-button:hover:not(:disabled) { background: var(--wash); }
 
 /* ---------- Focus: double ring in the accent ---------- */
-.rk-workspace :is(button, summary, [tabindex]):focus-visible {
+/* tabindex="-1" marks containers focused by script, not controls. A ring there frames a whole page or menu. */
+.rk-workspace :is(button, summary, [tabindex]:not([tabindex="-1"])):focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--brand), 0 0 0 6px color-mix(in srgb, var(--brand) 18%, transparent);
 }
 .rk-workspace :is(input, textarea, select):focus-visible { outline: none; box-shadow: none; }
+.rk-workspace [tabindex="-1"]:not(button, a, input, textarea, select):focus-visible { outline: none; }
 
 /* ---------- Sidebar: opaque sand, recessed search, raised selection ---------- */
 .rk-workspace .contact-sidebar {

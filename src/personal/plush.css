@@ -542,7 +542,6 @@
   font-weight: 600;
   letter-spacing: 0.015em;
   color: var(--na-muted);
-  opacity: 0.8;
 }
 .na-stage .cli-app .cli-list .na-section-label:first-child { padding-top: 2px; }
 .na-stage .cli-app .cli-list :is(.na-branch, .na-project) { margin-inline-start: 0; padding-inline-start: 0; border: 0; }

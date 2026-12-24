@@ -221,7 +221,8 @@ describe("APNs", () => {
     app.push!.published(id);
     await Promise.resolve();
     expect(sent).toHaveLength(2);
-    expect(JSON.parse(sent[1].payload)).toMatchObject({ botID, pushSession: client.sessionId, aps: { alert: { body: "结果 完成" } } });
+    expect(JSON.parse(sent[1].payload)).toMatchObject({ botID, look: expect.any(String), pushSession: client.sessionId,
+      aps: { alert: { body: "结果 完成" }, "mutable-content": 1, category: "nexbot.message" } });
     expect(Array.from(pushLine("😀".repeat(200), ""))).toHaveLength(140);
   });
 

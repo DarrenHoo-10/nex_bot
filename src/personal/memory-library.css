@@ -131,8 +131,6 @@
   font: 14px/1.55 var(--font-sans);
 }
 .lib-shelf[hidden], .lib-viewport[hidden], .lib-shelf .lib-mobile, .lib-tabs { display: none; }
-/* Focused by script when the section changes; it is not a control. */
-.rk-workspace .memory-library .lib-viewport:focus-visible { outline: none; box-shadow: none !important; }
 .lib-rail {
   display: flex;
   flex-direction: column;

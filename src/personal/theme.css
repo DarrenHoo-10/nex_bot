@@ -1918,6 +1918,8 @@
     .rk-workspace .preferences-page .method-dialog .field input { height: 46px; font-size: 16px; }
   }
   /* Account deletion confirms in the shared account dialog with a destructive action. */
+  /* The global margin reset would leave this dialog in the top-left corner. */
+  .account-logout-modal { margin: auto; }
   .account-logout-modal .logout-symbol.is-danger {
     background: color-mix(in srgb, var(--destructive) 12%, transparent);
     color: var(--destructive);
