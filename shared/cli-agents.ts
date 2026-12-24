@@ -3965,6 +3965,8 @@ export function modelFailureReason(text: string): string | null {
   const status = Number(/\((\d{3})\)|HTTP (\d{3})|\b(\d{3})\b/.exec(raw)?.slice(1).find(Boolean) ?? 0);
   if (/credit|quota|usage limit|billing|balance|insufficient|余额|额度/i.test(raw)) return "模型服务的额度已用完";
   if (status === 429 || /rate.?limit|too many requests/i.test(raw)) return "模型服务请求太频繁，被限流了";
+  // Anthropic's answer to an address it does not serve, before it looks at any key.
+  if (status === 403 && /request not allowed/i.test(raw)) return "模型服务拒绝了当前网络，请检查代理";
   if (status === 401 || status === 403 || /authentication|api key|unauthori[sz]ed|forbidden|permission/i.test(raw)) return "模型服务的密钥无效或没有权限";
   if (/context|too long|maximum.*tokens|prompt is too long/i.test(raw)) return "对话内容超出了模型的上下文长度";
   if (status === 404 || /model.*not.*(found|exist|available)/i.test(raw)) return "找不到这个模型，请换一个模型";

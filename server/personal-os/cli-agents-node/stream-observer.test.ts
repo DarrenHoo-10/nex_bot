@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliRef, type CliSessionTelemetry } from "../../../shared/cli-agents.ts";
-import { StreamObserver, readClaudeSettingsEnv, rotateMetricsFile } from "./stream-observer.ts";
+import { StreamObserver, bypassesProxy, readClaudeSettingsEnv, rotateMetricsFile } from "./stream-observer.ts";
 import type { SystemPortRanges } from "./quiet-port.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -457,6 +457,68 @@ describe("StreamObserver across a client restart", () => {
     } finally {
       slowHolder.release?.();
     }
+  });
+});
+
+describe("upstream proxy", () => {
+  /** A proxy that records what it is asked for and answers plain requests; a CONNECT tunnel closes at its first bytes. */
+  async function startProxy(): Promise<{ url: string; hits: string[] }> {
+    const hits: string[] = [];
+    const server = http.createServer((req, res) => { hits.push(String(req.url)); res.end("{}"); });
+    server.on("connect", (req, socket) => {
+      hits.push(`CONNECT ${req.url}`);
+      socket.on("error", () => undefined);
+      socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+      socket.once("data", () => socket.destroy());
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, hits };
+  }
+
+  async function relayFor(settingsEnv: Record<string, string>, systemProxy: Record<string, string> = {}) {
+    const home = makeTempDir("nex-so-upstream-");
+    mkdirSync(path.join(home, ".claude"), { recursive: true });
+    writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ env: settingsEnv }));
+    const logs: string[] = [];
+    const observer = new StreamObserver({
+      platform: "darwin", env: {}, homedir: home, metricsDir: path.join(home, "metrics"),
+      resolveSystemProxy: async () => systemProxy, log: (_level, message) => logs.push(message),
+    });
+    cleanups.push(() => observer.close());
+    const { env } = await observer.sessionLaunchFor("claude", "sess-proxy", {});
+    return { logs, get: async () => (await fetch(`${env.ANTHROPIC_BASE_URL}/v1/models`)).status };
+  }
+
+  it("uses the proxy in Claude's settings.json, and the system proxy before it", async () => {
+    const own = await startProxy();
+    const system = await startProxy();
+    const upstream = "http://upstream.nexbot-test.invalid";
+    expect(await (await relayFor({ ANTHROPIC_BASE_URL: upstream, HTTP_PROXY: own.url })).get()).toBe(200);
+    expect(own.hits).toEqual([`${upstream}/v1/models`]);
+    expect(await (await relayFor({ ANTHROPIC_BASE_URL: upstream, HTTP_PROXY: own.url }, { HTTP_PROXY: system.url })).get()).toBe(200);
+    expect(own.hits).toHaveLength(1);
+    expect(system.hits).toEqual([`${upstream}/v1/models`]);
+  });
+
+  it("sends an https request through the tunnel instead of connecting directly", async () => {
+    const proxy = await startProxy();
+    const relay = await relayFor({ ANTHROPIC_BASE_URL: "https://upstream.nexbot-test.invalid", HTTPS_PROXY: proxy.url });
+    expect(await relay.get()).toBe(502);
+    expect(proxy.hits).toEqual(["CONNECT upstream.nexbot-test.invalid:443"]);
+    // A direct connection would fail at the name lookup.
+    expect(relay.logs.join("\n")).toMatch(/upstream connect error/);
+    expect(relay.logs.join("\n")).not.toMatch(/ENOTFOUND|EAI_AGAIN/);
+  });
+
+  it("reads NO_PROXY as CLIs do", () => {
+    const bypasses = (url: string, noProxy: string) => bypassesProxy(new URL(url), noProxy);
+    expect(bypasses("https://api.anthropic.com", "*")).toBe(true);
+    expect(bypasses("https://api.corp.example", "localhost, corp.example")).toBe(true);
+    expect(bypasses("https://notcorp.example", "corp.example")).toBe(false);
+    expect(bypasses("http://192.168.1.9:3000", "192.168.0.0/16")).toBe(true);
+    expect(bypasses("https://gateway.example:8443", "gateway.example:443")).toBe(false);
+    expect(bypasses("https://api.anthropic.com", "")).toBe(false);
   });
 });
 
