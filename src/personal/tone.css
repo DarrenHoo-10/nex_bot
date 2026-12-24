@@ -252,8 +252,6 @@
 .cli-term-options .cli-switch[aria-checked="true"] { background: var(--primary); }
 .cli-app .cli-switch[aria-checked="true"]::after,
 .cli-term-options .cli-switch[aria-checked="true"]::after { background: var(--primary-foreground); }
-.rk-workspace .lib-switch { background: var(--trough); box-shadow: var(--recessed); border-radius: 999px; }
-.rk-workspace .lib-switch button { border-radius: 999px; }
 
 /* ---------- Scrollbars: quiet until hovered ---------- */
 .rk-workspace .transcript { scrollbar-color: transparent transparent; }

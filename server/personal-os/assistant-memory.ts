@@ -11,7 +11,7 @@ import { TOPIC_TREE_FROZEN, TopicTree, leaveContainers } from './topic-tree.ts';
 import { TopicAccess } from './topic-access.ts';
 import { vectorCache } from './vector-cache.ts';
 import { looksSecret } from '../../shared/secrets.ts';
-import { isPermissionMemory, publicItem } from './memory-scope.ts';
+import { isPermissionMemory, publicItem, sensitivityOf } from './memory-scope.ts';
 import { assertDeletable, automaticMemory, deletedNotice, ownerMemory } from './memory-delete.ts';
 import { CLASS_RULES, classifyItem, sourceClassOf } from './memory-classes.ts';
 import { MemoryCleanup } from './memory-cleanup.ts';
@@ -594,6 +594,24 @@ export class AssistantMemory {
     });
     this.changed();
     return result;
+  }
+  /**
+   * The owner's correction of a fact or an experience: the words change, the sources stay. Topics written from it are
+   * written afresh by the next pass, as after a deletion.
+   */
+  correctAsOwner(reference: string, title: string, content: string) {
+    this.stopPasses();
+    this.store.transaction(() => {
+      const key = String(ownerMemory(this.store, reference).id), row = this.store.get('SELECT * FROM assistant_memories WHERE id=?', key)!;
+      if (row.kind === 'topic') throw new Error('主题由其中的事实整理而成，不能直接改');
+      const topics = this.store.all("SELECT t.id FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=? AND t.status='active'", key).map((topic) => String(topic.id));
+      this.put(String(row.bot_id), String(row.kind), title, content, sourceRefs(row), row);
+      this.store.run("UPDATE assistant_memories SET asserted_by='user',sensitivity=CASE WHEN ?='restricted' THEN 'restricted' ELSE sensitivity END WHERE id=?", sensitivityOf(null, content), key);
+      this.retire(topics);
+      this.topics.core.dropRefs(new Set(topics.map((topic) => `memory:${topic}`)));
+      this.store.audit('memory.correct', 'assistant_memory', key, { actor: 'owner', rewritten: topics });
+    });
+    this.changed();
   }
   /** `container`: a topic container rests on its children, not on sources of its own (topic-tree.ts), so it may have none. */
   put(botId: string, kind: string, title: string, content: string, refs: Source[], existing?: Row, container = false, shared = false): string {

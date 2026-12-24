@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DAY_MS } from '../../shared/cli-timeline.ts';
-import { importMatters, matterBook, matterBookSlug, matterPages, Matters, readMatterTurn, writeMatter, type MatterHub } from './matters.ts';
+import { matterBook, matterBookSlug } from './matter-projects.ts';
+import { importMatters, matterPages, Matters, readMatterTurn, writeMatter, type MatterHub } from './matters.ts';
 import { MemoryModule } from './memory.ts';
 import { NexAgentMemory } from './nexagent-memory.ts';
 import { hash, CoreStore } from './store.ts';
@@ -16,6 +17,7 @@ const page = {
   slug: 'backup', title: '迁移预演', aliases: ['怎样演练'], conclusion: '使用副本', body: '正文只在打开时出现',
   ongoing: true, open: '等确认', turns: ['cli:s:t'], absorbed: [] as string[], concludedAt: at,
 };
+const everywhere = { key: projectKey, others: true }, here = { key: projectKey, others: false };
 const key = randomBytes(32);
 let dir: string, store: CoreStore;
 function fixture() {
@@ -120,16 +122,23 @@ it('falls back to weighted bigrams, excludes absorbed and foreign entries and en
   importMatters(store, { projectKey, coveredUntil, pages: [{ ...page, absorbed: [absorbed] }] });
   importMatters(store, { projectKey: 'other', coveredUntil, pages: [page] });
   const api = new Matters(store, 's');
-  const result = await api.find('怎样演练', projectKey);
+  const result = await api.find('怎样演练', here);
   expect(result.data).toMatchObject({ vector: false, reranked: false, degraded: ['embedding_unavailable'] });
   expect(result.data.hits).toHaveLength(2);
   expect(result.data.hits[0].slug).toBe('backup');
   expect(result.text).not.toContain(page.body);
-  expect(api.open('backup', projectKey).text).toContain(page.body);
+  expect(api.open('backup', here).text).toContain(page.body);
+  // The same page exists in another project: the own one comes first, and the other says where it is and how to open it.
+  const all = await api.find('怎样演练', everywhere);
+  expect(all.data.hits.map(hit => [hit.projectKey, hit.slug])).toEqual([[projectKey, 'matters-example-repo/backup'], ['other', 'matters-other/backup'], ['other', expect.any(String)]]);
+  expect(all.text).toContain('项目 other');
+  expect(api.open('matters-other/backup', everywhere).data.projectKey).toBe('other');
+  expect(api.open('backup', everywhere).data.projectKey).toBe(projectKey);
+  expect(() => api.open('matters-other/backup', here)).toThrow();
   const log = store.get("SELECT query FROM matter_lookups WHERE kind='find'")!;
   expect(store.decrypt(String(log.query))).toBe('怎样演练');
   store.db.exec('DROP TABLE matter_lookups');
-  expect((await api.find('演练', projectKey)).ok).toBe(true);
+  expect((await api.find('演练', everywhere)).ok).toBe(true);
 });
 
 it('fuses the joint and best single sentence ranks without a reranker or a similarity threshold', async () => {
@@ -141,7 +150,7 @@ it('fuses the joint and best single sentence ranks without a reranker or a simil
   for (const [piece, input] of [[0, '迁移预演\n怎样演练\n使用副本'], [2, '怎样演练']] as const) {
     store.insert('matter_vectors', { document_id: documents[0], model: 'fixture', dims: 2, piece, content_hash: hash(input), vector: packVector(Float32Array.of(-1, 0)) });
   }
-  const result = await new Matters(store, 's', undefined, memory.retrieval).find('unrelated', projectKey);
+  const result = await new Matters(store, 's', undefined, memory.retrieval).find('unrelated', everywhere);
   expect(result.data.hits[0]).toMatchObject({ score: 2 / 31, stages: ['vector', 'best'] });
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
@@ -159,14 +168,14 @@ it('opens only cited visible turns, prefers the start of the full final answer, 
     recentItems: () => [{ id: 'cached', turnId: 't', ts: 2, kind: 'assistant', replyPhase: 'final', text: '缓存' }],
   };
   const api = new Matters(store, 's', hub);
-  const result = await api.source('cli:s:t', projectKey);
+  const result = await api.source('cli:s:t', everywhere);
   expect(result.data.item.prompt).toBe('用户原话');
   expect(result.data.item.reply).toHaveLength(3000);
   expect(result.data.item.reply.startsWith('结论')).toBe(true);
   hub.items = async () => { throw new Error('offline'); };
-  expect((await api.source('cli:s:t', projectKey)).text).toContain('缓存');
+  expect((await api.source('cli:s:t', everywhere)).text).toContain('缓存');
   const row = store.get('SELECT * FROM cli_agent_turns')!;
   expect(await readMatterTurn(store, undefined, row)).toMatchObject({ prompt: '摘录', reply: '末尾' });
   store.run('UPDATE cli_agent_sessions SET hidden=1');
-  await expect(api.source('cli:s:t', projectKey)).rejects.toThrow();
+  await expect(api.source('cli:s:t', everywhere)).rejects.toThrow();
 });

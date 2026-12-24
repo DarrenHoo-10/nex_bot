@@ -43,6 +43,7 @@ public final class WorkspaceStore {
     /// The Core client. Its bearer token changes when the session is refreshed (see ``enableSessionRefresh(expiresAt:coreID:persist:)``),
     /// so read it at call time instead of keeping a copy.
     public private(set) var client: CoreClient
+    public let libraryDeletions = LibraryDeletions()
     /// Latest snapshot; nil until the first sync and while resyncing.
     public private(set) var state: WorkspaceState? { didSet { updateFirstCreatedBot() } }
     private var cachedBots: [Bot] = [] { didSet { updateFirstCreatedBot() } }
@@ -802,6 +803,7 @@ public final class WorkspaceStore {
 
     /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
     public func stop() {
+        libraryDeletions.flush()
         started = false; serial += 1
         midnightTask?.cancel(); midnightTask = nil
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
@@ -1012,6 +1014,7 @@ public final class WorkspaceStore {
 
     /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
     func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
+        libraryDeletions.flush()
         serial += 1
         if invalidateDisk {
             retainedAgentScope = nil

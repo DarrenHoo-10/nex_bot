@@ -22,6 +22,7 @@ interface Props extends EditTarget {
   leaveRef: LeaveRef;
   cancel(): void;
   saved(target: ReadingTarget): void;
+  checkAccess(error: unknown): boolean;
 }
 
 const covers = ["nex", "tech", "work", "read", "travel", "notes"] as const;
@@ -62,7 +63,7 @@ function Mirror({ body }: { body: string }) {
 
 type LinkQuery = { start: number; end: number; query: string };
 
-export function LibraryEditor({ book, chapter, settings: { prefs }, controls, leaveRef, cancel, saved }: Props) {
+export function LibraryEditor({ book, chapter, settings: { prefs }, controls, leaveRef, cancel, saved, checkAccess }: Props) {
   const overview = !book || !!chapter?.isIndex;
   const originalTitle = chapter && book ? overview || !book.wikiBook ? book.title : chapter.title : "";
   const raw = useMemo(() => (chapter?.rawContent ?? "").replace(/\r\n?/g, "\n"), [chapter]);
@@ -165,6 +166,7 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
       const result = await update();
       saved({ bookId: book.id, chapterId: chapter.id, notice: result.warnings[0] });
     } catch (failure) {
+      if (checkAccess(failure)) return;
       if (chapter && statusOf(failure) === 409) { setConflict(true); setLatest(undefined); }
       else setError(userErrorText(failure, "保存失败"));
       if (viewport.current) viewport.current.scrollTop = 0;
@@ -291,7 +293,7 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
         {conflict && <div className="lib-conflict" role="alert">这一页刚在别处改过。
           <button type="button" className="lib-link" disabled={busy} onClick={() => {
             if (latest) setLatest(undefined);
-            else void readLatest().catch(e => setError(userErrorText(e, "读取失败")));
+            else void readLatest().catch(e => { if (!checkAccess(e)) setError(userErrorText(e, "读取失败")); });
           }}>{latest ? "收起" : "查看新内容"}</button>
           <button type="button" className="lib-link" disabled={!valid} onClick={() => void save(true)}>用我的覆盖</button>
         </div>}

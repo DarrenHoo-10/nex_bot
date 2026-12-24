@@ -251,7 +251,7 @@ const SECRET_HELD_MAX = 32;
 const MAX_REQUEST_MS = 2 * 3_600_000;
 const SESSION_COLUMNS = [
   "device_id", "engine", "native_id", "config_dir", "cwd", "title", "git_branch", "state", "waiting_for",
-  "live_in", "terminal", "model", "cli_version", "last_activity_at", "account_id",
+  "live_in", "terminal", "model", "cli_version", "last_activity_at", "account_id", "repo_root",
 ] as const;
 
 const asKey = (value: string) => value as CliSessionKey;
@@ -393,7 +393,7 @@ export class CliAgentHub {
   private readonly sendVia = new Map<string, CliSendVia>();
   /** Device-reported effort for sessions without a Core-recorded choice; volatile with the connection. */
   private readonly reportedEfforts = new Map<string, string>();
-  /** `repoRoot` and `forkOf` have no column either (no migration): same lifetime as `sendVia`. */
+  /** What the device reported last: same lifetime as `sendVia`. The matter pages read `repoRoot` from its column. */
   private readonly placement = new Map<string, { repoRoot?: string; forkOf?: string; sideOf?: string }>();
   /** what each session's last request carried; it changes every turn, so it is kept here and not in the table */
   private readonly contexts = new Map<string, CliContextUsage>();
@@ -1562,8 +1562,9 @@ export class CliAgentHub {
           this.sessionLiveGens.delete(key);
           droppedManagedKeys.add(key);
         }
-        const values = this.columnsOf(deviceId, wire);
         const previous = existing.get(key);
+        // The device looks the repository up in the background, so an announcement without it takes nothing back.
+        const values = { ...this.columnsOf(deviceId, wire), repo_root: wire.repoRoot ?? (previous?.cwd === wire.cwd ? previous.repo_root : null) ?? null };
         const reportedCreated = wire.createdAt !== undefined && wire.createdAt > 0 ? wire.createdAt : null;
         const previousCreated = previous?.created_at == null ? null : Number(previous.created_at);
         const nextCreated = reportedCreated ?? previousCreated;

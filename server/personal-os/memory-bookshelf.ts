@@ -9,6 +9,8 @@ import { sensitivityOf } from "./memory-scope.ts";
 import type { InsightSource } from "./knowledge-insights.ts";
 import { safeResidentTitle } from "./reminder-priority.ts";
 import { IdentityError } from "./identity-provider.ts";
+import { memoryDetail, memoryFeed, memoryHits, writeMemory } from "./memory-feed.ts";
+import { projectBooks } from "./matter-projects.ts";
 import { libraryMaterials, libraryQuote, type LibraryMaterial } from "./memory-library.ts";
 import { anchor, arrangeLibrary, blockText, chapterRevision, identify, type BookInput, type ChapterInput } from "./memory-library-content.ts";
 import { LibraryComposer, libraryPassages, librarySettings } from "./memory-library-compose.ts";
@@ -135,7 +137,9 @@ function renderBook(
 }
 
 type Rendered = ReturnType<typeof renderBook>;
-function summary(book: LibraryBook): LibraryBookSummary {
+function summary({ book, input }: Rendered, matters: Set<string>): LibraryBookSummary {
+  const document = !matters.has(input.id) && input.chapters.every(({ material }) => material.item.kind === "document" && !material.projectDecision);
+  const first = document && book.chapters.length === 1 ? book.chapters[0].blocks.filter(block => block.kind !== "heading").map(blockText).join(" ") : "";
   const chapters: LibraryChapterSummary[] = book.chapters.map(({ id, title, updatedAt, revision, saved, unread, contributors, documentId, pageSlug, version, summary: sum, isIndex }) =>
     ({
       id,
@@ -163,6 +167,8 @@ function summary(book: LibraryBook): LibraryBookSummary {
     ...(book.bookSlug ? { bookSlug: book.bookSlug } : {}),
     ...(book.wikiBook ? { wikiBook: true } : {}),
     ...(book.editable ? { editable: true } : {}),
+    kind: document ? "document" : "memory",
+    ...(first ? { preview: withoutWikiMarkup(first).replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim().slice(0, 120) } : {}),
   };
 }
 
@@ -403,6 +409,11 @@ export class MemoryBookshelf {
       this.cached = undefined;
       return { ok: true };
     }
+    const memory = await writeMemory(this.memory, () => this.inventory(), path, body);
+    if (memory) {
+      this.cached = undefined;
+      return memory;
+    }
     if (path === "create-book") {
       const created = await this.memory.kb.createBook({
         title: text(body.title, 200),
@@ -510,6 +521,8 @@ export class MemoryBookshelf {
       if (!bookRef.trim()) throw new IdentityError(400, "缺少知识库标识");
       return this.memory.kb.toc(bookRef);
     }
+    if (method === "GET" && path === "memories") return memoryFeed(this.memory, this.inventory());
+    if (method === "GET" && path === "memory") return memoryDetail(this.memory, this.inventory(), params.get("id"));
     const read = path === "" || path === "shelf" || path === "book";
     if (!read && !["search", "sources", "reading-state"].includes(path)) throw new IdentityError(404, "知识库接口不存在");
     if (method !== (read ? "GET" : "POST")) throw new IdentityError(405, "请求方法无效");
@@ -540,17 +553,19 @@ export class MemoryBookshelf {
     if (path === "search") {
       const query = text(body.query, 200);
       const result = search(query, views, loose);
-      if (result.hits.length >= 5 || Array.from(query).length < 2) return result;
+      const complete = ({ hits }: typeof result) => ({ hits: memoryHits(this.memory, this.inventory(), query, hits) });
+      if (result.hits.length >= 5 || Array.from(query).length < 2) return complete(result);
       return semanticDocuments(this.memory, query).then(ids => {
         // Recheck visibility after asynchronous retrieval, even if it timed out.
         const current = this.inventory();
-        if (current.books === books) return ids.length ? search(query, views, loose, ids) : result;
+        if (current.books === books) return complete(ids.length ? search(query, views, loose, ids) : result);
         const lookup = buildLinkLookup(current.books);
-        return search(query, current.books.map(b => renderBook(store, b, readings, settings, lookup)),
-          current.materials.filter(m => current.pending.has(m.item.id)), ids);
+        return complete(search(query, current.books.map(b => renderBook(store, b, readings, settings, lookup)),
+          current.materials.filter(m => current.pending.has(m.item.id)), ids));
       });
     }
-    const summaries = views.map(v => summary(v.book));
+    const matters = new Set(projectBooks(store).map(book => book.id));
+    const summaries = views.map(view => summary(view, matters));
     const revision = anchor(enabled, settings.composeEnabled, summaries, loose.map(m => [m.item.id, m.version, m.item.updatedAt]));
     const shelf: MemoryShelf = { enabled, remindersAvailable: true, composeEnabled: settings.composeEnabled, books: summaries, pendingCount: pending.size,
       revision, ...(!settings.initialized && books.length ? { needsBaseline: true } : {}) };

@@ -1,4 +1,5 @@
 import { MATTER_PURPOSE, matterProjects, matterState } from './matter-builder.ts';
+import { DAILY, projectBooks, projectResolver } from './matter-projects.ts';
 import { visibleTurn } from './matters.ts';
 import { now, type CoreStore } from './store.ts';
 
@@ -42,24 +43,31 @@ export function memoryAlerts(store: CoreStore, at = now()): MemoryAlert[] {
       if (at - last >= DAY) alerts.push({ key: `stalled:${settings.bot_id}`, title: `记忆提取停滞：${name(settings.bot_id)}`, detail: '有超过一天的新对话还没有提取成长期记忆，最近一天也没有成功的提取。请检查记忆模型配置与服务状态。' });
     }
     // Matter pages of the coding sessions: a project failing in a row, or a turn waiting over 24h without a succeeded call in 6h.
-    const projects = [...matterProjects(store)].filter(([, sessions]) => sessions.length).map(([key, sessions]) => ({ key, sessions, state: matterState(store, key) }));
-    const failing = projects.filter(({ state }) => Number(state.failures) >= STEP_FAILURES).map(({ key }) => key);
+    const projects = [...matterProjects(store)].filter(([, sessions]) => sessions.length).map(([key, sessions]) => ({ sessions, state: matterState(store, key) }));
+    const names = (folders: typeof projects) => {
+      const resolve = projectResolver(store), books = new Map(projectBooks(store).map((book) => [book.key, book.name]));
+      return [...new Set(folders.map(({ sessions }) => {
+        const row = store.get('SELECT cwd,repo_root FROM cli_agent_sessions WHERE key=?', sessions[0]), key = resolve(row?.cwd, row?.repo_root) ?? DAILY;
+        return books.get(key) ?? key;
+      }))].join('、');
+    };
+    const failing = projects.filter(({ state }) => Number(state.failures) >= STEP_FAILURES);
     if (failing.length) {
       alerts.push({
         key: 'nexagent:failures',
         title: '编码会话整理连续失败',
-        detail: `以下项目的编码会话已连续 ${STEP_FAILURES} 次没有整理成功：${failing.join('、')}。请检查记忆模型配置与服务状态。`,
+        detail: `以下项目的编码会话已连续 ${STEP_FAILURES} 次没有整理成功：${names(failing)}。请检查记忆模型配置与服务状态。`,
       });
     }
     const lastMatter = Number(store.get("SELECT COALESCE(MAX(created_at),0) n FROM assistant_usage WHERE purpose=? AND status='succeeded'", MATTER_PURPOSE)!.n);
     const stalled = at - lastMatter < 6 * HOUR ? [] : projects.filter(({ sessions, state }) => store.get(`SELECT 1 FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key
       WHERE ${visibleTurn} AND t.session_key IN (SELECT value FROM json_each(?)) AND (t.ended_at,t.turn_id)>(?,?) AND t.ended_at<=? LIMIT 1`,
-      JSON.stringify(sessions), state.covered_until, state.covered_turn, at - DAY)).map(({ key }) => key);
+      JSON.stringify(sessions), state.covered_until, state.covered_turn, at - DAY));
     if (stalled.length) {
       alerts.push({
         key: 'nexagent:stalled',
         title: '编码会话整理停滞',
-        detail: `以下项目有超过一天的编码会话还没有整理，且最近 6 小时没有成功的整理：${stalled.join('、')}。请检查记忆模型配置与服务状态。`,
+        detail: `以下项目有超过一天的编码会话还没有整理，且最近 6 小时没有成功的整理：${names(stalled)}。请检查记忆模型配置与服务状态。`,
       });
     }
   }

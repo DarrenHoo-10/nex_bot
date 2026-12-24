@@ -1,47 +1,6 @@
 import SwiftUI
 import NexClientKit
 
-private enum ShelfSection: Hashable {
-    case books, recent, favorites, contributor(String), all, pending
-
-    var title: String {
-        switch self {
-        case .books: "我的书架"
-        case .recent: "最近更新"
-        case .favorites: "我的收藏"
-        case .contributor(let name): name
-        case .all: "全部记忆"
-        case .pending: "待整理"
-        }
-    }
-    var icon: String {
-        switch self {
-        case .books: "books.vertical"
-        case .recent: "clock.arrow.circlepath"
-        case .favorites: "star"
-        case .contributor(let name): name == "NexAgent" ? "terminal" : "person"
-        case .all: "tray.full"
-        case .pending: "tray"
-        }
-    }
-}
-
-private enum ShelfSort: String, CaseIterable {
-    case original = "默认顺序", recent = "最近更新", count = "章节数", title = "书名"
-}
-
-private struct ShelfChapter: Identifiable {
-    let book: LibraryBookSummary
-    let chapter: LibraryChapterSummary
-    var id: [String] { [book.id, chapter.id] }
-}
-
-private struct ShelfItem: Identifiable { let id: String }
-private struct ShelfSearch: Equatable {
-    let term, revision: String
-    let retry: Int
-}
-
 struct LibraryNotice: View {
     let model: LibraryModel
     var body: some View {
@@ -57,527 +16,287 @@ struct LibraryNotice: View {
     }
 }
 
-struct MemoryBookshelf: View {
-    private static let shelfSurface = Theme.card
-    private static let freshInk = Theme.dynamic(light: 0x117855, dark: 0x64D6B0)
+enum LibraryTab: String, CaseIterable {
+    case memories = "记忆", documents = "资料", saved = "收藏"
+}
 
-    let model: LibraryModel
-    let shelf: MemoryShelf
-    let visible: Bool
-    let exit: () -> Void
-    let open: (LibraryRoute) -> Void
-    @State private var section = ShelfSection.books
-    @State private var collapsed = false
-    @State private var sort = ShelfSort.original
-    @State private var grid = true
-    @State private var query = ""
-    @State private var hits: [LibrarySearchHit]?
-    @State private var searchError: String?
-    @State private var retry = 0
-    @State private var selection: ShelfItem?
-    @FocusState private var searching: Bool
+extension Theme {
+    static let memoryAmber = dynamic(light: 0xFFF1DC, dark: 0x37291D)
+    static let memoryAmberInk = dynamic(light: 0x8A4A08, dark: 0xFFC884)
+    static let memoryText = dynamic(light: 0x474B53, dark: 0xC9C7C0)
+}
 
-    private var books: [LibraryBookSummary] {
-        let available = shelf.books.filter { !$0.chapters.isEmpty }
-        switch sort {
-        case .original: return available
-        case .recent: return available.sorted { $0.updatedAt > $1.updatedAt }
-        case .count: return available.sorted { $0.chapters.count > $1.chapters.count }
-        case .title: return available.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        }
+private struct MemoryFont: ViewModifier {
+    @ScaledMetric var size: CGFloat
+    let weight: Font.Weight
+
+    func body(content: Content) -> some View {
+        content.font(Theme.font(size, weight: weight))
     }
-    private var chapters: [ShelfChapter] {
-        shelf.books.flatMap { book in book.chapters.map { ShelfChapter(book: book, chapter: $0) } }
+}
+
+extension View {
+    func memoryFont(_ size: CGFloat, _ weight: Font.Weight = .regular) -> some View {
+        modifier(MemoryFont(size: size, weight: weight))
     }
-    private var contributors: [(name: String, count: Int)] {
-        var totals: [String: Int] = [:]
-        for row in chapters {
-            for name in Set(row.chapter.contributors) where !name.isEmpty { totals[name, default: 0] += 1 }
-        }
-        return totals.map { (name: $0.key, count: $0.value) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+
+    func memoryHeading() -> some View {
+        memoryFont(18, .semibold).accessibilityAddTraits(.isHeader).padding(.bottom, 4)
     }
-    private var browsing: Bool { section == .all || section == .pending || (section == .books && books.isEmpty) }
-    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var search: ShelfSearch { ShelfSearch(term: term, revision: shelf.revision, retry: retry) }
+}
+
+struct MemoryEmpty: View {
+    let title: String
+    var create: (() -> Void)?
 
     var body: some View {
-        GeometryReader { frame in
-            let rail = frame.size.width >= 930 && !collapsed
-            let width = frame.size.width - (rail ? 232 : 0)
-            HStack(spacing: 0) {
-                if rail { sidebar.frame(width: 232) }
-                VStack(spacing: 0) {
-                    header(rail: rail, compact: width <= 680)
-                    LibraryNotice(model: model)
-                    if !shelf.enabled && !browsing {
-                        Text("自动收集已关闭").font(.subheadline).foregroundStyle(Theme.muted).padding(.bottom, 10)
-                    }
-                    if browsing {
-                        LibraryBrowser(model: model, pendingOnly: section == .pending).id(section)
-                    } else {
-                        results(width: width)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .background(Self.shelfSurface)
+        VStack(spacing: 20) {
+            FeltLibraryMark(cover: create == nil ? .notes : .tech, size: create == nil ? 96 : 112)
+            Text(title).memoryFont(17, .semibold)
+            if let create {
+                Button("写第一篇", action: create).buttonStyle(.plain)
+                    .memoryFont(14, .medium).foregroundStyle(Theme.onInk)
+                    .padding(.horizontal, 16).frame(minHeight: 40)
+                    .background(Theme.ink, in: RoundedRectangle(cornerRadius: 11))
             }
+        }.padding(.vertical, 78).frame(maxWidth: .infinity)
+    }
+}
+
+struct MemoryBookshelf: View {
+    let model: LibraryModel
+    let shelf: MemoryShelf
+    let feed: MemoryFeed
+    let visible: Bool
+    let exit: () -> Void
+    @State private var query = ""
+    @FocusState private var searching: Bool
+    @AccessibilityFocusState private var headingFocused: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var results: [LibrarySearchHit]?
+    @State private var searchError: String?
+    @State private var retry = 0
+
+    private var tab: LibraryTab { model.navigation.tab }
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var documents: [LibraryBookSummary] { shelf.books.filter { $0.kind == "document" && !$0.chapters.isEmpty } }
+    private var entries: [MemoryEntry] {
+        let hidden = model.deletions.hidden
+        return feed.items.filter { !hidden.contains($0.id) }
+    }
+    private var saved: [SavedLibraryItem] {
+        let memories = entries.filter(\.saved).map(SavedLibraryItem.memory)
+        let pages = documents.flatMap { book in
+            book.chapters.filter(\.saved).map { SavedLibraryItem.page(book, $0) }
         }
-        .libraryBack(back)
-        .libraryFind(enabled: visible && !browsing && !searching && selection == nil) { searching = true }
-        .sheet(item: $selection) { selected in LibraryItemSheet(model: model, itemID: selected.id) }
-        .onChange(of: shelf.revision) { _, _ in
-            selection = nil
-            if case .contributor(let name) = section, !contributors.contains(where: { $0.name == name }) { select(.books) }
+        return (memories + pages).sorted { $0.date > $1.date }
+    }
+    private var matches: MemoryMatches { MemoryMatches(hits: results ?? [], entries: entries) }
+
+    private func count(_ section: LibraryTab) -> Int {
+        switch section {
+        case .memories: entries.count
+        case .documents: documents.count
+        case .saved:
+            entries.lazy.filter(\.saved).count + documents.reduce(0) { $0 + $1.chapters.lazy.filter(\.saved).count }
         }
-        .task(id: search) { [search] in await runSearch(search) }
     }
 
     private func back() {
-        guard visible else { return }
-        if selection != nil { selection = nil }
-        else if searching || !query.isEmpty { query = ""; searching = false }
-        else if section != .books { select(.books) }
+        if !query.isEmpty || searching { query = ""; searching = false }
+        else if tab == .memories && model.navigation.project != nil { model.navigation.project = nil }
+        else if tab != .memories { model.navigation.tab = .memories }
         else { exit() }
     }
 
-    private func select(_ next: ShelfSection) { query = ""; searching = false; section = next }
-    private func read(_ route: LibraryRoute) { searching = false; open(route) }
+    var body: some View {
+        GeometryReader { geo in
+            let phone = memoryUsesTabs(geo.size.width)
+            let width = geo.size.width - (phone ? 0 : 222)
+            HStack(spacing: 0) {
+                if !phone { sidebar }
+                VStack(spacing: 0) {
+                    header(phone: phone, stacked: phone || width < 650 || typeSize.isAccessibilitySize)
+                    LibraryNotice(model: model)
+                    ScrollView {
+                        content(compact: phone || width < 590, phone: phone)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, phone ? 19 : 40)
+                            .padding(.bottom, phone ? 110 : 90)
+                    }
+                    .id(term.isEmpty ? tab.rawValue : "搜索")
+                    .scrollDismissesKeyboard(.interactively)
+                    .refreshable { await model.refresh() }
+                }
+                .frame(maxWidth: 980)
+                .frame(maxWidth: .infinity)
+            }
+            .overlay(alignment: .bottom) {
+                if phone && !searching { tabs }
+            }
+        }
+        .libraryFind(enabled: visible && !searching && model.form == nil) { searching = true }
+        .libraryBack { if visible { back() } }
+        .onChange(of: model.form?.id) { if model.form != nil { searching = false } }
+        .onChange(of: visible) {
+            if visible { headingFocused = true } else { searching = false }
+        }
+        .task(id: [term, feed.revision, shelf.revision, String(retry)]) { await search(term) }
+    }
+
+    private func search(_ text: String) async {
+        results = nil
+        searchError = nil
+        guard !text.isEmpty else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(230))
+            guard model.current else { return }
+            let hits = try await model.workspace.searchLibrary(query: text)
+            guard !Task.isCancelled, model.current, term == text else { return }
+            results = hits
+        } catch {
+            guard !model.handle(error), term == text else { return }
+            searchError = CoreError.wrap(error).message
+        }
+    }
+
+    @ViewBuilder private func content(compact: Bool, phone: Bool) -> some View {
+        if !term.isEmpty {
+            if let searchError { LibraryFailure(message: searchError) { retry += 1 } }
+            else if results == nil { ProgressView().frame(maxWidth: .infinity).padding() }
+            else { MemorySearchResults(model: model, matches: matches, term: term, compact: compact) }
+        } else {
+            switch tab {
+            case .memories:
+                MemoryFeedView(model: model, feed: feed, entries: entries, compact: compact)
+            case .documents:
+                LibraryDocuments(model: model, books: documents, compact: phone)
+            case .saved:
+                SavedLibraryList(model: model, items: saved, compact: compact)
+            }
+        }
+    }
 
     private var sidebar: some View {
-        VStack(spacing: 14) {
-            HStack {
-                Button(action: exit) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "chevron.left").font(.caption)
-                        BrandMark(size: 29)
-                        Text("NexBot").font(Theme.font(19, weight: .semibold))
-                    }
-                }
-                .accessibilityLabel("返回 NexBot")
-                Spacer()
-                Button { collapsed = true } label: { LucideIcon(glyph: .sidebarCollapse, size: 16, lineWidth: 1.75).padding(8) }
-                    .foregroundStyle(Theme.muted).accessibilityLabel("收起导航")
+        VStack(alignment: .leading, spacing: 5) {
+            Button(action: exit) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.left").foregroundStyle(Theme.muted)
+                    PlushAvatarBody(avatar: .blue, state: .idle, size: 32, animated: false)
+                    Text("NexBot").memoryFont(19, .semibold)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("返回 NexBot").padding(.bottom, 23)
+            ForEach(LibraryTab.allCases, id: \.self) { section in
+                tabButton(section, phone: false)
             }
-            .padding(.horizontal, 6).padding(.top, 18).padding(.bottom, 8)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 5) {
-                    navigationRows(inMenu: false)
-                    if !contributors.isEmpty {
-                        Text("记忆来源").font(.subheadline).foregroundStyle(Theme.muted).padding(.leading, 12).padding(.top, 23).padding(.bottom, 5)
-                        ForEach(contributors, id: \.name) { contributor in
-                            navigationRow(.contributor(contributor.name), count: contributor.count, inMenu: false)
-                        }
-                    }
-                }
+            Spacer()
+            LibrarySettingsButton()
+        }.padding(.horizontal, 14).padding(.top, 22).padding(.bottom, 16)
+            .frame(width: 222).background(Theme.sidebar)
+    }
+
+    private var tabs: some View {
+        HStack(spacing: 3) {
+            ForEach(LibraryTab.allCases, id: \.self) { section in
+                tabButton(section, phone: true)
             }
-            if let name = model.workspace.account?.displayName, !name.isEmpty {
-                Divider()
-                HStack {
-                    UserAvatar(workspace: model.workspace, size: 32)
-                    Text(verbatim: name).font(.body.weight(.medium)).lineLimit(1)
+        }
+        .padding(4).background(Theme.popover, in: RoundedRectangle(cornerRadius: 17))
+        .shadow(color: Theme.shadowInk.opacity(0.17), radius: 14, y: 5)
+        .shadow(color: Theme.borderStrong, radius: 1)
+        .padding(.bottom, 16).padding(.horizontal, 12)
+    }
+
+    private func tabButton(_ section: LibraryTab, phone: Bool) -> some View {
+        let selected = tab == section && term.isEmpty
+        let fill = phone ? Theme.ink.opacity(0.08) : Theme.selectedRow
+        return Button {
+            query = ""; searching = false
+            model.navigation.tab = section
+        } label: {
+            HStack(spacing: 11) {
+                if !phone {
+                    if section == .memories { FeltLibraryMark(size: 24) }
+                    else { Image(systemName: section == .documents ? "doc.text" : "star").frame(width: 24) }
+                }
+                Text(section.rawValue).memoryFont(14, selected ? .semibold : .medium)
+                if !phone {
                     Spacer()
-                }.padding(.horizontal, 6).padding(.bottom, 16)
-            }
-        }
-        .buttonStyle(.plain).padding(.horizontal, 13).background(Theme.background)
-        .overlay(alignment: .trailing) { Divider() }
-    }
-
-    @ViewBuilder private func navigationRows(inMenu: Bool) -> some View {
-        navigationRow(.books, inMenu: inMenu)
-        navigationRow(.recent, count: chapters.filter { $0.chapter.unread }.count, inMenu: inMenu)
-        navigationRow(.favorites, count: chapters.filter { $0.chapter.saved }.count, inMenu: inMenu)
-        Divider().padding(.vertical, 6)
-        navigationRow(.all, inMenu: inMenu)
-        navigationRow(.pending, count: shelf.pendingCount, inMenu: inMenu)
-    }
-
-    @ViewBuilder private func navigationRow(_ value: ShelfSection, count: Int? = nil, inMenu: Bool) -> some View {
-        let active = section == value
-        if inMenu {
-            Button { select(value) } label: {
-                Label(value.title + (count.map { "  \($0)" } ?? ""), systemImage: active ? "checkmark" : value.icon)
-            }
-        } else {
-            Button { select(value) } label: {
-                HStack(spacing: 12) {
-                    if case .contributor(let name) = value {
-                        Group {
-                            if name == "NexAgent" { Image(systemName: "terminal") }
-                            else { Text(verbatim: String(name.prefix(1))) }
-                        }
-                        .font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.brandInk)
-                        .frame(width: 26, height: 26).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
-                    } else if value == .books {
-                        FeltLibraryMark(size: 23).frame(width: 26)
-                    } else { Image(systemName: value.icon).frame(width: 26) }
-                    Text(verbatim: value.title).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let count, count > 0 {
-                        Text(verbatim: (value == .recent ? "+" : "") + String(count))
-                            .font(.subheadline).monospacedDigit().foregroundStyle(Theme.muted)
-                    }
-                }
-                .font(Theme.font(15, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
-                .padding(.horizontal, 11).frame(minHeight: 44)
-                .background(active ? Theme.card : Color.clear, in: RoundedRectangle(cornerRadius: 11))
-                .contentShape(Rectangle())
-            }
-            .accessibilityAddTraits(active ? .isSelected : [])
-        }
-    }
-
-    private var navigationMenu: some View {
-        Menu {
-            navigationRows(inMenu: true)
-            if !contributors.isEmpty {
-                Menu("记忆来源") {
-                    ForEach(contributors, id: \.name) { contributor in
-                        navigationRow(.contributor(contributor.name), count: contributor.count, inMenu: true)
-                    }
+                    Text("\(count(section))").memoryFont(12).foregroundStyle(Theme.muted)
                 }
             }
-            if collapsed {
-                Divider()
-                Button("展开导航") { collapsed = false }
-            }
-        } label: { Image(systemName: "line.3.horizontal").frame(width: 36, height: 44) }
-        .libraryMenuStyle().accessibilityLabel("知识库导航")
+            .foregroundStyle(phone && !selected ? Theme.muted : Theme.ink)
+            .padding(.horizontal, phone ? (typeSize.isAccessibilitySize ? 8 : 21) : 13).frame(minHeight: phone ? 42 : 44)
+            .background(selected ? fill : .clear, in: RoundedRectangle(cornerRadius: 13))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(section.rawValue).accessibilityValue("\(count(section))")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func header(rail: Bool, compact: Bool) -> some View {
-        VStack(spacing: 6) {
-            HStack(spacing: compact ? 4 : 13) {
-                if !rail {
-                    Button(action: back) { Image(systemName: "chevron.left").frame(width: 30, height: 44).contentShape(Rectangle()) }
+    private func header(phone: Bool, stacked: Bool) -> some View {
+        let document = tab == .documents && term.isEmpty
+        let number = term.isEmpty ? count(tab) : matches.count
+        return VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                if phone {
+                    Button(action: back) { Image(systemName: "arrow.left").frame(width: 32, height: 44) }
                         .buttonStyle(.plain).accessibilityLabel("返回")
-                    navigationMenu
                 }
-                let heading = Text(verbatim: section == .books ? "知识库" : section.title)
-                    .font(Theme.font(compact ? 20 : 26, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
-                if section == .books, !browsing {
-                    let count = Text("\(books.count) 本书 · \(chapters.count) 章")
-                        .foregroundStyle(Theme.muted).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { heading; count.font(.subheadline) }
-                        VStack(alignment: .leading, spacing: 1) { heading; count.font(.caption2) }
-                    }.layoutPriority(1)
-                } else {
-                    heading
-                }
+                Text(term.isEmpty ? tab.rawValue : "搜索").memoryFont(26, .semibold)
+                    .accessibilityAddTraits(.isHeader).accessibilityFocused($headingFocused)
+                Text("\(number) " + (document ? "份" : "条")).memoryFont(13)
+                    .foregroundStyle(Theme.muted).padding(.top, 6)
                 Spacer(minLength: 0)
-                if !browsing && !compact { searchBox.frame(minWidth: 130, idealWidth: 230, maxWidth: 300) }
-                if (!compact || browsing) && shelf.remindersAvailable == true {
-                    KnowledgeReminderLink(workspace: model.workspace, fromShelf: true)
-                }
+                if !stacked { searchBox.frame(maxWidth: 240); reminders }
                 Button {
                     searching = false
-                    model.beginEditing()
-                } label: { Image(systemName: "plus").frame(width: 35, height: 40).contentShape(Rectangle()) }
-                .buttonStyle(.plain).help("新建知识库").accessibilityLabel("新建知识库")
-                if section == .books && !browsing && term.isEmpty { viewOptions }
-                if !compact || browsing { LibrarySettingsButton() }
-            }
-            if !browsing && compact {
-                HStack(spacing: 8) {
-                    searchBox
-                    LibrarySettingsButton()
-                    if shelf.remindersAvailable == true {
-                        KnowledgeReminderLink(workspace: model.workspace, fromShelf: true)
-                    }
+                    if document { model.beginEditing() }
+                    else { model.form = .add }
+                } label: {
+                    Image(systemName: "plus").memoryFont(20).frame(width: 36, height: 44).contentShape(Rectangle())
                 }
+                .buttonStyle(.plain).accessibilityLabel(document ? "新建" : "记一条")
+                .help(document ? "新建" : "记一条")
             }
+            if stacked { HStack(spacing: 8) { searchBox; reminders } }
         }
-        .padding(.horizontal, compact ? 12 : 30).padding(.top, compact ? 6 : 20).padding(.bottom, compact ? 14 : 20)
+        .padding(.horizontal, phone ? 19 : 40).padding(.top, phone ? 14 : 32).padding(.bottom, phone ? 16 : 24)
     }
 
-    private var viewOptions: some View {
-        HStack(spacing: 4) {
-            Menu {
-                Picker("排序", selection: $sort) {
-                    ForEach(ShelfSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-            } label: { Image(systemName: "arrow.up.arrow.down").frame(width: 35, height: 40) }
-            .libraryMenuStyle().accessibilityLabel("排序").help("排序")
-            HStack(spacing: 0) {
-                displayButton(true, title: "封面", symbol: "square.grid.2x2")
-                displayButton(false, title: "列表", symbol: "list.bullet")
-            }.padding(3).background(Theme.wash, in: RoundedRectangle(cornerRadius: 10))
+    @ViewBuilder private var reminders: some View {
+        if shelf.remindersAvailable == true {
+            KnowledgeReminderLink(workspace: model.workspace, fromShelf: true)
         }
-    }
-
-    private func displayButton(_ value: Bool, title: String, symbol: String) -> some View {
-        Button { grid = value } label: {
-            Image(systemName: symbol).frame(width: 33, height: 31).contentShape(Rectangle())
-                .foregroundStyle(grid == value ? Theme.brandInk : Theme.muted)
-                .background(grid == value ? Theme.card : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain).accessibilityLabel(title).help(title).accessibilityAddTraits(grid == value ? .isSelected : [])
     }
 
     private var searchBox: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 9) {
             Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
-            TextField("搜索知识或记忆", text: $query)
-                .textFieldStyle(.plain).autocorrectionDisabled().focused($searching)
+            TextField("搜索", text: $query).textFieldStyle(.plain).focused($searching)
+                .autocorrectionDisabled().onSubmit { searching = false }
+                #if os(macOS)
+                .onExitCommand { back() }
+                #endif
                 #if os(iOS)
                 .textInputAutocapitalization(.never).submitLabel(.search)
-                #else
-                .onExitCommand { query = ""; searching = false }
                 #endif
             if !query.isEmpty {
-                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted) }
-                    .buttonStyle(.plain).accessibilityLabel("清空搜索")
-            } else if !searching {
-                #if os(macOS)
-                Text("/").foregroundStyle(Theme.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Theme.card, in: RoundedRectangle(cornerRadius: 4))
-                #endif
+                Button { query = ""; searching = true } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                }.buttonStyle(.plain).accessibilityLabel("清空搜索")
             }
         }
-        .padding(.horizontal, 12).frame(minHeight: 39)
-        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(searching ? Theme.brandRing : Color.clear))
-    }
-
-    @ViewBuilder private func results(width: CGFloat) -> some View {
-        ScrollView {
-            Group {
-                if !term.isEmpty { searchResults }
-                else if section != .books { chapterList }
-                else if grid { bookGrid(width: width) }
-                else { bookList }
-            }
-            .frame(maxWidth: 1120).frame(maxWidth: .infinity).padding(.bottom, 32)
-        }
-        #if os(iOS)
-        .scrollDismissesKeyboard(.interactively)
-        #endif
-        .id(section).refreshable { [model] in await model.refresh() }
-    }
-
-    private func bookGrid(width: CGFloat) -> some View {
-        let compact = width <= 680
-        let columns = compact ? 2 : 4
-        let colGap: CGFloat = compact ? 10 : 16
-        let rowGap: CGFloat = compact ? 22 : 28
-        let side: CGFloat = compact ? 16 : min(56, width * 0.048)
-        let markSize: CGFloat = compact ? 102 : 104
-        let gridColumns = Array(repeating: GridItem(.flexible(), spacing: colGap, alignment: .top), count: columns)
-        return LazyVGrid(columns: gridColumns, spacing: rowGap) {
-            ForEach(books) { book in
-                FeltBookTile(book: book, markSize: markSize, compact: compact) {
-                    read(LibraryRoute(bookID: book.id))
-                }
-            }
-        }
-        .padding(.horizontal, side)
-        .padding(.top, compact ? 8 : 14)
-    }
-
-    private var bookList: some View {
-        LazyVStack(spacing: 0) {
-            HStack(spacing: 20) {
-                Button("全部记忆") { select(.all) }
-                Button("待整理 \(shelf.pendingCount)") { select(.pending) }
-                Spacer()
-            }.buttonStyle(.plain).foregroundStyle(Theme.brandInk).padding(.bottom, 12)
-            ForEach(books) { book in
-                Divider()
-                Button { read(LibraryRoute(bookID: book.id)) } label: {
-                    HStack(spacing: 14) {
-                        FeltLibraryMark(cover: book.cover, size: 46)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(verbatim: book.title).font(.headline).lineLimit(2)
-                            BookCaption(book: book)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(Theme.muted)
-                    }.multilineTextAlignment(.leading).padding(.vertical, 14).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-        }.padding(.horizontal, 22)
-    }
-
-    private var chapterList: some View {
-        let rows = chapters.filter { entry in
-            switch section {
-            case .favorites: entry.chapter.saved
-            case .contributor(let name): entry.chapter.contributors.contains(name)
-            default: true
-            }
-        }.sorted { $0.chapter.updatedAt > $1.chapter.updatedAt }
-        return LazyVStack(spacing: 0) {
-            if rows.isEmpty { empty(section == .favorites ? "暂无收藏" : "暂无章节") }
-            ForEach(rows) { entry in
-                let chapter = entry.chapter
-                let date = Date(timeIntervalSince1970: chapter.updatedAt / 1000).formatted(date: .abbreviated, time: .omitted)
-                resultRow(
-                    chapter.isIndex == true && entry.book.wikiBook == true ? "总览" : chapter.title,
-                    caption: entry.book.title + " · " + date,
-                    cover: entry.book.cover,
-                    unread: chapter.unread,
-                    restricted: entry.book.scope == .restricted
-                ) {
-                    read(LibraryRoute(bookID: entry.book.id, chapterID: chapter.id, preferChange: section == .recent && chapter.unread))
-                }
-            }
-        }.padding(.horizontal, 22)
-    }
-
-    private func resultRow(
-        _ title: String,
-        caption: String,
-        cover: LibraryCover? = nil,
-        looseMemory: Bool = false,
-        unread: Bool = false,
-        restricted: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        VStack(spacing: 0) {
-            Button(action: action) {
-                HStack(spacing: 14) {
-                    if let cover {
-                        FeltLibraryMark(cover: cover, size: 42)
-                    } else if looseMemory {
-                        Image(systemName: "square.3.layers.3d")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(Theme.brandInk)
-                            .frame(width: 42, height: 42)
-                            .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .accessibilityHidden(true)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 5) {
-                            if restricted { Image(systemName: "lock.fill").font(.caption).accessibilityLabel("受限") }
-                            Text(verbatim: title).font(.headline).lineLimit(2)
-                        }
-                        Text(verbatim: caption).font(.subheadline).foregroundStyle(Theme.muted).lineLimit(3)
-                    }
-                    Spacer()
-                    if unread {
-                        HStack(spacing: 4) {
-                            Circle().fill(Self.freshInk).frame(width: 5.5, height: 5.5).accessibilityHidden(true)
-                            Text("有更新").font(.caption.weight(.medium))
-                        }
-                        .foregroundStyle(Self.freshInk)
-                        .fixedSize()
-                    }
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
-                }.multilineTextAlignment(.leading).padding(.vertical, 14).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            Divider()
-        }
-    }
-
-    private func empty(_ message: String) -> some View {
-        Text(verbatim: message).foregroundStyle(Theme.muted).padding(.top, 54)
-    }
-
-    @ViewBuilder private var searchResults: some View {
-        if let searchError {
-            LibraryFailure(message: searchError) { retry += 1 }
-        } else if let hits {
-            LazyVStack(spacing: 0) {
-                if hits.isEmpty { empty("没有匹配的知识或记忆") }
-                ForEach(hits.indices, id: \.self) { i in
-                    let hit = hits[i]
-                    let book = shelf.books.first { $0.id == hit.bookId }
-                    let label = hit.itemId != nil ? "记忆" : (book?.title ?? "")
-                    resultRow(
-                        hit.title,
-                        caption: [label, LibraryInline(hit.snippet, links: LibraryPageLinks(book)).plain].filter { !$0.isEmpty }.joined(separator: " · "),
-                        cover: hit.itemId == nil ? book?.cover : nil,
-                        looseMemory: hit.itemId != nil,
-                        restricted: book?.scope == .restricted
-                    ) {
-                        if let id = hit.itemId { searching = false; selection = ShelfItem(id: id) }
-                        else if let id = hit.bookId {
-                            read(LibraryRoute(bookID: id, chapterID: hit.chapterId, blockID: hit.blockId, sourceID: hit.sourceId, fromSearch: true))
-                        }
-                    }
-                }
-            }.padding(.horizontal, 22)
-        } else { ProgressView("正在搜索…").padding(.top, 32) }
-    }
-
-    private func runSearch(_ request: ShelfSearch) async {
-        hits = nil; searchError = nil
-        guard !request.term.isEmpty else { return }
-        do {
-            try await Task.sleep(for: .milliseconds(260))
-            let results = try await model.workspace.searchLibrary(query: request.term)
-            guard model.current, !Task.isCancelled, search == request else { return }
-            hits = results
-        } catch { if !model.handle(error), search == request { searchError = CoreError.wrap(error).message } }
+        .padding(.horizontal, 13).frame(minHeight: 40)
+        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
-private struct FeltBookTile: View {
-    let book: LibraryBookSummary
-    let markSize: CGFloat
-    let compact: Bool
-    let action: () -> Void
-    @State private var hovered = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        Button(action: action) {
-            VStack(spacing: 0) {
-                FeltLibraryMark(cover: book.cover, size: markSize)
-                    .offset(y: hovered && !reduceMotion ? -3 : 0)
-                    .rotationEffect(.degrees(hovered && !reduceMotion ? -3 : 0))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovered)
-                Text(verbatim: book.title)
-                    .font(Theme.font(compact ? 15 : 16, weight: .semibold))
-                    .foregroundStyle(Theme.foreground)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 11)
-                BookCaption(book: book)
-                    .padding(.top, 5)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .top)
-            .background(hovered ? Theme.wash : .clear, in: shape)
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .accessibilityElement(children: .combine)
-        .help(book.title)
-    }
-}
-
-private struct BookCaption: View {
-    private static let freshInk = Theme.dynamic(light: 0x117855, dark: 0x64D6B0)
-
-    let book: LibraryBookSummary
-    var body: some View {
-        HStack(spacing: 6) {
-            if book.scope == .restricted {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .accessibilityLabel("受限")
-            }
-            Text("\(book.chapters.count) 章").monospacedDigit()
-            if book.chapters.contains(where: \.unread) {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(Self.freshInk)
-                        .frame(width: 5.5, height: 5.5)
-                        .accessibilityHidden(true)
-                    Text("有更新").fontWeight(.medium)
-                }
-                .foregroundStyle(Self.freshInk)
-            }
-        }
-        .foregroundStyle(Theme.muted)
-        .font(.caption)
-        .lineLimit(1)
-        .minimumScaleFactor(0.8)
-    }
+@MainActor func memoryUsesTabs(_ width: CGFloat) -> Bool {
+    #if os(macOS)
+    false
+    #else
+    UIDevice.current.userInterfaceIdiom == .phone || width < 760
+    #endif
 }
