@@ -64,6 +64,7 @@ import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./
 import { OPEN_GENERAL_SETTINGS_EVENT, PixelCompanions } from "./components/PixelCompanions";
 import "./todo/todo-attachments.css";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
+import { isAndroidPhotoTraySupported, PhotoTray } from "./components/PhotoTray";
 import { MePage } from "./components/MePage";
 import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
@@ -446,9 +447,9 @@ function AgentSendAction({ store, showStop, stopDisabled, sendDisabled, hasPaylo
     ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={stopDisabled} onClick={onStop}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
     : <button className="send" aria-label="发送消息" disabled={sendDisabled || (!hasText && !hasPayload)} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>;
 }
-function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layoutKey, running, placeholder, onChange, onPaste, onSubmit, onDragOver, onDrop, fileInput, beforeField, afterField }: {
+function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layoutKey, running, placeholder, onChange, onPaste, onFocus, onSubmit, onDragOver, onDrop, fileInput, beforeField, afterField }: {
   store: DraftStore; draftKey: string; composerRef: RefObject<HTMLTextAreaElement | null>; peers: RecordRow[]; allBots: RecordRow[]; layoutKey: string;
-  running: boolean; placeholder: string; onChange: (value: string) => void; onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+  running: boolean; placeholder: string; onChange: (value: string) => void; onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void; onFocus?: () => void;
   onSubmit: (event: FormEvent) => void; onDragOver: (event: DragEvent<HTMLFormElement>) => void; onDrop: (event: DragEvent<HTMLFormElement>) => void;
   fileInput: ReactNode; beforeField: ReactNode; afterField: ReactNode;
 }) {
@@ -477,7 +478,7 @@ function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layou
     {fileInput}
     <form className="composer conversation-input message-composer glass" data-running={running ? "1" : undefined} onSubmit={onSubmit} onDragOver={onDragOver} onDrop={onDrop}>
       {beforeField}
-      <textarea ref={composerRef} aria-label="发送给助手的消息" placeholder={placeholder} value={draft} onChange={(e) => onChange(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={onPaste} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex + 1) % matchingPeers.length, dismissed: false }); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex - 1 + matchingPeers.length) % matchingPeers.length, dismissed: false }); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtState({ draftKey, revision, index: 0, dismissed: true }); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
+      <textarea ref={composerRef} aria-label="发送给助手的消息" placeholder={placeholder} value={draft} onChange={(e) => onChange(e.target.value)} onFocus={onFocus} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={onPaste} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex + 1) % matchingPeers.length, dismissed: false }); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex - 1 + matchingPeers.length) % matchingPeers.length, dismissed: false }); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtState({ draftKey, revision, index: 0, dismissed: true }); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
       {afterField}
     </form>
   </>;
@@ -667,10 +668,11 @@ export function AgentDesktop() {
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
+  const [photoTrayOpen, setPhotoTrayOpen] = useState(false);
   const [draftPreview, setDraftPreview] = useState<{ src: string; label: string; kind: "image" | "video" }>();
   const [computerPreview, setComputerPreview] = useState<ActiveComputerTaskTarget | null>(null);
   const [cliSessionTarget, setCliSessionTarget] = useState<{ key: CliSessionKey; nonce: number } | null>(null);
-  const attachmentDrafts = useRef(new Map<string, Attachment[]>()), pendingDrafts = useRef(new Map<string, PendingUpload[]>()), fileInput = useRef<HTMLInputElement>(null);
+  const attachmentDrafts = useRef(new Map<string, Attachment[]>()), pendingDrafts = useRef(new Map<string, PendingUpload[]>()), fileInput = useRef<HTMLInputElement>(null), imageInput = useRef<HTMLInputElement>(null);
   const uploadRef = useRef<(files: FileList | readonly File[] | null) => Promise<void>>(async () => {});
   const uploading = pending.length > 0;
   const isLocalVideoFile = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
@@ -725,16 +727,20 @@ export function AgentDesktop() {
       setPendingFiles(target, (pendingDrafts.current.get(target) ?? []).map((entry) => entry.key === item.key ? { ...entry, error: userErrorText(error, "上传失败，请重试") } : entry));
     }
   };
+  const clearFileInputs = () => {
+    if (fileInput.current) fileInput.current.value = "";
+    if (imageInput.current) imageInput.current.value = "";
+  };
   const upload = async (files: FileList | readonly File[] | null) => {
     const list = files ? Array.from(files) : [];
     if (!list.length) return;
     const target = draftKey, current = attachmentDrafts.current.get(target) ?? [], waiting = pendingDrafts.current.get(target) ?? [];
-    if (current.length + waiting.length + list.length > 5) { setError("最多添加 5 个附件"); if (fileInput.current) fileInput.current.value = ""; return; }
-    if (list.some((file) => !file.size)) { setError("请选择非空文件"); if (fileInput.current) fileInput.current.value = ""; return; }
+    if (current.length + waiting.length + list.length > 5) { setError("最多添加 5 个附件"); clearFileInputs(); return; }
+    if (list.some((file) => !file.size)) { setError("请选择非空文件"); clearFileInputs(); return; }
     const oversized = list.find((file) => file.size > (chatArchiveMime(file.name) ? CHAT_ARCHIVE_MAX_BYTES : isLocalVideoFile(file) ? CLI_VIDEO_MAX_BYTES : CLI_IMAGE_MAX_BYTES));
     if (oversized) {
       setError(chatArchiveMime(oversized.name) ? "压缩包不能超过 100 MB" : isLocalVideoFile(oversized) ? "视频不能超过 25 MB" : "请选择 5 MB 以内的非空文件");
-      if (fileInput.current) fileInput.current.value = "";
+      clearFileInputs();
       return;
     }
     setError("");
@@ -742,7 +748,7 @@ export function AgentDesktop() {
     bumpDraftRevision(target);
     setPendingFiles(target, [...waiting, ...items]);
     await Promise.all(items.map((item) => uploadOne(target, item)));
-    if (fileInput.current) fileInput.current.value = "";
+    clearFileInputs();
   };
   uploadRef.current = upload;
   const pasteDrafts = useRef(new Map<string, PastedTextCard[]>());
@@ -2181,8 +2187,11 @@ export function AgentDesktop() {
   const askHandlers = useRef({ answerAsk, connectAsk });
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
-  const send = (event: FormEvent) => {
-    event.preventDefault(); const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), savedNotes = notes, bodyWithNotes = [raw, ...formatNotesForSend(savedNotes)].filter(Boolean).join("\n\n"), target = botId; if ((!bodyWithNotes && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
+  const sendMessage = (overrideAttachments?: Attachment[]) => {
+    const sendAttachments = overrideAttachments ?? attachments;
+    const isUploadingNow = overrideAttachments ? (pendingDrafts.current.get(draftKey)?.length ?? 0) > 0 : uploading;
+    const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), savedNotes = notes, bodyWithNotes = [raw, ...formatNotesForSend(savedNotes)].filter(Boolean).join("\n\n"), target = botId;
+    if ((!bodyWithNotes && !sendAttachments.length) || dictating || busy || isUploadingNow || modelSelection.isSaving() || !bot) return;
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
     if (replyJob) {
       sendJobReply(bodyWithNotes, currentDraft, pasteCards, savedNotes, target, draftKey, replyJob);
@@ -2192,7 +2201,7 @@ export function AgentDesktop() {
     const originKey = draftKey;
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => !isExternalGroupTopic(t) && t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? quotePrefix(quote) : "";
-    const content = prefix + bodyWithNotes, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, content, attachmentIds]);
+    const content = prefix + bodyWithNotes, attachmentIds = sendAttachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, content, attachmentIds]);
     const existingRetry = retries.current.get(originKey);
     const retryEntry = existingRetry && existingRetry.botId === target && existingRetry.text === requestKey
       ? existingRetry
@@ -2213,8 +2222,8 @@ export function AgentDesktop() {
     if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setNotes([]); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
-    const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
-    const optimisticMedia: MessageImage[] = attachments
+    const fileLinks = sendAttachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
+    const optimisticMedia: MessageImage[] = sendAttachments
       .filter((file): file is Attachment & { previewUrl: string; mediaKind: "image" | "video" } => Boolean(file.mediaKind && file.previewUrl))
       .map((file) => ({
         id: file.id,
@@ -2279,6 +2288,38 @@ export function AgentDesktop() {
         throw error;
       }
     });
+  };
+  const send = (event: FormEvent) => {
+    event.preventDefault();
+    sendMessage();
+  };
+  useEffect(() => { setPhotoTrayOpen(false); }, [draftKey, page, replyJob]);
+  const openPhotoPicker = () => {
+    if (replyJob) {
+      setError("回复后台任务时不能附带文件");
+      return;
+    }
+    if (isAndroidPhotoTraySupported()) {
+      if (!photoTrayOpen) composerRef.current?.blur();
+      setPhotoTrayOpen((prev) => !prev);
+      return;
+    }
+    imageInput.current?.click();
+  };
+  const uploadAndSendPhotos = async (files: File[]) => {
+    if (!files.length) return;
+    if (replyJob) {
+      setError("回复后台任务时不能附带文件");
+      return;
+    }
+    const target = draftKey;
+    await upload(files);
+    if (destination.current !== target) return;
+    if ((pendingDrafts.current.get(target)?.length ?? 0) > 0) return;
+    const latestAttachments = attachmentDrafts.current.get(target) ?? [];
+    if (latestAttachments.length > 0 && !dictating && !busy && !modelSelection.isSaving() && modelReady && bot) {
+      sendMessage(latestAttachments);
+    }
   };
   /** A reply to a background job: no attachments, the job gets it as input; the draft comes back to the originating conversation if Core refuses it and the composer was not repurposed. */
   const sendJobReply = (
@@ -3366,10 +3407,11 @@ export function AgentDesktop() {
             placeholder={replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "助手"} 发消息…`}
             onChange={changeDraft}
             onPaste={pasteFiles}
+            onFocus={() => setPhotoTrayOpen(false)}
             onSubmit={send}
             onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }}
             onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}
-            fileInput={<input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>}
+            fileInput={<><input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/><input ref={imageInput} type="file" accept="image/*" hidden multiple aria-label="选择图片" onChange={(event) => void upload(event.target.files)}/></>}
             beforeField={<>
               {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0} active={motion && !showScrollPill}/>}
               {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
@@ -3418,7 +3460,7 @@ export function AgentDesktop() {
                 onFocusComposer={() => composerRef.current?.focus({ preventScroll: true })}
               />
             </>}
-            afterField={<ComposerControls external={!!bot?.external_platform} onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
+            afterField={<ComposerControls external={!!bot?.external_platform} onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onPhoto={openPhotoPicker} photoActive={photoTrayOpen} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
                 modelKey: JSON.stringify([botConnection?.id, botConnection?.version, chosenModel]),
                 activityKey: JSON.stringify([rawMessages.at(-1)?.id, tasks.map(task => [task.id, task.status])]) }}>
@@ -3436,6 +3478,15 @@ export function AgentDesktop() {
               />
             </ComposerControls>}
           />
+          {photoTrayOpen && isAndroidPhotoTraySupported() ? (
+            <PhotoTray
+              maxCount={Math.max(0, 5 - attachments.length - pending.length)}
+              disabled={busy || !connected || !bot || uploading}
+              onSendFiles={uploadAndSendPhotos}
+              onError={setError}
+              onClose={() => setPhotoTrayOpen(false)}
+            />
+          ) : null}
         </div>}
         </div>
       </> : null }
