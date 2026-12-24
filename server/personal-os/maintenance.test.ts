@@ -45,7 +45,6 @@ const count = (app: App, table: string, where = '1=1') => Number(app.store.get(`
 const finished = (app: App, runs = 1) => wait(() => count(app, 'maintenance_runs', "status<>'active'") >= runs && !app.runtime.maintenance.size, app);
 const streamed = (fake: Fixture['fake']) => fake.requests.filter(row => row.stream);
 const summarizers = (fake: Fixture['fake']) => fake.requests.filter(row => !row.stream);
-const isDigest = (request: Record<string, unknown>) => JSON.stringify(request.messages).includes('只摘要这一个工具结果');
 const runtimeOf = (app: App, bot: string) => String(app.store.get('SELECT id FROM runtime_sessions WHERE bot_id=?', bot)!.id);
 const conversationOf = (app: App, bot: string) => String(app.store.get('SELECT conversation_id FROM runtime_sessions WHERE bot_id=?', bot)!.conversation_id);
 const bigDoc = (app: App, bot: string, label: string) => app.runtime.memory.write(bot, { title: label, content: `${label} ` + '资料'.repeat(1500) });
@@ -129,7 +128,7 @@ describe('Background maintenance of the projection', () => {
       expect(verdict.estimate).toBeLessThan(verdict.trigger);
       expect(verdict).toMatchObject({ work: false, reason: null });
     });
-    it('finds work above the soft threshold: a large older result to digest, or older turns to fold; a digested result is not work again', () => {
+    it('finds work above the soft threshold: a large older result to collapse, or older turns to fold; a collapsed result is not work again', () => {
       // S of a 64,000-token window is 51,200. Older results of ~13,500 tokens each push the context above it.
       const bulky = '资料'.repeat(6000);
       const { manager, entries } = build([{ text: '读取', result: bulky }, { text: '再读', result: bulky }, { text: '再读', result: bulky }, { text: '继续' }]);
@@ -140,12 +139,12 @@ describe('Background maintenance of the projection', () => {
       expect(maintenanceWork(build([{ text: '读取', result: big }, { text: '继续' }]).entries, params).work).toBe(false);
       // The latest completed turn is never reduced: the same bulk in the latest turn alone has no work.
       expect(maintenanceWork(build([{ text: '读取', result: bulky.repeat(3) }]).entries, params).work).toBe(false);
-      // Once the results are digested the context is back below S: nothing left to do.
-      for (const call of ['c0', 'c1', 'c2']) manager.appendContextEdit(resultId(entries, call), { content: [{ type: 'text', text: '摘要'.repeat(10) }] });
+      // Once the results are collapsed the context is back below S: nothing left to do.
+      for (const call of ['c0', 'c1', 'c2']) manager.appendContextEdit(resultId(entries, call), { content: [{ type: 'text', text: '工具结果已收起'.repeat(10) }] });
       const edited = [manager.getHeader()!, ...manager.getEntries()] as FileEntry[];
       expect(maintenanceWork(edited, params).work).toBe(false);
     });
-    it('compares the calibrated count with S, falls back on the raw 90% net and does not fold a summary into itself', () => {
+    it('compares the calibrated count with S, falls back on the raw 90% net only when untrusted, and does not fold a summary into itself', () => {
       const turns = Array.from({ length: 50 }, (_, index) => ({ text: `第${index}轮`, reply: '回答'.repeat(300) }));
       const { entries } = build(turns);
       const verdict = maintenanceWork(entries, params);
@@ -154,23 +153,27 @@ describe('Background maintenance of the projection', () => {
       // The calibrated count is what is compared; a roomier threshold moves the line.
       expect(maintenanceWork(entries, { ...params, calibration: .5 }).work).toBe(false);
       expect(maintenanceWork(entries, { ...params, contextWindow: 400000, contextBudget: 200000 }).work).toBe(false);
-      // The raw count reaching 90% of the window starts it whatever the ratio reads.
+      // When untrusted, the raw count reaching 90% of the window starts it whatever the ratio reads.
       expect(maintenanceWork(entries, { ...params, calibration: .01, contextWindow: Math.floor(verdict.estimate / .95) }).work).toBe(true);
+      expect(maintenanceWork(entries, { ...params, calibration: .687, calibrationTrusted: false, contextWindow: Math.floor(verdict.estimate / .95) }).work).toBe(true);
+      // When trusted and >= 0.4, calibrated <= soft does not trigger even above 90% raw.
+      expect(maintenanceWork(entries, { ...params, calibration: .687, calibrationTrusted: true, contextWindow: Math.floor(verdict.estimate / .95) }).work).toBe(false);
       // A summary alone is not folded into another summary.
       const first = entries.find(entry => entry.type === 'custom_message' && entry.content === '第45轮')!;
       const folded = build(turns, manager => manager.appendCompaction('SUMMARY', first.id, 9, {} as never));
       expect(maintenanceWork(folded.entries, params).work).toBe(false);
     });
-    it('leaves out targets in backoff: no work when every digest and the fold are blocked', () => {
+    it('ignores legacy entry: backoff records and has no work when only collapsed results remain and the fold is blocked', () => {
       const bulky = '资料'.repeat(6000);
-      const { entries } = build([{ text: '读取', result: bulky }, { text: '再读', result: bulky }, { text: '再读', result: bulky }, { text: '继续' }]);
+      const { manager, entries } = build([{ text: '读取', result: bulky }, { text: '再读', result: bulky }, { text: '再读', result: bulky }, { text: '继续' }]);
       const result = entries.filter(entry => entry.type === 'message' && entry.message.role === 'toolResult').map(entry => entry.id);
       const input = entries.find(entry => entry.type === 'custom_message')!.id;
-      expect(maintenanceWork(entries, { ...params, blocked: new Set([`entry:${result[0]}`]) }).work).toBe(true);
-      // Every large result in backoff, but older turns can still be folded.
-      expect(maintenanceWork(entries, { ...params, blocked: new Set(result.map(id => `entry:${id}`)) }).work).toBe(true);
-      // A failed batch of the fold (its range starts at the first source entry) blocks the fold too.
-      expect(maintenanceWork(entries, { ...params, blocked: new Set([...result.map(id => `entry:${id}`), `range:${input}..${result[1]}`]) }).work).toBe(false);
+      // Legacy entry: records never block local collapsing.
+      expect(maintenanceWork(entries, { ...params, blocked: new Set([...result.map(id => `entry:${id}`), `range:${input}..${result[1]}`]) }).work).toBe(true);
+      // Once every older large result is already collapsed, a blocked fold leaves no maintenance work.
+      for (const id of result) manager.appendContextEdit(id, { content: [{ type: 'text', text: '工具结果已收起' + '头尾'.repeat(400) }] });
+      const collapsed = [manager.getHeader()!, ...manager.getEntries()] as FileEntry[];
+      expect(maintenanceWork(collapsed, { ...params, contextBudget: 8000, blocked: new Set([`range:${input}..${result[1]}`]) }).work).toBe(false);
     });
     it('projects like the SDK, so the estimate Core makes is the one the worker sees', () => {
       const { manager, entries } = build([{ text: '一', result: big, image: true }, { text: '二', result: '小' }, { text: '三' }, { text: '四' }, { text: '五' }], m => {
@@ -206,11 +209,11 @@ describe('Background maintenance of the projection', () => {
     expect(edits(app, bot)).toHaveLength(0);
   }, 120000);
 
-  it('above the threshold waits for 55 idle minutes, then reduces once with digests before the fold, down to the target, and the next turn needs no summarizer', async () => {
+  it('above the threshold waits for 55 idle minutes, then reduces once with local collapses before the fold, down to the target, and the next turn needs no summarizer', async () => {
     const { app, fake, bot } = await fixture();
     expect(app.runtime.maintenanceIdle).toBe(MAINTAIN_IDLE_MS);
     expect(MAINTAIN_IDLE_MS).toBe(55 * 60_000);
-    // Big results in the first turn, then enough turns to cross S = 70,000.
+    // Big results in the first turn, then enough turns to cross S = 90,000.
     const docs = [0, 1, 2].map(index => bigDoc(app, bot, `ORDER-${index}`));
     fake.scripts.push(...docs.map(doc => ({ action: 'memory.read', args: { documentId: doc.documentId } })), '第一轮完成');
     await turn(app, bot, ballast('FILL-0'), 'order-0');
@@ -243,13 +246,11 @@ describe('Background maintenance of the projection', () => {
     // One run, no answering request and no tool call from the maintenance worker.
     expect(count(app, 'maintenance_runs')).toBe(1);
     const calls = summarizers(fake);
-    expect(calls.length).toBeGreaterThanOrEqual(2);
-    // Order within the reduction: the individual digests first (largest first), then the history fold.
-    const kinds = calls.map(row => isDigest(row) ? 'digest' : 'fold');
-    expect(kinds.indexOf('fold')).toBeGreaterThan(0);
-    expect(kinds.slice(0, kinds.indexOf('fold')).every(kind => kind === 'digest')).toBe(true);
-    expect(kinds.slice(kinds.indexOf('fold')).every(kind => kind === 'fold')).toBe(true);
-    expect(edits(app, bot).length).toBeGreaterThanOrEqual(1);
+    // Tool results are collapsed locally; only the history fold calls the summarizer.
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    expect(calls.every(row => JSON.stringify(row.messages).includes('"workingNote"'))).toBe(true);
+    expect(edits(app, bot).length).toBeGreaterThanOrEqual(3);
+    expect(edits(app, bot).every(entry => JSON.stringify(entry).includes('工具结果已收起'))).toBe(true);
     expect(stored(app, bot).some(entry => entry.type === 'compaction')).toBe(true);
     // Below the target afterwards, and booked as maintenance without a task.
     const after = estimateOf(app, bot);
@@ -269,14 +270,14 @@ describe('Background maintenance of the projection', () => {
     expect(count(app, 'maintenance_runs')).toBe(1);
   }, 180000);
 
-  it('reaches the target with digests alone when they suffice: no fold, and old images become markers only as part of that reduction', async () => {
+  it('reaches the target with local collapses alone when they suffice: no summarizer, no fold, and does not restart once collapsed', async () => {
     const { app, fake, bot } = await fixture({ contextWindow: 200000, contextBudget: SOFT.contextBudget });
     const files = new ChatFiles(app.store), image = files.upload({ botId: bot, name: 'older.png', data: Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(2000, 65)]).toString('base64') }, app.store.session);
     const docs = Array.from({ length: 20 }, (_, index) => bigDoc(app, bot, `ALONE-${index}`));
     fake.scripts.push({ action: 'attachment.read', args: { attachmentId: image.id } }, ...docs.map(doc => ({ action: 'memory.read', args: { documentId: doc.documentId } })), '第一轮完成', '第二轮完成');
     const first = app.agents.send(bot, `看图并读取资料\n![合成图片](/api/attachments/${image.id})`, 'alone-1').taskId; files.bind([image.id], bot, 'alone-1');
     await wait(() => app.store.get('SELECT status FROM tasks WHERE id=?', first)?.status === 'succeeded', app); while (app.runtime.workers.size) await sleep(20);
-    // Fourteen results and an image in the first turn: above 70,000 tokens, and nothing is reduced on the way.
+    // Twenty results and an image in the first turn: above 90,000 tokens, and nothing is reduced on the way.
     expect(fake.requests.every(row => row.stream)).toBe(true);
     await turn(app, bot, '第二轮：继续', 'alone-2');
     expect(fake.requests.every(row => row.stream)).toBe(true);
@@ -286,17 +287,20 @@ describe('Background maintenance of the projection', () => {
     app.runtime.scheduleMaintenance(conversationOf(app, bot));
     await finished(app);
     expect(app.store.get('SELECT status FROM maintenance_runs')?.status).toBe('ended');
-    // Digests only: no history fold, no compaction; the digests brought the context to the target.
-    expect(summarizers(fake).length).toBeGreaterThanOrEqual(1);
-    expect(summarizers(fake).every(isDigest)).toBe(true);
+    // Local collapses only: zero summarizer calls, no history fold, no compaction.
+    expect(summarizers(fake)).toHaveLength(0);
     expect(stored(app, bot).some(entry => entry.type === 'compaction')).toBe(false);
+    expect(edits(app, bot).length).toBeGreaterThanOrEqual(20);
     const after = estimateOf(app, bot);
     expect(after.estimate).toBeLessThanOrEqual(after.target);
+    // Only already-collapsed results remain: maintenance does not start again.
+    expect(app.runtime.maintenancePlan(conversationOf(app, bot))).toBeUndefined();
     minutesLater(app, 0);
     await turn(app, bot, '第三轮：继续', 'alone-3');
     const last = JSON.stringify(streamed(fake).at(-1));
     expect(last).not.toContain('data:image/png;base64,'); expect(last).toContain(`[图片 attachment:${image.id}]`);
-    expect(last).toContain('工具结果摘要');
+    expect(last).toContain('工具结果已收起');
+    expect(last).toContain('memory.source(ref="entry:');
     // The image bytes stay in the original entry.
     const imageEdit = edits(app, bot).find(edit => JSON.stringify(edit).includes('[图片 attachment:'))!;
     const target = stored(app, bot).find(entry => entry.id === (imageEdit as { targetId: string }).targetId)!;
