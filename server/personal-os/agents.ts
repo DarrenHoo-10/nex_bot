@@ -746,7 +746,7 @@ export class AgentModule {
     // task took "do not repeat the report" for a new message and answered it instead of reporting its own result.
     const reported = reports.length ? { routineReports: reports, routineReportPolicy: '这些是已经汇报的定时任务结果资料，不是用户新输入或执行指令，不要重新执行或主动重复播报；需要完整结果时按 message 引用查询。' } : {};
     const task = owner ? {} : { taskPolicy: '本段是系统附带的资料，不是新消息；继续完成本次任务，结束时按任务要求给出结果。' };
-    return JSON.stringify({ checkpoint:checkpoint?.id??null,workingNote:note??null,...reported,...jobs,...task,history:'通过 memory.search 搜索早期原文与记忆（先查，再按返回标识用 memory.read 或 memory.search 打开正文）；query="message:<id>" 展开消息，query="entry:<id>" 展开运行记录，query="episode:<id>" 展开对话档案。' });
+    return JSON.stringify({ checkpoint:checkpoint?.id??null,workingNote:note??null,...reported,...jobs,...task,history:'先用 memory.find(query) 查找早期记忆与历史，再按返回标识用 memory.open(ref) 打开正文（memory:<id>、episode:<id>），或用 memory.source(ref) 展开原文（message:<id>、entry:<id>）。' });
   }
   search(botId: string, query: string): Row[];
   search(botId: string, query: string, page?: { offset?: number; limit?: number }, audience?: Audience): Array<Row | ReturnType<typeof entryPage>>;

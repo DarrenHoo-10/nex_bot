@@ -31,8 +31,18 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     names.push(...page.items.map((item) => item.action));
     offset = page.nextOffset;
   }
-  expect(new Set(names)).toEqual(new Set([...actions, "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"]));
+  const hiddenMemoryAliases = new Set(["memory.search", "memory.read", "memory.forget"]);
+  expect(new Set(names)).toEqual(new Set([...actions.filter((name) => !hiddenMemoryAliases.has(name)), "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"]));
   expect(names.length).toBe(new Set(names).size);
+  for (const hidden of hiddenMemoryAliases) {
+    expect(searchTools(store, bot, { query: hidden }).items.some((item) => item.action === hidden)).toBe(false);
+  }
+  for (const visible of ["memory.find", "memory.open", "memory.source", "memory.save", "memory.delete", "memory.write"]) {
+    expect(searchTools(store, bot, { query: visible }).items[0]?.action).toBe(visible);
+  }
+  expect(searchTools(store, bot, { query: "memory.write" }).items[0]?.description).toContain("scope=context");
+  expect(evaluateTool(store, bot, { action: "memory.search", query: "旧查询" }).approvalRequired).toBe(false);
+  expect(evaluateTool(store, bot, { action: "memory.read", documentId: "doc-1" }).approvalRequired).toBe(false);
   const result = searchTools(store, bot, { query: "routine.save" });
   expect(result.items[0]).toMatchObject({ action: "routine.save", common: false, parameters: {
     required: ["action", "name", "prompt", "scheduleKind"],
@@ -126,7 +136,8 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   // 1400 → 1430: cli.send doneWhen and cli.review verdict (allowed verdicts are checked in tool-args.ts, not the schema).
   // 1430 → 1470: cli.start worktree/branch/baseBranch and cli.send/cli.review dispatchId so tool.search matches runtime args.
   // Versioned job targets, undo batches and activity filters are part of the provider contract.
-  expect(tokens(brokerDeclaration)).toBeLessThan(1640);
+  // 1640 → 1680: unified memory fields (project, ref, purge) so tool.search matches runtime args.
+  expect(tokens(brokerDeclaration)).toBeLessThan(1680);
   for (const entry of toolCatalog) for (const key of entry.fields.split(" ").filter(Boolean))
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
   const { store: schemaStore, bot: schemaBot } = directoryFixture();
@@ -165,6 +176,9 @@ it("diagnoses absent required fields without turning optional search fields into
   expect(missingToolArguments("job.start", { title: "写文章" })).toBeUndefined();
   expect(missingToolArguments("tool.search", {})).toBeUndefined();
   expect(missingToolArguments("routine.toggle", { routineId: "r", expectedVersion: 0, enabled: false })).toBeUndefined();
+  expect(missingToolArguments("memory.delete", { action: "memory.delete" })).toMatchObject({ fields: ["ref"] });
+  expect(missingToolArguments("memory.delete", { action: "memory.delete", ref: "memory:1" })).toBeUndefined();
+  expect(missingToolArguments("memory.delete", { action: "memory.delete", documentId: "memory:1" })).toBeUndefined();
 });
 
 it.each(["openai", "anthropic"] as const)("preserves query and pagination and returns different pages through the %s worker", async (provider) => {

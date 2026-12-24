@@ -36,7 +36,10 @@ export function protectedResults(items: Projection, current: number) {
     for (const msg of items[i].messages) if (msg.role === 'assistant') {
       for (const part of msg.content) if (part.type === 'toolCall') {
         latest = i;
-        if (part.arguments.action === 'memory.search' && String(part.arguments.query).startsWith('entry:')) protectedIds.add(part.id);
+        if (
+          (part.arguments.action === 'memory.search' && String(part.arguments.query).startsWith('entry:')) ||
+          (part.arguments.action === 'memory.source' && String(part.arguments.ref).startsWith('entry:'))
+        ) protectedIds.add(part.id);
       }
     }
   }
@@ -55,7 +58,7 @@ export function localContext(items: Projection, current: number, toFree: number)
     const { sourceEntry } = items[index];
     const message = rows[index][0];
     if (message?.role !== 'toolResult' || keep(index, message.toolCallId)) continue;
-    const text = `工具结果已临时收起（${message.isError ? '失败' : '已返回'}）。用 memory.search 查询 entry:${sourceEntry.id} 分页读取原文，不要重新执行。`;
+    const text = `工具结果已临时收起（${message.isError ? '失败' : '已返回'}）。用 memory.source(ref="entry:${sourceEntry.id}") 分页读取原文，不要重新执行。`;
     const content = [{ type: 'text' as const, text }];
     const saving = tokens(message.content) - tokens(content);
     if (saving <= 0) continue;
@@ -81,7 +84,7 @@ export function localContext(items: Projection, current: number, toFree: number)
     if (!removed.length) continue;
     const pointer: Message = {
       role: 'custom', customType: 'nex.deferred', display: false, timestamp: 0,
-      content: '以上为历史请求，回复已临时收起。先用 memory.search 查原文，不要重复执行。' + refs.join('，'),
+      content: '以上为历史请求，回复已临时收起。先用 memory.source 查原文，不要重复执行。' + refs.join('，'),
     };
     const saving = before - tokens(pointer);
     if (saving <= 0) continue;

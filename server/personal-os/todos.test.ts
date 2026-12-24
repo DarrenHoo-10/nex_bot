@@ -329,7 +329,7 @@ describe("durable unified todos", () => {
     expect(f.app.store.all("SELECT * FROM todo_runs")).toHaveLength(0);
     const prompt = JSON.stringify(f.model.requests[0].body);
     expect(prompt).toContain("todo.save");
-    expect(prompt).toContain("不能用 memory.write");
+    expect(prompt).toContain("不能用 memory.save");
     expect(prompt).toContain("todoId");
     await f.restart();
     expect(f.module().tool(call, draft)).toMatchObject({ saved: true, item: { id: original.id, version: original.version } });
