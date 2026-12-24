@@ -125,7 +125,7 @@ final class WaitingQueueTests: XCTestCase {
         }
         request.detail = nil
         XCTAssertFalse(request.permissionContent.canAllow(inConversation: true))
-        request.detail = prefix + String(repeating: "a", count: 2200) + #"Z"}"#
+        request.detail = prefix + String(repeating: "a", count: 1997) + #"Z"}"#
         let complete = request.permissionContent
         XCTAssertTrue(complete.canAllow(inConversation: false))
         XCTAssertNil(complete.raw)
@@ -183,16 +183,18 @@ final class WaitingQueueTests: XCTestCase {
             detail: "Read file", expiresAt: 100)
         XCTAssertEqual(request.permissionContent.raw, request.summary)
         XCTAssertTrue(request.permissionContent.canAllow(inConversation: false))
+        request.key = "device:codex:session"
         request.tool = "shell"
         request.summary = "git init probe2"
         request.detail = "Would you like to run the following command?\nReason: create the repository"
         XCTAssertEqual(request.permissionContent.command, "git init probe2")
         XCTAssertEqual(request.permissionContent.notes, [request.detail!])
         XCTAssertTrue(request.permissionContent.canAllow(inConversation: false))
+        request.key = "device:claude:session"
         request.tool = "Bash command"
         request.summary = "Initialize a new git repository named probe-repo"
         request.detail = "git init probe-repo\nThis command requires approval"
-        XCTAssertEqual(request.permissionContent.command, "git init probe-repo")
+        XCTAssertEqual(request.permissionContent.command, request.detail)
         XCTAssertTrue(request.permissionContent.notes.contains(request.summary))
         request.tool = "Bash"
         request.summary = "pwd"
@@ -253,17 +255,20 @@ final class WaitingQueueTests: XCTestCase {
     }
 
     func testSurrogateBoundaryAndSummaryLimits() {
-        var request = CliRequest(id: "p", key: "a", tool: "Bash", summary: "pwd", expiresAt: 100)
+        var request = CliRequest(id: "p", key: "d:claude:s", tool: "Bash command", summary: "pwd", expiresAt: 100)
         for length in [3999, 4000] {
             request.detail = "pwd" + String(repeating: "x", count: length - 3)
             XCTAssertTrue(request.permissionContent.incomplete)
             XCTAssertFalse(request.permissionContent.canAllow(inConversation: false))
             XCTAssertFalse(request.permissionContent.canAllow(inConversation: true, always: true))
         }
-        request.detail = #"{"command":"pwd"}"#
+        request.tool = "Bash"
         for text in [String(repeating: "x", count: 2047), String(repeating: "😀", count: 512)] {
             request.summary = text
-            XCTAssertTrue(request.permissionContent.incomplete)
+            request.detail = nil
+            XCTAssertEqual(request.permissionContent.result, .partial)
+            request.detail = #"{"command":"pwd"}"#
+            XCTAssertEqual(request.permissionContent.result, .full)
         }
     }
 

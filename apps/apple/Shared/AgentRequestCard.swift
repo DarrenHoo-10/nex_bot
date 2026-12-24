@@ -1003,7 +1003,7 @@ private extension AgentRequestCard {
                         Button("打开会话", action: actions.open)
                     }
                     Button("先聊两句") { submit(.discuss) }
-                    if !content.incomplete && request.offersAlways {
+                    if request.offersAlways && content.canAllow(inConversation: actions.inConversation, always: true) {
                         Button("本会话都允许") { submit(.allow, always: true) }
                     }
                 }

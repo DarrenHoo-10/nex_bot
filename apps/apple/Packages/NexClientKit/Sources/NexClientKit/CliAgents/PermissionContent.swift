@@ -39,22 +39,107 @@ public struct PermissionContent: Sendable {
     public private(set) var originalDirectory: String?
     public private(set) var hasBody = false
 
+    public enum Result: String, Sendable { case full, partial, none }
+    public var result: Result { !hasBody ? .none : incomplete ? .partial : .full }
+
     public func canAllow(inConversation: Bool, always: Bool = false) -> Bool {
-        hasBody && (!incomplete || (inConversation && !always))
+        if always { return inConversation && result == .full }
+        return result == .full || (inConversation && result == .partial)
     }
 
-    init(detail: String?, summary: String, shell: Bool, editsFiles: Bool, tool: String) {
+    static func isShell(_ key: String) -> Bool {
+        ["bash", "bash command", "shell", "exec", "terminal", "command", "powershell", "run_command",
+         "device.exec", "shell_command", "exec_command", "run_shell_command", "commandexecution", "antigravity"].contains(key)
+    }
+
+    static func editsFiles(_ key: String) -> Bool {
+        ["edit", "write", "patch", "replace", "filechange"].contains(where: key.contains)
+            && !key.hasPrefix("mcp") && !key.hasPrefix("connector.")
+    }
+
+    // The hook clips nested inputs before serializing them. Valid JSON can
+    // therefore be incomplete even well below the outer transport limit.
+    private static func reachedLimit(_ value: Any) -> Bool {
+        if let string = value as? String { return string.utf16.count >= 1999 }
+        if let list = value as? [Any] { return list.count >= 50 || list.contains(where: reachedLimit) }
+        if let object = value as? [String: Any] {
+            return object.count >= 50 || object.contains { $0.key.utf16.count >= 1999 || reachedLimit($0.value) }
+        }
+        return false
+    }
+
+    private static let commandKeys = ["command", "cmd", "CommandLine"]
+    private static func commandValue(_ value: Any?, partial: Bool) -> String? {
+        if let value = value as? String, !(partial ? value : value.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty {
+            return value
+        }
+        if let argv = value as? [String], let executable = argv.first, !executable.isEmpty {
+            return argv.map(quoted).joined(separator: " ")
+        }
+        return nil
+    }
+
+    // Decode only top-level fields. A quoted example inside a description or
+    // an argument nested under a different key must never authorize a command.
+    private static func partialCommand(_ text: String) -> String? {
+        guard text.first == "{" else { return nil }
+        var stack = [Character]()
+        var quoted = false, escape = false
+        var lastFieldEnd: String.Index?
+        for index in text.indices {
+            let c = text[index]
+            if escape { escape = false }
+            else if quoted && c == "\\" { escape = true }
+            else if c == "\"" { quoted.toggle() }
+            else if !quoted {
+                switch c {
+                case "{": stack.append("}")
+                case "[": stack.append("]")
+                case "}", "]": guard stack.popLast() == c else { return nil }
+                case "," where stack.count == 1: lastFieldEnd = index
+                default: break
+                }
+            }
+        }
+        var candidates: [String] = []
+        if !stack.isEmpty {
+            var prefix = text
+            if quoted {
+                if escape { prefix.removeLast() }
+                else if let range = prefix.range(of: #"\\u[0-9a-fA-F]{0,3}$"#, options: .regularExpression) {
+                    prefix.removeSubrange(range)
+                }
+                prefix += "\""
+            }
+            candidates.append(prefix + String(stack.reversed()))
+        }
+        if let lastFieldEnd { candidates.append(String(text[..<lastFieldEnd]) + "}") }
+        for candidate in candidates {
+            guard let fields = try? JSONSerialization.jsonObject(with: Data(candidate.utf8)) as? [String: Any] else { continue }
+            for key in commandKeys {
+                if let value = commandValue(fields[key], partial: true) { return value }
+            }
+        }
+        return nil
+    }
+
+    init(detail: String?, summary: String, engine: String, tool: String) {
         let title = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shell = Self.isShell(key), editsFiles = Self.editsFiles(key)
         let text = detail ?? ""
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let terminal = body.contains("Would you like to run the following command?")
-        // Some senders limit UTF-8 bytes, others UTF-16 units. An emoji may straddle the boundary.
-        let shortSummary = summary.utf8.count < 2045 && summary.utf16.count < 2047 &&
-            !(key == "shell" && !terminal && (999...1000).contains(summary.utf16.count)) && !title.hasSuffix("…")
-        let clipped = text.utf16.count >= 3999 || body.hasSuffix("…")
+        let missing = body.isEmpty || body == "null"
+        let clipped = text.utf16.count >= 3999
+        var usesSummary = false
+        let json = missing ? nil : try? JSONSerialization.jsonObject(with: Data(text.utf8))
         defer {
-            if clipped || !shortSummary { incomplete = true }
+            let summaryLimit = engine == "claude" && key == "bash"
+                ? summary.utf8.count >= 2045 || summary.utf16.count >= 1999
+                : summary.utf16.count >= 2047
+            if clipped || (usesSummary && summaryLimit) || json.map(Self.reachedLimit) == true {
+                incomplete = true
+            }
             let visible = [command, raw].compactMap { $0 } + notes + fields + grants + operations
                 + diffs.map(\.path)
             if !title.isEmpty && !visible.contains(where: { $0.contains(title) }) {
@@ -62,71 +147,82 @@ public struct PermissionContent: Sendable {
             }
         }
 
-        if !body.isEmpty { raw = text }
+        if !missing { raw = text }
         if key == "write", let prefix = Self.writePrefix(text) {
             raw = (prefix.path.map { $0 + "\n\n" } ?? "") + prefix.text
             hasBody = true
             return
         }
-        if body.first != "{" && body.first != "[" {
-            if key == "shell", terminal {
-                guard !title.isEmpty, !Self.reasonOnly(title) else { return }
+        if shell, json == nil || (engine == "claude" && key == "bash command" && !(json is [String: Any])) {
+            if let prefix = Self.partialCommand(String(text.drop(while: \.isWhitespace))) {
+                command = prefix
+                otherArguments = text
+                raw = nil
+                hasBody = true
+                return
+            }
+            // A clipped object containing only a description has no command.
+            // Plain shell groups and tests can also start with a brace or bracket.
+            if body.range(of: #"^\{\s*""#, options: .regularExpression) != nil { return }
+            if engine == "claude", key == "bash command", !missing {
+                command = text
+            } else if engine == "codex", key == "shell", !title.isEmpty,
+                      !body.hasPrefix("{"), !body.hasPrefix("[") {
                 command = summary
-                notes = [text]
-                raw = nil
-            } else if shell {
-                // Hooks may omit identical detail. Terminal Bash instead puts
-                // the explanation in summary and the actual command in detail.
-                let source = body.isEmpty && key == "bash" ? summary : text
-                guard !Self.reasonOnly(source), key != "shell" else { return }
-                if key == "bash command", source.hasSuffix("\nThis command requires approval") {
-                    command = String(source.dropLast("\nThis command requires approval".count))
-                    notes = ["This command requires approval"]
-                } else {
-                    command = source
-                }
-                raw = nil
-            } else if editsFiles {
-                guard !body.isEmpty else { return }
-                hasBody = TextDiff.looksLikePatch(text)
+                usesSummary = true
+                if !missing { notes = [text] }
+            } else if engine == "claude", key == "bash", missing, !title.isEmpty {
+                command = summary
+                usesSummary = true
+            } else { return }
+            raw = nil
+            hasBody = true
+            incomplete = false
+            return
+        }
+        if !shell && body.first != "{" && body.first != "[" {
+            if editsFiles {
+                guard !missing else { return }
+                hasBody = TextDiff.looksLikePatch(text) || body.hasPrefix("*** ") || body.hasPrefix("--- ")
                 guard !clipped, let patch = PermissionPatch(text) else { return }
                 fileOperations = patch.operations
                 fileCount = patch.paths.count
                 diffs = patch.files
                 raw = nil
-            } else if key == "read" && (body == "Read file" || body.isEmpty) {
+            } else if key == "read" && (body == "Read file" || missing) {
                 guard !title.isEmpty, !Self.reasonOnly(title), title != "Read file" else { return }
                 raw = summary
-                if !body.isEmpty { notes = [body] }
+                usesSummary = true
+                if !missing { notes = [body] }
             } else {
-                guard !body.isEmpty, !Self.reasonOnly(body) else { return }
+                guard !missing, !Self.reasonOnly(body), body != tool else { return }
             }
             hasBody = true
             incomplete = false
             return
         }
-        guard var args = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-              !args.isEmpty else {
-            // A partial payload must still identify a real operation.
-            let names = shell ? ["command", "cmd"] : ["content", "new_string", "patch", "edits", "changes"]
-            hasBody = names.contains { name in
-                body.range(of: "\"\(name)\"\\s*:\\s*(?:\"[^\"\\s]|\\[\\s*[^\\]]|\\{\\s*\")", options: .regularExpression) != nil
+        guard var args = json as? [String: Any], !args.isEmpty else {
+            if editsFiles {
+                hasBody = ["content", "new_string", "patch", "input", "diff", "edits", "changes"].contains { name in
+                    body.range(of: "\"\(name)\"\\s*:\\s*(?:\"[^\"\\s]|\\[\\s*[^\\]]|\\{\\s*\")", options: .regularExpression) != nil
+                }
             }
             return
         }
         if shell {
-            let field = args["command"] == nil ? "cmd" : "command"
-            let value = args.removeValue(forKey: field)
-            if let string = value as? String {
-                guard !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                command = string
-            } else if let argv = value as? [String], let executable = argv.first, !executable.isEmpty {
-                command = argv.map(Self.quoted).joined(separator: " ")
-            } else { return }
+            guard let field = Self.commandKeys.first(where: { Self.commandValue(args[$0], partial: false) != nil }) else { return }
+            command = Self.commandValue(args.removeValue(forKey: field), partial: false)
         } else if editsFiles {
+            // Never consume only the first operation when multiple edit
+            // representations were supplied in the same payload.
+            let sources = ["patch", "input", "diff", "changes", "edits", "new_string", "content"]
+            if sources.filter({ args[$0] != nil }).count > 1 {
+                hasBody = true
+                return
+            }
             if let patchKey = ["patch", "input", "diff"].first(where: { args[$0] is String }),
                let patchText = args[patchKey] as? String {
-                hasBody = TextDiff.looksLikePatch(patchText)
+                hasBody = !patchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 guard !clipped, let patch = PermissionPatch(patchText) else { return }
                 fileOperations = patch.operations
                 fileCount = patch.paths.count
@@ -156,19 +252,28 @@ public struct PermissionContent: Sendable {
                 fields = Self.rows(changes, grant: false)
                 args.removeValue(forKey: "changes")
             } else {
-                let files = CliToolEdits.permissionDiffs(tool: tool, detail: text, fullPreview: true) ?? []
-                hasBody = !files.isEmpty
-                guard !clipped, !files.isEmpty, files.allSatisfy({ !$0.path.isEmpty }) else { return }
-                let consumed = Set(["file_path", "path", "old_string", "new_string", "content"])
+                let edits = CliToolEdits.permissionEdits(tool: tool, detail: text)
+                hasBody = !edits.isEmpty || ["edits", "new_string", "content"].contains { args[$0] != nil }
+                guard !clipped, !edits.isEmpty, edits.allSatisfy({ !$0.path.isEmpty }) else { return }
                 if let entries = args["edits"] {
-                    guard let edits = entries as? [[String: Any]], edits.count == files.count else { return }
-                    let extras = edits.map { $0.filter { !["old_string", "new_string"].contains($0.key) } }
+                    guard let entries = entries as? [[String: Any]], entries.count == edits.count else { return }
+                    let extras = entries.map { $0.filter { !["old_string", "new_string"].contains($0.key) } }
                     if extras.allSatisfy(\.isEmpty) { args.removeValue(forKey: "edits") }
                     else { args["edits"] = extras }
                 }
+                var files: [DiffFile] = []
+                for edit in edits {
+                    guard let after = edit.after else { return }
+                    let before = edit.before ?? ""
+                    let file = TextDiff.diffFile(path: edit.path, before: before, after: after)
+                    if file.added == 0 && file.removed == 0 && !before.utf8.elementsEqual(after.utf8) {
+                        fields.append(edit.path + "：只改了换行格式")
+                    } else { files.append(file) }
+                }
+                let consumed = Set(["file_path", "path", "old_string", "new_string", "content"])
                 args = args.filter { !consumed.contains($0.key) }
                 diffs = files
-                fileCount = Set(files.map(\.path)).count
+                fileCount = Set(edits.map(\.path)).count
             }
         } else if args.keys.allSatisfy({ ["description", "reason", "title", "cwd"].contains($0) }) {
             return
@@ -188,8 +293,9 @@ public struct PermissionContent: Sendable {
             }
         }
         if shell || editsFiles {
-            if let path = args["cwd"] as? String {
-                args.removeValue(forKey: "cwd")
+            let directoryKey = args["cwd"] == nil ? "Cwd" : "cwd"
+            if let path = args[directoryKey] as? String {
+                args.removeValue(forKey: directoryKey)
                 if !path.isEmpty { originalDirectory = path; directory = Self.shortPath(path) }
             }
             for key in ["description", "reason"] {
@@ -198,8 +304,6 @@ public struct PermissionContent: Sendable {
                     if !note.isEmpty && !notes.contains(note) { notes.append(note) }
                 }
             }
-        }
-        if shell || editsFiles {
             if !args.isEmpty, let data = try? JSONSerialization.data(withJSONObject: args,
                                               options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]) {
                 otherArguments = String(decoding: data, as: UTF8.self)

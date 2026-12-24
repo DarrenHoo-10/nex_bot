@@ -39,7 +39,7 @@ struct PhonePermissionView: View {
                 if let reason, !reason.isEmpty, !content.notes.contains(reason) { Text(verbatim: reason) }
                 ForEach(content.grants, id: \.self) { Text(verbatim: $0).foregroundStyle(Theme.approval) }
                 if content.incomplete {
-                    Text(content.hasBody ? "内容太长，这里只显示了开头" : "未收到完整内容")
+                    Text(content.hasBody ? "内容太长，这里只显示了开头" : "没有收到具体内容，请到电脑上确认")
                         .foregroundStyle(Theme.approval)
                 }
             }

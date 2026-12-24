@@ -163,14 +163,8 @@ public struct WaitingQueue: Equatable, Sendable {
 
 public extension CliRequest {
     private var toolKey: String { tool.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var shell: Bool {
-        ["bash", "bash command", "shell", "exec", "terminal", "command", "powershell", "run_command",
-         "device.exec", "shell_command", "exec_command", "run_shell_command", "commandexecution"].contains(toolKey)
-    }
-    private var editsFiles: Bool {
-        ["edit", "write", "patch", "replace", "filechange"].contains(where: toolKey.contains)
-            && !toolKey.hasPrefix("mcp") && !toolKey.hasPrefix("connector.")
-    }
+    private var shell: Bool { PermissionContent.isShell(toolKey) }
+    private var editsFiles: Bool { PermissionContent.editsFiles(toolKey) }
     private var arguments: [String: Any]? {
         guard let detail else { return nil }
         return (try? JSONSerialization.jsonObject(with: Data(detail.utf8))) as? [String: Any]
@@ -184,10 +178,9 @@ public extension CliRequest {
     private var singleActionPreview: String {
         let summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         if shell {
-            let args = arguments
-            let raw = args?["command"] ?? args?["cmd"]
-            let command = raw as? String ?? (raw as? [String])?.joined(separator: " ") ?? (toolKey == "bash command" ? detail : nil)
-            return "要运行 " + (command ?? (summary.isEmpty ? detail ?? tool : summary))
+            let content = permissionContent
+            if let command = content.command { return "要运行 " + command }
+            return summary.isEmpty ? "要使用 " + tool : summary
         }
         if editsFiles {
             let args = arguments
@@ -207,7 +200,8 @@ public extension CliRequest {
     }
 
     var permissionContent: PermissionContent {
-        PermissionContent(detail: detail, summary: summary, shell: shell, editsFiles: editsFiles, tool: tool)
+        let parts = key.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        return PermissionContent(detail: detail, summary: summary, engine: parts.count == 3 ? String(parts[1]) : "", tool: tool)
     }
 }
 

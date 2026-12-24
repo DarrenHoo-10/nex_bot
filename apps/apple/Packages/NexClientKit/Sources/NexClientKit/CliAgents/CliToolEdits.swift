@@ -186,6 +186,10 @@ public enum CliToolEdits {
         return CliToolDiffResult(files: files, clipped: list.contains { $0.clipped == true })
     }
 
+    static func permissionEdits(tool: String, detail: String) -> [CliToolEdit] {
+        parseEdits(name: tool, value: .string(detail), bounded: false) ?? []
+    }
+
     /// The change a file-editing permission would make, read from the request's `detail` JSON arguments.
     public static func permissionDiffs(tool: String, detail: String?, fullPreview: Bool = false) -> [DiffFile]? {
         guard let detail, !detail.isEmpty else { return nil }
