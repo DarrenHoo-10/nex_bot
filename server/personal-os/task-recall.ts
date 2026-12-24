@@ -137,7 +137,8 @@ export class TaskRecall {
       if (!flight.abandoned && !signal?.aborted && flight.invalidatedRefs.size && blockMentionsRefs(value, flight.invalidatedRefs)) {
         flight.invalidatedRefs.clear();
         value = await this.compute(task, source, signal);
-        if (flight.invalidatedRefs.size && blockMentionsRefs(value, flight.invalidatedRefs)) return value;
+        // Hit again: this request goes without a list, nothing is stored and the next request looks again.
+        if (blockMentionsRefs(value, flight.invalidatedRefs)) return { block: '', tokens: 0, status: 'empty', refs: [], inputSeq: source.seq };
       }
       return flight.abandoned ? (this.get(taskId) ?? value) : signal?.aborted ? value : this.commitSafe(taskId, String(task.bot_id), value);
     };

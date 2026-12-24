@@ -344,6 +344,13 @@ describe('recall once per task', () => {
     app.runtime.memory.personal.withdrawAsOwner(`memory:${autoMemId}`);
     expect(task(app, tAuto)).toBeUndefined(); expect(app.runtime.recalls.get(tAuto)).toBeUndefined();
 
+    // Background organising retires entries it merged; that is no deletion, so what a task was given stays on record.
+    const merged = remember(app, botB, '白鹭整理条目', '白鹭整理条目第一句。细节正文。');
+    const tMerged = await turn(app, botB, '查询白鹭整理条目内容', 'del-merged');
+    expect(JSON.parse(String(task(app, tMerged)!.refs_json))).toContain(`memory:${merged}`);
+    app.runtime.memory.personal.retire([merged]);
+    expect(JSON.parse(String(task(app, tMerged)!.refs_json))).toContain(`memory:${merged}`);
+
     // A running task recomputes on its next model request after a listed item is deleted mid-task.
     const stayDoc = app.runtime.memory.write(botA, { title: '琥珀保留文档', content: '琥珀保留第一句。', scope: 'workspace' });
     const goneDoc = app.runtime.memory.write(botA, { title: '琥珀待删文档', content: '琥珀待删第一句。', scope: 'workspace' });
