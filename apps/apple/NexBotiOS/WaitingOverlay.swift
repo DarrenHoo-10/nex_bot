@@ -9,7 +9,7 @@ struct WaitingActions {
     let open: () -> Void
     let busy: (Bool) -> Void
     let answered: () -> Void
-    let guidanceFailed: () -> Void
+    let guidanceFailed: (_ explicitlyUnknown: Bool) -> Void
 }
 
 /// The presented identity is independent of the queue head. A content change,
@@ -32,6 +32,18 @@ struct WaitingOverlay: View {
     @State private var remote: WaitingItem?
     @State private var discussed: WaitingItem?
     @State private var guidanceFailure: WaitingItem?
+    @State private var uncertainDelivery: WaitingItem?
+    @State private var syncing: WaitingItem?
+
+    private var awaitingSnapshot: Bool { item.request != nil && !ready }
+    private var pinned: Bool {
+        if guidanceFailure == item { return true }
+        guard uncertainDelivery == item, let request = item.request else { return false }
+        if let original = agents.requests.records[request.key]?.first(where: { $0.view == request }) {
+            return original.closed
+        }
+        return ready
+    }
 
     private var ready: Bool { item.approval != nil ? workspace.connection == .connected : agents.waitingReady }
     private var live: Bool { items.contains(item) }
@@ -48,12 +60,21 @@ struct WaitingOverlay: View {
                                  remaining: items.filter { $0.id != item.id }.count, dismiss: close) {
                     item.avatar(workspace, size: 34)
                 } content: {
-                    if guidanceFailure == item {
+                    if pinned {
                         WaitingGuidanceFailure { open(false) }
                     } else if !ready || live || busy {
-                        card(limit: proxy.size.height * 0.4)
-                            .allowsHitTesting(armed == item && ready && live && !busy)
-                            .disabled(armed != item || !ready || !live || busy)
+                        VStack(alignment: .leading, spacing: 0) {
+                            if awaitingSnapshot && syncing == item {
+                                HStack {
+                                    Text("正在同步…").foregroundStyle(Theme.muted)
+                                    Button("重试") { agents.retryWaitingSnapshot() }.frame(minWidth: 44, minHeight: 44)
+                                }
+                                .font(Theme.font(14))
+                            }
+                            card(limit: proxy.size.height * 0.4)
+                                .allowsHitTesting(armed == item && ready && live && !busy)
+                                .disabled(armed != item || !ready || !live || busy)
+                        }
                     } else {
                         WaitingHeading(title: result)
                     }
@@ -70,6 +91,24 @@ struct WaitingOverlay: View {
                 .opacity(presented ? 1 : 0)
             }
         }
+        .task(id: awaitingSnapshot ? item : nil) {
+            syncing = nil
+            guard awaitingSnapshot else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            if !Task.isCancelled { syncing = item }
+        }
+        .onChange(of: pinned) { _, pinned in
+            if pinned { guidanceFailure = item }
+        }
+        .task(id: busy || pinned ? nil : item) {
+            guard !busy, !pinned, let expiry = item.request?.expiresAt ?? item.approval?.row.int("expires_at") else { return }
+            while expiry > PhoneWaitingInbox.now {
+                do { try await Task.sleep(for: .milliseconds(min(60_000, max(1, expiry - PhoneWaitingInbox.now)))) }
+                catch { return }
+            }
+            guard !Task.isCancelled, !busy, !pinned else { return }
+            close()
+        }
         .onAppear {
             withAnimation(.easeOut(duration: reduceMotion ? 0.2 : 0.32)) { presented = true }
         }
@@ -84,7 +123,7 @@ struct WaitingOverlay: View {
             advance()
         }
         .onChange(of: remote) { _, finished in
-            guard finished == item, ready, !live, guidanceFailure != item else { return }
+            guard finished == item, ready, !live, !pinned else { return }
             remote = nil
             advance()
         }
@@ -93,8 +132,8 @@ struct WaitingOverlay: View {
             discussed = nil
             open(true)
         }
-        .task(id: ready && !live && !busy && guidanceFailure != item ? item : nil) {
-            guard ready && !live && !busy && guidanceFailure != item else { return }
+        .task(id: ready && !live && !busy && !pinned ? item : nil) {
+            guard ready && !live && !busy && !pinned else { return }
             try? await Task.sleep(for: .seconds(1))
             if !Task.isCancelled { remote = item }
         }
@@ -120,9 +159,12 @@ struct WaitingOverlay: View {
             nav.inbox.deferItem(item)
             advance()
         }, open: { open(false) }, busy: { active in
-            if active { submitting = item }
+            if active { submitting = item; uncertainDelivery = nil }
             else if submitting == item { submitting = nil }
-        }, answered: { completed = item }, guidanceFailed: { guidanceFailure = item })
+        }, answered: { completed = item }, guidanceFailed: { explicitlyUnknown in
+            if explicitlyUnknown { guidanceFailure = item }
+            else { uncertainDelivery = item }
+        })
         if let request = item.request {
             AgentRequestCard(model: agents, record: CliRequestRecord(view: request), isModal: true,
                              onDiscuss: { discussed = item }, phone: actions)

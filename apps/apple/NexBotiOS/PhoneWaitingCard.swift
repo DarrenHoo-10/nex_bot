@@ -215,7 +215,7 @@ struct WaitingGuidanceFailure: View {
     let open: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("请求已拒绝，但你的说明没有送到").font(Theme.font(15)).foregroundStyle(Theme.danger)
+            Text("请求已关闭，但不确定你的说明有没有送到").font(Theme.font(15)).foregroundStyle(Theme.danger)
             WaitingActionButton(title: "打开会话", action: open).padding(.top, 14)
         }
     }

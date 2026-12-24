@@ -294,6 +294,7 @@ final class WaitingQueueTests: XCTestCase {
         let pushed = CliRequest(id: "new", key: "b", expiresAt: 100)
         store.mergePending([old])
         let previous = state.beginSnapshot()
+        state.finishDirectory()
         state.reset()
         let current = state.beginSnapshot()
         state.apply([], epoch: previous, to: &store)
@@ -302,11 +303,32 @@ final class WaitingQueueTests: XCTestCase {
         state.receivedRequests(for: "b")
         store.setPending("b", [pushed])
         state.receivedResolution(old.id)
+        state.startDirectory()
         state.apply([old], epoch: current, to: &store)
+        XCTAssertFalse(state.ready)
+        state.finishDirectory()
         XCTAssertTrue(state.ready)
         XCTAssertEqual(store.pendingViews(now: 5), [pushed])
         state.reset()
         XCTAssertFalse(state.ready)
+    }
+
+    func testDirectoryFirstAndRetrySchedule() {
+        var state = WaitingConnection()
+        var store = CliRequestStore()
+        state.finishDirectory()
+        XCTAssertFalse(state.ready)
+        XCTAssertEqual((0..<6).map { _ in state.failedAttempt() }, [1, 3, 8, 20, 30, 30])
+        let epoch = state.beginSnapshot()
+        state.apply([], epoch: epoch, to: &store)
+        XCTAssertTrue(state.ready)
+        state.startDirectory()
+        XCTAssertFalse(state.ready)
+        state.reset()
+        state.finishDirectory()
+        state.apply([], epoch: epoch, to: &store)
+        XCTAssertFalse(state.ready)
+        XCTAssertEqual(state.failedAttempt(), 1)
     }
 
     func testUnnumberedNotificationRequiresUniqueMatch() {

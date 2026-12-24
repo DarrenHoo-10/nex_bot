@@ -313,7 +313,8 @@ struct PhoneWaitingHost: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: inbox.current != nil)
-        .onChange(of: phase) { _, value in
+        .onChange(of: phase, initial: true) { _, value in
+            agents.setWaitingBackground(value == .background)
             if value == .background { inbox.feedback = nil }
             if value == .active {
                 wake = PhoneWaitingInbox.now

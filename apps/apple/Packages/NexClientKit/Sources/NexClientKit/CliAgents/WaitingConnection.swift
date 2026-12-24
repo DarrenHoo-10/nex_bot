@@ -4,7 +4,27 @@ import Foundation
 /// Only the HTTP snapshot on this connection can establish an empty queue.
 public struct WaitingConnection: Sendable {
     public private(set) var epoch = 0
-    public private(set) var ready = false
+    public var ready: Bool { directoryComplete && requestsComplete }
+    private var directoryComplete = false
+    private var requestsComplete = false
+    private(set) var failures = 0
+
+    mutating func startDirectory() { directoryComplete = false }
+    mutating func finishDirectory() {
+        directoryComplete = true
+        if ready { failures = 0 }
+    }
+
+    mutating func failedAttempt() -> Int {
+        failures += 1
+        switch failures {
+        case 1: return 1
+        case 2: return 3
+        case 3: return 8
+        case 4: return 20
+        default: return 30
+        }
+    }
     private(set) var updated: Set<CliSessionKey> = []
     private var resolved: Set<String> = []
 
@@ -12,7 +32,9 @@ public struct WaitingConnection: Sendable {
 
     public mutating func reset() {
         epoch &+= 1
-        ready = false
+        directoryComplete = false
+        requestsComplete = false
+        failures = 0
         updated.removeAll()
         resolved.removeAll()
     }
@@ -38,7 +60,8 @@ public struct WaitingConnection: Sendable {
         for key in Set(requests.records.keys).union(groups.keys) where !updated.contains(key) {
             requests.setPending(key, groups[key] ?? [])
         }
-        ready = true
+        requestsComplete = true
+        if ready { failures = 0 }
         updated.removeAll()
         resolved.removeAll()
     }

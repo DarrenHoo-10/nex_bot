@@ -950,8 +950,21 @@ struct AgentRequestCard: View {
         busyAlways = always
         error = ""
         Task {
+            defer {
+                #if os(iOS)
+                phone?.busy(false)
+                #endif
+                busy = nil
+                busyAlways = false
+            }
             do {
-                try await model.answer(request, decision: decision, selection: selection, other: other, always: always)
+                let outcome = try await model.answer(request, decision: decision, selection: selection, other: other, always: always)
+                #if os(iOS)
+                if let phone, decision == .discuss || decision == .skip, outcome == "unknown" {
+                    phone.guidanceFailed(true)
+                    return
+                }
+                #endif
                 if decision == .discuss {
                     onDiscuss?()
                 } else {
@@ -963,18 +976,16 @@ struct AgentRequestCard: View {
                 let message = CliAgentsModel.answerErrorText(error)
                 self.error = message
                 #if os(iOS)
-                if (decision == .discuss || decision == .skip) && CoreError.wrap(error).code == "unknown" {
-                    phone?.guidanceFailed()
+                if decision == .discuss || decision == .skip {
+                    let failure = CoreError.wrap(error)
+                    if failure.code == "unknown" { phone?.guidanceFailed(true) }
+                    else if failure.isDeliveryUncertain || failure.kind == .network { phone?.guidanceFailed(false) }
                 }
                 #endif
                 if (decision == .discuss || decision == .skip || request.tool == "request_user_input_async"), CoreError.wrap(error).code == "unknown" {
                     onGuidanceError?(message)
                 }
             }
-            #if os(iOS)
-            phone?.busy(false)
-            #endif
-            busy = nil; busyAlways = false
         }
     }
 }
