@@ -2377,6 +2377,21 @@ struct AgentNewSessionPage: View {
         .onChange(of: focused) { _, isFocused in
             if isFocused { showPhotoTray = false }
         }
+        #else
+        .fileImporter(
+            isPresented: $showImageImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .failure(let cause):
+                imageError = cause.localizedDescription
+            case .success(let urls):
+                AgentComposerAdd.importImages(urls, to: &images, error: &imageError)
+            }
+        }
+        #endif
+        #if os(iOS)
         if showPhotoTray {
             InlinePhotoTray(
                 maxCount: max(0, ChatAttachment.maxCount - images.count),
@@ -2398,19 +2413,6 @@ struct AgentNewSessionPage: View {
             )
             .padding(.top, 6)
             .transition(.move(edge: .bottom).combined(with: .opacity))
-        }
-        #else
-        .fileImporter(
-            isPresented: $showImageImporter,
-            allowedContentTypes: [.image],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .failure(let cause):
-                imageError = cause.localizedDescription
-            case .success(let urls):
-                AgentComposerAdd.importImages(urls, to: &images, error: &imageError)
-            }
         }
         #endif
         }

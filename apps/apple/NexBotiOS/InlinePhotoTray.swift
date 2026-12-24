@@ -16,46 +16,59 @@ struct InlinePickedPhoto: Sendable {
 private enum InlinePhotoEncoder {
     static let maxBytes = 5 * 1024 * 1024
     static let maxEdge = 1920
+    /// What Core reads as a picture (shared/cli-images.ts).
+    static let uploadableTypes: Set<String> = [UTType.png.identifier, UTType.jpeg.identifier, UTType.webP.identifier]
 
     static func encode(data: Data, name: String, original: Bool) throws -> InlinePickedPhoto {
         let baseName = ((name as NSString).deletingPathExtension).isEmpty
             ? "照片"
             : (name as NSString).deletingPathExtension
+        guard !data.isEmpty else { throw PhotoEncodeError.empty }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            guard data.count <= maxBytes else { throw PhotoEncodeError.readFailed }
+            return InlinePickedPhoto(name: name.isEmpty ? "照片.jpg" : name, data: data)
+        }
         if original {
-            guard !data.isEmpty else { throw PhotoEncodeError.empty }
-            if data.count <= maxBytes {
-                let finalName = name.isEmpty ? "照片.jpg" : name
-                return InlinePickedPhoto(name: finalName, data: data)
+            if let type = CGImageSourceGetType(source) as String?, uploadableTypes.contains(type) {
+                guard data.count <= maxBytes else { throw PhotoEncodeError.originalTooLarge }
+                return InlinePickedPhoto(name: name.isEmpty ? "照片.jpg" : name, data: data)
+            }
+            // HEIC, the iPhone camera's own format, is not read as a picture by Core: keep the size, change the format.
+            let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let width = info?[kCGImagePropertyPixelWidth] as? Int ?? 0, height = info?[kCGImagePropertyPixelHeight] as? Int ?? 0
+            guard max(width, height) > 0 else { throw PhotoEncodeError.readFailed }
+            for quality in [0.95, 0.85, 0.75] {
+                if let jpeg = jpeg(source, edge: max(width, height), quality: quality) {
+                    return InlinePickedPhoto(name: "\(baseName).jpg", data: jpeg)
+                }
             }
             throw PhotoEncodeError.originalTooLarge
         }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            guard !data.isEmpty, data.count <= maxBytes else { throw PhotoEncodeError.readFailed }
-            return InlinePickedPhoto(name: name.isEmpty ? "照片.jpg" : name, data: data)
-        }
         for (edge, quality) in [(maxEdge, 0.82), (maxEdge, 0.68), (1440, 0.72), (1024, 0.68)] {
-            let thumbOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: edge,
-            ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
-                continue
-            }
-            let out = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
-                continue
-            }
-            let destOptions: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: quality,
-                kCGImageDestinationBackgroundColor: CGColor(gray: 1, alpha: 1),
-            ]
-            CGImageDestinationAddImage(destination, cgImage, destOptions as CFDictionary)
-            if CGImageDestinationFinalize(destination), out.length > 0, out.length <= maxBytes {
-                return InlinePickedPhoto(name: "\(baseName).jpg", data: out as Data)
+            if let jpeg = jpeg(source, edge: edge, quality: quality) {
+                return InlinePickedPhoto(name: "\(baseName).jpg", data: jpeg)
             }
         }
         throw PhotoEncodeError.tooLarge
+    }
+
+    /// The first image as an upright JPEG no longer than `edge`; nil when it cannot be made or is over the upload limit.
+    private static func jpeg(_ source: CGImageSource, edge: Int, quality: Double) -> Data? {
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: edge,
+        ]
+        let out = NSMutableData()
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary),
+              let destination = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        let destOptions: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality,
+            kCGImageDestinationBackgroundColor: CGColor(gray: 1, alpha: 1),
+        ]
+        CGImageDestinationAddImage(destination, cgImage, destOptions as CFDictionary)
+        guard CGImageDestinationFinalize(destination), out.length > 0, out.length <= maxBytes else { return nil }
+        return out as Data
     }
 
     static func encode(image: UIImage, original: Bool) throws -> InlinePickedPhoto {

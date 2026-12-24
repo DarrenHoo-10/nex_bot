@@ -28,8 +28,11 @@ internal object PhotoTrayBridge {
     private const val THUMB_WIDTH = 360
     private const val THUMB_HEIGHT = 480
     private const val COMPRESS_MAX_EDGE = 1920
+    private const val ORIGINAL_MAX_EDGE = 8192
     private const val MAX_IMAGE_BYTES = 5 * 1024 * 1024
     private const val MAX_RAW_DECODE_BYTES = 32 * 1024 * 1024
+    /** What Core reads as a picture (shared/cli-images.ts). */
+    private val UPLOADABLE_MIMES = setOf("image/png", "image/jpeg", "image/jpg", "image/webp")
 
     fun photoPermissionsToRequest(): Array<String> = when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
@@ -176,35 +179,43 @@ internal object PhotoTrayBridge {
         val resolver = context.contentResolver
         val detectedMime = resolver.getType(uri)?.substringBefore(';')?.trim().orEmpty()
         val displayName = queryDisplayName(context, uri)?.ifBlank { null } ?: fallbackName
-        if (original) {
+        val sourceMime = detectedMime.ifBlank { inferMime(displayName) }
+        // HEIC and the like are not read as a picture by Core: an original keeps its size and becomes a JPEG.
+        if (original && sourceMime.lowercase() in UPLOADABLE_MIMES) {
             val raw = readBounded(context, uri, MAX_IMAGE_BYTES)
                 ?: throw IllegalStateException("原图超过 5 MB，请取消勾选原图后发送")
             check(raw.isNotEmpty()) { "图片内容为空" }
-            val mime = detectedMime.ifBlank { inferMime(displayName) }
             return JSONObject()
-                .put("name", ensureExtension(displayName, mime))
-                .put("mime", mime)
+                .put("name", ensureExtension(displayName, sourceMime))
+                .put("mime", sourceMime)
                 .put("base64", Base64.encodeToString(raw, Base64.NO_WRAP))
         }
-        val bitmap = decodeScaledBitmap(context, uri, COMPRESS_MAX_EDGE)
+        val bitmap = decodeScaledBitmap(context, uri, if (original) ORIGINAL_MAX_EDGE else COMPRESS_MAX_EDGE)
             ?: run {
                 val raw = readBounded(context, uri, MAX_IMAGE_BYTES)
                     ?: throw IllegalStateException("图片超过 5 MB，请压缩后重试")
                 check(raw.isNotEmpty()) { "图片内容为空" }
-                val mime = detectedMime.ifBlank { inferMime(displayName) }
                 return JSONObject()
-                    .put("name", ensureExtension(displayName, mime))
-                    .put("mime", mime)
+                    .put("name", ensureExtension(displayName, sourceMime))
+                    .put("mime", sourceMime)
                     .put("base64", Base64.encodeToString(raw, Base64.NO_WRAP))
             }
         val compressed = try {
-            compressJpeg(bitmap, quality = 82).let { first ->
-                if (first.size <= MAX_IMAGE_BYTES) first else compressJpeg(bitmap, quality = 68)
+            if (original) {
+                compressJpeg(bitmap, quality = 95).let { first ->
+                    if (first.size <= MAX_IMAGE_BYTES) first else compressJpeg(bitmap, quality = 82)
+                }
+            } else {
+                compressJpeg(bitmap, quality = 82).let { first ->
+                    if (first.size <= MAX_IMAGE_BYTES) first else compressJpeg(bitmap, quality = 68)
+                }
             }
         } finally {
             bitmap.recycle()
         }
-        check(compressed.isNotEmpty() && compressed.size <= MAX_IMAGE_BYTES) { "图片超过 5 MB，请选择更小的图片" }
+        check(compressed.isNotEmpty() && compressed.size <= MAX_IMAGE_BYTES) {
+            if (original) "原图超过 5 MB，请取消勾选原图后发送" else "图片超过 5 MB，请选择更小的图片"
+        }
         val baseName = displayName.substringBeforeLast('.', displayName).ifBlank { "照片" }
         return JSONObject()
             .put("name", "$baseName.jpg")
@@ -294,6 +305,7 @@ internal object PhotoTrayBridge {
         "png" -> "image/png"
         "webp" -> "image/webp"
         "gif" -> "image/gif"
+        "heic", "heif" -> "image/heic"
         else -> "image/jpeg"
     }
 
