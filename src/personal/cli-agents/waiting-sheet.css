@@ -15,38 +15,243 @@
   min-height: 0;
 }
 
-.na-stage .cli-app .na-island-file-ops {
+/* Restore pointer events on the secondary option-detail overlay inside waiting-sheet-stage. */
+.na-stage .cli-app .na-request-detail-overlay,
+.na-stage .cli-app .na-request-detail-card {
+  pointer-events: auto;
+}
+
+/* Shared structured PermissionDetailBody layout (used across mobile sheet, desktop modal, desktop TaskBoard, and BotCollaborationCard). */
+.na-perm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.na-perm-body .na-sheet-code {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 10px 12px;
+  border: 0;
+  box-shadow: none;
+  border-radius: 10px;
+  background: var(--sheet-inset, var(--na-inset, var(--card)));
+  color: var(--na-ink, var(--foreground));
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: calc(var(--nex-vh, 1dvh) * 40);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.na-perm-body .na-sheet-diff-wrap {
+  flex: 0 0 auto;
+  max-height: calc(var(--nex-vh, 1dvh) * 40);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 10px;
+}
+
+.na-perm-body .na-sheet-diff-wrap .code-block {
+  margin: 0;
+}
+
+.na-perm-body .na-sheet-diff-wrap .code-block + .code-block {
+  margin-top: 8px;
+}
+
+.na-perm-body .na-sheet-diff-wrap .diff-block .diff-lines {
+  max-height: none;
+}
+
+.na-perm-body .na-sheet-meta {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.na-perm-body .na-sheet-meta-line {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--na-muted, var(--muted-foreground));
+  overflow-wrap: anywhere;
+}
+
+.na-perm-body .na-sheet-cwd-btn {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--na-muted, var(--muted-foreground));
+  font-size: 12px;
+  line-height: 17px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.na-perm-body .na-sheet-cwd-btn:active {
+  opacity: 0.7;
+}
+
+.na-perm-body .na-sheet-file-ops {
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin-bottom: 6px;
+  padding: 2px 2px 8px;
 }
 
-.na-stage .cli-app .na-island-file-op {
+.na-perm-body .na-sheet-file-ops:last-child {
+  padding-bottom: 2px;
+}
+
+.na-perm-body .na-sheet-file-op {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 18px;
+  font-size: 13px;
+  line-height: 19px;
   font-weight: 500;
   color: var(--na-ink, var(--foreground));
   overflow-wrap: anywhere;
 }
 
-.na-stage .cli-app .na-island-file-op.is-delete {
+.na-perm-body .na-sheet-file-op.is-delete {
   color: var(--destructive);
+  background: transparent;
 }
 
-.na-stage .cli-app .na-island-file-op.is-note {
+.na-perm-body .na-sheet-file-op.is-note {
   font-family: inherit;
   font-weight: 400;
+  color: var(--na-ink, var(--foreground));
 }
 
-.na-stage .cli-app .na-island-trunc-note {
-  display: block;
-  margin-top: 6px;
+.na-perm-body .na-sheet-extra-perms {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+  background: transparent;
+}
+
+.na-perm-body .na-sheet-extra-perm-line {
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--na-warn, var(--warning));
+  overflow-wrap: anywhere;
+}
+
+.na-perm-body .na-sheet-trunc-note {
+  flex: 0 0 auto;
+  padding: 0 2px;
   font-size: 12px;
   line-height: 17px;
   font-weight: 500;
   color: var(--na-warn, var(--warning));
+}
+
+.na-perm-body .na-sheet-other-params {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.na-perm-body .na-sheet-other-params-btn {
+  min-height: 28px;
+  padding: 0 4px;
+  margin-left: -4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--na-muted, var(--muted-foreground));
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.na-perm-body .na-sheet-other-params-btn:active {
+  opacity: 0.7;
+}
+
+.na-perm-body .na-sheet-other-params-raw {
+  flex: 0 0 auto;
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border: 0;
+  box-shadow: none;
+  border-radius: 10px;
+  background: var(--sheet-inset, var(--na-inset, var(--card)));
+  color: var(--na-muted, var(--muted-foreground));
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: calc(var(--nex-vh, 1dvh) * 24);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.na-perm-body .na-sheet-kv {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--sheet-inset, var(--na-inset, var(--card)));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: calc(var(--nex-vh, 1dvh) * 40);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.na-perm-body .na-sheet-kv-row {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  font-size: 13px;
+  line-height: 19px;
+  min-width: 0;
+}
+
+.na-perm-body .na-sheet-kv-row dt {
+  flex: none;
+  margin: 0;
+  color: var(--na-muted, var(--muted-foreground));
+  font-weight: 500;
+}
+
+.na-perm-body .na-sheet-kv-row dd {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  color: var(--na-ink, var(--foreground));
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 @media (max-width: 720px) {
@@ -56,7 +261,8 @@
     -webkit-backdrop-filter: none;
   }
 
-  .na-stage .cli-app .na-request-modal-overlay[data-full-viewport="1"] {
+  .na-stage .cli-app .na-request-modal-overlay[data-full-viewport="1"],
+  .na-stage .cli-app .na-request-detail-overlay[data-full-viewport="1"] {
     top: 0;
     height: calc(var(--nex-vh, 1dvh) * 100);
     pointer-events: auto;
@@ -164,7 +370,7 @@
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    margin: 16px 0 10px;
+    margin: 14px 0 2px;
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-q-sub {
@@ -172,7 +378,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    margin: -4px 0 12px;
+    margin: 0 0 4px;
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-q-subline {
@@ -225,7 +431,7 @@
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-title {
     flex: none;
-    margin: 16px 0 10px;
+    margin: 14px 0 2px;
     font-size: 17px;
     line-height: 24px;
     font-weight: 600;
@@ -244,228 +450,21 @@
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-code {
-    flex: 0 0 auto;
-    margin: 0;
     padding: 12px 14px;
-    border: 0;
-    box-shadow: none;
     border-radius: 12px;
-    background: var(--sheet-inset);
-    color: var(--na-ink, var(--foreground));
-    font-family: var(--font-mono);
-    font-size: 13px;
-    line-height: 20px;
-    font-weight: 400;
-    white-space: pre-wrap;
-    word-break: break-all;
-    max-height: calc(var(--nex-vh, 1dvh) * 40);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    user-select: text;
-    -webkit-user-select: text;
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap {
-    flex: 0 0 auto;
-    max-height: calc(var(--nex-vh, 1dvh) * 40);
-    overflow-y: auto;
-    overscroll-behavior: contain;
     border-radius: 12px;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap .code-block {
-    margin: 0;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap .code-block + .code-block {
-    margin-top: 8px;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap .diff-block .diff-lines {
-    max-height: none;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-meta {
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 0 2px;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-meta-line {
-    font-size: 12px;
-    line-height: 17px;
-    color: var(--na-muted, var(--muted-foreground));
-    overflow-wrap: anywhere;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-cwd-btn {
-    align-self: flex-start;
-    padding: 2px 0;
-    border: 0;
-    background: transparent;
-    color: var(--na-muted, var(--muted-foreground));
-    font-size: 12px;
-    line-height: 17px;
-    text-align: left;
-    overflow-wrap: anywhere;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-cwd-btn:active {
-    opacity: 0.7;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-file-ops {
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 2px 2px 8px;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-file-ops:last-child {
-    padding-bottom: 2px;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-file-op {
-    padding: 0;
-    border-radius: 0;
-    background: transparent;
-    font-family: var(--font-mono);
-    font-size: 13px;
-    line-height: 19px;
-    font-weight: 500;
-    color: var(--na-ink, var(--foreground));
-    overflow-wrap: anywhere;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-file-op.is-delete {
-    color: var(--destructive);
-    background: transparent;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-file-op.is-note {
-    font-family: inherit;
-    font-weight: 400;
-    color: var(--na-ink, var(--foreground));
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-extra-perms {
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 0 2px;
-    background: transparent;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-extra-perm-line {
-    font-size: 12px;
-    line-height: 18px;
-    font-weight: 500;
-    color: var(--na-warn, var(--warning));
-    overflow-wrap: anywhere;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-trunc-note {
-    flex: 0 0 auto;
-    padding: 0 2px;
-    font-size: 12px;
-    line-height: 17px;
-    font-weight: 500;
-    color: var(--na-warn, var(--warning));
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-other-params {
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-other-params-btn {
     min-height: 32px;
-    padding: 0 4px;
-    margin-left: -4px;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--na-muted, var(--muted-foreground));
-    font-size: 12px;
-    line-height: 18px;
-    font-weight: 500;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-other-params-btn:active {
-    opacity: 0.7;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-other-params-raw {
-    flex: 0 0 auto;
-    width: 100%;
-    margin: 0;
-    padding: 10px 12px;
-    border: 0;
-    box-shadow: none;
-    border-radius: 10px;
-    background: var(--sheet-inset);
-    color: var(--na-muted, var(--muted-foreground));
-    font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 18px;
-    white-space: pre-wrap;
-    word-break: break-all;
-    max-height: calc(var(--nex-vh, 1dvh) * 24);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    user-select: text;
-    -webkit-user-select: text;
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-kv {
-    flex: 0 0 auto;
-    margin: 0;
     padding: 10px 14px;
     border-radius: 12px;
-    background: var(--sheet-inset);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    max-height: calc(var(--nex-vh, 1dvh) * 40);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-kv-row {
-    display: flex;
-    align-items: baseline;
-    gap: 2px;
-    font-size: 13px;
-    line-height: 19px;
-    min-width: 0;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-kv-row dt {
-    flex: none;
-    margin: 0;
-    color: var(--na-muted, var(--muted-foreground));
-    font-weight: 500;
-  }
-
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-kv-row dd {
-    flex: 1 1 0;
-    min-width: 0;
-    margin: 0;
-    color: var(--na-ink, var(--foreground));
-    overflow-wrap: anywhere;
-    user-select: text;
-    -webkit-user-select: text;
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-status-box {
@@ -554,12 +553,10 @@
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-options {
+    flex: 0 0 auto;
     display: flex;
     flex-direction: column;
     gap: 8px;
-    max-height: calc(var(--nex-vh, 1dvh) * 46);
-    overflow-y: auto;
-    overscroll-behavior: contain;
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-opt-row {
@@ -605,7 +602,10 @@
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-opt-label {
-    display: block;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
     font-size: 15px;
     line-height: 21px;
     font-weight: 500;
@@ -614,7 +614,10 @@
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-opt-copy small {
-    display: block;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
     font-size: 13px;
     line-height: 18px;
     font-weight: 400;
@@ -755,6 +758,22 @@
     margin-top: 12px;
     max-height: calc(var(--nex-vh, 1dvh) * 52);
     overflow-y: auto;
+  }
+}
+
+@media (max-width: 720px) and (max-height: 540px) {
+  .na-stage .cli-app .cli-request.na-island.is-modal.is-mobile-sheet {
+    max-height: calc(var(--nex-vh, 1dvh) * 94);
+    padding: 6px 18px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .na-stage .cli-app .is-mobile-sheet .na-request-grabber {
+    margin: 0 auto 8px;
+  }
+
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-single,
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-two {
+    margin-top: 10px;
   }
 }
 
