@@ -53,4 +53,34 @@ describe("references of a reply", () => {
     expect(refs.items[0].excerpt.endsWith("…")).toBe(true);
     expect(plainText("### 标题\n**粗体** `代码`")).toBe("标题 粗体 代码");
   });
+
+  it("cards new unified memory.search hits and memory.read opens while folding duplicates", () => {
+    const refs = taskReferences([
+      call("memory.search", {
+        hits: [
+          { ref: "memory:p1", title: "迁移预演", date: "2026-12-24", source: "nex_bot", conclusion: "发布前先在副本上演练。" },
+          { ref: "memory:n1", title: "发版笔记", date: "2026-12-24", source: "笔记", conclusion: "优先使用 release 分支。" },
+          { ref: "memory:d1", title: "架构手册", date: "2026-12-24", source: "知识库", conclusion: "Core 只监听回环地址。" },
+          { ref: "memory:m1", title: "沟通偏好", date: "2026-12-24", source: "小助手的记忆", conclusion: "回复保持简短。" },
+          { ref: "episode:e1", title: "上周复盘", date: "2026-12-23", source: "对话档案", conclusion: "决定拆成两步上线。" },
+        ],
+        messages: [{ role: "user", content: "之前约定的发布流程是什么？", created_at: 20 }],
+        hint: "看正文：memory.read",
+      }),
+      call("memory.read", { id: "m1", ref: "memory:m1", title: "沟通偏好", content: "回复保持简短，直接给结论。", source: "小助手的记忆", updatedAt: 10 }),
+      call("memory.read", { id: "n2", ref: "memory:n2", title: "补充笔记", content: "禁止直推 main。", source: "笔记", updatedAt: 12 }),
+      call("memory.read", { id: "e2", ref: "episode:e2", title: "另一段复盘", content: "结论内容", endedAt: 15 }),
+    ], 50)!;
+    expect(refs.total).toBe(8);
+    expect(refs.items.map(item => [item.kind, item.title, item.source, item.target])).toEqual([
+      ["document", "迁移预演", "nex_bot", "document:p1"],
+      ["memory", "发版笔记", "笔记", undefined],
+      ["document", "架构手册", "知识库", "document:d1"],
+      ["memory", "沟通偏好", "小助手的记忆", "memory:m1"],
+      ["episode", "上周复盘", "对话档案", undefined],
+      ["message", "你说过", "聊天记录", undefined],
+      ["memory", "补充笔记", "笔记", undefined],
+      ["episode", "另一段复盘", "对话档案", undefined],
+    ]);
+  });
 });

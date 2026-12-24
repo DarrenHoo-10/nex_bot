@@ -155,6 +155,27 @@ export class Retrieval {
   }
   private trim(cache: Map<string, unknown>) { while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!); }
 
+  /** Runs the configured reranker with short-lived caching and assistant_usage billing; returns null when disabled or aborted. */
+  async scoreRerank(
+    query: string,
+    documents: string[],
+    options: { botId?: string; taskId?: string; signal?: AbortSignal } = {},
+  ): Promise<{ scores: Array<number | undefined> } | null> {
+    const reranker = this.config.rerank();
+    if (!reranker || !documents.length || options.signal?.aborted) return null;
+    const clipped = query.slice(-QUERY_CHARS);
+    // Scores are a pure function of the model, query and texts, so a repeat (e.g. the next model request of a task) needs no call.
+    const key = hash(JSON.stringify([reranker.baseUrl, reranker.model, reranker.format, clipped, documents])), cached = this.reranks.get(key);
+    if (cached && now() - cached.at < CACHE_MS) return { scores: cached.scores };
+    const fetcher = reranker.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const run = () => rerankDocuments(reranker, clipped, documents, options.signal, fetcher);
+    const { scores } = options.botId
+      ? await this.recorded({ botId: options.botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, run)
+      : await run();
+    this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
+    return { scores };
+  }
+
   /** The closest vectors, cosine similarity in memory; vectors of changed text and invalid memories are skipped. */
   private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string, audience: Audience, group?: ChatGroup): Hit[] {
     // Above 2000 vectors the assistant's rows are kept in memory (vector-cache.ts); the scores are the same.
@@ -218,23 +239,16 @@ export class Retrieval {
 
     ranked = revalidate(ranked);
     let reranked = false;
-    const reranker = this.config.rerank();
-    if (reranker && ranked.length && !overall.aborted) {
+    if (this.config.rerank() && ranked.length && !overall.aborted) {
       try {
-        const documents = ranked.map((item) => clipTokens(`${item.title}\n${item.text}`, RERANK_DOC_TOKENS)), clipped = text.slice(-QUERY_CHARS);
-        // Scores are a pure function of the model, query and texts, so a repeat (e.g. the next model request of a task) needs no call.
-        const key = hash(JSON.stringify([reranker.baseUrl, reranker.model, reranker.format, clipped, documents])), cached = this.reranks.get(key);
-        let scores: Array<number | undefined>;
-        if (cached && now() - cached.at < CACHE_MS) scores = cached.scores;
-        else {
-          const fetcher = reranker.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
-          scores = (await this.recorded({ botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, () => rerankDocuments(reranker, clipped, documents, overall, fetcher))).scores;
-          this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
+        const documents = ranked.map((item) => clipTokens(`${item.title}\n${item.text}`, RERANK_DOC_TOKENS));
+        const scored = await this.scoreRerank(text, documents, { botId, taskId: options.taskId, signal: overall });
+        if (scored) {
+          ranked = revalidate(
+            ranked.flatMap((item, index) => scored.scores[index] !== undefined && scored.scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scored.scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score),
+          );
+          reranked = true;
         }
-        ranked = revalidate(
-          ranked.flatMap((item, index) => scores[index] !== undefined && scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score),
-        );
-        reranked = true;
       } catch {
         degraded.push('rerank');
         ranked = revalidate(ranked);

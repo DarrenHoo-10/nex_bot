@@ -35,6 +35,13 @@ import { Episodes, parseArchive } from './episodes.ts';
 import { TaskRecall } from './task-recall.ts';
 import { publicItem, publicTopic, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
 import { memoryId } from './memory-delete.ts';
+import {
+  canBotAccessAutomaticMemory,
+  findMemories,
+  openForBot,
+  openNoteForBotSearch,
+  recordMemoryLookup,
+} from './memory-find.ts';
 import { channelOrigin, propagateNativeChannelContext } from './channel-tasks.ts';
 import { opensDocument, sharedPrompt } from './memory-shares.ts';
 import { projectQuery, type ProjectMemoryItem } from './hindsight-bridge.ts';
@@ -307,7 +314,7 @@ export class TaskRuntime {
   agentHistory?: (botId: string, taskId: string) => string;
   historySearch?: (botId: string, query: string, page?: { offset?: number; limit?: number }, audience?: Audience) => unknown[];
   /** The read-only bridge to the coding agents' memory of one repository (hindsight-bridge.ts); absent when not configured. */
-  projectMemory?: (project: string, query: string) => Promise<ProjectMemoryItem[]>;
+  projectMemory?: (project: string, query: string, context?: { botId: string; taskId?: string }) => Promise<ProjectMemoryItem[]>;
   authorizeTask?: (task: Row) => Promise<boolean>;
   localTaskAllowed?: (task: Row) => boolean;
   /** Explicit extra Pi extension paths (merged with `<store.dir>/pi-extensions` and `NEXBOT_PI_EXTENSIONS`). */
@@ -910,7 +917,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 可用连接器：${JSON.stringify(this.connectorDirectory?.(String(bot.id)) ?? [])}。需要时查询 connector 工具用法。
 内置通用技能目录：${JSON.stringify(skillList())}。用 skill.list 查找自己的自定义技能，与任务相关时用 skill.read 阅读操作说明。
 可求助的 Agent 最新公开目录（传稳定 id 作为 botId）：\n${JSON.stringify(peers)}
-长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.write / memory.core.update / memory.topic，用户要求删除时用 memory.delete（documentId 填搜到的 ref 或完整标题，任何助手的都能删），不要主动归组，需要过去的细节时先用 memory.search 查，不要猜）：\n${this.memory.prompt(String(bot.id), audience)}${opened ? "\n" + opened : ""}`;
+长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.write / memory.core.update / memory.topic，用户要求删除时用 memory.delete（documentId 填搜到的 ref 或完整标题，任何助手的都能删），不要主动归组，需要过去的细节时先用 memory.search 查，不要猜；查到后按返回的标识用 memory.read 或 memory.search 打开正文）：\n${this.memory.prompt(String(bot.id), audience)}${opened ? "\n" + opened : ""}`;
     // The memories recalled for this task's input: fixed when the task's first request is made, never recomputed here.
     const recalled = this.recalls.block(taskId);
     const topicVolatile = topic ? `\n当前话题上下文：${JSON.stringify({
@@ -1880,33 +1887,85 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
           if (audience === "public") throw new Error("群聊中不能查询项目记忆");
           if (args.offset !== undefined || args.limit !== undefined) throw new Error('分页仅支持 entry:<id> 原文查询');
           let project: Record<string, unknown>;
-          try { project = this.projectMemory ? { name: asked.project, source: "编码代理的项目记忆（只读）", items: await this.projectMemory(asked.project, asked.question) } : { name: asked.project, status: "项目记忆未配置" }; }
+          let items: ProjectMemoryItem[] = [];
+          try {
+            if (this.projectMemory) {
+              items = await this.projectMemory(asked.project, asked.question, { botId: String(call.bot_id), taskId: String(call.task_id) });
+              project = { name: asked.project, source: "编码代理的项目记忆（只读）", items };
+            } else {
+              project = { name: asked.project, status: "项目记忆未配置" };
+            }
+          }
           catch { project = { name: asked.project, status: "项目记忆暂时不可用" }; }
           if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
+          const refDocIds = items
+            .map((item) => (typeof item.ref === "string" && item.ref.startsWith("memory:") ? item.ref.slice(7) : ""))
+            .filter((docId) => docId && this.store.get("SELECT 1 AS ok FROM memory_documents WHERE id=?", docId));
+          this.memory.consume(String(call.task_id), refDocIds);
           result = { project };
         }
-        else {
-          // One hybrid retrieval (BM25 + vectors + rerank, with graceful degradation) serves the memories, documents and
-          // archives of a text query; entry:/message:/episode:/memory: name a single record and skip ranking.
-          // A group chat (public audience) only finds what was said in public conversations (memory-scope.ts).
-          const found = await this.memory.retrieval.retrieve(String(call.bot_id), query, { taskId: String(call.task_id), audience });
-          const semantic = await this.memory.recall(String(call.bot_id), query, undefined, found);
-          // Authorization is rechecked after the asynchronous provider boundary.
-          if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
+        else if (/^(entry|message|episode|memory):/.test(query)) {
+          const at = now();
           const page = args.offset !== undefined || args.limit !== undefined ? { offset: args.offset as number | undefined, limit: args.limit as number | undefined } : undefined;
           if (page && !query.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
-          // Plain text queries also search the archives of closed episodes (ranked, bounded); entry:/message:/episode: expand one record.
-          const plain = !/^(entry|message|episode):/.test(query);
+          const found = await this.memory.retrieval.retrieve(String(call.bot_id), query, { taskId: String(call.task_id), audience });
+          // Ensure revoked creators cannot bypass restricted user topic access via exact `memory:<id>`.
+          if (query.startsWith('memory:')) {
+            found.candidates = found.candidates.filter(
+              (item) => item.kind !== 'memory' || canBotAccessAutomaticMemory(this.memory.personal, String(call.bot_id), item.row, audience),
+            );
+          }
+          const semantic = await this.memory.recall(String(call.bot_id), query, String(call.task_id), found);
+          if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
           const documents = this.memory.search(String(call.bot_id), query, found);
-          result = { documents, messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
-          this.memory.consume(String(call.task_id), documents.map(doc => String(doc.id)));
+          const realDocIds = documents.map(doc => String(doc.id));
+          if (query.startsWith('memory:')) {
+            const note = openNoteForBotSearch(this.store, String(call.bot_id), memoryId(query), audience);
+            if (note && !documents.some(doc => String(doc.id) === String(note.id))) documents.push(note);
+            recordMemoryLookup(
+              this.store,
+              `task:${String(call.task_id)}`,
+              '',
+              'open',
+              query,
+              [...documents.map(doc => String(doc.id)), ...semantic.facts.map(fact => memoryId(fact.ref))],
+              at,
+            );
+          }
+          const messages = this.historySearch?.(String(call.bot_id), query, page, audience) ?? [];
+          if (query.startsWith('episode:') && messages.length) {
+            this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)', String(call.task_id), query);
+          } else if (query.startsWith('message:') && messages.length) {
+            this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)', String(call.task_id), query.slice(8));
+          }
+          this.memory.consume(String(call.task_id), realDocIds);
+          result = { documents, messages, episodes: [], semantic };
+        }
+        else {
+          if (args.offset !== undefined || args.limit !== undefined) throw new Error('分页仅支持 entry:<id> 原文查询');
+          const group = audience === "public" ? taskGroup(this.store, String(call.task_id)) : undefined;
+          const found = await findMemories(
+            { store: this.store, retrieval: this.memory.retrieval, personal: this.memory.personal },
+            { kind: "bot", botId: String(call.bot_id), audience, group, taskId: String(call.task_id) },
+            query,
+          );
+          // Authorization is rechecked after the asynchronous provider boundary.
+          if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
+          const memRows = found.hits.flatMap(hit => hit.rawMemoryRow ? [hit.rawMemoryRow] : []);
+          if (memRows.length) this.memory.personal.use(String(call.bot_id), String(call.task_id), memRows);
+          const docIds = found.hits.filter(hit => hit.kind === "matter" || hit.kind === "document").map(hit => hit.id);
+          for (const hit of found.hits) {
+            if (hit.kind === "episode") this.store.run("INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)", String(call.task_id), `episode:${hit.id}`);
+          }
+          this.memory.consume(String(call.task_id), docIds);
+          result = { hits: found.botHits, messages: this.historySearch?.(String(call.bot_id), query, undefined, audience) ?? [], hint: found.hint };
         }
       }
       else if (call.tool_name === "memory.read") {
-        const documentId = memoryId(text(args.documentId, 100));
-        if (taskAudience(this.store, String(call.task_id)) === "public" && !publicItem(this.store, "document", this.store.get("SELECT id,source_json FROM memory_documents WHERE id=?", documentId) ?? {}, taskGroup(this.store, call.task_id))) throw new Error("群聊中不能读取私人记忆；主人可以在私聊或 NexBot 里把文档授权给本群");
-        if (this.store.get("SELECT 1 AS ok FROM assistant_memories WHERE id=? AND status='active'", documentId)) throw new Error(`这是自动记忆，不是文档：用 memory.search(query="memory:${documentId}") 展开，用户要求删除时用 memory.delete`);
-        result = this.memory.read(String(call.bot_id), documentId); this.memory.consume(String(call.task_id), [documentId]);
+        const rawRef = text(args.documentId, 100);
+        const audience = taskAudience(this.store, String(call.task_id));
+        const group = audience === "public" ? taskGroup(this.store, String(call.task_id)) : undefined;
+        result = openForBot(this.memory, this.episodes, { botId: String(call.bot_id), audience, group, taskId: String(call.task_id) }, rawRef);
       }
       else if (call.tool_name === "memory.reflect") result = await this.memory.reflect(String(call.bot_id), text(args.query, 1000), String(call.task_id));
       else if (call.tool_name === "memory.write" && args.scope==='context') {

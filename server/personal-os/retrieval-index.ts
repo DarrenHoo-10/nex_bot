@@ -144,6 +144,11 @@ export function lexicalHits(store: CoreStore, botId: string, query: string, kind
   return merged.slice(0, limit).map((item) => item.hit);
 }
 
+/** Every visible row in one pool for an assistant, using the pool's exact scope SQL. */
+export function poolRows(store: CoreStore, kind: PoolKind, botId: string): Row[] {
+  const pool = POOLS[kind], scope = pool.scope(store, botId);
+  return store.all(`SELECT ${pool.select} FROM ${pool.source} WHERE ${scope.where}`, ...scope.args);
+}
 /** One visible pool row by id (a document with its content), or undefined. */
 export function sourceRow(store: CoreStore, kind: PoolKind, botId: string, refId: string): Row | undefined {
   const pool = POOLS[kind], scope = pool.scope(store, botId);

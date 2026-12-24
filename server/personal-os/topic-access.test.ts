@@ -616,7 +616,7 @@ describe('deleting an automatic memory on the user\'s word', () => {
       '已删除',
     );
     const [read, first, second] = outcome(app, await turn(app, b, '把暗号那条和浏览器那条记忆删掉', 'delete-1'));
-    expect(read.status).toBe('failed'); expect(String(read.result.error)).toContain('memory.delete');
+    expect(read).toMatchObject({ status: 'succeeded', result: { id: code.key, ref: `memory:${code.key}`, title: '暗号验证机制：答错则内容不可信' } });
     expect(first).toMatchObject({ status: 'succeeded', result: { deleted: true, assistant: '开发助手', facts: 1 } });
     expect(second).toMatchObject({ status: 'succeeded', result: { deleted: true, facts: 1 } });
     for (const key of [code.key, ...code.facts, own.key, ...own.facts]) expect(status(app, key)).toBe('deleted');

@@ -383,7 +383,7 @@ export interface RecallWorkspaceMemoryOptions {
 }
 
 export interface WorkspaceMemoryRecallHit {
-  source: "memory" | "kb";
+  source: "memory" | "kb" | "assistant";
   id: string;
   scope: string;
   projectKey: string | null;

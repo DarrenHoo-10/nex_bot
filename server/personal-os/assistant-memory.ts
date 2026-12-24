@@ -11,7 +11,7 @@ import { TOPIC_TREE_FROZEN, TopicTree, leaveContainers } from './topic-tree.ts';
 import { TopicAccess } from './topic-access.ts';
 import { vectorCache } from './vector-cache.ts';
 import { looksSecret } from '../../shared/secrets.ts';
-import { isPermissionMemory, publicItem, sensitivityOf } from './memory-scope.ts';
+import { isPermissionMemory, publicItem, sensitivityOf, type Audience } from './memory-scope.ts';
 import { assertDeletable, automaticMemory, deletedNotice, ownerMemory } from './memory-delete.ts';
 import { CLASS_RULES, classifyItem, sourceClassOf } from './memory-classes.ts';
 import { MemoryCleanup } from './memory-cleanup.ts';
@@ -58,7 +58,12 @@ export const EMBED_BUDGET_EXHAUSTED = '今日向量化预算已用完';
 /** Wait after the 1st, 2nd and 3rd-or-later consecutive failure of a step. */
 const backoff = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 /** Kinds that were recalled before topics replaced them; they are only migrated (folded into topics), never recalled. */
-const SUPERSEDED = ['observation', 'understanding'];
+export const SUPERSEDED_MEMORY_KINDS: readonly string[] = ['observation', 'understanding'];
+const personalByRetrieval = new WeakMap<Retrieval, AssistantMemory>();
+const personalByStore = new WeakMap<CoreStore, AssistantMemory>();
+/** Resolves the live AssistantMemory bound to a Retrieval or CoreStore without triggering constructor side effects. */
+export const personalMemoryForRetrieval = (retrieval: Retrieval) => personalByRetrieval.get(retrieval);
+export const personalMemoryForStore = (store: CoreStore) => personalByStore.get(store);
 /** `check` lets an external bot correct an answer at once; `live` tells whether the material still stands. */
 type CallOptions = Pick<OrganizerRequest, 'check' | 'live'>;
 export class AssistantMemory {
@@ -99,9 +104,13 @@ export class AssistantMemory {
     store.run("UPDATE assistant_usage SET status='unknown',finished_at=? WHERE status='running'", now());
     // Recalled: topics, and the facts no topic covers (a fact is covered while it is evidence of an active topic).
     // A fact is covered while it is evidence of an active topic; in a public task only a topic it may show covers it (memory-scope.ts).
-    this.retrieval = new Retrieval(store, (botId, row) => !SUPERSEDED.includes(String(row.kind)) && (this.tree.isContainer(row) ? this.tree.standing(botId, row) : this.rowValid(botId, row)), (_botId, row, audience) => ['fact', 'experience'].includes(String(row.kind)) && (audience === 'public'
-      ? store.all("SELECT t.refs_json FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=? AND t.status='active'", row.id).some((topic) => publicItem(store, 'memory', topic))
-      : !!store.get("SELECT 1 n FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=? AND t.status='active'", row.id)));
+    this.retrieval = new Retrieval(
+      store,
+      (botId, row) => this.isMemoryValid(botId, row),
+      (botId, row, audience) => this.isMemoryCovered(botId, row, audience),
+    );
+    personalByRetrieval.set(this.retrieval, this);
+    personalByStore.set(store, this);
     this.topics = new TopicMemory(this);
     this.access = new TopicAccess(store);
     // Who may see what changed: the vectors an assistant scans are those of the rows it may see.
@@ -269,6 +278,16 @@ export class AssistantMemory {
   /** Whether messages behind these references were deleted and what rests on them has not been reviewed yet. */
   underReview(refs: Source[]) {
     return !!this.store.get('SELECT 1 FROM message_deletion_jobs j,json_each(j.message_ids) d WHERE j.completed_at IS NULL AND d.value IN (SELECT value FROM json_each(?)) LIMIT 1', JSON.stringify(refs.map(ref => ref.id)));
+  }
+  /** Whether a memory row may be recalled: active recallable kind resting on verifiable sources (or standing container). */
+  isMemoryValid(botId: string, row: Row): boolean {
+    return !SUPERSEDED_MEMORY_KINDS.includes(String(row.kind)) && (this.tree.isContainer(row) ? this.tree.standing(botId, row) : this.rowValid(botId, row));
+  }
+  /** Whether a fact/experience is already covered by an active topic visible to `audience`. */
+  isMemoryCovered(_botId: string, row: Row, audience: Audience = 'private'): boolean {
+    return ['fact', 'experience'].includes(String(row.kind)) && (audience === 'public'
+      ? this.store.all("SELECT t.refs_json FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=? AND t.status='active'", row.id).some((topic) => publicItem(this.store, 'memory', topic))
+      : !!this.store.get("SELECT 1 n FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=? AND t.status='active'", row.id));
   }
   /** Whether a memory row may be shown to the assistant: it rests on its sources (a user topic or another assistant's fact on theirs, whoever's they are). */
   rowValid(botId: string, row: Row): boolean {

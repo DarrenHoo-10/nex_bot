@@ -739,14 +739,21 @@ describe("Unified Memory & LLM Wiki KB", () => {
     });
     expect(updatedMem.ok).toBe(true);
 
-    // 1b. Memory recall RPC includes YYYY-MM-DD Shanghai date, conflict note, and deduplicates identical title/snippet
+    // 1b. Memory recall RPC uses unified find even before matter pages exist, while kind/includeKb/unnamed-project filters still use unified.recall
     const autoTitleRpc = await callRpc("cli.memory.call", "create", {
       text: "统一走预演迁移流程再发布",
       kind: "decision",
     });
     expect(autoTitleRpc.ok).toBe(true);
+    const unifiedFound = await callRpc("cli.memory.call", "recall", {
+      query: "预演迁移 RPC 记忆",
+    });
+    expect(unifiedFound.ok).toBe(true);
+    expect(unifiedFound.text).toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(unifiedFound.text).toContain("笔记");
     const recalledRpc = await callRpc("cli.memory.call", "recall", {
       query: "预演迁移 RPC 记忆",
+      kind: "decision",
     });
     expect(recalledRpc.ok).toBe(true);
     expect(recalledRpc.text).toContain("内容冲突时，以日期较新的为准");
@@ -768,7 +775,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
       expect(result.data).toMatchObject({ item: { content: "必须核对全部库" } });
     }
     expect((await callRpc("cli.memory.call", "show", { id: memId })).data).toMatchObject({ item: { id: memId } });
-    for (const filter of [{ kind: "decision" }, { project: "all" }, { includeKb: true }]) {
+    for (const filter of [{ kind: "decision" }, { project: "no-matters-proj" }, { includeKb: true }]) {
       const legacy = await callRpc("cli.memory.call", "recall", { query: "预演迁移", ...filter });
       expect(legacy.text).toContain("内容冲突时，以日期较新的为准");
     }

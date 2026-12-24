@@ -299,12 +299,20 @@ describe('Episode archives', () => {
       expect(String(found.content)).toContain('标题：合成段落档案');
       expect(app.agents.search(bot, 'episode:missing')).toEqual([]);
       expect(app.agents.search(app.store.createBot('另一助手'), 'episode:' + episode.id)).toEqual([]);
-      // The tool: a plain text query returns matching archives next to messages and notes; an expansion query does not search them.
+      // The tool: a plain text query returns summary hits next to messages; an expansion query keeps its exact shape.
       fake.scripts.push({ action: 'memory.search', args: { query: '合成段落档案 验证' } }, { action: 'memory.search', args: { query: 'episode:' + episode.id } }, '已检索');
       await turn(app, bot, '检索之前的段落', 'search-3');
-      const results = app.store.all("SELECT arguments_json,result_json FROM tool_calls WHERE tool_name='memory.search' ORDER BY created_at").map(row => JSON.parse(String(row.result_json)) as { episodes: Array<{ ref: string; title: string; summary: string }>; messages: Array<Record<string, unknown>> });
-      expect(results[0].episodes.map(item => item.ref)).toEqual(['episode:' + episode.id]);
-      expect(results[0].episodes[0].summary).toContain('合成段落档案');
+      const results = app.store.all("SELECT arguments_json,result_json FROM tool_calls WHERE tool_name='memory.search' ORDER BY created_at").map(row => JSON.parse(String(row.result_json)) as {
+        hits?: Array<{ ref: string; title: string; date: string; source: string; conclusion: string }>;
+        hint?: string;
+        episodes?: Array<{ ref: string; title: string; summary: string }>;
+        messages: Array<Record<string, unknown>>;
+      });
+      expect(results[0].hits?.map(item => item.ref)).toEqual(['episode:' + episode.id]);
+      expect(results[0].hits?.[0]).toMatchObject({ title: '合成段落档案', source: '对话档案' });
+      expect(results[0].hits?.[0].conclusion).toContain('已完成合成讨论');
+      expect(results[0].episodes).toBeUndefined();
+      expect(results[0].hint).toBeTruthy();
       expect(results[1].episodes).toEqual([]);
       expect(results[1].messages[0]).toMatchObject({ id: episode.id, ref: 'episode:' + episode.id });
     }, 90000);

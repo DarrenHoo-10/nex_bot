@@ -625,16 +625,27 @@ describe('the memory.search tool and the prompt-time recall', () => {
       if (Date.now() > until) throw new Error('Fixture timeout: ' + JSON.stringify(app.store.all('SELECT status,result_summary FROM tasks')));
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
-    const [text, exact] = app.store.all("SELECT result_json FROM tool_calls WHERE task_id=? AND tool_name='memory.search' ORDER BY created_at,rowid", task).map((row) => JSON.parse(String(row.result_json)) as { documents: Array<{ title: string }>; messages: unknown[]; episodes: Array<{ title: string }>; semantic: { status: string; facts: Array<{ text: string }> } });
-    expect(text.documents.map((item) => item.title)).toEqual(['上线手册']);
-    expect(text.episodes.map((item) => item.title)).toEqual(['上线复盘']);
-    expect(text.semantic.status).toBe('available');
-    expect(text.semantic.facts.map((fact) => fact.text)).toEqual(['周五晚上上线东京服务器，之后通知运维']);
+    const [text, exact] = app.store.all("SELECT result_json FROM tool_calls WHERE task_id=? AND tool_name='memory.search' ORDER BY created_at,rowid", task).map((row) => JSON.parse(String(row.result_json)) as {
+      hits?: Array<{ ref: string; title: string; date: string; source: string; conclusion: string }>;
+      hint?: string;
+      documents?: Array<{ title: string }>;
+      messages: unknown[];
+      episodes?: Array<{ title: string }>;
+      semantic?: { status: string; facts: Array<{ text: string }> };
+    });
+    expect(text.hits).toBeDefined();
+    expect(text.hits!.length).toBeLessThanOrEqual(5);
+    expect(text.hits!.map((item) => item.title)).toEqual(expect.arrayContaining(['上线手册', '上线复盘', '发布步骤']));
+    expect(text.hits!.slice(0, 2).map((item) => item.title).sort()).toEqual(['上线复盘', '发布步骤']);
+    expect(text.documents).toBeUndefined();
+    expect(text.episodes).toBeUndefined();
+    expect(text.semantic).toBeUndefined();
+    expect(text.hint).toBeTruthy();
     // Raw history search is unchanged (substring): it finds the user's own request.
     expect(text.messages).toMatchObject([{ content: '请查一下部署流程' }]);
     // An exact identifier is expanded as before, and ranks nothing.
     expect(exact.episodes).toEqual([]);
-    expect(exact.semantic.facts).toEqual([]);
+    expect(exact.semantic?.facts).toEqual([]);
     expect(exact.messages).toHaveLength(1);
     // The prompt-time recall of every model request went through the same pipeline, accounted to the task.
     expect(Number(app.store.get("SELECT COUNT(*) n FROM assistant_usage WHERE task_id=? AND purpose='embed'", task)!.n)).toBeGreaterThanOrEqual(2);

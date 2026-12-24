@@ -12,7 +12,7 @@ import { shanghaiDate } from "../../../shared/cli-timeline.ts";
 import { cliKey, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../../shared/memory-library.ts";
 import type { MemoryModule } from "../memory.ts";
-import { DAILY, followAlias, matterBook, namedProject, projectBooks, projectResolver } from "../matter-projects.ts";
+import { DAILY, followAlias, matterBook, namedProject, projectResolver } from "../matter-projects.ts";
 import { Matters, REFERENCE, RELEASE_NOTE, type MatterScope } from "../matters.ts";
 import { now, type CoreStore } from "../store.ts";
 import {
@@ -163,9 +163,9 @@ export class CliMemoryKbService {
     return row?.cwd ? projectResolver(this.store)(row.cwd, row.repo_root, deviceId) : null;
   }
 
-  /** Where matter pages are looked for: everywhere with the session's project first, or in the one project that was named. */
+  /** Where unified memory find searches: everywhere with the session's project first, or in the one project that was named. */
   private matterScope(deviceId: string, ref: CliSessionRef, args: Record<string, unknown>): MatterScope | undefined {
-    if (args.kind || args.includeKb || !projectBooks(this.store).length) return;
+    if (args.kind || args.includeKb) return;
     const all = args.all === true || args.project === "all", named = typeof args.project === "string" && !["", "auto", "all"].includes(args.project.trim());
     const key = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
     // `--project workspace` asks for what belongs to no project, and a project without pages only has single memories.
@@ -229,9 +229,10 @@ export class CliMemoryKbService {
           const kinds = kindRaw && WORKSPACE_MEMORY_KINDS.includes(kindRaw as WorkspaceMemoryKind)
             ? [kindRaw as WorkspaceMemoryKind]
             : undefined;
-          const limit = asStrictInt(args.limit, "limit") ?? 8;
+          const requestedLimit = asStrictInt(args.limit, "limit");
           const scope = this.matterScope(deviceId, ref, args);
-          if (scope) return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval).find(query, scope, limit);
+          if (scope) return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval, this.memory.personal).find(query, scope, requestedLimit);
+          const limit = requestedLimit ?? 8;
           const result = await this.memory.unified.recall(query, {
             projectKey,
             projectOnly: args.projectOnly === true,
@@ -340,14 +341,31 @@ export class CliMemoryKbService {
         case "show": {
           const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
           if (!memId) return { ok: false, error: "用法: nex memory show <id>" };
-          const scope = this.matterScope(deviceId, ref, args);
-          const matters = scope ? new Matters(this.store, sessionKey, this.hub, this.memory.retrieval) : undefined;
+          const all = args.all === true || args.project === "all";
+          const named = typeof args.project === "string" && !["", "auto", "all"].includes(args.project.trim());
+          const showKey = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
+          const scope: MatterScope = { key: showKey, others: !named && args.projectOnly !== true, projectOnly: args.projectOnly === true };
+          const matters = new Matters(this.store, sessionKey, this.hub, this.memory.retrieval, this.memory.personal);
           const started = now();
-          if (matters && scope && !this.store.get("SELECT 1 FROM workspace_memories WHERE id=?", memId)) {
-            return memId.startsWith("cli:") ? await matters.source(memId, scope) : matters.open(memId, scope);
+          if (memId.startsWith("cli:") || memId.startsWith("message:")) {
+            return await matters.source(memId, scope);
           }
-          const detail = this.memory.unified.get(memId, { excludeBotScope: true });
-          if (matters && scope) matters.record(scope.key, "open", memId, [detail.id], started);
+          const stripped = memId.startsWith("memory:") ? memId.slice("memory:".length) : memId;
+          const noteRow = this.store.get(
+            "SELECT id, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            stripped,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow) {
+            return matters.open(memId, scope);
+          }
+          if (noteRow.scope === "bot") {
+            matters.record(scope.key, "open", memId, [], started);
+            return { ok: false, error: "这条记忆不能在这里看，请到 NexBot 里查看" };
+          }
+          const detail = this.memory.unified.get(stripped, { excludeBotScope: true });
+          matters.record(scope.key, "open", memId, [detail.id], started);
           const cappedVersions = capVersionsByBytes(detail.versions);
           const cappedSupersedes = capArray(detail.supersedesIds, MAX_LINK_ARRAY);
           const lines = [
@@ -358,9 +376,9 @@ export class CliMemoryKbService {
             ...(detail.supersedesIds.length ? [`取代旧记忆: ${detail.supersedesIds.slice(0, 20).join(", ")}`] : []),
             `标题: ${detail.title}`,
             "---",
-            ...(matters ? [REFERENCE] : []),
+            REFERENCE,
             detail.content,
-            ...(matters ? [RELEASE_NOTE] : []),
+            RELEASE_NOTE,
           ];
           return {
             ok: true,
