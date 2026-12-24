@@ -352,4 +352,70 @@ describe("CollectorSidecarManager", () => {
     expect(manager.error()).toBeUndefined();
     expect(changes).toBe(2);
   });
+
+  it("forwards local system proxy to CLI quota env vars without overriding collector HTTP_PROXY", async () => {
+    const dir = makeTempDir("nexbot-collector-proxy-");
+    const fakeBin = path.join(dir, "tokendance-collector");
+    writeFileSync(fakeBin, "");
+    const metricsDir = path.join(dir, "stream-metrics");
+    mkdirSync(metricsDir, { recursive: true });
+
+    const seenEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const mockSpawn = ((_bin: string, _args: readonly string[], opts?: SpawnOptions) => {
+      seenEnvs.push(opts?.env);
+      const ee = new EventEmitter() as EventEmitter & {
+        pid: number;
+        killed: boolean;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        stderr: EventEmitter;
+        kill(sig?: NodeJS.Signals | number): boolean;
+        unref(): void;
+      };
+      ee.pid = 70001;
+      ee.killed = false;
+      ee.exitCode = null;
+      ee.signalCode = null;
+      ee.stderr = new EventEmitter();
+      ee.unref = () => {};
+      ee.kill = () => {
+        ee.killed = true;
+        if (ee.exitCode === null) {
+          ee.exitCode = 0;
+          ee.emit("exit", 0, null);
+        }
+        return true;
+      };
+      return ee as unknown as ChildProcess;
+    }) as unknown as NonNullable<CollectorSidecarOptions["spawnProcess"]>;
+
+    const owner = { origin: "https://core.test", workspaceCoreId: "ws-proxy", deviceId: "dev-proxy" };
+    const mgr = new CollectorSidecarManager({
+      binaryPath: fakeBin,
+      collectorDir: dir,
+      metricsDir,
+      platform: "darwin",
+      spawnProcess: mockSpawn,
+      systemProxy: async () => ({
+        HTTP_PROXY: "http://127.0.0.1:12001",
+        http_proxy: "http://127.0.0.1:12001",
+        HTTPS_PROXY: "http://127.0.0.1:12001",
+        https_proxy: "http://127.0.0.1:12001",
+        NO_PROXY: "localhost,127.0.0.1,::1",
+        no_proxy: "localhost,127.0.0.1,::1",
+      }),
+    });
+
+    await mgr.applyBootstrap(
+      { apiBaseUrl: "https://www.nexorai.com.cn/token-dance", sessionBearer: "tok-p", bindingStatusVersion: 1, expiresAt: "" },
+      owner,
+    );
+    expect(seenEnvs).toHaveLength(1);
+    expect(seenEnvs[0]?.NEXBOT_CLI_HTTP_PROXY).toBe("http://127.0.0.1:12001");
+    expect(seenEnvs[0]?.NEXBOT_CLI_HTTPS_PROXY).toBe("http://127.0.0.1:12001");
+    expect(seenEnvs[0]?.NEXBOT_CLI_NO_PROXY).toBe("localhost,127.0.0.1,::1");
+    expect(seenEnvs[0]?.HTTP_PROXY).toBe(process.env.HTTP_PROXY);
+    expect(seenEnvs[0]?.HTTPS_PROXY).toBe(process.env.HTTPS_PROXY);
+    await mgr.stop();
+  });
 });
