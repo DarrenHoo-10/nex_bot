@@ -1,11 +1,15 @@
 import SwiftUI
 import NexClientKit
 
-/// Both settings pages change the same versioned record. The inactive page does not poll or save.
+/// Collection and advanced model choices share one versioned record.
 struct MemorySettingsSection: View {
     let workspace: WorkspaceStore
     var active = true
-    var onConfigure: (() -> Void)?
+    @State private var confirmingDisable = false
+    @State private var advanced = false
+    #if os(macOS)
+    @Environment(UIState.self) private var ui
+    #endif
 
     @State private var summary: MemorySummary?
     @State private var saving = false
@@ -21,49 +25,32 @@ struct MemorySettingsSection: View {
         return id.isEmpty ? "未配置" : provider?.displayName(id) ?? id
     }
     private var scope: String {
-        "\(active)|\(workspace.state?.sync.coreId ?? "")|\(provider?.id ?? "")|\(config?.providerID ?? "")|\(config?.endpoint ?? "")"
+        "\(active)|\(workspace.workspaceGeneration)|\(workspace.currentSessionID ?? "")|\(workspace.state?.sync.coreId ?? "")|\(provider?.id ?? "")|\(config?.providerID ?? "")|\(config?.endpoint ?? "")"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let onConfigure {
-                Toggle(isOn: Binding(get: { summary?.enabled ?? false }, set: { save(enabled: $0) })) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("开启长期记忆").font(.subheadline.weight(.semibold))
-                        Text("开启后会增加 Token 消耗。").font(.caption).foregroundStyle(Theme.muted)
-                    }
-                }
-                .toggleStyle(.switch).tint(Theme.brand).disabled(summary == nil || saving)
-                .accessibilityIdentifier("memory-switch")
-                Divider()
-                ViewThatFits(in: .horizontal) {
-                    HStack { usage.fixedSize(); Spacer(minLength: 12); configureButton(onConfigure).fixedSize() }
-                    VStack(alignment: .leading, spacing: 8) { usage; configureButton(onConfigure) }
-                }
-            } else {
-                HStack {
-                    Label("记忆与压缩", systemImage: "brain").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text(saving ? "保存中…" : summary == nil && error.isEmpty ? "读取中…" : "")
-                        .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
-                }
-                Toggle(isOn: Binding(get: { summary?.enabled ?? false }, set: { save(enabled: $0) })) {
-                    Text("开启长期记忆").font(.subheadline)
-                }
-                .toggleStyle(.switch).tint(Theme.brand).disabled(summary == nil || saving)
-                .accessibilityIdentifier("memory-switch")
-                if summary?.enabled == true {
-                    #if os(macOS)
-                    HStack(alignment: .top, spacing: 16) { fields }
-                    #else
-                    fields
-                    #endif
-                }
+            collection.librarySettingsCard()
+            KnowledgeReminderSettings(workspace: workspace, active: active)
+                #if os(macOS)
+                .id(ui.settingsTick)
+                #endif
+            DisclosureGroup("高级", isExpanded: $advanced) {
+                advancedSettings.padding(.top, 14)
             }
-            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            .font(.subheadline.weight(.medium)).tint(Theme.brand)
+            .librarySettingsCard()
+        }
+        .privacySensitive()
+        .alert("关闭自动收集？", isPresented: $confirmingDisable) {
+            Button("取消", role: .cancel) {}
+            Button("关闭", role: .destructive) { save(enabled: false) }
+        } message: {
+            Text("已记下的内容会保留，但助手不再使用。")
         }
         .task(id: scope) {
             generation += 1
+            confirmingDisable = false
             summary = nil
             error = ""
             pickerOpen = false
@@ -88,31 +75,66 @@ struct MemorySettingsSection: View {
         #endif
     }
 
-    private var usage: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("总 Token").font(.caption).foregroundStyle(Theme.muted)
-            Text(summary?.totalLabel ?? "—").font(.title2.weight(.semibold)).monospacedDigit()
-                .accessibilityIdentifier("memory-total")
+    private var collection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Toggle(isOn: Binding(
+                get: { summary?.enabled ?? false },
+                set: { enabled in
+                    if enabled { save(enabled: true) }
+                    else { confirmingDisable = true }
+                }
+            )) {
+                HStack(spacing: 12) {
+                    FeltLibraryMark(size: 44).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("自动收集").font(.subheadline.weight(.semibold))
+                        Text("从 Bot 对话和编程会话里记下重要内容")
+                            .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .toggleStyle(.switch).tint(Theme.brand).disabled(summary == nil || saving)
+            .accessibilityIdentifier("memory-switch")
+            if let summary, summary.enabled {
+                if active, let scope = LibraryScope(workspace) {
+                    RecentMemories(workspace: workspace, scope: scope)
+                        .id(scope)
+                }
+                modelField(backup: false)
+                HStack {
+                    Text("已用 Token")
+                    Spacer()
+                    Text(summary.totalLabel).monospacedDigit().accessibilityIdentifier("memory-total")
+                }
+                .font(.subheadline)
+            }
+            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger).textSelection(.enabled) }
         }
     }
 
-    private func configureButton(_ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) { Text("配置记忆模型"); Image(systemName: "chevron.right").font(.caption) }
-                .font(.subheadline).foregroundStyle(Theme.brand).frame(minHeight: 40)
+    private var advancedSettings: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if summary?.enabled == true {
+                organizer
+                modelField(backup: true)
+                LibraryCompositionSetting(workspace: workspace, active: active && advanced)
+            }
+            RetrievalSection(workspace: workspace, active: active && advanced)
+            #if os(macOS)
+            CoreMemorySection(workspace: workspace, active: active && advanced)
+            #else
+            CoreMemorySection(workspace: workspace)
+            #endif
         }
-        .buttonStyle(.plain)
     }
 
-    @ViewBuilder private var fields: some View {
+    @ViewBuilder private var organizer: some View {
         if let summary, !summary.organizers.isEmpty {
             ToneSelectField(label: "整理 Bot",
                             selection: Binding(get: { summary.organizerBotId ?? "" }, set: { save(organizerBotId: $0) }),
                             options: [ToneSelectOption(value: "", title: "不使用")] + summary.organizers.map { ToneSelectOption(value: $0.id, title: $0.name) },
                             disabled: saving, identifier: "memory-organizer")
         }
-        modelField(backup: false)
-        modelField(backup: true)
     }
 
     private func modelField(backup: Bool) -> some View {
@@ -125,6 +147,7 @@ struct MemorySettingsSection: View {
         let disabled = summary == nil || saving
         let empty = backup ? "不使用" : "默认模型 · \(defaultModel)"
         return VStack(alignment: .leading, spacing: 6) {
+            if providers.isEmpty { Text(title).font(.caption.weight(.semibold)) }
             SettingsModelField(workspace: workspace, label: "选择" + title, title: title, providers: providers,
                                selectedID: selectedID, value: unavailable ? "" : value, emptyLabel: empty, disabled: disabled,
                                identifier: backup ? "memory-fallback-model" : "memory-model",
@@ -206,4 +229,120 @@ struct MemorySettingsSection: View {
         }
     }
     #endif
+}
+
+extension View {
+    @ViewBuilder func librarySettingsCard() -> some View {
+        #if os(macOS)
+        self.padding(18).frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(CardSurface(shape: RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), stroke: .clear))
+        #else
+        self.padding(14).frame(maxWidth: .infinity, alignment: .leading).cardStyle(stroke: .clear)
+        #endif
+    }
+}
+
+private struct RecentMemories: View {
+    let workspace: WorkspaceStore
+    let scope: LibraryScope
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var collected: CollectedMemories?
+    @State private var destination: Destination?
+    @State private var reload = 0
+    @State private var error = ""
+
+    private struct Destination: Identifiable {
+        let id = UUID()
+        let itemID: String?
+        let model: LibraryModel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !error.isEmpty {
+                HStack {
+                    Text(error).font(.caption).foregroundStyle(Theme.danger)
+                    Button("重试") { reload += 1 }
+                }
+            }
+            if scenePhase != .background, let total = collected?.total, let items = collected?.items {
+                if total == 0 {
+                    Text("还没有内容，聊过之后会出现在这里").font(.caption).foregroundStyle(Theme.muted)
+                } else {
+                    recent(items, total: total)
+                }
+            }
+        }
+        .task(id: "\(reload)|\(workspace.sync?.privacyEpoch ?? 0)|\(scenePhase == .background)") {
+            collected = nil
+            error = ""
+            guard scenePhase != .background else { return }
+            do {
+                let response = try await workspace.collectedMemories()
+                guard !Task.isCancelled, scope == LibraryScope(workspace) else { return }
+                collected = response
+            } catch {
+                guard !Task.isCancelled, scope == LibraryScope(workspace) else { return }
+                let failure = CoreError.wrap(error)
+                if failure.status != 404 { self.error = failure.message }
+            }
+        }
+        .sheet(item: $destination, onDismiss: { reload += 1 }) { target in
+            VStack(spacing: 0) {
+                HStack {
+                    Text("全部记忆").font(.headline)
+                    Spacer()
+                    Button("完成") { destination = nil }.keyboardShortcut(.cancelAction)
+                }
+                .padding(16)
+                if let error = target.model.failure {
+                    Text(error).foregroundStyle(Theme.danger)
+                } else if scenePhase != .background && target.model.current {
+                    LibraryBrowser(model: target.model, pendingOnly: false, initialItemID: target.itemID)
+                }
+            }
+            .privacySensitive()
+            #if os(macOS)
+            .frame(width: 640, height: 580)
+            #endif
+        }
+    }
+
+    private func recent(_ items: [CollectedMemories.Item], total: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("最近记下").font(.subheadline.weight(.medium))
+                Spacer(minLength: 8)
+                Button("全部 \(total) 条") { open(nil) }
+                    .font(.subheadline).foregroundStyle(Theme.brand).frame(minHeight: 44)
+            }
+            ForEach(Array(items.prefix(3).enumerated()), id: \.offset) { _, item in
+                if let id = item.id, let title = item.title {
+                    Button { open(id) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: title).font(.subheadline).lineLimit(1)
+                                if let source = item.source {
+                                    Text(verbatim: source).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            if let date = item.updatedAt {
+                                Text(verbatim: Date(timeIntervalSince1970: date / 1000).formatted(date: .numeric, time: .omitted))
+                                    .font(.caption).foregroundStyle(Theme.muted).fixedSize()
+                            }
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func open(_ itemID: String?) {
+        guard scope == LibraryScope(workspace) else { return }
+        let model = LibraryModel(workspace: workspace, scope: scope, editor: LibraryEditing())
+        destination = Destination(itemID: itemID, model: model)
+    }
 }

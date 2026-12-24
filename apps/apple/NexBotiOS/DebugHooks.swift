@@ -5,7 +5,7 @@ import NexClientKit
 /// DEBUG-only automation for simulator fixture runs, where taps cannot be scripted.
 /// NEXBOT_FIXTURE_AUTOLOGIN_ACCOUNT / _PASSWORD submit the login form once per launch.
 /// NEXBOT_DEBUG_COMMAND_FILE is polled and consumed line by line:
-/// `tab chats|approvals|settings` (chats = pop to root), `open <agent name>`, `back`, `menu` (account menu), `dark|light|system`, `route connectors|devices|detail|settings` (connectors/devices open Settings at that category; detail = the current or first agent), `detailtab work|settings`, `settingscat account|model|memory|connectors|devices`, `model <id|-|default>` (set the current agent's model), `modelpick`/`modelmenu` etc. are UI commands (NEXBOT_DEBUG_UI_FILE): modelmenu, modelpick <id|->, closemodels, mp-search <q>, mp-state, m-open/m-close (default model picker), mm-on|off|toggle|open|close|pick <id|->|state (长期记忆), mv-all|clear|only|toggle <id>|add <id>|save|refresh|status (显示的模型), s-bottom, `send <text>` (with the pending attachments; blank text = attachment only: `send`), `attach <path>` (uploads the file through the composer), `mode full|standard`, `export <path>` (writes the Markdown export), `approve`, `deny`, `stop`, `revoke <session id prefix>`, `logout`.
+/// `tab chats|approvals|settings` (chats = pop to root), `open <agent name>`, `back`, `menu` (account menu), `dark|light|system`, `route connectors|devices|detail|settings` (connectors/devices open Settings at that category; detail = the current or first agent), `detailtab work|settings`, `settingscat account|model|library|connectors|devices`, `model <id|-|default>` (set the current agent's model), `modelpick`/`modelmenu` etc. are UI commands (NEXBOT_DEBUG_UI_FILE): modelmenu, modelpick <id|->, closemodels, mp-search <q>, mp-state, m-open/m-close (default model picker), mm-on|off|toggle|open|close|pick <id|->|state (长期记忆), mv-all|clear|only|toggle <id>|add <id>|save|refresh|status (显示的模型), s-bottom, `send <text>` (with the pending attachments; blank text = attachment only: `send`), `attach <path>` (uploads the file through the composer), `mode full|standard`, `export <path>` (writes the Markdown export), `approve`, `deny`, `stop`, `revoke <session id prefix>`, `logout`.
 @MainActor enum DebugHooks {
     static var autoLoginUsed = false
 
@@ -49,7 +49,7 @@ import NexClientKit
                     default: break
                     }
                 case "detailtab": if let tab = AgentDetailTab.allCases.first(where: { ["work": "工作", "settings": "设置"][arg] == $0.rawValue }) { nav.detailTab = tab }
-                case "settingscat": if let c = ["general": SettingsCategory.general, "account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg] { nav.openSettings(c) }
+                case "settingscat": if let c = ["general": SettingsCategory.general, "account": .account, "model": .model, "library": .library, "memory": .library, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg] { nav.openSettings(c) }
                 case "back": nav.showMenu = false; if !nav.path.isEmpty { nav.path.removeLast() }
                 case "menu": nav.selectTab(.me)
                 case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppAppearance.storageKey)

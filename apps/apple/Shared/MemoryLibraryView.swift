@@ -15,8 +15,8 @@ struct LibraryScope: Hashable {
     let generation: Int
     let assistants: [String: Int]
 
-    @MainActor init?(_ workspace: WorkspaceStore) {
-        guard workspace.connection == .connected, workspace.state != nil, let sync = workspace.sync else { return nil }
+    @MainActor init?(_ workspace: WorkspaceStore, requireConnection: Bool = true) {
+        guard !requireConnection || workspace.connection == .connected, workspace.state != nil, let sync = workspace.sync else { return nil }
         self.workspace = ObjectIdentifier(workspace)
         session = workspace.agentWorkspaceScope
         origin = workspace.client.origin.string
@@ -39,7 +39,7 @@ struct MemoryLibraryView: View {
 
     var body: some View {
         Group {
-            if let scope = LibraryScope(workspace) {
+            if let scope = LibraryScope(workspace, requireConnection: false) {
                 LibraryWindow(workspace: workspace, scope: scope, initialItemID: initialItemID, exit: exit)
                     .id(LibraryViewIdentity(scope: scope, itemID: initialItemID))
             } else {
@@ -53,8 +53,8 @@ struct MemoryLibraryView: View {
     }
 }
 
-/// Only opaque route IDs, an anchor and reading preferences survive a foreground check.
-/// Never reuse a book, excerpts, open sheets or results from a suspended session.
+/// Preserve unsaved input across foreground checks, but never reuse a book,
+/// excerpts, open sheets or results from a suspended session.
 private struct LibraryWindow: View {
     let workspace: WorkspaceStore
     let scope: LibraryScope
@@ -62,17 +62,36 @@ private struct LibraryWindow: View {
     let exit: () -> Void
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [LibraryRoute] = []
+    @State private var editor = LibraryEditing()
+    @State private var confirmingExit = false
     @State private var generation = 0
     @State private var suspended = false
+
+    // The loading and retry shells also have Back / Escape actions. They can
+    // be visible for several seconds while a suspended draft is revalidated.
+    private func requestExit() {
+        guard let draft = editor.draft else { exit(); return }
+        guard !draft.saving else { return }
+        if draft.dirty && draft.receipt == nil { confirmingExit = true }
+        else { editor.draft = nil; exit() }
+    }
 
     var body: some View {
         ZStack {
             if suspended || scenePhase == .background {
                 Theme.card
+            } else if workspace.connection != .connected {
+                LibraryShell(exit: requestExit) { ProgressView(workspace.notice ?? "正在连接…") }
             } else {
-                LibraryWorkspace(workspace: workspace, scope: scope, initialItemID: initialItemID, path: $path, exit: exit, revalidate: generation > 0)
+                LibraryWorkspace(workspace: workspace, scope: scope, editor: editor, initialItemID: initialItemID,
+                                 path: $path, exit: requestExit, revalidate: generation > 0)
                     .id(generation)
             }
+        }
+        .libraryDiscardConfirmation($confirmingExit) { editor.draft = nil; exit() }
+        .onChange(of: workspace.sync?.privacyEpoch) { _, _ in
+            confirmingExit = false
+            editor.draft = nil
         }
         .onChange(of: scenePhase) { _, next in
             if next == .background { suspended = true }
@@ -99,13 +118,29 @@ private struct LibraryWorkspace: View {
     @State private var retry = 0
     @State private var showingDirectItem: Bool
 
-    init(workspace: WorkspaceStore, scope: LibraryScope, initialItemID: String?, path: Binding<[LibraryRoute]>, exit: @escaping () -> Void, revalidate: Bool) {
-        _model = State(initialValue: LibraryModel(workspace: workspace, scope: scope))
+    init(workspace: WorkspaceStore, scope: LibraryScope, editor: LibraryEditing, initialItemID: String?, path: Binding<[LibraryRoute]>, exit: @escaping () -> Void, revalidate: Bool) {
+        _model = State(initialValue: LibraryModel(workspace: workspace, scope: scope, editor: editor))
         self.initialItemID = initialItemID
         _path = path
         self.exit = exit
         self.revalidate = revalidate
         _showingDirectItem = State(initialValue: initialItemID != nil)
+    }
+
+    private func finish(_ draft: LibraryDraft) async {
+        guard let receipt = draft.receipt else { return }
+        await model.refresh()
+        guard !Task.isCancelled, draft.matches(model) else { return }
+        let book = model.shelf?.books.first { $0.id == receipt.bookID }
+        let chapter = receipt.chapterID ?? receipt.documentID.flatMap { id in
+            book?.chapters.first(where: { $0.documentId == id })?.id
+        }
+        let next = LibraryRoute(bookID: receipt.bookID, chapterID: chapter)
+        if !path.isEmpty && draft.bookID != nil { path[path.count - 1] = next }
+        else { path.append(next) }
+        showingDirectItem = false
+        model.notice = receipt.warning
+        model.editor.draft = nil
     }
 
     private func back() {
@@ -118,19 +153,22 @@ private struct LibraryWorkspace: View {
                 LibraryShell(exit: exit) {
                     LibraryFailure(message: error) { path.removeAll(); retry += 1 }
                 }
-            } else if showingDirectItem, let itemID = initialItemID {
+            } else if showingDirectItem, model.editor.draft == nil, let itemID = initialItemID {
                 LibraryDirectItemView(model: model, itemID: itemID, exit: exit, openShelf: { showingDirectItem = false })
             } else if model.legacy {
                 LibraryShell(exit: exit) { LibraryBrowser(model: model, pendingOnly: false) }
             } else if let shelf = model.shelf {
                 ZStack {
                     // Preserve scroll position, filters and search while reading, not across a privacy boundary.
-                    MemoryBookshelf(model: model, shelf: shelf, visible: path.isEmpty, exit: exit, open: { path.append($0) })
-                        .opacity(path.isEmpty ? 1 : 0).disabled(!path.isEmpty).accessibilityHidden(!path.isEmpty)
-                    if let route = path.last {
-                        LibraryBookView(model: model, route: route, back: back, open: { path.append($0) }, replace: { next in
-                            if !path.isEmpty { path[path.count - 1] = next } else { path.append(next) }
-                        })
+                    let visible = path.isEmpty && model.editor.draft == nil
+                    MemoryBookshelf(model: model, shelf: shelf, visible: visible, exit: exit, open: { path.append($0) })
+                        .opacity(visible ? 1 : 0).disabled(!visible).accessibilityHidden(!visible)
+                    if let draft = model.editor.draft, draft.matches(model) {
+                        LibraryEditorView(model: model, draft: draft)
+                            .id(ObjectIdentifier(draft))
+                            .task(id: draft.receipt?.bookID) { await finish(draft) }
+                    } else if let route = path.last {
+                        LibraryBookView(model: model, route: route, back: back, open: { path.append($0) })
                             .id(route.id)
                     }
                 }
@@ -178,6 +216,13 @@ struct LibraryFailure: View {
 }
 
 extension View {
+    func libraryDiscardConfirmation(_ showing: Binding<Bool>, discard: @escaping () -> Void) -> some View {
+        alert("放弃修改？", isPresented: showing) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃", role: .destructive, action: discard)
+        } message: { Text("刚才写的内容不会保存。") }
+    }
+
     func libraryMenuStyle() -> some View {
         #if os(macOS)
         self.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -228,6 +273,7 @@ extension View {
 final class LibraryModel {
     let workspace: WorkspaceStore
     let scope: LibraryScope
+    let editor: LibraryEditing
     private(set) var shelf: MemoryShelf?
     private(set) var failure: String?
     private(set) var legacy = false
@@ -237,7 +283,9 @@ final class LibraryModel {
     @ObservationIgnored private var initialized = false
     @ObservationIgnored private var positionWrite: Task<Void, Never>?
 
-    init(workspace: WorkspaceStore, scope: LibraryScope) { self.workspace = workspace; self.scope = scope }
+    init(workspace: WorkspaceStore, scope: LibraryScope, editor: LibraryEditing) {
+        self.workspace = workspace; self.scope = scope; self.editor = editor
+    }
 
     var current: Bool { !stopped && failure == nil && LibraryScope(workspace) == scope }
 
@@ -254,6 +302,7 @@ final class LibraryModel {
         let e = CoreError.wrap(error)
         let denied = e.status == 401 || e.status == 403
         guard denied || (stale && (e.status == 404 || e.status == 409 || e.status == 410)) else { return false }
+        if denied { editor.draft = nil }
         failure = denied ? "无权查看知识库" : "知识库已变化，请重新读取"
         shelf = nil
         version += 1
@@ -314,7 +363,10 @@ final class LibraryModel {
             if let position = change.position {
                 shelf?.books[b].position = LibraryPosition(chapterId: change.chapterId, blockId: position.blockId, offset: position.offset)
             }
-        } catch { if !handle(error, stale: true) { notice = CoreError.wrap(error).message } }
+        } catch {
+            // A late position write for an old edition must not evict the new draft.
+            if !handle(error, stale: editor.draft == nil) { notice = CoreError.wrap(error).message }
+        }
     }
 
     /// A final position may outlive a popped book. Keep only opaque coordinates in
@@ -381,13 +433,20 @@ private struct LibraryResult: Identifiable {
 
     var snippet: String {
         let text = passage.prefix(240).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return passage.startIndex == passage.base.startIndex ? text : "…" + text
+        let plain = LibraryInline(text).plain
+        return passage.startIndex == passage.base.startIndex ? plain : "…" + plain
     }
 }
 
 struct LibraryBrowser: View {
     let model: LibraryModel
     let pendingOnly: Bool
+    var initialItemID: String? = nil
+    @State private var openedInitial = false
+    @State private var initialMissing = false
+    @State private var loadVersion = 0
+    @State private var deleting = false
+    @State private var deleteError = ""
     private enum Phase { case loading, ready(MemoryLibrary), failed(String) }
     @State private var phase = Phase.loading
     @State private var query = ""
@@ -415,32 +474,72 @@ struct LibraryBrowser: View {
         .frame(maxWidth: 840, maxHeight: .infinity, alignment: .topLeading)
         .padding(.top, 8)
         .libraryFind(enabled: selection == nil && !searching) { searching = true }
-        .sheet(item: $selection) { result in
-            if model.current {
-                LibraryDetail(item: result.item, showEvidence: result.inEvidence)
+        .sheet(isPresented: Binding(
+            get: { selection != nil },
+            set: { if !$0 { selection = nil; deleteError = "" } }
+        )) {
+            if let result = selection, model.current, case .ready(let library) = phase {
+                LibraryDetail(item: result.item, showEvidence: result.inEvidence,
+                              canDelete: library.canDeleteMemory == true, deleting: deleting,
+                              deleteError: deleteError, delete: { remove(result) })
+                    .id(result.id)
+                    .interactiveDismissDisabled(deleting)
             }
         }
-        .onChange(of: model.workspace.sync?.privacyEpoch) { Task { await refresh() } }
-    }
-
-    /// Withdrawn memory leaves the list and its open sheet; the search and filter stay.
-    private func refresh() async {
-        await load()
-        guard let selection, case .ready(let library) = phase,
-              !library.items.contains(where: { $0.id == selection.id }) else { return }
-        self.selection = nil
-    }
-
-    private func load() async {
-        let next: Phase
-        guard model.current, !Task.isCancelled else { return }
-        do { next = .ready(try await model.workspace.memoryLibrary()) }
-        catch {
-            guard !model.handle(error) else { return }
-            next = .failed(CoreError.wrap(error).message)
+        .onChange(of: model.workspace.sync?.privacyEpoch) { Task { await load() } }
+        .onChange(of: model.shelf?.revision) {
+            if !deleting { Task { await load() } }
         }
-        guard !Task.isCancelled, model.current else { return }
-        phase = next
+    }
+
+    private func remove(_ result: LibraryResult) {
+        guard !deleting, model.current, case .ready(let library) = phase,
+              library.canDeleteMemory == true, result.id == selection?.id else { return }
+        let visible = matches(library)
+        let index = visible.firstIndex { $0.id == result.id } ?? 0
+        // A topic can take several facts with it. Pick only a surviving row from the fresh snapshot.
+        let neighbors = visible.dropFirst(index + 1).map(\.id) + visible.prefix(index).reversed().map(\.id)
+        deleting = true
+        deleteError = ""
+        Task {
+            defer { deleting = false }
+            do {
+                try await model.workspace.deleteLibraryMemory(id: result.id)
+                guard model.current else { return }
+                await load(afterDeletion: neighbors)
+                if model.shelf != nil { await model.refresh() }
+            } catch {
+                guard !model.handle(error), selection?.id == result.id else { return }
+                deleteError = CoreError.wrap(error).message
+            }
+        }
+    }
+
+    private func load(afterDeletion neighbors: [String]? = nil) async {
+        guard model.current, !Task.isCancelled else { return }
+        loadVersion += 1
+        let version = loadVersion
+        do {
+            let library = try await model.workspace.memoryLibrary()
+            guard !Task.isCancelled, model.current, version == loadVersion else { return }
+            phase = .ready(library)
+            if let neighbors {
+                let rows = matches(library)
+                let ids = Set(rows.map(\.id))
+                let next = neighbors.first { ids.contains($0) }
+                selection = rows.first { $0.id == next }
+            } else if let initialItemID, !openedInitial {
+                openedInitial = true
+                selection = matches(library).first { $0.id == initialItemID }
+                initialMissing = selection == nil
+            } else if let id = selection?.id {
+                selection = matches(library).first { $0.id == id }
+            }
+        } catch {
+            guard version == loadVersion, !model.handle(error) else { return }
+            selection = nil
+            phase = .failed(CoreError.wrap(error).message)
+        }
     }
 
     private var controls: some View {
@@ -472,24 +571,30 @@ struct LibraryBrowser: View {
         }
     }
 
-    @ViewBuilder private func results(_ library: MemoryLibrary) -> some View {
+    private func matches(_ library: MemoryLibrary) -> [LibraryResult] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches: [LibraryResult] = library.items.compactMap {
+        return library.items.compactMap {
             (!pendingOnly || $0.pending == true) && filter.includes($0.kind) ? LibraryResult($0, query: term) : nil
         }
+    }
+
+    @ViewBuilder private func results(_ library: MemoryLibrary) -> some View {
+        let rows = matches(library)
         controls.padding(.horizontal, 16)
         HStack {
-            Text("\(matches.count) 条").monospacedDigit()
+            Text("\(rows.count) 条").monospacedDigit()
+            if initialMissing { Text("记忆已失效") }
+            if model.legacy { LibrarySettingsButton() }
             Spacer()
-            if !library.enabled { Text("长期记忆已关闭") }
+            if !library.enabled { Text("自动收集已关闭") }
         }
         .font(.subheadline).foregroundStyle(Theme.muted).padding(.horizontal, 16)
-        if matches.isEmpty {
+        if rows.isEmpty {
             Text(library.items.isEmpty ? "暂无记忆" : "没有匹配的记忆")
                 .foregroundStyle(Theme.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List(matches) { result in
-                Button { selection = result } label: {
+            List(rows) { result in
+                Button { initialMissing = false; deleteError = ""; selection = result } label: {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(verbatim: result.item.title).font(.headline).lineLimit(1)
@@ -643,6 +748,11 @@ private struct LibraryDirectItemView: View {
 private struct LibraryDetail: View {
     let item: MemoryLibrary.Item
     @State var showEvidence: Bool
+    var canDelete = false
+    var deleting = false
+    var deleteError = ""
+    var delete: (() -> Void)? = nil
+    @State private var confirmingDelete = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -650,9 +760,21 @@ private struct LibraryDetail: View {
             HStack {
                 Text(item.origin.label).font(.subheadline).foregroundStyle(Theme.muted)
                 Spacer()
+                if canDelete, item.id.hasPrefix("memory:"), [.topic, .fact, .experience].contains(item.kind) {
+                    Button("删除", role: .destructive) { confirmingDelete = true }
+                        .foregroundStyle(Theme.danger)
+                        .alert("删除这条记忆？", isPresented: $confirmingDelete) {
+                            Button("取消", role: .cancel) {}
+                            Button("删除", role: .destructive) { delete?() }
+                        } message: { Text("助手不再使用这条内容。") }
+                }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
+            .disabled(deleting)
             .padding(.horizontal, 20).padding(.vertical, 16)
+            if !deleteError.isEmpty {
+                Text(deleteError).font(.caption).foregroundStyle(Theme.danger).padding(.horizontal, 20)
+            }
             LibraryItemContent(item: item, showEvidence: $showEvidence)
         }
         #if os(macOS)

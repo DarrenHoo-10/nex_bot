@@ -5,7 +5,6 @@ private enum ModelSettingsRoute {
     case root
     case providers
     case approval
-    case memory
     case images
 
     var title: String {
@@ -13,7 +12,6 @@ private enum ModelSettingsRoute {
         case .root: "模型"
         case .providers: "供应商设置"
         case .approval: "自动审批"
-        case .memory: "记忆与压缩"
         case .images: "生图模型"
         }
     }
@@ -63,7 +61,6 @@ struct ModelSettingsSections<Providers: View>: View {
                 // Keep provider drafts alive when navigating back and forth.
                 providers(active && route == .providers).modelPaneVisible(route == .providers)
                 if route == .approval { AutoApprovalPage(workspace: workspace, providers: usable) }
-                if route == .memory { memoryPage }
                 if route == .images { imagesPage }
             }
         }
@@ -105,13 +102,7 @@ struct ModelSettingsSections<Providers: View>: View {
                 entryRow(icon: "checkmark.shield", title: "自动审批", value: "") { route = .approval }
             }
             if !defaultError.isEmpty { Text(defaultError).font(.caption).foregroundStyle(Theme.danger) }
-            groupSection("记忆与扩展") {
-                entryRow(
-                    icon: "brain",
-                    title: "记忆与压缩",
-                    value: usable.isEmpty ? "未配置" : ""
-                ) { route = .memory }
-                Divider().padding(.leading, 52)
+            groupSection("扩展") {
                 entryRow(
                     icon: "photo",
                     title: "生图模型",
@@ -191,20 +182,6 @@ struct ModelSettingsSections<Providers: View>: View {
                 nextStepEnabled = previous
                 nextStepError = (error as? CoreError)?.message ?? error.localizedDescription
             }
-        }
-    }
-
-    private var memoryPage: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            #if os(macOS)
-            MBCard(padding: 18) { MemorySettingsSection(workspace: workspace, active: active && route == .memory) }
-            MBCard { RetrievalSection(workspace: workspace, active: active && route == .memory) }
-            MBCard { LibraryPreferencesSection(workspace: workspace, active: active && route == .memory) }
-            #else
-            MemorySettingsSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
-            RetrievalSection(workspace: workspace, active: active && route == .memory)
-            LibraryPreferencesSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
-            #endif
         }
     }
 

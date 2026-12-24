@@ -58,6 +58,11 @@ public struct LibraryBlock: Decodable, Sendable, Identifiable {
     public let kind: Kind
     public let rows: [[String]]?
     public let sourceIds: [String]
+
+    public init(id: String, text: String, kind: Kind, rows: [[String]]? = nil, sourceIds: [String] = []) {
+        self.id = id; self.text = text; self.kind = kind
+        self.rows = rows; self.sourceIds = sourceIds
+    }
 }
 
 public struct LibraryChapter: Decodable, Sendable, Identifiable {
@@ -131,6 +136,16 @@ public struct LibraryReadingUpdate: Encodable, Sendable, Equatable {
         self.bookId = bookId; chapterId = chapter.id; revision = chapter.revision
         self.saved = saved; self.seen = seen; self.position = position
     }
+}
+
+public struct CollectedMemories: Decodable, Sendable {
+    public struct Item: Decodable, Sendable {
+        public let id, title, source: String?
+        public let updatedAt: Double?
+    }
+
+    public let total: Int?
+    public let items: [Item]?
 }
 
 public struct KnowledgeReminderBot: Decodable, Sendable, Equatable, Identifiable {
@@ -207,6 +222,7 @@ public struct KnowledgeReminderInsight: Decodable, Sendable, Equatable {
 
 public struct KnowledgeReminderItem: Decodable, Sendable, Equatable, Identifiable {
     public let key, title, reason: String
+    public let kind: String?
     public let notified: Bool
     /// `true` means push-eligible (priority met, not necessarily delivered yet);
     /// `false` means review-only; `nil` when talking to an older Core server.
@@ -217,7 +233,7 @@ public struct KnowledgeReminderItem: Decodable, Sendable, Equatable, Identifiabl
     public var id: String { key }
 
     private enum CodingKeys: String, CodingKey {
-        case key, title, reason, notified, high, muted, insight
+        case key, title, reason, notified, high, muted, insight, kind
     }
 
     private struct RawInsightKind: Decodable {
@@ -231,7 +247,8 @@ public struct KnowledgeReminderItem: Decodable, Sendable, Equatable, Identifiabl
         notified: Bool,
         high: Bool? = nil,
         muted: Bool = false,
-        insight: KnowledgeReminderInsight? = nil
+        insight: KnowledgeReminderInsight? = nil,
+        kind: String? = nil
     ) {
         self.key = key
         self.title = title
@@ -240,11 +257,13 @@ public struct KnowledgeReminderItem: Decodable, Sendable, Equatable, Identifiabl
         self.high = high
         self.muted = muted
         self.insight = insight
+        self.kind = kind
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         key = try container.decode(String.self, forKey: .key)
+        kind = try container.decodeIfPresent(String.self, forKey: .kind)
         title = try container.decode(String.self, forKey: .title)
         reason = try container.decode(String.self, forKey: .reason)
         notified = try container.decode(Bool.self, forKey: .notified)
@@ -275,10 +294,11 @@ public struct KnowledgeRemindersView: Decodable, Sendable, Equatable {
     /// Independent optional toggles; `nil` when omitted by an older Core server.
     public let discover: Bool?
     public let audit: Bool?
+    public let mutedKinds: [String]?
     public let items: [KnowledgeReminderItem]
 
     private enum CodingKeys: String, CodingKey {
-        case version, enabled, botId, bots, hour, timeZone, days, focus, muted, useTopics, discover, audit, items
+        case version, enabled, botId, bots, hour, timeZone, days, focus, muted, useTopics, discover, audit, mutedKinds, items
     }
 
     public init(
@@ -295,6 +315,7 @@ public struct KnowledgeRemindersView: Decodable, Sendable, Equatable {
         supportsPreferences: Bool = true,
         discover: Bool? = nil,
         audit: Bool? = nil,
+        mutedKinds: [String]? = nil,
         items: [KnowledgeReminderItem]
     ) {
         self.version = version
@@ -310,6 +331,7 @@ public struct KnowledgeRemindersView: Decodable, Sendable, Equatable {
         self.supportsPreferences = supportsPreferences
         self.discover = discover
         self.audit = audit
+        self.mutedKinds = mutedKinds
         self.items = items
     }
 
@@ -331,6 +353,7 @@ public struct KnowledgeRemindersView: Decodable, Sendable, Equatable {
         supportsPreferences = decodedFocus != nil && decodedMuted != nil && decodedUseTopics != nil
         discover = try container.decodeIfPresent(Bool.self, forKey: .discover)
         audit = try container.decodeIfPresent(Bool.self, forKey: .audit)
+        mutedKinds = try container.decodeIfPresent([String].self, forKey: .mutedKinds)
         items = try container.decode([KnowledgeReminderItem].self, forKey: .items)
     }
 }
@@ -347,6 +370,7 @@ public struct KnowledgeReminderOptions: Encodable, Sendable, Equatable {
     public let useTopics: Bool?
     public let discover: Bool?
     public let audit: Bool?
+    public let mutedKinds: [String]?
 
     public init(
         version: Int,
@@ -359,7 +383,8 @@ public struct KnowledgeReminderOptions: Encodable, Sendable, Equatable {
         muted: String? = nil,
         useTopics: Bool? = nil,
         discover: Bool? = nil,
-        audit: Bool? = nil
+        audit: Bool? = nil,
+        mutedKinds: [String]? = nil
     ) {
         self.version = version
         self.enabled = enabled
@@ -372,6 +397,7 @@ public struct KnowledgeReminderOptions: Encodable, Sendable, Equatable {
         self.useTopics = useTopics
         self.discover = discover
         self.audit = audit
+        self.mutedKinds = mutedKinds
     }
 }
 
@@ -379,9 +405,17 @@ public enum KnowledgeReminderAction: String, Encodable, Sendable {
     case later
     case dismiss
     case reviewed
+    case muteKind = "mute-kind"
 }
 
 extension CoreClient {
+    public func collectedMemories() async throws -> CollectedMemories {
+        try await get("/api/memory/library/collected")
+    }
+    public func deleteLibraryMemory(id: String) async throws {
+        let receipt: LibraryReceipt = try await post("/api/memory/library/delete-memory", body: ["id": id])
+        guard receipt.ok else { throw CoreError(kind: .decoding, message: "记忆删除失败") }
+    }
     public func memoryShelf() async throws -> MemoryShelf {
         try await get("/api/memory/library/shelf")
     }
@@ -458,11 +492,28 @@ extension CoreClient {
         public let count: Int
         public let bookDeleted: Bool
     }
-    public func createLibraryBook(title: String, description: String? = nil, indexContent: String? = nil) async throws -> LibraryCreateBookResult {
+    public func createLibraryBook(title: String, cover: LibraryCover? = nil, description: String? = nil, indexContent: String? = nil) async throws -> LibraryCreateBookResult {
         var payload: [String: String] = ["title": title]
+        payload["cover"] = cover?.rawValue
         if let description, !description.isEmpty { payload["description"] = description }
         if let indexContent, !indexContent.isEmpty { payload["indexContent"] = indexContent }
         return try await post("/api/memory/library/create-book", body: payload)
+    }
+    public struct LibraryUpdateBookResult: Decodable, Sendable {
+        public let ok: Bool
+        public let bookId, documentId: String
+        public let version: Int
+        public let warnings: [String]
+    }
+    public func updateLibraryBook(book: String, title: String? = nil, cover: LibraryCover? = nil,
+                                  content: String? = nil, expectedVersion: Int? = nil) async throws -> LibraryUpdateBookResult {
+        struct Body: Encodable, Sendable {
+            let book: String
+            let title, cover, content: String?
+            let expectedVersion: Int?
+        }
+        let body = Body(book: book, title: title, cover: cover?.rawValue, content: content, expectedVersion: expectedVersion)
+        return try await post("/api/memory/library/update-book", body: body)
     }
     public func createLibraryPage(book: String, targetKind: String? = nil, title: String, slug: String? = nil, summary: String? = nil, content: String) async throws -> LibraryCreatePageResult {
         var payload: [String: String] = ["book": book, "title": title, "content": content]
@@ -471,7 +522,7 @@ extension CoreClient {
         if let summary, !summary.isEmpty { payload["summary"] = summary }
         return try await post("/api/memory/library/create-page", body: payload)
     }
-    public func updateLibraryPage(book: String, targetKind: String? = nil, page: String? = nil, title: String, summary: String? = nil, content: String, expectedVersion: Int? = nil) async throws -> LibraryUpdatePageResult {
+    public func updateLibraryPage(book: String, targetKind: String? = nil, page: String? = nil, title: String? = nil, summary: String? = nil, content: String, expectedVersion: Int? = nil) async throws -> LibraryUpdatePageResult {
         struct Body: Encodable, Sendable {
             let book: String
             let targetKind, page, title, summary, content: String?

@@ -1,6 +1,6 @@
 import { knowledgeInsights } from "./knowledge-insights.ts";
 import { reminderKeywords, reminderPriority } from "./reminder-priority.ts";
-import type { ReminderInsight, ReminderInterests, ReminderOptions, ReminderView } from "../../shared/knowledge-reminders.ts";
+import { reminderKinds, type ReminderKind, type ReminderInsight, type ReminderInterests, type ReminderOptions, type ReminderView } from "../../shared/knowledge-reminders.ts";
 import type { AgentModule } from "./agents.ts";
 import { IdentityError } from "./identity-provider.ts";
 import type { MemoryBookshelf } from "./memory-bookshelf.ts";
@@ -14,7 +14,7 @@ const defaults: Options = {
   discover: false, audit: false, enabled: false, botId: "", hour: 10, days: 7, timeZone: "Asia/Shanghai", focus: "", muted: "", useTopics: true,
 };
 type Candidate = {
-  key: string; title: string; reason: string; kind: "review" | "todo" | "chapter" | "connection" | "audit"; updatedAt: number;
+  key: string; title: string; reason: string; kind: ReminderKind; updatedAt: number;
   insight?: ReminderInsight;
   high: boolean; muted: boolean; rank: number;
 };
@@ -58,8 +58,8 @@ export class KnowledgeReminders {
   }
 
   private save(state: State, at: number) {
-    const { focus, muted, ...options } = state.options;
-    const encryptedInterests = this.store.encrypt(JSON.stringify({ focus, muted }));
+    const { focus, muted, mutedKinds, ...options } = state.options;
+    const encryptedInterests = this.store.encrypt(JSON.stringify({ focus, muted, mutedKinds }));
     this.store.run(`INSERT INTO user_preferences(key,value_json,updated_at) VALUES(?,?,?)
       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,version=version+1,updated_at=excluded.updated_at`,
       PREF, JSON.stringify({ ...state, options, encryptedInterests }), at);
@@ -106,19 +106,19 @@ export class KnowledgeReminders {
       items.push({ key: hash(JSON.stringify(["chapter", chapter.id, chapter.revision])), kind: "chapter", ...priority,
         updatedAt: chapter.updatedAt, title: chapter.title, reason: "收藏章节有未读更新" + (why ? " · " + why : "") });
     }
-    return items.sort((a, b) => b.rank - a.rank || a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
+    return items.filter(item => !options.mutedKinds?.includes(item.kind)).sort((a, b) => b.rank - a.rank || a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
   }
 
   view(at = now()): ReminderView {
     const { state, version } = this.load();
     const bots = this.bots();
     const day = clock(at, state.options.timeZone).day;
-    const items = this.candidates(state.options, at).flatMap(({ key, title, reason, high, muted, insight }) => {
+    const items = this.candidates(state.options, at).flatMap(({ key, kind, title, reason, high, muted, insight }) => {
       const mark = state.marks[key];
       const sent = mark && "sent" in mark ? mark.sent : 0;
       if (!sent && !available(mark, day)) return [];
       const requested = !muted && !!mark && ("later" in mark || ("sent" in mark && mark.requested === true));
-      return [{ key, title, insight, reason: requested ? reason + " · 已预约" : reason, high: high || requested, muted, sent, notified: !!sent }];
+      return [{ key, kind, title, insight, reason: requested ? reason + " · 已预约" : reason, high: high || requested, muted, sent, notified: !!sent }];
     });
     // Keep the latest digest accessible even when there are more than twenty candidates.
     const priority = (sent: number) => !sent ? 1 : sent === state.lastAt ? 0 : 2;
@@ -137,15 +137,19 @@ export class KnowledgeReminders {
       if (data.version !== version) throw new IdentityError(409, "提醒已变化，请刷新后重试");
       if ("action" in data) {
         const { key, action } = data;
-        if (typeof key !== "string" || (action !== "later" && action !== "dismiss" && action !== "reviewed")) throw new IdentityError(400, "提醒操作无效");
+        if (typeof key !== "string" || (action !== "later" && action !== "dismiss" && action !== "reviewed" && action !== "mute-kind")) throw new IdentityError(400, "提醒操作无效");
         const target = this.view(at).items.find(item => item.key === key);
         const issue = target?.insight?.kind === "conflict" || target?.insight?.kind === "stale";
         if (!target || (action === "later" && (target.muted || issue)) || (action === "reviewed" && !issue))
           throw new IdentityError(409, "这条提醒已变化，请刷新");
-        // Three local calendar days, even if the user clicks after this morning's window or during a DST change.
-        const today = clock(at, state.options.timeZone).day;
-        const later = new Date(Date.parse(today + "T00:00:00Z") + 3 * DAY).toISOString().slice(0, 10);
-        state.marks[key] = action === "later" ? { later } : action === "reviewed" ? { reviewed: at } : { dismissed: true };
+        if (action === "mute-kind") {
+          state.options.mutedKinds = [...(state.options.mutedKinds ?? []), target.kind];
+        } else {
+          // Three local calendar days, even if the user clicks after this morning's window or during a DST change.
+          const today = clock(at, state.options.timeZone).day;
+          const later = new Date(Date.parse(today + "T00:00:00Z") + 3 * DAY).toISOString().slice(0, 10);
+          state.marks[key] = action === "later" ? { later } : action === "reviewed" ? { reviewed: at } : { dismissed: true };
+        }
       } else {
         const { enabled, botId, hour, timeZone, days } = data;
         if (typeof enabled !== "boolean" || typeof botId !== "string" || botId.length > 100 ||
@@ -162,7 +166,11 @@ export class KnowledgeReminders {
         const discover = data.discover === undefined ? state.options.discover : data.discover;
         const audit = data.audit === undefined ? state.options.audit : data.audit;
         if (typeof discover !== "boolean" || typeof audit !== "boolean") throw new IdentityError(400, "知识复核或发现选项无效");
-        state.options = { enabled, botId, hour, timeZone, days, focus, muted, useTopics, discover, audit };
+        const mutedKinds = data.mutedKinds === undefined ? state.options.mutedKinds : data.mutedKinds;
+        if (mutedKinds !== undefined && (!Array.isArray(mutedKinds) || mutedKinds.length > reminderKinds.length ||
+            mutedKinds.some(kind => !reminderKinds.includes(kind)) || new Set(mutedKinds).size !== mutedKinds.length))
+          throw new IdentityError(400, "提醒类别无效");
+        state.options = { enabled, botId, hour, timeZone, days, focus, muted, useTopics, discover, audit, mutedKinds };
       }
       this.save(state, at);
       return this.view(at);

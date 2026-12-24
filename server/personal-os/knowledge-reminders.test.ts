@@ -38,6 +38,30 @@ async function fixture() {
 }
 
 describe("private knowledge reminders", () => {
+  it("mutes an entire kind, preserves encrypted filters across older saves and can unmute", async () => {
+    const { add, store, reminders, enable } = await fixture();
+    add("待验收", 8, "review");
+    add("待验收二", 9, "review");
+    add("普通任务", 8);
+    const view = reminders.update({ ...enable, focus: "验收", muted: "草案", useTopics: false }, morning);
+    const target = view.items.find(item => item.kind === "review")!;
+    const action = { key: target.key, version: view.version, action: "mute-kind" };
+    const muted = reminders.update(action, morning);
+    expect(muted.items.map(item => item.kind)).toEqual(["todo"]);
+    expect(() => reminders.update(action, morning)).toThrow("提醒已变化");
+    const old = { ...enable, version: muted.version };
+    for (const mutedKinds of ["review", ["unknown"], ["todo", "todo"], null]) {
+      expect(() => reminders.update({ ...old, mutedKinds }, morning)).toThrow("提醒类别无效");
+    }
+    const saved = reminders.update(old, morning);
+    expect(saved).toMatchObject({ mutedKinds: ["review"], focus: "验收", muted: "草案", useTopics: false });
+    expect(store.get("SELECT value_json FROM user_preferences WHERE key='memory.reminders'")!.value_json).not.toContain("mutedKinds");
+    expect(await reminders.tick(allowed, () => morning)).toBe(false);
+    const restored = reminders.update({ ...enable, version: saved.version, mutedKinds: [] }, morning);
+    expect(restored.items).toHaveLength(3);
+    expect(await reminders.tick(allowed, () => morning)).toBe(true);
+  });
+
   it("defaults off, rechecks owner and time, suppresses closed work and deduplicates across schedulers", async () => {
     const { app, store, reminders, enable, add, botId, shelf } = await fixture();
     add("秘密标题", 7);

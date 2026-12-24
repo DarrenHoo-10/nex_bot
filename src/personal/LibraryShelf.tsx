@@ -23,8 +23,7 @@ interface Props {
   account(compact: boolean): ReactNode;
   onExit(): void;
   onSettings(): void;
-  /** Reloads the shelf, e.g. after a new book is created. */
-  refresh(): void;
+  create(): void;
   update: UpdateReading;
   checkAccess(error: unknown): boolean;
   open(target: ReadingTarget): void;
@@ -72,18 +71,13 @@ function useSearch(query: string, revision: string, active: boolean, checkAccess
   return { results: current, retry: () => setAttempt(value => value + 1) };
 }
 
-export function LibraryShelf({ active, shelf, controls, account, onExit, onSettings, refresh, update, checkAccess, open, browse }: Props) {
+export function LibraryShelf({ active, shelf, controls, account, onExit, onSettings, create, update, checkAccess, open, browse }: Props) {
   const [area, setArea] = useState<Area>("home");
   const [order, setOrder] = useState<Order>("default");
   const [list, setList] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [menu, setMenu] = useState<"nav" | "sort" | "create" | "reminders">();
+  const [menu, setMenu] = useState<"nav" | "sort" | "reminders">();
   const [query, setQuery] = useState("");
-  const [newTitle, setNewTitle] = useState("");
-  const [newDesc, setNewDesc] = useState("");
-  const [newContent, setNewContent] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const lastOpened = useRef<HTMLElement | null>(null);
@@ -116,16 +110,18 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
       return typeof area === "string" || chapter.contributors.includes(area.contributor);
     });
     if (area === "recent") allowed.sort((a, b) => b.chapter.updatedAt - a.chapter.updatedAt);
-    const hits = new Map(results?.hits.filter(hit => hit.chapterId).map(hit => [hit.chapterId, hit]));
-    return allowed.flatMap(row => {
-      const hit = hits.get(row.chapter.id);
-      return needle && !hit ? [] : [{ ...row, hit }];
+    if (!needle) return allowed.map(row => ({ ...row, hit: undefined }));
+    const byId = new Map(allowed.map(row => [row.chapter.id, row]));
+    // Keep exact matches, word matches and semantic matches in Core's order across both kinds of result.
+    return (results?.hits ?? []).flatMap<{ book?: LibraryBookSummary; chapter?: LibraryBookSummary["chapters"][number]; hit: LibrarySearchHit }>(hit => {
+      const row = hit.chapterId && byId.get(hit.chapterId);
+      if (row) return [{ ...row, hit }];
+      return hit.itemId && area === "home" ? [{ hit }] : [];
     });
   }, [area, chapters, needle, results]);
-  const loose = needle && area === "home" ? results?.hits.filter(hit => hit.itemId) ?? [] : [];
   const grid = area === "home" && !list && !needle;
   const title = needle ? "搜索结果" : area === "home" ? "知识库" : typeof area === "string" ? sections[area] : area.contributor;
-  const count = needle ? (results ? `${rows.length + loose.length} 条` : "") : area === "home" ? `${books.length} 本书 · ${chapters.length} 章` : `${rows.length} 章`;
+  const count = needle ? (results ? `${rows.length} 条` : "") : area === "home" ? `${books.length} 本书 · ${chapters.length} 章` : `${rows.length} 章`;
   const switchArea = (value: Area) => {
     setArea(value);
     setQuery("");
@@ -216,9 +212,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
           {shelf.remindersAvailable && <button type="button" className="lib-reminders" aria-haspopup="dialog"
             aria-label="回顾与提醒" onClick={() => setMenu("reminders")}><AgentAvatar appearance={{ kind: "plush", id: "apricot" }} size={25} showBadge={false}/>提醒</button>}
         </div>
-        <button type="button" className="lib-icon" aria-label="新建知识库" title="新建知识库" onClick={() => {
-          setNewTitle(""); setNewDesc(""); setNewContent(""); setCreateError(""); setMenu("create");
-        }}><Plus size={18}/></button>
+        <button type="button" className="lib-icon" aria-label="新建知识库" title="新建知识库" onClick={create}><Plus size={18}/></button>
         {area === "home" && !needle && books.length > 0 && <>
           <div className="lib-sort">
             <button type="button" className="lib-icon" aria-label="排序" title="排序" aria-expanded={menu === "sort"} onClick={() => setMenu(menu === "sort" ? undefined : "sort")}><ArrowDownWideNarrow size={18}/></button>
@@ -233,7 +227,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
           </div>
         </>}
       </header>
-      {!shelf.enabled && <button className="lib-disabled" type="button" onClick={onSettings}>长期记忆已关闭<ChevronRight size={14}/></button>}
+      {!shelf.enabled && <button className="lib-disabled" type="button" onClick={onSettings}>自动收集已关闭<ChevronRight size={14}/></button>}
       <div className="lib-viewport" ref={viewport} onClickCapture={event => {
         const button = (event.target as Element).closest<HTMLElement>(".lib-volume,.lib-result-open");
         if (button) remember(button);
@@ -242,10 +236,10 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
           {grid && books.length ? <ShelfGrid books={books} open={open}/> : <div className="lib-results">
             {area === "home" && !needle && memoryLinks}
             {needle && (!results || results.error) ? <LibraryStatus error={results?.error} retry={retry}/> :
-              !rows.length && !loose.length ? <LibraryStatus empty={needle ? "没有匹配的记忆" : area === "saved" ? "还没有收藏的章节" : pending ? "还没有成书的记忆" : "还没有保存的记忆"}>
+              !rows.length ? <LibraryStatus empty={needle ? "没有匹配的记忆" : area === "saved" ? "还没有收藏的章节" : pending ? "还没有成书的记忆" : "还没有保存的记忆"}>
                 {needle ? <button type="button" onClick={clear}>清空搜索</button> : area !== "home" && <button type="button" onClick={() => switchArea("home")}>回到书架</button>}
               </LibraryStatus> : <>
-                {rows.map(({ book, chapter, hit }) => <div className="lib-result" key={chapter.id}>
+                {rows.map(({ book, chapter, hit }) => book && chapter ? <div className="lib-result" key={chapter.id}>
                   <button type="button" className="lib-result-open" onClick={() => open({
                     bookId: book.id, chapterId: chapter.id, blockId: hit?.blockId, sourceId: hit?.sourceId, query: needle,
                     preferChange: !hit && area === "recent" && chapter.unread,
@@ -256,15 +250,14 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
                         {book.scope === "restricted" && <LockKeyhole size={13} aria-label="受限"/>}
                         <span translate="no"><Highlight text={book.title} query={needle}/></span>{chapter.unread && <small>有更新</small>}
                       </span>
-                      <strong translate="no"><Highlight text={chapter.title} query={needle}/></strong>
+                      <strong translate="no"><Highlight text={chapter.isIndex ? "总览" : chapter.title} query={needle}/></strong>
                       {hit ? <span className="lib-excerpt">{hit.sourceId && "来源："}<span translate="no"><Highlight text={hit.snippet} query={needle}/></span></span>
                         : !!chapter.contributors.length && <span className="lib-excerpt" translate="no">{chapter.contributors.join(" · ")}</span>}
                     </span>
                   </button>
                   <time title={fullDate.format(chapter.updatedAt)}>{shortDate.format(chapter.updatedAt)}</time>
                   <ChapterStar bookId={book.id} chapter={chapter} update={update}/>
-                </div>)}
-                {loose.map(hit => <div key={hit.itemId} className="lib-result">
+                </div> : hit && <div key={hit.itemId} className="lib-result">
                   <button type="button" className="lib-result-open" onClick={() => browse({ itemId: hit.itemId, query: needle })}>
                     <span className="lib-loose"><Layers size={20}/></span>
                     <span className="lib-result-body"><span className="lib-result-origin">记忆</span>
@@ -279,38 +272,7 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
       </div>
     </div>
     {menu === "reminders" && active && shelf.remindersAvailable && (
-      <ReminderDialog onClose={dismiss}/>
+      <ReminderDialog onClose={dismiss} onSettings={onSettings}/>
     )}
-    {menu === "create" && <>
-      <button type="button" className="lib-veil lib-shaded" aria-label="关闭新建知识库" onClick={dismiss}/>
-      <section className="lib-editor-modal" role="dialog" aria-modal="true" aria-label="新建知识库">
-        <div className="lib-panel-heading"><h2>新建知识库</h2><button className="lib-icon" type="button" aria-label="关闭" onClick={dismiss} ref={closeMenu}><X size={18}/></button></div>
-        <div className="lib-editor-body">
-          <label className="lib-field"><span>书名</span><input value={newTitle} maxLength={200} placeholder="例如：前端规范" onChange={e => setNewTitle(e.target.value)}/></label>
-          <label className="lib-field"><span>简介（可选）</span><input value={newDesc} maxLength={500} onChange={e => setNewDesc(e.target.value)}/></label>
-          <label className="lib-field"><span>索引页正文（Markdown）</span><textarea rows={10} value={newContent} placeholder="可先写总览并用 [[专题页]] 建立互链" onChange={e => setNewContent(e.target.value)}/></label>
-          {createError && <p className="lib-editor-error" role="alert">{createError}</p>}
-        </div>
-        <div className="lib-editor-actions">
-          <div className="lib-editor-spacer"/>
-          <button type="button" disabled={creating} onClick={dismiss}>取消</button>
-          <button type="button" className="lib-primary" disabled={creating} onClick={() => {
-            if (!newTitle.trim()) { setCreateError("请填写书名"); return; }
-            setCreating(true); setCreateError("");
-            void postLibrary("create-book", {
-              title: newTitle.trim(),
-              ...(newDesc.trim() ? { description: newDesc.trim() } : {}),
-              indexContent: newContent.trim() || `# ${newTitle.trim()}\n\n待补充索引与专题页。`,
-            }).then(res => {
-              dismiss();
-              refresh();
-              open({ bookId: res.bookId, ...(res.warnings[0] ? { notice: res.warnings[0] } : {}) });
-            }).catch((error: unknown) => {
-              if (!checkAccess(error)) setCreateError(userErrorText(error, "创建失败"));
-            }).finally(() => setCreating(false));
-          }}>{creating ? "创建中…" : "创建"}</button>
-        </div>
-      </section>
-    </>}
   </div>;
 }

@@ -12,7 +12,7 @@ import { TopicAccess } from './topic-access.ts';
 import { vectorCache } from './vector-cache.ts';
 import { looksSecret } from '../../shared/secrets.ts';
 import { isPermissionMemory, publicItem } from './memory-scope.ts';
-import { assertDeletable, automaticMemory, deletedNotice } from './memory-delete.ts';
+import { assertDeletable, automaticMemory, deletedNotice, ownerMemory } from './memory-delete.ts';
 import { CLASS_RULES, classifyItem, sourceClassOf } from './memory-classes.ts';
 import { MemoryCleanup } from './memory-cleanup.ts';
 import type { MemoryHealth } from './memory-health.ts';
@@ -563,18 +563,25 @@ export class AssistantMemory {
       dropVectors(this.store, 'memory', key);
     }
   }
+  withdraw(byBot: string, reference: string, expectedVersion: unknown, callId: string) {
+    return this.withdrawMemory(reference, { byBot, callId }, expectedVersion);
+  }
+  withdrawAsOwner(reference: string) {
+    return this.withdrawMemory(reference, { actor: 'owner' });
+  }
   /**
    * Deletes one automatic memory because the user said so, whichever assistant holds it (memory-delete.ts). What it says must
    * not come back, so a topic takes along the facts only it rests on, and a fact takes along the topics written from it (their
    * other facts are merged afresh by the next pass). The rows stay with status 'deleted': out of recall, and named to the
    * extraction step as not to be recorded again.
    */
-  withdraw(byBot: string, reference: string, expectedVersion: unknown, callId: string) {
+  private withdrawMemory(reference: string, actor: { byBot: string; callId: string } | { actor: 'owner' }, expectedVersion?: unknown) {
     // A background job that has already read the memory would write it back.
     this.stopPasses();
     const result = this.store.transaction(() => {
-      const row = automaticMemory(this.store, byBot, reference), key = String(row.id);
-      assertDeletable(this.store, row, expectedVersion);
+      const row = 'byBot' in actor ? automaticMemory(this.store, actor.byBot, reference) : ownerMemory(this.store, reference);
+      assertDeletable(this.store, row, expectedVersion, 'actor' in actor);
+      const key = String(row.id);
       const facts = row.kind === 'topic' ? this.store.all(`SELECT m.id,m.title FROM assistant_topic_evidence e JOIN assistant_memories m ON m.id=e.memory_id
         WHERE e.topic_id=? AND m.status='active' AND NOT EXISTS (SELECT 1 FROM assistant_topic_evidence o JOIN assistant_memories t ON t.id=o.topic_id WHERE o.memory_id=m.id AND o.topic_id<>e.topic_id AND t.status='active')`, key) : [];
       const topics = row.kind === 'topic' ? [] : this.store.all("SELECT t.id,t.title FROM assistant_topic_evidence e JOIN assistant_memories t ON t.id=e.topic_id WHERE e.memory_id=? AND t.status='active'", key);
@@ -582,7 +589,7 @@ export class AssistantMemory {
       this.retire([...deleted, ...rewritten]);
       for (const gone of deleted) this.store.run("UPDATE assistant_memories SET status='deleted',updated_at=? WHERE id=?", now(), gone);
       this.topics.core.dropRefs(new Set([...deleted, ...rewritten].map((gone) => `memory:${gone}`)));
-      this.store.audit('memory.delete', 'assistant_memory', key, { byBot, callId, bot: row.bot_id, kind: row.kind, deleted, rewritten });
+      this.store.audit('memory.delete', 'assistant_memory', key, { ...actor, bot: row.bot_id, kind: row.kind, deleted, rewritten });
       return { deleted: true, title: String(row.title), assistant: String(row.bot), facts: facts.length, ...(topics.length ? { rewriting: topics.map((topic) => String(topic.title)) } : {}) };
     });
     this.changed();

@@ -26,7 +26,7 @@ export function useLibraryControls(controls: LibraryControls, active: boolean, b
   }, [controls, active, back, find]);
 }
 
-export function postLibrary<K extends Exclude<keyof LibraryRequests, "shelf" | "book">>(
+export function postLibrary<K extends Exclude<keyof LibraryRequests, "shelf" | "book" | "collected">>(
   path: K, body: LibraryRequests[K]["body"], signal?: AbortSignal,
 ) {
   return api<LibraryRequests[K]["response"]>(`memory/library/${path}`, body, signal);
@@ -43,11 +43,10 @@ export const origins = {
   tool: "工具记录", conversation: "对话提取", nexagent: "NexAgent", manual: "手动添加",
 };
 
-/** Reading preferences, set in Settings → 长期记忆 → 知识库 (user, 12-17: no settings inside the library).
+/** Reading preferences, set in Settings → 通用 (user, 12-17: no settings inside the library).
  * Light and dark follow NexBot's appearance. */
 interface Preferences {
   size: 15 | 16 | 18;
-  wide: boolean;
 }
 export interface LibrarySettings {
   prefs: Preferences;
@@ -60,9 +59,8 @@ function loadPreferences(): Preferences {
     const value = JSON.parse(localStorage.getItem(preferencesKey) || "{}");
     return {
       size: value?.size === 15 || value?.size === 18 ? value.size : 16,
-      wide: value?.wide === true,
     };
-  } catch { return { size: 16, wide: false }; }
+  } catch { return { size: 16 }; }
 }
 
 export function useLibrarySettings() {

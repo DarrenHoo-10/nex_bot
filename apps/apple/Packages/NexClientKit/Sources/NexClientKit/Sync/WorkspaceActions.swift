@@ -476,6 +476,12 @@ extension WorkspaceStore {
 
     // MARK: Memory
 
+    public func collectedMemories() async throws -> CollectedMemories {
+        try await act(refresh: false) { try await client.collectedMemories() }
+    }
+    public func deleteLibraryMemory(id: String) async throws {
+        try await act(refresh: false) { try await client.deleteLibraryMemory(id: id) }
+    }
     public func memoryLibrary() async throws -> MemoryLibrary {
         try await act(refresh: false) { try await client.memoryLibrary() }
     }

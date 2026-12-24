@@ -3,11 +3,12 @@ import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } fr
 import { Switch } from "./ui";
 import { AccountControls, AccountDeletion, useAccount } from "./auth";
 import { AccountMethods } from "./AccountMethods";
-import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, SlidersHorizontal, Smartphone, UserRound } from "lucide-react";
+import { BarChart3, BookOpen, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, SlidersHorizontal, Smartphone, UserRound } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
 import { api, desktop, type State } from "./api";
 import { Devices } from "./DevicesPanel";
 import { ConnectorsPage } from "./ConnectorsPage";
+import { LibraryFontSize, LibraryPreferences } from "./LibraryPreferences";
 import { ModelSettingsPanels } from "./ModelSettings";
 import { SecretsSettings } from './SecretsSettings';
 import { Confirm, SETTINGS_CATEGORY_LABELS, type SettingsCategory } from "./panel-controls";
@@ -40,7 +41,7 @@ function deviceIcon(name: string) {
   return Laptop;
 }
 
-export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, secretFocusItemId, secretFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; secretFocusItemId?: string | null; secretFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
+export function SettingsPage({ state, openMemories, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, secretFocusItemId, secretFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; openMemories: (id?: string) => void; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; secretFocusItemId?: string | null; secretFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
   const [visitedTeam, setVisitedTeam] = useState(false);
   useEffect(() => { if (category === "team") setVisitedTeam(true); }, [category]);
@@ -52,6 +53,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
     { id: "general", label: SETTINGS_CATEGORY_LABELS.general, icon: SlidersHorizontal },
     { id: "account", label: SETTINGS_CATEGORY_LABELS.account, icon: UserRound },
     { id: "model", label: SETTINGS_CATEGORY_LABELS.model, icon: KeyRound },
+    { id: "library", label: SETTINGS_CATEGORY_LABELS.library, icon: BookOpen },
     { id: "secrets", label: SETTINGS_CATEGORY_LABELS.secrets, icon: Lock },
     { id: "connectors", label: SETTINGS_CATEGORY_LABELS.connectors, icon: Plug },
     { id: "devices", label: SETTINGS_CATEGORY_LABELS.devices, icon: Cpu },
@@ -83,6 +85,10 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           <AccountDeletion/>
         </section>
         <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category}/>
+        <section id={`${sectionId}-library`} hidden={category !== "library"} aria-label="知识库" className="preferences-panel">
+          <div className="preferences-panel-heading"><h2>知识库</h2></div>
+          {category === "library" && <LibraryPreferences state={state} openMemories={openMemories}/>}
+        </section>
         <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>密钥</h2></div>
           <SecretsSettings active={category === "secrets"} focusItemId={secretFocusItemId} focusNonce={secretFocusNonce} setDialog={setDialog} closeDialog={closeDialog}/>
@@ -150,6 +156,7 @@ function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State
               />
             </div>
           ) : null}
+          <LibraryFontSize/>
           <div className="pref-row">
             <div className="pref-copy">
               <strong>输入框桌宠</strong>

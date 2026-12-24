@@ -87,7 +87,6 @@ private struct CoreScopeForm: View {
             }
         }
         .disabled(pending)
-        .padding(14).cardStyle()
         .onChange(of: entry.version) {
             about = CoreMemoryText.aboutText(entry.content.about)
             topics = CoreMemoryText.topicText(entry.content.topics)

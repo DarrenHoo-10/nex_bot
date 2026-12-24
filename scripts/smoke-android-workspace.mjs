@@ -50,9 +50,9 @@ try {
   check("model configuration saved through native authenticated transport");
   await button("获取模型列表"); await wait("document.querySelector('[data-model-settings] [role=status]')?.textContent.includes('已获取')");
   check("provider model list using saved credential");
-  await section("长期记忆");
+  await section("知识库");
   await wait("!!document.querySelector('input[name=personalMemoryEnabled]:not(:disabled)')");
-  check("global memory switch and total usage", await c.evaluate("document.querySelectorAll('[data-memory-dashboard] input[type=checkbox]').length===1 && !!document.querySelector('[data-memory-total]') && !document.querySelector('[data-memory-plugin]')"));
+  check("automatic collection switch and usage", await c.evaluate("document.querySelectorAll('[data-memory-models] input[type=checkbox]').length===1 && !!document.querySelector('[data-memory-total]')===document.querySelector('input[name=personalMemoryEnabled]').checked"));
   await section("连接器"); await button("添加连接器");
   await input(".connector-modal input[name=name]", "演示知识库"); await input(".connector-modal input[name=url]", fixture.mcp + "/mcp");
   await button("保存连接器"); await wait("!!document.querySelector('.connector-detail')");
