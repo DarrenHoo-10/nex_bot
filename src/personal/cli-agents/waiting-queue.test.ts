@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CliDeviceView, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { CLI_LIMITS, type CliDeviceView, type CliRequestView, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { RecordRow } from "../api";
 import {
@@ -13,6 +13,9 @@ import {
   formatRequestWaitingLine,
   formatWaitingCountBadge,
   formatWaitingRemainingLabel,
+  isDetailTruncated,
+  nextAutoAdvanceSheetItem,
+  parsePermissionDetail,
   resolvePinnedWaitingId,
   shouldFetchAgentWaiting,
   snoozeQueueItem,
@@ -350,5 +353,125 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
     expect(findWaitingItemForTarget(result.items, { kind: "cli", sessionKey: KEY_2 })?.id).toBe("request:r1");
     expect(findWaitingItemForTarget(result.items, { kind: "bot", botId: "bot-1" })?.id).toBe("approval:a1");
     expect(findWaitingItemForTarget(result.items, { kind: "bot", botId: "bot-none" })).toBeUndefined();
+  });
+
+  it("stops continuous sheet advance when the next item is secret, decide, or error", () => {
+    const perm = makeBoardItem({ id: "request:p1", requestId: "p1", since: 400 });
+    const err = makeBoardItem({ id: "error:e1", kind: "error", requestId: undefined, requestKind: undefined, since: 100 });
+    const decide = makeBoardItem({ id: "decide:d1", kind: "decide", requestId: undefined, requestKind: undefined, since: 200 });
+    const secret = makeBoardItem({ id: "request:s1", requestId: "s1", requestKind: "secret-fill", since: 300 });
+    const secretReq = makeRequest({
+      id: "s1",
+      kind: "secret-fill",
+      secret: {
+        requestId: "sec-1",
+        kind: "fill",
+        scene: "部署",
+        form: { fields: [] },
+        update: false,
+        expiresAt: 9_999_999,
+        status: "pending",
+      },
+    });
+
+    // Next item is error (oldest) even though a permission comes later -> close sheet, let tray show error.
+    const withErrorFirst = buildWaitingQueue({ boardWaiting: [err, perm], snoozes: {}, now: 5000 });
+    expect(nextAutoAdvanceSheetItem(withErrorFirst.items)).toBeNull();
+
+    // Next item is decide -> close sheet.
+    const withDecideFirst = buildWaitingQueue({ boardWaiting: [decide, perm], snoozes: {}, now: 5000 });
+    expect(nextAutoAdvanceSheetItem(withDecideFirst.items)).toBeNull();
+
+    // Next item is secret (even with a secret card) -> close sheet so user opens it deliberately from tray.
+    const withSecretFirst = buildWaitingQueue({ boardWaiting: [secret, perm], requests: [secretReq], snoozes: {}, now: 5000 });
+    expect(nextAutoAdvanceSheetItem(withSecretFirst.items)).toBeNull();
+
+    // Next item is permission -> stay in sheet and advance.
+    const withPermFirst = buildWaitingQueue({ boardWaiting: [perm], snoozes: {}, now: 5000 });
+    expect(nextAutoAdvanceSheetItem(withPermFirst.items)?.id).toBe("request:p1");
+  });
+});
+
+describe("parsePermissionDetail structured rendering and 4000-char truncation", () => {
+  it("parses Claude Bash detail into command block, muted description, and unknown params", () => {
+    const parsed = parsePermissionDetail(
+      "Bash",
+      "git push origin main",
+      JSON.stringify({
+        command: "git push origin main",
+        description: "推送发布分支到远端仓库",
+        timeout: 120000,
+      }),
+    );
+    expect(parsed.isTruncated).toBe(false);
+    expect(parsed.mode).toBe("command");
+    expect(parsed.commandText).toBe("git push origin main");
+    expect(parsed.metaLines).toEqual(["推送发布分支到远端仓库"]);
+    expect(parsed.extraPermissions).toEqual([]);
+    expect(parsed.unknownFieldsRaw).toBe(JSON.stringify({ timeout: 120000 }, null, 2));
+  });
+
+  it("parses Codex shell detail with cwd, reason, additionalPermissions, networkApprovalContext, and argv command", () => {
+    const parsed = parsePermissionDetail(
+      "shell",
+      "pnpm deploy",
+      JSON.stringify({
+        command: ["pnpm", "run", "deploy", "--env", "staging"],
+        cwd: "/Users/fan/work/nexbot",
+        reason: "需要将最新构建部署到预发环境并验证接口",
+        additionalPermissions: {
+          fileSystem: { write: ["/tmp/nexbot-release"] },
+          network: { enabled: true },
+        },
+        networkApprovalContext: {
+          protocol: "https",
+          host: "registry.npmjs.org",
+        },
+        sandboxPolicy: "workspace-write",
+      }),
+    );
+    expect(parsed.isTruncated).toBe(false);
+    expect(parsed.mode).toBe("command");
+    expect(parsed.commandText).toBe("pnpm run deploy --env staging");
+    expect(parsed.metaLines).toEqual([
+      "目录 /Users/fan/work/nexbot",
+      "需要将最新构建部署到预发环境并验证接口",
+    ]);
+    expect(parsed.extraPermissions).toEqual([
+      "额外文件权限：写入 /tmp/nexbot-release",
+      "额外网络权限：允许联网",
+      "额外网络授权：访问 https://registry.npmjs.org",
+    ]);
+    expect(parsed.unknownFieldsRaw).toBe(JSON.stringify({ sandboxPolicy: "workspace-write" }, null, 2));
+  });
+
+  it("formats non-command tools as key:value rows instead of raw JSON", () => {
+    const parsed = parsePermissionDetail(
+      "WebFetch",
+      "https://api.example.com/status",
+      JSON.stringify({
+        url: "https://api.example.com/status",
+        prompt: "检查线上健康状态与最新版本号",
+        max_bytes: 65536,
+      }),
+    );
+    expect(parsed.isTruncated).toBe(false);
+    expect(parsed.mode).toBe("fields");
+    expect(parsed.fieldRows).toEqual([
+      { label: "网址", value: "https://api.example.com/status" },
+      { label: "提示", value: "检查线上健康状态与最新版本号" },
+      { label: "max_bytes", value: "65536" },
+    ]);
+  });
+
+  it("detects 4000-unit truncation and recovers command prefix from clipped JSON", () => {
+    const longCmd = `python3 -c "${"x".repeat(4200)}"`;
+    const clipped = JSON.stringify({ command: longCmd, cwd: "/work/app" }).slice(0, CLI_LIMITS.requestDetail);
+    expect(isDetailTruncated(clipped)).toBe(true);
+    const parsed = parsePermissionDetail("Bash", "python3 -c ...", clipped);
+    expect(parsed.isTruncated).toBe(true);
+    expect(parsed.mode).toBe("command");
+    expect(parsed.commandText?.startsWith('python3 -c "xxx')).toBe(true);
+    expect(parsed.commandText).not.toContain('{"command"');
   });
 });

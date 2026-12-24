@@ -10,10 +10,11 @@ import { useModalFocus } from "../ui/modal-layer";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { PlushTabMark } from "../components/WorkspaceTabs";
 import { answerRequest } from "./api";
-import { RequestCard, useSheetSwipeDown } from "./RequestCard";
+import { PermissionDetailBody, RequestCard, useSheetSwipeDown } from "./RequestCard";
 import type { RequestRecord } from "./requests";
 import {
   formatWaitingRemainingLabel,
+  parsePermissionDetail,
   type BotWaitingEntry,
   type WaitingQueueItem,
 } from "./waiting-queue";
@@ -100,7 +101,11 @@ function BotApprovalSheet({
 
   useEffect(() => addBackStep(() => { onClose(); return true; }), [onClose]);
 
-  const argsText = useMemo(() => formatBotApprovalArguments(item.approval), [item.approval]);
+  const parsedArgs = useMemo(() => {
+    const raw = formatBotApprovalArguments(item.approval);
+    if (!raw.trim()) return null;
+    return parsePermissionDetail(str(item.approval.tool_name), "", raw);
+  }, [item.approval]);
   const reviewReason = str(item.approval.review_reason).trim();
 
   const submit = async (kind: "allow" | "deny" | "remember" | "discuss") => {
@@ -165,7 +170,7 @@ function BotApprovalSheet({
         <h2 className="na-sheet-title">{item.sheetTitle}</h2>
 
         <div className="na-sheet-body">
-          {argsText ? <pre className="na-sheet-code">{argsText}</pre> : null}
+          {parsedArgs ? <PermissionDetailBody parsed={parsedArgs} resetKey={item.id} /> : null}
           {reviewReason ? <small className="na-sheet-note">转人工：{reviewReason}</small> : null}
           {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
         </div>

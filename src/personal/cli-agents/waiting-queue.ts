@@ -3,11 +3,12 @@
 // Zero React or DOM dependencies so every rule is unit-testable.
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import type {
-  CliDeviceView,
-  CliRequestView,
-  CliSessionKey,
-  CliSessionView,
+import {
+  CLI_LIMITS,
+  type CliDeviceView,
+  type CliRequestView,
+  type CliSessionKey,
+  type CliSessionView,
 } from "../../../shared/cli-agents";
 import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import { toolEdits } from "../../../shared/cli-tool-edits";
@@ -91,6 +92,14 @@ function fileBaseName(rawPath: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
+function commandValueToString(val: unknown): string {
+  if (typeof val === "string") return val.trim();
+  if (Array.isArray(val)) {
+    return val.filter((part): part is string => typeof part === "string" && part.length > 0).join(" ").trim();
+  }
+  return "";
+}
+
 export function extractPermissionCommand(
   tool: string | undefined,
   summary: string | undefined,
@@ -100,14 +109,415 @@ export function extractPermissionCommand(
   const obj = parseJsonRecord(detail);
   if (obj) {
     for (const field of ["command", "cmd", "script", "input"] as const) {
-      const val = obj[field];
-      if (typeof val === "string" && val.trim()) return collapseSpaces(val);
+      const text = commandValueToString(obj[field]);
+      if (text) return collapseSpaces(text);
     }
   }
   const cleanSummary = collapseSpaces(summary);
   if (cleanSummary) return cleanSummary;
   if (fallbackText) return collapseSpaces(stripToolPrefix(fallbackText, tool));
   return "";
+}
+
+// ---------------------------------------------------------------------------
+// Structured permission detail parsing (never dump raw JSON for commands or tools)
+
+export interface PermissionFieldRow {
+  label: string;
+  value: string;
+}
+
+export interface ParsedPermissionDetail {
+  /** True when detail reached CLI_LIMITS.requestDetail (4000) and was clipped. */
+  isTruncated: boolean;
+  /** "command": code block + muted meta + amber extra permissions + collapsible unknown fields.
+   *  "fields": "字段：值" rows for non-command tools.
+   *  "raw": plain text fallback. */
+  mode: "command" | "fields" | "raw";
+  commandText?: string;
+  metaLines: string[];
+  extraPermissions: string[];
+  unknownFieldsRaw?: string;
+  fieldRows: PermissionFieldRow[];
+  rawText?: string;
+}
+
+const COMMAND_KEYS = ["command", "cmd", "script", "input"] as const;
+const CWD_KEYS = ["cwd", "workdir", "working_directory", "workingDirectory"] as const;
+const DESC_KEYS = ["description", "reason", "explanation", "justification"] as const;
+const EXTRA_PERM_KEYS = new Set([
+  "additionalPermissions",
+  "networkApprovalContext",
+  "dangerouslyDisableSandbox",
+  "sandbox_permissions",
+  "sandboxPermissions",
+]);
+const KNOWN_COMMAND_KEYS = new Set<string>([
+  ...COMMAND_KEYS,
+  ...CWD_KEYS,
+  ...DESC_KEYS,
+  ...EXTRA_PERM_KEYS,
+]);
+
+const FIELD_LABELS: Readonly<Record<string, string>> = {
+  cwd: "目录",
+  workdir: "目录",
+  working_directory: "目录",
+  workingDirectory: "目录",
+  path: "路径",
+  file_path: "文件",
+  filePath: "文件",
+  target_file: "文件",
+  filename: "文件",
+  url: "网址",
+  uri: "地址",
+  method: "方法",
+  reason: "原因",
+  description: "说明",
+  explanation: "说明",
+  prompt: "提示",
+  query: "查询",
+  pattern: "匹配",
+  scope: "范围",
+  grantRoot: "授权目录",
+  title: "标题",
+  content: "内容",
+  action: "操作",
+  target: "目标",
+  channel: "频道",
+  recipient: "接收人",
+  message: "内容",
+  text: "内容",
+  name: "名称",
+};
+
+function isEmptyValue(val: unknown): boolean {
+  if (val === undefined || val === null) return true;
+  if (typeof val === "string") return val.trim().length === 0;
+  if (Array.isArray(val)) return val.length === 0;
+  if (typeof val === "object") return Object.keys(val as Record<string, unknown>).length === 0;
+  return false;
+}
+
+function formatCompactValue(val: unknown): string {
+  if (val === undefined || val === null) return "";
+  if (typeof val === "string") return val.trim();
+  if (typeof val === "boolean") return val ? "是" : "否";
+  if (typeof val === "number") return String(val);
+  if (Array.isArray(val)) {
+    if (val.every((entry) => typeof entry === "string" || typeof entry === "number" || typeof entry === "boolean")) {
+      return val.map((entry) => formatCompactValue(entry)).filter(Boolean).join("、");
+    }
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return String(val);
+    }
+  }
+  if (typeof val === "object") {
+    const entries = Object.entries(val as Record<string, unknown>).filter(([, v]) => !isEmptyValue(v));
+    if (!entries.length) return "";
+    if (entries.every(([, v]) => typeof v !== "object" || v === null || (Array.isArray(v) && v.every((x) => typeof x !== "object")))) {
+      return entries.map(([k, v]) => `${FIELD_LABELS[k] ?? k}: ${formatCompactValue(v)}`).join("，");
+    }
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return String(val);
+    }
+  }
+  return String(val);
+}
+
+function formatPermissionGrantObject(obj: Record<string, unknown>, lines: string[]): void {
+  const handled = new Set<string>();
+  const fs = obj.fileSystem;
+  if (!isEmptyValue(fs)) {
+    handled.add("fileSystem");
+    if (typeof fs === "object" && !Array.isArray(fs)) {
+      const fsRec = fs as Record<string, unknown>;
+      const parts: string[] = [];
+      if (!isEmptyValue(fsRec.write)) parts.push(`写入 ${formatCompactValue(fsRec.write)}`);
+      if (!isEmptyValue(fsRec.read)) parts.push(`读取 ${formatCompactValue(fsRec.read)}`);
+      for (const [k, v] of Object.entries(fsRec)) {
+        if (k === "read" || k === "write" || isEmptyValue(v)) continue;
+        parts.push(`${k} ${formatCompactValue(v)}`);
+      }
+      if (parts.length) lines.push(`额外文件权限：${parts.join("；")}`);
+    } else {
+      lines.push(`额外文件权限：${formatCompactValue(fs)}`);
+    }
+  }
+
+  const net = obj.network;
+  if (!isEmptyValue(net)) {
+    handled.add("network");
+    if (net === true) {
+      lines.push("额外网络权限：允许联网");
+    } else if (typeof net === "object" && !Array.isArray(net)) {
+      const netRec = net as Record<string, unknown>;
+      const hosts = netRec.hosts ?? netRec.domains ?? netRec.allowedHosts;
+      if (!isEmptyValue(hosts)) {
+        lines.push(`额外网络权限：允许访问 ${formatCompactValue(hosts)}`);
+      } else if (netRec.enabled === true) {
+        lines.push("额外网络权限：允许联网");
+      } else {
+        const text = formatCompactValue(netRec);
+        if (text) lines.push(`额外网络权限：${text}`);
+      }
+    } else {
+      lines.push(`额外网络权限：${formatCompactValue(net)}`);
+    }
+  }
+
+  for (const [k, v] of Object.entries(obj)) {
+    if (handled.has(k) || isEmptyValue(v)) continue;
+    lines.push(`额外授权：${k} ${formatCompactValue(v)}`);
+  }
+}
+
+function formatExtraPermissions(rec: Record<string, unknown>, includePermissionsKey: boolean): string[] {
+  const lines: string[] = [];
+
+  const additional = rec.additionalPermissions;
+  if (!isEmptyValue(additional)) {
+    if (typeof additional === "object" && !Array.isArray(additional)) {
+      formatPermissionGrantObject(additional as Record<string, unknown>, lines);
+    } else {
+      lines.push(`额外授权：${formatCompactValue(additional)}`);
+    }
+  }
+
+  if (includePermissionsKey && !isEmptyValue(rec.permissions)) {
+    const perms = rec.permissions;
+    if (typeof perms === "object" && !Array.isArray(perms)) {
+      formatPermissionGrantObject(perms as Record<string, unknown>, lines);
+    } else {
+      lines.push(`额外授权：${formatCompactValue(perms)}`);
+    }
+  }
+
+  const netCtx = rec.networkApprovalContext;
+  if (!isEmptyValue(netCtx)) {
+    if (typeof netCtx === "object" && !Array.isArray(netCtx)) {
+      const ctx = netCtx as Record<string, unknown>;
+      const url = typeof ctx.url === "string" ? ctx.url.trim() : "";
+      const host = typeof ctx.host === "string" ? ctx.host.trim() : "";
+      const protocol = typeof ctx.protocol === "string" ? ctx.protocol.trim() : "";
+      const port = ctx.port !== undefined && ctx.port !== null && String(ctx.port).trim() ? `:${String(ctx.port).trim()}` : "";
+      const target = url || (host ? `${protocol ? `${protocol}://` : ""}${host}${port}` : "");
+      const reason = typeof ctx.reason === "string" ? ctx.reason.trim() : "";
+      if (target) {
+        lines.push(`额外网络授权：访问 ${target}${reason ? `（${reason}）` : ""}`);
+      } else {
+        const text = formatCompactValue(ctx);
+        if (text) lines.push(`额外网络授权：${text}`);
+      }
+    } else {
+      lines.push(`额外网络授权：${formatCompactValue(netCtx)}`);
+    }
+  }
+
+  if (rec.dangerouslyDisableSandbox === true) {
+    lines.push("额外授权：关闭沙箱限制");
+  }
+
+  const sandboxPerm = rec.sandbox_permissions ?? rec.sandboxPermissions;
+  if (typeof sandboxPerm === "string" && sandboxPerm.trim()) {
+    const norm = sandboxPerm.trim();
+    if (norm !== "use_default" && norm !== "read-only") {
+      lines.push(norm === "require_escalated" ? "额外授权：申请沙箱外提权执行" : `额外授权：${norm}`);
+    }
+  }
+
+  return lines;
+}
+
+/** Extracts a string field from a clipped JSON object (even if truncated mid-string). */
+function extractPartialJsonStringField(raw: string, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const marker = new RegExp(`"${key}"\\s*:\\s*"`);
+    const match = marker.exec(raw);
+    if (!match) continue;
+    let i = match.index + match[0].length;
+    let out = "";
+    while (i < raw.length) {
+      const ch = raw[i]!;
+      if (ch === "\"") return out.trim();
+      if (ch === "\\") {
+        if (i + 1 >= raw.length) break;
+        const next = raw[i + 1]!;
+        if (next === "n") { out += "\n"; i += 2; continue; }
+        if (next === "r") { out += "\r"; i += 2; continue; }
+        if (next === "t") { out += "\t"; i += 2; continue; }
+        if (next === "\"" || next === "\\" || next === "/") { out += next; i += 2; continue; }
+        if (next === "u" && i + 5 < raw.length) {
+          const hex = raw.slice(i + 2, i + 6);
+          const code = Number.parseInt(hex, 16);
+          if (!Number.isNaN(code)) {
+            out += String.fromCharCode(code);
+            i += 6;
+            continue;
+          }
+        }
+        out += next;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    if (out.trim()) return out.trim();
+  }
+  return undefined;
+}
+
+/** True when a permission detail reached the 4000-unit wire limit (including surrogate-pair 3999 boundary). */
+export function isDetailTruncated(detail: string | undefined): boolean {
+  if (!detail) return false;
+  if (detail.length >= CLI_LIMITS.requestDetail) return true;
+  if (detail.length >= CLI_LIMITS.requestDetail - 1 && detail.trimStart().startsWith("{") && !parseJsonRecord(detail)) {
+    return true;
+  }
+  return false;
+}
+
+/** Parses a permission request's detail into clean structured sections without dumping raw JSON. */
+export function parsePermissionDetail(
+  tool: string | undefined,
+  summary: string | undefined,
+  detail: string | undefined,
+): ParsedPermissionDetail {
+  const isTruncated = isDetailTruncated(detail);
+  const cleanSummary = (summary ?? "").trim();
+  const cleanDetail = (detail ?? "").trim();
+  const rec = parseJsonRecord(cleanDetail);
+  const isCmd = isCommandTool(tool);
+
+  if (isCmd) {
+    if (rec) {
+      let commandText = "";
+      for (const key of COMMAND_KEYS) {
+        const text = commandValueToString(rec[key]);
+        if (text) {
+          commandText = text;
+          break;
+        }
+      }
+      if (!commandText) commandText = cleanSummary;
+
+      const metaLines: string[] = [];
+      for (const key of CWD_KEYS) {
+        const val = rec[key];
+        if (typeof val === "string" && val.trim()) {
+          metaLines.push(`目录 ${val.trim()}`);
+          break;
+        }
+      }
+      const seenDesc = new Set<string>();
+      for (const key of DESC_KEYS) {
+        const val = rec[key];
+        if (typeof val === "string" && val.trim()) {
+          const text = val.trim();
+          if (!seenDesc.has(text)) {
+            seenDesc.add(text);
+            metaLines.push(text);
+          }
+        }
+      }
+
+      const extraPermissions = formatExtraPermissions(rec, false);
+
+      const unknown: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rec)) {
+        if (KNOWN_COMMAND_KEYS.has(k) || isEmptyValue(v)) continue;
+        unknown[k] = v;
+      }
+      const unknownFieldsRaw = Object.keys(unknown).length > 0 ? JSON.stringify(unknown, null, 2) : undefined;
+
+      return {
+        isTruncated,
+        mode: "command",
+        commandText,
+        metaLines,
+        extraPermissions,
+        ...(unknownFieldsRaw ? { unknownFieldsRaw } : {}),
+        fieldRows: [],
+      };
+    }
+
+    if (cleanDetail.startsWith("{")) {
+      const partialCmd = extractPartialJsonStringField(cleanDetail, COMMAND_KEYS);
+      const metaLines: string[] = [];
+      const partialCwd = extractPartialJsonStringField(cleanDetail, CWD_KEYS);
+      if (partialCwd) metaLines.push(`目录 ${partialCwd}`);
+      const partialDesc = extractPartialJsonStringField(cleanDetail, DESC_KEYS);
+      if (partialDesc) metaLines.push(partialDesc);
+      const extraPermissions: string[] = [];
+      if (/"(?:additionalPermissions|networkApprovalContext|dangerouslyDisableSandbox)"\s*:/.test(cleanDetail)) {
+        extraPermissions.push("包含额外授权参数（内容已截断）");
+      }
+      if (partialCmd) {
+        return {
+          isTruncated,
+          mode: "command",
+          commandText: partialCmd,
+          metaLines,
+          extraPermissions,
+          fieldRows: [],
+        };
+      }
+      return {
+        isTruncated,
+        mode: "raw",
+        metaLines,
+        extraPermissions,
+        fieldRows: [],
+        rawText: cleanDetail || cleanSummary,
+      };
+    }
+
+    return {
+      isTruncated,
+      mode: "command",
+      commandText: cleanDetail || cleanSummary,
+      metaLines: [],
+      extraPermissions: [],
+      fieldRows: [],
+    };
+  }
+
+  if (rec) {
+    const includePerms = tool?.trim().toLowerCase() === "permissions";
+    const extraPermissions = formatExtraPermissions(rec, includePerms);
+    const skipKeys = new Set<string>(EXTRA_PERM_KEYS);
+    if (includePerms) skipKeys.add("permissions");
+
+    const fieldRows: PermissionFieldRow[] = [];
+    for (const [k, v] of Object.entries(rec)) {
+      if (skipKeys.has(k) || isEmptyValue(v)) continue;
+      const value = formatCompactValue(v);
+      if (!value) continue;
+      fieldRows.push({ label: FIELD_LABELS[k] ?? k, value });
+    }
+
+    return {
+      isTruncated,
+      mode: "fields",
+      metaLines: [],
+      extraPermissions,
+      fieldRows,
+    };
+  }
+
+  return {
+    isTruncated,
+    mode: "raw",
+    metaLines: [],
+    extraPermissions: [],
+    fieldRows: [],
+    rawText: cleanDetail || cleanSummary,
+  };
 }
 
 export function extractPermissionFileName(
@@ -543,6 +953,23 @@ export function formatWaitingRemainingLabel(count: number, truncated: boolean): 
   if (truncated) return "还有 30+ 件";
   if (count <= 1) return "";
   return `还有 ${count - 1} 件`;
+}
+
+/** Picks the next item to show automatically inside an already-open action sheet.
+ * If the next item in queue order is a secret, dispatch decision, error, or plan proposal,
+ * returns null so the sheet closes without auto-navigating and the floating tray shows it. */
+export function nextAutoAdvanceSheetItem(
+  items: readonly WaitingQueueItem[],
+): WaitingQueueItem | null {
+  const next = items[0];
+  if (!next || !next.canHandleInSheet) return null;
+  if (
+    next.side === "agent"
+    && (next.boardItem.requestKind === "secret-fill" || next.boardItem.requestKind === "secret-reveal")
+  ) {
+    return null;
+  }
+  return next;
 }
 
 /** Finds the oldest actionable waiting item for a tapped notification target (Bot or Agent session). */
