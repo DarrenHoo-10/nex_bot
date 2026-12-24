@@ -566,17 +566,17 @@ describe('Episode archives', () => {
       expect(note(app, bot)).toBeUndefined();
     }, 120000);
 
-    it('keeps a single tool result digest plain text, without the note', async () => {
+    it('collapses older tool results locally without calling the summarizer or touching the working note', async () => {
       const f = await fixture(), { app, fake, bot } = f;
       const doc = app.runtime.memory.write(bot, { title: '长资料', content: 'DIGEST-BODY ' + '资料'.repeat(1500) });
       fake.scripts.push({ action: 'memory.read', args: { documentId: doc.documentId } }, '第一轮完成', '第二轮完成', '第三轮完成');
       await turn(app, bot, 'DIGEST-ONE：读取资料', 'digest-1');
       await turn(app, bot, bulk('DIGEST-TWO：继续'), 'digest-2');
       await turn(app, bot, bulk('DIGEST-THREE：继续'), 'digest-3');
-      const digests = summarizers(fake).filter(request => !instructionOf(request).includes('"workingNote"'));
-      expect(digests.length).toBeGreaterThan(0);
-      for (const request of digests) { expect(String((request.messages as Wire).at(-1)!.content)).not.toContain('现有工作笔记'); expect(instructionOf(request)).toContain('只摘要这一个工具结果') }
-      // Only the turn summaries (JSON) touch the note; a digest never does, and it is never shown one.
+      const nonHistory = summarizers(fake).filter(request => !instructionOf(request).includes('"workingNote"'));
+      expect(nonHistory).toHaveLength(0);
+      expect(stored(app, bot).some(entry => entry.type === 'context_edit' && JSON.stringify(entry).includes('工具结果已收起'))).toBe(true);
+      // Only turn summaries touch the note; local tool-result collapses never call a model.
       expect(Number(note(app, bot)?.version ?? 0)).toBeLessThanOrEqual(historyRequests(fake).length);
     }, 120000);
   });
@@ -600,7 +600,7 @@ describe('Episode archives', () => {
       expect(app.runtime.tidyModel(bot).model).toBe('fixture-chat');
     });
 
-    it('sends every summarizer request to it: digests, turn summaries and episode archives', async () => {
+    it('sends every summarizer request to it: turn summaries and episode archives, while collapsing tool results locally', async () => {
       const f = await fixture(), { app, fake, bot } = f;
       configure(app, fake);
       app.runtime.memory.personal.save(bot, { version: 0, enabled: false, model: 'fixture-memory' });
@@ -611,8 +611,9 @@ describe('Episode archives', () => {
       await turn(app, bot, bulk('TIDY-THREE：继续'), 'tidy-3');
       advance(7 * HOUR);
       await turn(app, bot, 'TIDY-FOUR：新话题', 'tidy-4');
-      const kinds = new Set(summarizers(fake).map(request => instructionOf(request).includes('建立段落档案') ? 'episode' : instructionOf(request).includes('"workingNote"') ? 'history' : 'digest'));
-      expect(kinds).toEqual(new Set(['digest', 'history', 'episode']));
+      const kinds = new Set(summarizers(fake).map(request => instructionOf(request).includes('建立段落档案') ? 'episode' : instructionOf(request).includes('"workingNote"') ? 'history' : 'other'));
+      expect(kinds).toEqual(new Set(['history', 'episode']));
+      expect(stored(app, bot).some(entry => entry.type === 'context_edit' && JSON.stringify(entry).includes('工具结果已收起'))).toBe(true);
       for (const request of summarizers(fake)) expect(request.model).toBe('fixture-memory');
       for (const request of streamed(fake)) expect(request.model).toBe('fixture-chat');
       expect(app.store.all('SELECT DISTINCT model FROM assistant_usage').map(row => row.model)).toEqual(['fixture-memory']);

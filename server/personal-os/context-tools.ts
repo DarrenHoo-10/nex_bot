@@ -1,6 +1,7 @@
 import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import type { TSchema } from 'typebox';
 import { isImagePart, tokens, withoutThinkingSignature } from './token-estimate.ts';
+import { CALIBRATION } from './calibration.ts';
 import { TARGET_SHARE, hardInputLimit, workingContextBudget } from './model-limits.ts';
 import { brokerDeclaration, brokerDescription, brokerParameters } from './broker-tool.ts';
 
@@ -63,17 +64,18 @@ export interface ProjectedItem { sourceEntry: FileEntry; messages: ContextMessag
 
 /** A user turn begins at an input, a replayed user row of earlier history, or a user message. */
 export const isTurnStart = (entry: FileEntry) => (entry.type === 'custom_message' && (entry.customType === 'nex.input' || entry.customType === 'nex.history' && String(entry.content).includes('"role":"user"'))) || (entry.type === 'message' && entry.message.role === 'user');
-/** A reduction digests tool results above this many text tokens (images excluded) of turns older than the latest completed one. */
-export const DIGEST_TOKENS = 4000;
+/** A reduction collapses tool results above this many text tokens (images excluded) locally, keeping head and tail previews. */
+export const COLLAPSE_TOKENS = 2048;
+const COLLAPSE_EDGE_CHARS = 500;
 /** Fixed request overhead (tool framing, provider wrappers) added to every estimate. */
 export const CONTEXT_OVERHEAD = 2500;
 /** A context above the soft threshold is reduced in the background only once the conversation has been idle this long (the cache is cold by then). */
 export const MAINTAIN_IDLE_MS = 55 * 60_000;
 /** The message of a summarizer request whose output was cut at its token cap, so the worker can split the batch and retry. */
 export const OUTPUT_TRUNCATED = '压缩输出被截断';
-/** Failure-record keys: one tool result, or the range of a history batch (first source entry of the fold to the last of the batch). */
-export const entryTarget = (id: string) => `entry:${id}`;
+/** Failure-record key for a history batch (first source entry of the fold to the last of the batch). */
 export const rangeTarget = (first: string, last: string) => `range:${first}..${last}`;
+/** Leading entry id of a failure-record key (still parses legacy `entry:` keys so prune drops them). */
 export const targetStart = (target: string) => target.startsWith('entry:') ? target.slice(6) : target.startsWith('range:') ? target.slice(6).split('..')[0] : '';
 
 /** The active branch: the chain of parents from the last entry. */
@@ -168,24 +170,115 @@ export function hygieneScope(items: ProjectedItem[], next: boolean): Set<string>
   const previous = current === undefined ? undefined : starts.findLast((index) => index < current);
   return previous !== undefined && previous > 0 ? new Set(entries.slice(0, previous).map((entry) => entry.id)) : undefined;
 }
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+function sliceHead(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let end = limit;
+  if (end > 0 && isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) end--;
+  return text.slice(0, end);
+}
+
+function sliceTail(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let start = text.length - limit;
+  if (start > 0 && isHighSurrogate(text.charCodeAt(start - 1)) && isLowSurrogate(text.charCodeAt(start))) start++;
+  return text.slice(start);
+}
+
+/** attachment.read results carry the attachment only in the call; other images have no durable id. */
+export function imageMarkers(items: readonly ProjectedItem[]): (toolCallId: string | undefined) => string {
+  const calls = new Map<string, Record<string, unknown>>();
+  for (const item of items) {
+    for (const message of item.messages) {
+      if (message.role !== 'assistant' || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (!part || typeof part !== 'object') continue;
+        const call = part as { type?: unknown; id?: unknown; arguments?: unknown };
+        if (call.type === 'toolCall' && typeof call.id === 'string' && call.arguments && typeof call.arguments === 'object') {
+          calls.set(call.id, call.arguments as Record<string, unknown>);
+        }
+      }
+    }
+  }
+  return (toolCallId: string | undefined) => {
+    const call = toolCallId ? calls.get(toolCallId) : undefined;
+    const id = call?.action === 'attachment.read' ? call.attachmentId : undefined;
+    return typeof id === 'string' && id ? `[图片 attachment:${id}]` : '[图片]';
+  };
+}
+
+/**
+ * Collapse a tool result locally into status, char count, ~500-char head/tail preview, image markers
+ * and retrieval pointer without calling any model. Returns undefined if collapsing does not shrink it.
+ */
+export function collapseToolResult(
+  entryId: string,
+  message: Pick<ContextMessage, 'content' | 'isError'>,
+  imageMarker = '[图片]',
+): Array<{ type: 'text'; text: string }> | undefined {
+  const parts = Array.isArray(message.content) ? message.content
+    : typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : [];
+  const texts: string[] = [];
+  let images = 0;
+  for (const part of parts) {
+    if (isImagePart(part)) { images++; continue; }
+    if (part && typeof part === 'object' && (part as { type?: unknown }).type === 'text' && typeof (part as { text?: unknown }).text === 'string') {
+      texts.push((part as { text: string }).text);
+    } else if (part !== undefined && part !== null) {
+      texts.push(typeof part === 'string' ? part : JSON.stringify(part));
+    }
+  }
+  const raw = texts.join('\n');
+  const status = message.isError ? '失败' : '已返回';
+  const imageNote = images > 0 ? `，含 ${images === 1 ? imageMarker : `${imageMarker} ×${images}`}` : '';
+  const body = raw.length > COLLAPSE_EDGE_CHARS * 2
+    ? `开头：\n${sliceHead(raw, COLLAPSE_EDGE_CHARS)}\n……\n结尾：\n${sliceTail(raw, COLLAPSE_EDGE_CHARS)}`
+    : raw;
+  const text = [
+    `工具结果已收起（${status}，原文共 ${raw.length} 字${imageNote}）。`,
+    ...(body ? [body] : []),
+    `需要全文用 memory.source(ref="entry:${entryId}") 分页读取，不要重新执行。`,
+  ].join('\n');
+  const content = [{ type: 'text' as const, text }];
+  return tokens(content) < tokens(message.content) ? content : undefined;
+}
+
 const textTokens = (message: ContextMessage | undefined) => Array.isArray(message?.content) ? tokens(message.content.filter((part) => !isImagePart(part))) : 0;
-/** Large unedited tool results of older turns, largest first; `skip` leaves out targets that are in backoff. */
-export const digestCandidates = <T extends ProjectedItem>(items: T[], older: Set<string>, edited: Set<string>, skip?: (target: string) => boolean): T[] => items.filter((item) => {
-  const message = item.messages[0];
-  return older.has(item.sourceEntry.id) && item.sourceEntry.type === 'message' && message?.role === 'toolResult' && !edited.has(item.sourceEntry.id) && textTokens(message) > DIGEST_TOKENS && !skip?.(entryTarget(item.sourceEntry.id));
-}).map((item) => ({ item, size: textTokens(item.messages[0]) })).sort((a, b) => b.size - a.size).map(({ item }) => item);
+/** Large unedited tool results of older turns that actually shrink when collapsed locally, largest first. */
+export const collapseCandidates = <T extends ProjectedItem>(items: T[], older: Set<string>, edited: Set<string>): T[] => {
+  const marker = imageMarkers(items);
+  return items.filter((item) => {
+    const message = item.messages[0];
+    return older.has(item.sourceEntry.id)
+      && item.sourceEntry.type === 'message'
+      && message?.role === 'toolResult'
+      && !edited.has(item.sourceEntry.id)
+      && textTokens(message) > COLLAPSE_TOKENS
+      && !!collapseToolResult(item.sourceEntry.id, message, marker(message.toolCallId));
+  }).map((item) => ({ item, size: textTokens(item.messages[0]) })).sort((a, b) => b.size - a.size).map(({ item }) => item);
+};
 /** Messages of older turns that still hold image bytes. */
 export const imageCandidates = <T extends ProjectedItem>(items: T[], older: Set<string>): T[] => items.filter((item) => {
   const message = item.messages[0];
   return older.has(item.sourceEntry.id) && !!message && ['user', 'toolResult', 'custom'].includes(message.role) && Array.isArray(message.content) && message.content.some((part) => isImagePart(part));
 });
 
-export interface ReductionLimits { hard: number; soft: number; target: number; ceiling: number; calibration: number }
+export interface ReductionLimits { hard: number; soft: number; target: number; ceiling: number; calibration: number; calibrationTrusted: boolean }
 export type ContextPressure = 'none' | 'tidy' | 'fold' | 'urgent' | 'overflow';
+/** Whether capacity checks may rely on the calibrated count instead of the raw 90% safety net. */
+export const calibrationTrusted = (limits: Pick<ReductionLimits, 'calibration' | 'calibrationTrusted'>): boolean =>
+  Boolean(limits.calibrationTrusted) && limits.calibration >= CALIBRATION.minTrustedRatio;
+/** Effective input token count used by capacity checks (calibrated when trusted, otherwise at least raw). */
+export const effectiveTokens = (raw: number, limits: Pick<ReductionLimits, 'calibration' | 'calibrationTrusted'>): number =>
+  calibrationTrusted(limits) ? raw * limits.calibration : Math.max(raw, raw * limits.calibration);
+
 /** Foreground uses the model window. The configurable idle threshold remains independent. */
 export function contextPressure(raw: number, window: number, limits: ReductionLimits): ContextPressure {
   const estimate = raw * limits.calibration;
-  if (raw >= limits.ceiling || estimate >= limits.hard || estimate >= limits.ceiling) return 'overflow';
+  const trusted = calibrationTrusted(limits);
+  if ((!trusted && raw >= limits.ceiling) || estimate >= limits.hard || estimate >= limits.ceiling) return 'overflow';
   if (estimate >= window * .85) return 'urgent';
   if (estimate >= window * .75) return 'fold';
   if (estimate >= window * .60) return 'tidy';
@@ -202,12 +295,13 @@ export function canReusePrefix(receipt: CacheReceipt | undefined, estimated: num
  * The lines the reduction pipeline works against. hard is the hard limit H (hardInputLimit): a request above it does not
  * fit and is reduced in the turn. soft is the threshold S: above it (and idle for MAINTAIN_IDLE_MS) the
  * background reduces to target T = 0.4 × S. Foreground thresholds are defined by contextPressure.
- * The calibrated count is what S, T and H are compared with; the raw count reaching 90% of the window is a
- * safety net that counts as over H whatever the calibration reads.
+ * The calibrated count is what S, T and H are compared with; when calibration is not yet trusted, the raw
+ * count reaching 90% of the window acts as a safety net.
  */
-export function reductionLimits(config: { contextWindow: number; maxOutputTokens: number; contextBudget?: number; calibration?: number }): ReductionLimits {
+export function reductionLimits(config: { contextWindow: number; maxOutputTokens: number; contextBudget?: number; calibration?: number; calibrationTrusted?: boolean }): ReductionLimits {
   const hard = hardInputLimit(config.contextWindow, config.maxOutputTokens), soft = workingContextBudget(config.contextBudget, hard, config.contextWindow);
-  return { hard, soft, target: Math.floor(soft * TARGET_SHARE), ceiling: Math.floor(config.contextWindow * .9), calibration: Number.isFinite(config.calibration) && config.calibration! > 0 ? config.calibration! : 1 };
+  const calibration = Number.isFinite(config.calibration) && config.calibration! > 0 ? config.calibration! : 1;
+  return { hard, soft, target: Math.floor(soft * TARGET_SHARE), ceiling: Math.floor(config.contextWindow * .9), calibration, calibrationTrusted: Boolean(config.calibrationTrusted) && calibration >= CALIBRATION.minTrustedRatio };
 }
 /** Tokens a history compaction may keep as full recent turns. */
 export const tailBudgetFor = (limits: ReductionLimits, promptTokens: number, extraToolTokens = 0) => Math.max(0, Math.floor(limits.soft * .3) - CONTEXT_OVERHEAD - promptTokens - tokens(brokerParameters) - tokens(brokerDescription) - extraToolTokens - 4096);
@@ -259,14 +353,15 @@ export function foldBlocked(source: SourceItem[], blocked: Iterable<string>): bo
   return !!start && [...blocked].some((target) => target.startsWith(`range:${start}..`));
 }
 
-export interface MaintenanceParams { contextWindow: number; maxOutputTokens: number; contextBudget?: number; calibration?: number; systemPrompt: string; volatilePrompt: string; /** Targets (entry:/range: keys) that are in backoff or given up on. */ blocked?: ReadonlySet<string> }
+export interface MaintenanceParams { contextWindow: number; maxOutputTokens: number; contextBudget?: number; calibration?: number; calibrationTrusted?: boolean; systemPrompt: string; volatilePrompt: string; /** Targets (range: keys) that are in backoff or given up on. */ blocked?: ReadonlySet<string> }
 export interface MaintenanceVerdict { work: boolean; reason: 'budget' | null; /** Calibrated token estimate of the next request, before its new input. */ estimate: number; /** The soft threshold S, which the calibrated estimate must exceed. */ trigger: number }
 /**
  * Whether background maintenance of a stored projection would do anything: the calibrated context is above
  * the soft threshold S and something is left to reduce, i.e. a large tool result of a turn older than the
- * latest completed one that is not in backoff, or older turns to fold into the summary. The latest completed turn is never
- * reduced, so a context made of that turn alone has no work however large it is. Old results or images alone
- * are no reason: below S nothing is reduced. Whether the conversation has been idle long enough is Core's call.
+ * latest completed one that can be collapsed locally, or older turns to fold into the summary. The latest
+ * completed turn is never reduced, so a context made of that turn alone has no work however large it is.
+ * Old results or images alone are no reason: below S nothing is reduced. Whether the conversation has been
+ * idle long enough is Core's call.
  */
 export function maintenanceWork(entries: FileEntry[] | undefined, params: MaintenanceParams): MaintenanceVerdict {
   const limits = reductionLimits(params), trigger = limits.soft;
@@ -274,9 +369,10 @@ export function maintenanceWork(entries: FileEntry[] | undefined, params: Mainte
   const items = projectEntries(entries), volatileTokens = tokens(params.volatilePrompt), promptTokens = tokens(params.systemPrompt) + volatileTokens;
   const count = tokens([systemMessage(params.systemPrompt), ...items.flatMap((item) => item.messages).filter((message) => message.role !== 'system')]) + CONTEXT_OVERHEAD + volatileTokens;
   const estimate = Math.round(count * limits.calibration), verdict = (work: boolean) => ({ work, reason: work ? 'budget' as const : null, estimate, trigger });
-  if (!(count * limits.calibration > trigger || count >= limits.ceiling)) return verdict(false);
-  const blocked = (target: string) => params.blocked?.has(target) ?? false, older = hygieneScope(items, true);
-  if (older && digestCandidates(items, older, editedTargets(branchOf(entries)), blocked).length) return verdict(true);
+  const trusted = calibrationTrusted(limits);
+  if (!(count * limits.calibration > trigger || (!trusted && count >= limits.ceiling))) return verdict(false);
+  const older = hygieneScope(items, true);
+  if (older && collapseCandidates(items, older, editedTargets(branchOf(entries))).length) return verdict(true);
   const context = contextEntries(entries), projection = new Map(items.map((item) => [item.sourceEntry.id, item.messages])), earlier = context.slice(0, tailCut(context, tailBudgetFor(limits, promptTokens), projection));
   if (!foldable(earlier, projection)) return verdict(false);
   const source = historySource(earlier, projection);
