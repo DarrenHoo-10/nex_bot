@@ -20,14 +20,15 @@ export interface WorkerConfig {
   tidyWindow?: number;
   // Configurable idle compaction threshold. Live requests use the model window and output reserve.
   contextBudget?: number;
-  // Reduction targets (entry:<id> tool results, range:<first>..<last> history batches) that Core has seen fail and
+  // Reduction targets (range:<first>..<last> history batches) that Core has seen fail and
   // is backing off from or has given up on. A live history fold can try them again.
   blocked?: string[];
   // Set by Core when the input that opens this run's turn also opens a new episode (a 6 h gap or an explicit
   // new topic): before the first model request the worker closes the previous episode (see closeEpisode).
   episode?: { reason: "gap" | "topic"; inputId: string };
-  // Real/estimated token ratio of this model; scales the count that starts context reduction, never a capacity check. 1 when unknown.
+  // Real/estimated token ratio of this model (1 when unknown) and whether enough receipts exist to trust it for capacity checks.
   calibration?: number;
+  calibrationTrusted?: boolean;
   entries?: FileEntry[]; inputs: RuntimeInput[];
   history?: Array<{ref:string;role:string;content:string}>;
   /** Explicit Pi extension paths (files or directories) managed by NexBot. */
@@ -58,9 +59,9 @@ export interface WorkerEvent {
   summaryMaxTokens?: number;
   /** Intermediate batches carry history forward but cannot commit the conversation's working note. */
   partialBatch?: boolean;
-  // What a compact request is for: a single tool result digest (plain text), a summary of earlier turns
-  // (JSON {workingNote, history}, the default) or the archive of a closed episode (structured JSON).
-  summaryKind?: "result" | "history" | "episode";
+  // What a compact request is for: a summary of earlier turns (JSON {workingNote, history}, the default)
+  // or the archive of a closed episode (structured JSON).
+  summaryKind?: "history" | "episode";
   /** A text-only summary already obtained via a metered chat-prefix request. */
   prefixHistory?: string;
   // The episode a summaryKind 'episode' request closes: its entry range and times (from the entries' own timestamps).
