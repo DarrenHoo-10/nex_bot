@@ -68,9 +68,8 @@ import { isAndroidPhotoTraySupported, PhotoTray } from "./components/PhotoTray";
 import { MePage } from "./components/MePage";
 import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
 import { WaitingTray } from "./components/WaitingTray";
-import { useWaitingQueue } from "./cli-agents/use-waiting-queue";
-import { buildWaitingQueue, findWaitingItemForTarget, type WaitingQueueItem } from "./cli-agents/waiting-queue";
-import { readWaitingSnoozes, waitingSnoozeStorageKey } from "./cli-agents/board";
+import { useWaitingQueue, type LiveAgentWaitingFeed } from "./cli-agents/use-waiting-queue";
+import { findWaitingItemForTarget, shouldFetchAgentWaiting, type WaitingQueueItem } from "./cli-agents/waiting-queue";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import { ModeSwitch } from "./components/ModeSwitch";
 import { WorkspaceAccount, type ThemePreference } from "./components/WorkspaceAccount";
@@ -963,17 +962,27 @@ export function AgentDesktop() {
   const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
   const hasState = Boolean(state);
   const waitingQueueScope = state?.sync.workspaceCoreId ?? state?.sync.coreId ?? workspaceScope;
+  const [liveAgentFeed, setLiveAgentFeed] = useState<LiveAgentWaitingFeed | null>(null);
+  const liveAgentFeedRef = useRef(liveAgentFeed);
+  liveAgentFeedRef.current = liveAgentFeed;
   const waitingQueue = useWaitingQueue({
     enabled: !wide,
     scope: waitingQueueScope,
     agentSection,
+    showingAgent: showingAgentWorkspace,
+    liveAgentFeed: wide ? null : liveAgentFeed,
     cliAgents: state?.cliAgents,
-    approvals: state?.approvals ?? [],
-    bots: state?.bots ?? [],
+    approvals: state?.approvals ?? EMPTY_ROWS,
+    bots: state?.bots ?? EMPTY_ROWS,
     jobs: state?.jobs,
   });
   const waitingQueueRef = useRef(waitingQueue);
   waitingQueueRef.current = waitingQueue;
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const serverStateLoadedRef = useRef(serverStateLoaded);
+  serverStateLoadedRef.current = serverStateLoaded;
+  const pendingAndroidBotRef = useRef<{ botId: string; seq: number; open: () => void } | null>(null);
   const fallbackWaitingLines = useMemo(() => {
     const map = new Map<CliSessionKey, string>();
     for (const item of waitingQueue.items) {
@@ -984,6 +993,16 @@ export function AgentDesktop() {
     return map;
   }, [waitingQueue.items]);
   const androidNotifySeqRef = useRef(0);
+  // Cold-start Android bot notification waits for the initial state load (never fires a duplicate state request).
+  useEffect(() => {
+    if (!serverStateLoaded || !pendingAndroidBotRef.current) return;
+    const pending = pendingAndroidBotRef.current;
+    pendingAndroidBotRef.current = null;
+    if (androidNotifySeqRef.current !== pending.seq) return;
+    const match = findWaitingItemForTarget(waitingQueue.items, { kind: "bot", botId: pending.botId });
+    if (match) waitingQueue.openSheet(match, null);
+    else pending.open();
+  }, [serverStateLoaded, waitingQueue]);
   useEffect(() => retainIdleGate(), []);
   useEffect(() => {
     if (!serverStateLoaded) return;
@@ -1107,33 +1126,19 @@ export function AgentDesktop() {
       };
       if (wide) { openTargetBot(); return; }
       const seq = ++androidNotifySeqRef.current;
+      pendingAndroidBotRef.current = null;
       const existing = findWaitingItemForTarget(waitingQueueRef.current.items, { kind: "bot", botId: targetBot });
       if (existing) {
         waitingQueueRef.current.openSheet(existing, null);
         return;
       }
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 5_000);
-      void api<State>("state?view=workspace", undefined, controller.signal).then((fresh) => {
-        if (androidNotifySeqRef.current !== seq) return;
-        const snoozeKey = waitingSnoozeStorageKey(fresh.sync.workspaceCoreId ?? fresh.sync.coreId);
-        const { items } = buildWaitingQueue({
-          approvals: fresh.approvals,
-          bots: fresh.bots,
-          jobs: fresh.jobs,
-          snoozes: readWaitingSnoozes(snoozeKey, Date.now()),
-          now: Date.now(),
-        });
-        const match = findWaitingItemForTarget(items, { kind: "bot", botId: targetBot });
-        if (match) {
-          setState(fresh);
-          waitingQueueRef.current.openSheet(match, null);
-        } else {
-          openTargetBot();
-        }
-      }).catch(() => {
-        if (androidNotifySeqRef.current === seq) openTargetBot();
-      }).finally(() => window.clearTimeout(timer));
+      // Initial state already loaded and no matching approval exists: open chat immediately with zero network wait.
+      if (serverStateLoadedRef.current) {
+        openTargetBot();
+        return;
+      }
+      // Cold start: wait for the initial workspace state fetch already in flight instead of firing another one.
+      pendingAndroidBotRef.current = { botId: targetBot, seq, open: openTargetBot };
     };
     const selectCliSession = (event: Event) => {
       const targetKey = String((event as CustomEvent).detail ?? "");
@@ -1151,14 +1156,28 @@ export function AgentDesktop() {
       };
       if (wide) { openTargetCli(); return; }
       const seq = ++androidNotifySeqRef.current;
-      void waitingQueueRef.current.refreshAgent({ timeoutMs: 5_000, force: true }).then((items) => {
+      pendingAndroidBotRef.current = null;
+      const existing = findWaitingItemForTarget(waitingQueueRef.current.items, { kind: "cli", sessionKey: targetKey });
+      if (existing) {
+        waitingQueueRef.current.openSheet(existing, null);
+        return;
+      }
+      // When Core already reports 0 waiting and Agent tab is not live, open the session immediately with zero delay.
+      if (serverStateLoadedRef.current && !liveAgentFeedRef.current && !shouldFetchAgentWaiting(stateRef.current?.cliAgents)) {
+        openTargetCli();
+        return;
+      }
+      // Otherwise fetch board waiting only (deduped) with a 1.5s cap; fall back to opening the session on miss/timeout.
+      void waitingQueueRef.current.refreshBoardForNotification(1_500).then((outcome) => {
         if (androidNotifySeqRef.current !== seq) return;
-        const match = findWaitingItemForTarget(items, { kind: "cli", sessionKey: targetKey });
-        if (match) {
-          waitingQueueRef.current.openSheet(match, null);
-        } else {
-          openTargetCli();
+        if (outcome.status === "ok") {
+          const match = findWaitingItemForTarget(outcome.items, { kind: "cli", sessionKey: targetKey });
+          if (match) {
+            waitingQueueRef.current.openSheet(match, null);
+            return;
+          }
         }
+        openTargetCli();
       }).catch(() => {
         if (androidNotifySeqRef.current === seq) openTargetCli();
       });
@@ -3321,6 +3340,7 @@ export function AgentDesktop() {
     onOpenBot={(id) => { navigate("agent"); select(id); }}
     onOpenWaitingItem={(item, request, opener) => waitingQueue.openBoardItem(item, request, opener)}
     fallbackWaitingLines={wide ? undefined : fallbackWaitingLines}
+    onLiveWaitingChange={wide ? undefined : setLiveAgentFeed}
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null

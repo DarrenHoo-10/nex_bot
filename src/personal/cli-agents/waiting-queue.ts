@@ -14,6 +14,7 @@ import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli
 import { toolEdits } from "../../../shared/cli-tool-edits";
 import { publicTaskFailure } from "../../../shared/public-errors";
 import type { Job, RecordRow } from "../api";
+import type { CliAttentionView } from "./attention";
 import {
   BOARD_SNOOZE_MS,
   isWaitingSnoozed,
@@ -22,6 +23,10 @@ import {
   type WaitingSnoozeMap,
 } from "./board";
 import { listTitle, projectOf } from "./session-model";
+
+/** Matches server/personal-os/cli-agents/hub.ts CORE_REQUEST_PREFIX. */
+export const CORE_REQUEST_PREFIX = "nexbot:";
+const BOT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 
 export const BOT_APPROVAL_TOOL_LABELS: Readonly<Record<string, string>> = {
   "agent.delegate": "联系其他助手",
@@ -159,6 +164,52 @@ const KNOWN_COMMAND_KEYS = new Set<string>([
   ...EXTRA_PERM_KEYS,
 ]);
 
+const DIFF_CONSUMED_KEYS = new Set<string>([
+  "file_path",
+  "filepath",
+  "filePath",
+  "targetfile",
+  "target_file",
+  "path",
+  "filename",
+  "file",
+  "old_string",
+  "oldstring",
+  "old_str",
+  "targetcontent",
+  "target_content",
+  "new_string",
+  "newstring",
+  "new_str",
+  "replacementcontent",
+  "replacement_content",
+  "content",
+  "file_text",
+  "codecontent",
+  "code_content",
+  "text",
+  "patch",
+  "input",
+  "diff",
+  "edits",
+]);
+
+/** Replaces macOS (/Users/<name>), Linux (/home/<name>), or Windows (C:\Users\<name>) home prefixes with `~`. */
+export function shortenHomeDir(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  // macOS: /Users/<name> or /Users/<name>/...
+  const macMatch = /^\/Users\/[^/]+(\/.*)?$/.exec(trimmed);
+  if (macMatch) return macMatch[1] ? `~${macMatch[1]}` : "~";
+  // Linux: /home/<name> or /home/<name>/...
+  const linuxMatch = /^\/home\/[^/]+(\/.*)?$/.exec(trimmed);
+  if (linuxMatch) return linuxMatch[1] ? `~${linuxMatch[1]}` : "~";
+  // Windows: C:\Users\<name>... or C:/Users/<name>...
+  const winMatch = /^[A-Za-z]:([\\/])Users\1[^\\/]+([\\/].*)?$/i.exec(trimmed);
+  if (winMatch) return winMatch[2] ? `~${winMatch[2]}` : "~";
+  return trimmed;
+}
+
 const FIELD_LABELS: Readonly<Record<string, string>> = {
   cwd: "目录",
   workdir: "目录",
@@ -229,23 +280,21 @@ function formatCompactValue(val: unknown): string {
   return String(val);
 }
 
-function formatPermissionGrantObject(obj: Record<string, unknown>, lines: string[]): void {
+function collectPermissionGrantParts(obj: Record<string, unknown>, parts: string[]): void {
   const handled = new Set<string>();
   const fs = obj.fileSystem;
   if (!isEmptyValue(fs)) {
     handled.add("fileSystem");
     if (typeof fs === "object" && !Array.isArray(fs)) {
       const fsRec = fs as Record<string, unknown>;
-      const parts: string[] = [];
       if (!isEmptyValue(fsRec.write)) parts.push(`写入 ${formatCompactValue(fsRec.write)}`);
       if (!isEmptyValue(fsRec.read)) parts.push(`读取 ${formatCompactValue(fsRec.read)}`);
       for (const [k, v] of Object.entries(fsRec)) {
         if (k === "read" || k === "write" || isEmptyValue(v)) continue;
         parts.push(`${k} ${formatCompactValue(v)}`);
       }
-      if (parts.length) lines.push(`额外文件权限：${parts.join("；")}`);
     } else {
-      lines.push(`额外文件权限：${formatCompactValue(fs)}`);
+      parts.push(formatCompactValue(fs));
     }
   }
 
@@ -253,48 +302,65 @@ function formatPermissionGrantObject(obj: Record<string, unknown>, lines: string
   if (!isEmptyValue(net)) {
     handled.add("network");
     if (net === true) {
-      lines.push("额外网络权限：允许联网");
+      parts.push("允许联网");
     } else if (typeof net === "object" && !Array.isArray(net)) {
       const netRec = net as Record<string, unknown>;
       const hosts = netRec.hosts ?? netRec.domains ?? netRec.allowedHosts;
       if (!isEmptyValue(hosts)) {
-        lines.push(`额外网络权限：允许访问 ${formatCompactValue(hosts)}`);
+        parts.push(`访问 ${formatCompactValue(hosts)}`);
       } else if (netRec.enabled === true) {
-        lines.push("额外网络权限：允许联网");
+        parts.push("允许联网");
       } else {
         const text = formatCompactValue(netRec);
-        if (text) lines.push(`额外网络权限：${text}`);
+        if (text) parts.push(text);
       }
     } else {
-      lines.push(`额外网络权限：${formatCompactValue(net)}`);
+      parts.push(formatCompactValue(net));
     }
   }
 
   for (const [k, v] of Object.entries(obj)) {
     if (handled.has(k) || isEmptyValue(v)) continue;
-    lines.push(`额外授权：${k} ${formatCompactValue(v)}`);
+    parts.push(`${k} ${formatCompactValue(v)}`);
   }
 }
 
 function formatExtraPermissions(rec: Record<string, unknown>, includePermissionsKey: boolean): string[] {
   const lines: string[] = [];
+  const grantParts: string[] = [];
 
   const additional = rec.additionalPermissions;
   if (!isEmptyValue(additional)) {
     if (typeof additional === "object" && !Array.isArray(additional)) {
-      formatPermissionGrantObject(additional as Record<string, unknown>, lines);
+      collectPermissionGrantParts(additional as Record<string, unknown>, grantParts);
     } else {
-      lines.push(`额外授权：${formatCompactValue(additional)}`);
+      grantParts.push(formatCompactValue(additional));
     }
   }
 
   if (includePermissionsKey && !isEmptyValue(rec.permissions)) {
     const perms = rec.permissions;
     if (typeof perms === "object" && !Array.isArray(perms)) {
-      formatPermissionGrantObject(perms as Record<string, unknown>, lines);
+      collectPermissionGrantParts(perms as Record<string, unknown>, grantParts);
     } else {
-      lines.push(`额外授权：${formatCompactValue(perms)}`);
+      grantParts.push(formatCompactValue(perms));
     }
+  }
+
+  if (rec.dangerouslyDisableSandbox === true) {
+    grantParts.push("关闭沙箱限制");
+  }
+
+  const sandboxPerm = rec.sandbox_permissions ?? rec.sandboxPermissions;
+  if (typeof sandboxPerm === "string" && sandboxPerm.trim()) {
+    const norm = sandboxPerm.trim();
+    if (norm !== "use_default" && norm !== "read-only") {
+      grantParts.push(norm === "require_escalated" ? "申请沙箱外提权执行" : norm);
+    }
+  }
+
+  if (grantParts.length > 0) {
+    lines.push(`额外权限：${grantParts.join("、")}`);
   }
 
   const netCtx = rec.networkApprovalContext;
@@ -308,25 +374,13 @@ function formatExtraPermissions(rec: Record<string, unknown>, includePermissions
       const target = url || (host ? `${protocol ? `${protocol}://` : ""}${host}${port}` : "");
       const reason = typeof ctx.reason === "string" ? ctx.reason.trim() : "";
       if (target) {
-        lines.push(`额外网络授权：访问 ${target}${reason ? `（${reason}）` : ""}`);
+        lines.push(`网络访问：${target}${reason ? `（${reason}）` : ""}`);
       } else {
         const text = formatCompactValue(ctx);
-        if (text) lines.push(`额外网络授权：${text}`);
+        if (text) lines.push(`网络访问：${text}`);
       }
     } else {
-      lines.push(`额外网络授权：${formatCompactValue(netCtx)}`);
-    }
-  }
-
-  if (rec.dangerouslyDisableSandbox === true) {
-    lines.push("额外授权：关闭沙箱限制");
-  }
-
-  const sandboxPerm = rec.sandbox_permissions ?? rec.sandboxPermissions;
-  if (typeof sandboxPerm === "string" && sandboxPerm.trim()) {
-    const norm = sandboxPerm.trim();
-    if (norm !== "use_default" && norm !== "read-only") {
-      lines.push(norm === "require_escalated" ? "额外授权：申请沙箱外提权执行" : `额外授权：${norm}`);
+      lines.push(`网络访问：${formatCompactValue(netCtx)}`);
     }
   }
 
@@ -410,7 +464,7 @@ export function parsePermissionDetail(
       for (const key of CWD_KEYS) {
         const val = rec[key];
         if (typeof val === "string" && val.trim()) {
-          metaLines.push(`目录 ${val.trim()}`);
+          metaLines.push(`目录 ${shortenHomeDir(val)}`);
           break;
         }
       }
@@ -450,7 +504,7 @@ export function parsePermissionDetail(
       const partialCmd = extractPartialJsonStringField(cleanDetail, COMMAND_KEYS);
       const metaLines: string[] = [];
       const partialCwd = extractPartialJsonStringField(cleanDetail, CWD_KEYS);
-      if (partialCwd) metaLines.push(`目录 ${partialCwd}`);
+      if (partialCwd) metaLines.push(`目录 ${shortenHomeDir(partialCwd)}`);
       const partialDesc = extractPartialJsonStringField(cleanDetail, DESC_KEYS);
       if (partialDesc) metaLines.push(partialDesc);
       const extraPermissions: string[] = [];
@@ -494,18 +548,27 @@ export function parsePermissionDetail(
     if (includePerms) skipKeys.add("permissions");
 
     const fieldRows: PermissionFieldRow[] = [];
+    const editExtra: Record<string, unknown> = {};
+    const isEdit = isFileEditTool(tool);
     for (const [k, v] of Object.entries(rec)) {
       if (skipKeys.has(k) || isEmptyValue(v)) continue;
-      const value = formatCompactValue(v);
-      if (!value) continue;
-      fieldRows.push({ label: FIELD_LABELS[k] ?? k, value });
+      if (isEdit && !DIFF_CONSUMED_KEYS.has(k.toLowerCase())) {
+        editExtra[k] = v;
+      }
+      const rawVal = typeof v === "string" && (CWD_KEYS as readonly string[]).includes(k)
+        ? shortenHomeDir(v)
+        : formatCompactValue(v);
+      if (!rawVal) continue;
+      fieldRows.push({ label: FIELD_LABELS[k] ?? k, value: rawVal });
     }
+    const unknownFieldsRaw = Object.keys(editExtra).length > 0 ? JSON.stringify(editExtra, null, 2) : undefined;
 
     return {
       isTruncated,
       mode: "fields",
       metaLines: [],
       extraPermissions,
+      ...(unknownFieldsRaw ? { unknownFieldsRaw } : {}),
       fieldRows,
     };
   }
@@ -577,7 +640,7 @@ export function formatRequestWaitingLine(request: CliRequestView): string {
     const file = extractPermissionFileName(tool, request.summary, request.detail);
     return file ? `要修改 ${file}` : "要修改文件";
   }
-  if (tool && !tool.startsWith("core:")) {
+  if (tool && !tool.startsWith(CORE_REQUEST_PREFIX)) {
     return `要使用 ${tool}`;
   }
   return collapseSpaces(request.summary) || "需要你的批准";
@@ -615,7 +678,7 @@ export function formatAgentWaitingLine(
       const file = extractPermissionFileName(tool, undefined, undefined, item.text);
       return file ? `要修改 ${file}` : "要修改文件";
     }
-    if (tool && !tool.startsWith("core:")) {
+    if (tool && !tool.startsWith(CORE_REQUEST_PREFIX)) {
       return `要使用 ${tool}`;
     }
   }
@@ -637,8 +700,11 @@ export function formatAgentSheetTitle(
   }
   if (kind === "permission") {
     if (isCommandTool(tool)) return "要运行这条命令";
-    if (isFileEditTool(tool)) return "要修改这个文件";
-    if (tool && !tool.startsWith("core:")) return `要使用 ${tool}`;
+    if (isFileEditTool(tool)) {
+      const file = extractPermissionFileName(tool, request?.summary, request?.detail, item.text);
+      return file ? `要修改 ${file}` : "要修改文件";
+    }
+    if (tool && !tool.startsWith(CORE_REQUEST_PREFIX)) return `要使用 ${tool}`;
     return "需要你的批准";
   }
   return collapseSpaces(item.text) || "等你处理";
@@ -698,6 +764,15 @@ export function botApprovalWaitingId(approvalId: string): string {
   return `approval:${approvalId}`;
 }
 
+/** Derives an approval's waiting start timestamp: prefers created_at, falls back to expires_at - 24h. */
+export function botApprovalSince(approval: RecordRow): number {
+  const created = Number(approval.created_at);
+  if (Number.isFinite(created) && created > 0) return created;
+  const expires = Number(approval.expires_at);
+  if (Number.isFinite(expires) && expires > 0) return Math.max(0, expires - BOT_APPROVAL_TTL_MS);
+  return 0;
+}
+
 export function botApprovalSignature(approval: RecordRow): string {
   const content = JSON.stringify([
     botApprovalWaitingId(str(approval.id)),
@@ -705,7 +780,7 @@ export function botApprovalSignature(approval: RecordRow): string {
     str(approval.tool_name),
     str(approval.argument_hash),
     str(approval.remember_label),
-    Number(approval.created_at) || 0,
+    botApprovalSince(approval),
   ]);
   return bytesToHex(sha256(new TextEncoder().encode(content)));
 }
@@ -821,7 +896,9 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
   } = input;
 
   const requestById = new Map<string, CliRequestView>();
-  for (const req of requests) requestById.set(req.id, req);
+  for (const req of requests) {
+    if (req.expiresAt > now) requestById.set(req.id, req);
+  }
 
   const sessionByKey = new Map<CliSessionKey, CliSessionView>();
   for (const session of sessions) sessionByKey.set(session.key, session);
@@ -891,7 +968,7 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
     items.push({
       id: botApprovalWaitingId(approvalId),
       side: "bot",
-      since: Number(approval.created_at) || 0,
+      since: botApprovalSince(approval),
       title,
       meta: job ? `助手 · ${job.title}` : "助手",
       summaryLine,
@@ -955,21 +1032,163 @@ export function formatWaitingRemainingLabel(count: number, truncated: boolean): 
   return `还有 ${count - 1} 件`;
 }
 
+/** Derives CliBoardWaitingItem entries directly from live WebSocket state (Agent tab, zero HTTP fetches). */
+export function buildLiveBoardWaiting(input: {
+  requests: readonly CliRequestView[];
+  sessions: readonly CliSessionView[];
+  attention?: ReadonlyMap<CliSessionKey, CliAttentionView>;
+  workbenchTitles?: ReadonlyMap<CliSessionKey, string>;
+  now: number;
+}): CliBoardWaitingItem[] {
+  const { requests, sessions, attention, workbenchTitles, now } = input;
+  const sessionByKey = new Map<CliSessionKey, CliSessionView>();
+  for (const s of sessions) sessionByKey.set(s.key, s);
+
+  const titleOf = (key: CliSessionKey): string => {
+    const s = sessionByKey.get(key);
+    const wb = workbenchTitles?.get(key);
+    return (s ? listTitle(s, wb) : wb?.trim()) || "Agent 会话";
+  };
+
+  const items: CliBoardWaitingItem[] = [];
+  const sessionsWithCard = new Set<CliSessionKey>();
+
+  for (const req of requests) {
+    if (req.expiresAt <= now) continue;
+    sessionsWithCard.add(req.key);
+    const tool = req.tool.trim();
+    const sessionTitle = titleOf(req.key);
+    if (req.kind === "question") {
+      const questions = req.questions ?? [];
+      const first = questions[0];
+      const rawQuestion = first?.question ?? "";
+      const options = first?.options?.map((o) => o.label).filter((l) => l.length > 0) ?? [];
+      const singleChoice = questions.length === 1 && first !== undefined && first.multiSelect !== true && options.length > 0;
+      items.push({
+        id: `request:${req.id}`,
+        sessionKey: req.key,
+        sessionTitle,
+        kind: "request",
+        text: rawQuestion || req.summary || "等待你的回复",
+        since: req.createdAt,
+        requestId: req.id,
+        requestKind: req.kind,
+        ...(tool ? { tool } : {}),
+        ...(rawQuestion ? { question: rawQuestion } : {}),
+        ...(options.length > 0 ? { options } : {}),
+        ...(singleChoice ? { singleChoice: true } : {}),
+      });
+    } else if (req.kind === "permission") {
+      const summary = req.summary.trim();
+      const rawText = tool && !tool.startsWith(CORE_REQUEST_PREFIX)
+        ? (summary ? `${tool}：${summary}` : tool)
+        : (summary || tool || "等待审批");
+      items.push({
+        id: `request:${req.id}`,
+        sessionKey: req.key,
+        sessionTitle,
+        kind: "request",
+        text: rawText,
+        since: req.createdAt,
+        requestId: req.id,
+        requestKind: req.kind,
+        ...(tool ? { tool } : {}),
+      });
+    } else {
+      const fallback = req.kind === "secret-reveal" ? "密钥查看请求" : "密钥填写请求";
+      items.push({
+        id: `request:${req.id}`,
+        sessionKey: req.key,
+        sessionTitle,
+        kind: "request",
+        text: req.summary.trim() || fallback,
+        since: req.createdAt,
+        requestId: req.id,
+        requestKind: req.kind,
+        ...(tool ? { tool } : {}),
+      });
+    }
+  }
+
+  if (attention) {
+    for (const view of attention.values()) {
+      const session = sessionByKey.get(view.key);
+      if (!session || session.hidden) continue;
+      const sessionTitle = titleOf(view.key);
+      if (view.phase === "needs_you") {
+        if (sessionsWithCard.has(view.key) || session.state !== "waiting") continue;
+        items.push({
+          id: `waiting:${view.key}`,
+          sessionKey: view.key,
+          sessionTitle,
+          kind: "request",
+          text: session.waitingFor?.trim() || "等待你的回复",
+          since: view.since,
+        });
+      } else if (view.phase === "decide" && view.dispatch) {
+        items.push({
+          id: `decide:${view.dispatch.id}`,
+          sessionKey: view.key,
+          sessionTitle,
+          kind: "decide",
+          text: view.dispatch.question?.trim() || view.dispatch.title.trim() || "待你决定",
+          since: view.since,
+          dispatchId: view.dispatch.id,
+        });
+      } else if (view.phase === "error") {
+        items.push({
+          id: `error:${view.key}`,
+          sessionKey: view.key,
+          sessionTitle,
+          kind: "error",
+          text: (view.error && publicTaskFailure(view.error)) || "上一轮执行出错",
+          since: view.since,
+        });
+      }
+    }
+  }
+
+  items.sort((a, b) => b.since - a.since || a.id.localeCompare(b.id));
+  return items.slice(0, BOARD_MAX_WAITING);
+}
+
+/** Finds the earliest future expiration timestamp among snoozes, live requests, and Bot approvals. */
+export function nextWaitingExpiryAt(input: {
+  snoozes: WaitingSnoozeMap;
+  requests?: readonly CliRequestView[];
+  approvals?: readonly RecordRow[];
+  now: number;
+}): number | null {
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const entry of Object.values(input.snoozes)) {
+    if (entry.until > input.now && entry.until < earliest) earliest = entry.until;
+  }
+  for (const req of input.requests ?? []) {
+    if (req.expiresAt > input.now && req.expiresAt < earliest) earliest = req.expiresAt;
+  }
+  for (const ap of input.approvals ?? []) {
+    const exp = Number(ap.expires_at);
+    if (Number.isFinite(exp) && exp > input.now && exp < earliest) earliest = exp;
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
+
 /** Picks the next item to show automatically inside an already-open action sheet.
- * If the next item in queue order is a secret, dispatch decision, error, or plan proposal,
- * returns null so the sheet closes without auto-navigating and the floating tray shows it. */
+ * Skips non-sheet items (secret, dispatch decision, error, plan proposal) and advances to the
+ * next item that can be handled in-sheet; returns null only when no actionable items remain. */
 export function nextAutoAdvanceSheetItem(
   items: readonly WaitingQueueItem[],
 ): WaitingQueueItem | null {
-  const next = items[0];
-  if (!next || !next.canHandleInSheet) return null;
-  if (
-    next.side === "agent"
-    && (next.boardItem.requestKind === "secret-fill" || next.boardItem.requestKind === "secret-reveal")
-  ) {
-    return null;
-  }
-  return next;
+  return items.find((entry) => {
+    if (!entry.canHandleInSheet) return false;
+    if (
+      entry.side === "agent"
+      && (entry.boardItem.requestKind === "secret-fill" || entry.boardItem.requestKind === "secret-reveal")
+    ) {
+      return false;
+    }
+    return true;
+  }) ?? null;
 }
 
 /** Finds the oldest actionable waiting item for a tapped notification target (Bot or Agent session). */

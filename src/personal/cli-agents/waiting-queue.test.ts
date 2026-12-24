@@ -3,7 +3,9 @@ import { CLI_LIMITS, type CliDeviceView, type CliRequestView, type CliSessionKey
 import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { RecordRow } from "../api";
 import {
+  botApprovalSince,
   botApprovalWaitingId,
+  buildLiveBoardWaiting,
   buildWaitingQueue,
   findWaitingItemForTarget,
   formatAgentSessionMeta,
@@ -15,8 +17,10 @@ import {
   formatWaitingRemainingLabel,
   isDetailTruncated,
   nextAutoAdvanceSheetItem,
+  nextWaitingExpiryAt,
   parsePermissionDetail,
   resolvePinnedWaitingId,
+  shortenHomeDir,
   shouldFetchAgentWaiting,
   snoozeQueueItem,
 } from "./waiting-queue";
@@ -119,7 +123,22 @@ describe("waiting-queue one-line formatting", () => {
       }),
     });
     expect(formatAgentWaitingLine(editItem, editReq)).toBe("要修改 rate-limit.ts");
-    expect(formatAgentSheetTitle(editItem, editReq)).toBe("要修改这个文件");
+    expect(formatAgentSheetTitle(editItem, editReq)).toBe("要修改 rate-limit.ts");
+
+    const corePrefixItem = makeBoardItem({
+      id: "request:req-core",
+      requestId: "req-core",
+      tool: "nexbot:supervisor",
+      text: "需要确认继续执行",
+    });
+    const corePrefixReq = makeRequest({
+      id: "req-core",
+      tool: "nexbot:supervisor",
+      summary: "需要确认继续执行",
+      detail: undefined,
+    });
+    expect(formatAgentWaitingLine(corePrefixItem, corePrefixReq)).toBe("需要确认继续执行");
+    expect(formatAgentSheetTitle(corePrefixItem, corePrefixReq)).toBe("需要你的批准");
 
     const otherToolItem = makeBoardItem({
       id: "request:req-tool",
@@ -355,7 +374,7 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
     expect(findWaitingItemForTarget(result.items, { kind: "bot", botId: "bot-none" })).toBeUndefined();
   });
 
-  it("stops continuous sheet advance when the next item is secret, decide, or error", () => {
+  it("skips secret, decide, error, and plan items during continuous sheet advance and closes only when none remain", () => {
     const perm = makeBoardItem({ id: "request:p1", requestId: "p1", since: 400 });
     const err = makeBoardItem({ id: "error:e1", kind: "error", requestId: undefined, requestKind: undefined, since: 100 });
     const decide = makeBoardItem({ id: "decide:d1", kind: "decide", requestId: undefined, requestKind: undefined, since: 200 });
@@ -373,26 +392,86 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
         status: "pending",
       },
     });
+    const plan = makeApproval({
+      id: "ap-plan",
+      tool_name: "plan.propose",
+      created_at: 350,
+    });
 
-    // Next item is error (oldest) even though a permission comes later -> close sheet, let tray show error.
-    const withErrorFirst = buildWaitingQueue({ boardWaiting: [err, perm], snoozes: {}, now: 5000 });
-    expect(nextAutoAdvanceSheetItem(withErrorFirst.items)).toBeNull();
+    // Mixed queue: error, decide, secret, plan come earlier -> skip them and advance to permission p1!
+    const mixed = buildWaitingQueue({
+      boardWaiting: [err, decide, secret, perm],
+      requests: [secretReq],
+      approvals: [plan],
+      bots: [{ id: "bot-1", name: "工作助手" }],
+      snoozes: {},
+      now: 5000,
+    });
+    expect(nextAutoAdvanceSheetItem(mixed.items)?.id).toBe("request:p1");
 
-    // Next item is decide -> close sheet.
-    const withDecideFirst = buildWaitingQueue({ boardWaiting: [decide, perm], snoozes: {}, now: 5000 });
-    expect(nextAutoAdvanceSheetItem(withDecideFirst.items)).toBeNull();
+    // Only non-sheet items remain -> close sheet (null).
+    const onlyNonSheet = buildWaitingQueue({
+      boardWaiting: [err, decide, secret],
+      requests: [secretReq],
+      approvals: [plan],
+      bots: [{ id: "bot-1", name: "工作助手" }],
+      snoozes: {},
+      now: 5000,
+    });
+    expect(nextAutoAdvanceSheetItem(onlyNonSheet.items)).toBeNull();
+  });
 
-    // Next item is secret (even with a secret card) -> close sheet so user opens it deliberately from tray.
-    const withSecretFirst = buildWaitingQueue({ boardWaiting: [secret, perm], requests: [secretReq], snoozes: {}, now: 5000 });
-    expect(nextAutoAdvanceSheetItem(withSecretFirst.items)).toBeNull();
+  it("derives bot approval since from expires_at - 24h when created_at is absent", () => {
+    const ttl = 24 * 60 * 60 * 1000;
+    const withoutCreated = makeApproval({ id: "a-exp", created_at: undefined, expires_at: 10_000 + ttl });
+    expect(botApprovalSince(withoutCreated)).toBe(10_000);
+    const withCreated = makeApproval({ id: "a-cre", created_at: 8_000, expires_at: 10_000 + ttl });
+    expect(botApprovalSince(withCreated)).toBe(8_000);
 
-    // Next item is permission -> stay in sheet and advance.
-    const withPermFirst = buildWaitingQueue({ boardWaiting: [perm], snoozes: {}, now: 5000 });
-    expect(nextAutoAdvanceSheetItem(withPermFirst.items)?.id).toBe("request:p1");
+    // An approval without created_at sorts chronologically alongside Agent items instead of always at 0.
+    const olderAgent = makeBoardItem({ id: "request:old", requestId: "old", since: 5_000 });
+    const result = buildWaitingQueue({
+      boardWaiting: [olderAgent],
+      approvals: [withoutCreated],
+      bots: [{ id: "bot-1", name: "工作助手" }],
+      snoozes: {},
+      now: 12_000,
+    });
+    expect(result.items.map((item) => item.id)).toEqual(["request:old", "approval:a-exp"]);
+  });
+
+  it("computes the earliest future expiry across snoozes, requests, and approvals", () => {
+    const snoozes = { "request:r1": { until: 30_000, sig: "x" }, "request:expired": { until: 5_000, sig: "y" } };
+    const req = makeRequest({ id: "r2", expiresAt: 20_000 });
+    const ap = makeApproval({ id: "a1", expires_at: 40_000 });
+    expect(nextWaitingExpiryAt({ snoozes, requests: [req], approvals: [ap], now: 10_000 })).toBe(20_000);
+    expect(nextWaitingExpiryAt({ snoozes: {}, requests: [], approvals: [], now: 10_000 })).toBeNull();
+  });
+
+  it("builds live board waiting items directly from WS requests and attention without HTTP", () => {
+    const req = makeRequest({ id: "r-live", key: KEY_1, createdAt: 1000, expiresAt: 50_000 });
+    const live = buildLiveBoardWaiting({
+      requests: [req],
+      sessions: [makeSession({ key: KEY_1 }), makeSession({ key: KEY_2, title: "支付对账" })],
+      attention: new Map([
+        [KEY_2, { key: KEY_2, phase: "error", rank: 1, since: 2000, counted: true, error: "超时" }],
+      ]),
+      now: 5000,
+    });
+    expect(live.map((w) => w.id)).toEqual([`error:${KEY_2}`, "request:r-live"]);
   });
 });
 
 describe("parsePermissionDetail structured rendering and 4000-char truncation", () => {
+  it("shortens macOS, Linux, and Windows home directories to ~", () => {
+    expect(shortenHomeDir("/Users/fan/work/nex_bot")).toBe("~/work/nex_bot");
+    expect(shortenHomeDir("/Users/fan")).toBe("~");
+    expect(shortenHomeDir("/home/alice/projects/app")).toBe("~/projects/app");
+    expect(shortenHomeDir("C:\\Users\\fan\\work\\nex_bot")).toBe("~\\work\\nex_bot");
+    expect(shortenHomeDir("D:/Users/fan/code")).toBe("~/code");
+    expect(shortenHomeDir("/opt/app")).toBe("/opt/app");
+  });
+
   it("parses Claude Bash detail into command block, muted description, and unknown params", () => {
     const parsed = parsePermissionDetail(
       "Bash",
@@ -411,7 +490,7 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(parsed.unknownFieldsRaw).toBe(JSON.stringify({ timeout: 120000 }, null, 2));
   });
 
-  it("parses Codex shell detail with cwd, reason, additionalPermissions, networkApprovalContext, and argv command", () => {
+  it("parses Codex shell detail with shortened cwd, unified extra-permission wording, and unknown fields", () => {
     const parsed = parsePermissionDetail(
       "shell",
       "pnpm deploy",
@@ -434,15 +513,28 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(parsed.mode).toBe("command");
     expect(parsed.commandText).toBe("pnpm run deploy --env staging");
     expect(parsed.metaLines).toEqual([
-      "目录 /Users/fan/work/nexbot",
+      "目录 ~/work/nexbot",
       "需要将最新构建部署到预发环境并验证接口",
     ]);
     expect(parsed.extraPermissions).toEqual([
-      "额外文件权限：写入 /tmp/nexbot-release",
-      "额外网络权限：允许联网",
-      "额外网络授权：访问 https://registry.npmjs.org",
+      "额外权限：写入 /tmp/nexbot-release、允许联网",
+      "网络访问：https://registry.npmjs.org",
     ]);
     expect(parsed.unknownFieldsRaw).toBe(JSON.stringify({ sandboxPolicy: "workspace-write" }, null, 2));
+  });
+
+  it("preserves non-diff parameters such as replace_all in unknownFieldsRaw for file edit tools", () => {
+    const parsed = parsePermissionDetail(
+      "Edit",
+      "server/auth/rate-limit.ts",
+      JSON.stringify({
+        file_path: "server/auth/rate-limit.ts",
+        old_string: "limit = 60",
+        new_string: "limit = 120",
+        replace_all: true,
+      }),
+    );
+    expect(parsed.unknownFieldsRaw).toBe(JSON.stringify({ replace_all: true }, null, 2));
   });
 
   it("formats non-command tools as key:value rows instead of raw JSON", () => {

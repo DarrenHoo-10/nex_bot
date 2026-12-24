@@ -11,7 +11,7 @@ import { appearanceOf, companionState, firstCreatedBotId } from "../avatars/appe
 import { AgentAvatar as Avatar } from "./AgentAvatar";
 import { agentModeAvailable, busyJob, desktop, str, taskPhrase, type Job, type RecordRow, type State } from "../api";
 import { messagePreview } from "../message-media";
-import { formatBotApprovalLine } from "../cli-agents/waiting-queue";
+import { botApprovalSince, formatBotApprovalLine } from "../cli-agents/waiting-queue";
 
 import { ConversationSearch, SEARCH_LIST_ID, type ConversationMatch, type SearchKeys } from "./ConversationSearch";
 import { RollText, useHoverLens } from "../ui/motion";
@@ -61,7 +61,7 @@ export function indexContactActivity({ tasks, jobs, approvals }: Pick<State, "ta
   for (const approval of approvals) {
     if (Number(approval.external_group) === 1) continue;
     pending.add(approval.bot_id);
-    const since = Number(approval.created_at) || 0;
+    const since = botApprovalSince(approval);
     const prev = approvalLines.get(approval.bot_id);
     if (!prev || since < prev.since) {
       approvalLines.set(approval.bot_id, { since, line: formatBotApprovalLine(approval) });

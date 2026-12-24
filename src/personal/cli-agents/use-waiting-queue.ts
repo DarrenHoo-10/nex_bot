@@ -10,16 +10,20 @@ import type {
 } from "../../../shared/cli-agents";
 import type { CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { Job, RecordRow, State } from "../api";
+import type { CliAttentionView } from "./attention";
 import { fetchBoard, fetchSnapshot } from "./api";
 import {
+  pruneWaitingSnoozes,
   readWaitingSnoozes,
   waitingSnoozeStorageKey,
   writeWaitingSnoozes,
   type WaitingSnoozeMap,
 } from "./board";
 import {
+  buildLiveBoardWaiting,
   buildWaitingQueue,
   nextAutoAdvanceSheetItem,
+  nextWaitingExpiryAt,
   resolvePinnedWaitingId,
   shouldFetchAgentWaiting,
   snoozeQueueItem,
@@ -28,11 +32,38 @@ import {
 
 /** Fired across components in the same tab whenever the snooze map changes. */
 export const WAITING_SNOOZE_EVENT = "nex-waiting-snooze-change";
-/** Fired by CliAgentsWorkspace when live requests/attention change while mounted. */
+/** Fired when WaitingSheet resolves an Agent item so an open TaskBoard refreshes once. */
 export const WAITING_CLI_SYNC_EVENT = "nex-cli-waiting-sync";
 
 const LATER_NOTICE_MS = 6_000;
 const DONE_NOTICE_MS = 1_800;
+const MAX_TIMEOUT_MS = 2_147_483_000;
+
+export interface LiveAgentWaitingFeed {
+  scope: string;
+  requests: readonly CliRequestView[];
+  sessions: readonly CliSessionView[];
+  devices: readonly CliDeviceView[];
+  attention?: ReadonlyMap<CliSessionKey, CliAttentionView>;
+  workbenchTitles?: ReadonlyMap<CliSessionKey, string>;
+}
+
+export type NotificationBoardOutcome =
+  | { status: "ok"; items: WaitingQueueItem[] }
+  | { status: "timeout" }
+  | { status: "error" }
+  | { status: "aborted" };
+
+type FetchOutcome<T> =
+  | { status: "ok"; data: T }
+  | { status: "aborted" }
+  | { status: "error" };
+
+interface InFlightRequest<T> {
+  scope: string;
+  controller: AbortController;
+  promise: Promise<FetchOutcome<T>>;
+}
 
 interface AgentWaitingData {
   scope: string;
@@ -69,6 +100,10 @@ export interface UseWaitingQueueInput {
   enabled: boolean;
   scope: string;
   agentSection: boolean;
+  /** True while the mobile Agent workspace is active (uses live WS feed, zero HTTP fetches). */
+  showingAgent: boolean;
+  /** Live WebSocket feed pushed by CliAgentsWorkspace while mounted on mobile. */
+  liveAgentFeed?: LiveAgentWaitingFeed | null;
   cliAgents: State["cliAgents"];
   approvals: readonly RecordRow[];
   bots: readonly RecordRow[];
@@ -92,13 +127,16 @@ export interface WaitingQueueController {
   snoozeItem(item: WaitingQueueItem): void;
   restoreAllSnoozed(): void;
   markResolvedLocally(item: WaitingQueueItem): void;
-  refreshAgent(options?: { timeoutMs?: number; force?: boolean }): Promise<WaitingQueueItem[]>;
+  /** Fetches ONLY board waiting items with deduped in-flight sharing and timeout cap (for Android notification tap). */
+  refreshBoardForNotification(timeoutMs?: number): Promise<NotificationBoardOutcome>;
 }
 
 export function useWaitingQueue({
   enabled,
   scope,
   agentSection,
+  showingAgent,
+  liveAgentFeed,
   cliAgents,
   approvals,
   bots,
@@ -113,6 +151,7 @@ export function useWaitingQueue({
   const [sheetPinnedId, setSheetPinnedId] = useState<string | null>(null);
   const [sheetResolvedElsewhere, setSheetResolvedElsewhere] = useState<WaitingQueueItem | null>(null);
   const [transientNotice, setTransientNotice] = useState<WaitingTransientNotice>(null);
+  const [expiryTick, setExpiryTick] = useState(0);
 
   const scopeRef = useRef(scope);
   const snoozeKeyRef = useRef(snoozeKey);
@@ -125,9 +164,12 @@ export function useWaitingQueue({
   botsRef.current = bots;
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
+  const liveFeedRef = useRef(liveAgentFeed);
+  liveFeedRef.current = liveAgentFeed;
 
   const openerRef = useRef<HTMLElement | null>(null);
-  const inFlightRef = useRef<AbortController | null>(null);
+  const boardInFlightRef = useRef<InFlightRequest<CliBoardWaitingItem[]> | null>(null);
+  const snapshotInFlightRef = useRef<InFlightRequest<boolean> | null>(null);
   const noticeTimerRef = useRef<number | undefined>(undefined);
   const elsewhereTimerRef = useRef<number | undefined>(undefined);
   const locallyHandledIdsRef = useRef(new Set<string>());
@@ -147,6 +189,14 @@ export function useWaitingQueue({
     }
   }, []);
 
+  const abortAllInFlight = useCallback(() => {
+    boardInFlightRef.current?.controller.abort();
+    boardInFlightRef.current = null;
+    snapshotInFlightRef.current?.controller.abort();
+    snapshotInFlightRef.current = null;
+    setSnapshotLoading(false);
+  }, []);
+
   const showTransientNotice = useCallback((notice: WaitingTransientNotice) => {
     clearNoticeTimer();
     setTransientNotice(notice);
@@ -162,27 +212,25 @@ export function useWaitingQueue({
   useEffect(() => {
     if (scopeRef.current === scope) return;
     scopeRef.current = scope;
-    inFlightRef.current?.abort();
-    inFlightRef.current = null;
+    abortAllInFlight();
     clearNoticeTimer();
     clearElsewhereTimer();
     locallyHandledIdsRef.current.clear();
     lastSheetItemRef.current = null;
     setAgentData(emptyAgentData(scope));
-    setSnapshotLoading(false);
     setTrayPinnedId(null);
     setSheetOpen(false);
     setSheetPinnedId(null);
     setSheetResolvedElsewhere(null);
     setTransientNotice(null);
     setSnoozes(readWaitingSnoozes(waitingSnoozeStorageKey(scope), Date.now()));
-  }, [scope, clearNoticeTimer, clearElsewhereTimer]);
+  }, [scope, abortAllInFlight, clearNoticeTimer, clearElsewhereTimer]);
 
   useEffect(() => () => {
-    inFlightRef.current?.abort();
+    abortAllInFlight();
     clearNoticeTimer();
     clearElsewhereTimer();
-  }, [clearNoticeTimer, clearElsewhereTimer]);
+  }, [abortAllInFlight, clearNoticeTimer, clearElsewhereTimer]);
 
   // Sync snoozes written by TaskBoard or another tab.
   useEffect(() => {
@@ -204,160 +252,281 @@ export function useWaitingQueue({
   const agentDataRef = useRef(agentData);
   agentDataRef.current = agentData;
 
-  const refreshAgent = useCallback(async (options?: { timeoutMs?: number; force?: boolean }): Promise<WaitingQueueItem[]> => {
+  /** Shared, deduped board fetch (GET /api/cli-agents/board). Identical concurrent calls share one request. */
+  const fetchBoardShared = useCallback((): Promise<FetchOutcome<CliBoardWaitingItem[]>> => {
     const currentScope = scopeRef.current;
     if (!agentSection) {
-      return buildWaitingQueue({
-        approvals: approvalsRef.current,
-        bots: botsRef.current,
-        jobs: jobsRef.current,
-        snoozes: snoozesRef.current,
-        now: Date.now(),
-      }).items;
+      return Promise.resolve({ status: "ok", data: [] });
     }
-
-    inFlightRef.current?.abort();
+    const existing = boardInFlightRef.current;
+    if (existing && existing.scope === currentScope) {
+      return existing.promise;
+    }
     const controller = new AbortController();
-    inFlightRef.current = controller;
-    let timeoutId: number | undefined;
-    if (options?.timeoutMs && options.timeoutMs > 0) {
-      timeoutId = window.setTimeout(() => controller.abort(), options.timeoutMs);
+    const promise: Promise<FetchOutcome<CliBoardWaitingItem[]>> = fetchBoard(controller.signal)
+      .then((board): FetchOutcome<CliBoardWaitingItem[]> => {
+        if (controller.signal.aborted || scopeRef.current !== currentScope) {
+          return { status: "aborted" };
+        }
+        // Rule: non-array waiting payload keeps previous data, never clears to 0.
+        if (!Array.isArray(board.waiting)) {
+          return { status: "error" };
+        }
+        const prev = agentDataRef.current.scope === currentScope
+          ? agentDataRef.current
+          : emptyAgentData(currentScope);
+        const nextData: AgentWaitingData = {
+          ...prev,
+          scope: currentScope,
+          boardWaiting: board.waiting,
+          boardLoaded: true,
+        };
+        agentDataRef.current = nextData;
+        setAgentData(nextData);
+        return { status: "ok", data: board.waiting };
+      })
+      .catch((): FetchOutcome<CliBoardWaitingItem[]> => {
+        if (controller.signal.aborted || scopeRef.current !== currentScope) {
+          return { status: "aborted" };
+        }
+        return { status: "error" };
+      })
+      .finally(() => {
+        if (boardInFlightRef.current?.controller === controller) {
+          boardInFlightRef.current = null;
+        }
+      });
+
+    boardInFlightRef.current = { scope: currentScope, controller, promise };
+    return promise;
+  }, [agentSection]);
+
+  /** Shared, deduped snapshot fetch (GET /api/cli-agents), invoked ONLY on-demand when opening an Agent sheet on Bot tab. */
+  const fetchSnapshotShared = useCallback((): Promise<FetchOutcome<boolean>> => {
+    const currentScope = scopeRef.current;
+    if (!agentSection) {
+      return Promise.resolve({ status: "ok", data: true });
     }
+    const existing = snapshotInFlightRef.current;
+    if (existing && existing.scope === currentScope) {
+      return existing.promise;
+    }
+    const controller = new AbortController();
     setSnapshotLoading(true);
-    try {
-      const [boardResult, snapshotResult] = await Promise.allSettled([
-        fetchBoard(controller.signal),
-        fetchSnapshot(controller.signal),
-      ]);
-      if (controller.signal.aborted || scopeRef.current !== currentScope) {
-        return [];
-      }
-      const prev = agentDataRef.current.scope === currentScope
-        ? agentDataRef.current
-        : emptyAgentData(currentScope);
-
-      // Rule: network failure or non-array waiting payload must keep previous data, never clear to 0.
-      const nextBoardWaiting = boardResult.status === "fulfilled" && Array.isArray(boardResult.value.waiting)
-        ? boardResult.value.waiting
-        : prev.boardWaiting;
-
-      let nextRequests = prev.requests;
-      let nextSessions = prev.sessions;
-      let nextDevices = prev.devices;
-      let nextWorkbenchTitles = prev.workbenchTitles;
-      let snapshotLoaded = prev.snapshotLoaded;
-      let snapshotFailed = prev.snapshotFailed;
-
-      if (snapshotResult.status === "fulfilled") {
-        const snap = snapshotResult.value;
-        nextRequests = snap.requests;
-        nextSessions = snap.sessions;
-        nextDevices = snap.devices;
+    const promise: Promise<FetchOutcome<boolean>> = fetchSnapshot(controller.signal)
+      .then((snap): FetchOutcome<boolean> => {
+        if (controller.signal.aborted || scopeRef.current !== currentScope) {
+          return { status: "aborted" };
+        }
+        const prev = agentDataRef.current.scope === currentScope
+          ? agentDataRef.current
+          : emptyAgentData(currentScope);
         const titles = new Map<CliSessionKey, string>();
         for (const wb of snap.workbench) {
           if (wb.sessionKey && wb.title.trim()) titles.set(wb.sessionKey, wb.title.trim());
         }
-        nextWorkbenchTitles = titles;
-        snapshotLoaded = true;
-        snapshotFailed = false;
-      } else if (!prev.snapshotLoaded) {
-        snapshotFailed = true;
-      }
+        const nextData: AgentWaitingData = {
+          ...prev,
+          scope: currentScope,
+          requests: snap.requests,
+          sessions: snap.sessions,
+          devices: snap.devices,
+          workbenchTitles: titles,
+          snapshotLoaded: true,
+          snapshotFailed: false,
+        };
+        agentDataRef.current = nextData;
+        setAgentData(nextData);
+        return { status: "ok", data: true };
+      })
+      .catch((): FetchOutcome<boolean> => {
+        if (controller.signal.aborted || scopeRef.current !== currentScope) {
+          return { status: "aborted" };
+        }
+        const prev = agentDataRef.current.scope === currentScope
+          ? agentDataRef.current
+          : emptyAgentData(currentScope);
+        if (!prev.snapshotLoaded) {
+          const nextData: AgentWaitingData = { ...prev, scope: currentScope, snapshotFailed: true };
+          agentDataRef.current = nextData;
+          setAgentData(nextData);
+        }
+        return { status: "error" };
+      })
+      .finally(() => {
+        if (snapshotInFlightRef.current?.controller === controller) {
+          snapshotInFlightRef.current = null;
+          setSnapshotLoading(false);
+        }
+      });
 
-      const nextData: AgentWaitingData = {
-        scope: currentScope,
-        boardWaiting: nextBoardWaiting,
-        requests: nextRequests,
-        sessions: nextSessions,
-        devices: nextDevices,
-        workbenchTitles: nextWorkbenchTitles,
-        boardLoaded: true,
-        snapshotLoaded,
-        snapshotFailed,
-      };
-      agentDataRef.current = nextData;
-      setAgentData(nextData);
+    snapshotInFlightRef.current = { scope: currentScope, controller, promise };
+    return promise;
+  }, [agentSection]);
 
-      return buildWaitingQueue({
-        boardWaiting: nextData.boardWaiting,
-        requests: nextData.requests,
-        sessions: nextData.sessions,
-        devices: nextData.devices,
-        workbenchTitles: nextData.workbenchTitles,
+  const refreshBoardForNotification = useCallback(async (timeoutMs = 1_500): Promise<NotificationBoardOutcome> => {
+    const currentScope = scopeRef.current;
+    const activeLive = liveFeedRef.current && liveFeedRef.current.scope === currentScope ? liveFeedRef.current : null;
+    if (activeLive) {
+      const now = Date.now();
+      const liveBoard = buildLiveBoardWaiting({
+        requests: activeLive.requests,
+        sessions: activeLive.sessions,
+        attention: activeLive.attention,
+        workbenchTitles: activeLive.workbenchTitles,
+        now,
+      });
+      const items = buildWaitingQueue({
+        boardWaiting: liveBoard,
+        requests: activeLive.requests,
+        sessions: activeLive.sessions,
+        devices: activeLive.devices,
+        workbenchTitles: activeLive.workbenchTitles,
         approvals: approvalsRef.current,
         bots: botsRef.current,
         jobs: jobsRef.current,
         snoozes: snoozesRef.current,
-        now: Date.now(),
+        now,
       }).items;
-    } finally {
-      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-      if (inFlightRef.current === controller) {
-        inFlightRef.current = null;
-        setSnapshotLoading(false);
-      }
+      return { status: "ok", items };
     }
-  }, [agentSection]);
 
-  const wantAgent = enabled && agentSection && shouldFetchAgentWaiting(cliAgents);
-  const agentCountKey = wantAgent ? `${cliAgents?.needsYou ?? 0}:${cliAgents?.waiting ?? 0}` : "0:0";
+    const boardPromise = fetchBoardShared();
+    let timerId: number | undefined;
+    const outcome = await Promise.race<FetchOutcome<CliBoardWaitingItem[]> | { status: "timeout" }>([
+      boardPromise,
+      new Promise<{ status: "timeout" }>((resolve) => {
+        timerId = window.setTimeout(() => resolve({ status: "timeout" }), timeoutMs);
+      }),
+    ]);
+    if (timerId !== undefined) window.clearTimeout(timerId);
+    if (outcome.status !== "ok") {
+      return { status: outcome.status };
+    }
+    const data = agentDataRef.current.scope === currentScope
+      ? agentDataRef.current
+      : emptyAgentData(currentScope);
+    const items = buildWaitingQueue({
+      boardWaiting: outcome.data,
+      requests: data.requests,
+      sessions: data.sessions,
+      devices: data.devices,
+      workbenchTitles: data.workbenchTitles,
+      approvals: approvalsRef.current,
+      bots: botsRef.current,
+      jobs: jobsRef.current,
+      snoozes: snoozesRef.current,
+      now: Date.now(),
+    }).items;
+    return { status: "ok", items };
+  }, [fetchBoardShared]);
 
-  // Fetch on-demand only when needsYou > 0 or waiting > 0; clear when Core explicitly reports 0.
+  const useLiveFeed = Boolean(liveAgentFeed && liveAgentFeed.scope === scope);
+  const wantAgentOnBotTab = enabled && agentSection && !showingAgent && !useLiveFeed && shouldFetchAgentWaiting(cliAgents);
+  const agentCountKey = wantAgentOnBotTab ? `${cliAgents?.needsYou ?? 0}:${cliAgents?.waiting ?? 0}` : "0:0";
+
+  // On Bot tab: fetch ONLY board waiting items when needsYou > 0 or waiting > 0; clear when Core explicitly reports 0.
+  // On Agent tab (showingAgent === true): never fire HTTP fetches; CliAgentsWorkspace provides live WS data.
   useEffect(() => {
-    if (!enabled || !agentSection) return;
-    if (!wantAgent) {
-      inFlightRef.current?.abort();
-      inFlightRef.current = null;
-      setSnapshotLoading(false);
+    if (!enabled || !agentSection || showingAgent || useLiveFeed) return;
+    if (!wantAgentOnBotTab) {
+      abortAllInFlight();
       setAgentData((prev) => (prev.boardWaiting.length || prev.requests.length
-        ? { ...prev, boardWaiting: [], requests: [] }
+        ? { ...prev, boardWaiting: [], requests: [], boardLoaded: true }
         : prev));
       return;
     }
-    void refreshAgent();
-  }, [enabled, agentSection, wantAgent, agentCountKey, scope, refreshAgent]);
+    void fetchBoardShared();
+  }, [enabled, agentSection, showingAgent, useLiveFeed, wantAgentOnBotTab, agentCountKey, scope, fetchBoardShared, abortAllInFlight]);
 
-  // Refetch on returning to foreground (only when wantAgent is true) or when CliAgentsWorkspace signals a live change.
+  // Refetch board ONLY on Bot tab when returning to foreground and wantAgentOnBotTab is true.
   useEffect(() => {
-    if (!enabled || !agentSection) return;
+    if (!enabled || !agentSection || showingAgent || useLiveFeed) return;
     const onVisible = () => {
-      if (document.visibilityState === "visible" && wantAgent) {
-        void refreshAgent();
-      }
-    };
-    const onCliSync = () => {
-      if (wantAgent || agentDataRef.current.boardWaiting.length > 0) {
-        void refreshAgent();
+      if (document.visibilityState === "visible" && wantAgentOnBotTab) {
+        void fetchBoardShared();
       }
     };
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener(WAITING_CLI_SYNC_EVENT, onCliSync);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener(WAITING_CLI_SYNC_EVENT, onCliSync);
-    };
-  }, [enabled, agentSection, wantAgent, refreshAgent]);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [enabled, agentSection, showingAgent, useLiveFeed, wantAgentOnBotTab, fetchBoardShared]);
 
   const activeAgentData = agentData.scope === scope ? agentData : emptyAgentData(scope);
 
-  const queue = useMemo(() => buildWaitingQueue({
-    boardWaiting: activeAgentData.boardWaiting,
-    requests: activeAgentData.requests,
-    sessions: activeAgentData.sessions,
-    devices: activeAgentData.devices,
-    workbenchTitles: activeAgentData.workbenchTitles,
-    approvals,
-    bots,
-    jobs,
-    snoozes,
-    now: Date.now(),
-  }), [activeAgentData, approvals, bots, jobs, snoozes]);
+  // Compute current queue; expiryTick wakes this up once at the exact next snooze/request expiry.
+  const { queue, effectiveRequests, now } = useMemo(() => {
+    const currentNow = Date.now();
+    void expiryTick;
+    if (useLiveFeed && liveAgentFeed) {
+      const liveBoard = buildLiveBoardWaiting({
+        requests: liveAgentFeed.requests,
+        sessions: liveAgentFeed.sessions,
+        attention: liveAgentFeed.attention,
+        workbenchTitles: liveAgentFeed.workbenchTitles,
+        now: currentNow,
+      });
+      return {
+        now: currentNow,
+        effectiveRequests: liveAgentFeed.requests,
+        queue: buildWaitingQueue({
+          boardWaiting: liveBoard,
+          requests: liveAgentFeed.requests,
+          sessions: liveAgentFeed.sessions,
+          devices: liveAgentFeed.devices,
+          workbenchTitles: liveAgentFeed.workbenchTitles,
+          approvals,
+          bots,
+          jobs,
+          snoozes,
+          now: currentNow,
+        }),
+      };
+    }
+    return {
+      now: currentNow,
+      effectiveRequests: activeAgentData.requests,
+      queue: buildWaitingQueue({
+        boardWaiting: activeAgentData.boardWaiting,
+        requests: activeAgentData.requests,
+        sessions: activeAgentData.sessions,
+        devices: activeAgentData.devices,
+        workbenchTitles: activeAgentData.workbenchTitles,
+        approvals,
+        bots,
+        jobs,
+        snoozes,
+        now: currentNow,
+      }),
+    };
+  }, [useLiveFeed, liveAgentFeed, activeAgentData, approvals, bots, jobs, snoozes, expiryTick]);
+
+  // Schedule a single wake-up timer at the exact next snooze or request expiration (never polling every second).
+  const nextExpiry = useMemo(
+    () => (enabled ? nextWaitingExpiryAt({ snoozes, requests: effectiveRequests, approvals, now }) : null),
+    [enabled, snoozes, effectiveRequests, approvals, now],
+  );
+  useEffect(() => {
+    if (!enabled || nextExpiry === null) return;
+    const delay = Math.min(Math.max(50, nextExpiry - Date.now() + 25), MAX_TIMEOUT_MS);
+    const timer = window.setTimeout(() => {
+      const currentNow = Date.now();
+      const pruned = pruneWaitingSnoozes(snoozesRef.current, currentNow);
+      if (Object.keys(pruned).length !== Object.keys(snoozesRef.current).length) {
+        writeWaitingSnoozes(snoozeKeyRef.current, pruned, currentNow);
+        snoozesRef.current = pruned;
+        setSnoozes(pruned);
+      }
+      setExpiryTick((tick) => tick + 1);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [enabled, nextExpiry]);
+
   const queueItemsRef = useRef(queue.items);
   queueItemsRef.current = queue.items;
 
   // Keep tray item pinned until resolved/snoozed.
   // Do not lock onto a Bot approval before the initial Agent fetch settles, so the true oldest item wins.
-  const waitingInitialAgent = wantAgent && !activeAgentData.boardLoaded;
+  const waitingInitialAgent = wantAgentOnBotTab && !activeAgentData.boardLoaded;
   const effectiveTrayId = waitingInitialAgent
     ? (queue.items[0]?.id ?? null)
     : resolvePinnedWaitingId(queue.items, trayPinnedId);
@@ -386,6 +555,14 @@ export function useWaitingQueue({
     return null;
   }, [sheetOpen, sheetPinnedId, queue.items]);
 
+  // Whenever the open sheet switches to an Agent request that lacks its full CliRequestView on Bot tab, fetch snapshot on-demand.
+  useEffect(() => {
+    if (!sheetOpen || !liveSheetItem || useLiveFeed) return;
+    if (liveSheetItem.side === "agent" && liveSheetItem.boardItem.requestId && !liveSheetItem.request) {
+      void fetchSnapshotShared();
+    }
+  }, [sheetOpen, liveSheetItem, useLiveFeed, fetchSnapshotShared]);
+
   useEffect(() => {
     if (liveSheetItem) {
       lastSheetItemRef.current = liveSheetItem;
@@ -413,8 +590,7 @@ export function useWaitingQueue({
   }, [clearElsewhereTimer]);
 
   // When the pinned item disappears while the sheet is open:
-  // - If we handled it locally: advance only if the next queued item can be handled in-sheet
-  //   (never auto-jump or skip past secret/decide/error; close so the tray surfaces it).
+  // - If handled locally: skip non-sheet items and advance to the next item that can be handled in-sheet (or close if none).
   // - If resolved elsewhere: show result for ~1s, then advance or close.
   useEffect(() => {
     if (!sheetOpen || !sheetPinnedId || liveSheetItem || sheetResolvedElsewhere) return;
@@ -455,7 +631,7 @@ export function useWaitingQueue({
   }, [sheetOpen, sheetPinnedId, liveSheetItem, sheetResolvedElsewhere, queue.items, closeSheet, clearElsewhereTimer]);
 
   const openSheet = useCallback((item?: WaitingQueueItem, opener?: HTMLElement | null) => {
-    const target = item ?? trayItem ?? queue.items.find((entry) => entry.canHandleInSheet) ?? null;
+    const target = item ?? trayItem ?? nextAutoAdvanceSheetItem(queue.items) ?? null;
     if (!target) return;
     if (opener !== undefined) openerRef.current = opener;
     else if (document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
@@ -466,45 +642,47 @@ export function useWaitingQueue({
     setSheetPinnedId(target.id);
     setSheetOpen(true);
 
-    // Ensure full request detail is fetched if an Agent request lacks its CliRequestView.
-    if (target.side === "agent" && target.boardItem.requestId && !target.request) {
-      void refreshAgent({ force: true });
+    // Fetch full request detail on-demand only if missing and not already on live WS feed.
+    if (!useLiveFeed && target.side === "agent" && target.boardItem.requestId && !target.request) {
+      void fetchSnapshotShared();
     }
-  }, [trayItem, queue.items, clearElsewhereTimer, refreshAgent]);
+  }, [trayItem, queue.items, clearElsewhereTimer, useLiveFeed, fetchSnapshotShared]);
 
   const openBoardItem = useCallback((boardItem: CliBoardWaitingItem, request: CliRequestView | undefined, opener?: HTMLElement | null) => {
     if (opener !== undefined) openerRef.current = opener;
     else if (document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
 
-    setAgentData((prev) => {
-      const base = prev.scope === scopeRef.current ? prev : emptyAgentData(scopeRef.current);
-      const hasBoard = base.boardWaiting.some((entry) => entry.id === boardItem.id);
-      const hasReq = !request || base.requests.some((entry) => entry.id === request.id);
-      if (hasBoard && hasReq) return base;
-      const next: AgentWaitingData = {
-        ...base,
-        boardWaiting: hasBoard ? base.boardWaiting : [...base.boardWaiting, boardItem],
-        requests: hasReq || !request ? base.requests : [...base.requests, request],
-      };
-      agentDataRef.current = next;
-      return next;
-    });
+    if (!useLiveFeed) {
+      setAgentData((prev) => {
+        const base = prev.scope === scopeRef.current ? prev : emptyAgentData(scopeRef.current);
+        const hasBoard = base.boardWaiting.some((entry) => entry.id === boardItem.id);
+        const hasReq = !request || base.requests.some((entry) => entry.id === request.id);
+        if (hasBoard && hasReq) return base;
+        const next: AgentWaitingData = {
+          ...base,
+          boardWaiting: hasBoard ? base.boardWaiting : [...base.boardWaiting, boardItem],
+          requests: hasReq || !request ? base.requests : [...base.requests, request],
+        };
+        agentDataRef.current = next;
+        return next;
+      });
+    }
 
     clearElsewhereTimer();
     setSheetResolvedElsewhere(null);
     setSheetPinnedId(boardItem.id);
     setSheetOpen(true);
 
-    if (boardItem.requestId && !request && !agentDataRef.current.requests.some((r) => r.id === boardItem.requestId)) {
-      void refreshAgent({ force: true });
+    if (!useLiveFeed && boardItem.requestId && !request && !agentDataRef.current.requests.some((r) => r.id === boardItem.requestId)) {
+      void fetchSnapshotShared();
     }
-  }, [clearElsewhereTimer, refreshAgent]);
+  }, [clearElsewhereTimer, useLiveFeed, fetchSnapshotShared]);
 
   const snoozeItem = useCallback((item: WaitingQueueItem) => {
-    const now = Date.now();
+    const currentNow = Date.now();
     locallyHandledIdsRef.current.add(item.id);
-    const nextMap = snoozeQueueItem(snoozesRef.current, item, now);
-    writeWaitingSnoozes(snoozeKeyRef.current, nextMap, now);
+    const nextMap = snoozeQueueItem(snoozesRef.current, item, currentNow);
+    writeWaitingSnoozes(snoozeKeyRef.current, nextMap, currentNow);
     snoozesRef.current = nextMap;
     setSnoozes(nextMap);
     window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT));
@@ -527,20 +705,22 @@ export function useWaitingQueue({
     locallyHandledIdsRef.current.add(item.id);
     const remaining = queue.items.filter((entry) => entry.id !== item.id);
     if (item.side === "agent") {
-      setAgentData((prev) => ({
-        ...prev,
-        boardWaiting: prev.boardWaiting.filter((entry) => entry.id !== item.id),
-        requests: item.boardItem.requestId
-          ? prev.requests.filter((req) => req.id !== item.boardItem.requestId)
-          : prev.requests,
-      }));
+      if (!useLiveFeed) {
+        setAgentData((prev) => ({
+          ...prev,
+          boardWaiting: prev.boardWaiting.filter((entry) => entry.id !== item.id),
+          requests: item.boardItem.requestId
+            ? prev.requests.filter((req) => req.id !== item.boardItem.requestId)
+            : prev.requests,
+        }));
+      }
+      // Notify an open TaskBoard to refresh once; useWaitingQueue itself does not listen to this event.
       window.dispatchEvent(new Event(WAITING_CLI_SYNC_EVENT));
-      void refreshAgent({ force: true });
     }
     if (remaining.length === 0) {
       showTransientNotice({ kind: "done" });
     }
-  }, [queue.items, refreshAgent, showTransientNotice]);
+  }, [queue.items, useLiveFeed, showTransientNotice]);
 
   return {
     items: queue.items,
@@ -550,8 +730,8 @@ export function useWaitingQueue({
     sheetOpen,
     sheetItem: liveSheetItem,
     sheetItemResolvedElsewhere: sheetResolvedElsewhere,
-    snapshotLoading,
-    snapshotFailed: activeAgentData.snapshotFailed,
+    snapshotLoading: !useLiveFeed && snapshotLoading,
+    snapshotFailed: !useLiveFeed && activeAgentData.snapshotFailed,
     transientNotice,
     openSheet,
     openBoardItem,
@@ -559,6 +739,6 @@ export function useWaitingQueue({
     snoozeItem,
     restoreAllSnoozed,
     markResolvedLocally,
-    refreshAgent,
+    refreshBoardForNotification,
   };
 }
