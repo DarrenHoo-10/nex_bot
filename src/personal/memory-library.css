@@ -287,14 +287,14 @@
 
 /* Bookshelf */
 .lib-shelf {
-  --foreground: #1a1a17;
-  --brand-ink: #191917;
-  --muted-foreground: #706f68;
+  --foreground: #131417;
+  --brand-ink: #131417;
+  --muted-foreground: #656a74;
   --lib-rail: #f5f6f8;
   --lib-current: #117855;
   --lib-amber: #fff1dc;
   --lib-amber-ink: #824407;
-  background: #fffefa;
+  background: #ffffff;
   --rail: 222px;
   --gutter: clamp(32px, 4.3cqi, 78px);
   position: relative;
@@ -304,14 +304,14 @@
   height: 100%;
 }
 .memory-library[data-library-dark="true"] .lib-shelf {
-  --foreground: #f1f0ec;
-  --brand-ink: #eeede9;
-  --muted-foreground: #aaa9a2;
-  --lib-rail: #171715;
+  --foreground: #ededf0;
+  --brand-ink: #ededf0;
+  --muted-foreground: #9a9ca4;
+  --lib-rail: #111113;
   --lib-current: #64d6b0;
   --lib-amber: #37291d;
   --lib-amber-ink: #ffc884;
-  background: #1c1c1b;
+  background: #1c1c1f;
 }
 .lib-shelf[hidden], .lib-shelf .lib-mobile { display: none; }
 .lib-rail {

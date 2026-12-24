@@ -389,13 +389,15 @@
 }
 
 /* ---------- Settings: neutral selection, white raised groups, ink identity ---------- */
-.rk-workspace .preferences-nav button[aria-current="page"] {
-  background: var(--wash);
-  color: var(--foreground);
-  font-weight: 500;
-  box-shadow: none;
+@media (min-width: 721px) {
+  .rk-workspace .preferences-nav button[aria-current="page"] {
+    background: var(--wash);
+    color: var(--foreground);
+    font-weight: 500;
+    box-shadow: none;
+  }
+  .rk-workspace .preferences-nav button[aria-current="page"] svg { color: var(--foreground); }
 }
-.rk-workspace .preferences-nav button[aria-current="page"] svg { color: var(--foreground); }
 .rk-workspace .preferences-account {
   background: var(--card);
   border-color: transparent;

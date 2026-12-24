@@ -1420,8 +1420,8 @@
      never moves anything. Regions are separated by space and soft fills, never by rules or outlines. */
   .rk-workspace[data-page="settings"] {
     --settings-width: 1040px;
-    --settings-surface: light-dark(#f7f5f1, #252524);
-    --settings-line: light-dark(rgba(26, 26, 23, 0.07), rgba(240, 240, 236, 0.07));
+    --settings-surface: light-dark(#f5f6f8, #252529);
+    --settings-line: light-dark(rgba(0, 0, 0, 0.07), rgba(255, 255, 255, 0.07));
   }
   .rk-workspace[data-page="settings"] .preferences-page {
     padding: 20px 32px 72px;
@@ -1471,7 +1471,7 @@
   }
   @media (max-width: 720px) {
     .rk-workspace[data-page="settings"] {
-      --settings-surface: var(--card);
+      --settings-surface: light-dark(#f5f6f8, #1c1c1f);
     }
     .rk-workspace .preferences-layout {
       display: block;
@@ -1498,10 +1498,10 @@
       gap: 0;
       margin: 0;
       padding: 0;
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      background: var(--card);
-      box-shadow: var(--shadow-card);
+      border: 0;
+      border-radius: 20px;
+      background: var(--settings-surface);
+      box-shadow: none;
       overflow: hidden;
     }
     .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="index"] .preferences-nav button {
@@ -1545,6 +1545,7 @@
     }
     .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="index"] .preferences-nav-chevron {
       display: block;
+      color: var(--muted-foreground);
       opacity: 0.65;
     }
     .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="detail"] {

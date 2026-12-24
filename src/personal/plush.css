@@ -875,16 +875,6 @@
 .na-stage .cli-app .na-row-context { font-size: 11.5px; }
 
 /* ---------- 10. Brand icon: plush art, light or dark by theme ---------- */
-.nex-brand-icon { position: relative; display: inline-block; flex: none; overflow: hidden; border-radius: 22.4%; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06); }
-.nex-brand-icon > img { position: absolute; inset: 0; width: 100%; height: 100%; }
-.nex-brand-icon > .is-dark { display: none; }
-:root[data-dark="1"] .nex-brand-icon > .is-light,
-[data-dark="1"] .nex-brand-icon > .is-light { display: none; }
-:root[data-dark="1"] .nex-brand-icon > .is-dark,
-[data-dark="1"] .nex-brand-icon > .is-dark { display: block; }
-:root[data-dark="1"] .nex-brand-icon,
-[data-dark="1"] .nex-brand-icon { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08); }
-
 /* ---------- 11. Agent empty states (G1/G2) ---------- */
 .na-stage .cli-app .cli-connect-empty {
   display: grid;

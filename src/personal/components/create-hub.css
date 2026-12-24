@@ -1,35 +1,25 @@
 /* Unified Liquid Glass Create Hub (entry menu -> create bot / create group) */
 
 .create-hub-dialog {
-  --hub-ink: #172130;
-  --hub-ink-2: #3a4960;
-  --hub-muted: #6c7c93;
-  --hub-subtle: #96a4b8;
-  --hub-surface: rgba(255, 255, 255, 0.88);
-  --hub-wash: rgba(32, 56, 92, 0.055);
-  --hub-hair: rgba(26, 48, 82, 0.08);
-  --hub-hair-strong: rgba(26, 48, 82, 0.14);
-  --hub-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(248, 251, 255, 0.96) 100%);
-  --hub-shadow:
-    0 32px 80px -16px rgba(15, 30, 56, 0.24),
-    0 12px 28px -8px rgba(15, 30, 56, 0.10),
-    0 0 0 1px rgba(20, 40, 72, 0.10),
-    inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  --hub-tile-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(244, 248, 254, 0.90) 100%);
-  --hub-tile-shadow:
-    0 1px 2px rgba(18, 36, 66, 0.05),
-    0 8px 20px -6px rgba(18, 36, 66, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 1);
-  --hub-tile-shadow-hover:
-    0 2px 6px rgba(18, 36, 66, 0.07),
-    0 18px 36px -10px rgba(18, 36, 66, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 1);
-  --hub-input-bg: rgba(236, 242, 250, 0.68);
+  --hub-ink: #131417;
+  --hub-ink-2: #3f434b;
+  --hub-muted: #656a74;
+  --hub-subtle: #8d929c;
+  --hub-surface: #ffffff;
+  --hub-wash: rgba(0, 0, 0, 0.04);
+  --hub-hair: rgba(0, 0, 0, 0.06);
+  --hub-hair-strong: rgba(0, 0, 0, 0.12);
+  --hub-bg: #ffffff;
+  --hub-shadow: 0 32px 80px -16px rgba(0, 0, 0, 0.24), 0 0 0 1px rgba(0, 0, 0, 0.06);
+  --hub-tile-bg: #f5f6f8;
+  --hub-tile-shadow: none;
+  --hub-tile-shadow-hover: 0 12px 28px -12px rgba(0, 0, 0, 0.18);
+  --hub-input-bg: #f2f3f5;
   --hub-input-focus-bg: #ffffff;
-  --hub-primary-bg: linear-gradient(180deg, #253347 0%, #162030 100%);
+  --hub-primary-bg: #131417;
   --hub-primary-fg: #ffffff;
-  --hub-primary-shadow: 0 8px 20px -6px rgba(18, 30, 48, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  --hub-brand: #4579ff;
+  --hub-primary-shadow: none;
+  --hub-brand: #3569e8;
   --hub-teal: #189284;
   --hub-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
@@ -49,46 +39,36 @@
 }
 
 .create-hub-dialog[data-dark="1"] {
-  --hub-ink: #edf3fc;
-  --hub-ink-2: #c2d0e4;
-  --hub-muted: #8495ad;
-  --hub-subtle: #586980;
-  --hub-surface: rgba(24, 34, 48, 0.88);
-  --hub-wash: rgba(200, 222, 255, 0.065);
-  --hub-hair: rgba(200, 222, 255, 0.085);
-  --hub-hair-strong: rgba(200, 222, 255, 0.15);
-  --hub-bg: linear-gradient(180deg, rgba(28, 38, 54, 0.94) 0%, rgba(19, 27, 39, 0.97) 100%);
-  --hub-shadow:
-    0 36px 90px -12px rgba(0, 0, 0, 0.72),
-    0 12px 30px -8px rgba(0, 0, 0, 0.45),
-    0 0 0 1px rgba(210, 230, 255, 0.11),
-    inset 0 1px 0 rgba(255, 255, 255, 0.11);
-  --hub-tile-bg: linear-gradient(180deg, rgba(38, 51, 71, 0.78) 0%, rgba(27, 37, 52, 0.82) 100%);
-  --hub-tile-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.3),
-    0 10px 24px -8px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --hub-tile-shadow-hover:
-    0 2px 8px rgba(0, 0, 0, 0.4),
-    0 20px 40px -10px rgba(0, 0, 0, 0.6),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --hub-input-bg: rgba(13, 19, 29, 0.62);
-  --hub-input-focus-bg: rgba(16, 23, 35, 0.95);
-  --hub-primary-bg: linear-gradient(180deg, #f4f8ff 0%, #dce7f7 100%);
-  --hub-primary-fg: #101825;
-  --hub-primary-shadow: 0 8px 22px -6px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --hub-brand: #5ca2ff;
+  --hub-ink: #ededf0;
+  --hub-ink-2: #c6c7cd;
+  --hub-muted: #9a9ca4;
+  --hub-subtle: #74767e;
+  --hub-surface: #212124;
+  --hub-wash: rgba(255, 255, 255, 0.05);
+  --hub-hair: rgba(255, 255, 255, 0.06);
+  --hub-hair-strong: rgba(255, 255, 255, 0.12);
+  --hub-bg: #1c1c1f;
+  --hub-shadow: 0 36px 90px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --hub-tile-bg: #252529;
+  --hub-tile-shadow: none;
+  --hub-tile-shadow-hover: 0 16px 32px -12px rgba(0, 0, 0, 0.6);
+  --hub-input-bg: #161618;
+  --hub-input-focus-bg: #161618;
+  --hub-primary-bg: #ededf0;
+  --hub-primary-fg: #131417;
+  --hub-primary-shadow: none;
+  --hub-brand: #6f9bff;
   --hub-teal: #3cd0be;
 }
 
 .create-hub-dialog::backdrop {
-  background: rgba(14, 22, 36, 0.28);
+  background: rgba(0, 0, 0, 0.28);
   -webkit-backdrop-filter: blur(12px) saturate(1.2);
   backdrop-filter: blur(12px) saturate(1.2);
 }
 
 .create-hub-dialog[data-dark="1"]::backdrop {
-  background: rgba(3, 6, 12, 0.66);
+  background: rgba(0, 0, 0, 0.6);
 }
 
 .create-hub-vessel {
@@ -123,7 +103,7 @@
   height: 210px;
   pointer-events: none;
   background:
-    radial-gradient(64% 76% at 50% 0%, var(--hub-aura-1, rgba(69, 121, 255, 0.18)), transparent 76%),
+    radial-gradient(64% 76% at 50% 0%, var(--hub-aura-1, transparent), transparent 76%),
     radial-gradient(45% 55% at 82% 10%, var(--hub-aura-2, transparent), transparent 72%);
   transition: background 320ms ease;
   z-index: 0;

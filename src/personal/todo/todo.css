@@ -2961,8 +2961,7 @@
   margin-top: 6px;
   padding: 36px 24px;
   border-radius: 18px;
-  background: var(--card);
-  border: 1px dashed var(--border-strong);
+  background: transparent;
   gap: 10px;
 }
 .todo-empty h3 {
@@ -2996,6 +2995,7 @@
 .unscheduled-tray > div {
   margin-top: 10px;
 }
+.unscheduled-tray .todo-inbox-empty { margin: 0; padding: 12px 14px; }
 
 /* Week board & Month calendar polish */
 .week-day {

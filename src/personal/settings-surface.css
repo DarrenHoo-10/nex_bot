@@ -42,7 +42,7 @@
 /* Usage statistics */
 .preferences-page .na-stats.is-embedded {
   --na-paper: var(--settings-surface);
-  --na-inset: light-dark(#ebe7de, #363634);
+  --na-inset: light-dark(#e6e8ed, #36363b);
   --na-card-shadow: none;
 }
 .preferences-page .na-stats.is-embedded :is(.na-stats-head, .na-stats-tabbar) { border: 0; }

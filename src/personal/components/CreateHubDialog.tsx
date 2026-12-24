@@ -188,8 +188,8 @@ export function CreateHubDialog({
   const auraStyle: CSSProperties =
     mode === "menu"
       ? ({
-          "--hub-aura-1": "rgba(69, 121, 255, 0.18)",
-          "--hub-aura-2": "rgba(35, 197, 144, 0.15)",
+          "--hub-aura-1": "transparent",
+          "--hub-aura-2": "transparent",
         } as CSSProperties)
       : mode === "bot"
         ? ({

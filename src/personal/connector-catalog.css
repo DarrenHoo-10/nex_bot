@@ -512,3 +512,18 @@
     padding: 0 14px 12px 65px;
   }
 }
+
+/* The phone title bar already names this page. */
+@media (max-width: 720px) {
+  .rk-workspace .connector-catalog-heading h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .rk-workspace .connector-catalog-heading .connector-add-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}

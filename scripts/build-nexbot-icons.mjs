@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, realpathSync } from "node:fs";
 const require = createRequire(realpathSync("node_modules/pdfjs-dist/package.json"));
 const { createCanvas, loadImage } = require("@napi-rs/canvas");
 const ios = "apps/apple/NexBotiOS/AppIcon.xcassets/AppIcon.appiconset";
-const marks = "apps/apple/Shared/Assets.xcassets/NexBotMark.imageset";
+const marks = "apps/apple/Shared/Assets.xcassets";
 
 // iOS applies its own mask. Keep the approved 24-bit RGB PNGs byte-for-byte.
 function artwork(name) {
@@ -70,11 +70,24 @@ const night = await loadImage(dark);
 const desktop = tile(day);
 const desktopDark = tile(night);
 writeFileSync("public/brand/apple-touch-icon.png", pngAt(day, 180));
-for (const [name, image, rounded, suffix] of [["light", day, desktop, ""], ["dark", night, desktopDark, "-dark"]]) {
-  writeFileSync(`public/brand/nexbot-icon-${name}.webp`, resize(image, 256).toBuffer("image/webp", 92));
+for (const [rounded, suffix] of [[desktop, ""], [desktopDark, "-dark"]]) {
   writeFileSync(`public/brand/favicon${suffix}.png`, pngAt(rounded, 64));
   writeFileSync(`electron/client/nexbot-icon${suffix}.png`, pngAt(rounded, 512));
-  writeFileSync(`${marks}/NexBotMark${suffix}.png`, pngAt(rounded, 256));
+}
+
+// In-app marks are the plush alone, so NexBot and NexAgent look the same on every surface and theme.
+// Eye placement is `plushArt` in shared/plush-art.ts, enlarged as it is for every small avatar.
+for (const [name, id, x, y, width, tilt] of [["NexBotMark", "blue", 41.4, 54.2, 42, -9.4], ["NexAgentMark", "green", 45.53, 50.27, 42.1, 8.6]]) {
+  const [body, eyes] = await Promise.all([id, `${id}-eyes`].map(file => loadImage(`public/companions/plush/${file}.webp`)));
+  const mark = createCanvas(512, 512), ctx = mark.getContext("2d");
+  const fit = 512 / Math.max(body.width, body.height), w = 5.12 * width * 1.11, h = w * eyes.height / eyes.width;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(body, (512 - body.width * fit) / 2, (512 - body.height * fit) / 2, body.width * fit, body.height * fit);
+  ctx.translate(5.12 * x, 5.12 * y);
+  ctx.rotate(tilt * Math.PI / 180);
+  ctx.drawImage(eyes, -w / 2, -h / 2, w, h);
+  writeFileSync(`public/brand/${name === "NexBotMark" ? "nexbot" : "nexagent"}-mark.webp`, resize(mark, 256).toBuffer("image/webp", 92));
+  writeFileSync(`${marks}/${name}.imageset/${name}.png`, pngAt(mark, 256));
 }
 
 const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];

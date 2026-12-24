@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import { SidebarToggleIcon } from "../components/SidebarToggleIcon";
 import { AgentAvatar } from "../components/AgentAvatar";
+import { FeltTaskMark } from "../components/FeltTaskMark";
 import { UserAvatar } from "../components/UserAvatar";
 import { desktop, statuses, type State } from "../api";
 import type {
@@ -783,7 +784,7 @@ function TodoCalendar({
               </label>
             </div>
             <div className="contact-heading who glass">
-              <ListTodo size={16} />
+              <FeltTaskMark tone="blue" size={22} />
               <strong>统一待办</strong>
             </div>
             <div className="header-actions">
@@ -948,7 +949,7 @@ function TodoCalendar({
                 <div className="day-agenda">
                   {filtered.length === 0 ? (
                     <div className="todo-empty">
-                      <CalendarDays size={30} />
+                      <FeltTaskMark tone="blue" size={64} />
                       <h3>
                         {search
                           ? "没有找到相关待办"
