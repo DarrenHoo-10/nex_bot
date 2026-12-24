@@ -1031,6 +1031,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   let deviceArg: string | undefined;
   let accountArg: string | undefined;
   let inArg: string | undefined;
+  let sendMode: "steer" | "queue" | undefined;
   const reviewFlags = new Set<string>();
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
@@ -1040,6 +1041,11 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       const name = eq > 2 ? tok.slice(2, eq) : tok.slice(2);
       if (!name) return null;
       if (eq < 0 && TEAM_PURE_BOOL_FLAGS.has(name)) continue;
+      if (name === "steer" || name === "queue") {
+        if (sub !== "send" || eq >= 0 || sendMode !== undefined) return null;
+        sendMode = name;
+        continue;
+      }
       if (name === "file") {
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || (eq < 0 && value.startsWith("--"))) return null;
