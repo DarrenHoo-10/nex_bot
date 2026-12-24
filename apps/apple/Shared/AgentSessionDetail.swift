@@ -2868,7 +2868,8 @@ struct AgentSessionDetail: View {
         #endif
 
         #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .phone, !modalMinimized {
+        if UIDevice.current.userInterfaceIdiom == .phone,
+           !modalMinimized || phoneNavigation?.inbox.opening?.request?.key == key {
             ConversationWaitingOverlay(
                 agents: model, workspace: workspace,
                 candidates: pendingCards.map { WaitingItem($0.view) }.filter { !$0.board.isSecretRequest }
@@ -2876,6 +2877,7 @@ struct AgentSessionDetail: View {
                 minimizedRequestID = pendingCards.first?.id
                 if discuss { discussionFocusRequest += 1 }
             }
+            .onAppear { minimizedRequestID = nil }
             .id(requestKey)
         }
         #endif

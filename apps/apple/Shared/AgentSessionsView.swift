@@ -1159,12 +1159,13 @@ struct AgentSessionList: View {
         let waiting = model.attentionNeedsYou ?? model.publishedWaitingCount
         let open = waiting == 0 ? model.publishedOpenTaskCount : 0
         let count = waiting > 0 ? waiting : open
-        let detail = waiting > 0 ? "\(waiting) 待处理" : "\(open) 进行中"
+        let progress = AgentSessionLayout.isPhone ? "\(open) 项进行中" : "\(open) 进行中"
+        let detail = waiting > 0 ? "\(waiting) 待处理" : progress
         return Button(action: action) {
             HStack(spacing: 6) {
                 FeltTaskMark(size: 21)
                 Text("任务").lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                if count > 0 && !AgentSessionLayout.isPhone {
+                if count > 0 {
                     ViewThatFits(in: .horizontal) {
                         Text(detail).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         Text(String(count)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
@@ -1172,10 +1173,8 @@ struct AgentSessionList: View {
                     .font(.footnote.weight(.medium)).monospacedDigit()
                     .foregroundStyle(waiting > 0 ? Theme.nexAgentWarn : Theme.muted)
                 }
-                if !AgentSessionLayout.isPhone {
-                    Image(systemName: "chevron.right").font(.caption2.bold())
-                        .foregroundStyle(Theme.muted).accessibilityHidden(true)
-                }
+                Image(systemName: "chevron.right").font(.caption2.bold())
+                    .foregroundStyle(Theme.muted).accessibilityHidden(true)
             }
             .lineLimit(1)
             .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.ink)

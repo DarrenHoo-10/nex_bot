@@ -941,7 +941,8 @@ struct AgentRequestCard: View {
         if let phone {
             guard model.requests.pending(request.key, now: PhoneWaitingInbox.now).contains(where: { $0.view == request }),
                   request.expiresAt > PhoneWaitingInbox.now,
-                  request.kind != .permission || request.fullPermissionDetail != nil else { return }
+                  request.kind != .permission || decision != .allow ||
+                    request.permissionContent.canAllow(inConversation: phone.inConversation, always: always) else { return }
             phone.busy(true)
         }
         #endif
@@ -985,24 +986,20 @@ private extension AgentRequestCard {
                         try? await Task.sleep(for: .milliseconds(500))
                         if !Task.isCancelled { armedStep = step }
                     }
-            } else if let detail = request.fullPermissionDetail {
+            } else if request.kind == .permission {
+                let content = request.permissionContent
                 WaitingHeading(title: request.permissionHeading)
-                if let reason = request.reviewReason {
-                    Text(reason).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.bottom, 8)
-                }
-                if let diffs = CliToolEdits.permissionDiffs(tool: request.tool, detail: detail) {
-                    ForEach(Array(diffs.enumerated()), id: \.offset) { _, file in
-                        DiffBlockView(file: file).padding(.bottom, 8)
-                    }
-                }
-                WaitingDetail(text: detail, limit: actions.limit)
-                WaitingDecisionButtons(deny: { submit(.deny) }, allow: { submit(.allow) })
-                WaitingLinks {
-                    Button("稍后", action: actions.later)
-                    Button("打开会话", action: actions.open)
-                    Button("先聊两句") { submit(.discuss) }
-                    if request.offersAlways {
-                        Button("本会话都允许") { submit(.allow, always: true) }
+                PhonePermissionView(content: content, reason: request.reviewReason, limit: actions.limit,
+                                    inConversation: actions.inConversation, deny: { submit(.deny) },
+                                    allow: { submit(.allow) }, open: actions.open)
+                if !content.incomplete {
+                    WaitingLinks {
+                        Button("稍后", action: actions.later)
+                        Button("打开会话", action: actions.open)
+                        Button("先聊两句") { submit(.discuss) }
+                        if request.offersAlways {
+                            Button("本会话都允许") { submit(.allow, always: true) }
+                        }
                     }
                 }
             } else {

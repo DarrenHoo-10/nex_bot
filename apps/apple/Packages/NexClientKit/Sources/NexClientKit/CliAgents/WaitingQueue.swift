@@ -59,8 +59,22 @@ public struct WaitingItem: Identifiable, Hashable, Sendable {
         line = Self.singleLine(preview)
     }
 
+    public var canHandleInline: Bool {
+        approval != nil || request?.kind == .permission || request?.kind == .question
+    }
+
     public init?(_ view: CliAttentionView) {
+        self.init(view, waitingSession: nil)
+    }
+
+    public init?(_ view: CliAttentionView, waitingSession: CliSession?) {
         switch view.phase {
+        case .needsYou:
+            guard let session = waitingSession, session.key == view.key, session.state == .waiting else { return nil }
+            let reason = Self.clip(Self.clean(session.waitingFor) ?? "等待你的回复")
+            board = .init(id: "waiting:" + view.key, sessionKey: view.key, kind: .request,
+                          text: reason, since: view.since)
+            line = Self.singleLine(reason)
         case .error:
             let reason = Self.clean(view.error) ?? "上一轮执行出错"
             board = .init(id: "error:" + view.key, sessionKey: view.key, kind: .error,
@@ -96,10 +110,35 @@ public struct WaitingQueue: Equatable, Sendable {
     public let items: [WaitingItem]
     public let later: [WaitingItem]
 
-    public init(requests: CliRequestStore, attention: CliAttentionSnapshot?, approvals: [Approval],
+    public static func next(after item: WaitingItem, in items: [WaitingItem]) -> WaitingItem? {
+        items.first { $0.id != item.id && $0.canHandleInline }
+    }
+
+    public static func agentItems(sessions: [CliSession], workbench: [CliSessionKey: CliWorkbenchMeta] = [:],
+                                  deleted: Set<CliSessionKey> = [], requests: CliRequestStore,
+                                  attention: CliAttentionSnapshot?, now: Int) -> [WaitingItem] {
+        var eligible: [CliSessionKey: CliSession] = [:]
+        for session in sessions where session.online && !session.hidden && !session.archived {
+            let meta = workbench[session.key]
+            guard meta?.archived != true, meta?.deleted != true, !deleted.contains(session.key) else { continue }
+            eligible[session.key] = session
+        }
+        let pending = requests.pendingViews(now: now).filter { eligible[$0.key] != nil && $0.expiresAt > now }
+        var items = pending.map(WaitingItem.init)
+        let withCard = Set(pending.map(\.key))
+        if let attention {
+            for view in attention.byKey.values {
+                guard let session = eligible[view.key], view.phase != .needsYou || !withCard.contains(view.key),
+                      let item = WaitingItem(view, waitingSession: session) else { continue }
+                items.append(item)
+            }
+        }
+        return items
+    }
+
+    public init(agents: [WaitingItem], approvals: [Approval],
                 snoozed: [String: CliBoardWaitingSnooze.Entry], now: Int) {
-        var all = requests.pendingViews(now: now).filter { $0.expiresAt > now }.map(WaitingItem.init)
-        if let attention { all += attention.byKey.values.compactMap(WaitingItem.init) }
+        var all = agents.filter { ($0.request?.expiresAt ?? Int.max) > now }
         all += approvals.filter { ($0.row.int("expires_at") ?? Int.max) > now }.map(WaitingItem.init)
         var seen = Set<String>()
         var visible: [WaitingItem] = []
@@ -148,7 +187,8 @@ public extension CliRequest {
             let args = arguments
             let changed = (args?["changes"] as? [String: Any])?.keys.sorted().first
             let target = (args?["file_path"] ?? args?["path"] ?? args?["filePath"]) as? String
-            let path = target ?? changed ?? CliToolEdits.permissionDiffs(tool: tool, detail: detail)?.first?.path ?? summary
+            let prefix = args == nil && toolKey == "write" ? detail.flatMap { PermissionContent.writePrefix($0)?.path } : nil
+            let path = target ?? changed ?? prefix ?? CliToolEdits.permissionDiffs(tool: tool, detail: detail)?.first?.path ?? summary
             return "要修改 " + (path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "文件")
         }
         return "要使用 " + (tool.isEmpty ? summary : tool)
@@ -156,33 +196,10 @@ public extension CliRequest {
 
     var permissionHeading: String { shell ? "要运行这条命令" : permissionPreview }
 
-    /// Never approve a preview, truncated payload or incomplete JSON. Keep cwd, reason
-    /// and all other arguments visible when the command isn't the sole field.
-    var fullPermissionDetail: String? {
-        guard kind == .permission, let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              detail.utf16.count < 4000, !detail.hasSuffix("…") else { return nil }
-        if detail.drop(while: \.isWhitespace).first == "{" {
-            guard let args = arguments, !args.isEmpty else { return nil }
-            if shell {
-                let raw = args["command"] ?? args["cmd"]
-                if let command = raw as? String {
-                    guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                    if args.count == 1 { return command }
-                } else if (raw as? [String])?.isEmpty != false { return nil }
-            }
-            if editsFiles, CliToolEdits.toolEdits(name: tool, input: detail) == nil,
-               (args["changes"] as? [String: Any])?.isEmpty != false { return nil }
-        } else if shell {
-            // A screen prompt can contain just a reason in detail. It isn't a command.
-            let preview = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !preview.isEmpty && !detail.contains(preview) { return nil }
-        } else if editsFiles && CliToolEdits.toolEdits(name: tool, input: detail) == nil {
-            return nil
-        }
-        return detail
+    var permissionContent: PermissionContent {
+        PermissionContent(detail: detail, summary: summary, shell: shell, editsFiles: editsFiles, tool: tool)
     }
 }
-
 
 /// Remote pushes can predate request IDs. Match the existing sanitized preview
 /// only within the addressed session. An unrelated reply must open the session.

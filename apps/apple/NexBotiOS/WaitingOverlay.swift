@@ -3,6 +3,7 @@ import NexClientKit
 
 struct WaitingActions {
     let limit: CGFloat
+    let inConversation: Bool
     let later: () -> Void
     let open: () -> Void
     let busy: (Bool) -> Void
@@ -16,6 +17,7 @@ struct WaitingOverlay: View {
     let workspace: WorkspaceStore
     let item: WaitingItem
     let items: [WaitingItem]
+    var inConversation = false
     let close: () -> Void
     let next: (WaitingItem) -> Void
     let open: (Bool) -> Void
@@ -25,6 +27,7 @@ struct WaitingOverlay: View {
     @State private var armed: WaitingItem?
     @State private var submitting: WaitingItem?
     @State private var completed: WaitingItem?
+    @State private var remote: WaitingItem?
     @State private var discussed: WaitingItem?
 
     private var live: Bool { items.contains(item) }
@@ -71,6 +74,12 @@ struct WaitingOverlay: View {
         .onChange(of: completed) { _, finished in
             guard finished == item else { return }
             completed = nil
+            nav.inbox.didAnswer(item)
+            advance()
+        }
+        .onChange(of: remote) { _, finished in
+            guard finished == item else { return }
+            remote = nil
             advance()
         }
         .onChange(of: discussed) { _, finished in
@@ -81,7 +90,7 @@ struct WaitingOverlay: View {
         .task(id: !live && !busy ? item : nil) {
             guard !live && !busy else { return }
             try? await Task.sleep(for: .seconds(1))
-            if !Task.isCancelled { completed = item }
+            if !Task.isCancelled { remote = item }
         }
     }
 
@@ -95,12 +104,12 @@ struct WaitingOverlay: View {
     }
 
     private func advance() {
-        if let following = items.first(where: { $0.id != item.id }) { next(following) }
+        if let following = WaitingQueue.next(after: item, in: items) { next(following) }
         else { close() }
     }
 
     @ViewBuilder private func card(limit: CGFloat) -> some View {
-        let actions = WaitingActions(limit: limit, later: {
+        let actions = WaitingActions(limit: limit, inConversation: inConversation, later: {
             nav.inbox.deferItem(item)
             advance()
         }, open: { open(false) }, busy: { active in
@@ -129,6 +138,10 @@ struct ConversationWaitingOverlay: View {
     let candidates: [WaitingItem]
     let minimize: (Bool) -> Void
     @State private var selected: WaitingItem?
+    private struct Selection: Equatable {
+        let items: [WaitingItem]
+        let opening: WaitingItem?
+    }
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -136,7 +149,7 @@ struct ConversationWaitingOverlay: View {
         let items = candidates.filter { !nav.inbox.isDeferred($0) }
         ZStack {
             if let current = selected, nav.inbox.current == nil {
-                WaitingOverlay(agents: agents, workspace: workspace, item: current, items: items, close: {
+                WaitingOverlay(agents: agents, workspace: workspace, item: current, items: items, inConversation: true, close: {
                     selected = nil
                     minimize(false)
                 }, next: { selected = $0 }, open: { discuss in
@@ -146,11 +159,16 @@ struct ConversationWaitingOverlay: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: selected != nil)
-        .onChange(of: items, initial: true) { _, values in
-            if let target = nav.inbox.opening, values.contains(target) {
+        .onChange(of: Selection(items: items, opening: nav.inbox.opening), initial: true) { _, change in
+            let values = change.items
+            if let target = change.opening, values.contains(target) {
                 nav.inbox.opening = nil
-                selected = nil
-                minimize(false)
+                if target.request?.kind == .permission, target.request?.permissionContent.incomplete == true {
+                    selected = target
+                } else {
+                    selected = nil
+                    minimize(false)
+                }
             } else if let selected {
                 if let updated = values.first(where: { $0.id == selected.id }) { self.selected = updated }
             } else {

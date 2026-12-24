@@ -38,6 +38,13 @@ struct PhoneTaskList: View {
         // without authorizing a board summary or reviving a known closed request.
         let unmatched = board.waiting.filter { row in
             guard !ids.contains(row.id) else { return false }
+            if model.connected && model.loaded {
+                guard let session = model.session(for: row.sessionKey), session.online, !model.isArchived(session),
+                      model.workbenchMeta(for: row.sessionKey)?.archived != true, !model.isDeleted(session) else { return false }
+                if row.id == "waiting:" + row.sessionKey {
+                    guard session.state == .waiting, model.requests.pending(row.sessionKey, now: model.now).isEmpty else { return false }
+                }
+            }
             guard let requestID = row.requestId else { return true }
             return !model.cards(row.sessionKey).contains { $0.id == requestID }
         }

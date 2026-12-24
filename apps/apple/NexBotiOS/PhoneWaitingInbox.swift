@@ -14,14 +14,24 @@ final class PhoneWaitingInbox {
     var keyboard = false
     var agentCovered = false
     var notification: WaitingNotification?
-    var waitForSnapshot = false
+    enum Feedback { case deferred, done }
+    var feedback: Feedback?
+    var workspaceScope: String?
     var focus: String?
     @ObservationIgnored var boardOpen: ((CliSessionKey) -> Void)?
 
     static var now: Int { Int(Date().timeIntervalSince1970 * 1000) }
 
-    func reload(_ nextScope: String?) {
-        if scope != nextScope {
+    func reload(_ nextScope: String?, workspace nextWorkspace: String?) {
+        if workspaceScope != nextWorkspace || (nextScope != nil && scope != nextScope) {
+            if workspaceScope != nil && (workspaceScope != nextWorkspace || scope != nil) {
+                notification = nil
+            }
+            workspaceScope = nextWorkspace
+            items = []
+            later = []
+            feedback = nil
+            focus = nil
             current = nil
             first = nil
             opening = nil
@@ -36,7 +46,18 @@ final class PhoneWaitingInbox {
     }
 
     func deferItem(_ item: WaitingItem) {
+        if items.allSatisfy({ $0.id == item.id }) { feedback = .deferred }
         snoozed = CliBoardWaitingSnooze.snooze(item.board, in: snoozed, now: Self.now)
+        CliBoardWaitingSnooze.save(snoozed, scope: scope, now: Self.now)
+    }
+
+    func didAnswer(_ item: WaitingItem) {
+        if items.allSatisfy({ $0.id == item.id }) && later.isEmpty { feedback = .done }
+    }
+
+    func restoreAll() {
+        feedback = nil
+        for item in later { snoozed.removeValue(forKey: item.id) }
         CliBoardWaitingSnooze.save(snoozed, scope: scope, now: Self.now)
     }
 
@@ -49,7 +70,7 @@ final class PhoneWaitingInbox {
         guard items.contains(item) else { return }
         boardOpen = fromBoard
         focus = fromBoard == nil ? "bar" : item.id
-        if item.approval != nil || (item.request != nil && !item.board.isSecretRequest) {
+        if item.canHandleInline {
             current = item
         } else {
             open(item, nav: nav)
@@ -104,13 +125,15 @@ struct WaitingBarHost: View {
     let workspace: WorkspaceStore
     let nav: Navigation
     let tab: Navigation.RootTab
+    let unread: Int
+    let covered: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var focused: Bool
     @FocusState private var keyboardFocus: Bool
 
     var body: some View {
         let inbox = nav.inbox
-        let visible = nav.rootTab == tab && nav.path.isEmpty && nav.groupTarget == nil
+        let visible = !covered && nav.rootTab == tab && nav.path.isEmpty && nav.groupTarget == nil
             && inbox.current == nil && !inbox.keyboard && (tab != .agent || !inbox.agentCovered)
         let item = visible ? inbox.first : nil
         VStack(spacing: 0) {
@@ -124,8 +147,18 @@ struct WaitingBarHost: View {
                 .accessibilityFocused($focused)
                 .transition(.asymmetric(insertion: reduceMotion ? .opacity : .offset(y: 24).combined(with: .opacity),
                                          removal: .opacity))
+            } else if visible, let feedback = inbox.feedback {
+                WaitingFeedback(done: feedback == .done, count: inbox.later.count, restore: inbox.restoreAll)
+                    .transition(.opacity)
             }
+            PhoneListSwitch(agent: tab == .agent, unread: unread,
+                            waiting: item == nil ? inbox.items.count + inbox.later.count : 0) { agent in
+                if agent != (tab == .agent) { nav.selectTab(agent ? .agent : .bot) }
+            }
+            .chatFeedback(.selection, trigger: tab)
+            .padding(.horizontal, 16).padding(.top, 10)
         }
+        .animation(.easeOut(duration: 0.2), value: inbox.feedback)
         .animation(.easeOut(duration: item == nil ? 0.20 : 0.28), value: item != nil)
         .onChange(of: inbox.current == nil) { _, closed in
             if closed && inbox.focus == "bar" && item != nil {
@@ -143,14 +176,45 @@ struct PhoneWaitingHost: View {
     let workspace: WorkspaceStore
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var wake = 0
+
+    private struct Snapshot: Equatable {
+        let workspace: String?
+        let core: String?
+        let scoped: Bool
+        let notification: WaitingNotification?
+        let agentsReady: Bool
+        let botsReady: Bool
+        let queue: WaitingQueue
+    }
+
+    // Use the last scoped items while the socket is down. In particular,
+    // CliAgentsModel clears attention as soon as the link stops being open.
+    private func snapshot(now: Int) -> Snapshot {
+        let scope = workspace.agentWorkspaceScope
+        let core = workspace.sync?.coreId ?? (scope == inbox.workspaceScope ? inbox.scope : nil)
+        let sameScope = scope == inbox.workspaceScope && core == inbox.scope
+        let previous = sameScope ? inbox.items + inbox.later : []
+        let agentsReady = agents.connected && agents.loaded
+        let botsReady = workspace.state != nil
+        let live = agentsReady && sameScope
+            ? WaitingQueue.agentItems(sessions: agents.sessions, workbench: agents.workbenchMeta,
+                                      deleted: agents.deletedKeys, requests: agents.requests,
+                                      attention: agents.attention, now: now)
+            : previous.filter { $0.approval == nil }
+        let approvals = botsReady && sameScope ? workspace.approvals : previous.compactMap(\.approval)
+        return Snapshot(workspace: scope, core: core, scoped: sameScope, notification: inbox.notification,
+                        agentsReady: agentsReady, botsReady: botsReady,
+                        queue: WaitingQueue(agents: live, approvals: approvals, snoozed: inbox.snoozed, now: now))
+    }
     private var inbox: PhoneWaitingInbox { nav.inbox }
 
     var body: some View {
         let now = max(wake, PhoneWaitingInbox.now)
-        let queue = WaitingQueue(requests: agents.requests, attention: agents.attention,
-                                 approvals: workspace.approvals, snoozed: inbox.snoozed, now: now)
-        let expiry = (queue.items.compactMap { $0.request?.expiresAt ?? $0.approval?.row.int("expires_at") }
+        let state = snapshot(now: now)
+        let queue = state.queue
+        let expiry = ((queue.items + queue.later).compactMap { $0.request?.expiresAt ?? $0.approval?.row.int("expires_at") }
                       + inbox.snoozed.values.map(\.until)).filter { $0 > now }.min()
         ZStack {
             if let current = inbox.current {
@@ -161,11 +225,22 @@ struct PhoneWaitingHost: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: inbox.current != nil)
-        .onChange(of: workspace.sync?.coreId, initial: true) { _, scope in inbox.reload(scope) }
         .onChange(of: phase) { _, value in
-            if value == .active { wake = PhoneWaitingInbox.now; inbox.reload(workspace.sync?.coreId) }
+            if value == .background { inbox.feedback = nil }
+            if value == .active {
+                wake = PhoneWaitingInbox.now
+                inbox.reload(state.core, workspace: state.workspace)
+            }
         }
-        .onChange(of: queue, initial: true) { _, next in
+        .onChange(of: state, initial: true) { _, value in
+            if !value.scoped {
+                inbox.reload(value.core, workspace: value.workspace)
+                return
+            }
+            let next = value.queue
+            if !next.items.isEmpty || (inbox.feedback == .deferred && next.later.isEmpty) {
+                inbox.feedback = nil
+            }
             if inbox.items != next.items { inbox.items = next.items }
             if inbox.later != next.later { inbox.later = next.later }
             if let opening = inbox.opening, !next.items.contains(opening) { inbox.opening = nil }
@@ -174,7 +249,12 @@ struct PhoneWaitingHost: View {
             if let current = inbox.current, let updated = next.items.first(where: { $0.id == current.id }), current != updated {
                 inbox.current = updated
             }
-            resolveNotification()
+            resolveNotification(value)
+        }
+        .task(id: inbox.feedback == .deferred && voiceOver ? nil : inbox.feedback) {
+            guard let feedback = inbox.feedback, feedback != .deferred || !voiceOver else { return }
+            try? await Task.sleep(for: .milliseconds(feedback == .done ? 1800 : 6000))
+            if !Task.isCancelled { inbox.feedback = nil }
         }
         .task(id: expiry) {
             guard let expiry else { return }
@@ -186,8 +266,6 @@ struct PhoneWaitingHost: View {
         }
         .task(id: inbox.notification) {
             guard let target = inbox.notification else { return }
-            resolveNotification()
-            guard inbox.notification == target else { return }
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled, inbox.notification == target else { return }
             inbox.notification = nil
@@ -198,14 +276,14 @@ struct PhoneWaitingHost: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in inbox.keyboard = false }
     }
 
-    private func resolveNotification() {
-        guard let target = inbox.notification else { return }
+    private func resolveNotification(_ state: Snapshot) {
+        guard let target = state.notification, target == inbox.notification,
+              target.key != nil ? state.agentsReady : state.botsReady else { return }
         guard let match = target.match(in: inbox.items) else {
-            guard !inbox.waitForSnapshot else { return }
-            if let key = target.key, agents.loaded && agents.connected {
+            if let key = target.key {
                 inbox.notification = nil
                 nav.selectTab(.agent, target: key)
-            } else if let id = target.botID, workspace.state != nil && workspace.connection == .connected {
+            } else if let id = target.botID {
                 inbox.notification = nil
                 nav.selectTab(.bot, target: id)
             }

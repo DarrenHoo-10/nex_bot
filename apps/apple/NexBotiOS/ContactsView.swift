@@ -333,23 +333,16 @@ struct ContactsView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if tab != .me && !nav.showMenu && !searchOpen {
                     VStack(spacing: 0) {
-                        if UIDevice.current.userInterfaceIdiom == .phone && !searching && !showCreate && !showCreateHub && errorText == nil {
-                            WaitingBarHost(agents: agents, workspace: workspace, nav: nav, tab: tab)
-                        }
-                        Group {
-                            if AgentSessionLayout.isPhone {
-                                PhoneListSwitch(agent: tab == .agent, unread: totalBotUnread) { agent in
-                                    if agent != (tab == .agent) { nav.selectTab(agent ? .agent : .bot) }
-                                }
-                                .chatFeedback(.selection, trigger: tab)
-                            } else {
-                                PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
-                                    if $0 != tab { nav.selectTab($0) }
-                                }
+                        if AgentSessionLayout.isPhone {
+                            WaitingBarHost(agents: agents, workspace: workspace, nav: nav, tab: tab,
+                                           unread: totalBotUnread, covered: searching || showCreate || showCreateHub || errorText != nil)
+                        } else {
+                            PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+                                if $0 != tab { nav.selectTab($0) }
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 10)
                     }
                     .padding(.bottom, 10)
                     .frame(maxWidth: .infinity)
@@ -739,10 +732,8 @@ struct ContactsView: View {
                             if let summary = workspace.state?.todoSummary, summary.total > 0 {
                                 TodoCountBadge(count: summary.total, attention: summary.attention)
                             }
-                            if !AgentSessionLayout.isPhone {
-                                Image(systemName: "chevron.right").font(.caption2.bold())
-                                    .foregroundStyle(Theme.muted).accessibilityHidden(true)
-                            }
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                                .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
                         .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 12).padding(.vertical, 7)
@@ -754,10 +745,8 @@ struct ContactsView: View {
                         HStack(spacing: 6) {
                             FeltLibraryMark(size: 23)
                             Text("知识库").fixedSize(horizontal: true, vertical: false)
-                            if !AgentSessionLayout.isPhone {
-                                Image(systemName: "chevron.right").font(.caption2.bold())
-                                    .foregroundStyle(Theme.muted).accessibilityHidden(true)
-                            }
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                                .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
                         .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 12).padding(.vertical, 7)

@@ -270,7 +270,6 @@ private struct ConnectedWorkspace: View {
             guard model.workspace === workspace, UIDevice.current.userInterfaceIdiom == .phone else { return false }
             nav.groupTarget = nil
             nav.showMenu = false
-            nav.inbox.waitForSnapshot = target.key != nil ? !agents.loaded || !agents.connected : workspace.state == nil
             nav.inbox.current = nil
             nav.inbox.boardOpen = nil
             agents.start()

@@ -25,7 +25,7 @@ struct PhoneWaitingBar<Avatar: View>: View {
                     Text("\(count) 件").font(Theme.font(13 * min(scale, 1.45), weight: .semibold))
                         .foregroundStyle(Theme.approval)
                         .padding(.horizontal, 8).frame(minHeight: 24)
-                        .background(Theme.approval.opacity(0.12), in: Capsule()).fixedSize()
+                        .background(Theme.memoryAmber, in: Capsule()).fixedSize()
                 }
             }
             .padding(.vertical, 10).padding(.leading, 12).padding(.trailing, 14)
@@ -38,5 +38,26 @@ struct PhoneWaitingBar<Avatar: View>: View {
         .accessibilityLabel("\(count) 件等你处理，\(name)，\(line)")
         .padding(.horizontal, 14)
         .privacySensitive()
+    }
+}
+
+struct WaitingFeedback: View {
+    let done: Bool
+    let count: Int
+    let restore: () -> Void
+
+    var body: some View {
+        Group {
+            if done {
+                Text("都处理完了")
+            } else if count > 0 {
+                Button(action: restore) {
+                    Text("放到稍后的 \(count) 件 · 放回")
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }
+        .font(Theme.font(13)).foregroundStyle(Theme.muted)
+        .frame(minHeight: 44)
     }
 }
