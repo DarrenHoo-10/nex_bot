@@ -66,3 +66,30 @@ it('protects steering, retrieved sources and the whole latest tool group even in
   expect(reduced.filter(m => m.role === 'toolResult').map(m => m.toolCallId)).toEqual(['old', 'read', 'latest-a', 'latest-b']);
   expect(JSON.stringify(manager.getEntries())).toBe(original);
 });
+
+it('also protects entry: originals retrieved via memory.source(ref)', () => {
+  const manager = SessionManager.inMemory('/context-relief-source');
+  const input = (id: string) => manager.appendCustomMessageEntry('nex.input', 'USER-' + id, false, { inputId: id });
+  const calls = (...ids: string[]) => {
+    manager.appendMessage({ role: 'assistant', stopReason: 'toolUse', timestamp: 1, content: ids.map(id => ({
+      type: 'toolCall', name: 'broker', id, arguments: id === 'read-source'
+        ? { action: 'memory.source', ref: 'entry:original' } : { action: 'device.info' },
+    })) } as never);
+    for (const id of ids) manager.appendMessage({
+      role: 'toolResult', toolCallId: id, toolName: 'broker', timestamp: 2, isError: false,
+      content: [{ type: 'text', text: 'BODY-' + id + '数据'.repeat(2000) }],
+    });
+  };
+  input('active');
+  calls('old', 'read-source');
+  input('steer');
+  calls('latest');
+  const items = manager.buildSessionProjection().entries;
+  const starts = items.map(item => item.sourceEntry);
+  const current = tailCut(starts, 0, undefined, new Set(['active', 'steer']));
+  const reduced = localContext(items, current, 100000);
+  const text = JSON.stringify(reduced);
+  expect(text).toContain('BODY-read-source');
+  expect(text).toContain('memory.source');
+  expect(text).not.toContain('BODY-old');
+});

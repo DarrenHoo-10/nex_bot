@@ -110,7 +110,7 @@ describe('documents opened to a group', () => {
     const group = { channel: 'feishu', appId: APP, chatId: GROUP };
     const cut = sharedPrompt(app.store, group, 1000);
     expect(cut.length).toBeLessThan(1200);
-    expect(cut).toContain('memory.read');
+    expect(cut).toContain('memory.open');
     app.runtime.memory.remove(documentId, 1);
     expect(app.store.get('SELECT 1 AS ok FROM memory_document_shares WHERE document_id=?', documentId)).toBeUndefined();
     expect(sharedPrompt(app.store, group)).toBe('');

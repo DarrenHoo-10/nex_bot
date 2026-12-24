@@ -7,6 +7,7 @@ import { createPersonalApp } from './index.ts';
 import { embedMatterPages, importMatters, Matters, relatedMatters } from './matters.ts';
 import {
   BOT_FIND_HINT,
+  EXTERNAL_FIND_HINT,
   FIND_HINT,
   REFERENCE,
   findMemories,
@@ -16,6 +17,8 @@ import {
   openMessageForAgent,
   openNoteForBotSearch,
 } from './memory-find.ts';
+import { evaluateTool, normalizeMemoryAction } from './policy.ts';
+import { taskReferences } from './task-references.ts';
 import { embeddingHash, packVector, storeVector } from './retrieval-index.ts';
 import { hash, id, now } from './store.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
@@ -977,4 +980,383 @@ describe('unified memory find — ranking parity, cache invalidation, optional r
     expect(firstSentenceConclusion('# 标题\n\n- **重点**：保留 `sqlite` 副本。第二句不要。', '标题')).toBe('重点：保留 sqlite 副本。');
     expect(firstSentenceConclusion('字'.repeat(200))).toHaveLength(120);
   });
+});
+
+describe('unified memory commands — Bot forwarding, note mutations, and wrong-ref checks', () => {
+  it('forwards memory.find/open/source/save/delete to legacy actions in tool_calls and rejects mismatched ref types', async () => {
+    const { app, chat, botA } = await fixture();
+    const { store, memory, episodes } = app.runtime;
+    const msg = publishMsg(app, botA, '统一命令原话内容');
+    const memId = putMemory(app, botA, '统一命令自动记忆', '自动记忆首句结论。详细说明。', [msg.messageId], 'fact');
+    const epId = episodes.save({
+      botId: botA,
+      conversationId: msg.conversationId,
+      firstEntry: 'e1',
+      lastEntry: 'e2',
+      startedAt: now() - 1000,
+      endedAt: now(),
+      archive: { title: '统一命令档案', brief: '档案要点。', topics: [], decisions: [], operations: [], openItems: [], refs: [] },
+    });
+    const imported = importMatters(store, {
+      projectKey: 'nex_bot',
+      coveredUntil: 0,
+      pages: [{
+        slug: 'cmd-matter', title: '统一命令项目事项', aliases: ['统一命令'], conclusion: '项目事项结论', body: '事项正文细节',
+        ongoing: false, open: '', turns: [], absorbed: [], concludedAt: now(),
+      }],
+    });
+    const matterId = imported.documents[0]!;
+    const doc = memory.write(botA, { scope: 'bot', title: '统一命令文档', content: '旧文档正文' });
+    const docId = String(doc.documentId);
+    const origHistory = app.runtime.historySearch;
+    app.runtime.historySearch = (botId, query, page, audience) => {
+      if (query === 'entry:ent-cmd') {
+        const offset = page?.offset ?? 0, limit = page?.limit ?? 40;
+        return [{ id: 'ent-cmd', content: '运行原文内容'.slice(offset, offset + limit), offset, nextOffset: null }];
+      }
+      return origHistory ? origHistory(botId, query, page, audience) : [];
+    };
+
+    // Wrong-type ref hints
+    expect(() => normalizeMemoryAction({ action: 'memory.find', query: `memory:${docId}` })).toThrow('memory.open');
+    expect(() => normalizeMemoryAction({ action: 'memory.find', query: `episode:${epId}` })).toThrow('memory.open');
+    expect(() => normalizeMemoryAction({ action: 'memory.find', query: `message:${msg.messageId}` })).toThrow('memory.source');
+    expect(() => normalizeMemoryAction({ action: 'memory.find', query: 'entry:ent-cmd' })).toThrow('memory.source');
+    expect(() => normalizeMemoryAction({ action: 'memory.open', ref: `message:${msg.messageId}` })).toThrow('memory.source');
+    expect(() => normalizeMemoryAction({ action: 'memory.open', ref: 'entry:ent-cmd' })).toThrow('memory.source');
+    expect(() => normalizeMemoryAction({ action: 'memory.open', ref: 'project:nex_bot 统一命令' })).toThrow('memory.find');
+    expect(() => normalizeMemoryAction({ action: 'memory.source', ref: `memory:${docId}` })).toThrow('memory.open');
+    expect(() => normalizeMemoryAction({ action: 'memory.source', ref: `episode:${epId}` })).toThrow('memory.open');
+    expect(() => normalizeMemoryAction({ action: 'memory.source', ref: '普通问题' })).toThrow('message:<id> 或 entry:<id>');
+    expect(() => normalizeMemoryAction({ action: 'memory.save', title: '改档案', content: 'x', ref: `episode:${epId}` })).toThrow('对话档案不支持修改');
+    expect(() => normalizeMemoryAction({ action: 'memory.delete', ref: `episode:${epId}` })).toThrow('对话档案不支持删除');
+    expect(() => evaluateTool(store, botA, { action: 'memory.save', title: '改自动记忆', content: '新内容', ref: `memory:${memId}` })).toThrow('memory.delete');
+
+    // Review fixes: memory.find and memory.open silently ignore offset/limit, memory.source still blocks message: pagination,
+    // and working notes (scope='context') are unaffected by documentId target validation.
+    expect(normalizeMemoryAction({ action: 'memory.find', query: '统一命令', limit: 10, offset: 0 })).toEqual({ action: 'memory.search', query: '统一命令' });
+    expect(normalizeMemoryAction({ action: 'memory.open', ref: `memory:${docId}`, limit: 50, offset: 0 })).toEqual({ action: 'memory.read', documentId: `memory:${docId}` });
+    expect(() => normalizeMemoryAction({ action: 'memory.source', ref: `message:${msg.messageId}`, limit: 10 })).toThrow('分页仅支持 entry:<id> 原文查询');
+    expect(() => evaluateTool(store, botA, { action: 'memory.write', scope: 'context', title: '工作笔记', content: '当前进展', documentId: 'nonexistent-doc', expectedVersion: 0 })).not.toThrow();
+
+    // Real turn exercising all 5 unified actions (including limit/offset passed to find/open)
+    chat.scripts.push(
+      { action: 'memory.find', args: { query: '统一命令', limit: 10, offset: 0 } },
+      { action: 'memory.find', args: { query: '统一命令', project: 'nex_bot' } },
+      { action: 'memory.open', args: { ref: `memory:${memId}`, limit: 100 } },
+      { action: 'memory.open', args: { ref: docId } },
+      { action: 'memory.open', args: { ref: `episode:${epId}` } },
+      { action: 'memory.source', args: { ref: `message:${msg.messageId}` } },
+      { action: 'memory.source', args: { ref: 'entry:ent-cmd', offset: 0, limit: 20 } },
+      { action: 'memory.save', args: { title: '新建统一记忆', content: '通过 memory.save 写入', scope: 'bot' } },
+      { action: 'memory.save', args: { title: '统一命令文档', content: '更新后的文档正文', ref: `memory:${docId}`, expectedVersion: 1 } },
+      '全部完成',
+    );
+    const taskId = await runTurn(app, botA, '测试统一记忆动作');
+    const calls = store.all("SELECT tool_name, arguments_json, result_json, status FROM tool_calls WHERE task_id=? AND tool_name LIKE 'memory.%' ORDER BY created_at, rowid", taskId);
+    expect(calls.every((c) => c.status === 'succeeded')).toBe(true);
+    // Stored under existing legacy action names for downstream retention/references/approvals
+    expect(calls.map((c) => c.tool_name)).toEqual([
+      'memory.search',
+      'memory.search',
+      'memory.read',
+      'memory.read',
+      'memory.read',
+      'memory.search',
+      'memory.search',
+      'memory.write',
+      'memory.write',
+    ]);
+    const findRes = JSON.parse(String(calls[0]!.result_json)) as { hits: Array<{ ref: string }>; hint: string };
+    expect(findRes.hint).toBe(BOT_FIND_HINT);
+    expect(findRes.hits.map((h) => h.ref)).toEqual(expect.arrayContaining([`memory:${matterId}`, `memory:${memId}`]));
+    const projRes = JSON.parse(String(calls[1]!.result_json)) as { project: { items: Array<{ ref?: string }> } };
+    expect(projRes.project.items).toMatchObject([expect.objectContaining({ ref: `memory:${matterId}` })]);
+    expect(JSON.parse(String(calls[2]!.result_json))).toMatchObject({ id: memId, content: '自动记忆首句结论。详细说明。' });
+    expect(JSON.parse(String(calls[3]!.result_json))).toMatchObject({ id: docId, content: '旧文档正文' });
+    expect(JSON.parse(String(calls[4]!.result_json))).toMatchObject({ id: epId, ref: `episode:${epId}` });
+    expect(JSON.parse(String(calls[5]!.result_json))).toMatchObject({ messages: [expect.objectContaining({ id: msg.messageId, content: '统一命令原话内容' })] });
+    expect(JSON.parse(String(calls[6]!.result_json))).toMatchObject({ messages: [expect.objectContaining({ id: 'ent-cmd' })] });
+    expect(memory.read(botA, docId)).toMatchObject({ version: 2, content: '更新后的文档正文' });
+
+    // Downstream taskReferences works seamlessly through forwarded legacy tool names
+    const refs = taskReferences(calls);
+    expect(refs?.items.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('supports editing (with supersede), deleting, and purging workspace notes via Bot while enforcing owner-in-NexBot and bot-scope isolation', async () => {
+    const { app, chat, botA, botB } = await fixture();
+    const { store, memory } = app.runtime;
+    const sharedNote = memory.unified.createSync({ scope: 'workspace', title: '部署约定笔记', content: '旧约定：周五发布' }).item;
+    const ownBotNote = memory.unified.createSync({ scope: 'bot', botId: botA, title: '星辰私有笔记', content: '星辰自己的笔记' }).item;
+    const otherBotNote = memory.unified.createSync({ scope: 'bot', botId: botB, title: '远航机密笔记标题', content: '远航私密内容' }).item;
+    const purgeNote = memory.unified.createSync({ scope: 'workspace', title: '待彻底清理笔记', content: '敏感临时记录正文' }).item;
+
+    // 1. Another bot's private note cannot be edited, deleted, or purged (and title is never leaked)
+    for (const bad of [
+      { action: 'memory.save', title: '篡改', content: '篡改内容', ref: `memory:${otherBotNote.id}` },
+      { action: 'memory.delete', ref: `memory:${otherBotNote.id}` },
+      { action: 'memory.delete', ref: `memory:${otherBotNote.id}`, purge: true },
+    ]) {
+      let caught = '';
+      try { evaluateTool(store, botA, bad); } catch (e) { caught = e instanceof Error ? e.message : String(e); }
+      expect(caught).toContain('不能在这里');
+      expect(caught).not.toContain('远航机密笔记标题');
+    }
+
+    // 2. Standard-mode approval check for purge (both note and doc forward to memory.forget)
+    store.run("UPDATE agent_approval_settings SET mode='standard' WHERE bot_id=?", botA);
+    expect(evaluateTool(store, botA, { action: 'memory.delete', ref: `memory:${purgeNote.id}`, purge: true }).approvalRequired).toBe(true);
+    expect(evaluateTool(store, botA, { action: 'memory.delete', ref: `memory:${purgeNote.id}` }).approvalRequired).toBe(false);
+    store.run("UPDATE agent_approval_settings SET mode='full' WHERE bot_id=?", botA);
+
+    // 3. Private NexBot chat: edit shared note (supersede), edit own bot note, soft-delete, and purge
+    chat.scripts.push(
+      { action: 'memory.save', args: { title: '部署约定笔记', content: '新约定：周四发布', ref: `memory:${sharedNote.id}`, expectedVersion: 1 } },
+      { action: 'memory.delete', args: { ref: `memory:${ownBotNote.id}` } },
+      { action: 'memory.delete', args: { ref: `memory:${purgeNote.id}`, purge: true } },
+      '笔记处理完成',
+    );
+    const taskId = await runTurn(app, botA, '更新并清理笔记');
+    const calls = store.all("SELECT tool_name, result_json, status FROM tool_calls WHERE task_id=? AND tool_name LIKE 'memory.%' ORDER BY created_at, rowid", taskId);
+    expect(calls.every((c) => c.status === 'succeeded')).toBe(true);
+    expect(calls.map((c) => c.tool_name)).toEqual(['memory.write', 'memory.delete', 'memory.forget']);
+
+    // Shared note was superseded (old row keeps supersede link, new row is active)
+    const oldShared = store.get('SELECT status, superseded_by FROM workspace_memories WHERE id=?', sharedNote.id)!;
+    expect(oldShared.status).toBe('superseded');
+    expect(oldShared.superseded_by).toBeTruthy();
+    const replaced = store.get('SELECT content, status FROM workspace_memories WHERE id=?', oldShared.superseded_by)!;
+    expect(replaced).toMatchObject({ status: 'active', content: '新约定：周四发布' });
+
+    // Own bot note soft-deleted; purge note redacted cleanly
+    expect(store.get('SELECT status FROM workspace_memories WHERE id=?', ownBotNote.id)?.status).toBe('deleted');
+    const purgedRow = store.get('SELECT status, title, content FROM workspace_memories WHERE id=?', purgeNote.id)!;
+    expect(purgedRow).toMatchObject({ status: 'deleted', title: '[已遗忘]', content: '' });
+
+    // 4. Reject note edit / delete / purge in group chat (public), external channel, and routine
+    const guardedNote = memory.unified.createSync({ scope: 'workspace', title: '受保护笔记', content: '原始正文' }).item;
+    const attempts = [
+      { action: 'memory.save', args: { title: '受保护笔记', content: '试图修改', ref: `memory:${guardedNote.id}` } },
+      { action: 'memory.delete', args: { ref: `memory:${guardedNote.id}` } },
+      { action: 'memory.delete', args: { ref: `memory:${guardedNote.id}`, purge: true } },
+    ];
+
+    // 4a. Group chat (public)
+    chat.scripts.push(...attempts, '群聊被拒');
+    await runTurn(app, botA, '群里改笔记', 'public', { appId: 'cli_a', chatId: 'oc_g1' });
+    expect(store.get('SELECT status, content FROM workspace_memories WHERE id=?', guardedNote.id)).toMatchObject({ status: 'active', content: '原始正文' });
+
+    // 4b. External channel
+    app.runtime.externalChannel = () => 'feishu';
+    try {
+      chat.scripts.push(...attempts, '外部渠道被拒');
+      await runTurn(app, botA, '飞书改笔记');
+    } finally {
+      app.runtime.externalChannel = undefined;
+    }
+    expect(store.get('SELECT status, content FROM workspace_memories WHERE id=?', guardedNote.id)).toMatchObject({ status: 'active', content: '原始正文' });
+
+    // 4c. Routine task
+    chat.scripts.push(...attempts, '例行任务被拒');
+    const origKick = app.runtime.kick;
+    app.runtime.kick = () => {};
+    let routineTaskId = '';
+    try {
+      const sent = app.agents.send(botA, '定时改笔记', `routine-${id()}`);
+      routineTaskId = String(sent.taskId);
+      store.run("UPDATE agent_task_links SET origin='routine' WHERE task_id=?", routineTaskId);
+    } finally {
+      app.runtime.kick = origKick;
+    }
+    app.runtime.kick(routineTaskId);
+    const deadline = Date.now() + 25_000;
+    while (store.get('SELECT status FROM tasks WHERE id=?', routineTaskId)?.status !== 'succeeded') {
+      if (Date.now() > deadline) throw new Error('Routine fixture timeout');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(store.get('SELECT status, content FROM workspace_memories WHERE id=?', guardedNote.id)).toMatchObject({ status: 'active', content: '原始正文' });
+    expect(JSON.stringify(chat.requests)).toContain('只接受用户在 NexBot 里发消息提出的要求');
+  }, 60_000);
+});
+
+describe('unified memory commands — External Bot nex_find & nex_memory_save', () => {
+  async function pairExternalBot(app: App) {
+    const ownerHeaders = { Authorization: 'Bearer synthetic-token', 'Content-Type': 'application/json' };
+    const startRes = await fetch(`${app.origin}/api/external-bots/pair/start`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ platform: 'muse', name: '外部测试助手' }),
+    });
+    expect(startRes.status).toBe(200);
+    const { code } = (await startRes.json()) as { code: string };
+    const pairRes = await fetch(`${app.origin}/api/ext/v1/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, platform: 'muse', name: '外部测试助手' }),
+    });
+    expect(pairRes.status).toBe(200);
+    const paired = (await pairRes.json()) as { botId: string; token: string };
+    const extHeaders = { Authorization: `Bearer ${paired.token}`, 'Content-Type': 'application/json' };
+    const callMcp = async (method: string, params: Record<string, unknown> = {}) => {
+      const res = await fetch(`${app.origin}/api/ext/v1/mcp`, {
+        method: 'POST',
+        headers: extHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: id(), method, params }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { result?: { isError?: boolean; tools?: Array<{ name: string }>; content?: Array<{ text?: string }> } };
+    };
+    return { paired, extHeaders, callMcp };
+  }
+
+  it('finds and opens only normal workspace/project notes and workspace KB pages (max 5, summary-only), blocks restricted/bot/automatic/source items, and keeps legacy MCP & HTTP intact', async () => {
+    const { app, botA } = await fixture();
+    const { store, memory, episodes } = app.runtime;
+    const { extHeaders, callMcp } = await pairExternalBot(app);
+
+    // Seed normal notes (>5 to test cap), a workspace KB doc, a restricted note, a bot note, a bot doc, an automatic memory, and an episode
+    const normalNotes = Array.from({ length: 6 }, (_, i) =>
+      memory.unified.createSync({
+        scope: i === 0 ? 'project' : 'workspace',
+        projectKey: i === 0 ? 'nex_bot' : null,
+        title: `海豚架构规范 ${i}`,
+        content: `海豚规范第 ${i} 条核心结论。海豚正文绝不应出现在摘要里_${i}。`,
+      }).item,
+    );
+    const kbDoc = memory.write(botA, {
+      scope: 'workspace',
+      title: '海豚知识库手册',
+      content: '海豚知识库第一句结论。海豚知识库正文细节。',
+    });
+    const kbDocId = String(kbDoc.documentId);
+    const restrictedNote = memory.unified.createSync({
+      scope: 'workspace',
+      title: '海豚体检诊断记录',
+      content: '海豚血糖与病历指标敏感详情',
+    }).item;
+    store.run("UPDATE workspace_memories SET sensitivity='restricted' WHERE id=?", restrictedNote.id);
+    const botNote = memory.unified.createSync({
+      scope: 'bot',
+      botId: botA,
+      title: '海豚助手私有笔记',
+      content: '海豚私有笔记内容',
+    }).item;
+    const botDoc = memory.write(botA, {
+      scope: 'bot',
+      title: '海豚助手私有文档',
+      content: '海豚私有文档正文',
+    });
+    const botDocId = String(botDoc.documentId);
+    const msg = publishMsg(app, botA, '海豚聊天原话机密');
+    const autoMemId = putMemory(app, botA, '海豚自动记忆标题', '海豚自动记忆内容', [msg.messageId], 'fact');
+    const epId = episodes.save({
+      botId: botA,
+      conversationId: msg.conversationId,
+      firstEntry: 'e1',
+      lastEntry: 'e2',
+      startedAt: now() - 1000,
+      endedAt: now(),
+      archive: { title: '海豚对话档案', brief: '海豚档案摘要。', topics: [], decisions: [], operations: [], openItems: [], refs: [] },
+    });
+
+    // 1. MCP tools/list exposes nex_find & nex_memory_save, keeps legacy tools, and has NO delete tool
+    const listed = await callMcp('tools/list');
+    const toolNames = (listed.result?.tools ?? []).map((t) => t.name);
+    expect(toolNames).toContain('nex_find');
+    expect(toolNames).toContain('nex_memory_save');
+    expect(toolNames).toContain('nex_memory_recall');
+    expect(toolNames).toContain('nex_memory_create');
+    expect(toolNames).not.toContain('nex_memory_delete');
+
+    // 2. nex_find(query) returns <= 5 summary-only hits (no body), excludes restricted/bot/automatic/episode
+    const findRes = await callMcp('tools/call', { name: 'nex_find', arguments: { query: '海豚' } });
+    expect(findRes.result?.isError).not.toBe(true);
+    const parsedFind = JSON.parse(findRes.result!.content![0]!.text!) as { hits: Array<{ ref: string; title: string; date: string; source: string; conclusion: string }>; hint: string };
+    expect(parsedFind.hits).toHaveLength(5);
+    expect(parsedFind.hint).toBe(EXTERNAL_FIND_HINT);
+    const rawText = findRes.result!.content![0]!.text!;
+    expect(rawText).not.toContain('海豚正文绝不应出现在摘要里');
+    expect(rawText).not.toContain('海豚体检诊断记录');
+    expect(rawText).not.toContain('海豚助手私有笔记');
+    expect(rawText).not.toContain('海豚助手私有文档');
+    expect(rawText).not.toContain('海豚自动记忆标题');
+    expect(rawText).not.toContain('海豚对话档案');
+
+    // 3. nex_find(open) opens normal note & workspace KB page
+    const openNote = await callMcp('tools/call', { name: 'nex_find', arguments: { open: `memory:${normalNotes[0]!.id}` } });
+    expect(openNote.result?.isError).not.toBe(true);
+    expect(JSON.parse(openNote.result!.content![0]!.text!)).toMatchObject({
+      id: normalNotes[0]!.id,
+      ref: `memory:${normalNotes[0]!.id}`,
+      content: normalNotes[0]!.content,
+      source: '笔记',
+    });
+    const openKb = await callMcp('tools/call', { name: 'nex_find', arguments: { open: kbDocId } });
+    expect(openKb.result?.isError).not.toBe(true);
+    expect(JSON.parse(openKb.result!.content![0]!.text!)).toMatchObject({
+      id: kbDocId,
+      ref: `memory:${kbDocId}`,
+      content: '海豚知识库第一句结论。海豚知识库正文细节。',
+      source: '知识库',
+    });
+
+    // 4. nex_find blocks restricted note, bot note, bot doc, automatic memory, episode, and original message/entry/cli/source
+    for (const [args, forbiddenTitle] of [
+      [{ open: `memory:${restrictedNote.id}` }, '海豚体检诊断记录'],
+      [{ open: `memory:${botNote.id}` }, '海豚助手私有笔记'],
+      [{ open: `memory:${botDocId}` }, '海豚助手私有文档'],
+      [{ open: `memory:${autoMemId}` }, '海豚自动记忆标题'],
+      [{ open: `episode:${epId}` }, '海豚对话档案'],
+      [{ open: `message:${msg.messageId}` }, '海豚聊天原话机密'],
+      [{ open: 'entry:ent-1' }, ''],
+      [{ open: 'cli:sess:t1' }, ''],
+      [{ source: `message:${msg.messageId}` }, '海豚聊天原话机密'],
+      [{ query: '海豚', open: `memory:${normalNotes[0]!.id}` }, ''],
+      [{}, ''],
+    ] as Array<[Record<string, unknown>, string]>) {
+      const denied = await callMcp('tools/call', { name: 'nex_find', arguments: args });
+      expect(denied.result?.isError).toBe(true);
+      if (forbiddenTitle) {
+        expect(denied.result?.content?.[0]?.text ?? '').not.toContain(forbiddenTitle);
+      }
+    }
+
+    // 5. nex_memory_save creates new note, updates/supersedes normal note with memory: prefix, and refuses restricted/bot notes
+    const created = await callMcp('tools/call', {
+      name: 'nex_memory_save',
+      arguments: { title: '外部保存规则', text: '外部助手记录的普通规则', scope: 'workspace', kind: 'rule' },
+    });
+    expect(created.result?.isError).not.toBe(true);
+    const createdId = (JSON.parse(created.result!.content![0]!.text!) as { item: { id: string } }).item.id;
+    const superseded = await callMcp('tools/call', {
+      name: 'nex_memory_save',
+      arguments: { id: `memory:${createdId}`, text: '外部助手改正后的规则', supersede: true },
+    });
+    expect(superseded.result?.isError).not.toBe(true);
+    expect(JSON.parse(superseded.result!.content![0]!.text!)).toMatchObject({ supersededId: createdId });
+
+    const editRestricted = await callMcp('tools/call', {
+      name: 'nex_memory_save',
+      arguments: { id: `memory:${restrictedNote.id}`, text: '试图篡改受限笔记' },
+    });
+    expect(editRestricted.result?.isError).toBe(true);
+    const editBotNote = await callMcp('tools/call', {
+      name: 'nex_memory_save',
+      arguments: { id: `memory:${botNote.id}`, text: '试图篡改助手私有笔记' },
+    });
+    expect(editBotNote.result?.isError).toBe(true);
+
+    // 6. Legacy MCP tools & HTTP endpoints keep their existing behavior, and /connect/api.md documents new & old
+    const legacyRecall = await callMcp('tools/call', { name: 'nex_memory_recall', arguments: { query: '海豚架构规范', includeKb: true } });
+    expect(legacyRecall.result?.isError).not.toBe(true);
+    const legacyHttp = await fetch(`${app.origin}/api/ext/v1/memory/recall?q=${encodeURIComponent('海豚架构规范')}&includeKb=1`, { headers: extHeaders });
+    expect(legacyHttp.status).toBe(200);
+    const guideRes = await fetch(`${app.origin}/connect/api.md`);
+    expect(guideRes.status).toBe(200);
+    const guideText = await guideRes.text();
+    expect(guideText).toContain('nex_find');
+    expect(guideText).toContain('nex_memory_save');
+    expect(guideText).toContain('/api/ext/v1/memory/recall');
+  }, 60_000);
 });

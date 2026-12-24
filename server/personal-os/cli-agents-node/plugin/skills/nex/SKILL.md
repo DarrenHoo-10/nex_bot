@@ -35,13 +35,12 @@ When the user asks to collaborate with other agents (e.g., Claude, Codex, Antigr
 - Read the user's NexBot todo list with `nex todo list [query] [--status open|all|todo|running|review|done] [--owner me|<bot>] [--date YYYY-MM-DD|today|overdue|undated] [--limit N] [--json]` (defaults to open/incomplete items; MCP tool: `nex_todo_list`).
 - Read full details, checklist steps, linked task result, and recent log entries of a single todo with `nex todo show <id> [--json]` (MCP tool: `nex_todo_show`).
 
-## Memory (`nex memory`)
+## Memory (`nex find` / `nex memory`)
 
-- Use `nex find <query>` to look up a past issue, `nex find --open <id>` for its details and `nex find --source <turn>` for the original exchange (MCP `nex_find`, pass exactly one of `query`, `open`, `source`).
-- Memory lookup: `nex memory recall <query> [--project <repo>|auto|all] [--include-kb] [--limit N] [--json]` (MCP: `nex_memory_recall`).
-- Write and update (allowed by default; auto-deduplicated and queued for local embedding): `nex memory create --text "<content>" [--kind fact|decision|rule|lesson] [--project <repo>|auto|workspace]` and `nex memory update <id> --text "<content>" [--supersede] [--version N]`.
-- Delete requires explicit owner approval via NexBot card: `nex memory delete <id> [--version N]`.
-- Inspect health and embeddings: `nex memory list`, `nex memory show <id>`, `nex memory status`, `nex memory embed`.
+- Look up past issues, notes, KB pages, and shared Bot memories: `nex find <query>`, open full details with `nex find --open <id>`, and verify original exchanges with `nex find --source <id>` (MCP `nex_find`, pass exactly one of `query`, `open`, `source`).
+- Save or amend a note (allowed by default; auto-deduplicated and queued for local embedding): `nex memory save --text "<content>" [--title "<title>"] [--kind fact|decision|rule|lesson] [--project <repo>|auto|workspace] [--scope workspace|project]`, or amend an existing note with `nex memory save <id> --text "<content>" [--supersede] [--version N]` (MCP `nex_memory_save`; pass `id` to amend). IDs accept optional `memory:` prefix.
+- Delete requires explicit owner approval via NexBot card: `nex memory delete <id> [--purge] [--version N]` (MCP `nex_memory_delete`, pass `purge: true` to irreversibly redact content, versions, and supersede chain).
+- Inspect list and embeddings: `nex memory list`, `nex memory status`, `nex memory embed` (MCP `nex_memory_list`, `nex_memory_status`).
 
 ## Knowledge Base (`nex kb` · LLM Wiki)
 

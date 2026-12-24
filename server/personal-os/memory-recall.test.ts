@@ -258,7 +258,7 @@ describe('core memory', () => {
     await turn(app, bot, '我叫什么', 'core-tool-2');
     expect(stableOf(streamed(chat).at(-1)!)).toContain('- 用户叫小明');
     // The system prompt tells the model what to do and when to search instead of guessing.
-    expect(stableOf(streamed(chat).at(-1)!)).toContain('memory.core.update'); expect(stableOf(streamed(chat).at(-1)!)).toContain('先用 memory.search 查，不要猜');
+    expect(stableOf(streamed(chat).at(-1)!)).toContain('memory.core.update'); expect(stableOf(streamed(chat).at(-1)!)).toContain('先用 memory.find 查，不要猜');
     // A replayed call returns its first result instead of applying twice.
     expect(app.runtime.memory.core.update(bot, { patch: { about: { add: ['用户叫小明'] } }, expectedVersion: 0 }, String(call.id))).toMatchObject({ version: 1 });
     expect(app.runtime.memory.core.read('bot', bot).version).toBe(1);
@@ -501,7 +501,7 @@ describe('what leaves the prompt', () => {
     await turn(app, bot, '之前我们在别处做了什么', 'gone-2');
     const request = streamed(chat).at(-1)!, all = JSON.stringify(wire(request));
     for (const gone of ['DOCUMENT-DUMP-MARKER', 'OTHER-CONVERSATION-MARKER', 'otherRecentWork', 'recalledHistory', 'relatedEpisodes', '长期记忆引擎结果']) expect(all, gone).not.toContain(gone);
-    expect(volatileOf(request)).toContain('"history":"通过 memory.search 搜索早期原文');
+    expect(volatileOf(request)).toContain('"history":"先用 memory.find(query) 查找早期记忆与历史');
     expect(volatileOf(request)).toContain('"checkpoint"');
   }, 60000);
 });

@@ -44,7 +44,7 @@ export function automaticMemory(store: CoreStore, botId: string, value: string):
   const readableIds = key.length < 2 ? undefined : new Set(poolRows(store, 'memory', botId).map((row) => String(row.id)));
   const near = !readableIds ? [] : rows.filter((row) => term(String(row.title)).includes(key) && readableIds.has(String(row.id)))
     .filter((row, _, all) => row.kind === 'topic' || !all.some((other) => other.kind === 'topic' && other.bot_id === row.bot_id && other.title === row.title)).slice(0, 5);
-  throw new Error(near.length ? `记忆不存在；名称相近的有：${near.map(label).join('、')}` : '记忆不存在；先用 memory.search 找到它，再传返回的 ref');
+  throw new Error(near.length ? `记忆不存在；名称相近的有：${near.map(label).join('、')}` : '记忆不存在；先用 memory.find 找到它，再传返回的 ref');
 }
 
 /** Checks a `memory.delete` of an automatic memory. The version is optional: search results do not carry it. */

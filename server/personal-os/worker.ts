@@ -166,7 +166,7 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   const tidyWindow=config.tidyWindow??config.contextWindow,summaryBudget=Math.floor(tidyWindow*.5),itemBudget=Math.floor(summaryBudget*.8);
   const page=(entry:FileEntry)=>{
     const limit=Math.max(1,Math.min(12000,Math.floor(hard*.1)));
-    manager.appendContextEdit(entry.id,{content:[{type:'text',text:JSON.stringify({notice:'工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.search(query,offset,limit) 继续读取。',query:`entry:${entry.id}`,...entryPage(entry.id,entryText(entry),0,limit)})}]});
+    manager.appendContextEdit(entry.id,{content:[{type:'text',text:JSON.stringify({notice:'工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.source(ref,offset,limit) 继续读取。',ref:`entry:${entry.id}`,query:`entry:${entry.id}`,...entryPage(entry.id,entryText(entry),0,limit)})}]});
   };
   type ToolResult=Extract<(typeof messages)[number],{role:'toolResult'}>;
   // Replace one tool body with a short summary; the original entry stays intact.

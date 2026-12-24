@@ -213,6 +213,64 @@ export class CliMemoryKbService {
     });
   }
 
+  private explainNonNoteTarget(memId: string, rawId: string, command: "update" | "delete" | "forget"): string {
+    const isUpdate = command === "update";
+    const note = this.store.get(
+      "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+      memId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (note) {
+      if (note.scope === "bot") {
+        return isUpdate
+          ? "这是助手私有笔记，不能通过 CLI 修改，请到 NexBot 里处理"
+          : "这是助手私有笔记，不能通过 CLI 删除，请到 NexBot 里删除";
+      }
+      if (note.status !== "active") {
+        if (isUpdate) return "该记忆已失效或已删除，无法直接更新";
+        return command === "forget" ? "该记忆已彻底遗忘" : "该记忆已删除";
+      }
+    }
+    const doc = this.store.get(
+      `SELECT d.scope FROM memory_documents d LEFT JOIN kb_books b ON b.id=d.book_id
+       WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active'
+         AND (d.id=? OR d.page_slug IN (?,?) OR (b.slug IS NOT NULL AND b.slug || '/' || d.page_slug IN (?,?)))
+       LIMIT 1`,
+      this.store.workspace,
+      this.store.owner,
+      memId,
+      memId,
+      rawId,
+      memId,
+      rawId,
+    );
+    if (doc) {
+      if (doc.scope === "bot") {
+        return isUpdate
+          ? "这是助手的私人记忆文档，不能通过 CLI 修改，请到 NexBot 里处理"
+          : "这是助手的私人记忆文档，不能通过 CLI 删除，请到 NexBot 里删除";
+      }
+      return isUpdate
+        ? "这是事项页或知识库页面，请用 nex kb update <知识库> [页标识] 修改"
+        : "这是事项页或知识库页面，请用 nex kb delete <知识库> [页标识] 删除";
+    }
+    const autoMem = this.store.get(
+      `SELECT 1 AS ok FROM assistant_memories m JOIN bots b ON b.id=m.bot_id
+       WHERE m.id=? AND b.workspace_id=? AND b.owner_user_id=? AND m.status='active'
+       LIMIT 1`,
+      memId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (autoMem) {
+      return isUpdate
+        ? "这是助手的自动记忆，不能通过 CLI 修改；请用 nex memory save --text <内容> 新记一条，或到 NexBot 里处理"
+        : "这是助手的自动记忆，不能通过 CLI 删除，请到 NexBot 里删除";
+    }
+    return "记忆不存在";
+  }
+
   private handleMemory: MemoryCallHandler = async (deviceId, ref, command, args) => {
     const sessionKey = cliKey(deviceId, ref);
     if (publicGroupSession(this.store, sessionKey)) return { ok: false, error: "含外部 Bot 的群协作不能访问私人记忆和知识库" };
@@ -222,7 +280,7 @@ export class CliMemoryKbService {
       switch (command) {
         case "recall": {
           const query = typeof args.query === "string" ? args.query.trim() : "";
-          if (!query) return { ok: false, error: "用法: nex memory recall <查询词>" };
+          if (!query) return { ok: false, error: "用法: nex find <问题>" };
           const allScopes = args.all === true || args.project === "all";
           const projectKey = this.resolveProjectArg(deviceId, ref, args.project, allScopes);
           const kindRaw = typeof args.kind === "string" ? args.kind.trim() : undefined;
@@ -340,7 +398,7 @@ export class CliMemoryKbService {
 
         case "show": {
           const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory show <id>" };
+          if (!memId) return { ok: false, error: "用法: nex find --open <标识>" };
           const all = args.all === true || args.project === "all";
           const named = typeof args.project === "string" && !["", "auto", "all"].includes(args.project.trim());
           const showKey = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
@@ -405,7 +463,7 @@ export class CliMemoryKbService {
                 : typeof args.text === "string"
                   ? args.text
                   : "";
-          if (!content.trim()) return { ok: false, error: "用法: nex memory create --text <内容> 或 --file <路径>" };
+          if (!content.trim()) return { ok: false, error: "用法: nex memory save --text <内容> 或 --file <路径>" };
           const scopeRaw = typeof args.scope === "string" ? args.scope.trim() : undefined;
           if (scopeRaw === "bot") return { ok: false, error: "CLI 暂不支持 --scope bot，请使用 workspace 或 project" };
           const rawProjectArg = typeof args.project === "string" ? args.project.trim() : "";
@@ -477,8 +535,18 @@ export class CliMemoryKbService {
         }
 
         case "update": {
-          const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory update <id> --text <新内容> [--supersede]" };
+          const rawId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
+          const memId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+          if (!memId) return { ok: false, error: "用法: nex memory save <标识> --text <新内容> [--supersede]" };
+          const noteRow = this.store.get(
+            "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            memId,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow || noteRow.scope === "bot" || noteRow.status !== "active") {
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "update") };
+          }
           const content =
             typeof args.content === "string"
               ? args.content
@@ -527,10 +595,19 @@ export class CliMemoryKbService {
         }
 
         case "delete": {
-          const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory delete <id> [--version <v>]" };
+          const rawId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
+          const memId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+          if (!memId) return { ok: false, error: "用法: nex memory delete <标识> [--purge] [--version <v>]" };
+          const noteRow = this.store.get(
+            "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            memId,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow || noteRow.scope === "bot" || noteRow.status === "deleted") {
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "delete") };
+          }
           const preview = this.memory.unified.get(memId, { excludeBotScope: true });
-          if (preview.status === "deleted") return { ok: false, error: "该记忆已删除" };
           const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
           if (expectedVersion !== undefined && expectedVersion !== preview.version) {
             return { ok: false, error: `记忆版本已变化（当前 v${preview.version}）` };
@@ -554,10 +631,19 @@ export class CliMemoryKbService {
         }
 
         case "forget": {
-          const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory forget <id> [--version <v>]" };
+          const rawId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
+          const memId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+          if (!memId) return { ok: false, error: "用法: nex memory delete <标识> --purge [--version <v>]" };
+          const noteRow = this.store.get(
+            "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            memId,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow || noteRow.scope === "bot" || noteRow.status === "deleted") {
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "forget") };
+          }
           const preview = this.memory.unified.get(memId, { excludeBotScope: true });
-          if (preview.status === "deleted") return { ok: false, error: "该记忆已彻底遗忘" };
           const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
           if (expectedVersion !== undefined && expectedVersion !== preview.version) {
             return { ok: false, error: `记忆版本已变化（当前 v${preview.version}）` };

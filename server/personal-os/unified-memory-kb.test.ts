@@ -1,5 +1,8 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,7 +14,7 @@ import { withoutWikiMarkup } from "../../shared/library-content.ts";
 import { parseNexKbArgs } from "../../shared/cli-kb-args.mjs";
 import { parseNexMemoryArgs } from "../../shared/cli-memory-args.mjs";
 import { parsePureNexCommand } from "../../shared/cli-team.ts";
-import { isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
+import { ensureTeamBin, isSafeAutoApproveNexCommand, NEX_CLI_SOURCE, NEX_MCP_SOURCE, NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
 import { createPersonalApp } from "./index.ts";
 import { importMatters } from "./matters.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
@@ -572,11 +575,29 @@ describe("Unified Memory & LLM Wiki KB", () => {
       sub: "create",
       flags: { text: "记住这条规则", kind: "rule", tags: "a,b" },
     });
+    expect(parseNexMemoryArgs(["save", "--text", "新记忆", "--project", "nex_bot", "--scope", "project", "--kind", "rule"])).toMatchObject({
+      ok: true,
+      sub: "save",
+      positional: [],
+      flags: { text: "新记忆", project: "nex_bot", scope: "project", kind: "rule" },
+    });
+    expect(parseNexMemoryArgs(["save", "memory:mem_123", "--text", "改正内容", "--supersede", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "save",
+      positional: ["memory:mem_123"],
+      flags: { text: "改正内容", supersede: true, version: "2" },
+    });
     expect(parseNexMemoryArgs(["delete", "mem_123", "--version", "2"])).toMatchObject({
       ok: true,
       sub: "delete",
       positional: ["mem_123"],
       flags: { version: "2" },
+    });
+    expect(parseNexMemoryArgs(["delete", "memory:mem_123", "--purge", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "delete",
+      positional: ["memory:mem_123"],
+      flags: { purge: true, version: "2" },
     });
     expect(parseNexMemoryArgs(["forget", "mem_123", "--version", "2"])).toMatchObject({
       ok: true,
@@ -618,9 +639,15 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(isSafeAutoApproveNexCommand("nex kb read frontend-spec tokens", undefined)).toBe(true);
 
     expect(isSafeAutoApproveNexCommand("nex find --open example", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory save --text 记录一条规则 --project nex_bot", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory save memory:mem_1 --text 改正规则 --supersede", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory delete memory:mem_1 --purge", undefined)).toBe(true);
     expect(sessionInstruction("off")).toContain("nex find");
+    expect(sessionInstruction("off")).toContain("nex memory save");
+    expect(sessionInstruction("off")).toContain("当前用户明确纠正记忆时加 `--supersede`，保留取代关系");
     const expectedTools = [
       "nex_find",
+      "nex_memory_save",
       "nex_memory_recall",
       "nex_memory_list",
       "nex_memory_show",
@@ -858,6 +885,174 @@ describe("Unified Memory & LLM Wiki KB", () => {
       text: "不能使用 all 创建",
     });
     expect(allCreate.ok).toBe(false);
+
+    // 7. Core delete/forget/update strip `memory:` prefix and give actionable non-leaking errors for matter/KB pages & automatic memories
+    const prefNote = await callRpc("cli.memory.call", "create", { title: "带前缀笔记", text: "初始正文" });
+    const prefId = String((prefNote.data?.item as { id?: string } | undefined)?.id ?? "");
+    const prefUpdated = await callRpc("cli.memory.call", "update", { id: `memory:${prefId}`, text: "带前缀更新后的正文" });
+    expect(prefUpdated.ok).toBe(true);
+    const prefForgetPromise = callRpc("cli.memory.call", "forget", { id: `memory:${prefId}` });
+    await waitFor(() => app.cliHub.requests().some((r) => r.tool === "nexbot:memory:confirm"));
+    const prefConfirm = app.cliHub.requests().find((r) => r.tool === "nexbot:memory:confirm")!;
+    await app.cliHub.answer("owner", prefConfirm.id, "allow");
+    expect((await prefForgetPromise).ok).toBe(true);
+
+    // Matter page / KB page delete, forget, or update points to `nex kb delete/update` without leaking page title
+    for (const cmd of ["delete", "forget", "update"] as const) {
+      for (const target of [imported.documents[0]!, `memory:${imported.documents[0]!}`, "issue"]) {
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain(cmd === "update" ? "nex kb update" : "nex kb delete");
+        expect(res.error).not.toContain("预演范围");
+      }
+    }
+
+    // Automatic memory and private bot note/doc give clear guidance without leaking title
+    const botId = app.store.createBot("内部记忆助手");
+    const privDoc = app.runtime.memory.write(botId, { scope: "bot", title: "绝密助手文档标题", content: "秘密正文" });
+    const privNote = app.runtime.memory.unified.createSync({ scope: "bot", botId, title: "绝密助手笔记标题", content: "私有笔记" }).item;
+    const autoMemId = app.runtime.memory.personal.put(botId, "fact", "绝密自动记忆标题", "自动记忆正文", []);
+    for (const cmd of ["delete", "forget", "update"] as const) {
+      for (const [target, secretTitle, isAuto] of [
+        [autoMemId, "绝密自动记忆标题", true],
+        [`memory:${autoMemId}`, "绝密自动记忆标题", true],
+        [privNote.id, "绝密助手笔记标题", false],
+        [String(privDoc.documentId), "绝密助手文档标题", false],
+      ] as const) {
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain("NexBot");
+        if (cmd === "update" && isAuto) expect(res.error).toContain("新记一条");
+        expect(res.error).not.toContain(secretTitle);
+      }
+    }
+  });
+
+  it("translates nex memory save/delete(--purge) on CLI and hides legacy MCP names from tools/list while still executing them", async () => {
+    const binRoot = mkdtempSync(path.join(os.tmpdir(), "nex-unified-cli-"));
+    cleanups.push(() => rmSync(binRoot, { recursive: true, force: true }));
+    const { binDir, mcpScript } = ensureTeamBin(binRoot, process.execPath);
+    const nexScript = path.join(binDir, "nex.mjs");
+
+    const received: Array<{ path: string; command: string; args: Record<string, unknown> }> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { command: string; args: Record<string, unknown> };
+        received.push({ path: req.url ?? "", command: payload.command, args: payload.args });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, text: `ok:${payload.command}`, data: { command: payload.command, args: payload.args } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const httpUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const runCli = (argv: string[]) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(process.execPath, [nexScript, ...argv], {
+          env: { ...process.env, NEX_HTTP: httpUrl, NEX_SESSION: "sess-token" },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "", stderr = "";
+        child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+        child.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+        child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+      });
+
+    // 1. CLI client-side translation onto existing wire commands (create / update / delete / forget)
+    expect((await runCli(["memory", "save", "--text", "新规则正文", "--title", "发布规则", "--kind", "rule", "--project", "nex_bot"])).code).toBe(0);
+    expect((await runCli(["memory", "save", "memory:m_42", "--text", "改正后的正文", "--supersede", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "delete", "memory:m_42", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "delete", "memory:m_42", "--purge", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "create", "--text", "旧创建命令"])).code).toBe(0);
+    expect((await runCli(["memory", "forget", "memory:m_99"])).code).toBe(0);
+    expect(received).toEqual([
+      { path: "/memory", command: "create", args: { project: "nex_bot", kind: "rule", title: "发布规则", content: "新规则正文" } },
+      { path: "/memory", command: "update", args: { id: "m_42", content: "改正后的正文", supersede: true, expectedVersion: 3 } },
+      { path: "/memory", command: "delete", args: { id: "m_42", expectedVersion: 3 } },
+      { path: "/memory", command: "forget", args: { id: "m_42", expectedVersion: 3 } },
+      { path: "/memory", command: "create", args: { content: "旧创建命令" } },
+      { path: "/memory", command: "forget", args: { id: "m_99" } },
+    ]);
+    // Mispassing body text as positional id on CLI `nex memory save` is rejected with `--text` guidance (no request sent)
+    const beforeBadCli = received.length;
+    const cjkPositional = await runCli(["memory", "save", "一段中文正文"]);
+    expect(cjkPositional.code).not.toBe(0);
+    expect(cjkPositional.stderr).toContain("nex memory save --text");
+    const spacedPositional = await runCli(["memory", "save", "hello world"]);
+    expect(spacedPositional.code).not.toBe(0);
+    expect(spacedPositional.stderr).toContain("nex memory save --text");
+    expect(received).toHaveLength(beforeBadCli);
+
+    // Both delete and forget (including delete --purge) use the 560s approval timeout
+    expect(NEX_CLI_SOURCE).toContain('wireCommand === "delete" || wireCommand === "forget" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS');
+    expect(NEX_MCP_SOURCE).toContain('(wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : TIMEOUT_MS');
+
+    // 2. MCP tools/list exposes new unified tools, omits legacy 5, yet tools/call still executes all legacy 5
+    received.length = 0;
+    const mcp = spawn(process.execPath, [mcpScript], {
+      env: { ...process.env, NEX_HTTP: httpUrl, NEX_SESSION: "sess-token" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanups.push(() => { mcp.kill(); });
+    let buf = "";
+    const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+    mcp.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        const reqId = typeof parsed.id === "number" ? parsed.id : -1;
+        pending.get(reqId)?.(parsed);
+        pending.delete(reqId);
+      }
+    });
+    const rpc = (id: number, method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        pending.set(id, resolve);
+        mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const listRes = await rpc(1, "tools/list");
+    const toolNames = ((listRes.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+    for (const visible of ["nex_find", "nex_memory_save", "nex_memory_delete", "nex_memory_list", "nex_memory_status"]) {
+      expect(toolNames).toContain(visible);
+    }
+    for (const hidden of ["nex_memory_recall", "nex_memory_show", "nex_memory_create", "nex_memory_update", "nex_memory_forget"]) {
+      expect(toolNames).not.toContain(hidden);
+    }
+
+    // New MCP calls translate cleanly
+    expect((await rpc(2, "tools/call", { name: "nex_memory_save", arguments: { text: "MCP 新建", title: "标题" } })).result).toMatchObject({ content: [{ text: "ok:create" }] });
+    expect((await rpc(3, "tools/call", { name: "nex_memory_save", arguments: { id: "memory:m_7", content: "MCP 改正", supersede: true } })).result).toMatchObject({ content: [{ text: "ok:update" }] });
+    expect((await rpc(11, "tools/call", { name: "nex_memory_save", arguments: { id: "一段中文正文", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
+    expect((await rpc(12, "tools/call", { name: "nex_memory_save", arguments: { id: "hello world", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
+    expect((await rpc(4, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7", purge: true } })).result).toMatchObject({ content: [{ text: "ok:forget" }] });
+    expect((await rpc(5, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7" } })).result).toMatchObject({ content: [{ text: "ok:delete" }] });
+    // Legacy MCP tool names remain callable
+    expect((await rpc(6, "tools/call", { name: "nex_memory_recall", arguments: { query: "旧查" } })).result).toMatchObject({ content: [{ text: "ok:recall" }] });
+    expect((await rpc(7, "tools/call", { name: "nex_memory_show", arguments: { id: "m_7" } })).result).toMatchObject({ content: [{ text: "ok:show" }] });
+    expect((await rpc(8, "tools/call", { name: "nex_memory_create", arguments: { content: "旧建" } })).result).toMatchObject({ content: [{ text: "ok:create" }] });
+    expect((await rpc(9, "tools/call", { name: "nex_memory_update", arguments: { id: "memory:m_7", content: "旧改" } })).result).toMatchObject({ content: [{ text: "ok:update" }] });
+    expect((await rpc(10, "tools/call", { name: "nex_memory_forget", arguments: { id: "memory:m_7" } })).result).toMatchObject({ content: [{ text: "ok:forget" }] });
+
+    expect(received.map((r) => [r.command, r.args])).toEqual([
+      ["create", { title: "标题", content: "MCP 新建" }],
+      ["update", { id: "m_7", content: "MCP 改正", supersede: true }],
+      ["forget", { id: "m_7" }],
+      ["delete", { id: "m_7" }],
+      ["recall", { query: "旧查" }],
+      ["show", { id: "m_7" }],
+      ["create", { content: "旧建" }],
+      ["update", { id: "m_7", content: "旧改" }],
+      ["forget", { id: "m_7" }],
+    ]);
   });
 
   it("enforces Round 3 & Round 4 privacy, strict book page IDs, scope isolation, secret recall skip, and context prefix stripping", async () => {

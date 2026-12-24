@@ -14,6 +14,7 @@ import type { ExternalBotModule } from "./external-bots.ts";
 import type { GroupChats } from "./groups.ts";
 import { IdentityError } from "./identity-provider.ts";
 import type { MemoryModule } from "./memory.ts";
+import { findMemories, openForExternal } from "./memory-find.ts";
 import { now, optionalText, text, type CoreStore, type Row } from "./store.ts";
 import type { TodoModule } from "./todos.ts";
 import {
@@ -155,6 +156,37 @@ const MCP_TOOLS: readonly McpToolDef[] = [
     name: "nex_groups_list",
     description: "List active NexBot groups and their members.",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nex_find",
+    description: "Find workspace/project normal notes and knowledge base pages (returns up to 5 summaries without body), or open one item by ref. Pass exactly one of query or open (no original messages/sources).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search question or keywords (returns up to 5 summary hits with refs)" },
+        open: { type: "string", description: "Open full content of a note or KB page by ref (e.g. memory:<id> or <id>)" },
+        project: { type: "string", description: "Optional project key filter when searching with query" },
+      },
+    },
+  },
+  {
+    name: "nex_memory_save",
+    description: "Save a durable workspace/project note, or pass id to update/supersede an existing normal note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Optional existing note ID (with or without memory: prefix) to update/supersede" },
+        text: { type: "string", description: "Note content (required when creating)" },
+        content: { type: "string", description: "Alias of text" },
+        title: { type: "string" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
+        scope: { type: "string", enum: ["workspace", "project"] },
+        project: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        supersede: { type: "boolean", description: "When updating, keep old note as superseded and create a replacement" },
+        expectedVersion: { type: "integer" },
+      },
+    },
   },
   {
     name: "nex_memory_recall",
@@ -814,8 +846,55 @@ export class ExternalBotEcosystem {
     return result;
   }
 
+  async findMemory(ext: Row, input: Record<string, unknown>, signal?: AbortSignal) {
+    if (input.source !== undefined) throw new IdentityError(400, "外部助手不支持查看原话");
+    const hasQuery = typeof input.query === "string" && Boolean(input.query.trim());
+    const hasOpen = typeof input.open === "string" && Boolean(input.open.trim());
+    if ((hasQuery && hasOpen) || (!hasQuery && !hasOpen) || (input.query !== undefined && typeof input.query !== "string") || (input.open !== undefined && typeof input.open !== "string")) {
+      throw new IdentityError(400, "query 和 open 必须且只能提供一个非空字符串");
+    }
+    if (hasOpen) {
+      if (input.project !== undefined) throw new IdentityError(400, "open 模式不接受 project 参数");
+      try {
+        return openForExternal(this.store, String(ext.bot_id), text(input.open, 200));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "无法读取记忆";
+        throw new IdentityError(message.includes("没有这条") ? 404 : 403, message);
+      }
+    }
+    const projectKey = typeof input.project === "string" && input.project.trim()
+      ? normalizeProjectKey(input.project)
+      : null;
+    const found = await findMemories(
+      { store: this.store, retrieval: this.memory.retrieval },
+      { kind: "external", botId: String(ext.bot_id), projectKey },
+      text(input.query, 1000),
+      { signal },
+    );
+    return { hits: found.botHits, hint: found.hint };
+  }
+
+  async saveMemory(ext: Row, input: Record<string, unknown>) {
+    const rawId = typeof input.id === "string" && input.id.trim()
+      ? input.id.trim()
+      : typeof input.ref === "string" && input.ref.trim()
+        ? input.ref.trim()
+        : "";
+    if (rawId) {
+      const cleanId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+      return this.updateMemory(ext, cleanId, input);
+    }
+    if (input.supersede === true || input.expectedVersion !== undefined) {
+      throw new IdentityError(400, "supersede 和 expectedVersion 仅用于修改已有记忆，请传入 id");
+    }
+    return this.createMemory(ext, input);
+  }
+
   async updateMemory(ext: Row, memId: string, input: Record<string, unknown>) {
-    const id = text(memId, 100);
+    const rawId = text(memId, 100).trim();
+    const id = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+    const existing = this.memory.unified.get(id, { excludeBotScope: true });
+    if (existing.sensitivity !== "normal") throw new IdentityError(403, "受限记忆不支持外部修改");
     const rawKind = typeof input.kind === "string" ? input.kind.trim() : undefined;
     const kind = rawKind && (WORKSPACE_MEMORY_KINDS as readonly string[]).includes(rawKind)
       ? (rawKind as WorkspaceMemoryKind)
@@ -1306,6 +1385,10 @@ export class ExternalBotEcosystem {
         return this.getTask(text(args.taskId, 100));
       case "nex_groups_list":
         return this.listGroups(ext);
+      case "nex_find":
+        return this.findMemory(ext, args, signal);
+      case "nex_memory_save":
+        return this.saveMemory(ext, args);
       case "nex_memory_recall":
         return this.recallMemory(text(args.query, 1000), {
           project: typeof args.project === "string" ? args.project : undefined,
@@ -1397,7 +1480,7 @@ export class ExternalBotEcosystem {
 如果当前平台支持 Streamable HTTP MCP，可直接添加远程 MCP 服务：
 - **Endpoint**: \`${origin}/api/ext/v1/mcp\`
 - **Header**: \`Authorization: Bearer <token>\`
-- 内置 33 个工具（消息收发、双向附件、助手互通、群聊、记忆库、知识库、待办、密钥库与带密钥请求、设备与 NexAgent 会话）。
+- 内置 ${MCP_TOOLS.length} 个工具（消息收发、双向附件、助手互通、群聊、记忆库、知识库、待办、密钥库与带密钥请求、设备与 NexAgent 会话）。
 
 ## 1. 助手互通、群聊与双向附件
 
@@ -1417,11 +1500,15 @@ export class ExternalBotEcosystem {
 
 ## 2. 统一记忆库（Memory）
 
-- \`GET ${origin}/api/ext/v1/memory/recall?q=<关键词>&project=<可选项目>&includeKb=1&limit=10\` — 混合语义召回
-- \`GET ${origin}/api/ext/v1/memory?scope=workspace|project&project=<可选>&limit=30\` — 列出近期记忆
-- \`GET ${origin}/api/ext/v1/memory/<id>\` — 查看单条记忆详情与版本历史
-- \`POST ${origin}/api/ext/v1/memory\` — 写入记忆（Body: \`{"text":"...","title":"...","kind":"fact|decision|rule|lesson","scope":"workspace|project","project":"...","tags":["..."]}\`）
-- \`PATCH ${origin}/api/ext/v1/memory/<id>\` — 更新或取代旧记忆（Body: \`{"text":"...","supersede":true,"expectedVersion":1}\`）
+- **推荐 MCP 工具**：
+  - \`nex_find\` — \`query\`（可选 \`project\`）查找工作区/项目普通笔记与知识库（最多 5 条摘要，不含正文），或 \`open\` 按返回的 \`ref\` 打开正文（二选一；不支持查看原话）
+  - \`nex_memory_save\` — 写入笔记（不传 \`id\`），或传 \`id\` 更新/取代（\`supersede: true\`）已有普通笔记
+- **REST 接口与兼容 MCP 工具**（旧工具 \`nex_memory_recall\` / \`nex_memory_get\` / \`nex_memory_create\` / \`nex_memory_update\` 仍保持原行为）：
+  - \`GET ${origin}/api/ext/v1/memory/recall?q=<关键词>&project=<可选项目>&includeKb=1&limit=10\` — 混合语义召回
+  - \`GET ${origin}/api/ext/v1/memory?scope=workspace|project&project=<可选>&limit=30\` — 列出近期记忆
+  - \`GET ${origin}/api/ext/v1/memory/<id>\` — 查看单条记忆详情与版本历史
+  - \`POST ${origin}/api/ext/v1/memory\` — 写入记忆（Body: \`{"text":"...","title":"...","kind":"fact|decision|rule|lesson","scope":"workspace|project","project":"...","tags":["..."]}\`）
+  - \`PATCH ${origin}/api/ext/v1/memory/<id>\` — 更新或取代旧记忆（Body: \`{"text":"...","supersede":true,"expectedVersion":1}\`）
 
 ## 3. 知识库（LLM Wiki KB）
 

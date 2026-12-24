@@ -120,6 +120,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_todo_show",
   "nex_linux_command",
   "nex_find",
+  "nex_memory_save",
   "nex_memory_recall",
   "nex_memory_create",
   "nex_memory_update",
@@ -156,8 +157,8 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
 const NEX_TODO_INSTRUCTION =
   "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
   "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。" +
-  "查以前的事用 `nex find <问题>`，看正文用 `nex find --open <标识>`，核对原话用 `nex find --source <轮次>`（或 `nex_find`）。" +
-  "读写项目与工作区记忆用 `nex memory recall|create|update|delete|forget|list|show|status`（或 `nex_memory_*`）。当前用户明确纠正记忆时，用 update --supersede 保留取代关系；delete 和 forget 都要等用户确认卡通过；" +
+  "查以前的事用 `nex find <问题>`，看正文用 `nex find --open <标识>`，核对原话用 `nex find --source <标识>`（或 `nex_find`）。" +
+  "读写项目与工作区记忆用 `nex memory save|delete|list|status`（或 `nex_memory_save` / `nex_memory_delete` / `nex_memory_list` / `nex_memory_status`）。改正已有记忆用 `nex memory save <标识> --text <新内容>`；当前用户明确纠正记忆时加 `--supersede`，保留取代关系；`delete` 和 `delete --purge` 都要等用户确认卡通过；" +
   "维护多页互链知识库用 `nex kb list|toc|read|search|create-book|create|update|delete|links`（或 `nex_kb_*`，大块知识请按 LLM Wiki 思路拆成多页并用 `[[页标识]]` 互链；删除操作会弹审批确认）。";
 
 /** Static session prompt injected on managed Claude / AGY / Codex lead sessions:
@@ -749,8 +750,8 @@ function usage() {
     "审查汇报:   nex report [--assignment <指派编号>] [--verdict pass|fail] --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
-    "查找事项:   find <问题> | find --open <标识> | find --source <轮次> [--json]",
-    "记忆命令:   memory recall | create | update | delete | forget | list | show | status | embed",
+    "查找事项:   find <问题> | find --open <标识> | find --source <标识> [--json]",
+    "记忆命令:   memory save | delete [--purge] | list | status | embed",
     "知识库命令: kb list | toc | read | search | create-book | create | update | delete | links",
     "Linux 命令: linux command（接入 Linux 服务器的一次性安装命令）",
     "运行 \`nex guide\` 查看完整协作、密钥、记忆与知识库说明。",
@@ -768,14 +769,10 @@ function todoUsage() {
 function memoryUsage() {
   return [
     "用法: nex memory <子命令> [选项]",
-    "  nex find <问题> | nex find --open <标识> | nex find --source <轮次> [--json]",
-    "  recall <查询词> [--project <仓库|auto|all>] [--kind <fact|decision|rule|lesson|observation>] [--include-kb] [--limit <n>] [--json]",
-    "  create --text <内容> | --file <路径> [--title <标题>] [--project <仓库|auto|workspace>] [--kind <类型>] [--tags <a,b>] [--sync-embed] [--json]",
-    "  update <id> [--text <内容> | --file <路径>] [--title <标题>] [--supersede] [--version <v>] [--sync-embed] [--json]",
-    "  delete <id> [--version <v>] [--json]  (删除将弹 NexBot 审批卡)",
-    "  forget <id> [--version <v>] [--json]  (彻底遗忘正文、历史版本和取代链，将弹 NexBot 审批卡)",
+    "  nex find <问题> | nex find --open <标识> | nex find --source <标识> [--json]",
+    "  save [标识] (--text <内容> | --file <路径>) [--title <标题>] [--kind <fact|decision|rule|lesson|observation>] [--project <仓库|auto|workspace>] [--scope <workspace|project>] [--tags <a,b>] [--supersede] [--version <v>] [--sync-embed] [--json]",
+    "  delete <标识> [--purge] [--version <v>] [--json]  (删除或 --purge 彻底遗忘均会弹 NexBot 审批卡)",
     "  list [--project <仓库|auto|all>] [--kind <类型>] [--status <active|superseded|deleted|all>] [--limit <n>] [--json]",
-    "  show <id> [--json]",
     "  status [--json] | embed [--limit <n>] [--json]",
   ].join("\\n");
 }
@@ -1642,16 +1639,50 @@ async function runMemoryCli(rawArgv) {
   if (flags.file !== undefined) args.content = readUtf8File(flags.file, "--file", 200 * 1024);
   else if (flags.text !== undefined) args.content = flags.text;
 
-  if (parsed.sub === "recall") {
+  const stripMemoryPrefix = (value) => (typeof value === "string" ? value.trim().replace(/^memory:/, "") : value);
+  const invalidMemoryIdRe = /\\s|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]/u;
+  if (flags.purge && parsed.sub !== "delete") {
+    throw new Error("--purge 仅用于 nex memory delete");
+  }
+  let wireCommand = parsed.sub;
+  if (parsed.sub === "save") {
+    if (positional.length > 1) {
+      throw new Error("记录新记忆请用：nex memory save --text <内容>（改正已有记忆只传一个 <标识>）");
+    }
+    if (positional[0]) {
+      const candidate = positional[0].trim();
+      if (!candidate || invalidMemoryIdRe.test(positional[0])) {
+        throw new Error("记忆标识不能包含空白或中日韩文字；记录新记忆请用：nex memory save --text <内容>");
+      }
+      args.id = stripMemoryPrefix(candidate);
+      wireCommand = "update";
+    } else {
+      if (flags.supersede || flags.version !== undefined) {
+        throw new Error("--supersede 和 --version 仅用于改正已有记忆：nex memory save <标识> --text <新内容>");
+      }
+      wireCommand = "create";
+    }
+  } else if (parsed.sub === "delete") {
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    if (positional[0]) args.id = stripMemoryPrefix(positional[0]);
+    wireCommand = flags.purge ? "forget" : "delete";
+  } else if (parsed.sub === "recall") {
     args.query = flags.query !== undefined ? flags.query : positional.join(" ");
-  } else if (parsed.sub === "show" || parsed.sub === "update" || parsed.sub === "delete") {
+  } else if (parsed.sub === "update" || parsed.sub === "forget") {
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    if (positional[0]) args.id = stripMemoryPrefix(positional[0]);
+  } else if (parsed.sub === "show") {
     if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
     if (positional[0]) args.id = positional[0];
   } else if (parsed.sub === "create" && !args.content && positional.length) {
     args.content = positional.join(" ");
   }
 
-  const reply = await sendMemoryRequest(parsed.sub, args, parsed.sub === "delete" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS);
+  const reply = await sendMemoryRequest(
+    wireCommand,
+    args,
+    wireCommand === "delete" || wireCommand === "forget" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS,
+  );
   const ok = Boolean(reply && reply.ok);
   if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
   else if (ok) {
@@ -1915,7 +1946,7 @@ async function main() {
     const show = args[0] === "--open" || args[0] === "--source";
     if (show) args.shift();
     if (args.some(arg => arg.startsWith("-") && !["--json", "--help", "-h"].includes(arg))) {
-      throw new Error("用法: nex find <问题> | --open <标识> | --source <轮次> [--json]");
+      throw new Error("用法: nex find <问题> | --open <标识> | --source <标识> [--json]");
     }
     await runMemoryCli([show ? "show" : "recall", ...args]);
     return;
@@ -2305,64 +2336,33 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_memory_recall", kind: "memory", command: "recall", description: "查找事项或项目与工作区记忆，可附加检索知识库。",
+    name: "nex_memory_save", kind: "memory", command: "save", description: "记录新的项目或工作区记忆，或传 id 改正已有记忆（可带 supersede=true 保留取代关系）。",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "自然语言问题或关键词" },
-        project: { type: "string", description: "仓库名，默认 auto（自动按当前目录识别），填 all 跨全部项目" },
-        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
-        includeKb: { type: "boolean", description: "是否同时召回知识库页面" },
-        limit: { type: "integer", description: "最多返回条数，默认 8" },
-      },
-      required: ["query"],
-    },
-  },
-  {
-    name: "nex_memory_create", kind: "memory", command: "create", description: "向 NexBot 写入一条新的项目或工作区记忆，自动去重与向量化。",
-    inputSchema: {
-      type: "object",
-      properties: {
-        content: { type: "string", description: "记忆正文（简洁明确，含适用范围、精确数值或决定原因）" },
+        id: { type: "string", description: "改正已有记忆时传标识（可带或不带 memory: 前缀）；省略则新建" },
+        content: { type: "string", description: "记忆正文（新建必填；也可传 text）" },
+        text: { type: "string", description: "content 的别名" },
         title: { type: "string", description: "可选简短标题" },
         project: { type: "string", description: "仓库名，默认 auto；填 workspace 记为跨项目全局记忆" },
+        scope: { type: "string", enum: ["workspace", "project"], description: "记忆范围，默认按 project 自动推断" },
         kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"], description: "默认 fact" },
         tags: { type: "array", items: { type: "string" } },
+        expectedVersion: { type: "integer" },
+        supersede: { type: "boolean", description: "改正时为 true 保留旧记忆为 superseded 并建新条" },
         syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
       },
-      required: ["content"],
     },
   },
   {
-    name: "nex_memory_update", kind: "memory", command: "update", description: "更新已有记忆，或用 supersede=true 建新条取代旧记忆并保留历史。",
+    name: "nex_memory_delete", kind: "memory", command: "delete", description: "删除一条记忆（传 purge=true 彻底遗忘正文、历史版本和取代链；均会向用户发送 NexBot 审批确认卡）。",
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string", description: "记忆 ID" },
-        content: { type: "string" },
-        title: { type: "string" },
-        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
-        tags: { type: "array", items: { type: "string" } },
+        id: { type: "string", description: "记忆标识（可带或不带 memory: 前缀）" },
         expectedVersion: { type: "integer" },
-        supersede: { type: "boolean", description: "为 true 时保留旧记忆为 superseded 并建新条" },
-        syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
+        purge: { type: "boolean", description: "为 true 时彻底遗忘正文、历史版本和取代链" },
       },
-      required: ["id"],
-    },
-  },
-  {
-    name: "nex_memory_delete", kind: "memory", command: "delete", description: "删除一条记忆（会向用户发送 NexBot 审批确认卡，批准后软删除并清理索引）。",
-    inputSchema: {
-      type: "object",
-      properties: { id: { type: "string" }, expectedVersion: { type: "integer" } },
-      required: ["id"],
-    },
-  },
-  {
-    name: "nex_memory_forget", kind: "memory", command: "forget", description: "彻底遗忘一条记忆、历史版本和取代链（会向用户发送 NexBot 审批确认卡）。",
-    inputSchema: {
-      type: "object",
-      properties: { id: { type: "string" }, expectedVersion: { type: "integer" } },
       required: ["id"],
     },
   },
@@ -2377,10 +2377,6 @@ const TOOLS = [
         limit: { type: "integer" },
       },
     },
-  },
-  {
-    name: "nex_memory_show", kind: "memory", command: "show", description: "按标识查看记忆、事项页、知识库页或原始轮次。",
-    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
   },
   {
     name: "nex_memory_status", kind: "memory", command: "status", description: "查看 NexBot 记忆数量、向量覆盖率及本地 Embedding/Rerank 服务状态。",
@@ -2474,8 +2470,16 @@ const TOOLS = [
   },
 ];
 
+const LEGACY_TOOLS = [
+  { name: "nex_memory_recall", kind: "memory", command: "recall" },
+  { name: "nex_memory_show", kind: "memory", command: "show" },
+  { name: "nex_memory_create", kind: "memory", command: "create" },
+  { name: "nex_memory_update", kind: "memory", command: "update" },
+  { name: "nex_memory_forget", kind: "memory", command: "forget" },
+];
+
 const ACTIVE_TOOLS = IS_NATIVE_MODE ? TOOLS.filter((t) => NATIVE_LEAD_TOOL_NAMES.has(t.name)) : TOOLS;
-const ACTIVE_TOOL_BY_NAME = new Map(ACTIVE_TOOLS.map((t) => [t.name, t]));
+const ACTIVE_TOOL_BY_NAME = new Map((IS_NATIVE_MODE ? ACTIVE_TOOLS : [...ACTIVE_TOOLS, ...LEGACY_TOOLS]).map((t) => [t.name, t]));
 
 function makeTransportError(message, { notWritten, code } = {}) {
   return Object.assign(new Error(message), { notWritten: Boolean(notWritten), ...(code ? { code } : {}) });
@@ -2620,6 +2624,8 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
 
 async function invokeTool(tool, rawArgs, meta = null) {
   const args = { ...(rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}) };
+  const stripMemoryPrefix = (value) => (typeof value === "string" ? value.trim().replace(/^memory:/, "") : value);
+  let wireCommand = tool.command;
   if (tool.name === "nex_find") {
     const keys = Object.keys(args);
     const key = keys[0];
@@ -2627,6 +2633,34 @@ async function invokeTool(tool, rawArgs, meta = null) {
       return { ok: false, error: "query、open、source 必须且只能提供一个非空字符串" };
     }
     if (key !== "query") return invokeTool({ kind: "memory", command: "show" }, { id: args[key] }, meta);
+  } else if (tool.name === "nex_memory_save") {
+    if (args.content === undefined && typeof args.text === "string") {
+      args.content = args.text;
+    }
+    delete args.text;
+    const rawId = typeof args.id === "string" ? args.id.trim() : "";
+    if (rawId) {
+      if (/\\s|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]/u.test(rawId)) {
+        return { ok: false, error: "id 不能包含空白或中日韩文字；记录新记忆请省略 id 并传 content/text（CLI 用 nex memory save --text <内容>）" };
+      }
+      args.id = stripMemoryPrefix(rawId);
+      wireCommand = "update";
+    } else {
+      delete args.id;
+      if (args.supersede === true || args.expectedVersion !== undefined) {
+        return { ok: false, error: "supersede 和 expectedVersion 仅用于改正已有记忆，请传入 id" };
+      }
+      wireCommand = "create";
+    }
+  } else if (tool.name === "nex_memory_delete") {
+    if (args.purge !== undefined && typeof args.purge !== "boolean") {
+      return { ok: false, error: "purge 须为布尔值" };
+    }
+    if (typeof args.id === "string") args.id = stripMemoryPrefix(args.id);
+    if (args.purge === true) wireCommand = "forget";
+    delete args.purge;
+  } else if (tool.name === "nex_memory_update" || tool.name === "nex_memory_forget") {
+    if (typeof args.id === "string") args.id = stripMemoryPrefix(args.id);
   }
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
@@ -2672,9 +2706,9 @@ async function invokeTool(tool, rawArgs, meta = null) {
     }
   }
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  const timeoutMs = (kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (tool.command === "delete" || tool.command === "forget")) ? 560_000 : TIMEOUT_MS;
+  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : TIMEOUT_MS;
   const requestId = randomUUID();
-  const payload = { v: 1, kind, token, requestId, command: tool.command, args, ...(caller ? { caller } : {}) };
+  const payload = { v: 1, kind, token, requestId, command: wireCommand, args, ...(caller ? { caller } : {}) };
   const deadline = Date.now() + timeoutMs;
 
   const sendOnce = async (budgetMs) => {
