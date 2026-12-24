@@ -182,6 +182,24 @@ export interface LocalDeviceState { available: boolean; name?: string; status?: 
   /** Agent sessions of this computer (desktop client only). */
   cliAgents?: { available: boolean; enabled: boolean; hc: "starting" | "ready" | "error"; engines: Array<{ engine: "claude" | "codex"; version: string | null }> } }
 export interface ClientUpdateState { status: "idle" | "checking" | "current" | "downloading" | "ready" | "error" | "unsupported"; current?: string; version?: string; progress?: number; error?: string }
+export interface NativePhotoItem {
+  id: string;
+  name: string;
+  mime: string;
+  width: number;
+  height: number;
+  size: number;
+  thumbUrl: string;
+}
+export interface NativeEncodedPhoto {
+  name: string;
+  mime: string;
+  base64: string;
+}
+export interface NativeRecentPhotosResult {
+  permission: "granted" | "limited" | "denied";
+  items: NativePhotoItem[];
+}
 type Bridge = {
   cancelCliRequest?(id: string): void;
   platform?: "android" | "win32";
@@ -198,6 +216,11 @@ type Bridge = {
   notificationState?(): Promise<{ enabled: boolean; permission: boolean; explicit?: boolean }>;
   openNotificationSettings?(): Promise<unknown>;
   ensureMicrophone?(): Promise<string>;
+  recentPhotos?(requestPermission?: boolean): Promise<NativeRecentPhotosResult>;
+  openPhotoSettings?(): Promise<unknown>;
+  readPhotos?(ids: string[], original: boolean): Promise<NativeEncodedPhoto[]>;
+  pickGalleryPhotos?(maxCount: number, original: boolean): Promise<NativeEncodedPhoto[]>;
+  takePhoto?(original: boolean): Promise<NativeEncodedPhoto[]>;
   phoneState?(): Promise<{ status: string; count: number; review: boolean }>;
   phoneSettings?(): Promise<void>;
   deviceState?(): Promise<LocalDeviceState>;

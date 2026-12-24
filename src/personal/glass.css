@@ -242,8 +242,9 @@
 .rk-workspace .composer-model-trigger span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rk-workspace .composer-model-trigger svg { flex-shrink: 0; }
 .rk-workspace .composer-toolbar :is(.composer-model-trigger, .composer-context-trigger):is(:hover, [aria-expanded="true"]) { background: var(--wash); }
-.rk-workspace .composer-context-trigger { margin-inline-start: auto; flex: none; font-variant-numeric: tabular-nums; }
+.rk-workspace .composer-context-trigger { flex: none; font-variant-numeric: tabular-nums; }
 .rk-workspace .composer-toolbar-spacer { margin-inline-start: auto; flex: 1 1 auto; min-width: 0; }
+.rk-workspace .composer-photo-trigger { display: inline-grid; place-items: center; flex: none; }
 .rk-workspace .composer-add { order: 0; width: 34px; height: 34px; flex-basis: 34px; border: 0; background: transparent; color: var(--secondary-foreground); box-shadow: none; }
 .rk-workspace .composer-add:hover, .rk-workspace .composer-add[aria-expanded="true"] { background: var(--wash); color: var(--foreground); }
 .rk-workspace .composer .send { order: 2; width: 34px; height: 34px; flex-basis: 34px; background: var(--foreground); color: var(--background); box-shadow: none; transform: none; }

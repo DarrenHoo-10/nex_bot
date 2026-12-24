@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import NexClientKit
 
 // 新建会话 as a page, not a sheet: Hero mark + message box with three tabs in a row above it (the folder, the CLI,
@@ -440,6 +441,11 @@ struct AgentNewSessionPage: View {
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
     @State private var imageError = ""
+    #if os(iOS)
+    @State private var showPhotoTray = false
+    #else
+    @State private var showImageImporter = false
+    #endif
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     #endif
@@ -2124,6 +2130,7 @@ struct AgentNewSessionPage: View {
         let capRadius: CGFloat = 18
         #endif
         return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             if usesIntegratedTopCap {
                 desktopContextCap
                     .padding(.horizontal, 12)
@@ -2315,6 +2322,37 @@ struct AgentNewSessionPage: View {
                     .accessibilityValue(!canChoose ? modelPickerNote : (effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))"))
                     #endif
                     Spacer(minLength: 0)
+                    Button {
+                        #if os(iOS)
+                        picker = nil
+                        if !showPhotoTray { focused = false }
+                        withAnimation(.easeOut(duration: 0.16)) { showPhotoTray.toggle() }
+                        #else
+                        showImageImporter = true
+                        #endif
+                    } label: {
+                        #if os(iOS)
+                        Image(systemName: "photo")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(showPhotoTray ? Theme.brand : Theme.nexAgentMuted)
+                            .frame(width: 34, height: 34).hitSlop()
+                            .background(
+                                showPhotoTray ? Theme.brand.opacity(0.12) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        #else
+                        Image(systemName: "photo")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .frame(width: 32, height: 32)
+                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        #endif
+                    }
+                    .chatPress(.icon)
+                    .disabled(blocker != nil)
+                    .help("选择图片")
+                    .accessibilityLabel("选择图片")
                     if let client {
                         DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start,
                                         onInsert: markProgrammaticMessageInsert) { imageError = $0 }
@@ -2335,6 +2373,47 @@ struct AgentNewSessionPage: View {
             .padding(14)
         }
         .messageComposerSurface(focused: focused, dictation: dictation)
+        #if os(iOS)
+        .onChange(of: focused) { _, isFocused in
+            if isFocused { showPhotoTray = false }
+        }
+        if showPhotoTray {
+            InlinePhotoTray(
+                maxCount: max(0, ChatAttachment.maxCount - images.count),
+                disabled: blocker != nil,
+                onSend: { picked in
+                    var added = false
+                    for photo in picked {
+                        guard images.count < ChatAttachment.maxCount else {
+                            imageError = "最多添加 5 张图片"
+                            break
+                        }
+                        images.append(.init(name: photo.name, data: photo.data))
+                        added = true
+                    }
+                    if added && canStart { start() }
+                },
+                onError: { imageError = $0 },
+                onClose: { showPhotoTray = false }
+            )
+            .padding(.top, 6)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+        #else
+        .fileImporter(
+            isPresented: $showImageImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .failure(let cause):
+                imageError = cause.localizedDescription
+            case .success(let urls):
+                AgentComposerAdd.importImages(urls, to: &images, error: &imageError)
+            }
+        }
+        #endif
+        }
     }
 
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(activeCatalog.models, id: id) }

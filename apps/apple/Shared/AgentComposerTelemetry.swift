@@ -726,6 +726,9 @@ struct AgentTelemetryControl: View {
     var contextTitle = "上下文窗口"
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
+    var onPhoto: (() -> Void)? = nil
+    var photoActive = false
+    var photoDisabled = false
     /// Set on iOS: the composer draws the panel itself as Web's floating card above the box (no arrow), so this
     /// control only toggles it. Without it the panel is a popover (macOS).
     var panel: Binding<Bool>? = nil
@@ -794,6 +797,32 @@ struct AgentTelemetryControl: View {
                 .help(String(format: "提示词缓存命中率 %.1f%%", cache))
             }
             #endif
+
+            if let onPhoto {
+                Button(action: onPhoto) {
+                    #if os(iOS)
+                    Image(systemName: "photo")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(photoActive ? Theme.brand : Theme.nexAgentMuted)
+                        .frame(width: 34, height: 34).hitSlop()
+                        .background(
+                            photoActive ? Theme.brand.opacity(0.12) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                    #else
+                    Image(systemName: "photo")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(photoActive ? Theme.brand : Theme.nexAgentMuted)
+                        .frame(width: 32, height: 32)
+                        .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                    #endif
+                }
+                .chatPress(.icon)
+                .disabled(photoDisabled)
+                .help("选择图片")
+                .accessibilityLabel("选择图片")
+            }
 
             Button {
                 onPulse()
