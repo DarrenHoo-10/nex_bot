@@ -177,6 +177,11 @@ public extension CliRequest {
     }
 
     var permissionPreview: String {
+        if editsFiles, let preview = permissionContent.filePreview { return preview }
+        return singleActionPreview
+    }
+
+    private var singleActionPreview: String {
         let summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         if shell {
             let args = arguments
@@ -195,7 +200,11 @@ public extension CliRequest {
         return "要使用 " + (tool.isEmpty ? summary : tool)
     }
 
-    var permissionHeading: String { shell ? "要运行这条命令" : permissionPreview }
+    var permissionHeading: String { permissionHeading(content: permissionContent) }
+
+    func permissionHeading(content: PermissionContent) -> String {
+        shell ? "要运行这条命令" : content.fileHeading ?? singleActionPreview
+    }
 
     var permissionContent: PermissionContent {
         PermissionContent(detail: detail, summary: summary, shell: shell, editsFiles: editsFiles, tool: tool)
@@ -240,11 +249,12 @@ public struct WaitingSessionCards {
     public let secrets: [CliRequestRecord]
     public let modal: [CliRequestRecord]
 
-    public init(_ records: [CliRequestRecord], snoozed: [String: CliBoardWaitingSnooze.Entry], now: Int) {
+    public init(_ records: [CliRequestRecord], snoozed: [String: CliBoardWaitingSnooze.Entry], now: Int,
+                makeItem: (CliRequest) -> WaitingItem = WaitingItem.init) {
         let live = records.filter {
             !$0.closed && !$0.dismissed && $0.view.expiresAt > now &&
                 (snoozed["request:" + $0.id] == nil ||
-                 !CliBoardWaitingSnooze.isSnoozed(WaitingItem($0.view).board, in: snoozed, now: now))
+                 !CliBoardWaitingSnooze.isSnoozed(makeItem($0.view).board, in: snoozed, now: now))
         }
         secrets = live.filter { $0.view.kind == .secretFill || $0.view.kind == .secretReveal }
         modal = live.filter { $0.view.kind == .permission || $0.view.kind == .question }

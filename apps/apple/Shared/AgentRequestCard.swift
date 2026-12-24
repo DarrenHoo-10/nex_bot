@@ -993,7 +993,7 @@ private extension AgentRequestCard {
                     }
             } else if request.kind == .permission {
                 let content = actions.permission ?? request.permissionContent
-                WaitingHeading(title: request.permissionHeading)
+                WaitingHeading(title: request.permissionHeading(content: content))
                 PhonePermissionView(content: content, reason: request.reviewReason, limit: actions.limit,
                                     inConversation: actions.inConversation, deny: { submit(.deny) },
                                     allow: { submit(.allow) }, open: actions.open)

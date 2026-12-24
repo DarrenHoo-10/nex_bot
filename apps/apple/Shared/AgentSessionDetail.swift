@@ -2528,7 +2528,11 @@ struct AgentSessionDetail: View {
         let visibleModalCount: Int
         let inlineCards: [CliRequestRecord]
         #if os(iOS)
-        let phoneCards = WaitingSessionCards(pendingCards, snoozed: phoneNavigation?.inbox.snoozed ?? [:], now: PhoneWaitingInbox.now)
+        let waitingItem: (CliRequest) -> WaitingItem = { request in
+            phoneNavigation?.inbox.cache.item(request) ?? WaitingItem(request)
+        }
+        let phoneCards = WaitingSessionCards(pendingCards, snoozed: phoneNavigation?.inbox.snoozed ?? [:],
+                                             now: PhoneWaitingInbox.now, makeItem: waitingItem)
         #endif
         if AgentSessionLayout.isPhone {
             #if os(iOS)
@@ -2894,7 +2898,7 @@ struct AgentSessionDetail: View {
            !modalMinimized || phoneNavigation?.inbox.opening?.request?.key == key {
             ConversationWaitingOverlay(
                 agents: model, workspace: workspace,
-                candidates: phoneCards.modal.map { WaitingItem($0.view) }, preferredID: reopenedRequestID
+                candidates: phoneCards.modal.map { waitingItem($0.view) }, preferredID: reopenedRequestID
             ) { item, discuss in
                 minimizedRequestID = item.request?.id
                 if discuss { discussionFocusRequest += 1 }

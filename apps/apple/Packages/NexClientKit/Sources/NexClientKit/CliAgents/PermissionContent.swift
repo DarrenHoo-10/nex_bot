@@ -22,7 +22,20 @@ public struct PermissionContent: Sendable {
         return (args["file_path"], text)
     }
 
-    public private(set) var operations: [String] = []
+    public private(set) var fileOperations: [PermissionFileOperation] = []
+    public var operations: [String] { fileOperations.map(\.label) }
+    private var fileCount = 0
+
+    public var fileHeading: String? {
+        fileCount > 1 ? "要改动 \(fileCount) 个文件" : nil
+    }
+
+    public var filePreview: String? {
+        guard let fileHeading else { return nil }
+        let deleted = Set(fileOperations.filter(\.isDeletion).map(\.path)).count
+        return deleted > 0 ? "\(fileHeading)，删除 \(deleted) 个" : fileHeading
+    }
+
     public private(set) var originalDirectory: String?
     public private(set) var hasBody = false
 
@@ -77,7 +90,8 @@ public struct PermissionContent: Sendable {
                 guard !body.isEmpty else { return }
                 hasBody = TextDiff.looksLikePatch(text)
                 guard !clipped, let patch = PermissionPatch(text) else { return }
-                operations = patch.operations
+                fileOperations = patch.operations
+                fileCount = patch.paths.count
                 diffs = patch.files
                 raw = nil
             } else if key == "read" && (body == "Read file" || body.isEmpty) {
@@ -114,29 +128,31 @@ public struct PermissionContent: Sendable {
                let patchText = args[patchKey] as? String {
                 hasBody = TextDiff.looksLikePatch(patchText)
                 guard !clipped, let patch = PermissionPatch(patchText) else { return }
-                operations = patch.operations
+                fileOperations = patch.operations
+                fileCount = patch.paths.count
                 diffs = patch.files
                 args.removeValue(forKey: patchKey)
             } else if let changes = args["changes"] as? [String: Any], !changes.isEmpty {
                 hasBody = true
-                var labels: [String] = []
+                var labels: [PermissionFileOperation] = []
                 for path in changes.keys.sorted() {
                     guard let change = changes[path] as? [String: Any], !path.isEmpty,
                           let type = change["type"] as? String else { return }
                     switch type {
-                    case "delete": labels.append("删除 " + path)
+                    case "delete": labels.append(.delete(path))
                     case "add":
                         guard change["content"] is String else { return }
-                        labels.append("新增 " + path)
+                        labels.append(.add(path))
                     case "update":
                         let target = (change["move_path"] ?? change["movePath"]) as? String
-                        if let target, !target.isEmpty { labels.append("移动 \(path) → \(target)") }
-                        else if change["unified_diff"] is String || change["unifiedDiff"] is String { labels.append("修改 " + path) }
+                        if let target, !target.isEmpty { labels.append(.move(path, target)) }
+                        else if change["unified_diff"] is String || change["unifiedDiff"] is String { labels.append(.modify(path)) }
                         else { return }
                     default: return
                     }
                 }
-                operations = labels
+                fileOperations = labels
+                fileCount = changes.count
                 fields = Self.rows(changes, grant: false)
                 args.removeValue(forKey: "changes")
             } else {
@@ -152,6 +168,7 @@ public struct PermissionContent: Sendable {
                 }
                 args = args.filter { !consumed.contains($0.key) }
                 diffs = files
+                fileCount = Set(files.map(\.path)).count
             }
         } else if args.keys.allSatisfy({ ["description", "reason", "title", "cwd"].contains($0) }) {
             return

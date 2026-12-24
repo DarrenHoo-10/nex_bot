@@ -228,6 +228,9 @@ final class WaitingQueueTests: XCTestCase {
         XCTAssertEqual(patch.operations, ["删除 B", "移动 D → C"])
         XCTAssertEqual(patch.diffs.map(\.path), ["A"])
         XCTAssertFalse(patch.incomplete)
+        XCTAssertEqual(request.permissionHeading, "要改动 3 个文件")
+        XCTAssertEqual(WaitingItem(request).line, "要改动 3 个文件，删除 1 个")
+        XCTAssertEqual(patch.fileOperations.map(\.isDeletion), [true, false])
         XCTAssertEqual(TextDiff.parsePatch(request.detail!).map(\.path), ["A"])
         request.detail = "diff --git a/A b/C\nsimilarity index 100%\nrename from A\nrename to C"
         XCTAssertEqual(request.permissionContent.operations, ["移动 A → C"])
@@ -236,6 +239,10 @@ final class WaitingQueueTests: XCTestCase {
         XCTAssertEqual(request.permissionContent.raw, request.detail)
         request.detail = #"{"changes":{"B":{"type":"delete"},"D":{"type":"update","move_path":"C"}}}"#
         XCTAssertEqual(request.permissionContent.operations, ["删除 B", "移动 D → C"])
+        XCTAssertEqual(WaitingItem(request).line, "要改动 2 个文件，删除 1 个")
+        request.detail = "*** Begin Patch\n*** Update File: A\n*** Move to: B\n@@\n-x\n+y\n*** Add File: C\n+new\n*** End Patch"
+        XCTAssertEqual(request.permissionHeading, "要改动 2 个文件")
+        XCTAssertEqual(WaitingItem(request).line, "要改动 2 个文件")
         request.tool = "MultiEdit"
         request.detail = #"{"file_path":"A","edits":[{"old_string":"x","new_string":"y"},{"oops":true}]}"#
         XCTAssertTrue(request.permissionContent.incomplete)

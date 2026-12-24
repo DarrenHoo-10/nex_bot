@@ -16,7 +16,7 @@ struct PhonePermissionView: View {
         VStack(alignment: .leading, spacing: 0) {
             if let command = content.command {
                 WaitingDetail(text: command, limit: limit)
-            } else if !content.diffs.isEmpty || !content.operations.isEmpty {
+            } else if !content.diffs.isEmpty || !content.fileOperations.isEmpty {
                 WaitingScroll(limit: limit) { changes }
             } else if let raw = content.raw {
                 WaitingDetail(text: raw, limit: limit)
@@ -67,8 +67,9 @@ struct PhonePermissionView: View {
 
     private var changes: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(content.operations.enumerated()), id: \.offset) { _, operation in
-                Text(verbatim: operation).font(Theme.font(13, weight: .medium))
+            ForEach(Array(content.fileOperations.enumerated()), id: \.offset) { _, operation in
+                Text(verbatim: operation.label).font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(operation.isDeletion ? Theme.danger : Theme.ink)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             if !content.fields.isEmpty {
