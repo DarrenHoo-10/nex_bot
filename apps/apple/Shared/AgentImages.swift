@@ -430,6 +430,33 @@ struct AgentComposerAdd: View {
         }
         error = "图片压缩失败"
     }
+
+    static func importImages(_ urls: [URL], to images: inout [CliImageUpload], error: inout String) {
+        var firstError: String?
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let resource = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if resource?.isDirectory == true { continue }
+            let maxBytes = 32 * 1024 * 1024
+            if let size = resource?.fileSize, size > maxBytes {
+                firstError = firstError ?? "图片不能超过 32 MB"
+                continue
+            }
+            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
+                firstError = firstError ?? "无法读取所选图片"
+                continue
+            }
+            if bytes.count > maxBytes {
+                firstError = firstError ?? "图片不能超过 32 MB"
+                continue
+            }
+            var itemError = ""
+            append(name: url.lastPathComponent, bytes: bytes, to: &images, error: &itemError)
+            if !itemError.isEmpty { firstError = firstError ?? itemError }
+        }
+        if let firstError { error = firstError }
+    }
 }
 
 #if os(macOS)

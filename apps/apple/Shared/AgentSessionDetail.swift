@@ -8600,6 +8600,11 @@ private struct AgentComposer: View {
     #endif
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
+    #if os(iOS)
+    @State private var showPhotoTray = false
+    #else
+    @State private var showImageImporter = false
+    #endif
     @State private var goal: String? = nil
     @State private var effort: String?
     @State private var chosenModel = ""
@@ -9353,6 +9358,21 @@ private struct AgentComposer: View {
                     }
                     #endif
                     .zIndex(2)
+                #if os(iOS)
+                if showPhotoTray {
+                    InlinePhotoTray(
+                        maxCount: max(0, ChatAttachment.maxCount - images.count),
+                        disabled: sending || state.hasCompact,
+                        onSend: { picked in
+                            appendAndSendPickedPhotos(picked)
+                        },
+                        onError: { setSessionError($0, for: session.key) },
+                        onClose: { showPhotoTray = false }
+                    )
+                    .padding(.top, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                #endif
             }
             let compactError = sending || model.hasCompact(session.key) ? nil : state.compactIssue
             let generalError = compactError ?? (error.isEmpty ? nil : error)
@@ -9584,6 +9604,7 @@ private struct AgentComposer: View {
             dismissedSuggestionToken = ""
             #if os(iOS)
             contextOpen = false
+            showPhotoTray = false
             #endif
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             let canonical = AgentSendStore.shared.canonicalKey(for: nextKey)
@@ -10074,7 +10095,12 @@ private struct AgentComposer: View {
                         }
                         .layoutPriority(1)
                         // typing closes the context card, as a click outside does on Web
-                        .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
+                        .onChange(of: composerFocused) { _, focused in
+                            if focused {
+                                contextOpen = false
+                                showPhotoTray = false
+                            }
+                        }
                         .dictationHoldField(
                             controller: dictation,
                             client: client,
@@ -10191,6 +10217,28 @@ private struct AgentComposer: View {
                             contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
                             onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
                             compactDisabled: compactDisabled,
+                            onPhoto: {
+                                #if os(iOS)
+                                contextOpen = false
+                                if !showPhotoTray {
+                                    composerInput.cancelPendingFocus()
+                                    composerFocused = false
+                                }
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    showPhotoTray.toggle()
+                                }
+                                #else
+                                showImageImporter = true
+                                #endif
+                            },
+                            photoActive: {
+                                #if os(iOS)
+                                showPhotoTray
+                                #else
+                                false
+                                #endif
+                            }(),
+                            photoDisabled: sending || state.hasCompact,
                             panel: contextPanel
                         )
                         .id(session.key)
@@ -10255,7 +10303,42 @@ private struct AgentComposer: View {
                     .offset(x: -18, y: -24)
             }
         }
+        #if os(macOS)
+        .fileImporter(
+            isPresented: $showImageImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .failure(let cause):
+                setSessionError(cause.localizedDescription, for: session.key)
+            case .success(let urls):
+                var importError = ""
+                AgentComposerAdd.importImages(urls, to: &images, error: &importError)
+                if !importError.isEmpty { setSessionError(importError, for: session.key) }
+            }
+        }
+        #endif
     }
+
+    #if os(iOS)
+    private func appendAndSendPickedPhotos(_ picked: [InlinePickedPhoto]) {
+        guard !picked.isEmpty else { return }
+        var added = false
+        for photo in picked {
+            guard images.count < ChatAttachment.maxCount else {
+                setSessionError("最多添加 5 张图片", for: session.key)
+                break
+            }
+            images.append(.init(name: photo.name, data: photo.data))
+            added = true
+        }
+        if added {
+            publishLocalDraftSnapshot()
+            triggerSend()
+        }
+    }
+    #endif
 
     private var composerNotesPopover: some View {
         let rows = VStack(alignment: .leading, spacing: 0) {

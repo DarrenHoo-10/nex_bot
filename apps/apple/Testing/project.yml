@@ -149,6 +149,7 @@ targets:
       - path: ../NexBotiOS/Support.swift
       - path: ../NexBotiOS/ComputerPreviewModel.swift
       - path: ../NexBotiOS/ComputerPreviewViewer.swift
+      - path: ../NexBotiOS/InlinePhotoTray.swift
       - path: ../NexBotiOS/ToneSupport.swift
     settings:
       base:

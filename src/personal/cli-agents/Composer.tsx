@@ -3,7 +3,7 @@ import { Select } from "../ui";
 import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
+import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, Image as ImageIcon, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
 import { CLI_ERROR_TEXT, MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliErrorCode, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
 import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendOutcome, type SendRetry } from "./api";
@@ -35,6 +35,7 @@ import {
   type PastedTextCard,
 } from "../paste-cards";
 import { PastedTextCards } from "../components/PastedTextCards";
+import { isAndroidPhotoTraySupported, PhotoTray } from "../components/PhotoTray";
 import { useComposerAutosize } from "./composer-autosize";
 
 const drafts = new Map<string, { text: string; editedAt: number }>();
@@ -359,7 +360,9 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const [quotaChoice, setQuotaChoice] = useState<{ key: string; id: string }>();
   const selectedQuotaId = quotaChoice?.key === key ? quotaChoice.id : undefined;
   const [extra,setExtra]=useState(()=>getExtras(key));
-  const picker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
+  const [photoTrayOpen, setPhotoTrayOpen] = useState(false);
+  const pendingPhotoSubmitRef = useRef(false);
+  const picker=useRef<HTMLInputElement>(null),imagePicker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
   const editVersion = useRef(0);
   const changeExtra = useCallback((next: ComposerExtras) => {
     editVersion.current++;
@@ -367,17 +370,19 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     setExtra(next);
     setError((current) => (current ? "" : current));
   }, []);
-  function addFiles(files:File[]){
-    if(!files.length)return;
-    if(files.some(file=>!file.size)){setError("空文件无法上传");return}
-    if(files.some(file=>isPickedVideo(file) && file.size>CLI_VIDEO_MAX_BYTES)){setError("视频不能超过 25 MB");return}
-    if(files.some(file=>isPickedImage(file) && file.size>5*1024*1024)){setError("图片不能超过 5 MB");return}
-    if(files.some(file=>!isPickedMedia(file) && file.size>ATTACH_MAX)){setError("单个附件不能超过 8 MB");return}
+  function addFiles(files:File[]): boolean {
+    if(!files.length)return false;
+    if(files.some(file=>!file.size)){setError("空文件无法上传");return false}
+    if(files.some(file=>isPickedVideo(file) && file.size>CLI_VIDEO_MAX_BYTES)){setError("视频不能超过 25 MB");return false}
+    if(files.some(file=>isPickedImage(file) && file.size>5*1024*1024)){setError("图片不能超过 5 MB");return false}
+    if(files.some(file=>!isPickedMedia(file) && file.size>ATTACH_MAX)){setError("单个附件不能超过 8 MB");return false}
     const current=getExtras(key);
     const combined=[...current.files.map(entry=>entry.file), ...files];
     const media=combined.filter(isPickedMedia);
-    if(media.length>5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return}
+    const restoredMedia = current.restored.filter((entry) => entry.kind === "image" || entry.kind === "video").length;
+    if(media.length + restoredMedia > 5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return false}
     changeExtra({...current,files:[...current.files,...files.map(file=>({id:crypto.randomUUID(),file}))]});
+    return true;
   }
   const [text, setText] = useState(() => drafts.get(key)?.text ?? draft?.message ?? "");
   // On a key promotion the textarea state may still belong to the old key
@@ -486,7 +491,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     const saved = drafts.get(key);
     syncedKeyRef.current = key;
     skillRef.current = "";
-    setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
+    setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setPhotoTrayOpen(false);setSlashSearch(false);setExtra(getExtras(key));
     setFailedDraft(undefined);
     setError("");
     setNote("");
@@ -837,12 +842,37 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (pending.scrollEnd) el.scrollTop = el.scrollHeight;
   }, [text, draftRef]);
 
-  const toggleAdd = useCallback(() => setPanel((current) => (current === "add" ? null : "add")), []);
-  const toggleModel = useCallback(() => setPanel((current) => (current === "model" ? null : "model")), []);
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
+  useEffect(() => {
+    if (!pendingPhotoSubmitRef.current) return;
+    pendingPhotoSubmitRef.current = false;
+    void submitRef.current();
+  }, [extra.files]);
+  const handleTogglePhoto = useCallback(() => {
+    setPanel(null);
+    if (isAndroidPhotoTraySupported()) {
+      setPhotoTrayOpen((prev) => {
+        if (!prev) draftRef.current?.blur();
+        return !prev;
+      });
+      return;
+    }
+    imagePicker.current?.click();
+  }, [draftRef]);
+  const handleSendPhotos = useCallback((files: File[]) => {
+    if (!addFilesRef.current(files)) return;
+    setPhotoTrayOpen(false);
+    pendingPhotoSubmitRef.current = true;
+  }, []);
+
+  const toggleAdd = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "add" ? null : "add")); }, []);
+  const toggleModel = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "model" ? null : "model")); }, []);
   const handleModelOpenChange = useCallback((open: boolean) => {
+    if (open) setPhotoTrayOpen(false);
     setPanel((current) => (open ? "model" : current === "model" ? null : current));
   }, []);
-  const toggleContext = useCallback(() => setPanel((current) => (current === "context" ? null : "context")), []);
+  const toggleContext = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "context" ? null : "context")); }, []);
   const interruptActionRef = useRef(() => { void run(onInterrupt); });
   interruptActionRef.current = () => { void run(onInterrupt); };
   const handleInterrupt = useCallback(() => interruptActionRef.current(), []);
@@ -871,12 +901,16 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const draftGalleryIndex = draftGalleryKey ? draftImageItems.findIndex((item) => item.key === draftGalleryKey) : -1;
 
   return (
+    <>
     <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} data-has-header={header ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && !hideCompanions ? (
         <MemoPixelCompanions running={running} celebrateNonce={celebrateNonce ?? 0} active={companionsActive} />
       ) : null}
       {header}
       <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
+        const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
+      }}/>
+      <input type="file" accept="image/*" hidden multiple ref={imagePicker} aria-label="选择图片" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
       <PastedTextCards
@@ -927,6 +961,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           placeholder={showSuggestion ? "" : onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
           rows={1}
           value={text}
+          onFocus={() => setPhotoTrayOpen(false)}
           onChange={(event) => {
             const nextValue = event.target.value;
             change(nextValue);
@@ -1157,6 +1192,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         addOpen={panel === "add"}
         modelOpen={panel === "model"}
         contextOpen={panel === "context"}
+        photoActive={photoTrayOpen}
         draftRef={draftRef}
         busy={busy}
         draftBusy={Boolean(draft?.busy)}
@@ -1173,6 +1209,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         onToggleModel={toggleModel}
         onModelOpenChange={handleModelOpenChange}
         onToggleContext={toggleContext}
+        onTogglePhoto={handleTogglePhoto}
         onChoose={choose}
         onChangeText={change}
         onError={setError}
@@ -1187,6 +1224,21 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       {tooLarge ? <small role="alert" className="cli-composer-error">内容太长</small> : error ? <small role="alert" className="cli-composer-error">{error}</small> : null}
       {(onFloatSent || (mode.kind==="send" && mode.outside)) && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}
     </form>
+    {photoTrayOpen && isAndroidPhotoTraySupported() && !floating ? (
+      <PhotoTray
+        maxCount={Math.max(
+          0,
+          5
+            - extra.files.filter((entry) => isPickedMedia(entry.file)).length
+            - extra.restored.filter((entry) => entry.kind === "image" || entry.kind === "video").length,
+        )}
+        disabled={busy || Boolean(draft?.busy) || sending}
+        onSendFiles={handleSendPhotos}
+        onError={setError}
+        onClose={() => setPhotoTrayOpen(false)}
+      />
+    ) : null}
+    </>
   );
 }
 
@@ -1216,6 +1268,7 @@ interface ComposerToolbarProps {
   addOpen: boolean;
   modelOpen: boolean;
   contextOpen: boolean;
+  photoActive: boolean;
   draftRef: React.RefObject<HTMLTextAreaElement | null>;
   busy: boolean;
   draftBusy: boolean;
@@ -1232,6 +1285,7 @@ interface ComposerToolbarProps {
   onToggleModel(): void;
   onModelOpenChange(open: boolean): void;
   onToggleContext(): void;
+  onTogglePhoto(): void;
   onChoose(next: LaunchChoice): void;
   onChangeText(value: string): void;
   onError(message: string): void;
@@ -1242,9 +1296,9 @@ interface ComposerToolbarProps {
 const ComposerToolbar = memo(function ComposerToolbar({
   sessionKey, deviceId, engine, floating, review, model, effort, modelTrigger, liveModels, canOpenModelMenu,
   choice, runningModel, pickerOff, pickerNote, accountId, accounts, onSwitchAccount, onManageAccounts,
-  showSessionMeta, telemetry, selectedQuotaId, context, addOpen, modelOpen, contextOpen, draftRef,
+  showSessionMeta, telemetry, selectedQuotaId, context, addOpen, modelOpen, contextOpen, photoActive, draftRef,
   busy, draftBusy, sending, dictating, hasFailedDraft, canDictationSend, stopOnly, canSubmit, tooLarge,
-  queuesWhileBusy, hasUploadPreview, onToggleAdd, onToggleModel, onModelOpenChange, onToggleContext,
+  queuesWhileBusy, hasUploadPreview, onToggleAdd, onToggleModel, onModelOpenChange, onToggleContext, onTogglePhoto,
   onChoose, onChangeText, onError, onDictatingChange, onInterrupt,
 }: ComposerToolbarProps) {
   return (
@@ -1269,6 +1323,17 @@ const ComposerToolbar = memo(function ComposerToolbar({
             onTogglePanel={onToggleContext}
           />
         ) : null}
+        <button
+          type="button"
+          className="na-photo-trigger"
+          aria-label="选择图片"
+          title="选择图片"
+          aria-pressed={photoActive || undefined}
+          disabled={busy || draftBusy || sending}
+          onClick={onTogglePhoto}
+        >
+          <ImageIcon size={18} aria-hidden="true"/>
+        </button>
         {showSessionMeta ? <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={contextOpen} onClick={onToggleContext}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button> : null}
         </>}
       </>

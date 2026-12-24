@@ -49,6 +49,7 @@ struct ComposerView: View {
     @State private var showMentionsDismissed = false
     @State private var showFiles = false
     @State private var showPhotos = false
+    @State private var showPhotoTray = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var exportFile: SharedFile?
     @State private var exporting = false
@@ -241,6 +242,34 @@ struct ComposerView: View {
                             }
                             Spacer(minLength: 4)
 
+                            Button {
+                                if conversation.replyJob != nil {
+                                    actionError = "回复后台任务时不能附带文件"
+                                    return
+                                }
+                                actionError = nil
+                                menu = nil
+                                if !showPhotoTray {
+                                    composerFocused = false
+                                }
+                                withAnimation(IOSToneMotion.animation(IOSToneMotion.overlay, reduceMotion: reduceMotion)) {
+                                    showPhotoTray.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(showPhotoTray ? Theme.brand : Theme.muted)
+                                    .frame(width: 34, height: 34).hitSlop()
+                                    .background(
+                                        showPhotoTray ? Theme.brand.opacity(0.12) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                            }
+                            .chatPress(.icon)
+                            .disabled(conversation.isSending || conversation.isUploadingAttachments)
+                            .accessibilityLabel("选择图片")
+
                             if bot?.isExternalBot != true {
                                 ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                                     .fixedSize()
@@ -258,8 +287,29 @@ struct ComposerView: View {
                 }
             }
             .messageComposerSurface(focused: composerFocused, dictation: dictation)
-            .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
+            .onChange(of: [botID, conversation.replyJob?.id ?? ""]) {
+                dictation.cancel()
+                showPhotoTray = false
+            }
+            .onChange(of: composerFocused) { _, focused in
+                if focused { showPhotoTray = false }
+            }
+            .onChange(of: menu) { _, next in
+                if next != nil { showPhotoTray = false }
+            }
             .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID), hidden: hideCompanions))
+            if showPhotoTray {
+                InlinePhotoTray(
+                    maxCount: max(0, ChatAttachment.maxCount - conversation.attachments.count),
+                    disabled: conversation.isSending || conversation.isUploadingAttachments,
+                    onSend: { photos in
+                        Task { await sendPickedPhotos(photos) }
+                    },
+                    onError: { actionError = $0 },
+                    onClose: { showPhotoTray = false }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .animation(IOSToneMotion.animation(IOSToneMotion.overlay, reduceMotion: reduceMotion), value: menu)
@@ -628,6 +678,23 @@ struct ComposerView: View {
         for (index, provider) in providers.enumerated() {
             guard let picture = await Self.pastedPicture(provider) else { actionError = "剪贴板里没有可用的图片"; continue }
             await conversation.addAttachment(name: "粘贴的图片-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(picture.ext)", data: picture.data)
+        }
+    }
+
+    private func sendPickedPhotos(_ photos: [InlinePickedPhoto]) async {
+        guard !photos.isEmpty else { return }
+        if conversation.replyJob != nil {
+            actionError = "回复后台任务时不能附带文件"
+            return
+        }
+        actionError = nil
+        for photo in photos {
+            await conversation.addAttachment(name: photo.name, data: photo.data)
+        }
+        if !conversation.isUploadingAttachments,
+           conversation.attachments.allSatisfy({ $0.errorMessage == nil && !$0.isUploading }),
+           canSend {
+            await send()
         }
     }
 

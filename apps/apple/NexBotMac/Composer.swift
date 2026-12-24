@@ -125,6 +125,27 @@ struct Composer: View {
                                 .popover(isPresented: modelMenuOpen, arrowEdge: .bottom) { modelMenu }
                         }
                         Spacer(minLength: 8)
+                        Button {
+                            if conversation.replyJob != nil {
+                                menuError = "回复后台任务时不能附带文件"
+                                return
+                            }
+                            menuError = nil
+                            FilePanels.pickImages { urls in
+                                guard !urls.isEmpty else { return }
+                                Task { await conversation.addFiles(urls) }
+                            }
+                        } label: {
+                            Image(systemName: "photo")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 32, height: 32)
+                                .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        }
+                        .buttonStyle(TonePressStyle(.icon))
+                        .disabled(controlsDisabled || conversation.isUploadingAttachments)
+                        .help("选择图片")
+                        .accessibilityLabel("选择图片")
                         if bot?.isExternalBot != true {
                             ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                         }
