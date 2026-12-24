@@ -999,7 +999,9 @@ private extension AgentRequestCard {
                                     allow: { submit(.allow) }, open: actions.open)
                 WaitingLinks {
                     Button("稍后", action: actions.later)
-                    if !content.incomplete { Button("打开会话", action: actions.open) }
+                    if !actions.inConversation && !content.incomplete {
+                        Button("打开会话", action: actions.open)
+                    }
                     Button("先聊两句") { submit(.discuss) }
                     if !content.incomplete && request.offersAlways {
                         Button("本会话都允许") { submit(.allow, always: true) }
@@ -1007,7 +1009,10 @@ private extension AgentRequestCard {
                 }
             } else {
                 WaitingHeading(title: WaitingItem(request).line)
-                WaitingLinks { Button("打开会话", action: actions.open) }
+                WaitingLinks {
+                    if actions.inConversation { Button("稍后", action: actions.later) }
+                    else { Button("打开会话", action: actions.open) }
+                }
             }
             if !error.isEmpty { Text(error).font(Theme.font(13)).foregroundStyle(Theme.danger) }
         }
@@ -1084,7 +1089,7 @@ private extension AgentRequestCard {
                 }
                 if index > 0 { Button("上一题") { goToStep(index - 1, total: questions.count) } }
                 Button("稍后", action: actions.later)
-                Button("打开会话", action: actions.open)
+                if !actions.inConversation { Button("打开会话", action: actions.open) }
                 Menu("更多") {
                     Button("先聊两句") { submit(.discuss) }
                     Button("跳过") { submit(.skip) }

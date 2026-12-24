@@ -49,7 +49,7 @@ struct ApprovalCard: View {
                 })
                 WaitingLinks {
                     Button("稍后", action: actions.later)
-                    Button("打开对话", action: actions.open)
+                    if !actions.inConversation { Button("打开对话", action: actions.open) }
                 }
             } else {
                 WaitingHeading(title: WaitingItem(approval).line)
@@ -61,12 +61,15 @@ struct ApprovalCard: View {
                     WaitingDecisionButtons(deny: { run(.deny) }, allow: { run(.allowOnce) })
                     WaitingLinks {
                         Button("稍后", action: actions.later)
-                        Button("打开对话", action: actions.open)
+                        if !actions.inConversation { Button("打开对话", action: actions.open) }
                         Button("先聊两句") { run(.discuss) }
                         if approval.canRemember { Button("始终允许") { run(.allowAlways) } }
                     }
                 } else {
-                    WaitingLinks { Button("打开对话", action: actions.open) }
+                    WaitingLinks {
+                        if actions.inConversation { Button("稍后", action: actions.later) }
+                        else { Button("打开对话", action: actions.open) }
+                    }
                 }
             }
             if !failure.isEmpty { Text(failure).font(Theme.font(13)).foregroundStyle(Theme.danger) }
