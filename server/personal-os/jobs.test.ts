@@ -527,7 +527,7 @@ describe('Background jobs in disposable Core fixtures', () => {
       DROP TABLE device_resource_leases; DROP TABLE job_tool_receipts; DROP TABLE agent_job_reports; DROP TABLE agent_jobs; DROP TRIGGER todo_task_ended;
       CREATE TABLE agent_task_links_old (task_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES agent_inboxes(bot_id), origin TEXT NOT NULL CHECK(origin IN ('owner','routine')), source_key TEXT NOT NULL UNIQUE, FOREIGN KEY(task_id,bot_id) REFERENCES tasks(id,bot_id)) STRICT;
       INSERT INTO agent_task_links_old SELECT * FROM agent_task_links; DROP TABLE agent_task_links; ALTER TABLE agent_task_links_old RENAME TO agent_task_links;
-      ${oldTrigger} DELETE FROM schema_migrations WHERE version IN (43,107);`);
+      ${oldTrigger} DELETE FROM schema_migrations WHERE version IN (43,107,135);`);
     const links = app.store.all('SELECT * FROM agent_task_links ORDER BY task_id'), todos = app.store.all('SELECT * FROM todos ORDER BY id');
     expect(String(app.store.get("SELECT sql FROM sqlite_master WHERE name='agent_task_links'")?.sql)).not.toContain("'job'");
     app = await f.restart();

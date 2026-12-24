@@ -321,34 +321,14 @@ export class JobModule {
   /** The main chat's read-only view of its jobs: the open ones and the latest published reports. */
   context(botId: string, currentTaskId?: string) {
     const jobs = this.openFor(botId,true).map((job) => ({ id: job.id, title: job.title, stage: job.stage, ...(job.progress ? { progress: job.progress } : {}), ...(job.stage === "question" && job.latestReport?.question ? { question: job.latestReport.question } : {}) }));
-    const prevOwner = currentTaskId
-      ? this.store.get(
-          `SELECT t.ended_at,
-                  (SELECT MAX(m.seq) FROM agent_messages m WHERE m.task_id=t.id AND m.bot_id=t.bot_id) AS max_seq
-           FROM tasks t JOIN agent_task_links l ON l.task_id=t.id
-           WHERE l.bot_id=? AND l.origin='owner' AND t.id<>? AND t.ended_at IS NOT NULL
-             AND t.rowid < COALESCE((SELECT rowid FROM tasks WHERE id=?), 9223372036854775807)
-             AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=t.conversation_id)
-           ORDER BY t.ended_at DESC, t.rowid DESC LIMIT 1`,
-          botId,
-          currentTaskId,
-          currentTaskId,
-        )
-      : this.store.get(
-          `SELECT t.ended_at,
-                  (SELECT MAX(m.seq) FROM agent_messages m WHERE m.task_id=t.id AND m.bot_id=t.bot_id) AS max_seq
-           FROM tasks t JOIN agent_task_links l ON l.task_id=t.id
-           WHERE l.bot_id=? AND l.origin='owner' AND t.ended_at IS NOT NULL
-             AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=t.conversation_id)
-           ORDER BY t.ended_at DESC, t.rowid DESC LIMIT 1`,
-          botId,
-        );
-    const prevEndedAt = prevOwner?.ended_at == null ? null : Number(prevOwner.ended_at);
-    const prevMaxSeq = prevOwner?.max_seq == null ? null : Number(prevOwner.max_seq);
-    const jobReports = this.store.all("SELECT m.id,m.seq,m.content,m.created_at,r.job_id,r.state,r.detail FROM visible_agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM job_archive_state a WHERE a.job_id=r.job_id AND a.archived_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
+    // Reports that arrived since the last finished main turn are new to the main chat: they carry their detail.
+    const seenUntil = Number(this.store.get(`SELECT MAX(t.ended_at) n FROM tasks t JOIN agent_task_links l ON l.task_id=t.id
+      WHERE l.bot_id=? AND l.origin='owner' AND t.id<>? AND t.ended_at IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=t.conversation_id)`, botId, currentTaskId ?? "")?.n ?? 0);
+    const jobReports = this.store.all("SELECT m.id,m.content,m.created_at,r.job_id,r.state,r.detail FROM visible_agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM job_archive_state a WHERE a.job_id=r.job_id AND a.archived_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
       .map((row) => {
         const detail = typeof row.detail === "string" ? row.detail.trim() : "";
-        const isFresh = prevEndedAt === null || Number(row.created_at) > prevEndedAt || (prevMaxSeq !== null && Number(row.created_at) === prevEndedAt && Number(row.seq) > prevMaxSeq);
+        const isFresh = Number(row.created_at) >= seenUntil;
         return {
           ref: `message:${row.id}`,
           jobId: row.job_id,

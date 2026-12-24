@@ -1450,14 +1450,9 @@ CREATE TABLE personal_connector_deliveries (
         }
         this.db.exec("DROP TABLE IF EXISTS conversation_working_notes;");
       }
-      if (this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_job_reports'") && !this.get("SELECT 1 FROM pragma_table_info('agent_job_reports') WHERE name='detail'")) {
-        this.db.exec("ALTER TABLE agent_job_reports ADD COLUMN detail TEXT;");
-      }
+      if (!this.get("SELECT 1 FROM pragma_table_info('agent_job_reports') WHERE name='detail'")) this.db.exec("ALTER TABLE agent_job_reports ADD COLUMN detail TEXT;");
       this.insert("schema_migrations", { version: 135, checksum: hash(noteItemsSchema + "agent_job_reports.detail"), applied_at: now() });
     });
-    if (this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_job_reports'") && !this.get("SELECT 1 FROM pragma_table_info('agent_job_reports') WHERE name='detail'")) {
-      this.db.exec("ALTER TABLE agent_job_reports ADD COLUMN detail TEXT;");
-    }
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

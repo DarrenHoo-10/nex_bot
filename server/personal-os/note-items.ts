@@ -434,24 +434,8 @@ export function applyModelNoteChanges(
     }
   });
 
-  const active = listActiveNoteItems(store, conversationId);
-  const formatted = formatNoteItemList(active, false);
-  const overReminder = formatted ? tokens(formatted) > NOTE_REMINDER_TOKENS : false;
-  return {
-    saved: true,
-    added,
-    edited,
-    removed,
-    items: active.map((item) => ({
-      id: item.id,
-      kind: item.kind,
-      text: item.text,
-      ...(item.source ? { source: item.source } : {}),
-    })),
-    ...(overReminder
-      ? { notice: `当前工作笔记已超过 ${NOTE_REMINDER_TOKENS} Token，请及时删掉过时的 open 和 fact 条目。` }
-      : {}),
-  };
+  // Only the ids go back: the next request carries the whole current note anyway, and this result stays in the history.
+  return { saved: true, added, edited, removed };
 }
 
 /** Lenient parser for summarizer `noteChanges`: invalid individual items are dropped without failing compaction. */

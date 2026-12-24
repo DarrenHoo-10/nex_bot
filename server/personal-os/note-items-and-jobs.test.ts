@@ -527,7 +527,7 @@ describe('Itemized conversation working notes', () => {
       canMutateRule: true,
     });
     expect(res.saved).toBe(true);
-    expect(res.notice).toContain(`${NOTE_REMINDER_TOKENS} Token`);
+    expect(res).toEqual({ saved: true, added: ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'], edited: [], removed: [] });
     const rendered = formatWorkingNote(app.store, conv)!;
     expect(tokens(rendered)).toBeGreaterThan(NOTE_REMINDER_TOKENS);
     for (let i = 0; i < 6; i++) expect(rendered).toContain(`项${i}-${body}`);
