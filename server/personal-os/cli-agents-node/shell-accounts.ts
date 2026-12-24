@@ -2,8 +2,8 @@
 //   alias cc="ANTHROPIC_BASE_URL=https://api.example.com ANTHROPIC_AUTH_TOKEN=sk-… claude"
 // The user's shell prints its definitions and this module reads them. None of them is run.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CLI_ACCOUNT_LIMITS, cliApiBaseUrl } from "../../../shared/cli-accounts.ts";
@@ -33,7 +33,9 @@ export interface ShellDump {
 
 const DUMP_TIMEOUT_MS = 12_000;
 const DUMP_LIMIT = 16 * 1024 * 1024;
+const SETTINGS_MAX_BYTES = 1024 * 1024;
 const MAX_DEPTH = 6;
+const PROCESS_KEY = randomBytes(32);
 const OFFICIAL = { claude: "https://api.anthropic.com", codex: "https://api.openai.com/v1" } as const;
 
 /** Settings worth keeping from an alias. The endpoint, key and model have their own fields. */
@@ -42,6 +44,8 @@ const DROPPED_ENV = new Set<string>([
   ...CLAUDE_STRIP_ENV_VARS,
   "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
   "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+  // `BASH_ENV` runs an arbitrary script in every non-interactive bash subshell.
+  "BASH_ENV",
   // NexBot reads the terminal's normal screen to know when Claude Code is waiting.
   "CLAUDE_CODE_NO_FLICKER",
 ]);
@@ -166,7 +170,9 @@ function findStart(commands: Word[][], aliases: Map<string, string>, vars: Vars,
       const text = expand(command[i], vars);
       if (text === "env") {
         while (expand(command[i + 1] ?? { parts: [null], quoted: false }, vars) === "-u") {
-          env.delete(expand(command[i + 2], vars) ?? "");
+          const target = command[i + 2];
+          if (!target) break;
+          env.delete(expand(target, vars) ?? "");
           i += 2;
         }
       } else if (!["command", "exec", "nohup", "noglob", "builtin", "time", "{", "then", "do", "else"].includes(text ?? "")) break;
@@ -227,17 +233,58 @@ function option(args: readonly (string | null)[], names: readonly string[]): str
   return out;
 }
 
+function readBoundedRegularFile(file: string, maxBytes: number): string | null {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(file, flags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(st.size, 4096), 64 * 1024));
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return null;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function settingsEnv(value: string | undefined, homedir: string): Record<string, string> {
   if (!value) return {};
   try {
-    const file = value.replace(/^~(?=\/)/, homedir);
-    const text = value.trimStart().startsWith("{") ? value : statSync(file).size <= 1024 * 1024 ? readFileSync(file, "utf8") : "{}";
-    const env = (JSON.parse(text) as { env?: unknown }).env;
-    if (!env || typeof env !== "object") return {};
+    let text: string;
+    if (value.trimStart().startsWith("{")) {
+      if (Buffer.byteLength(value, "utf8") > SETTINGS_MAX_BYTES) return {};
+      text = value;
+    } else {
+      const file = value.replace(/^~(?=\/)/, homedir);
+      if (!path.isAbsolute(file)) return {};
+      const loaded = readBoundedRegularFile(file, SETTINGS_MAX_BYTES);
+      if (loaded === null) return {};
+      text = loaded;
+    }
+    const parsed = JSON.parse(text) as { env?: unknown };
+    const env = parsed && typeof parsed === "object" ? parsed.env : undefined;
+    if (!env || typeof env !== "object" || Array.isArray(env)) return {};
     return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
   } catch {
     return {};
   }
+}
+
+function safeConfigDir(raw: string | undefined, homedir: string): string | undefined {
+  const trimmed = raw?.trim();
+  // oxlint-disable-next-line eslint/no-control-regex
+  if (!trimmed || /[\0-\x1f\x7f]/.test(trimmed) || /^[\\/]{2}/.test(trimmed)) return undefined;
+  const expanded = trimmed === "~" ? homedir : trimmed.replace(/^~(?=\/)/, homedir);
+  if (!path.isAbsolute(expanded) || /^[\\/]{2}/.test(expanded) || expanded.length > CLI_ACCOUNT_LIMITS.dir) return undefined;
+  return expanded;
 }
 
 function launchOf(name: string, start: Start, homedir: string): ShellLaunch | null {
@@ -268,9 +315,9 @@ function launchOf(name: string, start: Start, homedir: string): ShellLaunch | nu
   if (!key || key.length > CLI_ACCOUNT_LIMITS.apiKey || !/^[\x21-\x7e]+$/.test(key)) return null;
   const address = cliApiBaseUrl(baseUrl ?? OFFICIAL[start.engine]);
   if (!address) return null;
-  const configDir = start.engine === "claude" ? env.CLAUDE_CONFIG_DIR : env.CODEX_HOME;
+  const configDir = safeConfigDir(start.engine === "claude" ? env.CLAUDE_CONFIG_DIR : env.CODEX_HOME, homedir);
   return {
-    id: createHash("sha256").update(JSON.stringify([name, start.engine, address, key])).digest("hex").slice(0, 24),
+    id: createHmac("sha256", PROCESS_KEY).update(JSON.stringify([name, start.engine, address, key])).digest("hex").slice(0, 24),
     name: name.slice(0, CLI_ACCOUNT_LIMITS.name),
     engine: start.engine,
     baseUrl: address,
@@ -288,12 +335,16 @@ export function parseShellLaunches(dump: ShellDump, homedir: string): ShellLaunc
   const none: Vars = new Map();
   const aliases = new Map<string, string>();
   for (const command of shellCommands(dump.aliases)) {
-    const [head, ...rest] = command.map((word) => expand(word, none));
-    if (head !== "alias") continue;
-    // `alias -g X=…` and `alias -s X=…` are not commands.
-    const definition = rest.find((word) => word !== "--") ?? "";
-    const at = definition?.indexOf("=") ?? -1;
-    if (at > 0 && !definition!.startsWith("-")) aliases.set(definition!.slice(0, at), definition!.slice(at + 1));
+    try {
+      const [head, ...rest] = command.map((word) => expand(word, none));
+      if (head !== "alias") continue;
+      // `alias -g X=…` and `alias -s X=…` are not commands.
+      const definition = rest.find((word) => word !== "--") ?? "";
+      const at = definition?.indexOf("=") ?? -1;
+      if (at > 0 && !definition!.startsWith("-")) aliases.set(definition!.slice(0, at), definition!.slice(at + 1));
+    } catch {
+      // Skip malformed alias line so one bad entry never aborts scanning.
+    }
   }
   const bodies: [string, string][] = [...aliases];
   for (const match of dump.functions.matchAll(/^([^\s()]+) \(\)\s*\{\s*\n([\s\S]*?)^\}/gm)) {
@@ -301,12 +352,16 @@ export function parseShellLaunches(dump: ShellDump, homedir: string): ShellLaunc
   }
   const out: ShellLaunch[] = [];
   for (const [name, body] of bodies) {
-    const env: Vars = new Map(Object.entries(dump.env));
-    // Only what the definition itself sets describes it; the shell's exported variables just fill in `$NAME`.
-    const start = findStart(shellCommands(body), aliases, env, new Map());
-    const launch = start && launchOf(name, start, homedir);
-    if (launch && !out.some((entry) => entry.id === launch.id)) out.push(launch);
-    if (out.length === CLI_ACCOUNT_LIMITS.shellImports) break;
+    try {
+      const env: Vars = new Map(Object.entries(dump.env));
+      // Only what the definition itself sets describes it; the shell's exported variables just fill in `$NAME`.
+      const start = findStart(shellCommands(body), aliases, env, new Map());
+      const launch = start && launchOf(name, start, homedir);
+      if (launch && !out.some((entry) => entry.id === launch.id)) out.push(launch);
+      if (out.length === CLI_ACCOUNT_LIMITS.shellImports) break;
+    } catch {
+      // Skip malformed alias or function body so one bad entry never aborts scanning.
+    }
   }
   return out;
 }
@@ -323,9 +378,9 @@ function loginShell(env: NodeJS.ProcessEnv): string {
 /** Starts the user's shell the way a terminal does, so its startup files define what they define there. */
 export function readShellDump(env: NodeJS.ProcessEnv = process.env): Promise<ShellDump> {
   const shell = loginShell(env);
-  const mark = `nexbot-${createHash("sha256").update(`${process.pid}:${Date.now()}`).digest("hex").slice(0, 16)}`;
-  const list = path.basename(shell) === "zsh" ? "alias -L" : "alias -p";
-  const script = `printf '\\n%s\\n' ${mark}; ${list}; printf '\\n%s\\n' ${mark}; typeset -f; printf '\\n%s\\n' ${mark}; command env -0; printf '\\n%s\\n' ${mark}`;
+  const mark = `nexbot-${randomBytes(12).toString("hex")}`;
+  const list = path.basename(shell) === "zsh" ? "\\builtin \\alias -L" : "\\builtin \\alias -p";
+  const script = `\\builtin \\printf '\\n%s\\n' ${mark}; ${list}; \\builtin \\printf '\\n%s\\n' ${mark}; \\builtin \\typeset -f; \\builtin \\printf '\\n%s\\n' ${mark}; \\command \\env -0; \\builtin \\printf '\\n%s\\n' ${mark}`;
   return new Promise((resolve, reject) => {
     // Its own session: an interactive shell would otherwise take over this process's terminal.
     const child = spawn(shell, ["-ilc", script], { env: { ...env, TERM: "dumb" }, stdio: ["ignore", "pipe", "ignore"], detached: true });

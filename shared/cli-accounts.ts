@@ -194,22 +194,30 @@ const optInt = (o: Rec, k: string, min: number, max: number): number | undefined
 const oneOf = <T extends string>(v: unknown, list: readonly T[]): T | null =>
   typeof v === "string" && (list as readonly string[]).includes(v) ? (v as T) : null;
 
-/** The base URL a CLI appends its own paths to, or null. Credentials, queries and fragments are refused. */
+// Matches CLI_MODEL_RE in shared/cli-agents.ts (kept local to avoid a circular runtime import).
+const API_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,199}$/;
+// Characters cmd.exe still interprets when a Windows .cmd shim receives an argument.
+const CMD_META_RE = /[&|<>^%!"\r\n]/;
+
+/** The base URL a CLI appends its own paths to, or null. Credentials, queries, fragments and cmd.exe metacharacters are refused. */
 export function cliApiBaseUrl(value: unknown): string | null {
   const raw = str(value, CLI_ACCOUNT_LIMITS.url, 1)?.trim();
-  if (!raw || /\s/.test(raw)) return null;
+  if (!raw || /\s/.test(raw) || CMD_META_RE.test(raw)) return null;
   let url: URL;
   try { url = new URL(raw); } catch { return null; }
   if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.search || url.hash) return null;
-  return url.href.replace(/\/+$/, "");
+  const href = url.href.replace(/\/+$/, "");
+  if (CMD_META_RE.test(href)) return null;
+  return href;
 }
 
-function parseApi(value: unknown): CliAccountApi | null {
+export function parseCliAccountApi(value: unknown): CliAccountApi | null {
   if (!isRec(value)) return null;
   const baseUrl = cliApiBaseUrl(value.baseUrl);
   const keyHint = str(value.keyHint, CLI_ACCOUNT_LIMITS.keyHint);
   const model = optStr(value, "model", CLI_ACCOUNT_LIMITS.model, 1);
   if (!baseUrl || keyHint === null || model === null) return null;
+  if (model !== undefined && !API_MODEL_RE.test(model)) return null;
   return clean({ baseUrl, keyHint, model });
 }
 
@@ -219,17 +227,19 @@ function parseApiInput(value: unknown): CliAccountApiInput | null {
   const key = optStr(value, "key", CLI_ACCOUNT_LIMITS.apiKey, 1);
   const model = optStr(value, "model", CLI_ACCOUNT_LIMITS.model);
   if (!baseUrl || key === null || model === null) return null;
+  const trimmedKey = key?.trim();
+  const trimmedModel = model?.trim();
   // Sent as an HTTP header, so nothing outside visible ASCII can be right.
-  if (key !== undefined && !/^[\x21-\x7e]+$/.test(key.trim())) return null;
-  if (model !== undefined && !/^[\x21-\x7e]*$/.test(model.trim())) return null;
-  return clean({ baseUrl, key: key?.trim(), model: model?.trim() });
+  if (trimmedKey !== undefined && !/^[\x21-\x7e]+$/.test(trimmedKey)) return null;
+  if (trimmedModel !== undefined && trimmedModel !== "" && !API_MODEL_RE.test(trimmedModel)) return null;
+  return clean({ baseUrl, key: trimmedKey, model: trimmedModel });
 }
 
 export function parseCliShellImports(value: unknown): CliShellImport[] | null {
   if (!Array.isArray(value) || value.length > CLI_ACCOUNT_LIMITS.shellImports) return null;
   const out: CliShellImport[] = [];
   for (const entry of value) {
-    const api = parseApi(entry);
+    const api = parseCliAccountApi(entry);
     if (!api || !isRec(entry)) return null;
     const id = str(entry.id, CLI_ACCOUNT_LIMITS.flowId, 1);
     const name = str(entry.name, CLI_ACCOUNT_LIMITS.name, 1);
@@ -291,7 +301,7 @@ export function parseCliAccountView(value: unknown): CliAccountView | null {
       weekly.push(parsed);
     }
   }
-  const api = has(value, "api") ? parseApi(value.api) : undefined;
+  const api = has(value, "api") ? parseCliAccountApi(value.api) : undefined;
   if (api === null || (has(value, "team") && typeof value.team !== "boolean")) return null;
   return clean({
     id: value.id,

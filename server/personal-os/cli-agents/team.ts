@@ -1855,21 +1855,45 @@ export class CliAgentTeamScheduler {
     return this.hub.accounts(deviceId).filter((account) => account.engine === engine && (account.isDefault || account.team));
   }
 
-  /** Finds `--account <name or ID>`. An account the user has not allowed is refused by name, so the lead can say so. */
+  /** Strict ID-only check used on post-async revalidation and queued worker launch (never falls back to name). */
+  private isTeamAccountAllowedById(deviceId: string, engine: CliEngine, accountId: string): boolean {
+    if (!this.hub.hasFeature(deviceId, "accountApi")) return false;
+    return this.teamAccounts(deviceId, engine).some((entry) => entry.id === accountId);
+  }
+
+  /** Finds `--account <name or ID>`. Prefers exact ID match before case-insensitive name match. */
   private selectAccount(deviceId: string, engine: CliEngine, raw: unknown): { ok: true; account?: CliAccountView } | { ok: false; error: string } {
     const wanted = asStr(raw, 128).trim();
     if (!wanted) return { ok: true };
     if (!this.hub.hasFeature(deviceId, "accountApi")) return { ok: false, error: CLI_OUTDATED_TEXT };
-    const matches = (account: CliAccountView) => account.id === wanted || account.name.toLowerCase() === wanted.toLowerCase();
-    const account = this.teamAccounts(deviceId, engine).find(matches);
-    if (account) return { ok: true, account };
-    const closed = this.hub.accounts(deviceId).some((entry) => entry.engine === engine && matches(entry));
+    const allowed = this.teamAccounts(deviceId, engine);
+    const byId = allowed.find((account) => account.id === wanted);
+    if (byId) return { ok: true, account: byId };
+    const allEngine = this.hub.accounts(deviceId).filter((entry) => entry.engine === engine);
+    if (allEngine.some((entry) => entry.id === wanted)) {
+      return {
+        ok: false,
+        error: `「${wanted}」没有开启「允许协作使用」。请让用户在该电脑的账号管理里开启，不要改用其他方式启动。`,
+      };
+    }
+    const lower = wanted.toLowerCase();
+    const byName = allowed.find((account) => account.name.toLowerCase() === lower);
+    if (byName) return { ok: true, account: byName };
+    const closed = allEngine.some((entry) => entry.name.toLowerCase() === lower);
     return {
       ok: false,
       error: closed
         ? `「${wanted}」没有开启「允许协作使用」。请让用户在该电脑的账号管理里开启，不要改用其他方式启动。`
         : `${ENGINE_DISPLAY[engine]} 没有名为「${wanted}」的账号。运行 \`nex agents\` 查看可用账号。`,
     };
+  }
+
+  private safeApiHost(baseUrl: string): string {
+    try {
+      return new URL(baseUrl).host;
+    } catch {
+      return "";
+    }
   }
 
   private async fetchModelsForEngine(deviceId: string, engine: CliEngine, accountId?: string): Promise<CliModelCatalog | null> {
@@ -1993,11 +2017,14 @@ export class CliAgentTeamScheduler {
       enabled,
       permissions: [DISPATCH_PERMISSIONS],
       defaultPermission: DISPATCH_PERMISSIONS,
-      ...(enabled ? { accounts: this.teamAccounts(targetDeviceId, engine).map((account) => ({
-        name: account.name,
-        ...(account.isDefault ? { default: true } : {}),
-        ...(account.api ? { api: new URL(account.api.baseUrl).host, ...(account.api.model ? { model: account.api.model } : {}) } : {}),
-      })) } : {}),
+      ...(enabled ? { accounts: this.teamAccounts(targetDeviceId, engine).map((account) => {
+        const apiHost = account.api ? this.safeApiHost(account.api.baseUrl) : "";
+        return {
+          name: account.name,
+          ...(account.isDefault ? { default: true } : {}),
+          ...(account.api ? { ...(apiHost ? { api: apiHost } : {}), ...(account.api.model ? { model: account.api.model } : {}) } : {}),
+        };
+      }) } : {}),
       ...(catalog?.current ? { currentModel: catalog.current } : {}),
       ...(catalog?.models.length
         ? {
@@ -2180,7 +2207,20 @@ export class CliAgentTeamScheduler {
     const targetDeviceId = initialTarget.id;
     const targetPlatform = initialTarget.platform;
 
-    const chosenAccount = this.selectAccount(targetDeviceId, engine, args.account);
+    const chosenAccount = retry
+      ? (args.account === undefined
+          ? { ok: true as const, account: undefined }
+          : (() => {
+              const wanted = asStr(args.account, 128).trim();
+              if (!wanted) return { ok: true as const, account: undefined };
+              const found = this.isTeamAccountAllowedById(targetDeviceId, engine, wanted)
+                ? this.teamAccounts(targetDeviceId, engine).find((entry) => entry.id === wanted)
+                : undefined;
+              return found
+                ? { ok: true as const, account: found }
+                : { ok: false as const, error: "所选账号已移除或不再允许协作使用" };
+            })())
+      : this.selectAccount(targetDeviceId, engine, args.account);
     if (!chosenAccount.ok) return chosenAccount;
     const accountId = chosenAccount.account?.id;
 
@@ -2271,6 +2311,9 @@ export class CliAgentTeamScheduler {
       // Keep parallel first dispatches (`priorRunId === undefined`) working while rejecting if a pre-existing run changed.
       if ((priorRunId !== undefined && priorRunId !== currentRun?.id) || (args.runId !== undefined && args.runId !== currentRun?.id)) {
         return { ok: false, error: "协作已变更，请确认当前任务" };
+      }
+      if (accountId && !this.isTeamAccountAllowedById(targetDeviceId, engine, accountId)) {
+        return { ok: false, error: "所选账号已移除或不再允许协作使用" };
       }
       return { ok: true, freshSettings };
     };
@@ -2647,9 +2690,8 @@ export class CliAgentTeamScheduler {
       return { ok: false, error: checked.error, deferred: true };
     }
     // The user can turn an account off, or remove it, while its worker is still waiting to start.
-    if (accountId) {
-      const account = this.selectAccount(workerDeviceId, engine, accountId);
-      if (!account.ok) return { ok: false, error: "所选账号已移除或不再允许协作使用" };
+    if (accountId && !this.isTeamAccountAllowedById(workerDeviceId, engine, accountId)) {
+      return { ok: false, error: "所选账号已移除或不再允许协作使用" };
     }
     return { ok: true };
   }

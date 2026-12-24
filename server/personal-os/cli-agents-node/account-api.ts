@@ -49,6 +49,22 @@ export async function removeApiFiles(dir: string): Promise<void> {
   }
 }
 
+/** Removes cached Claude launch settings (`claude-*.json` / `claude-launch-*.json`) while keeping `api.json`
+ * and any file still referenced by an active session. Never follows links. */
+export async function removeClaudeLaunchFiles(dir: string, keepFiles?: ReadonlySet<string>): Promise<void> {
+  const info = await lstat(dir).catch(() => null);
+  if (!info?.isDirectory()) return;
+  const norm = (file: string) => (process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file));
+  const kept = keepFiles && keepFiles.size > 0 ? new Set([...keepFiles].map(norm)) : null;
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (!entry.name.startsWith("claude-") || !entry.name.endsWith(".json")) continue;
+    const full = path.join(dir, entry.name);
+    if (kept?.has(norm(full))) continue;
+    await rm(full, { force: true });
+  }
+}
+
 /** Codex reads its key from `auth.json` in the account's own home. */
 export function writeCodexApiKey(home: string, key: string): void {
   writeFileAtomicIfChanged(path.join(home, "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: key }), { mode: 0o600 });
@@ -82,12 +98,12 @@ export function claudeApiSettings(api: CliAccountApi, secret: AccountApiSecret):
 
 /** Keeps the built-in `openai` provider and moves only its address: Codex refuses to resume a chat under another
  * provider, and this way one chat can go between the sign-in and the key. */
-export function codexApiArgs(api: CliAccountApi): string[] {
+export function codexApiArgs(api: CliAccountApi, options?: { omitModel?: boolean }): string[] {
   return [
     "-c", `openai_base_url=${JSON.stringify(api.baseUrl)}`,
     "-c", 'model_provider="openai"',
     "-c", 'cli_auth_credentials_store="file"',
-    ...(api.model ? ["-c", `model=${JSON.stringify(api.model)}`] : []),
+    ...(api.model && !options?.omitModel ? ["-c", `model=${JSON.stringify(api.model)}`] : []),
   ];
 }
 
