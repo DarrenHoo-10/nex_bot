@@ -21,7 +21,12 @@ import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
-import { formatRequestWaitingLine } from "./waiting-queue";
+import {
+  buildLiveBoardWaiting,
+  formatRequestWaitingLine,
+  liveWaitingFeedSignature,
+  type LiveWorkbenchEntry,
+} from "./waiting-queue";
 import type { LiveAgentWaitingFeed } from "./use-waiting-queue";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
@@ -1158,35 +1163,99 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     }
     return map;
   }, [active, requests.store, requests.now, fallbackWaitingLines]);
-  // Push live WebSocket waiting state directly to the outer mobile waiting queue (zero HTTP fetches on Agent tab).
+  // Compute live WebSocket waiting items inside CliAgentsWorkspace and only notify AgentDesktop when their content actually changes.
+  // When there are 0 waiting items, do not push outer state updates at all so running sessions never re-render AgentDesktop.
   const livePendingRequests = useMemo(
     () => (!active || sidebarList ? [] : pendingViews(requests.store, requests.now)),
     [active, sidebarList, requests.store, requests.now],
   );
-  const liveWorkbenchTitles = useMemo(() => {
+  const liveWorkbench = useMemo(() => {
     if (!active || sidebarList) return undefined;
-    const map = new Map<CliSessionKey, string>();
-    for (const [key, meta] of listMeta) {
-      if (meta.title.trim()) map.set(key, meta.title.trim());
+    const map = new Map<CliSessionKey, LiveWorkbenchEntry>();
+    for (const row of tree) {
+      if (!row.sessionKey) continue;
+      map.set(row.sessionKey, {
+        title: row.title,
+        archived: row.archived,
+        deleted: row.deleted || pendingRemoval.has(row.sessionKey),
+      });
+    }
+    for (const key of pendingRemoval) {
+      if (!map.has(key)) map.set(key, { title: "", deleted: true });
     }
     return map;
-  }, [active, sidebarList, listMeta]);
+  }, [active, sidebarList, tree, pendingRemoval]);
+  const lastSentLiveFeedSigRef = useRef("");
+  const onLiveWaitingChangeRef = useRef(onLiveWaitingChange);
+  onLiveWaitingChangeRef.current = onLiveWaitingChange;
   useEffect(() => {
-    if (!onLiveWaitingChange) return;
+    const publish = onLiveWaitingChangeRef.current;
+    if (!publish) return;
     if (!active || sidebarList || !loaded) {
-      onLiveWaitingChange(null);
+      if (lastSentLiveFeedSigRef.current !== "") {
+        lastSentLiveFeedSigRef.current = "";
+        publish(null);
+      }
       return;
     }
-    onLiveWaitingChange({
-      scope: accountScope ?? "",
+    const scope = accountScope ?? "";
+    const boardWaiting = buildLiveBoardWaiting({
       requests: livePendingRequests,
       sessions,
-      devices,
       attention: attention?.byKey,
-      workbenchTitles: liveWorkbenchTitles,
+      workbench: liveWorkbench,
+      now: requests.now,
     });
-  }, [onLiveWaitingChange, active, sidebarList, loaded, accountScope, livePendingRequests, sessions, devices, attention, liveWorkbenchTitles]);
-  useEffect(() => () => { onLiveWaitingChange?.(null); }, [onLiveWaitingChange]);
+    if (boardWaiting.length === 0) {
+      if (lastSentLiveFeedSigRef.current !== "") {
+        lastSentLiveFeedSigRef.current = "";
+        publish(null);
+      }
+      return;
+    }
+    const waitingKeys = new Set<CliSessionKey>(boardWaiting.map((item) => item.sessionKey));
+    const waitingRequests = livePendingRequests
+      .filter((req) => waitingKeys.has(req.key))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const waitingSessions = sessions
+      .filter((session) => waitingKeys.has(session.key))
+      .sort((a, b) => a.key.localeCompare(b.key));
+    const waitingDeviceIds = new Set(waitingSessions.map((session) => session.deviceId));
+    const waitingDevices = devices
+      .filter((device) => waitingDeviceIds.has(device.id))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const waitingTitles = new Map<CliSessionKey, string>();
+    if (liveWorkbench) {
+      for (const key of waitingKeys) {
+        const title = liveWorkbench.get(key)?.title.trim();
+        if (title) waitingTitles.set(key, title);
+      }
+    }
+    const sig = liveWaitingFeedSignature({
+      scope,
+      boardWaiting,
+      requests: waitingRequests,
+      sessions: waitingSessions,
+      devices: waitingDevices,
+      workbenchTitles: waitingTitles,
+    });
+    if (sig === lastSentLiveFeedSigRef.current) return;
+    lastSentLiveFeedSigRef.current = sig;
+    publish({
+      scope,
+      boardWaiting,
+      requests: waitingRequests,
+      sessions: waitingSessions,
+      devices: waitingDevices,
+      workbenchTitles: waitingTitles,
+    });
+  }, [active, sidebarList, loaded, accountScope, livePendingRequests, sessions, devices, attention, liveWorkbench, requests.now]);
+  useEffect(() => () => {
+    if (lastSentLiveFeedSigRef.current !== "") {
+      lastSentLiveFeedSigRef.current = "";
+      onLiveWaitingChangeRef.current?.(null);
+    }
+  }, []);
   const answer = requests.answer;
 
   const hide = useCallback(async (session: CliSessionView, hidden: boolean) => {

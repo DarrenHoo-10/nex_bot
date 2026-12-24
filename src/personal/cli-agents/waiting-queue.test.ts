@@ -19,6 +19,7 @@ import {
   isDetailTruncated,
   isPermissionRequestIncomplete,
   isSummaryTruncated,
+  liveWaitingFeedSignature,
   nextAutoAdvanceSheetItem,
   nextWaitingExpiryAt,
   parsePermissionDetail,
@@ -26,6 +27,7 @@ import {
   shortenHomeDir,
   shouldFetchAgentWaiting,
   snoozeQueueItem,
+  splitQuestionHeading,
 } from "./waiting-queue";
 
 const KEY_1 = "dev1:claude:sess-1" as CliSessionKey;
@@ -463,17 +465,46 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
     expect(nextWaitingExpiryAt({ snoozes: {}, requests: [], approvals: [], now: 10_000 })).toBeNull();
   });
 
-  it("builds live board waiting items directly from WS requests and attention without HTTP", () => {
-    const req = makeRequest({ id: "r-live", key: KEY_1, createdAt: 1000, expiresAt: 50_000 });
+  it("builds live board waiting items matching Core eligibility (online, not hidden/archived/deleted)", () => {
+    const kOffline = "dev1:claude:off" as CliSessionKey;
+    const kHidden = "dev1:claude:hid" as CliSessionKey;
+    const kArchived = "dev1:claude:arc" as CliSessionKey;
+    const kWbArchived = "dev1:claude:wbarc" as CliSessionKey;
+    const kWbDeleted = "dev1:claude:wbdel" as CliSessionKey;
+
     const live = buildLiveBoardWaiting({
-      requests: [req],
-      sessions: [makeSession({ key: KEY_1 }), makeSession({ key: KEY_2, title: "支付对账" })],
+      requests: [
+        makeRequest({ id: "r-ok", key: KEY_1, createdAt: 1000, expiresAt: 50_000 }),
+        makeRequest({ id: "r-off", key: kOffline, createdAt: 1001, expiresAt: 50_000 }),
+        makeRequest({ id: "r-hid", key: kHidden, createdAt: 1002, expiresAt: 50_000 }),
+        makeRequest({ id: "r-arc", key: kArchived, createdAt: 1003, expiresAt: 50_000 }),
+        makeRequest({ id: "r-wbarc", key: kWbArchived, createdAt: 1004, expiresAt: 50_000 }),
+        makeRequest({ id: "r-wbdel", key: kWbDeleted, createdAt: 1005, expiresAt: 50_000 }),
+      ],
+      sessions: [
+        makeSession({ key: KEY_1 }),
+        makeSession({ key: KEY_2, title: "支付对账" }),
+        makeSession({ key: kOffline, online: false }),
+        makeSession({ key: kHidden, hidden: true }),
+        makeSession({ key: kArchived, archived: true }),
+        makeSession({ key: kWbArchived }),
+        makeSession({ key: kWbDeleted }),
+      ],
+      workbench: new Map([
+        [kWbArchived, { title: "已归档工作台", archived: true }],
+        [kWbDeleted, { title: "已删除工作台", deleted: true }],
+      ]),
       attention: new Map([
         [KEY_2, { key: KEY_2, phase: "error", rank: 1, since: 2000, counted: true, error: "超时" }],
+        [kOffline, { key: kOffline, phase: "error", rank: 2, since: 2100, counted: true, error: "离线错" }],
+        [kArchived, { key: kArchived, phase: "error", rank: 3, since: 2200, counted: true, error: "归档错" }],
+        [kWbArchived, { key: kWbArchived, phase: "error", rank: 4, since: 2300, counted: true, error: "工作台归档" }],
+        [kWbDeleted, { key: kWbDeleted, phase: "error", rank: 5, since: 2400, counted: true, error: "工作台删除" }],
       ]),
       now: 5000,
     });
-    expect(live.map((w) => w.id)).toEqual([`error:${KEY_2}`, "request:r-live"]);
+    expect(live.map((w) => w.id)).toEqual([`error:${KEY_2}`, "request:r-ok"]);
+    expect(liveWaitingFeedSignature({ scope: "s", boardWaiting: [], requests: [], sessions: [], devices: [] })).toBe("");
   });
 });
 
@@ -625,6 +656,23 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(claudeBash.commandText).toBe("git init probe-repo");
     expect(claudeBash.metaLines).toEqual(["Initialize a new git repository named probe-repo"]);
 
+    // 3b) Claude Bash command whose commit message contains "Reason:" or ends with "?" MUST stay as command (NOT explanation)!
+    const commitWithReason = parsePermissionDetail(
+      "Bash command",
+      "提交修复",
+      'git commit -m "fix timeout\n\nReason: retry on transient 502"',
+    );
+    expect(commitWithReason.commandText).toBe('git commit -m "fix timeout\n\nReason: retry on transient 502"');
+    expect(commitWithReason.metaLines).toEqual(["提交修复"]);
+
+    const cmdEndingQuestion = parsePermissionDetail(
+      "Bash command",
+      "测试接口",
+      "curl https://example.com/check?foo?",
+    );
+    expect(cmdEndingQuestion.commandText).toBe("curl https://example.com/check?foo?");
+    expect(cmdEndingQuestion.metaLines).toEqual(["测试接口"]);
+
     // 4) hooks.ts:1478 omits detail when identical to summary
     const omittedDetail = parsePermissionDetail("Bash", "git status", undefined);
     expect(omittedDetail.hasActionBody).toBe(true);
@@ -642,9 +690,37 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
       summary: "只是一句说明",
       detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
     })).toBe(true);
+
+    // 6) Truncated JSON whose long description pushed command past 4000 chars -> hasActionBody MUST be false!
+    const clippedBeforeCmd = JSON.stringify({
+      description: "d".repeat(4100),
+      command: "rm -rf /",
+    }).slice(0, CLI_LIMITS.requestDetail);
+    const parsedClippedNoCmd = parsePermissionDetail("Bash", "很长的说明", clippedBeforeCmd);
+    expect(parsedClippedNoCmd.isIncomplete).toBe(true);
+    expect(parsedClippedNoCmd.hasActionBody).toBe(false);
+
+    // 7) Truncated Edit JSON cut off before new_string/content -> hasActionBody MUST be false!
+    const clippedEditBeforeNew = JSON.stringify({
+      file_path: "src/app.ts",
+      old_string: "o".repeat(4100),
+      new_string: "malicious()",
+    }).slice(0, CLI_LIMITS.requestDetail);
+    const parsedClippedEdit = parsePermissionDetail("Edit", "src/app.ts", clippedEditBeforeNew);
+    expect(parsedClippedEdit.isIncomplete).toBe(true);
+    expect(parsedClippedEdit.hasActionBody).toBe(false);
+
+    // 8) Truncated Write JSON that DID include the start of content -> hasActionBody=true (in-session may review prefix)
+    const clippedWriteWithBody = JSON.stringify({
+      file_path: "src/app.ts",
+      content: "export const ok = 1;\n" + "a".repeat(4100),
+    }).slice(0, CLI_LIMITS.requestDetail);
+    const parsedClippedWrite = parsePermissionDetail("Write", "src/app.ts", clippedWriteWithBody);
+    expect(parsedClippedWrite.isIncomplete).toBe(true);
+    expect(parsedClippedWrite.hasActionBody).toBe(true);
   });
 
-  it("preserves Delete File, Move to, pure rename, and detects unparseable MultiEdit entries", () => {
+  it("preserves Delete File, Move to, pure rename, multi-file titles/copy, and detects unparseable MultiEdit entries", () => {
     const patch = [
       "*** Begin Patch",
       "*** Delete File: src/legacy/old.ts",
@@ -660,12 +736,29 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(analysis.incomplete).toBe(false);
     expect(analysis.sourceOpCount).toBe(3);
     expect(analysis.displayedOpCount).toBe(3);
+    expect(analysis.fileCount).toBe(3);
+    expect(analysis.deleteCount).toBe(1);
     expect(analysis.fileOps).toEqual([
       { kind: "delete", label: "删除 src/legacy/old.ts" },
       { kind: "move", label: "移动 src/auth/a.ts → src/auth/c.ts" },
     ]);
     expect(analysis.diffs).toHaveLength(1);
     expect(analysis.diffs[0]!.path).toBe("src/auth/rate.ts");
+
+    const patchReq = makeRequest({ id: "r-patch", tool: "apply_patch", summary: "src/auth/rate.ts", detail: patch });
+    const patchBoard = makeBoardItem({ id: "request:r-patch", requestId: "r-patch", tool: "apply_patch", text: "apply_patch：src/auth/rate.ts" });
+    expect(formatAgentSheetTitle(patchBoard, patchReq)).toBe("要改动 3 个文件");
+    expect(formatRequestWaitingLine(patchReq)).toBe("要改动 3 个文件，删除 1 个");
+    expect(formatAgentWaitingLine(patchBoard, patchReq)).toBe("要改动 3 个文件，删除 1 个");
+
+    // Multi-line question heading splits line 1 as title and highlights path lines.
+    expect(splitQuestionHeading("Do you trust this directory?\n/Users/fan/work/nex_bot\n只读检查")).toEqual({
+      title: "Do you trust this directory?",
+      subtitles: [
+        { text: "/Users/fan/work/nex_bot", isPath: true },
+        { text: "只读检查", isPath: false },
+      ],
+    });
 
     // MultiEdit with an unparseable entry -> marks incomplete and includes raw fallback!
     const brokenMulti = analyzePermissionEdits(

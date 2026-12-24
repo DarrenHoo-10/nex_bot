@@ -144,6 +144,10 @@ export interface PermissionEditAnalysis {
   fileOps: PermissionFileOpNotice[];
   sourceOpCount: number;
   displayedOpCount: number;
+  /** Number of distinct files touched by this edit/patch (1 for single-file MultiEdit, >1 for multi-file patch). */
+  fileCount: number;
+  /** Number of files explicitly deleted by this patch/change. */
+  deleteCount: number;
   incomplete: boolean;
   rawFallback?: string;
 }
@@ -468,7 +472,9 @@ const PATCH_PATH_KEYS = ["file_path", "filepath", "targetfile", "target_file", "
 const PATCH_BEFORE_KEYS = ["old_string", "oldstring", "old_str", "targetcontent", "target_content"] as const;
 const PATCH_AFTER_KEYS = ["new_string", "newstring", "new_str", "replacementcontent", "replacement_content"] as const;
 const PATCH_WHOLE_KEYS = ["content", "file_text", "codecontent", "code_content", "text"] as const;
-const TERMINAL_PROMPT_DETAIL_RE = /^(?:would you like to\b|do you want to\b|allow\b|reason:|environment:|command:|是否|确认)/i;
+/** Only Codex's exact shell terminal prompt phrase treats plain-text detail as explanation rather than command. */
+const CODEX_TERMINAL_PROMPT_PHRASE = "Would you like to run the following command?";
+const FILE_EDIT_BODY_KEY_RE = /"(?:content|new_string|newString|new_str|replacementContent|replacement_content|patch|diff|edits|changes|file_text|codeContent|code_content)"\s*:/i;
 
 function lowerField(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
   const map = new Map(Object.entries(obj).map(([k, v]) => [k.toLowerCase(), v]));
@@ -598,11 +604,14 @@ function analyzePatchString(patchText: string, rawFallback: string, detailClippe
   }
 
   if (sourceOpCount !== displayedOpCount) incomplete = true;
+  const deleteCount = fileOps.filter((op) => op.kind === "delete").length;
   return {
     diffs,
     fileOps,
     sourceOpCount,
     displayedOpCount,
+    fileCount: sourceOpCount,
+    deleteCount,
     incomplete,
     ...(incomplete ? { rawFallback } : {}),
   };
@@ -654,6 +663,8 @@ export function analyzePermissionEdits(
       fileOps: [],
       sourceOpCount,
       displayedOpCount,
+      fileCount: 1,
+      deleteCount: 0,
       incomplete,
       ...(incomplete ? { rawFallback: cleanDetail } : {}),
     };
@@ -706,11 +717,14 @@ export function analyzePermissionEdits(
       else incomplete = true;
     }
     if (displayedOpCount !== entries.length) incomplete = true;
+    const deleteCount = fileOps.filter((op) => op.kind === "delete").length;
     return {
       diffs,
       fileOps,
       sourceOpCount: entries.length,
       displayedOpCount,
+      fileCount: entries.length,
+      deleteCount,
       incomplete,
       ...(incomplete ? { rawFallback: cleanDetail } : {}),
     };
@@ -724,6 +738,8 @@ export function analyzePermissionEdits(
       fileOps: [],
       sourceOpCount: 1,
       displayedOpCount: 1,
+      fileCount: 1,
+      deleteCount: 0,
       incomplete: detailClipped,
       ...(detailClipped ? { rawFallback: cleanDetail } : {}),
     };
@@ -736,6 +752,8 @@ export function analyzePermissionEdits(
       fileOps: [],
       sourceOpCount: 1,
       displayedOpCount: 1,
+      fileCount: 1,
+      deleteCount: 0,
       incomplete: detailClipped,
       ...(detailClipped ? { rawFallback: cleanDetail } : {}),
     };
@@ -861,10 +879,11 @@ export function parsePermissionDetail(
           fieldRows: [],
         };
       } else {
+        // Truncated/broken JSON without any extracted command: MUST NOT allow in-session approval.
         result = {
           isTruncated,
           isIncomplete: true,
-          hasActionBody: Boolean(cleanDetail || cleanSummary),
+          hasActionBody: false,
           mode: "raw",
           ...(cwd ? { cwd } : {}),
           metaLines,
@@ -875,14 +894,12 @@ export function parsePermissionDetail(
       }
     } else if (cleanDetail) {
       // Plain-text terminal screen prompt:
-      // - Codex terminal command: tool="shell", summary="git init probe2", detail="Would you like to run...?\nReason: ..."
-      // - Claude terminal Bash command: tool="Bash command", summary="<description>", detail="git init probe-repo"
-      const firstDetailLine = cleanDetail.split(/\r?\n/, 1)[0]?.trim() ?? "";
-      const detailIsPromptMeta =
-        TERMINAL_PROMPT_DETAIL_RE.test(firstDetailLine)
-        || /[?？]$/.test(firstDetailLine)
-        || /^reason:/im.test(cleanDetail);
-      if (detailIsPromptMeta) {
+      // ONLY Codex's shell prompt carrying its fixed phrase puts the command in summary and explanation in detail.
+      // Claude's "Bash command" puts the real command in detail (even if commit messages contain "Reason:" or "?").
+      const isCodexTerminalPrompt =
+        tool?.trim().toLowerCase() === "shell"
+        && cleanDetail.includes(CODEX_TERMINAL_PROMPT_PHRASE);
+      if (isCodexTerminalPrompt) {
         const metaLines = cleanDetail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         result = {
           isTruncated,
@@ -958,7 +975,10 @@ export function parsePermissionDetail(
     }
     const unknownFieldsRaw = Object.keys(editExtra).length > 0 ? JSON.stringify(editExtra, null, 2) : undefined;
     const hasEditBody = Boolean(editAnalysis && (editAnalysis.diffs.length > 0 || editAnalysis.fileOps.length > 0));
-    const hasBody = hasEditBody || hasNonMetaField || extraPermissions.length > 0;
+    // File-edit tools require an actual edit body (content/new_string/patch/edits/changes), not just file_path/reason.
+    const hasBody = isEdit
+      ? hasEditBody
+      : (hasNonMetaField || extraPermissions.length > 0);
 
     result = {
       isTruncated,
@@ -973,8 +993,8 @@ export function parsePermissionDetail(
       ...(editAnalysis ? { editAnalysis } : {}),
     };
   } else {
-    // Non-command, non-JSON detail (e.g. Claude terminal Read: tool="Read", summary="C:\\...\\x.txt", detail="Read file",
-    // or raw unified/Codex patch, or hooks.ts omitted detail).
+    // Non-command, non-JSON detail (e.g. Claude terminal Read, raw patch, truncated JSON for Edit/Write, or omitted detail).
+    const isEdit = isFileEditTool(tool);
     const hasEditBody = Boolean(editAnalysis && (editAnalysis.diffs.length > 0 || editAnalysis.fileOps.length > 0));
     if (hasEditBody) {
       result = {
@@ -986,6 +1006,19 @@ export function parsePermissionDetail(
         extraPermissions: [],
         fieldRows: [],
         ...(editAnalysis ? { editAnalysis } : {}),
+      };
+    } else if (isEdit && cleanDetail.startsWith("{")) {
+      // Truncated JSON for a file-edit tool: only allow in-session approval if an actual edit body key started!
+      const hasPartialEditBody = FILE_EDIT_BODY_KEY_RE.test(cleanDetail);
+      result = {
+        isTruncated,
+        isIncomplete: true,
+        hasActionBody: hasPartialEditBody,
+        mode: "raw",
+        metaLines: [],
+        extraPermissions: [],
+        fieldRows: [],
+        rawText: cleanDetail || cleanSummary,
       };
     } else if (cleanSummary && cleanDetail && !summaryAlreadyDisplayed(cleanSummary, [cleanDetail])) {
       // Terminal prompt like Read(path) with detail="Read file": summary holds the target path, detail is the label.
@@ -1005,7 +1038,7 @@ export function parsePermissionDetail(
       result = {
         isTruncated,
         isIncomplete: isTruncated,
-        hasActionBody: Boolean(text),
+        hasActionBody: isEdit ? false : Boolean(text),
         mode: "raw",
         metaLines: [],
         extraPermissions: [],
@@ -1084,11 +1117,26 @@ function formatSecretPurpose(purpose: string | undefined): string {
   return `要用到密钥：${clean}`;
 }
 
+const PATH_LINE_RE = /^(?:~(?:[\\/]|$)|\/[^\s]|[A-Za-z]:[\\/])/;
+
+/** Splits a multi-line question into a single-line heading plus secondary lines (highlighting path lines). */
+export function splitQuestionHeading(raw: string): {
+  title: string;
+  subtitles: Array<{ text: string; isPath: boolean }>;
+} {
+  const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) return { title: "", subtitles: [] };
+  return {
+    title: lines[0]!,
+    subtitles: lines.slice(1).map((text) => ({ text, isPath: PATH_LINE_RE.test(text) })),
+  };
+}
+
 /** One-line waiting copy for a live CliRequestView (shared by tray, sheet, and SessionList). */
 export function formatRequestWaitingLine(request: CliRequestView): string {
   const tool = request.tool.trim();
   if (request.kind === "question") {
-    const question = collapseSpaces(request.questions?.[0]?.question || request.summary);
+    const question = splitQuestionHeading(request.questions?.[0]?.question || request.summary).title;
     return question || "等你回复";
   }
   if (request.kind === "secret-fill" || request.kind === "secret-reveal") {
@@ -1100,6 +1148,12 @@ export function formatRequestWaitingLine(request: CliRequestView): string {
     return cmd ? `要运行 ${cmd}` : "要运行命令";
   }
   if (isFileEditTool(tool)) {
+    const editInfo = analyzePermissionEdits(tool, request.detail);
+    if (editInfo && editInfo.fileCount > 1) {
+      return editInfo.deleteCount > 0
+        ? `要改动 ${editInfo.fileCount} 个文件，删除 ${editInfo.deleteCount} 个`
+        : `要改动 ${editInfo.fileCount} 个文件`;
+    }
     const file = extractPermissionFileName(tool, request.summary, request.detail);
     return file ? `要修改 ${file}` : "要修改文件";
   }
@@ -1126,7 +1180,7 @@ export function formatAgentWaitingLine(
     return formatRequestWaitingLine(request);
   }
   if (item.requestKind === "question") {
-    return collapseSpaces(item.question || item.text) || "等你回复";
+    return splitQuestionHeading(item.question || item.text).title || "等你回复";
   }
   if (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal") {
     return formatSecretPurpose(item.text);
@@ -1164,6 +1218,10 @@ export function formatAgentSheetTitle(
   if (kind === "permission") {
     if (isCommandTool(tool)) return "要运行这条命令";
     if (isFileEditTool(tool)) {
+      const editInfo = analyzePermissionEdits(tool, request?.detail);
+      if (editInfo && editInfo.fileCount > 1) {
+        return `要改动 ${editInfo.fileCount} 个文件`;
+      }
       const file = extractPermissionFileName(tool, request?.summary, request?.detail, item.text);
       return file ? `要修改 ${file}` : "要修改文件";
     }
@@ -1495,32 +1553,45 @@ export function formatWaitingRemainingLabel(count: number, truncated: boolean): 
   return `还有 ${count - 1} 件`;
 }
 
-/** Derives CliBoardWaitingItem entries directly from live WebSocket state (Agent tab, zero HTTP fetches). */
+export interface LiveWorkbenchEntry {
+  title: string;
+  archived?: boolean;
+  deleted?: boolean;
+}
+
+/** Derives CliBoardWaitingItem entries directly from live WebSocket state (Agent tab, zero HTTP fetches).
+ * Matches Core's boardUserActions eligibility: session online, not hidden, not archived,
+ * and workbench record not archived and not deleted. */
 export function buildLiveBoardWaiting(input: {
   requests: readonly CliRequestView[];
   sessions: readonly CliSessionView[];
   attention?: ReadonlyMap<CliSessionKey, CliAttentionView>;
+  workbench?: ReadonlyMap<CliSessionKey, LiveWorkbenchEntry>;
   workbenchTitles?: ReadonlyMap<CliSessionKey, string>;
   now: number;
 }): CliBoardWaitingItem[] {
-  const { requests, sessions, attention, workbenchTitles, now } = input;
-  const sessionByKey = new Map<CliSessionKey, CliSessionView>();
-  for (const s of sessions) sessionByKey.set(s.key, s);
-
-  const titleOf = (key: CliSessionKey): string => {
-    const s = sessionByKey.get(key);
-    const wb = workbenchTitles?.get(key);
-    return (s ? listTitle(s, wb) : wb?.trim()) || "Agent 会话";
-  };
+  const { requests, sessions, attention, workbench, workbenchTitles, now } = input;
+  const eligible = new Map<CliSessionKey, { session: CliSessionView; title: string }>();
+  for (const session of sessions) {
+    if (!session.online || session.hidden || session.archived) continue;
+    const wb = workbench?.get(session.key);
+    if (wb?.archived || wb?.deleted) continue;
+    const wbTitle = wb?.title.trim() || workbenchTitles?.get(session.key)?.trim();
+    const title = listTitle(session, wbTitle) || wbTitle || "Agent 会话";
+    eligible.set(session.key, { session, title });
+  }
+  if (!eligible.size) return [];
 
   const items: CliBoardWaitingItem[] = [];
   const sessionsWithCard = new Set<CliSessionKey>();
 
   for (const req of requests) {
-    if (req.expiresAt <= now) continue;
+    const entry = eligible.get(req.key);
+    if (!entry) continue;
+    if (Number.isFinite(req.expiresAt) && req.expiresAt <= now) continue;
     sessionsWithCard.add(req.key);
     const tool = req.tool.trim();
-    const sessionTitle = titleOf(req.key);
+    const sessionTitle = entry.title;
     if (req.kind === "question") {
       const questions = req.questions ?? [];
       const first = questions[0];
@@ -1575,24 +1646,23 @@ export function buildLiveBoardWaiting(input: {
 
   if (attention) {
     for (const view of attention.values()) {
-      const session = sessionByKey.get(view.key);
-      if (!session || session.hidden) continue;
-      const sessionTitle = titleOf(view.key);
+      const entry = eligible.get(view.key);
+      if (!entry) continue;
       if (view.phase === "needs_you") {
-        if (sessionsWithCard.has(view.key) || session.state !== "waiting") continue;
+        if (sessionsWithCard.has(view.key) || entry.session.state !== "waiting") continue;
         items.push({
           id: `waiting:${view.key}`,
           sessionKey: view.key,
-          sessionTitle,
+          sessionTitle: entry.title,
           kind: "request",
-          text: session.waitingFor?.trim() || "等待你的回复",
+          text: entry.session.waitingFor?.trim() || "等待你的回复",
           since: view.since,
         });
-      } else if (view.phase === "decide" && view.dispatch) {
+      } else if (view.phase === "decide" && view.dispatch && view.dispatch.status === "needs_user") {
         items.push({
           id: `decide:${view.dispatch.id}`,
           sessionKey: view.key,
-          sessionTitle,
+          sessionTitle: entry.title,
           kind: "decide",
           text: view.dispatch.question?.trim() || view.dispatch.title.trim() || "待你决定",
           since: view.since,
@@ -1602,7 +1672,7 @@ export function buildLiveBoardWaiting(input: {
         items.push({
           id: `error:${view.key}`,
           sessionKey: view.key,
-          sessionTitle,
+          sessionTitle: entry.title,
           kind: "error",
           text: (view.error && publicTaskFailure(view.error)) || "上一轮执行出错",
           since: view.since,
@@ -1613,6 +1683,25 @@ export function buildLiveBoardWaiting(input: {
 
   items.sort((a, b) => b.since - a.since || a.id.localeCompare(b.id));
   return items.slice(0, BOARD_MAX_WAITING);
+}
+
+/** Deterministic signature of pre-computed live Agent waiting items so CliAgentsWorkspace only notifies AgentDesktop when waiting content truly changes. */
+export function liveWaitingFeedSignature(input: {
+  scope: string;
+  boardWaiting: readonly CliBoardWaitingItem[];
+  requests: readonly CliRequestView[];
+  sessions: readonly CliSessionView[];
+  devices: readonly CliDeviceView[];
+  workbenchTitles?: ReadonlyMap<CliSessionKey, string>;
+}): string {
+  if (input.boardWaiting.length === 0) return "";
+  const devMap = new Map(input.devices.map((d) => [d.id, d.name]));
+  return JSON.stringify([
+    input.scope,
+    input.boardWaiting,
+    input.requests.map((r) => [r.id, r.key, r.kind, r.tool, r.summary, r.detail, r.always, r.expiresAt, r.questions, r.secret]),
+    input.sessions.map((s) => [s.key, s.title, s.cwd, s.repoRoot, s.deviceId, devMap.get(s.deviceId) ?? "", input.workbenchTitles?.get(s.key) ?? ""]),
+  ]);
 }
 
 /** Finds the earliest future expiration timestamp among snoozes, live requests, and Bot approvals. */

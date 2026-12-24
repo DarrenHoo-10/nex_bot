@@ -10,7 +10,6 @@ import type {
 } from "../../../shared/cli-agents";
 import type { CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { Job, RecordRow, State } from "../api";
-import type { CliAttentionView } from "./attention";
 import { fetchBoard, fetchSnapshot } from "./api";
 import {
   pruneWaitingSnoozes,
@@ -20,7 +19,6 @@ import {
   type WaitingSnoozeMap,
 } from "./board";
 import {
-  buildLiveBoardWaiting,
   buildWaitingQueue,
   nextAutoAdvanceSheetItem,
   nextWaitingExpiryAt,
@@ -38,13 +36,17 @@ export const WAITING_CLI_SYNC_EVENT = "nex-cli-waiting-sync";
 const LATER_NOTICE_MS = 6_000;
 const DONE_NOTICE_MS = 1_800;
 const MAX_TIMEOUT_MS = 2_147_483_000;
+const EMPTY_BOARD_WAITING: readonly CliBoardWaitingItem[] = [];
+const EMPTY_REQUESTS: readonly CliRequestView[] = [];
+const EMPTY_SESSIONS: readonly CliSessionView[] = [];
+const EMPTY_DEVICES: readonly CliDeviceView[] = [];
 
 export interface LiveAgentWaitingFeed {
   scope: string;
+  boardWaiting: readonly CliBoardWaitingItem[];
   requests: readonly CliRequestView[];
   sessions: readonly CliSessionView[];
   devices: readonly CliDeviceView[];
-  attention?: ReadonlyMap<CliSessionKey, CliAttentionView>;
   workbenchTitles?: ReadonlyMap<CliSessionKey, string>;
 }
 
@@ -378,15 +380,8 @@ export function useWaitingQueue({
     const activeLive = liveFeedRef.current && liveFeedRef.current.scope === currentScope ? liveFeedRef.current : null;
     if (activeLive) {
       const now = Date.now();
-      const liveBoard = buildLiveBoardWaiting({
-        requests: activeLive.requests,
-        sessions: activeLive.sessions,
-        attention: activeLive.attention,
-        workbenchTitles: activeLive.workbenchTitles,
-        now,
-      });
       const items = buildWaitingQueue({
-        boardWaiting: liveBoard,
+        boardWaiting: activeLive.boardWaiting,
         requests: activeLive.requests,
         sessions: activeLive.sessions,
         devices: activeLive.devices,
@@ -430,7 +425,8 @@ export function useWaitingQueue({
     return { status: "ok", items };
   }, [fetchBoardShared]);
 
-  const useLiveFeed = Boolean(liveAgentFeed && liveAgentFeed.scope === scope);
+  const activeLive = liveAgentFeed && liveAgentFeed.scope === scope ? liveAgentFeed : null;
+  const useLiveFeed = showingAgent || Boolean(activeLive);
   const wantAgentOnBotTab = enabled && agentSection && !showingAgent && !useLiveFeed && shouldFetchAgentWaiting(cliAgents);
   const agentCountKey = wantAgentOnBotTab ? `${cliAgents?.needsYou ?? 0}:${cliAgents?.waiting ?? 0}` : "0:0";
 
@@ -466,23 +462,20 @@ export function useWaitingQueue({
   const { queue, effectiveRequests, now } = useMemo(() => {
     const currentNow = Date.now();
     void expiryTick;
-    if (useLiveFeed && liveAgentFeed) {
-      const liveBoard = buildLiveBoardWaiting({
-        requests: liveAgentFeed.requests,
-        sessions: liveAgentFeed.sessions,
-        attention: liveAgentFeed.attention,
-        workbenchTitles: liveAgentFeed.workbenchTitles,
-        now: currentNow,
-      });
+    if (useLiveFeed) {
+      const liveBoard = activeLive?.boardWaiting ?? EMPTY_BOARD_WAITING;
+      const liveRequests = activeLive?.requests ?? EMPTY_REQUESTS;
+      const liveSessions = activeLive?.sessions ?? EMPTY_SESSIONS;
+      const liveDevices = activeLive?.devices ?? EMPTY_DEVICES;
       return {
         now: currentNow,
-        effectiveRequests: liveAgentFeed.requests,
+        effectiveRequests: liveRequests,
         queue: buildWaitingQueue({
           boardWaiting: liveBoard,
-          requests: liveAgentFeed.requests,
-          sessions: liveAgentFeed.sessions,
-          devices: liveAgentFeed.devices,
-          workbenchTitles: liveAgentFeed.workbenchTitles,
+          requests: liveRequests,
+          sessions: liveSessions,
+          devices: liveDevices,
+          workbenchTitles: activeLive?.workbenchTitles,
           approvals,
           bots,
           jobs,
@@ -507,7 +500,7 @@ export function useWaitingQueue({
         now: currentNow,
       }),
     };
-  }, [useLiveFeed, liveAgentFeed, activeAgentData, approvals, bots, jobs, snoozes, expiryTick]);
+  }, [useLiveFeed, activeLive, activeAgentData, approvals, bots, jobs, snoozes, expiryTick]);
 
   // Schedule a single wake-up timer at the exact next snooze or request expiration (never polling every second).
   const nextExpiry = useMemo(
