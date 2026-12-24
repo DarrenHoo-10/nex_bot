@@ -11,7 +11,7 @@ import { isCodexCompactRecord } from "./native-compact.ts";
 import { CodexAppDb } from "./codex-app-db.ts";
 import { codexPromptTitle, emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
-import { codexWriter, type CodexWriter } from "./liveness.ts";
+import { codexWriter, warmWindowsCodexLocks, type CodexWriter } from "./liveness.ts";
 
 const DAY_MS = 86_400_000;
 const HEAD_BYTES = 256 * 1024;
@@ -426,7 +426,12 @@ export class CodexScanner {
       ...rollouts.filter(({ tail }) => tail.open === undefined).map(({ meta }) => meta.id),
       ...appChats.map((chat) => chat.nativeId),
     ]);
-    const writer = this.options.writer ?? ((home, id, at) => codexWriter(home, id, { now: at }));
+    if (!this.options.writer && process.platform === "win32") {
+      await warmWindowsCodexLocks(this.home, rollouts.map(({ meta }) => meta.id));
+    }
+    const writer = this.options.writer ?? ((home, id, at) => codexWriter(home, id, {
+      now: at, rolloutMtimeMs: byId.get(id)?.file.mtimeMs,
+    }));
     const rows = rollouts.map(({ file, head, meta, tail }) => this.row(file, head, meta, tail, activeTurns.has(meta.id), now, writer));
     // chats that exist only in the App's database
     for (const chat of appChats) {

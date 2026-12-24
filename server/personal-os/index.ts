@@ -23,6 +23,7 @@ import { DeviceGateway, normalizeMachineId } from "./devices.ts";
 import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts";
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
+import { openDispatchForTeamRun, UNCLAIMED_TEAM_RUN } from "./cli-agents/team-links.ts";
 import { CliSecretService } from "./cli-agents/secrets.ts";
 import { CliTodoService } from "./cli-agents/todos.ts";
 import { CliMemoryKbService } from "./cli-agents/memory-kb.ts";
@@ -471,13 +472,47 @@ export async function createPersonalApp(options: AppOptions) {
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
-  async function stopDispatchSessions(actor: string, dispatch: Row) {
+  async function stopDispatchSessions(actor: string, dispatch: { session_key?: unknown; team_runs_json?: unknown }, excludeRunId?: string) {
     const key = String(dispatch.session_key);
-    for (const run of JSON.parse(String(dispatch.team_runs_json ?? "[]")) as Array<{ id: string }>) await cliTeams.cancelRun(actor, run.id);
+    const runIds = new Set<string>();
+    if (dispatch.team_runs_json == null) {
+      for (const row of store.all(
+        `SELECT r.id FROM cli_team_runs r WHERE r.lead_key=? AND r.status IN ('active','paused') AND ${UNCLAIMED_TEAM_RUN}`,
+        key,
+      )) runIds.add(String(row.id));
+    } else {
+      try {
+        const parsed = JSON.parse(String(dispatch.team_runs_json)) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (entry && typeof entry === "object" && typeof (entry as { id?: unknown }).id === "string") {
+              runIds.add((entry as { id: string }).id);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed legacy metadata; still try to interrupt the lead session below.
+      }
+    }
+    if (excludeRunId) runIds.delete(excludeRunId);
+    for (const runId of runIds) {
+      try {
+        await cliTeams.cancelRun(actor, runId);
+      } catch (error) {
+        if (!(error instanceof CliOpError) || error.code !== "not_found") {
+          console.warn("Failed to cancel linked team run while stopping dispatch:", error instanceof Error ? error.message : error);
+        }
+      }
+    }
     const lead = cliHub.session(key);
     if (lead?.online && (lead.state === "running" || lead.state === "waiting") &&
-        !store.get("SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND status='running'", key))
-      await cliHub.interrupt(actor, key);
+        !store.get("SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND status='running'", key)) {
+      try {
+        await cliHub.interrupt(actor, key);
+      } catch (error) {
+        console.warn("Failed to interrupt lead session while stopping dispatch:", error instanceof Error ? error.message : error);
+      }
+    }
   }
   groups.onStopDispatch = row => {
     if (!botLinks.cancelDispatch({ id: row.id }).cancelled) return;
@@ -638,7 +673,29 @@ export async function createPersonalApp(options: AppOptions) {
     if (!ownerIdentity) throw new Error("workspace_unlinked");
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId, attention: cliAttention, inputGuard: cliInputGuard, nextStep: cliNextStep, autoApproval });
+  const cliRoutes = new CliAgentRoutes(cliHub, store, {
+    agents,
+    supervisor: cliSupervisor,
+    workbench: cliWorkbench,
+    images: cliImages,
+    teams: cliTeams,
+    onCancelTeamRun: async (actor, runId, cancelRun) => {
+      const dispatch = openDispatchForTeamRun(store, runId);
+      // End the linked Bot dispatch first so cancelling the team run never feeds a partial/cancelled turn back to the Bot for review.
+      const cancelled = dispatch ? botLinks.cancelDispatch({ id: dispatch.id }).cancelled : false;
+      if (cancelled) cliAttention.flush();
+      const run = await cancelRun();
+      if (cancelled && dispatch) await stopDispatchSessions(actor, dispatch, runId);
+      return run;
+    },
+    tokendance,
+    devices: coreDevices,
+    hostDeviceId: () => gateway.hostDeviceId,
+    attention: cliAttention,
+    inputGuard: cliInputGuard,
+    nextStep: cliNextStep,
+    autoApproval,
+  });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;
@@ -2470,7 +2527,10 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/bots/collaborations/stop") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
         const dispatchId = text(data.id, 128);
-        const dispatch = store.get("SELECT session_key,team_runs_json FROM bot_cli_dispatches WHERE id=?", dispatchId);
+        const dispatch = store.get(
+          "SELECT d.session_key,d.team_runs_json FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id WHERE d.id=? AND b.workspace_id=? AND b.owner_user_id=?",
+          dispatchId, store.workspace, store.owner,
+        );
         // End the dispatch first, so the turns that stop now never come back to the Bot as a result to review.
         const { cancelled } = botLinks.cancelDispatch({ id: dispatchId });
         cliAttention.flush();
