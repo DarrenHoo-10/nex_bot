@@ -145,7 +145,7 @@ describe('hybrid retrieval', () => {
     const result = await retrieval.retrieve(bot, '部署流程');
     expect(titles(result)).toEqual(['发布步骤', '混合记录']);
     expect(result.candidates.map((item) => item.sources)).toEqual([['vector'], ['vector']]);
-    expect(result).toMatchObject({ vector: true, reranked: false, budget: 1000, degraded: [] });
+    expect(result).toMatchObject({ vector: true, reranked: false, degraded: [] });
     // The weaker match has similarity just above the floor; unrelated text has none.
     expect(VECTOR_ONLY_MIN_SIMILARITY).toBeLessThan(0.71);
   });
@@ -193,7 +193,7 @@ describe('hybrid retrieval', () => {
     expect(titles(result)).toEqual(['乙', '甲', '丙']);
     expect(result.candidates.map((item) => item.score)).toEqual([0.95, 0.6, RERANK_THRESHOLD]);
     expect(result.candidates.every((item) => item.sources.includes('rerank'))).toBe(true);
-    expect(result).toMatchObject({ reranked: true, budget: 2000, degraded: [] });
+    expect(result).toMatchObject({ reranked: true, degraded: [] });
   });
   it('speaks the TEI wire format when configured', async () => {
     const { app, bot, fake, retrieval, config } = await fixture();
@@ -234,20 +234,20 @@ describe('degradation', () => {
     remember(app, bot, '部署约定', '部署前先通知运维');
     const result = await retrieval.retrieve(bot, '通知运维');
     expect(titles(result)).toEqual(['部署约定']);
-    expect(result).toMatchObject({ vector: false, reranked: false, budget: 1000, degraded: [] });
+    expect(result).toMatchObject({ vector: false, reranked: false, degraded: [] });
     expect(app.store.get("SELECT COUNT(*) n FROM assistant_usage WHERE purpose IN ('embed','rerank')")!.n).toBe(0);
   });
   it('works with vectors and rerank when both answer', async () => {
     const { bot, retrieval } = await ready();
     const result = await retrieval.retrieve(bot, '部署前通知运维 up');
-    expect(result).toMatchObject({ vector: true, reranked: true, budget: 2000, degraded: [] });
+    expect(result).toMatchObject({ vector: true, reranked: true, degraded: [] });
     expect(result.candidates.length).toBeGreaterThan(0);
   });
   it.each([
-    ['the embedding service fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; }, { vector: false, reranked: true, budget: 2000, degraded: ['embedding'] }],
-    ['the reranker fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.rerankStatus = 503; }, { vector: true, reranked: false, budget: 1000, degraded: ['rerank'] }],
-    ['both fail', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; fake.state.rerankStatus = 500; }, { vector: false, reranked: false, budget: 1000, degraded: ['embedding', 'rerank'] }],
-    ['both answer garbage', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.garbage = true; }, { vector: false, reranked: false, budget: 1000, degraded: ['embedding', 'rerank'] }],
+    ['the embedding service fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; }, { vector: false, reranked: true, degraded: ['embedding'] }],
+    ['the reranker fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.rerankStatus = 503; }, { vector: true, reranked: false, degraded: ['rerank'] }],
+    ['both fail', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; fake.state.rerankStatus = 500; }, { vector: false, reranked: false, degraded: ['embedding', 'rerank'] }],
+    ['both answer garbage', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.garbage = true; }, { vector: false, reranked: false, degraded: ['embedding', 'rerank'] }],
   ])('returns BM25 or rank-fusion results without throwing when %s', async (_name, break_, expected) => {
     const { bot, fake, retrieval, app } = await ready();
     break_(fake);
@@ -272,7 +272,7 @@ describe('degradation', () => {
     const started = Date.now();
     const result = await retrieval.retrieve(bot, '部署约定 重排超时', { timeoutMs: 800 });
     expect(Date.now() - started).toBeLessThan(2500);
-    expect(result).toMatchObject({ vector: true, reranked: false, budget: 1000, degraded: ['rerank'] });
+    expect(result).toMatchObject({ vector: true, reranked: false, degraded: ['rerank'] });
     expect(titles(result)).toContain('部署约定');
   });
   it('records embedding and rerank usage with the provider’s count, or the estimate when it reports none', async () => {

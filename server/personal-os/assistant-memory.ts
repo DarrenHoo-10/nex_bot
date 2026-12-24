@@ -4,6 +4,7 @@ import { assistantCompletion, BACKGROUND_TIMEOUT_MS, BudgetSpent, effectiveDaily
 import { policyTools } from './policy.ts';
 import { episodeText } from './episodes.ts';
 import { Retrieval, type RetrievalResult } from './retrieval.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
 import { dropVectors, indexBody } from './retrieval-index.ts';
 import { EMBED_BATCH, embedRequests } from './embeddings.ts';
 import { TopicMemory, sourceRefs, type Source } from './topic-memory.ts';
@@ -488,7 +489,7 @@ export class AssistantMemory {
         this.check(settings, controller.signal);
         if (!this.store.get('SELECT id FROM message_deletion_jobs WHERE id=? AND cursor=? AND completed_at IS NULL',job.id,job.cursor)) return;
         if (!this.store.get("SELECT id FROM assistant_memories WHERE id=? AND status='active' AND version=?", memory.id,memory.version)) return;
-        if (decision.action === 'retire') this.retire([String(memory.id)]);
+        if (decision.action === 'retire') { this.retire([String(memory.id)]); invalidateTaskRecalls(this.store, [`memory:${memory.id}`]); }
         else if (decision.action === 'revise') {
           const sources = decision.sources;
           if (!Array.isArray(sources) || !sources.length) throw new Error('修订缺少来源');
@@ -600,7 +601,9 @@ export class AssistantMemory {
       const deleted = [key, ...facts.map((fact) => String(fact.id))], rewritten = topics.map((topic) => String(topic.id));
       this.retire([...deleted, ...rewritten]);
       for (const gone of deleted) this.store.run("UPDATE assistant_memories SET status='deleted',updated_at=? WHERE id=?", now(), gone);
-      this.topics.core.dropRefs(new Set([...deleted, ...rewritten].map((gone) => `memory:${gone}`)));
+      const refs = new Set([...deleted, ...rewritten].map((gone) => `memory:${gone}`));
+      this.topics.core.dropRefs(refs);
+      invalidateTaskRecalls(this.store, refs);
       this.store.audit('memory.delete', 'assistant_memory', key, { ...actor, bot: row.bot_id, kind: row.kind, deleted, rewritten });
       return { deleted: true, title: String(row.title), assistant: String(row.bot), facts: facts.length, ...(topics.length ? { rewriting: topics.map((topic) => String(topic.title)) } : {}) };
     });
@@ -621,6 +624,7 @@ export class AssistantMemory {
       this.store.run("UPDATE assistant_memories SET asserted_by='user',sensitivity=CASE WHEN ?='restricted' THEN 'restricted' ELSE sensitivity END WHERE id=?", sensitivityOf(null, content), key);
       this.retire(topics);
       this.topics.core.dropRefs(new Set(topics.map((topic) => `memory:${topic}`)));
+      invalidateTaskRecalls(this.store, [key, ...topics].map((gone) => `memory:${gone}`));
       this.store.audit('memory.correct', 'assistant_memory', key, { actor: 'owner', rewritten: topics });
     });
     this.changed();

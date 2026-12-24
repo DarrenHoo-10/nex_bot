@@ -5,6 +5,7 @@
 import { looksSecret } from "../../shared/secrets.ts";
 import { embedRequests, embedTexts } from "./embeddings.ts";
 import { sensitivityOf, type Sensitivity } from "./memory-scope.ts";
+import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { rerankDocuments } from "./rerank.ts";
 import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, dropVectors, matchExpression, packVector, queryTerms, unpackVector } from "./retrieval-index.ts";
@@ -651,6 +652,7 @@ export function retractWorkspaceMemoriesTx(
   for (const [docId, statements] of docsToPrune) {
     pruneNexAgentDocLinesTx(store, docId, statements, { scrubHistory: mode === "redact", ts });
   }
+  invalidateTaskRecalls(store, allIds.map((memId) => `memory:${memId}`));
   return allIds.length;
 }
 
@@ -1005,6 +1007,7 @@ export class UnifiedMemoryService {
       );
       this.store.run("DELETE FROM workspace_memory_search WHERE memory_id=?", memId);
       this.store.run("DELETE FROM memory_vectors WHERE kind='workspace_memory' AND ref_id=?", memId);
+      invalidateTaskRecalls(this.store, [`memory:${memId}`]);
       this.store.run(
         "INSERT INTO workspace_memory_search(memory_id, project_key, title, content, tags) VALUES (?, ?, ?, ?, ?)",
         replacementId,
@@ -1099,6 +1102,7 @@ export class UnifiedMemoryService {
       if (res.changes !== 1) throw new Error("记忆版本冲突，请重试");
       this.store.run("DELETE FROM workspace_memory_search WHERE memory_id=?", cleanId);
       this.store.run("DELETE FROM memory_vectors WHERE kind='workspace_memory' AND ref_id=?", cleanId);
+      invalidateTaskRecalls(this.store, [`memory:${cleanId}`]);
       const sourceDocId = extractNexAgentDocId(row.source_ref);
       if (sourceDocId) {
         const oldStatements = collectMemoryStatements(this.store, cleanId, String(row.content ?? ""));

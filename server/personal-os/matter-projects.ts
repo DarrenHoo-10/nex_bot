@@ -2,6 +2,7 @@ import { DAY_MS } from '../../shared/cli-timeline.ts';
 import type { LibraryCover } from '../../shared/memory-library.ts';
 import { IdentityError } from './identity-provider.ts';
 import { pageAnchors } from './memory-library-content.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
 import { dropVectors } from './retrieval-index.ts';
 import { hash, id, now, type CoreStore, type Row } from './store.ts';
 import { normalizeProjectKey } from './unified-memory.ts';
@@ -272,6 +273,7 @@ function settleBook(store: CoreStore, book: ProjectBook) {
     store.run('DELETE FROM memory_search WHERE document_id=?', id);
     dropVectors(store, 'document', String(id));
   }
+  invalidateTaskRecalls(store, rest.map(({ id }) => `memory:${id}`));
   store.run('DELETE FROM kb_links WHERE book_id=?', book.id);
   store.run("UPDATE kb_books SET status='deleted',project_key=NULL,slug='retired-'||id,index_document_id=NULL,version=version+1,updated_at=? WHERE id=?", now(), book.id);
   // Pages the owner had deleted here keep their titles from being written again, wherever the matter comes up next.

@@ -1,6 +1,7 @@
 import { CoreStore, hash, id, now, type Row } from './store.ts';
 import { jsonObject } from './assistant-model.ts';
 import { tokens } from './token-estimate.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
 import { dropVectors, indexBody, lexicalHits } from './retrieval-index.ts';
 import type { RetrievalResult } from './retrieval.ts';
 
@@ -139,6 +140,7 @@ export class Episodes {
     this.store.run("DELETE FROM assistant_topic_members WHERE kind='episode' AND ref_id=?", episodeId);
     this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='episode' AND ref_id=?", episodeId);
     this.store.run('DELETE FROM conversation_episodes WHERE id=?', episodeId);
+    invalidateTaskRecalls(this.store, [`episode:${episodeId}`]);
   }
 
   get(botId: string, episodeId: string): Row | undefined {

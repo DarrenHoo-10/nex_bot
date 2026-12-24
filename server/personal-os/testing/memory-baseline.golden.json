@@ -45,7 +45,6 @@
    ],
    "reranked": true,
    "vector": true,
-   "budget": 2000,
    "degraded": []
   },
   {
@@ -66,7 +65,6 @@
    ],
    "reranked": true,
    "vector": true,
-   "budget": 2000,
    "degraded": []
   },
   {
@@ -101,7 +99,6 @@
    ],
    "reranked": true,
    "vector": true,
-   "budget": 2000,
    "degraded": []
   },
   {
@@ -122,7 +119,6 @@
    ],
    "reranked": true,
    "vector": true,
-   "budget": 2000,
    "degraded": []
   },
   {
@@ -130,7 +126,6 @@
    "candidates": [],
    "reranked": true,
    "vector": true,
-   "budget": 2000,
    "degraded": []
   },
   {
@@ -151,7 +146,6 @@
    ],
    "reranked": true,
    "vector": true,
-   "budget": 2000,
    "degraded": []
   },
   {
@@ -197,7 +191,6 @@
    ],
    "reranked": true,
    "vector": true,
-   "budget": 2000,
    "degraded": []
   }
  ],
@@ -244,7 +237,6 @@
    ],
    "reranked": false,
    "vector": true,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -264,7 +256,6 @@
    ],
    "reranked": false,
    "vector": true,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -297,7 +288,6 @@
    ],
    "reranked": false,
    "vector": true,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -317,7 +307,6 @@
    ],
    "reranked": false,
    "vector": true,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -325,7 +314,6 @@
    "candidates": [],
    "reranked": false,
    "vector": true,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -345,7 +333,6 @@
    ],
    "reranked": false,
    "vector": true,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -388,7 +375,6 @@
    ],
    "reranked": false,
    "vector": true,
-   "budget": 1000,
    "degraded": []
   }
  ],
@@ -432,7 +418,6 @@
    ],
    "reranked": false,
    "vector": false,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -440,7 +425,6 @@
    "candidates": [],
    "reranked": false,
    "vector": false,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -471,7 +455,6 @@
    ],
    "reranked": false,
    "vector": false,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -479,7 +462,6 @@
    "candidates": [],
    "reranked": false,
    "vector": false,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -487,7 +469,6 @@
    "candidates": [],
    "reranked": false,
    "vector": false,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -495,7 +476,6 @@
    "candidates": [],
    "reranked": false,
    "vector": false,
-   "budget": 1000,
    "degraded": []
   },
   {
@@ -515,7 +495,6 @@
    ],
    "reranked": false,
    "vector": false,
-   "budget": 1000,
    "degraded": []
   }
  ],

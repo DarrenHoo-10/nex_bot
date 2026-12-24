@@ -56,6 +56,8 @@ export interface MemoryFindOptions {
   /** Max returned hits (default 5, capped at 5). */
   limit?: number;
   signal?: AbortSignal;
+  /** Whether to record a `find` row in `matter_lookups` (default true; set false for automatic task recall). */
+  recordLookup?: boolean;
 }
 
 type FindCandidateKind = 'matter' | 'note' | 'document' | 'memory' | 'episode';
@@ -142,6 +144,7 @@ export interface MemoryFindResult {
   vector: boolean;
   reranked: boolean;
   degraded: string[];
+  queryVector?: Float32Array;
   botHits: BotFindHit[];
   hint: string;
   agentText: string;
@@ -1183,12 +1186,14 @@ export async function findMemories(
     };
   });
 
-  const sessionKey = caller.kind === 'agent'
-    ? (caller.sessionKey ?? '')
-    : caller.kind === 'external'
-      ? `ext-bot:${caller.botId}`
-      : (caller.taskId ? `task:${caller.taskId}` : `bot:${caller.botId}`);
-  recordMemoryLookup(store, sessionKey, homeProjectKey, 'find', query, hits.map((h) => h.id), at);
+  if (options.recordLookup !== false) {
+    const sessionKey = caller.kind === 'agent'
+      ? (caller.sessionKey ?? '')
+      : caller.kind === 'external'
+        ? `ext-bot:${caller.botId}`
+        : (caller.taskId ? `task:${caller.taskId}` : `bot:${caller.botId}`);
+    recordMemoryLookup(store, sessionKey, homeProjectKey, 'find', query, hits.map((h) => h.id), at);
+  }
 
   const botHits: BotFindHit[] = hits.map((h) => ({
     ref: h.ref,
@@ -1240,6 +1245,7 @@ export async function findMemories(
     vector,
     reranked,
     degraded,
+    ...(dense?.vectors[0] ? { queryVector: dense.vectors[0] } : {}),
     botHits,
     hint,
     agentText: [...agentLines, FIND_HINT].join('\n'),
