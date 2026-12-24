@@ -10,17 +10,14 @@ struct PhonePermissionView: View {
     let allow: () -> Void
     let open: () -> Void
     @State private var expanded = false
+    @State private var fullPath = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let command = content.command {
                 WaitingDetail(text: command, limit: limit)
-            } else if !content.diffs.isEmpty {
-                ViewThatFits(in: .vertical) {
-                    changes.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { changes }.frame(height: limit)
-                }
-                .frame(maxHeight: limit)
+            } else if !content.diffs.isEmpty || !content.operations.isEmpty {
+                WaitingScroll(limit: limit) { changes }
             } else if let raw = content.raw {
                 WaitingDetail(text: raw, limit: limit)
             } else if !content.fields.isEmpty {
@@ -29,14 +26,20 @@ struct PhonePermissionView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 if let directory = content.directory {
-                    Text("目录 \(directory)").lineLimit(1).truncationMode(.middle)
-                        .accessibilityLabel("目录 \(directory)")
+                    let original = content.originalDirectory ?? directory
+                    Button { fullPath.toggle() } label: {
+                        Text("目录 \(fullPath ? original : directory)")
+                            .lineLimit(fullPath ? nil : 1).truncationMode(.middle)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("目录 \(original)")
                 }
                 ForEach(content.notes, id: \.self) { Text(verbatim: $0) }
                 if let reason, !reason.isEmpty, !content.notes.contains(reason) { Text(verbatim: reason) }
                 ForEach(content.grants, id: \.self) { Text(verbatim: $0).foregroundStyle(Theme.approval) }
                 if content.incomplete {
-                    Text(content.raw == nil ? "未收到完整内容" : "内容太长，这里只显示了开头")
+                    Text(content.hasBody ? "内容太长，这里只显示了开头" : "未收到完整内容")
                         .foregroundStyle(Theme.approval)
                 }
             }
@@ -63,7 +66,15 @@ struct PhonePermissionView: View {
     }
 
     private var changes: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(content.operations.enumerated()), id: \.offset) { _, operation in
+                Text(verbatim: operation).font(Theme.font(13, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if !content.fields.isEmpty {
+                Text(verbatim: content.fields.joined(separator: "\n")).font(Theme.font(13).monospaced())
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
             ForEach(Array(content.diffs.enumerated()), id: \.offset) { _, file in
                 DiffBlockView(file: file, scrollsVertically: false)
             }

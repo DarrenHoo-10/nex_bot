@@ -1,5 +1,23 @@
 import SwiftUI
 
+/// Measure a single subtree. Resizing the keyboard must not remount the
+/// answer editor, its selection, or an in-flight request.
+struct WaitingScroll<Content: View>: View {
+    var limit: CGFloat = .infinity
+    @ViewBuilder var content: () -> Content
+    @State private var measured: CGFloat?
+
+    var body: some View {
+        ScrollView {
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { measured = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: min(limit, measured ?? limit))
+    }
+}
+
 struct PhoneWaitingCard<Avatar: View, BodyContent: View>: View {
     let name: String
     let metadata: String
@@ -37,10 +55,7 @@ struct PhoneWaitingCard<Avatar: View, BodyContent: View>: View {
             .gesture(DragGesture(minimumDistance: 12).onEnded {
                 if $0.translation.height > 44 || $0.predictedEndTranslation.height > 120 { dismiss() }
             })
-            ViewThatFits(in: .vertical) {
-                content().fixedSize(horizontal: false, vertical: true)
-                ScrollView { content() }.scrollBounceBehavior(.basedOnSize)
-            }
+            WaitingScroll { content() }
         }
         .padding(.top, 8).padding(.horizontal, 18).padding(.bottom, 22)
         .foregroundStyle(Theme.ink)
@@ -83,11 +98,7 @@ struct WaitingDetail: View {
     }
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            detail
-            ScrollView { detail }.frame(height: limit)
-        }
-        .frame(maxHeight: limit)
+        WaitingScroll(limit: limit) { detail }
         .background(Theme.waitingInset, in: RoundedRectangle(cornerRadius: 12))
     }
 }
@@ -161,6 +172,29 @@ struct WaitingLinks<Content: View>: View {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.padding(.horizontal, 10).frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle()).opacity(configuration.isPressed ? 0.5 : 1)
+        }
+    }
+}
+
+struct WaitingQuestionLabel: View {
+    let header: String?
+    let optional: Bool
+    var body: some View {
+        if optional || header?.isEmpty == false {
+            HStack {
+                if let header, !header.isEmpty { Text(verbatim: header).foregroundStyle(Theme.brand) }
+                if optional { Text("可选").foregroundStyle(Theme.muted) }
+            }.font(Theme.font(12, weight: .medium)).padding(.bottom, 6)
+        }
+    }
+}
+
+struct WaitingGuidanceFailure: View {
+    let open: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("请求已拒绝，但你的说明没有送到").font(Theme.font(15)).foregroundStyle(Theme.danger)
+            WaitingLinks { Button("打开会话", action: open) }
         }
     }
 }
