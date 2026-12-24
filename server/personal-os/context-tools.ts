@@ -4,6 +4,7 @@ import { isImagePart, tokens, withoutThinkingSignature } from './token-estimate.
 import { CALIBRATION } from './calibration.ts';
 import { TARGET_SHARE, hardInputLimit, workingContextBudget } from './model-limits.ts';
 import { brokerDeclaration, brokerDescription, brokerParameters } from './broker-tool.ts';
+import { HANDOVER_PREPARE_NEW_TOKENS, HANDOVER_RETAINED_TURNS } from './handover-format.ts';
 
 /** Text retrieval never turns image bytes back into a huge text token bill. */
 export function entryText(entry: FileEntry): string {
@@ -69,11 +70,9 @@ export const COLLAPSE_TOKENS = 2048;
 const COLLAPSE_EDGE_CHARS = 500;
 /** Fixed request overhead (tool framing, provider wrappers) added to every estimate. */
 export const CONTEXT_OVERHEAD = 2500;
-/** A context above the soft threshold is reduced in the background only once the conversation has been idle this long (the cache is cold by then). */
-export const MAINTAIN_IDLE_MS = 55 * 60_000;
-/** The message of a summarizer request whose output was cut at its token cap, so the worker can split the batch and retry. */
-export const OUTPUT_TRUNCATED = '压缩输出被截断';
-/** Failure-record key for a history batch (first source entry of the fold to the last of the batch). */
+/** Idle wait before background handover preparation / maintenance runs (50 min, while Anthropic's 1h prompt cache is still warm). */
+export const MAINTAIN_IDLE_MS = 50 * 60_000;
+/** Failure-record key for a handover range (first source entry to last). */
 export const rangeTarget = (first: string, last: string) => `range:${first}..${last}`;
 /** Leading entry id of a failure-record key (still parses legacy `entry:` keys so prune drops them). */
 export const targetStart = (target: string) => target.startsWith('entry:') ? target.slice(6) : target.startsWith('range:') ? target.slice(6).split('..')[0] : '';
@@ -285,12 +284,6 @@ export function contextPressure(raw: number, window: number, limits: ReductionLi
   return 'none';
 }
 
-/** A receipt is evidence of a potentially reusable prefix, never a guarantee of a hit. */
-export interface CacheReceipt { at: number; tokens: number }
-export function canReusePrefix(receipt: CacheReceipt | undefined, estimated: number, now: number) {
-  return !!receipt && now >= receipt.at && now - receipt.at < 5 * 60_000 &&
-    receipt.tokens >= Math.max(2048, estimated * .5);
-}
 /**
  * The lines the reduction pipeline works against. hard is the hard limit H (hardInputLimit): a request above it does not
  * fit and is reduced in the turn. soft is the threshold S: above it (and idle for MAINTAIN_IDLE_MS) the
@@ -327,6 +320,111 @@ export function tailCut(entries: FileEntry[], tailBudget: number, projection?: M
   }
   return index;
 }
+
+/**
+ * First turn-start index in `entries` strictly after the handover's covered `lastEntryId`, snapped back to a turn start
+ * so a cut never splits a tool call and its result. Returns `fallback` when nothing message-bearing follows `lastEntryId`.
+ */
+export function afterCoveredStart(entries: readonly FileEntry[], lastEntryId: string, fallback: number): number {
+  const coveredIdx = entries.findIndex((entry) => entry.type !== 'session' && entry.id === lastEntryId);
+  if (coveredIdx < 0 || coveredIdx >= entries.length - 1) return fallback;
+  const starts = entries.flatMap((entry, index) => isTurnStart(entry) ? [index] : []);
+  let firstUncovered = -1;
+  for (let i = coveredIdx + 1; i < entries.length && i < fallback; i++) {
+    const entry = entries[i];
+    if (isTurnStart(entry) || (entry.type === 'message' && entry.message.role !== 'system')) {
+      firstUncovered = i;
+      break;
+    }
+  }
+  if (firstUncovered < 0) return fallback;
+  const snapped = starts.findLast((start) => start <= firstUncovered);
+  return snapped !== undefined ? Math.min(snapped, fallback) : fallback;
+}
+
+/**
+ * Index in `entries` from which recent turns are retained when activating a handover note:
+ * - Always keeps everything after `lastEntryId` (never drops uncovered turns).
+ * - Unless `topicOnly` is true (explicit "新话题"), also keeps the latest 2 complete turns (reduced via `tailCut` if
+ *   they exceed `tailBudget`), taking whichever retained range is larger.
+ * - Always lands on a turn start (never splits a tool call and its result).
+ */
+export function handoverKeepCut(
+  entries: FileEntry[],
+  options: {
+    lastEntryId?: string;
+    tailBudget: number;
+    projection?: Map<string, ContextMessage[]>;
+    protectedInputs?: ReadonlySet<string>;
+    maintain?: boolean;
+    topicOnly?: boolean;
+  },
+): number {
+  const starts = entries.flatMap((entry, index) => isTurnStart(entry) ? [index] : []);
+  const current = options.maintain
+    ? entries.length
+    : (starts.find((index) => {
+        const entry = entries[index];
+        return entry.type === 'custom_message' && options.protectedInputs?.has((entry.details as { inputId?: string } | undefined)?.inputId ?? '');
+      }) ?? starts.at(-1) ?? entries.length);
+  const afterStart = options.lastEntryId ? afterCoveredStart(entries, options.lastEntryId, current) : current;
+  if (options.topicOnly) return afterStart;
+  const completedStarts = starts.filter((start) => start < current);
+  const recentTwoStart = completedStarts.length === 0
+    ? current
+    : completedStarts.length <= HANDOVER_RETAINED_TURNS
+      ? completedStarts[0]
+      : completedStarts[completedStarts.length - HANDOVER_RETAINED_TURNS];
+  const budgetCut = tailCut(entries, options.tailBudget, options.projection, options.protectedInputs);
+  const recentStart = Math.max(recentTwoStart, budgetCut);
+  return Math.min(afterStart, recentStart);
+}
+
+/**
+ * Calibrated token count of conversation entries added since the previous handover (either a prepared handover on the
+ * active branch or the latest activated compaction's `sourceLast`). Entries kept as recent tail across an earlier
+ * handover are not recounted.
+ */
+export function newTokensSinceLastHandover(
+  entries: FileEntry[],
+  preparedLastEntry: string | null | undefined,
+  calibration = 1,
+): { newTokens: number; firstEntry: string | null; lastEntry: string | null; hasContent: boolean } {
+  const branch = branchOf(entries);
+  const context = contextEntries(entries);
+  if (!context.length) return { newTokens: 0, firstEntry: null, lastEntry: null, hasContent: false };
+  const items = projectEntries(entries);
+  const projection = new Map(items.map((item) => [item.sourceEntry.id, item.messages]));
+  const branchIndex = new Map(branch.map((entry, index) => [entry.id, index]));
+
+  let coveredIdx = -1;
+  if (preparedLastEntry && branchIndex.has(preparedLastEntry)) {
+    coveredIdx = branchIndex.get(preparedLastEntry)!;
+  } else if (context[0]?.type === 'compaction') {
+    const details = context[0].details as { sourceLast?: string } | undefined;
+    if (details?.sourceLast && branchIndex.has(details.sourceLast)) {
+      coveredIdx = branchIndex.get(details.sourceLast)!;
+    } else if (branchIndex.has(context[0].id)) {
+      coveredIdx = branchIndex.get(context[0].id)!;
+    }
+  }
+
+  const fresh = context.filter((entry) => {
+    if (entry.type === 'compaction') return false;
+    if (entry.type === 'message' && entry.message.role === 'system') return false;
+    const idx = branchIndex.get(entry.id);
+    return idx !== undefined && idx > coveredIdx;
+  });
+  const rawFresh = tokens(fresh.flatMap((entry) => projection.get(entry.id) ?? []));
+  const ratio = Number.isFinite(calibration) && calibration > 0 ? calibration : 1;
+  const nonSystem = context.filter((entry) => !(entry.type === 'message' && entry.message.role === 'system'));
+  return {
+    newTokens: Math.round(rawFresh * ratio),
+    firstEntry: nonSystem.length ? episodeStart(entries, context[0]) : null,
+    lastEntry: nonSystem.at(-1)?.id ?? null,
+    hasContent: foldable(context, projection),
+  };
+}
 /** Whether the entries before the cut hold anything a turn summary would fold, besides a leading summary and system messages. */
 export const foldable = (earlier: FileEntry[], projection: Map<string, ContextMessage[]>) => earlier.some((entry) => entry.type === 'custom_message' || (entry.type === 'message' && entry.message.role !== 'system' && (projection.get(entry.id)?.length ?? 0) > 0));
 
@@ -353,28 +451,42 @@ export function foldBlocked(source: SourceItem[], blocked: Iterable<string>): bo
   return !!start && [...blocked].some((target) => target.startsWith(`range:${start}..`));
 }
 
-export interface MaintenanceParams { contextWindow: number; maxOutputTokens: number; contextBudget?: number; calibration?: number; calibrationTrusted?: boolean; systemPrompt: string; volatilePrompt: string; /** Targets (range: keys) that are in backoff or given up on. */ blocked?: ReadonlySet<string> }
-export interface MaintenanceVerdict { work: boolean; reason: 'budget' | null; /** Calibrated token estimate of the next request, before its new input. */ estimate: number; /** The soft threshold S, which the calibrated estimate must exceed. */ trigger: number }
+export interface MaintenanceParams { contextWindow: number; maxOutputTokens: number; contextBudget?: number; calibration?: number; calibrationTrusted?: boolean; systemPrompt: string; volatilePrompt: string; /** Targets (range: keys) that are in backoff or given up on. */ blocked?: ReadonlySet<string>; /** Covered-through entry id of an existing prepared handover for this conversation, if any. */ preparedLastEntry?: string | null }
+export interface MaintenanceVerdict { work: boolean; reason: 'budget' | 'prepare' | null; /** Calibrated token estimate of the next request, before its new input. */ estimate: number; /** The soft threshold S, which the calibrated estimate must exceed for 'budget'. */ trigger: number; /** Calibrated new tokens since the previous handover (prepared or activated). */ newTokens: number }
 /**
- * Whether background maintenance of a stored projection would do anything: the calibrated context is above
- * the soft threshold S and something is left to reduce, i.e. a large tool result of a turn older than the
- * latest completed one that can be collapsed locally, or older turns to fold into the summary. The latest
- * completed turn is never reduced, so a context made of that turn alone has no work however large it is.
- * Old results or images alone are no reason: below S nothing is reduced. Whether the conversation has been
- * idle long enough is Core's call.
+ * Whether background maintenance of a stored projection has work:
+ * 1. 'budget': calibrated context exceeds soft threshold S (or raw >= ceiling when untrusted) and either large older
+ *    tool results can be collapsed locally or older turns can be folded into a handover immediately.
+ * 2. 'prepare': not reducing for 'budget', but calibrated new content since the previous handover exceeds 8,000 tokens
+ *    (so background writes and saves a prepared handover without touching the current projection).
  */
 export function maintenanceWork(entries: FileEntry[] | undefined, params: MaintenanceParams): MaintenanceVerdict {
   const limits = reductionLimits(params), trigger = limits.soft;
-  if (!entries?.length) return { work: false, reason: null, estimate: 0, trigger };
+  if (!entries?.length) return { work: false, reason: null, estimate: 0, trigger, newTokens: 0 };
   const items = projectEntries(entries), volatileTokens = tokens(params.volatilePrompt), promptTokens = tokens(params.systemPrompt) + volatileTokens;
   const count = tokens([systemMessage(params.systemPrompt), ...items.flatMap((item) => item.messages).filter((message) => message.role !== 'system')]) + CONTEXT_OVERHEAD + volatileTokens;
-  const estimate = Math.round(count * limits.calibration), verdict = (work: boolean) => ({ work, reason: work ? 'budget' as const : null, estimate, trigger });
+  const estimate = Math.round(count * limits.calibration);
+  const fresh = newTokensSinceLastHandover(entries, params.preparedLastEntry, limits.calibration);
+  const verdict = (reason: 'budget' | 'prepare' | null): MaintenanceVerdict => ({ work: reason !== null, reason, estimate, trigger, newTokens: fresh.newTokens });
   const trusted = calibrationTrusted(limits);
-  if (!(count * limits.calibration > trigger || (!trusted && count >= limits.ceiling))) return verdict(false);
-  const older = hygieneScope(items, true);
-  if (older && collapseCandidates(items, older, editedTargets(branchOf(entries))).length) return verdict(true);
-  const context = contextEntries(entries), projection = new Map(items.map((item) => [item.sourceEntry.id, item.messages])), earlier = context.slice(0, tailCut(context, tailBudgetFor(limits, promptTokens), projection));
-  if (!foldable(earlier, projection)) return verdict(false);
-  const source = historySource(earlier, projection);
-  return verdict(source.length > 0 && !foldBlocked(source, params.blocked ?? []));
+  const blocked = params.blocked ?? new Set<string>();
+  const context = contextEntries(entries), projection = new Map(items.map((item) => [item.sourceEntry.id, item.messages]));
+  const aboveSoft = count * limits.calibration > trigger || (!trusted && count >= limits.ceiling);
+  if (aboveSoft) {
+    const older = hygieneScope(items, true);
+    if (older && collapseCandidates(items, older, editedTargets(branchOf(entries))).length) return verdict('budget');
+    const keepIndex = handoverKeepCut(context, { tailBudget: tailBudgetFor(limits, promptTokens), projection, maintain: true });
+    const earlier = context.slice(0, keepIndex);
+    if (keepIndex > 0 && foldable(earlier, projection)) {
+      const source = historySource(context, projection);
+      const target = fresh.firstEntry && fresh.lastEntry ? rangeTarget(fresh.firstEntry, fresh.lastEntry) : '';
+      if (source.length > 0 && !foldBlocked(source, blocked) && (!target || !blocked.has(target))) return verdict('budget');
+    }
+  }
+  if (fresh.hasContent && fresh.newTokens > HANDOVER_PREPARE_NEW_TOKENS && fresh.firstEntry && fresh.lastEntry) {
+    const target = rangeTarget(fresh.firstEntry, fresh.lastEntry);
+    const source = historySource(context, projection);
+    if (!blocked.has(target) && !foldBlocked(source, blocked)) return verdict('prepare');
+  }
+  return verdict(null);
 }

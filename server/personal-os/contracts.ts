@@ -1,36 +1,51 @@
 import type { FileEntry } from "@earendil-works/pi-coding-agent";
+import type { HandoverJobReport } from "./handover-format.ts";
 
 export interface RuntimeInput { id: string; text: string; hash: string; seq: number }
 // systemPrompt is the stable system message; volatilePrompt is injected per request before the newest model turn.
 export interface ModelPermit { invokeId: string; systemPrompt: string; volatilePrompt: string }
+export interface HandoverContextReply {
+  workingNote: string | null;
+  jobReports: HandoverJobReport[];
+  notesSnapshot: Record<string, number>;
+}
+export interface PreparedHandoverBrief {
+  firstEntry: string;
+  lastEntry: string;
+  startedAt: number;
+  endedAt: number;
+  body: string;
+  createdAt: number;
+}
 export interface WorkerConfig {
-  // 'answer' (default) runs a task. 'maintain' only reduces the stored projection ahead of the next turn:
-  // no input, no answering model, no tools; it saves through `snapshot`, reports `done` and exits. It has no task.
+  // 'answer' (default) runs a task. 'maintain' runs background handover preparation or above-S compaction:
+  // no input, no answering loop, no tools; calls the conversation's own chat model only via Core-gated streamSimple.
   mode?: "answer" | "maintain";
+  maintainReason?: "budget" | "prepare";
   taskId?: string; conversationId: string; runtimeId: string; generation: number; dir: string;
   /** Also includes already applied inputs when a task resumes. */
   taskInputIds?: string[];
-  cacheReceipt?: { at: number; tokens: number };
   provider: string; endpoint: string; model: string; apiKey: string; systemPrompt: string; volatilePrompt: string;
   contextWindow: number; maxOutputTokens: number;
   // The provider ("供应商") the model belongs to, and the reasoning effort the model offers nearest to the
   // assistant's choice (see reasoning.ts). "off" or absent: no reasoning parameters are sent.
   connectionId?: string; reasoning?: "off" | "low" | "medium" | "high" | "xhigh" | "max"; imageInput?: boolean;
-  // Window shared by the summarizer and its chat fallback for digests, turn summaries and episode archives.
-  tidyWindow?: number;
   // Configurable idle compaction threshold. Live requests use the model window and output reserve.
   contextBudget?: number;
-  // Reduction targets (range:<first>..<last> history batches) that Core has seen fail and
-  // is backing off from or has given up on. A live history fold can try them again.
+  // Reduction targets (range:<first>..<last>) that Core has seen fail and is backing off from or has given up on.
   blocked?: string[];
-  // Set by Core when the input that opens this run's turn also opens a new episode (a 6 h gap or an explicit
-  // new topic): before the first model request the worker closes the previous episode (see closeEpisode).
-  episode?: { reason: "gap" | "topic"; inputId: string };
+  /** Gap and explicit new-topic state for the fresh input opening this turn (absent on resume or first input). */
+  openingGap?: { inputId: string; gapMs: number; topic: boolean };
+  /** Prepared handover stored for this conversation, if any. */
+  preparedHandover?: PreparedHandoverBrief;
+  /** Stream idle timeout (default 90s) and total timeout (default 3m foreground / 10m background) for handover writing. */
+  handoverIdleTimeoutMs?: number;
+  handoverTotalTimeoutMs?: number;
   // Real/estimated token ratio of this model (1 when unknown) and whether enough receipts exist to trust it for capacity checks.
   calibration?: number;
   calibrationTrusted?: boolean;
   entries?: FileEntry[]; inputs: RuntimeInput[];
-  history?: Array<{ref:string;role:string;content:string}>;
+  history?: Array<{ ref: string; role: string; content: string }>;
   /** Explicit Pi extension paths (files or directories) managed by NexBot. */
   extensionPaths?: string[];
   /** When true, outbound model requests in the Pi worker must use HTTPS with DNS-pinned public IP enforcement. */
@@ -39,7 +54,7 @@ export interface WorkerConfig {
   allowedPrivateModelHosts?: string[];
 }
 export interface WorkerEvent {
-  type: "request" | "tool" | "extension_tool" | "snapshot" | "delta" | "done" | "error" | "compact";
+  type: "request" | "tool" | "extension_tool" | "snapshot" | "delta" | "done" | "error" | "compact" | "handover_context" | "handover_discard";
   requestId?: string; entries?: FileEntry[]; inputs?: string[];
   providerId?: string; entryId?: string; args?: Record<string, unknown>;
   /** Pi tool name for bridged or third-party extension tool calls. */
@@ -55,17 +70,15 @@ export interface WorkerEvent {
   progressLength?: number;
   purpose?: "answer" | "compact";
   modelStatus?: "succeeded" | "failed" | "cancelled";
-  firstEntry?: string; lastEntry?: string; contextTokens?: number;
-  summaryMaxTokens?: number;
-  /** Intermediate batches carry history forward but cannot commit the conversation's working note. */
-  partialBatch?: boolean;
-  // What a compact request is for: a summary of earlier turns (JSON {noteChanges, history}, the default)
-  // or the archive of a closed episode (structured JSON).
-  summaryKind?: "history" | "episode";
-  /** A text-only summary already obtained via a metered chat-prefix request. */
-  prefixHistory?: string;
-  // The episode a summaryKind 'episode' request closes: its entry range and times (from the entries' own timestamps).
-  episode?: { firstEntry: string; lastEntry: string; startedAt: number; endedAt: number };
+  /** Handover compact RPC mode: prepare (store only), activate (commit newly written), activate_prepared (commit stored), or record_failure. */
+  compactMode?: "prepare" | "activate" | "activate_prepared" | "record_failure";
+  firstEntry?: string; lastEntry?: string;
+  startedAt?: number; endedAt?: number;
+  isEpisodeBoundary?: boolean;
+  contextTokens?: number;
+  originalTokens?: number;
+  notesSnapshot?: Record<string, number>;
+  durationMs?: number;
   cacheRead?: number; cacheWrite?: number;
   // The worker's own estimate of the request this receipt (inputTokens) belongs to.
   estimatedTokens?: number;

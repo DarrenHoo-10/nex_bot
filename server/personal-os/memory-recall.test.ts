@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { CoreStore, hash, id, now } from './store.ts';
-import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
+import { isHandoverRequest, startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { startFakeRetrieval } from './testing/fake-retrieval.ts';
 import { tokens } from './token-estimate.ts';
 import { evaluateTool } from './policy.ts';
@@ -54,8 +54,6 @@ const volatileOf = (request: Record<string, unknown>) => String(wire(request).fi
 const RECALL_HEADER = '可能与本次输入有关的记忆';
 /** The recall block inside a volatile reminder ('' when there is none). */
 const recallPart = (volatile: string) => volatile.includes(RECALL_HEADER) ? volatile.slice(volatile.indexOf(RECALL_HEADER), volatile.indexOf('</system-reminder>')).trimEnd() : '';
-const instructionOf = (request: Record<string, unknown>) => stableOf(request);
-const reply = (content: string) => ({ choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
 const conversationOf = (app: App, bot: string) => String(app.store.get('SELECT id FROM conversations WHERE bot_id=? ORDER BY created_at,rowid LIMIT 1', bot)!.id);
 const task = (app: App, key: string) => app.store.get('SELECT * FROM task_recall WHERE task_id=?', key);
 
@@ -678,35 +676,27 @@ describe('working notes per conversation', () => {
     const folding = { contextBudget: 8000 };
     const bulk = (label: string) => label + ' ' + '合成资料'.repeat(4500);
 
-    it('sends the complete existing note items to the summarizer without truncation and applies valid noteChanges while dropping invalid ones', async () => {
+    it('sends the complete existing note items to the handover writer without truncation, promotes valid rules and retires merged open/fact items', async () => {
       const { app, chat, bot } = await fixture(folding);
       const longItem = '完整条目甲：' + '细'.repeat(900);
       await turn(app, bot, bulk('NOTE-ONE：第一轮'), 'core-note-1');
       const conversation = conversationOf(app, bot);
+      const userEntry = app.runtime.projection.load(String(app.store.get('SELECT id FROM runtime_sessions WHERE bot_id=?', bot)!.id))!
+        .find((entry) => entry.type === 'custom_message' && entry.customType === 'nex.input')!;
       app.store.run("INSERT INTO conversation_note_items(conversation_id,id,seq,bot_id,kind,text,source,task_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", conversation, 'f1', 1, bot, 'fact', longItem, null, 'seed', 1, 1);
       app.store.run("INSERT INTO conversation_note_counters(conversation_id,bot_id,next_seq) VALUES(?,?,2)", conversation, bot);
-      chat.setOverride((body) => {
-        if (body.stream) return undefined;
-        const instruction = instructionOf(body);
-        if (instruction.includes('"noteChanges"') && !instruction.includes('建立段落档案')) {
-          return reply(JSON.stringify({
-            noteChanges: [
-              { op: 'add', kind: 'open', text: '待验证长期记忆' },
-              { op: 'add', kind: 'fact', text: '超'.repeat(1001) },
-            ],
-            history: 'HISTORY-ONLY：旧回合摘要',
-          }));
-        }
-        return undefined;
-      });
+      chat.handoverScripts.push(`## 标题\n交接测试\n\n## 要求\n- 严禁未经确认部署 entry:${userEntry.id}\n- 无出处要求保留正文\n\n## 已定\n- 保持当前配置 entry:${userEntry.id}\n\n## 没做完\n- 待验证长期记忆 entry:${userEntry.id}`);
       const second = await turn(app, bot, bulk('NOTE-TWO：第二轮'), 'core-note-2');
-      const historyCall = chat.requests.find((row) => !row.stream && instructionOf(row).includes('"noteChanges"'))!;
-      expect(String(wire(historyCall).at(-1)!.content)).toContain(longItem);
-      expect(items(app, conversation).map((row) => ({ id: row.id, kind: row.kind, text: row.text }))).toEqual([
-        { id: 'f1', kind: 'fact', text: longItem },
-        { id: 'o2', kind: 'open', text: '待验证长期记忆' },
+      const handoverCall = chat.requests.find((row) => isHandoverRequest(row))!;
+      expect(handoverCall).toBeDefined();
+      expect(String(wire(handoverCall).at(-1)!.content)).toContain(longItem);
+      expect(items(app, conversation).map((row) => ({ id: row.id, kind: row.kind, text: row.text, source: row.source }))).toEqual([
+        { id: 'r2', kind: 'rule', text: '严禁未经确认部署', source: `entry:${userEntry.id}` },
       ]);
-      expect(String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', second)!.summary)).toContain('HISTORY-ONLY');
+      expect(app.store.get("SELECT delete_reason FROM conversation_note_items WHERE conversation_id=? AND id='f1'", conversation)?.delete_reason).toBe('已并入交接说明');
+      const summary = String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', second)!.summary);
+      expect(summary).toContain('无出处要求保留正文');
+      expect(summary).toContain('待验证长期记忆');
     }, 120000);
   });
 

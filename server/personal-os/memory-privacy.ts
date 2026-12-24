@@ -5,6 +5,7 @@ import { Episodes } from "./episodes.ts";
 import { CoreMemory } from "./core-memory.ts";
 import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { deleteNotesForBot, deleteNotesForTask } from "./note-items.ts";
+import { deleteHandoverForConversation, deleteHandoversForBot, deleteHandoversForTask } from "./handover.ts";
 import { dropVectors } from "./retrieval-index.ts";
 import { memoryId } from "./memory-delete.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
@@ -307,12 +308,17 @@ export class MemoryPrivacy {
           memId,
         );
       }
-      for (const message of plan.messages) this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
+      for (const message of plan.messages) {
+        const row = this.store.get("SELECT conversation_id FROM agent_messages WHERE id=?", message);
+        if (row?.conversation_id) deleteHandoverForConversation(this.store, String(row.conversation_id));
+        this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
+      }
       for (const task of plan.tasks) {
         if (!this.store.get("SELECT id FROM tasks WHERE id=?", task)) continue;
         this.store.run("INSERT OR IGNORE INTO memory_forgotten_tasks VALUES(?)", task);
-        // The task's recalled memories and the note items (plus pre-edit history) it wrote are deleted permanently.
+        // The task's recalled memories, prepared handover, and the note items (plus pre-edit history) it wrote are deleted permanently.
         deleteNotesForTask(this.store, task);
+        deleteHandoversForTask(this.store, task);
         this.store.run("DELETE FROM task_recall WHERE task_id=?", task);
         this.store.run("UPDATE tasks SET objective=?,result_summary=? WHERE id=?", redacted, redacted, task);
         this.store.run("UPDATE conversation_inputs SET content_json=? WHERE task_id=?", JSON.stringify({ text: redacted }), task);
@@ -353,6 +359,7 @@ export class MemoryPrivacy {
         this.store.run('DELETE FROM context_checkpoints WHERE bot_id=?',bot);
         this.store.run('DELETE FROM assistant_working_notes WHERE bot_id=?',bot);
         deleteNotesForBot(this.store, bot);
+        deleteHandoversForBot(this.store, bot);
         this.store.run('DELETE FROM task_recall WHERE bot_id=?',bot);
         // Compaction failure records name entries of this assistant's runtimes.
         this.store.run('DELETE FROM compaction_failures WHERE runtime_id IN (SELECT id FROM runtime_sessions WHERE bot_id=?)',bot);
