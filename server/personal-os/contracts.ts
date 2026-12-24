@@ -42,9 +42,10 @@ export interface WorkerConfig {
   openingGap?: { inputId: string; gapMs: number; topic: boolean };
   /** Prepared handover stored for this conversation, if any. */
   preparedHandover?: PreparedHandoverBrief;
-  /** Stream idle timeout (default 90s) and total timeout (default 3m foreground / 10m background) for handover writing. */
+  /** Stream idle timeout (default 90s), soft total timeout (3m foreground / 10m background), and extended foreground cap (5m when streaming body text). */
   handoverIdleTimeoutMs?: number;
   handoverTotalTimeoutMs?: number;
+  handoverExtendedTimeoutMs?: number;
   // Real/estimated token ratio of this model (1 when unknown) and whether enough receipts exist to trust it for capacity checks.
   calibration?: number;
   calibrationTrusted?: boolean;

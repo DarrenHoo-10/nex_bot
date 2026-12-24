@@ -54,6 +54,7 @@ import {
 } from './note-items.ts';
 import {
   HANDOVER_BACKGROUND_TIMEOUT_MS,
+  HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
   HANDOVER_FOREGROUND_TIMEOUT_MS,
   HANDOVER_IDLE_TIMEOUT_MS,
   HANDOVER_PREPARE_MAX_AGE_MS,
@@ -320,8 +321,10 @@ export class TaskRuntime {
   maintenanceStartupStagger = 30_000;
   /** Streaming handover idle timeout (90 s without new content). */
   handoverIdleTimeoutMs = HANDOVER_IDLE_TIMEOUT_MS;
-  /** Total timeout for foreground handover writing (3 min). */
+  /** Soft total timeout for foreground handover writing (3 min); extends to 5 min once body text is streaming. */
   handoverForegroundTimeoutMs = HANDOVER_FOREGROUND_TIMEOUT_MS;
+  /** Hard total timeout for foreground handover writing when body text has started streaming (5 min). */
+  handoverForegroundExtendedTimeoutMs = HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS;
   /** Total timeout for background handover writing (10 min). */
   handoverBackgroundTimeoutMs = HANDOVER_BACKGROUND_TIMEOUT_MS;
   closing = false;
@@ -618,6 +621,7 @@ export class TaskRuntime {
       ...(prepared ? { preparedHandover: { firstEntry: prepared.firstEntry, lastEntry: prepared.lastEntry, startedAt: prepared.startedAt, endedAt: prepared.endedAt, body: prepared.body, createdAt: prepared.createdAt } } : {}),
       handoverIdleTimeoutMs: this.handoverIdleTimeoutMs,
       handoverTotalTimeoutMs: this.handoverForegroundTimeoutMs,
+      handoverExtendedTimeoutMs: this.handoverForegroundExtendedTimeoutMs,
       ...(extensionPaths.length ? { extensionPaths } : {}),
       ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true, ...(this.store.allowedPrivateModelHosts.length ? { allowedPrivateModelHosts: this.store.allowedPrivateModelHosts } : {}) } : {}),
       ...this.promptParts(taskId, { consumeJobHint: false }),

@@ -105,6 +105,8 @@ describe('Episode archives', () => {
       expect(parsed.archive).toMatchObject({ title: '合成标题', openItems: ['待办一 entry:aaaa1111'], refs: ['entry:aaaa1111', 'entry:bbbb2222'] });
       expect(parsed.archive.decisions).toEqual([{ decision: '决定一 entry:aaaa1111', reason: '原因一' }]);
       expect(parsed.archive.operations.map(item => item.outcome)).toEqual(['success', 'failure', 'unknown']);
+      expect(parsed.body).not.toContain('entry:unknown');
+      expect(parsed.archive.operations[1].operation).not.toContain('entry:unknown');
       expect(archiveText(parsed.archive)).toContain('[失败] device.exec F-2 设备离线');
       expect(archiveText(parsed.archive)).toContain('（原因：原因一）');
     });

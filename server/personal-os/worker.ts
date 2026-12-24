@@ -43,6 +43,7 @@ import {
 } from './context-tools.ts';
 import {
   HANDOVER_BACKGROUND_TIMEOUT_MS,
+  HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
   HANDOVER_FOREGROUND_TIMEOUT_MS,
   HANDOVER_IDLE_TIMEOUT_MS,
   HANDOVER_PREPARE_NEW_TOKENS,
@@ -51,6 +52,7 @@ import {
   HANDOVER_SWAP_SHORT_GAP_MS,
   formatHandoverRequest,
   handoverMinOutputReserve,
+  handoverReasoning,
   unwrapCodeFence,
 } from './handover-format.ts';
 import { applyRequestPrompt } from './request-prompt.ts';
@@ -827,7 +829,12 @@ async function main(value: WorkerConfig) {
       payload[outputKey] = Math.min(requested, available);
       const body = JSON.stringify(payload);
       sending = true;
-      const compactTotalMs = config.handoverTotalTimeoutMs ?? (isMaintain ? HANDOVER_BACKGROUND_TIMEOUT_MS : HANDOVER_FOREGROUND_TIMEOUT_MS);
+      const compactTotalMs = isMaintain
+        ? (config.handoverTotalTimeoutMs ?? HANDOVER_BACKGROUND_TIMEOUT_MS)
+        : Math.max(
+            config.handoverTotalTimeoutMs ?? HANDOVER_FOREGROUND_TIMEOUT_MS,
+            config.handoverExtendedTimeoutMs ?? HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
+          );
       const fetchSignal = purpose === 'compact'
         ? (init?.signal ?? AbortSignal.timeout(compactTotalMs))
         : (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000));
@@ -960,10 +967,14 @@ async function main(value: WorkerConfig) {
     const maxTokens = Math.min(config.maxOutputTokens, fit.available);
     const idleTimeoutMs = config.handoverIdleTimeoutMs ?? HANDOVER_IDLE_TIMEOUT_MS;
     const totalTimeoutMs = config.handoverTotalTimeoutMs ?? (maintain ? HANDOVER_BACKGROUND_TIMEOUT_MS : HANDOVER_FOREGROUND_TIMEOUT_MS);
+    const extendedTimeoutMs = maintain
+      ? totalTimeoutMs
+      : Math.max(totalTimeoutMs, config.handoverExtendedTimeoutMs ?? HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS);
     const timeoutController = new AbortController();
     let idleTimer: NodeJS.Timeout | undefined;
     let totalTimer: NodeJS.Timeout | undefined;
     let timeoutReason: string | undefined;
+    let hasBodyText = false;
     const armIdle = () => {
       if (timeoutController.signal.aborted) return;
       clearTimeout(idleTimer);
@@ -974,12 +985,21 @@ async function main(value: WorkerConfig) {
       idleTimer.unref?.();
     };
     totalTimer = setTimeout(() => {
+      if (!maintain && hasBodyText && extendedTimeoutMs > totalTimeoutMs) {
+        totalTimer = setTimeout(() => {
+          timeoutReason = `交接说明超过总时限（${Math.max(1, Math.round(extendedTimeoutMs / 1000))} 秒）`;
+          timeoutController.abort(new Error(timeoutReason));
+        }, extendedTimeoutMs - totalTimeoutMs);
+        totalTimer.unref?.();
+        return;
+      }
       timeoutReason = `交接说明超过总时限（${Math.max(1, Math.round(totalTimeoutMs / 1000))} 秒）`;
       timeoutController.abort(new Error(timeoutReason));
     }, totalTimeoutMs);
     totalTimer.unref?.();
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal;
 
+    const reasoning = handoverReasoning(config.provider, config.reasoning, maintain);
     purpose = "compact";
     activeInvoke = undefined;
     const startedMs = Date.now();
@@ -999,16 +1019,18 @@ async function main(value: WorkerConfig) {
           maxTokens,
           maxRetries: 0,
           fetch: globalThis.fetch,
-          reasoning: config.reasoning === "off" ? undefined : config.reasoning,
+          reasoning,
           ...(config.provider === "anthropic" && {
             cacheRetention: "long" as const,
             ...(extendedBudget && { thinkingBudgets: { high: extendedBudget } }),
           }),
         },
       );
-      for await (const _ev of stream) {
-        // Idle timeout is reset on every raw HTTP chunk received in the fetch wrapper (including SSE heartbeats).
-        void _ev;
+      for await (const ev of stream) {
+        // Idle timeout is reset on every raw HTTP chunk in fetch; track body text arrival for foreground 3m -> 5m extension.
+        if (ev.type === "text_delta" && ev.delta.trim().length > 0) {
+          hasBodyText = true;
+        }
       }
       const result = await stream.result();
       const usage = result.usage;

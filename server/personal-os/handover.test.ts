@@ -8,10 +8,14 @@ import { createPersonalApp } from './index.ts';
 import { CoreStore, id, now } from './store.ts';
 import { isHandoverRequest, sseHandoverResponse, startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import {
+  HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
+  HANDOVER_FOREGROUND_TIMEOUT_MS,
+  HANDOVER_INSTRUCTION,
   HANDOVER_PREPARE_MAX_AGE_MS,
   HANDOVER_PREPARE_NEW_TOKENS,
   buildHandoverEntryIndex,
   handoverMinOutputReserve,
+  handoverReasoning,
   parseHandover,
   unwrapCodeFence,
 } from './handover-format.ts';
@@ -1139,5 +1143,186 @@ describe('Review fixes: entry index, headings, reserve, heartbeats, thresholds, 
     expect(dues[0]).toBe(fixedNow + app.runtime.maintenanceStartup);
     expect(dues[1] - dues[0]).toBe(30_000);
     expect(dues[2] - dues[1]).toBe(30_000);
+  }, 180_000);
+});
+
+describe('Trial-run fixes (items 12-15): one-off rule boundary, dangling 出处 cleanup, unknown ref stripping, foreground reasoning & 3m->5m timeout', () => {
+  it('excludes one-off tasks from `## 要求` in HANDOVER_INSTRUCTION, cleans dangling 出处/punctuation in rules, and strips fabricated entry refs everywhere without empty brackets', () => {
+    // Item 12: HANDOVER_INSTRUCTION distinguishes long-term rules from one-off tasks and task-scoped limits.
+    expect(HANDOVER_INSTRUCTION).toContain('只写以后还要遵守的要求、做事方式和明确不许做的事');
+    expect(HANDOVER_INSTRUCTION).toContain('一次性的任务不算');
+    expect(HANDOVER_INSTRUCTION).toContain('没办完的写进“没做完”');
+    expect(HANDOVER_INSTRUCTION).toContain('办完的写进“做过”');
+    expect(HANDOVER_INSTRUCTION).toContain('只对当前这件事有效的限制，写进“没做完”对应条目里');
+
+    // Items 13 & 15: cleanRuleText drops dangling "出处"/"（出处：）"/extra punctuation; unknown entry:<id> stripped cleanly.
+    const known = new Set(['u1', 't1']);
+    const validUsers = new Set(['entry:u1']);
+    const output = [
+      '## 标题',
+      '排查 157 账号登录与发布（entry:fake0）',
+      '',
+      '## 要求',
+      '- 遇到大改动先不处理具体问题。出处 entry:u1',
+      '- 严禁直接推主分支（出处：） entry:u1',
+      '- 汇报要简洁，出处：entry:u1, entry:fake1',
+      '- 写文档要标明出处 entry:u1',
+      '- 无真实出处的约束（出处：entry:fake2）',
+      '- 编造引用的约束 [entry:fake3]',
+      '',
+      '## 已定',
+      '- 先停掉定时巡检（原因：太吵，entry:fake4） entry:u1',
+      '- 采用灰度发布（entry:fake5）',
+      '',
+      '## 没做完',
+      '- 验证 157 账号权限（出处：entry:fake6）',
+      '- 对照日志（entry:fake7, entry:t1）',
+      '',
+      '## 做过',
+      '- ［成功］检查状态 entry:fake8',
+      '- ［失败］拉取镜像（entry:fake9） entry:t1',
+      '',
+      '## 确切信息',
+      '- 端口 8799（entry:fake10）',
+      '- entry:fake11',
+    ].join('\n');
+
+    const parsed = parseHandover(output, { known, validUserEntryRefs: validUsers, originalTokens: 5000 });
+
+    // Item 13: no dangling 出处 or empty source wrappers; genuine phrase "标明出处" preserved.
+    expect(parsed.promotedRules).toEqual([
+      { text: '遇到大改动先不处理具体问题。', source: 'entry:u1' },
+      { text: '严禁直接推主分支', source: 'entry:u1' },
+      { text: '汇报要简洁', source: 'entry:u1' },
+      { text: '写文档要标明出处', source: 'entry:u1' },
+    ]);
+
+    // Item 15: fabricated refs gone from body, kept rules, and every archive field; no empty brackets left behind.
+    expect(parsed.archive.title).toBe('排查 157 账号登录与发布');
+    expect(parsed.keptRuleLines).toEqual([
+      '- 无真实出处的约束',
+      '- 编造引用的约束',
+    ]);
+    expect(parsed.archive.decisions).toEqual([
+      { decision: '先停掉定时巡检 entry:u1', reason: '太吵' },
+      { decision: '采用灰度发布', reason: '' },
+    ]);
+    expect(parsed.archive.openItems).toEqual([
+      '验证 157 账号权限',
+      '对照日志（entry:t1）',
+    ]);
+    expect(parsed.archive.operations.map((op) => ({ outcome: op.outcome, operation: op.operation }))).toEqual([
+      { outcome: 'success', operation: '检查状态' },
+      { outcome: 'failure', operation: '拉取镜像 entry:t1' },
+    ]);
+    expect(parsed.archive.refs).toEqual(['entry:u1', 'entry:t1']);
+
+    const serialized = JSON.stringify({
+      body: parsed.body,
+      promotedRules: parsed.promotedRules,
+      keptRuleLines: parsed.keptRuleLines,
+      archive: parsed.archive,
+    });
+    expect(serialized).not.toMatch(/entry:fake\d+/);
+    expect(serialized).not.toContain('（）');
+    expect(serialized).not.toContain('()');
+    expect(serialized).not.toContain('[]');
+    expect(serialized).not.toContain('（出处：）');
+    expect(parsed.body).toContain('- 端口 8799');
+    expect(parsed.body).not.toContain('- \n');
+  });
+
+  it('lowers OpenAI foreground handover reasoning to low (preserving off, Anthropic, and background) and extends foreground timeout from 3m to 5m only once body text streams', async () => {
+    // Unit checks for Item 14 reasoning selection and timeout constants.
+    expect(HANDOVER_FOREGROUND_TIMEOUT_MS).toBe(3 * 60_000);
+    expect(HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS).toBe(5 * 60_000);
+    expect(handoverReasoning('openai', 'high', false)).toBe('low');
+    expect(handoverReasoning('openai', 'medium', false)).toBe('low');
+    expect(handoverReasoning('openai', 'max', false)).toBe('low');
+    expect(handoverReasoning('openai', 'off', false)).toBeUndefined();
+    expect(handoverReasoning('openai', undefined, false)).toBeUndefined();
+    expect(handoverReasoning('anthropic', 'high', false)).toBe('high');
+    expect(handoverReasoning('anthropic', 'max', false)).toBe('max');
+    expect(handoverReasoning('anthropic', 'off', false)).toBeUndefined();
+    expect(handoverReasoning('openai', 'high', true)).toBe('high');
+    expect(handoverReasoning('anthropic', 'high', true)).toBe('high');
+
+    // E2E Part 1: OpenAI foreground handover lowers high -> low, while background prepare keeps high, and off stays unset.
+    const { app, fake, bot } = await fixture({ contextWindow: 200_000, contextBudget: 180_000 });
+    const connId = String(app.store.defaultConnection()!.id);
+    app.store.saveBotModel(bot, { connectionId: connId, model: 'fixture-chat', reasoning: 'high', version: 0 });
+
+    await turn(app, bot, topicBulk('REASON-1：开启高思考'), 'reason-1');
+    expect(chatCalls(fake).at(-1)!.reasoning_effort).toBe('high');
+
+    // Foreground newTopic handover -> OpenAI lowers to `low`.
+    app.agents.newTopic(bot);
+    await turn(app, bot, topicBulk('REASON-2：前台交接应降到 low'), 'reason-2');
+    expect(handovers(fake)).toHaveLength(1);
+    expect(handovers(fake)[0].reasoning_effort).toBe('low');
+
+    // Background prepare handover -> keeps conversation's `high`.
+    const conv = conversationOf(app, bot);
+    app.runtime.clock = () => Date.now() + 51 * 60_000;
+    app.runtime.scheduleMaintenance(conv);
+    await finishedMaintenance(app, 1);
+    expect(handovers(fake)).toHaveLength(2);
+    expect(handovers(fake)[1].reasoning_effort).toBe('high');
+
+    // When conversation reasoning is `off`, foreground handover leaves reasoning_effort unset.
+    const offBot = app.store.createBot('关闭思考助手');
+    app.store.saveBotModel(offBot, { connectionId: connId, model: 'fixture-chat', reasoning: 'off', version: 0 });
+    app.runtime.clock = () => Date.now();
+    await turn(app, offBot, topicBulk('REASON-OFF-1'), 'reason-off-1');
+    app.agents.newTopic(offBot);
+    await turn(app, offBot, 'REASON-OFF-2', 'reason-off-2');
+    expect(handovers(fake).at(-1)!.reasoning_effort).toBeUndefined();
+
+    // E2E Part 2: Foreground 3m -> 5m extension (shortened to 250ms soft / 700ms extended / 500ms idle).
+    const extFx = await fixture({ contextWindow: 120_000 });
+    extFx.app.runtime.handoverForegroundTimeoutMs = 250;
+    extFx.app.runtime.handoverForegroundExtendedTimeoutMs = 700;
+    extFx.app.runtime.handoverIdleTimeoutMs = 500;
+    await turn(extFx.app, extFx.bot, topicBulk('EXT-1：测试前台时限放宽'), 'ext-1');
+
+    // Case A: Body text already streaming before soft timeout (250ms) and finishes at ~400ms (< 700ms) -> SUCCEEDS.
+    extFx.fake.setOverride((body) =>
+      isHandoverRequest(body)
+        ? sseHandoverResponse('', {
+            chunks: ['## 标题\n放宽时限成功\n', '## 已定\n- 正文已输出时延长至五分钟'],
+            delayMs: 400,
+          })
+        : undefined,
+    );
+    extFx.app.agents.newTopic(extFx.bot);
+    await turn(extFx.app, extFx.bot, topicBulk('EXT-2：应当成功'), 'ext-2');
+    expect(extFx.app.store.all('SELECT * FROM conversation_episodes')).toHaveLength(1);
+
+    // Case B: Only heartbeats past soft timeout (250ms) with NO body text yet -> ABORTS at soft timeout.
+    extFx.fake.setOverride((body) =>
+      isHandoverRequest(body)
+        ? sseHandoverResponse('## 标题\n太晚才出正文', {
+            heartbeats: { count: 6, intervalMs: 80, frame: ': keep-alive\n\n' },
+          })
+        : undefined,
+    );
+    extFx.app.agents.newTopic(extFx.bot);
+    await turn(extFx.app, extFx.bot, topicBulk('EXT-3：无正文应在软时限中断'), 'ext-3');
+    expect(extFx.app.store.all('SELECT * FROM conversation_episodes')).toHaveLength(1);
+    expect(extFx.app.store.get('SELECT last_error FROM compaction_failures ORDER BY updated_at DESC LIMIT 1')?.last_error).toContain('总时限');
+
+    // Case C: Body text starts before 250ms but keeps trickling past extended hard timeout (700ms) -> ABORTS at 700ms.
+    extFx.fake.setOverride((body) =>
+      isHandoverRequest(body)
+        ? sseHandoverResponse('', {
+            chunks: ['## 标题\n', '第一段\n', '第二段\n', '第三段\n', '第四段'],
+            delayMs: 250,
+          })
+        : undefined,
+    );
+    extFx.app.agents.newTopic(extFx.bot);
+    await turn(extFx.app, extFx.bot, 'EXT-4：超过五分钟硬上限中断', 'ext-4');
+    expect(handovers(extFx.fake)).toHaveLength(3);
+    expect(extFx.app.store.all('SELECT * FROM conversation_episodes')).toHaveLength(1);
   }, 180_000);
 });

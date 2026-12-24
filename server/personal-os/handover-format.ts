@@ -6,8 +6,10 @@ import type { ProjectedItem } from './context-tools.ts';
 export const BRIEF_TOKENS = 300;
 /** Abort streaming handover if no new data arrives for 90 seconds. */
 export const HANDOVER_IDLE_TIMEOUT_MS = 90_000;
-/** Total timeout for foreground handover generation (3 minutes). */
+/** Soft total timeout for foreground handover generation (3 minutes); extends to 5 minutes once body text is streaming. */
 export const HANDOVER_FOREGROUND_TIMEOUT_MS = 3 * 60_000;
+/** Hard total timeout for foreground handover generation when body text is already streaming (5 minutes). */
+export const HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS = 5 * 60_000;
 /** Total timeout for background handover generation (10 minutes). */
 export const HANDOVER_BACKGROUND_TIMEOUT_MS = 10 * 60_000;
 /** Minimum calibrated new tokens since the previous handover to pre-generate in the background or write in the foreground. */
@@ -35,10 +37,28 @@ export function handoverMinOutputReserve(contextWindow: number, maxOutputTokens:
   return Math.max(256, Math.min(maxOutputTokens, cap));
 }
 
+export type HandoverReasoning = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/**
+ * Selects the reasoning effort for handover generation:
+ * - Background (`maintain = true`): always matches the conversation's reasoning setting.
+ * - Foreground (`maintain = false`) on Anthropic: matches the conversation's reasoning setting so prompt cache stays valid.
+ * - Foreground (`maintain = false`) on OpenAI-compatible providers: lowers reasoning to `'low'` unless already `'off'` / unset.
+ */
+export function handoverReasoning(
+  provider: string,
+  reasoning: HandoverReasoning | undefined,
+  maintain: boolean,
+): Exclude<HandoverReasoning, 'off'> | undefined {
+  if (!reasoning || reasoning === 'off') return undefined;
+  if (!maintain && provider !== 'anthropic') return 'low';
+  return reasoning;
+}
+
 export const HANDOVER_INSTRUCTION = `上面是你和主人到目前为止的对话。请把后面继续干活需要的东西写成交接说明，写给接手的你自己。之后你只能看到这份说明、工作笔记里的“要求”和最近的几轮对话，其余要用 entry 引用去查。不执行工具，不回答旧请求，不推断授权。
 按下面几节写，每节用 \`## \` 开头，没有内容的节省略：
 \`## 标题\`：一行，概括这段对话。
-\`## 要求\`：主人的要求和做事方式，包括明确不许做的事，逐条写，不合并，不弱化。工作笔记的“要求”里已有的不用再写，只写漏掉的。
+\`## 要求\`：只写以后还要遵守的要求、做事方式和明确不许做的事，逐条写，不合并，不弱化。工作笔记的“要求”里已有的不用再写，只写漏掉的。一次性的任务不算，没办完的写进“没做完”，办完的写进“做过”；只对当前这件事有效的限制，写进“没做完”对应条目里。
 \`## 已定\`：已经定下来的事和原因；被推翻的只写最后结论，注明改过。
 \`## 没做完\`：没做完的、答应过的、等主人决定的，写清卡在哪。
 \`## 做过\`：做过的操作和结果，每条开头写［成功］［失败］或［不确定］；失败的写原因，免得重做。
@@ -283,18 +303,56 @@ function stripBullet(line: string): string {
 
 function cleanRuleText(item: string): string {
   let cleaned = item.trim();
-  // Remove trailing explicit source wrappers or raw trailing entry:<id> citations so dedupe matches cleanly.
+  // Remove trailing source wrappers, raw entry:<id> citations, dangling "出处"/"来源", and stray punctuation.
   let previous = '';
   while (cleaned !== previous) {
     previous = cleaned;
     cleaned = cleaned
-      .replace(/\s*[（(]\s*(?:出处\s*[：:]\s*)?(?:entry:[A-Za-z0-9_-]+(?:[\s,，、；;]+entry:[A-Za-z0-9_-]+)*)\s*[）)]\s*$/u, '')
-      .replace(/\s*\[\s*(?:entry:[A-Za-z0-9_-]+(?:[\s,，、；;]+entry:[A-Za-z0-9_-]+)*)\s*\]\s*$/u, '')
-      .replace(/\s*(?:出处\s*[：:]\s*)?entry:[A-Za-z0-9_-]+\s*$/u, '')
-      .replace(/[\s,，、；;]+$/u, '')
+      .replace(/\s*[（([【]\s*(?:(?:出处|来源)\s*(?:[：:]\s*)?)?(?:entry:[A-Za-z0-9_-]+(?:[\s,，、；;]+entry:[A-Za-z0-9_-]+)*)?\s*[）)\]】]\s*$/u, '')
+      .replace(/\s*entry:[A-Za-z0-9_-]+\s*$/u, '')
+      .replace(/(?:^|[\s。；;，,、：:\-—–|])(?:出处|来源)\s*[：:]*\s*$/u, (match) => (match.startsWith('。') ? '。' : ''))
+      .replace(/[\s,，、；;：:\-—–|]+$/u, '')
       .trim();
   }
   return cleaned || item.trim();
+}
+
+/**
+ * Strips any fabricated `entry:<id>` references not in `known` from a line while keeping known refs intact
+ * and cleaning up empty parens/brackets, dangling "出处"/"来源", and stray separators left behind.
+ */
+function stripUnknownEntryRefs(line: string, known: ReadonlySet<string>): string {
+  const bulletMatch = /^([-*•]\s+)/.exec(line);
+  const prefix = bulletMatch ? bulletMatch[1] : '';
+  let text = bulletMatch ? line.slice(prefix.length) : line;
+
+  let hasUnknown = false;
+  for (const match of text.matchAll(ENTRY_REF_RE)) {
+    if (!known.has(match[1])) {
+      hasUnknown = true;
+      break;
+    }
+  }
+  if (!hasUnknown) return line;
+
+  text = text.replace(ENTRY_REF_RE, (full, entryId: string) => (known.has(entryId) ? full : ''));
+
+  let previous = '';
+  while (text !== previous) {
+    previous = text;
+    text = text
+      .replace(/([（([【]\s*(?:(?:出处|来源)\s*(?:[：:]\s*)?)?)[\s,，、；;]+(?=entry:)/gu, '$1')
+      .replace(/(entry:[A-Za-z0-9_-]+)[\s,，、；;]+(?=[）)\]】])/gu, '$1')
+      .replace(/\s+[,，、；;]+\s*(?=entry:)/gu, ' ')
+      .replace(/[\s,，、；;]+(?=[）)\]】])/gu, '')
+      .replace(/([,，、；;])\s*[,，、；;]+/gu, '$1')
+      .replace(/\s*[（([【]\s*(?:(?:出处|来源)\s*(?:[：:]\s*)?)?[）)\]】]/gu, '')
+      .replace(/(?:^|[\s。；;，,、：:\-—–|])(?:出处|来源)\s*[：:]*\s*$/u, (match) => (match.startsWith('。') ? '。' : ''))
+      .replace(/[\s,，、；;：:\-—–|]+$/u, '')
+      .replace(/ {2,}/g, ' ')
+      .trim();
+  }
+  return text ? `${prefix}${text}` : '';
 }
 
 function parseDecision(item: string): { decision: string; reason: string } {
@@ -384,12 +442,16 @@ export function parseHandover(
     else if (activeExtra) activeExtra.lines.push(trimmedLine);
   }
 
-  const titleLines = knownSections.get('标题') ?? [];
-  const ruleLines = knownSections.get('要求') ?? [];
-  const decisionLines = knownSections.get('已定') ?? [];
-  const openLines = knownSections.get('没做完') ?? [];
-  const operationLines = knownSections.get('做过') ?? [];
-  const factLines = knownSections.get('确切信息') ?? [];
+  const cleanLines = (lines: readonly string[]) =>
+    lines.map((line) => stripUnknownEntryRefs(line, options.known)).filter(Boolean);
+
+  const titleLines = cleanLines(knownSections.get('标题') ?? []);
+  const ruleLines = cleanLines(knownSections.get('要求') ?? []);
+  const decisionLines = cleanLines(knownSections.get('已定') ?? []);
+  const openLines = cleanLines(knownSections.get('没做完') ?? []);
+  const operationLines = cleanLines(knownSections.get('做过') ?? []);
+  const factLines = cleanLines(knownSections.get('确切信息') ?? []);
+  const cleanedExtras = extraSections.map((sec) => ({ heading: sec.heading, lines: cleanLines(sec.lines) }));
 
   const promotedRules: HandoverRuleCandidate[] = [];
   const keptRuleLines: string[] = [];
@@ -418,7 +480,7 @@ export function parseHandover(
     ?? openItems[0]
     ?? decisions[0]?.decision
     ?? facts[0]
-    ?? extraSections.find((sec) => sec.lines.length > 0)?.heading
+    ?? cleanedExtras.find((sec) => sec.lines.length > 0)?.heading
     ?? '对话交接';
   const title = rawTitle.slice(0, 120);
 
@@ -440,7 +502,7 @@ export function parseHandover(
   if (openLines.length > 0) bodySections.push(`## 没做完\n${openLines.join('\n')}`);
   if (operationLines.length > 0) bodySections.push(`## 做过\n${operationLines.join('\n')}`);
   if (factLines.length > 0) bodySections.push(`## 确切信息\n${factLines.join('\n')}`);
-  for (const extra of extraSections) {
+  for (const extra of cleanedExtras) {
     if (extra.lines.length > 0) bodySections.push(`## ${extra.heading}\n${extra.lines.join('\n')}`);
   }
   const body = bodySections.length > 0
