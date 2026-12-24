@@ -67,6 +67,10 @@ import { WorkspaceFrame } from "./components/WorkspaceFrame";
 import { isAndroidPhotoTraySupported, PhotoTray } from "./components/PhotoTray";
 import { MePage } from "./components/MePage";
 import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
+import { WaitingTray } from "./components/WaitingTray";
+import { useWaitingQueue } from "./cli-agents/use-waiting-queue";
+import { buildWaitingQueue, findWaitingItemForTarget, type WaitingQueueItem } from "./cli-agents/waiting-queue";
+import { readWaitingSnoozes, waitingSnoozeStorageKey } from "./cli-agents/board";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import { ModeSwitch } from "./components/ModeSwitch";
 import { WorkspaceAccount, type ThemePreference } from "./components/WorkspaceAccount";
@@ -150,6 +154,7 @@ const MemoryLibrary = lazy(() => loadLibrary().then(module => ({ default: module
 const BotCollaborationPanel = lazy(() => import("./components/BotCollaborationPanel").then(module => ({ default: module.BotCollaborationPanel })));
 const GroupWorkspace = lazy(() => import("./groups").then(module => ({ default: module.GroupWorkspace })));
 const ComputerPreviewViewer = lazy(() => import("./computer-preview/ComputerPreviewViewer").then(module => ({ default: module.ComputerPreviewViewer })));
+const WaitingSheet = lazy(() => import("./cli-agents/WaitingSheet"));
 
 const terminal = ["succeeded", "failed", "cancelled", "rejected"];
 const EMPTY_TOPICS: FinanceTopic[] = [];
@@ -957,6 +962,28 @@ export function AgentDesktop() {
   const statsCache = useStatsCache(viewCacheScope);
   const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
   const hasState = Boolean(state);
+  const waitingQueueScope = state?.sync.workspaceCoreId ?? state?.sync.coreId ?? workspaceScope;
+  const waitingQueue = useWaitingQueue({
+    enabled: !wide,
+    scope: waitingQueueScope,
+    agentSection,
+    cliAgents: state?.cliAgents,
+    approvals: state?.approvals ?? [],
+    bots: state?.bots ?? [],
+    jobs: state?.jobs,
+  });
+  const waitingQueueRef = useRef(waitingQueue);
+  waitingQueueRef.current = waitingQueue;
+  const fallbackWaitingLines = useMemo(() => {
+    const map = new Map<CliSessionKey, string>();
+    for (const item of waitingQueue.items) {
+      if (item.side === "agent" && !map.has(item.sessionKey)) {
+        map.set(item.sessionKey, item.summaryLine);
+      }
+    }
+    return map;
+  }, [waitingQueue.items]);
+  const androidNotifySeqRef = useRef(0);
   useEffect(() => retainIdleGate(), []);
   useEffect(() => {
     if (!serverStateLoaded) return;
@@ -1063,31 +1090,77 @@ export function AgentDesktop() {
     const select = (event: Event) => {
       const targetBot = String((event as CustomEvent).detail ?? "");
       if (!targetBot) return;
-      guardLibraryLeave(() => {
-        historyTarget.current = undefined;
-        setFocusedMessage("");
-        loaded.current = undefined;
-        setTopicId(undefined);
-        setMeSheetOpen(false);
-        setDialog(null);
-        setPreview(undefined);
-        setDetail(false);
-        setBotId(targetBot);
-        changePage("agent");
-        setSidebarOpen(false);
-      });
+      const openTargetBot = () => {
+        guardLibraryLeave(() => {
+          historyTarget.current = undefined;
+          setFocusedMessage("");
+          loaded.current = undefined;
+          setTopicId(undefined);
+          setMeSheetOpen(false);
+          setDialog(null);
+          setPreview(undefined);
+          setDetail(false);
+          setBotId(targetBot);
+          changePage("agent");
+          setSidebarOpen(false);
+        });
+      };
+      if (wide) { openTargetBot(); return; }
+      const seq = ++androidNotifySeqRef.current;
+      const existing = findWaitingItemForTarget(waitingQueueRef.current.items, { kind: "bot", botId: targetBot });
+      if (existing) {
+        waitingQueueRef.current.openSheet(existing, null);
+        return;
+      }
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5_000);
+      void api<State>("state?view=workspace", undefined, controller.signal).then((fresh) => {
+        if (androidNotifySeqRef.current !== seq) return;
+        const snoozeKey = waitingSnoozeStorageKey(fresh.sync.workspaceCoreId ?? fresh.sync.coreId);
+        const { items } = buildWaitingQueue({
+          approvals: fresh.approvals,
+          bots: fresh.bots,
+          jobs: fresh.jobs,
+          snoozes: readWaitingSnoozes(snoozeKey, Date.now()),
+          now: Date.now(),
+        });
+        const match = findWaitingItemForTarget(items, { kind: "bot", botId: targetBot });
+        if (match) {
+          setState(fresh);
+          waitingQueueRef.current.openSheet(match, null);
+        } else {
+          openTargetBot();
+        }
+      }).catch(() => {
+        if (androidNotifySeqRef.current === seq) openTargetBot();
+      }).finally(() => window.clearTimeout(timer));
     };
     const selectCliSession = (event: Event) => {
       const targetKey = String((event as CustomEvent).detail ?? "");
       if (!agentSection || !isCliKey(targetKey)) return;
-      guardLibraryLeave(() => {
-        setMeSheetOpen(false);
-        setDialog(null);
-        setPreview(undefined);
-        setDetail(false);
-        setSidebarOpen(false);
-        setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1 }));
-        changePage("cli");
+      const openTargetCli = () => {
+        guardLibraryLeave(() => {
+          setMeSheetOpen(false);
+          setDialog(null);
+          setPreview(undefined);
+          setDetail(false);
+          setSidebarOpen(false);
+          setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1 }));
+          changePage("cli");
+        });
+      };
+      if (wide) { openTargetCli(); return; }
+      const seq = ++androidNotifySeqRef.current;
+      void waitingQueueRef.current.refreshAgent({ timeoutMs: 5_000, force: true }).then((items) => {
+        if (androidNotifySeqRef.current !== seq) return;
+        const match = findWaitingItemForTarget(items, { kind: "cli", sessionKey: targetKey });
+        if (match) {
+          waitingQueueRef.current.openSheet(match, null);
+        } else {
+          openTargetCli();
+        }
+      }).catch(() => {
+        if (androidNotifySeqRef.current === seq) openTargetCli();
       });
     };
     const downloadError = () => setError("附件下载失败，请重试");
@@ -3246,6 +3319,8 @@ export function AgentDesktop() {
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { navigate("agent"); select(id); }}
+    onOpenWaitingItem={(item, request, opener) => waitingQueue.openBoardItem(item, request, opener)}
+    fallbackWaitingLines={wide ? undefined : fallbackWaitingLines}
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
@@ -3610,16 +3685,87 @@ export function AgentDesktop() {
     {computerPreview ? <Suspense fallback={null}><ComputerPreviewViewer key={computerPreview.taskId} taskId={computerPreview.taskId} deviceId={computerPreview.deviceId} deviceName={computerPreview.deviceName} devicePlatform={computerPreview.devicePlatform} onClose={() => setComputerPreview(null)}/></Suspense> : null}
     </WorkspaceFrame>
   </div>;
+  const waitingTraySuppressed = Boolean(
+    wide
+    || waitingQueue.sheetOpen
+    || meSheetOpen
+    || dialog
+    || preview
+    || draftPreview
+    || chatGallery
+    || dailyOpen
+    || externalDeviceMenu
+    || computerPreview
+    || search !== null
+    || page === "me"
+    || page === "settings"
+    || page === "library"
+    || page === "todo"
+    || page === "groups"
+    || (!showingAgentWorkspace && !sidebarOpen),
+  );
+  const handleWaitingTrayOpen = (item: WaitingQueueItem, opener: HTMLElement) => {
+    if (!item.canHandleInSheet) {
+      if (item.side === "bot") {
+        navigate("agent");
+        select(item.botId);
+      } else {
+        openCliSession(item.sessionKey);
+      }
+      return;
+    }
+    waitingQueue.openSheet(item, opener);
+  };
+  const waitingTrayVisible = Boolean(!waitingTraySuppressed && waitingQueue.trayItem && showBottomTabs);
+  const waitingTrayNode = !wide ? (
+    <WaitingTray
+      item={waitingQueue.trayItem}
+      count={waitingQueue.items.length}
+      truncated={waitingQueue.truncated}
+      bots={state.bots}
+      connected={online}
+      suppressed={waitingTraySuppressed}
+      transientNotice={waitingQueue.transientNotice}
+      onOpen={handleWaitingTrayOpen}
+      onRestoreSnoozed={waitingQueue.restoreAllSnoozed}
+    />
+  ) : undefined;
   return (
     <UserAvatarProvider preference={state.userAvatar} motion={motion} edit={() => {
       if (state.userAvatar) { setMeSheetOpen(false); setDialog("user-avatar"); }
     }}>
     <StatsCacheContext.Provider value={statsCache}>
-      <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
+      <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"} data-waiting-tray={waitingTrayVisible ? "1" : undefined}>
         <WorkspaceBody key={viewCacheScope} scope={workspaceScope} showingAgent={showingAgentWorkspace} renderAgent={cliWorkspace} main={main}
           tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, nicknameQuota: userNicknameQuota, onUpdateNickname: handleUpdateNickname, connected: online, onSelect: selectTab,
             onCreate: activeTab === "agent" ? () => agentCreateRef.current?.() : activeTab === "bot" ? () => setDialog("create-menu") : undefined,
-            createLabel: activeTab === "agent" ? "新建会话" : "新建" }}/>
+            createLabel: activeTab === "agent" ? "新建会话" : "新建",
+            tray: waitingTrayNode }}/>
+        {!wide && waitingQueue.sheetOpen ? (
+          <Suspense fallback={null}>
+            <WaitingSheet
+              open={waitingQueue.sheetOpen}
+              dark={dark}
+              item={waitingQueue.sheetItem}
+              resolvedElsewhere={waitingQueue.sheetItemResolvedElsewhere}
+              totalCount={waitingQueue.items.length}
+              truncated={waitingQueue.truncated}
+              snapshotLoading={waitingQueue.snapshotLoading}
+              snapshotFailed={waitingQueue.snapshotFailed}
+              bots={state.bots}
+              onClose={waitingQueue.closeSheet}
+              onSnooze={waitingQueue.snoozeItem}
+              onResolvedLocally={waitingQueue.markResolvedLocally}
+              onOpenCliSession={(key) => openCliSession(key)}
+              onOpenBot={(id, focusComposer) => {
+                navigate("agent");
+                select(id);
+                if (focusComposer) window.requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
+              }}
+              onReloadBotState={reload}
+            />
+          </Suspense>
+        ) : null}
         {externalDeviceMenu ? (() => {
           const targetBot = state.bots.find((entry) => entry.id === externalDeviceMenu.botId);
           if (!targetBot) return null;

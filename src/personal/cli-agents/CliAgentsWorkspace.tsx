@@ -6,7 +6,8 @@ import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { useWorkspaceTelemetry } from "./composer-telemetry";
-import { type CliAnswerDecision, type CliAttentionView, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { type CliAnswerDecision, type CliAttentionView, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliRequestView, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import type { CliBoardWaitingItem } from "../../../shared/cli-board";
 import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
 import { closeAbovePeek, closeTopLayer, type BackStep } from "../android-back";
@@ -20,6 +21,8 @@ import { apiDirectorySource } from "./directory-source";
 import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launches";
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
+import { formatRequestWaitingLine } from "./waiting-queue";
+import { WAITING_CLI_SYNC_EVENT } from "./use-waiting-queue";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { localCacheScope } from "../local-content-cache";
@@ -436,6 +439,10 @@ export interface CliAgentsWorkspaceProps {
   stream?: CliStream;
   /** Optional handle letting the outer mobile top bar trigger 新建会话. */
   createRef?: MutableRefObject<(() => void) | null>;
+  /** Opens the shared mobile action sheet when tapping a waiting row in TaskBoard. */
+  onOpenWaitingItem?(item: CliBoardWaitingItem, request: CliRequestView | undefined, opener: HTMLElement): void;
+  /** Optional fallback waiting summary lines from the outer waiting queue (keeps list and tray in sync). */
+  fallbackWaitingLines?: ReadonlyMap<CliSessionKey, string>;
 }
 
 function SideDraftComposer(props: ComposerProps) {
@@ -449,7 +456,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.keepAlive === next.keepAlive && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
-function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef, onOpenWaitingItem, fallbackWaitingLines }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
@@ -1127,6 +1134,39 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const permissionDetail = useCallback((key: CliSessionKey, id: string) => requests.store.get(key)
     ?.find(record => record.view.id === id && record.view.kind === "permission" && cardState(record, requests.now) === "pending")
     ?.view.detail?.trim(), [requests.store, requests.now]);
+  const requestFor = useCallback((key: CliSessionKey, id: string) => requests.store.get(key)
+    ?.find(record => record.view.id === id && cardState(record, requests.now) === "pending")
+    ?.view, [requests.store, requests.now]);
+  const waitingLines = useMemo(() => {
+    const map = new Map<CliSessionKey, string>(fallbackWaitingLines ?? []);
+    if (!active) return map;
+    for (const [key, records] of requests.store) {
+      let oldest: CliRequestView | undefined;
+      for (const record of records) {
+        if (cardState(record, requests.now) !== "pending") continue;
+        if (!oldest || record.view.createdAt < oldest.createdAt) oldest = record.view;
+      }
+      if (oldest) map.set(key, formatRequestWaitingLine(oldest));
+    }
+    return map;
+  }, [active, requests.store, requests.now, fallbackWaitingLines]);
+  // Keep the outer phone waiting tray/sheet synchronized when live WS requests change.
+  const waitingSyncSig = useMemo(() => {
+    if (!active || sidebarList) return "";
+    return pendingViews(requests.store, requests.now).map((r) => `${r.id}:${r.createdAt}`).sort().join("|");
+  }, [active, sidebarList, requests.store, requests.now]);
+  const prevWaitingSyncSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!active || sidebarList) return;
+    if (prevWaitingSyncSigRef.current === null) {
+      prevWaitingSyncSigRef.current = waitingSyncSig;
+      return;
+    }
+    if (prevWaitingSyncSigRef.current !== waitingSyncSig) {
+      prevWaitingSyncSigRef.current = waitingSyncSig;
+      window.dispatchEvent(new Event(WAITING_CLI_SYNC_EVENT));
+    }
+  }, [active, sidebarList, waitingSyncSig]);
   const answer = requests.answer;
 
   const hide = useCallback(async (session: CliSessionView, hidden: boolean) => {
@@ -1278,6 +1318,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         timeline={listTimeline}
         tasks={listTasks}
         pending={pending}
+        waitingLines={waitingLines}
         workbench={review ? undefined : listMeta}
         teams={teams.index}
         onWorkbenchAction={review ? undefined : listActions}
@@ -1357,7 +1398,9 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={openBoardSession}
                   onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>}
                   paused={paused} pauseBusy={pauseBusy} onTogglePause={togglePause}
-                  storageScope={accountScope} permissionDetail={permissionDetail} onAnswerRequest={answer} />
+                  storageScope={accountScope} permissionDetail={permissionDetail} requestFor={requestFor}
+                  onOpenWaitingItem={onOpenWaitingItem ? (item, opener) => onOpenWaitingItem(item, item.requestId ? requestFor(item.sessionKey, item.requestId) : undefined, opener) : undefined}
+                  onAnswerRequest={answer} />
               )}
               {creating ? (
                 <NewSessionComposer
