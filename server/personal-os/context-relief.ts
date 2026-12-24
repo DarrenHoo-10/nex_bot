@@ -1,32 +1,9 @@
 import type { SessionManager } from '@earendil-works/pi-coding-agent';
-import { isTurnStart, type SourceItem } from './context-tools.ts';
+import { isTurnStart } from './context-tools.ts';
 import { tokens } from './token-estimate.ts';
 
 type Projection = ReturnType<SessionManager['buildSessionProjection']>['entries'];
 type Message = Projection[number]['messages'][number];
-
-/** Split an oversized item, including JSON escaping in the budget. Every piece points at its original. */
-export function splitHistoryItems(source: SourceItem[], budget: number): SourceItem[] {
-  return source.flatMap(item => {
-    if (tokens(item) <= budget) return [item];
-    const text = typeof item.content === 'string' ? item.content : JSON.stringify(item.content);
-    const pieces: SourceItem[] = [];
-    for (let offset = 0; offset < text.length;) {
-      const part = (end: number) => ({ ...item, content: text.slice(offset, end), offset, totalChars: text.length });
-      let low = offset, high = Math.min(text.length, offset + budget * 3);
-      while (low < high) {
-        const middle = Math.ceil((low + high) / 2);
-        if (tokens(part(middle)) <= budget) low = middle;
-        else high = middle - 1;
-      }
-      if (low < text.length && /[\uD800-\uDBFF]/u.test(text[low - 1])) low--;
-      if (low <= offset) throw new Error('待整理内容超出模型窗口');
-      pieces.push(part(low));
-      offset = low;
-    }
-    return pieces;
-  });
-}
 
 /** Keep the newest parallel calls and any explicitly retrieved originals of this task verbatim. */
 export function protectedResults(items: Projection, current: number) {

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { canReusePrefix, collapseToolResult, contextPressure, entryText, imageMarkers, reductionLimits, tailCut } from './context-tools.ts';
-import { isContextOverflow, localContext, splitHistoryItems } from './context-relief.ts';
+import { collapseToolResult, contextPressure, entryText, handoverKeepCut, imageMarkers, reductionLimits, tailCut } from './context-tools.ts';
+import { isContextOverflow, localContext } from './context-relief.ts';
 import { tokens } from './token-estimate.ts';
 
 it('stages active work independently of the idle threshold, retaining both capacity guards', () => {
@@ -103,22 +103,37 @@ it('detects provider context overflow while rejecting rate limits, quota errors,
   expect(isContextOverflow({ stopReason: 'aborted', errorMessage: 'prompt is too long' }, 64000)).toBe(false);
 });
 
-it('does not assume an expired, future, missing or insignificant receipt is a reusable prefix', () => {
-  const now = 1_000_000;
-  expect(canReusePrefix(undefined, 20000, now)).toBe(false);
-  expect(canReusePrefix({ at: now, tokens: 100 }, 20000, now)).toBe(false);
-  expect(canReusePrefix({ at: now - 300000, tokens: 20000 }, 20000, now)).toBe(false);
-  expect(canReusePrefix({ at: now + 1, tokens: 20000 }, 20000, now)).toBe(false);
-  expect(canReusePrefix({ at: now - 1000, tokens: 18000 }, 20000, now)).toBe(true);
-});
-
-it('keeps the end of a single huge source and fits every escaped JSON chunk without tearing Unicode pairs', () => {
-  const content = ('正文"\\\n😀').repeat(3000) + 'END-OF-SOURCE';
-  const pieces = splitHistoryItems([{ ref: 'entry:a', role: 'user', content }], 1024);
-  expect(pieces.length).toBeGreaterThan(2);
-  expect(pieces.every(part => part.ref === 'entry:a' && tokens(part) <= 1024)).toBe(true);
-  expect(pieces.every(part => !/[\uD800-\uDBFF]$/u.test(String(part.content)))).toBe(true);
-  expect(pieces.map(part => part.content).join('')).toBe(content);
+it('retains the larger of uncovered entries after lastEntry and the latest two complete turns without splitting tool pairs', () => {
+  const manager = SessionManager.inMemory('/keep-cut');
+  const addTurn = (label: string, withTool = false) => {
+    const inp = manager.appendCustomMessageEntry('nex.input', `USER-${label}`, false, { inputId: label, hash: 'h', seq: 1 });
+    if (withTool) {
+      manager.appendMessage({ role: 'assistant', stopReason: 'toolUse', timestamp: 1, content: [{ type: 'toolCall', id: `call-${label}`, name: 'broker', arguments: { action: 'device.info' } }] } as never);
+      manager.appendMessage({ role: 'toolResult', toolCallId: `call-${label}`, toolName: 'broker', timestamp: 2, isError: false, content: [{ type: 'text', text: `RESULT-${label}` }] });
+    }
+    const reply = manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: `REPLY-${label}` }], stopReason: 'stop', timestamp: 3 } as never);
+    return { inp, reply };
+  };
+  const t1 = addTurn('t1');
+  const t2 = addTurn('t2', true);
+  const t3 = addTurn('t3');
+  const t4 = addTurn('t4');
+  manager.appendCustomMessageEntry('nex.input', 'USER-live', false, { inputId: 'live', hash: 'h', seq: 5 });
+  const entries = manager.buildContextEntries();
+  const proj = new Map(manager.buildSessionProjection().entries.map((item) => [item.sourceEntry.id, item.messages]));
+  // Handover covered through t4: keeps latest 2 complete turns (t3, t4) plus live.
+  const keepTwo = handoverKeepCut(entries, { lastEntryId: t4.reply, tailBudget: 50_000, projection: proj, protectedInputs: new Set(['live']) });
+  expect(entries[keepTwo].id).toBe(t3.inp);
+  // Handover covered through t1 only: uncovered t2..t4 is larger than 2 turns -> keeps from t2 start (never splits tool call/result).
+  const keepUncovered = handoverKeepCut(entries, { lastEntryId: t1.reply, tailBudget: 50_000, projection: proj, protectedInputs: new Set(['live']) });
+  expect(entries[keepUncovered].id).toBe(t2.inp);
+  // Explicit new topic cuts right after covered range (live turn when up to date).
+  const keepTopic = handoverKeepCut(entries, { lastEntryId: t4.reply, tailBudget: 50_000, projection: proj, protectedInputs: new Set(['live']), topicOnly: true });
+  expect((entries[keepTopic] as { content?: string }).content).toBe('USER-live');
+  // If covered mid-turn (e.g. toolCall inside t2), cut snaps back to t2's turn start, never between toolCall and toolResult.
+  const t2Call = entries.find((entry) => entry.type === 'message' && entry.message.role === 'assistant' && entry.message.content.some((p) => p.type === 'toolCall'))!;
+  const keepSnapped = handoverKeepCut(entries, { lastEntryId: t2Call.id, tailBudget: 50_000, projection: proj, protectedInputs: new Set(['live']) });
+  expect(entries[keepSnapped].id).toBe(t2.inp);
 });
 
 it('protects steering, retrieved sources and the whole latest tool group even in local-only recovery', () => {

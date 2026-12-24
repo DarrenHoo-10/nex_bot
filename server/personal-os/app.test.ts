@@ -1237,14 +1237,14 @@ describe("Personal AI OS production workflows in isolated fixtures", () => {
   it("compacts long conversation context through the SDK and retains durable inputs", async () => {
     const f = await fixture();
     f.app.store.saveConfig({ ...f.app.store.modelConfig(), contextWindow: 32000, maxOutputTokens: 8192 });
-    f.fake.scripts.push(...Array.from({ length: 24 }, () => ({ kind: "openai-text" as const, text: "保留用户目标与已完成步骤的摘要和回复" })));
+    f.fake.scripts.push(...Array.from({ length: 24 }, () => ({ kind: "openai-text" as const, text: "## 标题\n保留用户目标与已完成步骤\n\n## 已定\n- 保留用户目标与已完成步骤的摘要和回复" })));
     for (let turn = 0; turn < 6; turn++) {
       const task = f.app.runtime.input(f.conversation, String(turn) + "x".repeat(31_000), id());
       await wait(() => f.app.store.get("SELECT status FROM tasks WHERE id=?", task)?.status === "succeeded");
       await wait(() => !f.app.runtime.workers.size);
     }
-    expect(Number(f.app.store.get("SELECT COUNT(*) count FROM assistant_usage WHERE purpose='compact'")?.count)).toBeGreaterThan(0);
-    expect(f.app.store.get("SELECT status FROM assistant_usage WHERE purpose='compact'")).toMatchObject({ status: "succeeded" });
+    expect(Number(f.app.store.get("SELECT COUNT(*) count FROM model_invocations WHERE purpose='compact'")?.count)).toBeGreaterThan(0);
+    expect(f.app.store.get("SELECT status FROM model_invocations WHERE purpose='compact'")).toMatchObject({ status: "succeeded" });
     expect(f.app.store.all("SELECT * FROM transcript WHERE role='user'")).toHaveLength(6);
   }, 60_000);
   it("supports three-layer prompt cache ordering, independent routine execution, steward agent management, tool trajectories, and preview API", async () => {

@@ -505,6 +505,7 @@ export class AgentModule {
       this.store.insert('agent_topic_inputs',{bot_id:botId,client_id:clientId,request_hash:digest,conversation_id:conversationId,message_id:messageId,content,session_id:sessionId,status:'pending',model_selection_json:JSON.stringify(modelSelection)});
       return this.store.get('SELECT * FROM agent_topic_inputs WHERE bot_id=? AND client_id=?',botId,clientId)!;
     });
+    this.runtime.stopMaintenance(String(accepted.conversation_id));
     this.drainTopics(); this.runtime.changed();
     const receipt=this.store.get('SELECT * FROM agent_topic_inputs WHERE position=?',accepted.position)!;
     return {taskId:receipt.task_id ? String(receipt.task_id) : null,conversationId:String(receipt.conversation_id),messageId:String(receipt.message_id),queued:receipt.status==='pending'};
@@ -512,6 +513,7 @@ export class AgentModule {
   drainTopics() {
     for (const input of this.store.all("SELECT * FROM agent_topic_inputs WHERE status='pending' ORDER BY position")) {
       if(this.store.get('SELECT id FROM tasks WHERE conversation_id=? AND ended_at IS NULL',input.conversation_id)) continue;
+      this.runtime.stopMaintenance(String(input.conversation_id));
       this.store.transaction(() => {
         const taskId=this.store.accept(String(input.conversation_id),String(input.content),String(input.client_id),String(input.session_id),input.model_selection_json?JSON.parse(String(input.model_selection_json)):undefined);
         this.store.run('INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)',taskId,input.bot_id,'owner',`owner-task:${taskId}`);

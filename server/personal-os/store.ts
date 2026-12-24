@@ -17,6 +17,7 @@ import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema } from "./recall-schema.ts";
 import { LEGACY_NOTE_PREFIX, noteItemsSchema } from "./note-items.ts";
+import { handoverSchema, maintenanceRunsV136Schema } from "./handover.ts";
 import { routineRetrySchema, routineSchema } from "./routine-schema.ts";
 import { adapterActivitySql, dropAdapterSchema, memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { memoryLibrarySchema } from "./memory-library-schema.ts";
@@ -1453,6 +1454,25 @@ CREATE TABLE personal_connector_deliveries (
       if (!this.get("SELECT 1 FROM pragma_table_info('agent_job_reports') WHERE name='detail'")) this.db.exec("ALTER TABLE agent_job_reports ADD COLUMN detail TEXT;");
       this.insert("schema_migrations", { version: 135, checksum: hash(noteItemsSchema + "agent_job_reports.detail"), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=136")) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          this.db.exec(handoverSchema);
+          const sql = String(this.get("SELECT sql FROM sqlite_schema WHERE type='table' AND name='maintenance_runs'")?.sql ?? "");
+          if (sql && !sql.includes("'prepare'")) {
+            const before = Number(this.get("SELECT COUNT(*) n FROM maintenance_runs")?.n ?? 0);
+            this.db.exec(maintenanceRunsV136Schema);
+            const after = Number(this.get("SELECT COUNT(*) n FROM maintenance_runs")?.n ?? 0);
+            if (before !== after) throw new Error(`maintenance_runs v136 rebuild lost rows (${before}->${after})`);
+          }
+          if (this.get("PRAGMA foreign_key_check")) throw new Error("交接说明表迁移外键校验失败");
+          this.insert("schema_migrations", { version: 136, checksum: hash(handoverSchema + maintenanceRunsV136Schema), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

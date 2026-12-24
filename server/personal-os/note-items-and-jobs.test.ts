@@ -12,9 +12,10 @@ import {
   NOTE_ITEM_MAX_CHARS,
   NOTE_REMINDER_TOKENS,
   applyModelNoteChanges,
-  applySummarizerNoteChanges,
   formatWorkingNote,
   listActiveNoteItems,
+  promoteHandoverRules,
+  retireHandoverNotes,
 } from './note-items.ts';
 import { tokens } from './token-estimate.ts';
 
@@ -328,8 +329,8 @@ describe('Itemized conversation working notes', () => {
     expect(app.store.get("SELECT text FROM conversation_note_item_history WHERE conversation_id=? AND item_id='r1'", conv)?.text).toBe('严禁开启每 5 分钟 AI 补查');
     expect(app.store.get("SELECT deleted_at,delete_reason FROM conversation_note_items WHERE conversation_id=? AND id='r3'", conv)?.delete_reason).toBe('已合并到 r1');
 
-    // Summarizer: cannot edit/remove rules, drops new rule without real user entry:<id>, applies valid open/fact/rule changes,
-    // and skips items whose updated_at changed concurrently.
+    // Handover activation: promotes valid `## 要求` rules (skipping invalid sources and exact duplicates),
+    // leaves existing rules untouched, retires unchanged pre-handover open/fact items, and keeps items modified after snapshot.
     const seedTwo = applyModelNoteChanges(app.store, app.runtime.projection, {
       conversationId: conv,
       botId: bot,
@@ -345,40 +346,48 @@ describe('Itemized conversation working notes', () => {
     });
     const [openId, factId] = seedTwo.added;
     const before = listActiveNoteItems(app.store, conv);
-    const snapshotUpdatedAt = new Map(before.map((item) => [item.id, item.updatedAt]));
-    // Simulate concurrent model edit to openId while summarizer was running.
+    const snapshotUpdatedAt = Object.fromEntries(before.map((item) => [item.id, item.updatedAt]));
+    // Simulate model edit to openId and adding a fresh fact after handover snapshot was captured.
     applyModelNoteChanges(app.store, app.runtime.projection, {
       conversationId: conv,
       botId: bot,
       taskId,
-      args: { scope: 'context', changes: [{ op: 'edit', id: openId, text: '模型刚改过的待办甲' }] },
+      args: {
+        scope: 'context',
+        changes: [
+          { op: 'edit', id: openId, text: '模型刚改过的待办甲' },
+          { op: 'add', kind: 'fact', text: '写交接之后新增的事实' },
+        ],
+      },
       canMutateRule: true,
     });
 
-    const applied = applySummarizerNoteChanges(app.store, {
+    const addedRules = promoteHandoverRules(app.store, {
       conversationId: conv,
       botId: bot,
       owner: 'maintain:test',
-      snapshotUpdatedAt,
       validUserEntryRefs: new Set(['entry:u1']),
-      changes: [
-        { op: 'edit', id: 'r1', text: '整理模型试图改规则' },
-        { op: 'remove', id: 'r1', reason: '整理模型试图删规则' },
-        { op: 'add', kind: 'rule', text: '无合法出处的规则', source: 'entry:fake' },
-        { op: 'add', kind: 'rule', text: '来自真实用户输入的规则', source: 'entry:u1' },
-        { op: 'edit', id: openId, text: '整理模型试图覆盖并发修改' },
-        { op: 'edit', id: factId, text: '整理模型更新后的事实乙' },
-        { op: 'add', kind: 'open', text: '整理模型新增待办' },
+      rules: [
+        { text: '严禁任何自动补查任务', source: 'entry:u1' },
+        { text: '无合法出处的规则', source: 'entry:fake' },
+        { text: '来自真实用户输入的规则', source: 'entry:u1' },
       ],
     });
-    expect(applied).toBe(3);
+    expect(addedRules).toHaveLength(1);
+    const retired = retireHandoverNotes(app.store, {
+      conversationId: conv,
+      owner: 'maintain:test',
+      snapshotUpdatedAt,
+    });
+    expect(retired).toEqual([factId]);
     const after = listActiveNoteItems(app.store, conv);
     expect(after.find((item) => item.id === 'r1')?.text).toBe('严禁任何自动补查任务');
     expect(after.find((item) => item.id === openId)?.text).toBe('模型刚改过的待办甲');
-    expect(after.find((item) => item.id === factId)?.text).toBe('整理模型更新后的事实乙');
+    expect(after.find((item) => item.id === factId)).toBeUndefined();
+    expect(app.store.get('SELECT delete_reason FROM conversation_note_items WHERE conversation_id=? AND id=?', conv, factId)?.delete_reason).toBe('已并入交接说明');
     expect(after.some((item) => item.kind === 'rule' && item.text === '来自真实用户输入的规则' && item.source === 'entry:u1')).toBe(true);
     expect(after.some((item) => item.text === '无合法出处的规则')).toBe(false);
-    expect(after.some((item) => item.kind === 'open' && item.text === '整理模型新增待办')).toBe(true);
+    expect(after.some((item) => item.text === '写交接之后新增的事实')).toBe(true);
   });
 
   it('migrates legacy conversation_working_notes to f1 fact and cleans up completely on task forget, group delete, and assistant delete', async () => {

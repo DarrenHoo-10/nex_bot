@@ -2,7 +2,7 @@ import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import type { ProjectionStore } from './projection.ts';
 import { CoreStore, id, now, type Row } from './store.ts';
 import { tokens } from './token-estimate.ts';
-import { maskText, type MaskEntry } from '../../shared/secrets.ts';
+import type { HandoverRuleCandidate } from './handover-format.ts';
 
 export type NoteKind = 'rule' | 'open' | 'fact';
 export const NOTE_KINDS: readonly NoteKind[] = ['rule', 'open', 'fact'];
@@ -438,197 +438,122 @@ export function applyModelNoteChanges(
   return { saved: true, added, edited, removed };
 }
 
-/** Lenient parser for summarizer `noteChanges`: invalid individual items are dropped without failing compaction. */
-export function parseNoteChanges(raw: unknown): NoteChange[] {
-  if (!Array.isArray(raw)) return [];
-  const parsed: NoteChange[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const entry = item as Record<string, unknown>;
-    const op = entry.op;
-    const source =
-      typeof entry.source === 'string' && entry.source.trim() && entry.source.trim().length <= NOTE_SOURCE_MAX_CHARS
-        ? entry.source.trim()
-        : undefined;
-    if (op === 'add') {
-      const kind = entry.kind;
-      if (kind !== 'rule' && kind !== 'open' && kind !== 'fact') continue;
-      if (typeof entry.text !== 'string') continue;
-      const body = entry.text.trim();
-      if (!body || body.length > NOTE_ITEM_MAX_CHARS) continue;
-      parsed.push({ op: 'add', kind, text: body, ...(source ? { source } : {}) });
-    } else if (op === 'edit') {
-      if (typeof entry.id !== 'string' || !entry.id.trim()) continue;
-      if (typeof entry.text !== 'string') continue;
-      const body = entry.text.trim();
-      if (!body || body.length > NOTE_ITEM_MAX_CHARS) continue;
-      parsed.push({ op: 'edit', id: entry.id.trim(), text: body, ...(source ? { source } : {}) });
-    } else if (op === 'remove') {
-      if (typeof entry.id !== 'string' || !entry.id.trim()) continue;
-      if (typeof entry.reason !== 'string') continue;
-      const reason = entry.reason.trim();
-      if (!reason || reason.length > NOTE_REASON_MAX_CHARS) continue;
-      parsed.push({ op: 'remove', id: entry.id.trim(), reason, ...(source ? { source } : {}) });
-    }
-  }
-  return parsed;
-}
-
-export function maskNoteChanges(changes: readonly NoteChange[], mask: readonly MaskEntry[]): NoteChange[] {
-  if (!mask.length || !changes.length) return [...changes];
-  return changes.map((change) => {
-    if (change.op === 'add') {
-      return { ...change, text: maskText(change.text, mask).text };
-    }
-    if (change.op === 'edit') {
-      return { ...change, text: maskText(change.text, mask).text };
-    }
-    return { ...change, reason: maskText(change.reason, mask).text };
-  });
-}
-
 /**
- * Computes the set of real user-input `entry:<id>` refs that appeared in the summarizer's `资料`.
+ * Computes the set of real, unforgotten user-input `entry:<id>` refs from projection entries in `known`.
  */
 export function summarizerUserEntryRefs(
   store: CoreStore,
   conversationId: string,
-  sourceItems: readonly { ref?: unknown; role?: unknown }[],
   entries: readonly FileEntry[] | undefined,
   known: ReadonlySet<string>,
 ): Set<string> {
-  const byId = new Map<string, FileEntry>();
-  for (const entry of entries ?? []) {
-    if (entry.type !== 'session') byId.set(entry.id, entry);
-  }
   const refs = new Set<string>();
-  for (const item of sourceItems) {
-    if (item.role !== 'user' || typeof item.ref !== 'string' || !item.ref.startsWith('entry:')) continue;
-    const entryId = item.ref.slice(6);
-    if (!known.has(entryId)) continue;
-    const entry = byId.get(entryId);
-    if (entry && !isUserProjectionEntry(store, conversationId, entry)) continue;
-    refs.add(item.ref);
+  for (const entry of entries ?? []) {
+    if (entry.type === 'session') continue;
+    if (!known.has(entry.id)) continue;
+    if (!isUserProjectionEntry(store, conversationId, entry)) continue;
+    refs.add(`entry:${entry.id}`);
   }
   return refs;
 }
 
 /**
- * Applies summarizer `noteChanges` item by item inside the caller's transaction:
- * - Can add rule/open/fact; adding rule requires `source` in `validUserEntryRefs` (`entry:<id>` from input).
- * - Can edit/remove open and fact only; editing/removing rule is ignored.
- * - Items modified by the model after `snapshotUpdatedAt` are skipped so the model's write wins.
- * - Any single invalid change is dropped without failing the compaction.
+ * Promotes valid `## 要求` items from a handover note into working-note `rule` items inside the caller's transaction:
+ * - Each rule must carry a `source` present in `validUserEntryRefs` (`entry:<id>` from this conversation).
+ * - Rules whose trimmed text matches any existing `rule` (active or soft-deleted), any prior pre-edit `rule`
+ *   revision in history, or an earlier rule in the same batch are skipped so removed/superseded rules never return.
  */
-export function applySummarizerNoteChanges(
+export function promoteHandoverRules(
   store: CoreStore,
   params: {
     conversationId: string;
     botId: string;
     owner: string;
-    changes: readonly NoteChange[];
-    snapshotUpdatedAt: ReadonlyMap<string, number>;
+    rules: readonly HandoverRuleCandidate[];
     validUserEntryRefs: ReadonlySet<string>;
   },
-): number {
-  const { conversationId, botId, owner, changes, snapshotUpdatedAt, validUserEntryRefs } = params;
-  if (!changes.length) return 0;
-  const expectedTimes = new Map(snapshotUpdatedAt);
-  let applied = 0;
-
-  for (const change of changes) {
-    if (change.op === 'add') {
-      const body = change.text.trim();
-      if (!body || body.length > NOTE_ITEM_MAX_CHARS) continue;
-      if (change.kind === 'rule') {
-        if (!change.source || !validUserEntryRefs.has(change.source)) continue;
-      }
-      const allocated = allocateShortId(store, conversationId, botId, change.kind);
-      const ts = now();
-      store.insert('conversation_note_items', {
-        conversation_id: conversationId,
-        id: allocated.id,
-        seq: allocated.seq,
-        bot_id: botId,
-        kind: change.kind,
-        text: body,
-        source: change.source ?? null,
-        task_id: owner,
-        created_at: ts,
-        updated_at: ts,
-        deleted_at: null,
-        delete_reason: null,
-        deleted_by_task_id: null,
-        delete_source: null,
-      });
-      expectedTimes.set(allocated.id, ts);
-      applied++;
-    } else if (change.op === 'edit') {
-      const body = change.text.trim();
-      if (!body || body.length > NOTE_ITEM_MAX_CHARS) continue;
-      const expected = expectedTimes.get(change.id);
-      if (expected === undefined) continue;
-      const existing = store.get(
-        'SELECT * FROM conversation_note_items WHERE conversation_id=? AND id=? AND deleted_at IS NULL',
-        conversationId,
-        change.id,
-      );
-      if (!existing || existing.kind === 'rule' || Number(existing.updated_at) !== expected) continue;
-      const ts = Math.max(now(), Number(existing.updated_at) + 1);
-      store.insert('conversation_note_item_history', {
-        id: id(),
-        conversation_id: conversationId,
-        item_id: change.id,
-        bot_id: botId,
-        kind: String(existing.kind),
-        text: String(existing.text),
-        source: existing.source == null ? null : String(existing.source),
-        task_id: String(existing.task_id),
-        edited_by_task_id: owner,
-        created_at: Number(existing.updated_at),
-        archived_at: ts,
-      });
-      store.run(
-        'UPDATE conversation_note_items SET text=?,source=?,task_id=?,updated_at=? WHERE conversation_id=? AND id=? AND updated_at=?',
-        body,
-        change.source ?? (existing.source == null ? null : String(existing.source)),
-        owner,
-        ts,
-        conversationId,
-        change.id,
-        expected,
-      );
-      expectedTimes.set(change.id, ts);
-      applied++;
-    } else if (change.op === 'remove') {
-      const reason = change.reason.trim();
-      if (!reason || reason.length > NOTE_REASON_MAX_CHARS) continue;
-      const expected = expectedTimes.get(change.id);
-      if (expected === undefined) continue;
-      const existing = store.get(
-        'SELECT * FROM conversation_note_items WHERE conversation_id=? AND id=? AND deleted_at IS NULL',
-        conversationId,
-        change.id,
-      );
-      if (!existing || existing.kind === 'rule' || Number(existing.updated_at) !== expected) continue;
-      const ts = Math.max(now(), Number(existing.updated_at) + 1);
-      store.run(
-        'UPDATE conversation_note_items SET deleted_at=?,delete_reason=?,deleted_by_task_id=?,delete_source=?,updated_at=? WHERE conversation_id=? AND id=? AND updated_at=?',
-        ts,
-        reason,
-        owner,
-        change.source ?? null,
-        ts,
-        conversationId,
-        change.id,
-        expected,
-      );
-      expectedTimes.delete(change.id);
-      applied++;
-    }
+): string[] {
+  const { conversationId, botId, owner, rules, validUserEntryRefs } = params;
+  if (!rules.length) return [];
+  const existingTexts = new Set<string>();
+  for (const row of store.all(
+    "SELECT text FROM conversation_note_items WHERE conversation_id=? AND kind='rule'",
+    conversationId,
+  )) {
+    existingTexts.add(String(row.text).trim());
   }
+  for (const row of store.all(
+    "SELECT text FROM conversation_note_item_history WHERE conversation_id=? AND kind='rule'",
+    conversationId,
+  )) {
+    existingTexts.add(String(row.text).trim());
+  }
+  const added: string[] = [];
 
-  return applied;
+  for (const rule of rules) {
+    const body = rule.text.trim();
+    if (!body || body.length > NOTE_ITEM_MAX_CHARS) continue;
+    if (!rule.source || !validUserEntryRefs.has(rule.source)) continue;
+    if (existingTexts.has(body)) continue;
+    const allocated = allocateShortId(store, conversationId, botId, 'rule');
+    const ts = now();
+    store.insert('conversation_note_items', {
+      conversation_id: conversationId,
+      id: allocated.id,
+      seq: allocated.seq,
+      bot_id: botId,
+      kind: 'rule',
+      text: body,
+      source: rule.source,
+      task_id: owner,
+      created_at: ts,
+      updated_at: ts,
+      deleted_at: null,
+      delete_reason: null,
+      deleted_by_task_id: null,
+      delete_source: null,
+    });
+    existingTexts.add(body);
+    added.push(allocated.id);
+  }
+  return added;
+}
+
+/**
+ * Soft-deletes `open` and `fact` items that already existed when a handover was written and have not been modified since.
+ * `rule` items and items added or edited after the snapshot remain untouched.
+ */
+export function retireHandoverNotes(
+  store: CoreStore,
+  params: {
+    conversationId: string;
+    owner: string;
+    snapshotUpdatedAt: Readonly<Record<string, number>>;
+  },
+): string[] {
+  const { conversationId, owner, snapshotUpdatedAt } = params;
+  const retired: string[] = [];
+  for (const [itemId, expected] of Object.entries(snapshotUpdatedAt)) {
+    if (!Number.isFinite(expected)) continue;
+    const existing = store.get(
+      "SELECT id,kind,updated_at FROM conversation_note_items WHERE conversation_id=? AND id=? AND deleted_at IS NULL",
+      conversationId,
+      itemId,
+    );
+    if (!existing || existing.kind === 'rule' || Number(existing.updated_at) !== expected) continue;
+    const ts = Math.max(now(), expected + 1);
+    const updated = store.run(
+      "UPDATE conversation_note_items SET deleted_at=?,delete_reason='已并入交接说明',deleted_by_task_id=?,delete_source=NULL,updated_at=? WHERE conversation_id=? AND id=? AND kind IN ('open','fact') AND deleted_at IS NULL AND updated_at=?",
+      ts,
+      owner,
+      ts,
+      conversationId,
+      itemId,
+      expected,
+    );
+    if (updated.changes) retired.push(itemId);
+  }
+  return retired;
 }
 
 /** Permanently deletes every note item and pre-edit revision written (or removed) by a forgotten task. */

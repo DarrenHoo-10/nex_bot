@@ -430,7 +430,10 @@ export async function createPersonalApp(options: AppOptions) {
   cliHub.onWakeDevice = gateway.onWakeDevice;
   groups.onExternalDelivery = (botId, groupId, preview) => externalBots.notifyGroupActivity(botId, groupId, preview);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
-  cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
+  cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => {
+    const aux = runtime.memory.personal.auxiliaryModel(botId);
+    return { connectionId: aux.connectionId, model: aux.model, ...(aux.fallback ? { fallback: aux.fallback } : {}) };
+  }));
   // The work Agents hand to Agent sessions (bot-links.ts).
   let notifyAttention: (() => void) | undefined;
   // Attention normally publishes only badge-count changes. A report, follow-up or replaced card
