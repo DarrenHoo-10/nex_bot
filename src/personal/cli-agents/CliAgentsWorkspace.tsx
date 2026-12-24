@@ -1560,7 +1560,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
           </TeamLiveRunsContext.Provider>
           </TeamDevicesContext.Provider>
           </CliFileOpenContext.Provider>
-          {status === "closed" && <span className="cli-link-state" role="status">连接已断开</span>}
+          {(status === "closed" || status === "reconnecting") && <span className="cli-link-state" data-status={status} role="status">{status === "closed" ? "连接已断开" : "正在重连…"}</span>}
           {readOnlyBanner ? <div style={{ padding: "8px 16px 12px" }}>{readOnlyBanner}</div> : null}
           {actionError && <div role="alert" className="cli-banner">
             {actionError}

@@ -86,7 +86,7 @@ export class GroupChats {
   private lead(members: Row[], current: Row[string], requested?: unknown): string | null {
     if (requested !== undefined && !(requested === null && !members.length)) {
       const selected = text(requested, 100);
-      if (!members.some((m) => m.id === selected)) throw new Error("负责 Bot 必须是群成员");
+      if (!members.some((m) => m.id === selected)) throw new Error("负责助手必须是群成员");
       return selected;
     }
     if (current && members.some((m) => m.id === current)) return String(current);
@@ -340,7 +340,7 @@ export class GroupChats {
           if (actor.bot !== existing.leadId || existing.archived || members.length <= existing.memberIds.length ||
               existing.memberIds.some((bot) => !members.includes(bot)) ||
               [input.name, input.managerIds, input.rules, input.archived, input.leadId].some((v) => v !== undefined))
-            throw new IdentityError(403, "仅管理员可修改群资料，负责 Bot 可邀请新成员");
+            throw new IdentityError(403, "仅管理员可修改群资料，负责助手可邀请新成员");
         }
         const managers =
           input.managerIds === undefined
@@ -450,7 +450,7 @@ export class GroupChats {
   private transferWork(group: string, lead: string) {
     const open = this.openWork(group);
     if (this.store.isExternalBot(lead) && (open.length || this.store.get("SELECT 1 FROM group_dispatch_waits WHERE group_id=?", group)))
-      throw new IdentityError(409, "群协作进行中，请选择本地负责 Bot");
+      throw new IdentityError(409, "群协作进行中，请选择本地负责助手");
     this.store.run("UPDATE group_dispatch_waits SET bot_id=? WHERE group_id=?", lead, group);
     this.store.run(`UPDATE group_deliveries SET bot_id=? WHERE group_id=? AND stage LIKE 'consent:%' AND status='queued'`, lead, group);
     for (const row of open) {
@@ -715,7 +715,7 @@ export class GroupChats {
     ).changes) {
       this.reserve(message.root_id);
       this.enqueue(message, lead, "fallback");
-      reason += "，已转交负责 Bot 收尾";
+      reason += "，已转交负责助手收尾";
     }
     const note = reason || (targets.includes(sender) ? "已忽略自我点名" : "");
     if (note) this.store.run("UPDATE group_messages SET note=? WHERE id=?", note, message.id);
@@ -755,7 +755,7 @@ export class GroupChats {
             WHERE reply.source_task=d.task_id AND target.value<>d.bot_id
           )`, message.id, lead)) continue;
         if (!this.reserve(message.root_id)) {
-          this.store.run("UPDATE group_messages SET note='本轮接力已达 20 次上限，未交回负责 Bot' WHERE id=?", message.id);
+          this.store.run("UPDATE group_messages SET note='本轮接力已达 20 次上限，未交回负责助手' WHERE id=?", message.id);
           continue;
         }
         this.enqueue(message, lead, "return");

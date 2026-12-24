@@ -154,6 +154,10 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
   }, []);
 
   useEffect(() => {
+    if (menuPos) menuRef.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus({ preventScroll: true });
+  }, [menuPos]);
+
+  useEffect(() => {
     if (!menuPos) return;
     const onPointerDown = (event: PointerEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) setMenuPos(null);
@@ -390,7 +394,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
 
   const undoToast = !enabled && undoVisible && host ? createPortal(
     <div className="na-pet-undo-toast" role="status" aria-live="polite">
-      <span>已隐藏桌宠 · 可在「设置 → 通用」重新开启</span>
+      <span>已隐藏桌宠</span>
       <button type="button" className="na-pet-toast-undo" onClick={undoHide}>撤销</button>
       <button type="button" className="na-pet-toast-link" onClick={openSettingsFromPet}>通用设置</button>
     </div>,

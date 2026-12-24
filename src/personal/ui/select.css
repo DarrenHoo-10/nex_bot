@@ -72,9 +72,13 @@ button.nb-select-trigger[aria-invalid="true"]:enabled {
   border-radius: var(--radius-sm, 8px);
   cursor: pointer;
 }
+.nb-select-option[aria-selected="true"] { background: var(--secondary); font-weight: 500; }
 .nb-select-option[data-active] { background: var(--accent); }
-.nb-select-option[aria-selected="true"] { font-weight: 500; }
 .nb-select-option[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+
+@media (pointer: coarse) {
+  .nb-select-option { height: 40px; }
+}
 
 @keyframes nb-select-in {
   from { opacity: 0; transform: translateY(var(--nb-select-offset, -2px)); }

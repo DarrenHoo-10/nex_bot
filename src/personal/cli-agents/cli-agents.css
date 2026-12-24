@@ -15,6 +15,9 @@
 .cli-app .cli-main > header .header-side { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .cli-app .cli-main > header .header-actions { display: flex; align-items: center; gap: 8px; }
 .cli-app .cli-link-state { font-size: 12px; color: var(--muted-foreground); }
+/* Most drops heal within a second or two; only a lasting one is worth a line. */
+.cli-app .cli-link-state[data-status="reconnecting"] { animation: cli-link-late 0s linear 3s both; }
+@keyframes cli-link-late { from { position: absolute; visibility: hidden; } to { position: static; visibility: visible; } }
 
 .cli-app .cli-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

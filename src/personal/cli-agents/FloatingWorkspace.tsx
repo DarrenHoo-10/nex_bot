@@ -84,6 +84,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const extra = unreadRows;
   const badge = waiting.length + extra.length;
   const disconnected = Boolean(error) || status === "reconnecting" || status === "closed";
+  const linkText = status === "closed" ? "连接已断开" : status === "reconnecting" ? "正在重连" : "读取失败";
   const barWidth = disconnected ? 178 : 164 + (waiting.length ? 84 : 0) + (extra.length ? 68 : 0);
   const toggleGroup = (id: string) => setCollapsedGroups(previous => {
     const next = new Set(previous);
@@ -146,7 +147,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   });
 
   const theme = dark ? "1" : "0";
-  const summary = disconnected ? "正在重连" : !loaded ? "连接中…" : [waiting.length && `${waiting.length} 等你处理`, extra.length && `${extra.length} 未读`, `${running.length} 进行中`].filter(Boolean).join("，");
+  const summary = disconnected ? linkText : !loaded ? "连接中…" : [waiting.length && `${waiting.length} 等你处理`, extra.length && `${extra.length} 未读`, `${running.length} 进行中`].filter(Boolean).join("，");
   const shortcut = keys.toggle ? " (Alt+Q)" : "";
   return <div className="workspace-stage na-stage float-stage" data-dark={theme} data-mode={mode} data-right={layout?.right ? "1" : "0"} data-tucked={tucked ? "1" : "0"} data-dragging={isDragging ? "1" : "0"} data-wide={wide ? "1" : "0"} {...drag}>
     {compact ? <button type="button" className="float-surface float-dock" data-float-drag="" {...dock}
@@ -157,7 +158,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
         else open();
       }}>
       <span className="float-pill">
-        <BrandMark size={mode === "orb" ? 38 : 27}/>
+        <BrandMark size={mode === "orb" ? 38 : 27} agent/>
         {mode === "orb" ? badge > 0 ? <b className="float-badge">{count(badge)}</b> : disconnected ? <i className="float-offline"/> : null : <>
           <span className="float-stats">
             {disconnected || !loaded ? <span>{summary}</span> : <>
@@ -173,9 +174,9 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
       <header className="float-header" data-float-drag="">
         <button type="button" className="float-title" data-float-drag="" onClick={() => active ? show("list") : selectedRow && open(selectedRow.key)}
           title={active ? active.title : selectedRow ? "返回会话" : "选择会话"}>
-          <span className="float-mark"><BrandMark size={28}/>{badge > 0 && <i/>}</span>
+          <span className="float-mark"><BrandMark size={28} agent/>{badge > 0 && <i/>}</span>
           <span className="float-heading"><strong><span title={active?.title}>{active?.title ?? "选择会话"}</span>{(active || selectedRow) && <ChevronDown size={13} className={panel === "list" ? "is-open" : undefined}/>}</strong>
-            <small data-tone={active?.tone}>{disconnected ? "正在重连" : active?.label ?? summary}</small></span>
+            <small data-tone={active?.tone}>{disconnected ? linkText : active?.label ?? summary}</small></span>
         </button>
         <div className="float-tools" data-float-control="">
           {active && <>
@@ -216,7 +217,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
     {compact && peek && notification && layout?.preview && <aside className="float-preview" style={rectStyle(layout.preview)}>
       <div className="float-surface">
         <button type="button" className="float-preview-open" onClick={() => open(peek.key)}>
-          <BrandMark size={26}/>
+          <BrandMark size={26} agent/>
           <span className="float-preview-text"><strong>{notification.title}</strong><small>{peek.text}</small></span>
         </button>
         <button type="button" className="float-dismiss" aria-label="关闭消息预览" onClick={dismiss}><X size={14}/></button>

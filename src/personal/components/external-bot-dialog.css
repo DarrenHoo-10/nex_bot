@@ -178,6 +178,9 @@
   display: block;
 }
 
+/* The sheet itself never scrolls, so a short window scrolls the steps. */
+.external-bot-dialog .create-bot-body:has(> .ext-bot-setup) { display: block; overflow-y: auto; overscroll-behavior: contain; }
+
 .ext-bot-setup {
   display: flex;
   flex-direction: column;

@@ -9,7 +9,8 @@
 .na-stage .cli-app .na-new .na-new-stack .cli-composer { box-sizing: border-box; width: 100%; margin: 0; }
 .na-stage .cli-app .na-new .na-new-stack .cli-composer textarea { min-height: 72px; }
 .na-new .na-new-options { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.na-new .na-new-path { min-width: 0; padding: 0 8px; overflow: hidden; color: #b4232a; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.na-new .na-new-path { min-width: 0; padding: 0 8px; color: var(--na-muted); font-size: 12px; overflow-wrap: anywhere; }
+.na-new .na-new-path[data-tone="danger"] { color: var(--na-danger); }
 .na-new .na-new-status { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .na-new .na-new-probe { flex: none; padding: 0 8px; border: 1px solid var(--nn-line); border-radius: 6px; background: var(--nn-paper); color: var(--nn-ink); font: inherit; font-size: 12px; line-height: 22px; cursor: pointer; }
 .na-new .na-new-probe:hover:not(:disabled) { background: var(--nn-hover); }

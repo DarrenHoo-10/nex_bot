@@ -6,6 +6,7 @@ import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { ReminderReview } from "./KnowledgeReminders";
 import { AssistantActionDialog } from "./components/AssistantActions";
+import { ModalLayer } from "./ui/modal-layer";
 import { MemoryUpdateDetail, type MemoryUpdateNotice } from "./components/MemoryUpdateDetail";
 import { useComposerAutosize } from "./cli-agents/composer-autosize";
 import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
@@ -866,7 +867,7 @@ export function AgentDesktop() {
   const [deviceActionError, setDeviceActionError] = useState<{ kind: "wake" | "sleep"; deviceId: string; message: string } | null>(null);
   const [externalDeviceMenu, setExternalDeviceMenu] = useState<{ botId: string; anchor: HTMLElement; allowAvatarEdit?: boolean } | null>(null);
   const [externalBotLaunch, setExternalBotLaunch] = useState<{ platform?: ExternalBotPlatform; botId?: string } | null>(null);
-  const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
+  const [connected, setConnected] = useState(true), [linkDown, setLinkDown] = useState(false), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
   const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
   const modelReady = currentModelStatus?.ready ?? false;
@@ -1599,7 +1600,7 @@ export function AgentDesktop() {
         setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS });
       }
       if (pendingCreatedBotId.current === current) setCreatedBot(undefined);
-      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setConnected(true); setError("");
+      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setConnected(true); setLinkDown(false); setError("");
       if (!deferChat) { setHistoryLoading(false); releaseSend(); }
     }
   }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty, changeGeneration]);
@@ -1851,7 +1852,11 @@ export function AgentDesktop() {
           stale = false;
           const force = forceHistory; forceHistory = false;
           try { await reload(force, scope.signal); }
-          catch (error) { if (!scope.signal.aborted) { setError(userErrorText(error, "操作失败")); setHistoryLoading(false); } }
+          catch (error) { if (!scope.signal.aborted) {
+            // No answer, or a gateway error: the account says it is reconnecting until a refresh succeeds.
+            const code = (error as { status?: number }).status;
+            if (!code || code >= 502) setLinkDown(true);
+            setError(userErrorText(error, "操作失败")); setHistoryLoading(false); } }
           if (!forceHistory && !needed()) stale = false;
         }
       } finally { running = false; }
@@ -3093,10 +3098,11 @@ export function AgentDesktop() {
   const modeSwitch = useMemo(() => wide && agentSection
     ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
     : undefined, [wide, activeTab, botUnread, agentWaiting, selectTab]);
+  const online = connected && !linkDown;
   const accountBar = useMemo(() => wide
-    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
+    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={online} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
         onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
-    : null, [wide, userDisplayName, userNicknameQuota, handleUpdateNickname, connected, themePreference, page, openSettings, chooseTheme, signOut]);
+    : null, [wide, userDisplayName, userNicknameQuota, handleUpdateNickname, online, themePreference, page, openSettings, chooseTheme, signOut]);
   const createMenu = useCallback(() => setDialog("create-menu"), []);
   const createBot = useCallback(() => setDialog("create-bot"), []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
@@ -3148,7 +3154,7 @@ export function AgentDesktop() {
   };
   const panelOpen = page === "agent" && (detail || !!collabItem) && !!displayBot, railClosed = !rail && wide;
   const routines = state.routines.filter((r) => r.bot_id === botId);
-  const heroState = !connected ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : externalPending ? "等待回复" : externalWakeFailed ? "唤醒失败" : avatarState === "idle" ? "在线" : companionLabels[avatarState];
+  const heroState = !online ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : externalPending ? "等待回复" : externalWakeFailed ? "唤醒失败" : avatarState === "idle" ? "在线" : companionLabels[avatarState];
 
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
@@ -3168,7 +3174,7 @@ export function AgentDesktop() {
     void reload();
     select(id);
   }}/> : dialog === "user-avatar" ? (state.userAvatar && <UserAvatarPicker current={state.userAvatar} onChange={reload} close={closeDialog}/>)
-    : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
+    : dialog ? <ModalLayer onClose={closeDialog}>{dialog}</ModalLayer> : null}</>;
 
   const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", groups: "返回", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
   const hideSidebar = page === "library" || page === "me" || (page === "settings" && settingsReturnPage === "me");
@@ -3212,14 +3218,14 @@ export function AgentDesktop() {
     <main inert={!!preview && !wide} data-inline-input={inlineInputFocused ? "1" : undefined}>
       {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} leaveRef={libraryLeave} dark={dark} initialTarget={libraryTarget} privacyEpoch={state.sync.privacyEpoch}
         openCliSession={agentSection ? key => openCliSession(key as CliSessionKey) : undefined}
-        account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
+        account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={online} theme={themePreference} compact={compact} settingsSelected={false}
           onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={openLibrarySettings}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>
           {desktop?.mode === "client" && desktop.platform !== "android" ? <header className="me-window-bar" aria-hidden="true"/> : null}
           {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-          <MePage userName={userDisplayName} connected={connected} onlineDevices={state.onlineDevices.length} theme={themePreference} onSettings={(category) => openSettings(category)} onTheme={chooseTheme} onLogout={signOut}/>
+          <MePage userName={userDisplayName} connected={online} onlineDevices={state.onlineDevices.length} theme={themePreference} onSettings={(category) => openSettings(category)} onTheme={chooseTheme} onLogout={signOut}/>
         </> : <>
       <header>
         <div className="header-side"><button type="button" className="icon-button mobile-menu" aria-label="返回助手列表" onClick={() => setSidebarOpen(true)}><ChevronLeft size={22} aria-hidden="true"/></button></div>
@@ -3238,7 +3244,7 @@ export function AgentDesktop() {
             </AssistantSwitcher>
           : <div className="contact-heading who"><strong>你的助手</strong></div>}
         <div className="header-actions">
-          {page === "agent" && bot && memoryNotice ? <button type="button" className="memory-pill" title={`查看「${memoryNotice.title}」的更新详情`} onClick={() => openMemoryUpdate(memoryNotice)}><Sparkles size={13} aria-hidden="true"/><span className="memory-pill-text">已更新记忆：{memoryNotice.title}</span><ChevronRight size={12} className="memory-pill-arrow" aria-hidden="true"/></button> : null}
+          {page === "agent" && bot && memoryNotice ? <button type="button" className="memory-pill" aria-label={`已更新记忆：${memoryNotice.title}`} title={`查看「${memoryNotice.title}」的更新详情`} onClick={() => openMemoryUpdate(memoryNotice)}><Sparkles size={13} aria-hidden="true"/><span className="memory-pill-text">已更新记忆：{memoryNotice.title}</span><ChevronRight size={12} className="memory-pill-arrow" aria-hidden="true"/></button> : null}
           {page === "agent" && displayBot ? <button type="button" className="bt-round glass assistant-inspector-toggle"
             data-jobs={badgeJobs.length > 0 && !panelOpen ? badgeJobs.length : undefined}
             aria-label={panelOpen ? "收起助手详情" : "助手详情"} title={panelOpen ? "收起助手详情" : "打开助手详情"}

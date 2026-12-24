@@ -1536,9 +1536,9 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 .login-screen { min-height: 100dvh; display: grid; place-items: center; padding: 36px 24px; background: var(--bt-side); }
 .login-card { width: min(100%, 420px); padding: 34px; background: var(--bt-card); border: 1px solid var(--bt-border-strong); border-radius: 22px; box-shadow: 0 12px 40px rgba(15, 23, 42, 0.06); }
 .login-mark { display: grid; place-items: center; width: 48px; height: 48px; border-radius: 14px; background: var(--accent); color: white; font-size: 26px; font-weight: 600; }
-.login-eyebrow { font-size: 12px; letter-spacing: 0.16em; color: var(--muted); margin: 20px 0 14px; }
+.login-eyebrow { font-size: 12px; letter-spacing: 0.16em; color: var(--login-muted, var(--muted-foreground)); margin: 20px 0 14px; }
 .login-card h1 { font-size: 24px; }
-.login-card > p { color: var(--muted); }
+.login-card > p { color: var(--login-muted, var(--muted-foreground)); }
 .login-form { margin: 24px 0 12px; }
 .login-form > .primary { width: 100%; padding: 12px; }
 .login-form small { display: block; margin-top: 14px; line-height: 1.7; }

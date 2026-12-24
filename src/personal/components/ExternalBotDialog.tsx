@@ -38,6 +38,7 @@ export function ExternalBotDialog({
   const [pairing, setPairing] = useState<ExternalBotPairingStart | null>(null);
   const [status, setStatus] = useState<ExternalBotPairingStatus | null>(null);
   const [loading, setLoading] = useState(false);
+  const [offline, setOffline] = useState(false);
   const requestId = useRef(0);
   const [error, setError] = useState("");
 
@@ -48,6 +49,7 @@ export function ExternalBotDialog({
       setError("");
       setPairing(null);
       setStatus(null);
+      setOffline(false);
       try {
         const started = await api<ExternalBotPairingStart>("external-bots/pair/start", {
           platform: target,
@@ -75,13 +77,14 @@ export function ExternalBotDialog({
     if (!pairing) return;
     const request = requestId.current;
     let active = true;
-    let deadline = 0;
+    let slowAt = 0;
     const poll = async () => {
-      if (!active || requestId.current !== request || (deadline && Date.now() >= deadline)) return;
+      if (!active || requestId.current !== request) return;
       try {
         const next = await api<ExternalBotPairingStatus>(`external-bots/pair/status?code=${encodeURIComponent(pairing.code)}`);
         if (!active || requestId.current !== request) return;
         setStatus(next);
+        setOffline(false);
         if (next.status === "expired") return;
         if (next.status === "paired") {
           const nextMeta = externalBotPlatformMeta(next.platform);
@@ -89,10 +92,16 @@ export function ExternalBotDialog({
           const waitingSignal = Boolean(nextMeta?.supportsSignalHooks && !isExternalSignalLive(next.signalLastSeenAt) && !next.checkinEveryMinutes);
           const waitingCheckin = Boolean(!nextMeta?.supportsCloudComputer && !nextMeta?.supportsSignalHooks && !next.checkinEveryMinutes);
           if (!waitingDevice && !waitingSignal && !waitingCheckin) return;
-          deadline ||= Date.now() + 60_000;
+          slowAt ||= Date.now() + 60_000;
         }
-      } catch { /* retry transient errors until the pairing or linking window closes */ }
-      if (active && requestId.current === request) timer = window.setTimeout(poll, 2500);
+      } catch (cause) {
+        if (!active || requestId.current !== request) return;
+        // The server forgets old codes; anything else is a dropped connection and worth another try.
+        if ((cause as { status?: number }).status === 404) { setStatus({ status: "expired" } as ExternalBotPairingStatus); return; }
+        setOffline(true);
+      }
+      // Still waiting after a minute: keep looking, just less often.
+      if (active && requestId.current === request) timer = window.setTimeout(poll, slowAt && Date.now() >= slowAt ? 10_000 : 2500);
     };
     let timer = window.setTimeout(poll, 2500);
     return () => { active = false; window.clearTimeout(timer); };
@@ -159,7 +168,7 @@ export function ExternalBotDialog({
           <div className="ext-bot-card-box">
             <div className="ext-bot-box-head">
               <span>复制发送给 {meta?.name}</span>
-              <CopyInstruction key={pairing?.code} text={pairing?.instruction ?? ""} />
+              <CopyInstruction key={pairing?.code} text={isExpired ? "" : pairing?.instruction ?? ""} />
             </div>
             {!error && <pre className="ext-bot-code">{loading ? "正在生成配对码…" : pairing?.instruction}</pre>}
           </div>
@@ -176,7 +185,7 @@ export function ExternalBotDialog({
                 <span className="ext-bot-status-label">
                   <i className="ext-bot-dot is-online" aria-hidden="true" />
                   <span>
-                    {status?.linkedDeviceId
+                    {offline ? "网络中断，正在重试…" : status?.linkedDeviceId
                       ? "已连接 · 已关联云电脑"
                       : meta?.supportsSignalHooks
                         ? isExternalSignalLive(status?.signalLastSeenAt)
@@ -203,7 +212,7 @@ export function ExternalBotDialog({
               <>
                 <span className="ext-bot-status-label">
                   <i className={`ext-bot-dot ${isExpired ? "is-error" : "is-waiting"}`} aria-hidden="true" />
-                  <span>{error ? "未连接" : isExpired ? "配对码已过期" : "等待接入…"}</span>
+                  <span>{error ? "未连接" : isExpired ? "配对码已过期" : offline ? "网络中断，正在重试…" : "等待接入…"}</span>
                 </span>
                 <button
                   type="button"

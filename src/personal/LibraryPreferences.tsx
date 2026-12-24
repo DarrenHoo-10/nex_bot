@@ -175,8 +175,8 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
         <Fold open={advanced}>
           {enabled && <>
             {summary.organizers?.length ? <div className="ms-row">
-              <span className="ms-row-title">整理 Bot</span>
-              <Select aria-label="选择整理 Bot" value={summary.organizerBotId ?? ""} disabled={busy}
+              <span className="ms-row-title">整理助手</span>
+              <Select aria-label="选择整理助手" value={summary.organizerBotId ?? ""} disabled={busy}
                 options={[{ value: "", label: "不使用" }, ...summary.organizers.map(bot => ({ value: bot.id, label: bot.name }))]}
                 onChange={value => void save({ organizerBotId: value || null })}/>
             </div> : null}

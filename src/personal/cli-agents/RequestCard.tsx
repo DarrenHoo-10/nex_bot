@@ -1,3 +1,4 @@
+import { onScreen } from "../ui/overlay";
 // One permission or question request of a session.
 // Pending permission & question requests open as an independent modal (bottom sheet on mobile,
 // centered dialog on desktop) with a minimize pill to peek back at the transcript, and an
@@ -5,7 +6,7 @@
 // Questions go one at a time (docs/plans/2026-12-16-tone-ui-redesign.md §9.4): the next one slides
 // in as the card eases to its height, the step number rolls, a single choice shows its pick before
 // moving on, and a free answer is always the last row. Enter takes the primary action, Esc minimizes.
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import { Check, ChevronDown, ChevronUp, Clock3, RotateCcw, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
@@ -86,12 +87,17 @@ function ownsEnter(target: EventTarget | null) {
   return target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || !!target.closest("button, a, [role='button'], summary");
 }
 
+/** A sheet the user opened takes the focus; closing it returns the focus (ui/focus-return.ts). */
+const focusOnce = (node: HTMLElement | null) => { node?.focus({ preventScroll: true }); };
+
 /** While the card is the open dialog, Enter takes its primary action and Esc backs out. */
-function useDialogKeys(enabled: boolean, primary: (() => void) | undefined, escape: (() => void) | undefined) {
+function useDialogKeys(enabled: boolean, card: RefObject<HTMLElement | null>, primary: (() => void) | undefined, escape: (() => void) | undefined) {
   useEffect(() => {
     if (!enabled) return;
     const key = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      // The pane behind the phone list stays mounted, and a dialog may sit on top: neither may answer unseen.
+      if (!onScreen(card.current) || document.querySelector("dialog[open]")) return;
       if (event.key === "Escape" && escape) { event.preventDefault(); escape(); }
       else if (event.key === "Enter" && !event.shiftKey && primary && !ownsEnter(event.target)) { event.preventDefault(); primary(); }
     };
@@ -456,7 +462,7 @@ export function RequestCard({
       window.visualViewport?.removeEventListener("resize", measure);
     };
   }, [modalOpen, question]);
-  useDialogKeys(pending && !secret && !minimized && !!onMinimize, detail ? undefined : primary, detail ? () => setDetail(null) : onMinimize);
+  useDialogKeys(pending && !secret && !minimized && !!onMinimize, overlayRef, detail ? undefined : primary, detail ? () => setDetail(null) : onMinimize);
 
   if (secret && view.secret) {
     return (
@@ -542,7 +548,7 @@ export function RequestCard({
         if (event.target === event.currentTarget) setDetail(null);
       }}
     >
-      <div className="na-request-detail-card" role="dialog" aria-modal="true" aria-label={detail.title}>
+      <div className="na-request-detail-card" role="dialog" aria-modal="true" aria-label={detail.title} tabIndex={-1} ref={focusOnce}>
         <div className="na-request-detail-head">
           <strong>{detail.title}</strong>
           <button

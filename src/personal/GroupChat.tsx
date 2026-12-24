@@ -273,7 +273,8 @@ export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }:
       <div className="header-side"><button type="button" className="icon-button mobile-menu" aria-label="返回助手列表" onClick={menu}><ChevronLeft size={22} aria-hidden="true"/></button></div>
       <span/><div className="header-actions"/>
     </header>
-    <div className="transcript">{loadError ? <p role="alert" className="group-empty">{loadError}</p> : null}</div>
+    <div className="transcript">{loadError ? <p role="alert" className="group-empty">{loadError}<button type="button" className="text-button" onClick={refreshGroups}>重试</button></p>
+      : <p role="status" className="group-empty is-loading">正在加载…</p>}</div>
   </>;
 
   const group = data.group;
@@ -434,7 +435,8 @@ export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }:
         <button type="button" className="icon-button" aria-label="群资料" onClick={() => edit(group)}><MoreHorizontal size={18}/></button>
       </div>
     </header>
-    {error || loadError ? <div role="alert" className="error-banner">{error || loadError}<button type="button" aria-label="关闭错误" onClick={() => setError("")}><X size={16}/></button></div> : null}
+    {error ? <div role="alert" className="error-banner">{error}<button type="button" aria-label="关闭错误" onClick={() => setError("")}><X size={16}/></button></div>
+      : loadError ? <div role="alert" className="error-banner">{loadError}<button type="button" onClick={refreshGroups}>重试</button></div> : null}
     <div className="transcript" ref={scrollRef} onScroll={(event) => {
       scroll.onScroll();
       const el = event.currentTarget;

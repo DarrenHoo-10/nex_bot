@@ -534,7 +534,7 @@ export class BotLinks {
 
   checkScope(call: Row, args: Record<string, unknown>) {
     const delivery = checkGroupCli(this.store, call.task_id, String(call.tool_name), args, () => this.hooks.changed());
-    if (delivery && delivery.bot_id !== call.bot_id) throw new Error("请交给本群负责 Bot 操作");
+    if (delivery && delivery.bot_id !== call.bot_id) throw new Error("请交给本群负责助手操作");
     return delivery;
   }
 

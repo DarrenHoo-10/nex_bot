@@ -326,7 +326,9 @@
   .rk-workspace .contact-sidebar, .app.rk-workspace[data-left="closed"] .contact-sidebar { border-radius: 0 22px 22px 0; background: var(--drawer-surface); padding: 12px 10px 10px; }
   .rk-workspace .contact-sidebar.is-open { position: fixed; inset: 0 auto 0 0; z-index: 60; width: 278px; }
   .rk-workspace .rail-toggle { display: none; }
-  .rk-workspace .header-actions .memory-pill { display: none; }
+  .rk-workspace .header-actions .memory-pill { position: relative; justify-content: center; width: 34px; height: 34px; padding: 0; }
+  .rk-workspace .header-actions .memory-pill::after { content: ""; position: absolute; inset: -3px; }
+  .rk-workspace .header-actions .memory-pill :is(.memory-pill-text, .memory-pill-arrow) { display: none; }
   .rk-workspace .transcript { padding: 8px 12px 16px; }
   .rk-workspace .message.user .message-body { max-width: 86%; }
   .rk-workspace .message-tools button { min-height: 32px; }
