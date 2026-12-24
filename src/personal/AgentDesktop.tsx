@@ -3120,7 +3120,7 @@ export function AgentDesktop() {
       setGroupSelection({ id, seq });
       changePage("groups");
       setSidebarOpen(false);
-      setSearch("");
+      setSearch(null);
     });
   }, [guardLibraryLeave]);
   const botUnread = useMemo(() => state?.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0) ?? 0, [state?.bots]);
