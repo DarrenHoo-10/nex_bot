@@ -738,7 +738,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
 ## 5. 原生远程 MCP 与完整 Nex 生态能力（可选）
 
 使用同一把 Bearer Token，你可通过两种方式直接访问主人的记忆库、知识库、待办、助手互通（向内置/外部助手发消息）、设备与 NexAgent 会话：
-- **远程 Streamable HTTP MCP（推荐）**：通过自定义连接器添加 \`${origin}/api/ext/v1/mcp\`（Bearer 认证，把 \`token\` 填入安全密钥输入框），即可获得 33 个原生 \`nex_*\` 工具，无需命令行即可协作、读写个人资产与使用密钥库。
+- **远程 Streamable HTTP MCP（推荐）**：通过自定义连接器添加 \`${origin}/api/ext/v1/mcp\`（Bearer 认证，把 \`token\` 填入安全密钥输入框），即可获得 35 个原生 \`nex_*\` 工具，无需命令行即可协作、读写个人资产与使用密钥库。
 - **REST API**：完整接口说明见 \`${origin}/connect/api.md\`。
 `;
   }
