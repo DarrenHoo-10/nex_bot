@@ -16,6 +16,7 @@ import { htmlPreviewParts } from "../../shared/html-preview";
 import { AgentDesktop } from "./AgentDesktop";
 import { device as cliDevice, session as cliSession } from "./cli-agents/fixtures";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
+import { PRIVACY_CHANGE } from "./workspace-sync";
 
 let root: Root, container: HTMLDivElement;
 const sync = { cursor: 1, privacyEpoch: 1, coreId: "fixture", bootId: "boot" };
@@ -217,6 +218,9 @@ it("filters the feed without opening the old browser and restores it after a det
   await press(".lib-projects button:last-child");
   expect(container.querySelector(".lib-project-title")?.textContent).toBe("示例");
   expect(container.querySelector(".lib-meta")?.textContent).not.toContain("示例");
+  // The owner's own correction raises the privacy generation: the list is read again without losing its place.
+  await act(async () => { window.dispatchEvent(new Event(PRIVACY_CHANGE)); });
+  expect(container.querySelector(".lib-project-title")?.textContent).toBe("示例");
   await press(".lib-result-open");
   expect(container.querySelector(".lib-memory-page h1")?.textContent).toBe("偏好");
   expect(container.querySelector(".lib-origin")?.textContent).toContain("你好");
