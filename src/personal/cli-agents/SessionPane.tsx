@@ -22,6 +22,7 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
+import { formatAgentSessionMeta } from "./waiting-queue";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone, terminalBlocker } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
@@ -1041,6 +1042,11 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
               minimized={inTerminal || minimizedRequestId === activeModalCard.view.id}
               onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
               onExpand={() => setMinimizedRequestId(null)}
+              sheetContext={{
+                who: heading,
+                meta: formatAgentSessionMeta(session, device),
+                remainingLabel: pendingCards.length > 1 ? `还有 ${pendingCards.length - 1} 件` : undefined,
+              }}
             />
           </div>
         ) : null}
