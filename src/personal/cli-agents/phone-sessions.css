@@ -254,7 +254,6 @@
     font-weight: 550;
     letter-spacing: 0.015em;
     color: var(--na-muted);
-    opacity: 0.72;
   }
   .na-stage .cli-app .cli-list .na-row-aside {
     display: flex;

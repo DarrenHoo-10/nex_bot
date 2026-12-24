@@ -2,7 +2,8 @@ import { usePhoneWidth } from "./use-phone-width";
 import { userErrorText } from "../../lib/http-errors";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
+import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, } from "lucide-react";
+import { FeltTaskMark } from "../components/FeltTaskMark";
 import { computeSessionSortUpdates, parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, partitionDirectorySessionsByDevice, projectGroups, projectOf, readHiddenProjects, rememberProjects, resolveWorkerAnchor, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
@@ -1429,7 +1430,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   };
   useEffect(()=>{if(active&&showDeviceBar)updateDeviceStripMask()},[active,showDeviceBar,groups.length]);
   const taskEntry = tasks && <button type="button" className="na-tasks-entry" aria-pressed={tasks.selected} onClick={tasks.open}>
-      <ListChecks size={16} aria-hidden/><span>任务</span>
+      <FeltTaskMark size={20}/><span>任务</span>
       {narrow && attention && attention.needsYou > 0
         ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou} 待处理</small>
         : attention && attention.needsYou > 0

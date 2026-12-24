@@ -1049,7 +1049,7 @@ struct AgentSessionList: View {
                     let open = waiting == 0 ? model.publishedOpenTaskCount : 0
                     Button(action: onBoard) {
                         HStack(spacing: 4) {
-                            Image(systemName: "checklist").font(.system(size: 16)).foregroundStyle(Theme.nexAgentMuted)
+                            FeltTaskMark(size: 20)
                             Text("任务").font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                             if waiting > 0 || open > 0 {
                                 Text("\(waiting > 0 ? waiting : open)")
@@ -1162,7 +1162,7 @@ struct AgentSessionList: View {
         let detail = waiting > 0 ? "\(waiting) 待处理" : "\(open) 进行中"
         return Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
+                FeltTaskMark(size: 21)
                 Text("任务").lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 if count > 0 {
                     ViewThatFits(in: .horizontal) {

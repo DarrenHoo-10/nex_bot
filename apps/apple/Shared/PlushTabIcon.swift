@@ -258,34 +258,37 @@ private struct OpenBookLayer: View {
     }
 }
 
-#if os(iOS)
-/// The task shortcut and the board title share a small felt pocket.
+/// Task lists share a small felt pocket: green on the NexAgent side (任务), blue on the NexBot side (待办).
 /// Reuse the cached Agent texture. No additional downloads or raster generation.
 struct FeltTaskMark: View {
+    enum Tone { case agent, bot }
+
     let size: CGFloat
+    var tone: Tone = .agent
 
     var body: some View {
+        let agent = tone == .agent
         let pocket = RoundedRectangle(cornerRadius: size * 0.19, style: .continuous)
         let paper = RoundedRectangle(cornerRadius: size * 0.10, style: .continuous)
         ZStack(alignment: .bottom) {
-            pocket.fill(Color(hex: 0x08725E)).frame(height: size * 0.77)
-            paper.fill(Color(hex: 0xBCDFD3))
+            pocket.fill(Color(hex: agent ? 0x08725E : 0x173FAE)).frame(height: size * 0.77)
+            paper.fill(Color(hex: agent ? 0xBCDFD3 : 0xC3D2FA))
                 .frame(width: size * 0.73, height: size * 0.71)
                 .rotationEffect(.degrees(10))
                 .offset(x: size * 0.03, y: -size * 0.18)
             paper.fill(Color(hex: 0xFFFCF1))
                 .overlay(paper.strokeBorder(.black.opacity(0.10), lineWidth: 0.6))
                 .overlay(alignment: .topLeading) {
-                    Capsule().fill(Color(hex: 0xAAC9BB))
+                    Capsule().fill(Color(hex: agent ? 0xAAC9BB : 0xAFC0EC))
                         .frame(width: size * 0.40, height: size * 0.055)
                         .padding(size * 0.11)
                 }
                 .frame(width: size * 0.73, height: size * 0.71)
                 .rotationEffect(.degrees(-8))
                 .offset(x: -size * 0.045, y: -size * 0.23)
-            pocket.fill(Color(hex: 0x079978))
+            pocket.fill(Color(hex: agent ? 0x079978 : 0x2457DC))
                 .overlay {
-                    if let fur = PlushTabArtwork.image("green") {
+                    if let fur = PlushTabArtwork.image(agent ? "green" : "blue") {
                         Image(decorative: fur, scale: 2)
                             .resizable().scaledToFill().scaleEffect(1.34)
                     }
@@ -306,4 +309,3 @@ struct FeltTaskMark: View {
         .accessibilityHidden(true)
     }
 }
-#endif

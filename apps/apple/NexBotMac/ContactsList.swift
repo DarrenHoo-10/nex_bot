@@ -267,7 +267,7 @@ struct ContactsList: View {
                 .buttonStyle(.plain)
             } else {
                 macBotShortcut(title: "待办", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
-                    Image(systemName: "checklist")
+                    FeltTaskMark(size: 20, tone: .bot)
                 } action: {
                     ui.page = .todos
                 }

@@ -373,7 +373,7 @@
 /* Codex (ChatGPT) 6-petal blossom with unidirectional clockwise 60° damped step */
 .na-stage .cli-app .na-working-dots[data-kind="codex-step"]{position:relative;display:block;width:15px;height:15px;color:#171717}
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"],
-.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"]{color:#ecebe6}
+.na-stage .cli-app[data-dark="1"] .na-working-dots[data-kind="codex-step"]{color:#ebecee}
 .na-stage .cli-app .na-working-dots[data-kind="codex-step"]>span{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:transparent;opacity:1;transform-origin:center;will-change:transform,opacity}
 .na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo{inset:-2px;width:auto;height:auto;border-radius:50%;background:radial-gradient(circle,rgba(23,23,23,.12) 0%,transparent 70%);animation:na-codex-halo 2.2s ease-in-out infinite;animation-delay:0s}
 :root[data-dark="1"] .na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,

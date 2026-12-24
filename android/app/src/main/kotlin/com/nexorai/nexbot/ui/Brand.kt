@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -105,13 +103,12 @@ fun companionBadge(state: CompanionState, extra: NexExtraColors): Color? = when 
 @Composable
 fun NexMark(size: Dp, modifier: Modifier = Modifier) {
     val assets = LocalContext.current.assets
-    val theme = if (LocalNexExtra.current == DarkExtra) "dark" else "light"
-    val icon = remember(assets, theme) {
-        assets.open("workspace/brand/nexbot-icon-$theme.webp").use { stream ->
+    val icon = remember(assets) {
+        assets.open("workspace/brand/nexbot-mark.webp").use { stream ->
             requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
         }
     }
-    Image(icon, null, modifier.size(size).clip(RoundedCornerShape(22)))
+    Image(icon, null, modifier.size(size))
 }
 
 @Composable

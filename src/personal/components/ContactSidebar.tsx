@@ -3,7 +3,8 @@ import { GroupContacts } from "../GroupContacts";
 import { AssistantActions } from "./AssistantActions";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
 import { FeltLibraryMark } from "./FeltLibraryMark";
-import { ChevronRight, ListTodo, Plus, Search, X } from "lucide-react";
+import { FeltTaskMark } from "./FeltTaskMark";
+import { ChevronRight, Plus, Search, X } from "lucide-react";
 import { SidebarToggleIcon } from "./SidebarToggleIcon";
 import { BrandMark } from "./BrandMark";
 import { appearanceOf, companionState, firstCreatedBotId } from "../avatars/appearance";
@@ -206,7 +207,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
             <button type="button" className="phone-inline-search-cancel" onClick={closeSearch}>取消</button>
           </> : <>
             <button type="button" className={`phone-dir-pill todo-entry ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
-              <ListTodo size={16} aria-hidden="true"/><span>待办</span>
+              <FeltTaskMark tone="blue" size={20}/><span>待办</span>
               {summary && summary.total > 0 && <span className={summary.attention ? "contact-unread todo-count" : "todo-count"}>{summary.total > 99 ? "99+" : summary.total}</span>}
               <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
