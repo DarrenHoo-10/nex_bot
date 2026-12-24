@@ -16,12 +16,21 @@
   .na-stage .cli-app .cli-list .cli-row.is-selected .na-engine .harness-mark { filter: none; opacity: 1; }
   .na-stage .cli-app .cli-list .cli-row.is-team-history .cli-row-main { opacity: 1; }
   .na-stage .cli-app .cli-list .na-engine[data-tone]::before { display: none; }
-  .na-stage .cli-app .cli-list .cli-row:active { scale: 1; }
-  .na-stage .cli-app .cli-list .cli-row-main:active { opacity: .65; }
+  .na-stage .cli-app .cli-list .cli-row:active { scale: 1; background: var(--na-selected); }
+  .na-stage .cli-app .cli-list .cli-row:is(.is-selected, [aria-current="true"], [aria-selected="true"]) {
+    background: transparent;
+    box-shadow: none;
+  }
+  .na-stage .cli-app .cli-list .cli-row.is-selected .na-engine[data-tone]::after {
+    box-shadow: 0 0 0 2px var(--na-nav);
+  }
+  .na-stage .cli-app .cli-list .cli-row-main:active { opacity: 1; }
   .na-stage .cli-app .cli-list .cli-row-main { min-height: 44px; gap: 9px; padding-block: 8px; }
-  .na-stage .cli-app .cli-list .cli-row-title { display: block; font-size: 14px; line-height: 1.35; font-weight: 500; }
+  .na-stage .cli-app .cli-list .cli-row-title { display: block; font-size: 15px; line-height: 21px; font-weight: 500; }
   .na-stage .cli-app .cli-list .na-row-copy { flex: 1; min-width: 4em; overflow: hidden; }
-  .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 12.5px; line-height: 1.4; color: var(--na-muted); }
+  .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 13px; line-height: 18px; color: var(--na-muted); }
+  .na-stage .cli-app .cli-list .na-row-sub.is-waiting-line { color: var(--na-warn); }
+  .na-stage .cli-app .cli-list .na-row-sub.is-error-line { color: var(--na-danger); }
   .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: 12px; height: auto; }
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
     position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 0; overflow: visible; flex: none; font-size: 12px;
@@ -87,11 +96,9 @@
     font-weight: 600;
   }
   .na-stage .cli-app .cli-list .cli-row[data-worker] .na-row-sub {
-    white-space: normal;
-    overflow-wrap: anywhere;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"])::before {
     content: "";
@@ -127,6 +134,9 @@
     filter: none;
     opacity: 1;
   }
+  .na-stage .cli-app .cli-list .cli-row .na-more .na-engine[data-tone="offline"] {
+    opacity: 0.45;
+  }
   .na-stage .cli-app .cli-list .cli-row .na-more .harness-mark svg { width: 16px; height: 16px; }
   .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more .na-engine,
   .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more .na-engine .harness-mark {
@@ -139,12 +149,12 @@
     height: 21px;
   }
   .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"]) .cli-row-title {
-    font-size: .875rem;
-    white-space: normal;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    overflow-wrap: anywhere;
+    font-size: 14px;
+    line-height: 20px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: block;
   }
   .na-stage .cli-app .cli-list .cli-row[data-parent] :is(.na-row-bottom, .na-worker-line) {
     padding-inline-end: 50px;
@@ -171,10 +181,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 3px;
     min-width: 18px;
     height: 18px;
-    padding: 0 6px;
-    background: color-mix(in srgb, var(--na-ink) 6%, transparent);
+    padding: 0 2px;
+    background: transparent;
     border-radius: 6px;
     font-size: 12px;
     font-weight: 500;
@@ -182,8 +193,14 @@
     font-variant-numeric: tabular-nums;
     color: var(--na-muted);
   }
+  .na-stage .cli-app .cli-list .na-child-count .na-child-fork {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
   .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }
+  .na-stage .cli-app .cli-list .na-engine[data-tone="failed"]::after { background: var(--na-danger); }
 
   /* Plan A: mobile recent/directory switch, device scope pills, section labels & grouped project cards */
   .na-stage .cli-app .cli-list .na-nav-icons { gap: 4px; align-items: center; }

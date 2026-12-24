@@ -22,6 +22,7 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
+import { formatAgentSessionMeta, GUIDANCE_UNCERTAIN_TEXT, isGuidanceUncertainError } from "./waiting-queue";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone, terminalBlocker } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
@@ -94,6 +95,8 @@ export interface SessionPaneProps extends DispatchActions {
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
   onTeamRetryWorker?: TeamPanelProps["onRetryWorker"];
   permissionDetail?: TeamPanelProps["permissionDetail"];
+  requestFor?: TeamPanelProps["requestFor"];
+  onOpenWaitingRequest?: TeamPanelProps["onOpenWaitingRequest"];
   onTeamAnswer?: TeamPanelProps["onAnswer"];
   workspaceTelemetry?: WorkspaceTelemetryState;
   hideCompanions?: boolean;
@@ -139,7 +142,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   return <TeamPanel runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -1026,8 +1029,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                   await onAnswer(id, decision, answers, always);
                 } catch (cause) {
                   // The close push can unmount the modal before the HTTP error.
-                  if ((decision === "discuss" || decision === "skip" || activeModalCard.view.tool === "request_user_input_async") && cause instanceof CliApiError && cause.code === "unknown" && input === composerInput.current) {
-                    setQueueError(cliErrorText(cause));
+                  const isGuidance = decision === "discuss" || decision === "skip";
+                  if (
+                    (isGuidance || activeModalCard.view.tool === "request_user_input_async")
+                    && input === composerInput.current
+                    && ((cause instanceof CliApiError && cause.code === "unknown") || (isGuidance && isGuidanceUncertainError(cause)))
+                  ) {
+                    setQueueError(isGuidance ? GUIDANCE_UNCERTAIN_TEXT : cliErrorText(cause));
                   }
                   throw cause;
                 }
@@ -1041,6 +1049,11 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
               minimized={inTerminal || minimizedRequestId === activeModalCard.view.id}
               onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
               onExpand={() => setMinimizedRequestId(null)}
+              sheetContext={{
+                who: heading,
+                meta: formatAgentSessionMeta(session, device),
+                remainingLabel: pendingCards.length > 1 ? `还有 ${pendingCards.length - 1} 件` : undefined,
+              }}
             />
           </div>
         ) : null}
@@ -1202,6 +1215,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                 onRetryWorker={onTeamRetryWorker}
                 onAnswer={onTeamAnswer}
                 permissionDetail={permissionDetail}
+                requestFor={requestFor}
+                onOpenWaitingRequest={onOpenWaitingRequest ? (req, opener) => { setTeamOpen(false); onOpenWaitingRequest(req, opener); } : undefined}
                 device={device}
               />
             ) : null}

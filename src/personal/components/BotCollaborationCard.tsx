@@ -8,6 +8,8 @@ import {
   collaborationOpen, collaborationState, currentStep, elapsed, MEMBER_LABEL, memberState, requestChoices, requestDetail, requestTitle, reviewRounds, useCollaborations, type RequestChoice,
 } from "../bot-collaborations";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
+import { usePhoneWidth } from "../cli-agents/use-phone-width";
+import { permissionRequestResult } from "../cli-agents/waiting-queue";
 import { ReviewIssues } from "./ReviewIssues";
 import "./bot-collaboration.css";
 
@@ -25,21 +27,38 @@ function Clock({ from, to }: { from: number; to: number | null }) {
 
 export function CollaborationRequest({ request, who }: { request: CliRequestView; who?: string }) {
   const store = useCollaborations();
+  const phone = usePhoneWidth();
   // The choice stays marked until Core drops the request, so nothing jumps back between the click and the next refresh.
   const [chosen, setChosen] = useState<string>(), [error, setError] = useState("");
-  const choices = requestChoices(request), detail = requestDetail(request);
+  const isPermission = request.kind === "permission";
+  const incompletePerm = isPermission && permissionRequestResult(request) !== "full";
+  const choices = phone && isPermission ? undefined : requestChoices(request);
+  const detail = requestDetail(request);
   const run = async (choice: RequestChoice) => {
     setChosen(choice.label);
     setError("");
     try { await store?.answer(request, choice.decision, choice.answers); }
     catch (failure) { setError(userErrorText(failure, "没有提交成功，请再试一次")); setChosen(undefined); }
   };
+  const openAction = (opener: HTMLElement) => {
+    if (phone && isPermission && store?.openRequest) {
+      store.openRequest(request, opener);
+    } else {
+      store?.openSession?.(request.key);
+    }
+  };
   return <div className="collab-ask" role="group" aria-label={`${who ?? "助手"} 等你决定`}>
     <strong>{who ? <span>{who}</span> : null}{requestTitle(request)}</strong>
-    {detail ? <pre>{detail}</pre> : null}
+    {detail && !(phone && isPermission) ? <pre>{detail}</pre> : null}
     <div>
-      {choices ? choices.map((choice) => <button type="button" key={choice.label} title={choice.hint} disabled={chosen !== undefined} data-chosen={chosen === choice.label || undefined} data-primary={choice.primary || undefined} onClick={() => void run(choice)}>{chosen === choice.label ? <Check size={14} aria-hidden="true"/> : null}{choice.label}</button>)
-        : <button type="button" data-primary onClick={() => store?.openSession?.(request.key)}>去处理</button>}
+      {choices ? (
+        <>
+          {choices.map((choice) => <button type="button" key={choice.label} title={choice.hint} disabled={chosen !== undefined} data-chosen={chosen === choice.label || undefined} data-primary={choice.primary || undefined} onClick={() => void run(choice)}>{chosen === choice.label ? <Check size={14} aria-hidden="true"/> : null}{choice.label}</button>)}
+          {incompletePerm ? <button type="button" data-primary onClick={(e) => openAction(e.currentTarget)}>去处理</button> : null}
+        </>
+      ) : (
+        <button type="button" data-primary onClick={(e) => openAction(e.currentTarget)}>去处理</button>
+      )}
     </div>
     {error ? <p role="alert">{error}</p> : null}
   </div>;

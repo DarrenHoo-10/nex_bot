@@ -1,5 +1,6 @@
 import { useModalFocus } from "../ui/modal-layer";
 import { canHandleApprovalKey } from "../ui/overlay";
+import { addBackStep } from "../android-back";
 // One permission or question request of a session.
 // Pending permission & question requests open as an independent modal (bottom sheet on mobile,
 // centered dialog on desktop) with a minimize pill to peek back at the transcript, and an
@@ -7,16 +8,26 @@ import { canHandleApprovalKey } from "../ui/overlay";
 // Questions go one at a time (docs/plans/2026-12-16-tone-ui-redesign.md §9.4): the next one slides
 // in as the card eases to its height, the step number rolls, a single choice shows its pick before
 // moving on, and a free answer is always the last row. Enter takes the primary action, Esc minimizes.
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { Check, ChevronDown, ChevronUp, Clock3, RotateCcw, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
-import type { CliAnswerDecision, CliRequestQuestion } from "../../../shared/cli-agents";
+import { PlushTabMark } from "../components/WorkspaceTabs";
+import { parseCliKey, type CliAnswerDecision, type CliRequestQuestion } from "../../../shared/cli-agents";
 import { prefersReducedMotion, RollText, useHoverLens } from "../ui/motion";
 import { DiffBlock } from "../ui/code-block";
 import { diffFile, parsePatch, type DiffFile } from "../ui/text-diff";
 import { toolEdits } from "../../../shared/cli-tool-edits";
 import { cliErrorText, CliApiError } from "./api";
+import { usePhoneWidth } from "./use-phone-width";
+import {
+  formatAgentSheetTitle,
+  GUIDANCE_UNCERTAIN_TEXT,
+  isGuidanceUncertainError,
+  parsePermissionDetail,
+  splitQuestionHeading,
+  type ParsedPermissionDetail,
+} from "./waiting-queue";
 import {
   answersComplete,
   answersFor,
@@ -29,6 +40,27 @@ import {
   type RequestRecord,
   type Selection,
 } from "./requests";
+
+export interface RequestCardSheetContext {
+  /** Session or assistant name shown in the mobile sheet header. */
+  who: string;
+  /** Secondary line under the name, e.g. "项目 · 电脑" (omitted if empty). */
+  meta?: string;
+  /** Right-aligned remaining count in the header, e.g. "还有 1 件". */
+  remainingLabel?: string;
+  /** Optional heading override. */
+  heading?: string;
+  /** Locks primary buttons for 500ms after switching items to prevent accidental double-tap. */
+  locked?: boolean;
+  /** 1-hour snooze handler ("稍后"). */
+  onSnooze?(): void;
+  /** Navigates into the underlying session ("打开会话"). */
+  onOpenSession?(): void;
+  /** Full-viewport backdrop scrim (true when opened from tray/TaskBoard/notification). */
+  fullViewport?: boolean;
+  /** Dismiss handler (backdrop tap, swipe down, Esc, Android back). */
+  onClose?(): void;
+}
 
 export interface RequestCardProps {
   record: RequestRecord;
@@ -45,6 +77,171 @@ export interface RequestCardProps {
   /** A lapsed request offers one way on: ask the session to raise it again (§11). */
   onRetry?(): void;
   onDismiss?(): void;
+  /** Mobile bottom-sheet context shared between in-session modal, TaskBoard, and WaitingTray. */
+  sheetContext?: RequestCardSheetContext;
+}
+
+/** Pointer drag-down gesture on a mobile bottom sheet grabber/header. */
+export function useSheetSwipeDown(onDismiss: (() => void) | undefined) {
+  const [dragY, setDragY] = useState(0);
+  const stateRef = useRef<{ pointerId: number; startY: number; startTime: number } | null>(null);
+
+  const onPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (!onDismiss || (event.pointerType === "mouse" && event.button !== 0)) return;
+    if (event.target instanceof HTMLElement && event.target.closest("button, a, input, textarea")) return;
+    stateRef.current = { pointerId: event.pointerId, startY: event.clientY, startTime: Date.now() };
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+  }, [onDismiss]);
+
+  const onPointerMove = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    const cur = stateRef.current;
+    if (!cur || cur.pointerId !== event.pointerId) return;
+    const dy = Math.max(0, event.clientY - cur.startY);
+    setDragY(dy);
+  }, []);
+
+  const finish = useCallback((event: ReactPointerEvent<HTMLElement>, cancelled: boolean) => {
+    const cur = stateRef.current;
+    if (!cur || cur.pointerId !== event.pointerId) return;
+    stateRef.current = null;
+    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    const dy = Math.max(0, event.clientY - cur.startY);
+    const dt = Math.max(1, Date.now() - cur.startTime);
+    setDragY(0);
+    if (!cancelled && onDismiss && (dy > 72 || (dy > 32 && dy / dt > 0.45))) {
+      onDismiss();
+    }
+  }, [onDismiss]);
+
+  const onPointerUp = useCallback((event: ReactPointerEvent<HTMLElement>) => finish(event, false), [finish]);
+  const onPointerCancel = useCallback((event: ReactPointerEvent<HTMLElement>) => finish(event, true), [finish]);
+
+  const sheetStyle: CSSProperties | undefined = dragY > 0
+    ? { transform: `translateY(${dragY}px)`, transition: "none" }
+    : undefined;
+
+  return {
+    dragHandlers: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel },
+    sheetStyle,
+  };
+}
+
+export function PermissionDetailBody({
+  parsed,
+  diffs,
+  resetKey,
+}: {
+  parsed: ParsedPermissionDetail;
+  diffs?: DiffFile[];
+  resetKey: string;
+}) {
+  const [otherParamsOpen, setOtherParamsOpen] = useState(false);
+  const [cwdExpanded, setCwdExpanded] = useState(false);
+
+  useEffect(() => {
+    setOtherParamsOpen(false);
+    setCwdExpanded(false);
+  }, [resetKey]);
+
+  const editAnalysis = parsed.editAnalysis;
+  const effectiveDiffs = editAnalysis ? editAnalysis.diffs : diffs;
+  const fileOps = editAnalysis?.fileOps ?? [];
+  const hasStructuredEdits = Boolean(effectiveDiffs?.length || fileOps.length);
+
+  return (
+    <>
+      {hasStructuredEdits ? (
+        <>
+          <div className="na-sheet-diff-wrap">
+            {fileOps.length > 0 ? (
+              <div className="na-sheet-file-ops">
+                {fileOps.map((op, idx) => (
+                  <div key={idx} className={`na-sheet-file-op is-${op.kind}`}>{op.label}</div>
+                ))}
+              </div>
+            ) : null}
+            {effectiveDiffs?.map((file, index) => <DiffBlock key={index} file={file} />)}
+          </div>
+          {editAnalysis?.unparseable && editAnalysis.rawFallback ? (
+            <pre className="na-sheet-code">{editAnalysis.rawFallback}</pre>
+          ) : null}
+        </>
+      ) : parsed.mode === "command" ? (
+        <>
+          {parsed.commandText ? <pre className="na-sheet-code">{parsed.commandText}</pre> : null}
+        </>
+      ) : parsed.mode === "fields" ? (
+        parsed.fieldRows.length > 0 ? (
+          <dl className="na-sheet-kv">
+            {parsed.fieldRows.map((row, idx) => (
+              <div key={idx} className="na-sheet-kv-row">
+                <dt>{row.label}：</dt>
+                <dd>{row.value}</dd>
+              </div>
+            ))}
+          </dl>
+        ) : null
+      ) : parsed.rawText ? (
+        <pre className="na-sheet-code">{parsed.rawText}</pre>
+      ) : null}
+
+      {(parsed.cwd || parsed.metaLines.length > 0) && parsed.mode !== "fields" ? (
+        <div className="na-sheet-meta">
+          {parsed.cwd ? (
+            parsed.cwd.short !== parsed.cwd.full ? (
+              <button
+                type="button"
+                className="na-sheet-cwd-btn"
+                aria-expanded={cwdExpanded}
+                onClick={() => setCwdExpanded((open) => !open)}
+              >
+                目录 {cwdExpanded ? parsed.cwd.full : parsed.cwd.short}
+              </button>
+            ) : (
+              <div className="na-sheet-meta-line">目录 {parsed.cwd.short}</div>
+            )
+          ) : null}
+          {parsed.metaLines.map((line, idx) => (
+            <div key={idx} className="na-sheet-meta-line">{line}</div>
+          ))}
+        </div>
+      ) : null}
+
+      {parsed.extraPermissions.length > 0 ? (
+        <div className="na-sheet-extra-perms" role="note">
+          {parsed.extraPermissions.map((line, idx) => (
+            <div key={idx} className="na-sheet-extra-perm-line">{line}</div>
+          ))}
+        </div>
+      ) : null}
+
+      {parsed.result === "none" ? (
+        <div className="na-sheet-trunc-note" role="status">没有收到具体内容，请到电脑上确认</div>
+      ) : parsed.result === "partial" ? (
+        <div className="na-sheet-trunc-note" role="status">
+          {parsed.editAnalysis?.unparseable && !parsed.isTruncated && !parsed.isSlimmed
+            ? "部分改动无法解析，已附原文"
+            : "内容太长，这里只显示了开头"}
+        </div>
+      ) : null}
+
+      {parsed.unknownFieldsRaw ? (
+        <div className="na-sheet-other-params">
+          <button
+            type="button"
+            className="na-sheet-other-params-btn"
+            aria-expanded={otherParamsOpen}
+            onClick={() => setOtherParamsOpen((open) => !open)}
+          >
+            其他参数
+          </button>
+          {otherParamsOpen ? (
+            <pre className="na-sheet-other-params-raw">{parsed.unknownFieldsRaw}</pre>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
 }
 
 // A floating conversation unmounts on collapse or switch. Key drafts by the
@@ -307,7 +504,9 @@ export function RequestCard({
   onExpand,
   onRetry,
   onDismiss,
+  sheetContext,
 }: RequestCardProps) {
+  const phone = usePhoneWidth();
   const { view } = record;
   const state = cardState(record, now);
   const pending = state === "pending";
@@ -319,7 +518,11 @@ export function RequestCard({
   const [stepState, setStepState] = useState<{ id: string; index: number }>({ id: view.id, index: saved?.index ?? 0 });
   const [busy, setBusy] = useState<CliAnswerDecision | "always" | null>(null);
   const [error, setError] = useState("");
+  const [guidanceFailed, setGuidanceFailed] = useState(false);
   const [detail, setDetail] = useState<DetailSheetState | null>(null);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreWrapRef = useRef<HTMLDivElement>(null);
   const advanceTimer = useRef<number | undefined>(undefined);
   const viewportRef = useRef<HTMLDivElement>(null);
   const outRef = useRef<HTMLDivElement>(null);
@@ -331,7 +534,22 @@ export function RequestCard({
 
   useEffect(() => {
     setDetail(null);
+    setCustomOpen(false);
+    setMoreOpen(false);
+    setGuidanceFailed(false);
+    setError("");
   }, [view.id, stepState.index]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (moreWrapRef.current && event.target instanceof Node && !moreWrapRef.current.contains(event.target)) {
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [moreOpen]);
 
   useEffect(() => () => window.clearTimeout(advanceTimer.current), []);
 
@@ -380,20 +598,38 @@ export function RequestCard({
     };
   }, [shown.serial, shown.from, shown.back]);
 
-  const run = async (decision: CliAnswerDecision, always = false) => {
-    if (busy) return;
+  const run = async (decision: CliAnswerDecision, always = false, overrideAnswers?: Record<string, string>) => {
+    if (busy || sheetContext?.locked || guidanceFailed) return;
     window.clearTimeout(advanceTimer.current);
     setBusy(always ? "always" : decision);
     setError("");
     try {
-      await onAnswer(
+      const result = await onAnswer(
         view.id,
         decision,
-        question && decision === "allow" && view.questions ? answersFor(view.questions, selection, other) : undefined,
+        overrideAnswers ?? (question && decision === "allow" && view.questions ? answersFor(view.questions, selection, other) : undefined),
         always || undefined,
       );
+      if (
+        (decision === "discuss" || decision === "skip")
+        && result
+        && typeof result === "object"
+        && (result as { outcome?: unknown }).outcome === "unknown"
+      ) {
+        setGuidanceFailed(true);
+        setError(GUIDANCE_UNCERTAIN_TEXT);
+      }
     } catch (cause) {
-      setError(answerErrorText(cause));
+      const isGuidance = decision === "discuss" || decision === "skip";
+      if (isGuidance && cause instanceof CliApiError && cause.code === "unknown") {
+        setGuidanceFailed(true);
+        setError(GUIDANCE_UNCERTAIN_TEXT);
+      } else if (isGuidance && record.closed && isGuidanceUncertainError(cause)) {
+        setGuidanceFailed(true);
+        setError(GUIDANCE_UNCERTAIN_TEXT);
+      } else {
+        setError(answerErrorText(cause));
+      }
     } finally {
       setBusy(null);
     }
@@ -432,8 +668,14 @@ export function RequestCard({
   const complete = !question || answersComplete(questions, selection, other);
   const currentAnswered = entry ? questionAnswered(entry, currentStep, selection, other) : false;
   const canAdvance = currentAnswered || entry?.optional === true;
-  const primary = !pending || secret ? undefined
-    : !question ? () => void run("allow")
+  const requestEngine = parseCliKey(view.key)?.engine;
+  const parsedDetail = !question ? parsePermissionDetail(view.tool, view.summary, view.detail, requestEngine) : null;
+  const permResult = parsedDetail?.result ?? "full";
+  const outsideSession = Boolean(sheetContext?.fullViewport);
+  const canAllowPermission = outsideSession ? permResult === "full" : permResult !== "none";
+  const canAlwaysPermission = !outsideSession && !question && view.always === true && permResult === "full";
+  const primary = !pending || secret || guidanceFailed ? undefined
+    : !question ? (canAllowPermission ? () => void run("allow") : undefined)
     : multiQ && !isLast ? (canAdvance ? () => goTo(currentStep + 1) : undefined)
     : complete ? () => void run("allow") : undefined;
   const cardRef = useRef<HTMLElement>(null);
@@ -471,17 +713,69 @@ export function RequestCard({
     detailOpener.current?.focus({ preventScroll: true });
     detailOpener.current = null;
   }, [detail]);
-  useDialogKeys(!!detail || (pending && !secret && !minimized && !!onMinimize), detail ? detailRef : cardRef,
-    detail ? undefined : primary, detail ? () => setDetail(null) : onMinimize);
+  const dismissSheet = sheetContext?.onClose ?? onMinimize;
+  const swipe = useSheetSwipeDown(phone ? dismissSheet : undefined);
+  useEffect(() => {
+    if (!phone || !sheetContext?.fullViewport || !dismissSheet) return;
+    return addBackStep(() => {
+      if (moreOpen) { setMoreOpen(false); return true; }
+      if (detail) { setDetail(null); return true; }
+      dismissSheet();
+      return true;
+    });
+  }, [phone, sheetContext?.fullViewport, dismissSheet, detail, moreOpen]);
+
+  useDialogKeys(!!detail || (pending && !secret && !minimized && !!dismissSheet), detail ? detailRef : cardRef,
+    detail ? undefined : primary, detail ? () => setDetail(null) : moreOpen ? () => setMoreOpen(false) : dismissSheet);
 
   if (secret && view.secret) {
+    if (phone && sheetContext?.fullViewport) {
+      return (
+        <div
+          className="na-request-modal-overlay"
+          data-full-viewport="1"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && dismissSheet) dismissSheet();
+          }}
+        >
+          <article
+            ref={cardRef}
+            className="cli-request na-island is-secret is-modal na-ask is-mobile-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={view.summary || "密钥卡片"}
+            style={swipe.sheetStyle}
+          >
+            <div className="na-sheet-drag" {...swipe.dragHandlers}>
+              <span className="na-request-grabber" aria-hidden="true" />
+              <div className="na-sheet-who">
+                <span className="na-sheet-avatar" aria-hidden="true">
+                  <PlushTabMark variant="agent" size={34} />
+                </span>
+                <div className="na-sheet-who-copy">
+                  <strong>{sheetContext.who}</strong>
+                  {sheetContext.meta ? <small>{sheetContext.meta}</small> : null}
+                </div>
+                {sheetContext.remainingLabel ? <em className="na-sheet-more">{sheetContext.remainingLabel}</em> : null}
+              </div>
+            </div>
+            <div className="na-sheet-secret-body">
+              <SecretCard card={view.secret} compact />
+            </div>
+            <div className="na-sheet-links">
+              {sheetContext.onSnooze ? <button type="button" onClick={sheetContext.onSnooze}>稍后</button> : null}
+              {sheetContext.onOpenSession ? <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button> : null}
+            </div>
+          </article>
+        </div>
+      );
+    }
     return (
       <article className="cli-request na-island is-secret" data-kind={view.kind} data-state={state} aria-label={view.summary || "密钥卡片"}>
         <SecretCard card={view.secret} compact />
       </article>
     );
   }
-  const canAlways = !question && view.always === true;
 
   if (state === "expired" && onRetry) {
     const title = question ? (view.questions?.map((item) => item.question).join(" / ") || view.summary || "Agent 的提问") : `${view.tool} · ${toolVerb(view.tool)}`;
@@ -603,9 +897,173 @@ export function RequestCard({
     {question && <ConversationActionButton tone="dark" title="跳过，按你的判断继续" disabled={!!busy} onClick={() => void run("skip")}>跳过</ConversationActionButton>}
   </>;
 
+  const remainingText = sheetContext?.remainingLabel ?? (showQueue ? `还有 ${queueCount - 1} 件` : "");
+  const locked = Boolean(sheetContext?.locked);
+
   if (!question) {
     const diffs = permissionDiffs(view.tool, view.detail);
     const summary = view.tool === "permissions" && view.detail ? view.detail : view.summary;
+
+    if (phone && parsedDetail) {
+      const heading = sheetContext?.heading ?? formatAgentSheetTitle(
+        { kind: "request", requestKind: "permission", tool: view.tool, text: view.summary },
+        view,
+      );
+      const whoName = sheetContext?.who || view.tool;
+      return (
+        <>
+          <div
+            className="na-request-modal-overlay"
+            data-full-viewport={outsideSession ? "1" : undefined}
+            style={outsideSession ? undefined : overlayStyle}
+            onClick={(event) => {
+              if (event.target === event.currentTarget && dismissSheet) dismissSheet();
+            }}
+          >
+            <article
+              ref={cardRef}
+              data-approval-key={dismissSheet && !detail ? "" : undefined}
+              className={`cli-request na-island is-permission is-modal na-ask is-mobile-sheet${locked ? " is-locked" : ""}`}
+              role="dialog"
+              aria-modal="true"
+              data-kind={view.kind}
+              data-state={state}
+              aria-label={`${view.tool} 的权限请求`}
+              style={swipe.sheetStyle}
+            >
+              <div className="na-sheet-drag" {...swipe.dragHandlers}>
+                <span className="na-request-grabber" aria-hidden="true" />
+                <div className="na-sheet-who">
+                  <span className="na-sheet-avatar" aria-hidden="true">
+                    <PlushTabMark variant="agent" size={34} />
+                  </span>
+                  <div className="na-sheet-who-copy">
+                    <strong>{whoName}</strong>
+                    {sheetContext?.meta ? <small>{sheetContext.meta}</small> : null}
+                  </div>
+                  {remainingText ? <em className="na-sheet-more">{remainingText}</em> : null}
+                </div>
+              </div>
+
+              <h2 className="na-sheet-title">{heading}</h2>
+
+              <div className="na-sheet-body">
+                <PermissionDetailBody parsed={parsedDetail} diffs={diffs} resetKey={view.id} />
+                {view.reviewReason ? <small className="na-sheet-note">转人工：{view.reviewReason}</small> : null}
+                {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
+              </div>
+
+              {guidanceFailed ? (
+                <div className="na-sheet-single">
+                  <button
+                    type="button"
+                    className="na-sheet-act is-yes"
+                    onClick={sheetContext?.onOpenSession ?? dismissSheet}
+                  >
+                    {sheetContext?.onOpenSession ? "打开会话" : "关闭"}
+                  </button>
+                </div>
+              ) : !canAllowPermission ? (
+                <>
+                  {outsideSession && sheetContext?.onOpenSession ? (
+                    <div className="na-sheet-two">
+                      <button
+                        type="button"
+                        className="na-sheet-act is-no"
+                        disabled={!!busy || locked}
+                        onClick={() => void run("deny")}
+                      >
+                        {busy === "deny" ? "拒绝中…" : "拒绝"}
+                      </button>
+                      <button
+                        type="button"
+                        className="na-sheet-act is-yes"
+                        disabled={!!busy}
+                        onClick={sheetContext.onOpenSession}
+                      >
+                        打开会话
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="na-sheet-single">
+                      <button
+                        type="button"
+                        className="na-sheet-act is-no"
+                        disabled={!!busy || locked}
+                        onClick={() => void run("deny")}
+                      >
+                        {busy === "deny" ? "拒绝中…" : "拒绝"}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="na-sheet-links">
+                    {sheetContext?.onSnooze ? (
+                      <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
+                    ) : null}
+                    <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="na-sheet-two">
+                    <button
+                      type="button"
+                      className="na-sheet-act is-no"
+                      disabled={!!busy || locked}
+                      onClick={() => void run("deny")}
+                    >
+                      {busy === "deny" ? "拒绝中…" : "拒绝"}
+                    </button>
+                    <button
+                      type="button"
+                      className="na-sheet-act is-yes"
+                      disabled={!!busy || locked}
+                      onClick={() => void run("allow")}
+                    >
+                      {busy === "allow" ? "允许中…" : "允许一次"}
+                    </button>
+                  </div>
+
+                  <div className="na-sheet-links">
+                    {sheetContext?.onSnooze ? (
+                      <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
+                    ) : null}
+                    {sheetContext?.onOpenSession ? (
+                      <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
+                    ) : null}
+                    <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
+                    {canAlwaysPermission ? (
+                      <button
+                        type="button"
+                        disabled={!!busy || locked}
+                        onClick={() => void run("allow", true)}
+                      >
+                        {busy === "always" ? "处理中…" : "本会话都允许"}
+                      </button>
+                    ) : null}
+                  </div>
+                </>
+              )}
+            </article>
+          </div>
+          {detailModal}
+        </>
+      );
+    }
+
+    const desktopEditAnalysis = parsedDetail?.editAnalysis;
+    const desktopDiffs = desktopEditAnalysis ? desktopEditAnalysis.diffs : diffs;
+    const desktopFileOps = desktopEditAnalysis?.fileOps ?? [];
+    const desktopCommand = parsedDetail?.commandText;
+    const desktopNote = permResult === "none"
+      ? "没有收到具体内容，请到电脑上确认"
+      : permResult === "partial"
+        ? (desktopEditAnalysis?.unparseable && !parsedDetail?.isTruncated && !parsedDetail?.isSlimmed
+            ? "部分改动无法解析，已附原文"
+            : "内容太长，这里只显示了开头")
+        : "";
+
     return (
       <>
         <div
@@ -636,13 +1094,32 @@ export function RequestCard({
             </div>
 
             <div className="na-request-modal-body">
-              {diffs ? diffs.map((file, index) => <DiffBlock key={index} file={file}/>) : summary ? (
+              {desktopFileOps.length > 0 ? (
+                <div className="na-island-file-ops">
+                  {desktopFileOps.map((op, idx) => (
+                    <div key={idx} className={`na-island-file-op is-${op.kind}`}>{op.label}</div>
+                  ))}
+                </div>
+              ) : null}
+              {desktopDiffs?.length ? desktopDiffs.map((file, index) => <DiffBlock key={index} file={file}/>) : null}
+              {desktopEditAnalysis?.unparseable && desktopEditAnalysis.rawFallback ? (
                 <PermissionCommandRow
-                  summary={summary}
+                  summary={desktopEditAnalysis.rawFallback}
                   disabled={!!busy}
-                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: summary, mono: true })}
+                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: desktopEditAnalysis.rawFallback!, mono: true })}
                 />
               ) : null}
+              {!desktopDiffs?.length && !desktopFileOps.length && (desktopCommand || (permResult !== "none" && summary)) ? (
+                <PermissionCommandRow
+                  summary={desktopCommand || summary}
+                  disabled={!!busy}
+                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: desktopCommand || summary, mono: true })}
+                />
+              ) : null}
+              {!desktopDiffs?.length && !desktopFileOps.length && permResult === "none" && parsedDetail?.metaLines.length ? (
+                parsedDetail.metaLines.map((line, idx) => <small key={idx}>{line}</small>)
+              ) : null}
+              {desktopNote ? <small role="status" className="na-island-trunc-note">{desktopNote}</small> : null}
               {view.reviewReason ? <small>转人工：{view.reviewReason}</small> : null}
               {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
             </div>
@@ -654,7 +1131,7 @@ export function RequestCard({
                 <ConversationActionButton tone="dark" disabled={!!busy} onClick={() => void run("deny")}>
                   {busy === "deny" ? "拒绝中…" : "拒绝"}
                 </ConversationActionButton>
-                {canAlways ? (
+                {canAlwaysPermission ? (
                   <ConversationActionButton
                     disabled={!!busy}
                     aria-label="本会话总是允许"
@@ -665,9 +1142,11 @@ export function RequestCard({
                     {busy === "always" ? "处理中…" : "总是"}
                   </ConversationActionButton>
                 ) : null}
-                <ConversationActionButton disabled={!!busy} data-key={onMinimize ? "↩" : undefined} onClick={() => void run("allow")}>
-                  {busy === "allow" ? "允许中…" : "允许"}
-                </ConversationActionButton>
+                {canAllowPermission ? (
+                  <ConversationActionButton disabled={!!busy} data-key={onMinimize ? "↩" : undefined} onClick={() => void run("allow")}>
+                    {busy === "allow" ? "允许中…" : "允许"}
+                  </ConversationActionButton>
+                ) : null}
               </div>
             </div>
           </article>
@@ -703,6 +1182,236 @@ export function RequestCard({
     );
   };
   const sliding = shown.from !== undefined && !!questions[shown.from];
+
+  if (phone) {
+    const isTerminalPrompt = view.tool === "TerminalPrompt";
+    const isSingleInstant = !multiQ && !isTerminalPrompt && Boolean(entry) && entry!.multiSelect !== true && entry!.options.length > 0;
+    const allowOther = Boolean(entry && !isTerminalPrompt && entry.allowOther !== false);
+    const qHeading = splitQuestionHeading(entry?.question || view.summary || "Agent 提问");
+    const heading = qHeading.title || "Agent 提问";
+    const whoName = sheetContext?.who || "Agent 会话";
+    const customText = other[currentStep] ?? "";
+    const showCustomBox = Boolean(entry && (entry.options.length === 0 || customOpen));
+
+    return (
+      <>
+        <div
+          className="na-request-modal-overlay"
+          data-full-viewport={sheetContext?.fullViewport ? "1" : undefined}
+          style={sheetContext?.fullViewport ? undefined : overlayStyle}
+          onClick={(event) => {
+            if (event.target === event.currentTarget && dismissSheet) dismissSheet();
+          }}
+        >
+          <article
+            ref={cardRef}
+            data-approval-key={dismissSheet && !detail ? "" : undefined}
+            className={`cli-request na-island is-question is-modal na-ask is-mobile-sheet${locked ? " is-locked" : ""}`}
+            role="dialog"
+            aria-modal="true"
+            data-kind={view.kind}
+            data-state={state}
+            data-multi-q={multiQ ? "1" : undefined}
+            aria-label="Agent 的提问"
+            style={swipe.sheetStyle}
+          >
+            <div className="na-sheet-drag" {...swipe.dragHandlers}>
+              <span className="na-request-grabber" aria-hidden="true" />
+              <div className="na-sheet-who">
+                <span className="na-sheet-avatar" aria-hidden="true">
+                  <PlushTabMark variant="agent" size={34} />
+                </span>
+                <div className="na-sheet-who-copy">
+                  <strong>{whoName}</strong>
+                  {sheetContext?.meta ? <small>{sheetContext.meta}</small> : null}
+                </div>
+                {remainingText ? <em className="na-sheet-more">{remainingText}</em> : null}
+              </div>
+            </div>
+
+            <div className="na-sheet-q-heading">
+              <h2 className="na-sheet-title">{heading}</h2>
+              {multiQ ? (
+                <div className="na-sheet-q-nav">
+                  <button type="button" className="na-sheet-step-btn" aria-label="上一题" disabled={!!busy || isFirst} onClick={() => goTo(currentStep - 1)}>
+                    <ChevronUp size={15} aria-hidden="true" />
+                  </button>
+                  <span className="na-sheet-step-count">{currentStep + 1} / {questions.length}</span>
+                  <button type="button" className="na-sheet-step-btn" aria-label="下一题" disabled={!!busy || isLast || !canAdvance} onClick={() => goTo(currentStep + 1)}>
+                    <ChevronDown size={15} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null}
+            </div>
+            {qHeading.subtitles.length > 0 ? (
+              <div className="na-sheet-q-sub">
+                {qHeading.subtitles.map((line, idx) => (
+                  <div key={idx} className={`na-sheet-q-subline${line.isPath ? " is-path" : ""}`}>{line.text}</div>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="na-sheet-body">
+              {entry && entry.options.length > 0 ? (
+                <div className="na-sheet-options">
+                  {entry.options.map((option, optIndex) => {
+                    const checked = (selection[currentStep] ?? []).includes(option.label);
+                    return (
+                      <MobileSheetOptionRow
+                        key={option.label}
+                        option={option}
+                        index={optIndex}
+                        checked={checked}
+                        multi={entry.multiSelect === true}
+                        showMark={!isSingleInstant}
+                        disabled={!!busy || locked}
+                        onPick={() => {
+                          if (isSingleInstant) {
+                            void run("allow", false, { [entry.question]: option.label });
+                          } else {
+                            pick(currentStep, entry, option.label);
+                          }
+                        }}
+                        onInspect={(opener) => openDetail(opener, {
+                          title: "选项完整内容",
+                          text: option.label,
+                          description: option.description,
+                          pickLabel: option.label,
+                        })}
+                      />
+                    );
+                  })}
+                </div>
+              ) : !entry && view.summary ? (
+                <pre className="na-sheet-code">{view.summary}</pre>
+              ) : null}
+
+              {showCustomBox && entry ? (
+                <div className="na-sheet-custom">
+                  <input
+                    type="text"
+                    autoFocus
+                    className="na-sheet-custom-input"
+                    aria-label={entry.question}
+                    placeholder={entry.multiSelect ? "补充其他…" : "输入你的回答…"}
+                    value={customText}
+                    disabled={!!busy}
+                    onChange={(event) => typeOther(currentStep, entry, event.target.value)}
+                    onKeyDown={onTextEnter}
+                  />
+                  {isSingleInstant ? (
+                    <button
+                      type="button"
+                      className="na-sheet-custom-send"
+                      disabled={!!busy || locked || !customText.trim()}
+                      onClick={() => void run("allow", false, { [entry.question]: customText.trim() })}
+                    >
+                      {busy === "allow" ? "提交中…" : "发送"}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
+            </div>
+
+            {guidanceFailed ? (
+              <div className="na-sheet-single">
+                <button
+                  type="button"
+                  className="na-sheet-act is-yes"
+                  onClick={sheetContext?.onOpenSession ?? dismissSheet}
+                >
+                  {sheetContext?.onOpenSession ? "打开会话" : "关闭"}
+                </button>
+              </div>
+            ) : (
+              <>
+                {!isSingleInstant ? (
+                  <div className="na-sheet-single">
+                    {multiQ && !isLast ? (
+                      <button
+                        type="button"
+                        className="na-sheet-act is-yes"
+                        disabled={!!busy || locked || !canAdvance}
+                        onClick={() => goTo(currentStep + 1)}
+                      >
+                        {entry?.optional && !currentAnswered ? "跳过本题" : "下一题"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="na-sheet-act is-yes"
+                        disabled={!!busy || locked || !complete}
+                        onClick={() => void run("allow")}
+                      >
+                        {busy === "allow" ? "提交中…" : isTerminalPrompt ? "确认" : "提交"}
+                      </button>
+                    )}
+                  </div>
+                ) : null}
+
+                <div className="na-sheet-links">
+                  {allowOther && entry && entry.options.length > 0 && !customOpen ? (
+                    <button type="button" disabled={!!busy} onClick={() => setCustomOpen(true)}>自己写</button>
+                  ) : null}
+                  {sheetContext?.onSnooze ? (
+                    <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
+                  ) : null}
+                  {sheetContext?.onOpenSession ? (
+                    <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
+                  ) : null}
+                  <div className="na-sheet-more-wrap" ref={moreWrapRef}>
+                    <button
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={moreOpen}
+                      disabled={!!busy}
+                      onClick={() => setMoreOpen((open) => !open)}
+                    >
+                      更多
+                    </button>
+                    {moreOpen ? (
+                      <div className="na-sheet-more-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!!busy || locked}
+                          onClick={() => { setMoreOpen(false); void run("discuss"); }}
+                        >
+                          先聊两句
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!!busy || locked}
+                          onClick={() => { setMoreOpen(false); void run("skip"); }}
+                        >
+                          跳过
+                        </button>
+                        {!isTerminalPrompt ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="is-danger"
+                            disabled={!!busy || locked}
+                            onClick={() => { setMoreOpen(false); void run("deny"); }}
+                          >
+                            拒绝
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </>
+            )}
+          </article>
+        </div>
+        {detailModal}
+      </>
+    );
+  }
 
   return (
     <>
@@ -804,6 +1513,56 @@ function PermissionCommandRow({
           type="button"
           className="na-island-detail-btn"
           aria-label="查看完整命令详情"
+          disabled={disabled}
+          onClick={(event) => onInspect(event.currentTarget)}
+        >
+          详情
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function MobileSheetOptionRow({
+  option,
+  index,
+  checked,
+  multi,
+  showMark,
+  disabled,
+  onPick,
+  onInspect,
+}: {
+  option: CliRequestQuestion["options"][number];
+  index: number;
+  checked: boolean;
+  multi: boolean;
+  showMark: boolean;
+  disabled: boolean;
+  onPick(): void;
+  onInspect(opener: HTMLButtonElement): void;
+}) {
+  const { labelRef, descRef, overflows } = useTruncated(option.label, option.description, 44);
+  return (
+    <div className="na-sheet-opt-row">
+      <button
+        type="button"
+        className="na-sheet-opt"
+        data-checked={checked ? "1" : "0"}
+        disabled={disabled}
+        onClick={onPick}
+      >
+        {showMark ? <ChoiceMark multi={multi} /> : null}
+        <span className="na-sheet-opt-copy">
+          <span ref={labelRef} className="na-sheet-opt-label">{option.label}</span>
+          {option.description ? <small ref={descRef}>{option.description}</small> : null}
+        </span>
+      </button>
+      {overflows ? (
+        <button
+          type="button"
+          className="na-sheet-opt-detail"
+          aria-label={`查看第 ${index + 1} 个选项详情`}
           disabled={disabled}
           onClick={(event) => onInspect(event.currentTarget)}
         >

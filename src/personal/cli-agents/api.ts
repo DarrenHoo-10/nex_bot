@@ -867,6 +867,7 @@ export interface CliWorkbenchSession {
   kind: "main" | "fork" | "side" | "worker";
   title: string;
   archived: boolean;
+  deleted?: boolean;
   version: number;
   activeAccountId?: string;
   segmentCount?: number;
