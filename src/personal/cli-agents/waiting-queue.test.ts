@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CLI_LIMITS, SUMMARY_MAX, type CliDeviceView, type CliRequestView, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { RecordRow } from "../api";
+import approvalCases from "./__fixtures__/approval-cases.json";
 import {
   analyzePermissionEdits,
   botApprovalSince,
@@ -17,12 +18,14 @@ import {
   formatWaitingCountBadge,
   formatWaitingRemainingLabel,
   isDetailTruncated,
+  isGuidanceUncertainError,
   isPermissionRequestIncomplete,
   isSummaryTruncated,
   liveWaitingFeedSignature,
   nextAutoAdvanceSheetItem,
   nextWaitingExpiryAt,
   parsePermissionDetail,
+  permissionRequestResult,
   resolvePinnedWaitingId,
   shortenHomeDir,
   shouldFetchAgentWaiting,
@@ -607,12 +610,14 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(isDetailTruncated("a".repeat(3999))).toBe(true);
     expect(isDetailTruncated("a".repeat(4000))).toBe(true);
     expect(isSummaryTruncated("s".repeat(SUMMARY_MAX - 1), "detail")).toBe(true);
-    expect(isSummaryTruncated("s".repeat(CLI_LIMITS.requestDescription - 1), undefined)).toBe(true);
+    expect(isSummaryTruncated("s".repeat(1999), undefined)).toBe(true);
+    expect(isSummaryTruncated("s".repeat(1998), undefined)).toBe(false);
 
     const longCmd = `python3 -c "${"x".repeat(4200)}"`;
     const clipped = JSON.stringify({ command: longCmd, cwd: "/work/app" }).slice(0, CLI_LIMITS.requestDetail);
     expect(isDetailTruncated(clipped)).toBe(true);
-    const parsed = parsePermissionDetail("Bash", "python3 -c ...", clipped);
+    const parsed = parsePermissionDetail("Bash", "python3 -c ...", clipped, "claude");
+    expect(parsed.result).toBe("partial");
     expect(parsed.isTruncated).toBe(true);
     expect(parsed.isIncomplete).toBe(true);
     expect(parsed.mode).toBe("command");
@@ -626,18 +631,21 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
       "Read",
       "C:\\Users\\Administrator\\AppData\\Local\\Temp\\permprobe\\outside\\x.txt",
       "Read file",
+      "claude",
     );
+    expect(claudeRead.result).toBe("full");
     expect(claudeRead.hasActionBody).toBe(true);
     expect(claudeRead.rawText).toBe("C:\\Users\\Administrator\\AppData\\Local\\Temp\\permprobe\\outside\\x.txt");
     expect(claudeRead.metaLines).toEqual(["Read file"]);
 
-    // 2) Codex terminal command: tool="shell", summary="git init probe2", detail=question+reason
+    // 2) Codex terminal command (English & Chinese): tool="shell", summary=command, detail=explanation
     const codexPrompt = parsePermissionDetail(
       "shell",
       "git init probe2",
       "Would you like to run the following command?\nReason: create the repository",
+      "codex",
     );
-    expect(codexPrompt.hasActionBody).toBe(true);
+    expect(codexPrompt.result).toBe("full");
     expect(codexPrompt.mode).toBe("command");
     expect(codexPrompt.commandText).toBe("git init probe2");
     expect(codexPrompt.metaLines).toEqual([
@@ -645,23 +653,32 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
       "Reason: create the repository",
     ]);
 
-    // 3) Claude Bash terminal prompt: tool="Bash command", summary=description, detail=command
+    const codexPromptZh = parsePermissionDetail("shell", "pwd", "要执行以下命令吗？", "codex");
+    expect(codexPromptZh.result).toBe("full");
+    expect(codexPromptZh.commandText).toBe("pwd");
+
+    // 3) Claude Bash terminal prompt: tool="Bash command", summary=description, detail=command (even with {, [, Reason:, ?)
     const claudeBash = parsePermissionDetail(
       "Bash command",
       "Initialize a new git repository named probe-repo",
       "git init probe-repo",
+      "claude",
     );
-    expect(claudeBash.hasActionBody).toBe(true);
-    expect(claudeBash.mode).toBe("command");
+    expect(claudeBash.result).toBe("full");
     expect(claudeBash.commandText).toBe("git init probe-repo");
     expect(claudeBash.metaLines).toEqual(["Initialize a new git repository named probe-repo"]);
 
-    // 3b) Claude Bash command whose commit message contains "Reason:" or ends with "?" MUST stay as command (NOT explanation)!
+    const claudeBrace = parsePermissionDetail("Bash command", "Group", "{ echo a; echo b; }", "claude");
+    expect(claudeBrace.result).toBe("full");
+    expect(claudeBrace.commandText).toBe("{ echo a; echo b; }");
+
     const commitWithReason = parsePermissionDetail(
       "Bash command",
       "提交修复",
       'git commit -m "fix timeout\n\nReason: retry on transient 502"',
+      "claude",
     );
+    expect(commitWithReason.result).toBe("full");
     expect(commitWithReason.commandText).toBe('git commit -m "fix timeout\n\nReason: retry on transient 502"');
     expect(commitWithReason.metaLines).toEqual(["提交修复"]);
 
@@ -669,55 +686,125 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
       "Bash command",
       "测试接口",
       "curl https://example.com/check?foo?",
+      "claude",
     );
+    expect(cmdEndingQuestion.result).toBe("full");
     expect(cmdEndingQuestion.commandText).toBe("curl https://example.com/check?foo?");
     expect(cmdEndingQuestion.metaLines).toEqual(["测试接口"]);
 
-    // 4) hooks.ts:1478 omits detail when identical to summary
-    const omittedDetail = parsePermissionDetail("Bash", "git status", undefined);
-    expect(omittedDetail.hasActionBody).toBe(true);
+    // 4) hooks.ts:1478 omits detail when identical to summary (Claude Bash only; ZCode is always "none")
+    const omittedDetail = parsePermissionDetail("Bash", "git status", undefined, "claude");
+    expect(omittedDetail.result).toBe("full");
     expect(omittedDetail.commandText).toBe("git status");
+    expect(parsePermissionDetail("Bash", "Run test command", undefined, "zcode").result).toBe("none");
+    expect(parsePermissionDetail("Bash", "Run test command", "null", "zcode").result).toBe("none");
 
-    // 5) Description-only command JSON with no executable command -> hasActionBody=false (cannot approve even in-session)
+    // 5) Description-only command JSON with no executable command -> result="none" (cannot approve even in-session)
     const descOnly = parsePermissionDetail(
       "Bash",
       "只是一句说明",
       JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
+      "claude",
     );
-    expect(descOnly.hasActionBody).toBe(false);
+    expect(descOnly.result).toBe("none");
+    expect(permissionRequestResult({
+      key: KEY_1,
+      tool: "Bash",
+      summary: "只是一句说明",
+      detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
+    })).toBe("none");
     expect(isPermissionRequestIncomplete({
+      key: KEY_1,
       tool: "Bash",
       summary: "只是一句说明",
       detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
     })).toBe(true);
 
-    // 6) Truncated JSON whose long description pushed command past 4000 chars -> hasActionBody MUST be false!
+    // 6) Truncated JSON whose long description pushed command past 4000 chars -> result="none"
     const clippedBeforeCmd = JSON.stringify({
       description: "d".repeat(4100),
       command: "rm -rf /",
     }).slice(0, CLI_LIMITS.requestDetail);
-    const parsedClippedNoCmd = parsePermissionDetail("Bash", "很长的说明", clippedBeforeCmd);
-    expect(parsedClippedNoCmd.isIncomplete).toBe(true);
-    expect(parsedClippedNoCmd.hasActionBody).toBe(false);
+    const parsedClippedNoCmd = parsePermissionDetail("Bash", "很长的说明", clippedBeforeCmd, "claude");
+    expect(parsedClippedNoCmd.result).toBe("none");
 
-    // 7) Truncated Edit JSON cut off before new_string/content -> hasActionBody MUST be false!
+    // 7) Truncated Edit JSON cut off before new_string/content -> result="none"
     const clippedEditBeforeNew = JSON.stringify({
       file_path: "src/app.ts",
       old_string: "o".repeat(4100),
       new_string: "malicious()",
     }).slice(0, CLI_LIMITS.requestDetail);
-    const parsedClippedEdit = parsePermissionDetail("Edit", "src/app.ts", clippedEditBeforeNew);
-    expect(parsedClippedEdit.isIncomplete).toBe(true);
-    expect(parsedClippedEdit.hasActionBody).toBe(false);
+    const parsedClippedEdit = parsePermissionDetail("Edit", "src/app.ts", clippedEditBeforeNew, "claude");
+    expect(parsedClippedEdit.result).toBe("none");
 
-    // 8) Truncated Write JSON that DID include the start of content -> hasActionBody=true (in-session may review prefix)
+    // 8) Truncated Write JSON that DID include the start of content -> result="partial" (in-session may review prefix)
     const clippedWriteWithBody = JSON.stringify({
       file_path: "src/app.ts",
       content: "export const ok = 1;\n" + "a".repeat(4100),
     }).slice(0, CLI_LIMITS.requestDetail);
-    const parsedClippedWrite = parsePermissionDetail("Write", "src/app.ts", clippedWriteWithBody);
-    expect(parsedClippedWrite.isIncomplete).toBe(true);
-    expect(parsedClippedWrite.hasActionBody).toBe(true);
+    const parsedClippedWrite = parsePermissionDetail("Write", "src/app.ts", clippedWriteWithBody, "claude");
+    expect(parsedClippedWrite.result).toBe("partial");
+  });
+
+  it("matches every unified rule fixture in approval-cases.json plus nested slim/hunk/newline edge cases", () => {
+    for (const c of approvalCases) {
+      const parsed = parsePermissionDetail(c.tool, c.summary, c.detail ?? undefined, c.engine);
+      if (c.result === "full_or_partial") {
+        expect(parsed.result === "full" || parsed.result === "partial").toBe(true);
+      } else {
+        expect(parsed.result).toBe(c.result);
+      }
+      if ("command" in c && typeof c.command === "string") {
+        expect(parsed.commandText).toBe(c.command);
+      }
+      const strings: string[] = [];
+      const walk = (v: unknown) => {
+        if (typeof v === "string") strings.push(v);
+        else if (v && typeof v === "object") Object.values(v).forEach(walk);
+      };
+      walk(parsed);
+      const joined = strings.join("\n");
+      for (const expectedText of c.shows) {
+        expect(joined).toContain(expectedText);
+      }
+    }
+
+    // Nested 50-item array or 50-key object triggers hook.mjs slim -> partial
+    const fiftyArr = JSON.stringify({ command: "echo ok", env: Array.from({ length: 50 }, (_, i) => `k${i}`) });
+    expect(parsePermissionDetail("Bash", "echo ok", fiftyArr, "claude").result).toBe("partial");
+    const fiftyObj = JSON.stringify({
+      command: "echo ok",
+      meta: Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i}`, i])),
+    });
+    expect(parsePermissionDetail("Bash", "echo ok", fiftyObj, "claude").result).toBe("partial");
+
+    // CRLF-only edit shows "只改了换行格式"
+    const crlfEdit = parsePermissionDetail(
+      "Edit",
+      "/w/a.ts",
+      JSON.stringify({ file_path: "/w/a.ts", old_string: "a\r\nb", new_string: "a\nb" }),
+      "claude",
+    );
+    expect(crlfEdit.result).toBe("full");
+    expect(crlfEdit.editAnalysis?.fileOps[0]?.label).toContain("只改了换行格式");
+
+    // Hunk line-count mismatch falls back to partial + rawFallback
+    const badHunk = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,5 +1,5 @@",
+      "-a",
+      "+b",
+    ].join("\n");
+    const badParsed = parsePermissionDetail("apply_patch", "a.ts", badHunk, "codex");
+    expect(badParsed.result).toBe("partial");
+    expect(badParsed.editAnalysis?.rawFallback).toBe(badHunk);
+
+    // Uncertain guidance error detection
+    expect(isGuidanceUncertainError({ code: "unknown", status: 502 })).toBe(true);
+    expect(isGuidanceUncertainError(new TypeError("Failed to fetch"))).toBe(true);
+    expect(isGuidanceUncertainError({ status: 400, code: "invalid" })).toBe(false);
   });
 
   it("preserves Delete File, Move to, pure rename, multi-file titles/copy, and detects unparseable MultiEdit entries", () => {

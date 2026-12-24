@@ -6,6 +6,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   CLI_LIMITS,
   SUMMARY_MAX,
+  parseCliKey,
   type CliDeviceView,
   type CliRequestView,
   type CliSessionKey,
@@ -15,7 +16,14 @@ import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli
 import { toolEdits } from "../../../shared/cli-tool-edits";
 import { publicTaskFailure } from "../../../shared/public-errors";
 import type { Job, RecordRow } from "../api";
-import { diffFile, looksLikePatch, parsePatch, type DiffFile } from "../ui/text-diff";
+import {
+  diffFile,
+  looksLikePatch,
+  wordPieces,
+  type DiffFile,
+  type DiffHunk,
+  type DiffRow,
+} from "../ui/text-diff";
 import type { CliAttentionView } from "./attention";
 import {
   BOARD_SNOOZE_MS,
@@ -28,7 +36,22 @@ import { listTitle, projectOf } from "./session-model";
 
 /** Matches server/personal-os/cli-agents/hub.ts CORE_REQUEST_PREFIX. */
 export const CORE_REQUEST_PREFIX = "nexbot:";
+export const GUIDANCE_UNCERTAIN_TEXT = "请求已关闭，但不确定你的说明有没有送到";
 const BOT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** True when a guidance (discuss/skip) failure might have happened after Core already closed the request (timeout/network drop/unknown/5xx). */
+export function isGuidanceUncertainError(cause: unknown): boolean {
+  if (!cause) return false;
+  if (typeof cause === "object") {
+    const rec = cause as { code?: unknown; status?: unknown; name?: unknown };
+    if (rec.code === "unknown" || rec.code === "not_found") return true;
+    if (typeof rec.status === "number") {
+      return rec.status === 0 || rec.status === 408 || rec.status >= 500;
+    }
+    if (rec.name === "AbortError" || rec.name === "TimeoutError" || rec.name === "TypeError") return true;
+  }
+  return false;
+}
 
 export const BOT_APPROVAL_TOOL_LABELS: Readonly<Record<string, string>> = {
   "agent.delegate": "联系其他助手",
@@ -99,12 +122,28 @@ function fileBaseName(rawPath: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
+const SAFE_SHELL_ARG_RE = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+function quoteShellArg(arg: string): string {
+  if (arg.length === 0) return "''";
+  if (SAFE_SHELL_ARG_RE.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 function commandValueToString(val: unknown): string {
   if (typeof val === "string") return val.trim();
   if (Array.isArray(val)) {
-    return val.filter((part): part is string => typeof part === "string" && part.length > 0).join(" ").trim();
+    const parts = val.filter((part): part is string => typeof part === "string");
+    if (!parts.length) return "";
+    return parts.map(quoteShellArg).join(" ");
   }
   return "";
+}
+
+function rawArrayCommandJoined(val: unknown): string | undefined {
+  if (!Array.isArray(val)) return undefined;
+  const parts = val.filter((part): part is string => typeof part === "string");
+  return parts.length ? parts.join(" ") : undefined;
 }
 
 export function extractPermissionCommand(
@@ -112,14 +151,11 @@ export function extractPermissionCommand(
   summary: string | undefined,
   detail: string | undefined,
   fallbackText?: string,
+  engine?: string,
 ): string {
-  const obj = parseJsonRecord(detail);
-  if (obj) {
-    for (const field of ["command", "cmd", "script", "input"] as const) {
-      const text = commandValueToString(obj[field]);
-      if (text) return collapseSpaces(text);
-    }
-  }
+  const parsed = parsePermissionDetail(tool, summary, detail, engine);
+  if (parsed.commandText) return collapseSpaces(parsed.commandText);
+  if (parsed.result === "none") return "";
   const cleanSummary = collapseSpaces(summary);
   if (cleanSummary) return cleanSummary;
   if (fallbackText) return collapseSpaces(stripToolPrefix(fallbackText, tool));
@@ -127,7 +163,9 @@ export function extractPermissionCommand(
 }
 
 // ---------------------------------------------------------------------------
-// Structured permission detail parsing (never dump raw JSON for commands or tools)
+// Structured permission detail parsing (unified approval-rules.md contract)
+
+export type PermissionParseResult = "full" | "partial" | "none";
 
 export interface PermissionFieldRow {
   label: string;
@@ -135,7 +173,7 @@ export interface PermissionFieldRow {
 }
 
 export interface PermissionFileOpNotice {
-  kind: "delete" | "move";
+  kind: "delete" | "move" | "add" | "note";
   label: string;
 }
 
@@ -149,15 +187,21 @@ export interface PermissionEditAnalysis {
   /** Number of files explicitly deleted by this patch/change. */
   deleteCount: number;
   incomplete: boolean;
+  /** True when patch/edit had unparseable or mismatched operations (triggers showing rawFallback). */
+  unparseable?: boolean;
   rawFallback?: string;
 }
 
 export interface ParsedPermissionDetail {
-  /** True when detail (3999/4000) or summary reached the wire truncation limit. */
+  /** Unified approval verdict: "full" | "partial" | "none". UI buttons read ONLY this field. */
+  result: PermissionParseResult;
+  /** True when detail (3999/4000) or summary-as-body reached the wire truncation limit. */
   isTruncated: boolean;
-  /** True when content is truncated OR a patch/MultiEdit had unparseable/missing operations. */
+  /** True when parsed JSON hit hook.mjs slim limits (string >= 1999 or collection >= 50). */
+  isSlimmed?: boolean;
+  /** True when result is "partial" (kept for backward compatibility; UI reads `result`). */
   isIncomplete: boolean;
-  /** True when an actual executable/target operation body is present (false when only description/meta exists). */
+  /** True when result is not "none" (kept for backward compatibility; UI reads `result`). */
   hasActionBody: boolean;
   /** "command": code block + optional cwd/meta + amber extra permissions + collapsible unknown fields.
    *  "fields": "字段：值" rows for non-command tools.
@@ -175,8 +219,8 @@ export interface ParsedPermissionDetail {
   editAnalysis?: PermissionEditAnalysis;
 }
 
-const COMMAND_KEYS = ["command", "cmd", "script", "input"] as const;
-const CWD_KEYS = ["cwd", "workdir", "working_directory", "workingDirectory"] as const;
+const COMMAND_KEYS = ["command", "cmd", "CommandLine"] as const;
+const CWD_KEYS = ["cwd", "Cwd", "workdir", "working_directory", "workingDirectory"] as const;
 const DESC_KEYS = ["description", "reason", "explanation", "justification"] as const;
 const EXTRA_PERM_KEYS = new Set([
   "additionalPermissions",
@@ -415,41 +459,115 @@ function formatExtraPermissions(rec: Record<string, unknown>, includePermissions
   return lines;
 }
 
-/** Extracts a string field from a clipped JSON object (even if truncated mid-string). */
+const SLIM_STRING_LIMIT = 1999;
+const SLIM_COLLECTION_LIMIT = 50;
+
+/** True when a parsed JSON value hit hook.mjs slim limits (any string >= 1999 or any array/object >= 50 entries). */
+function isJsonSlimmed(value: unknown): boolean {
+  if (typeof value === "string") return value.length >= SLIM_STRING_LIMIT;
+  if (Array.isArray(value)) {
+    if (value.length >= SLIM_COLLECTION_LIMIT) return true;
+    for (const item of value) {
+      if (isJsonSlimmed(item)) return true;
+    }
+    return false;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length >= SLIM_COLLECTION_LIMIT) return true;
+    for (const [, v] of entries) {
+      if (isJsonSlimmed(v)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function decodeJsonStringAt(raw: string, startQuoteIdx: number): { value: string; nextIdx: number; closed: boolean } {
+  let i = startQuoteIdx + 1;
+  let out = "";
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (ch === "\"") return { value: out, nextIdx: i + 1, closed: true };
+    if (ch === "\\") {
+      if (i + 1 >= raw.length) break;
+      const next = raw[i + 1]!;
+      if (next === "n") { out += "\n"; i += 2; continue; }
+      if (next === "r") { out += "\r"; i += 2; continue; }
+      if (next === "t") { out += "\t"; i += 2; continue; }
+      if (next === "\"" || next === "\\" || next === "/") { out += next; i += 2; continue; }
+      if (next === "u" && i + 5 < raw.length) {
+        const hex = raw.slice(i + 2, i + 6);
+        const code = Number.parseInt(hex, 16);
+        if (!Number.isNaN(code)) {
+          out += String.fromCharCode(code);
+          i += 6;
+          continue;
+        }
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return { value: out, nextIdx: i, closed: false };
+}
+
+/** Extracts a string or argv-array field from a clipped JSON object (even if truncated mid-string or starting with spaces). */
+function extractPartialJsonCommandField(raw: string, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const strMatch = new RegExp(`(?<!\\\\)"${key}"\\s*:\\s*"`).exec(raw);
+    if (strMatch) {
+      const decoded = decodeJsonStringAt(raw, strMatch.index + strMatch[0].length - 1);
+      // Rule: leading spaces still count as received command prefix!
+      if (decoded.value.length > 0) return decoded.value;
+      continue;
+    }
+    const arrMatch = new RegExp(`(?<!\\\\)"${key}"\\s*:\\s*\\[`).exec(raw);
+    if (arrMatch) {
+      let i = arrMatch.index + arrMatch[0].length;
+      const parts: string[] = [];
+      while (i < raw.length) {
+        while (i < raw.length && /[\s,]/.test(raw[i]!)) i += 1;
+        if (i >= raw.length || raw[i] === "]") break;
+        if (raw[i] !== "\"") break;
+        const decoded = decodeJsonStringAt(raw, i);
+        if (decoded.closed || decoded.value.length > 0) parts.push(decoded.value);
+        i = decoded.nextIdx;
+        if (!decoded.closed) break;
+      }
+      if (parts.length > 0) return parts.map(quoteShellArg).join(" ");
+    }
+  }
+  return undefined;
+}
+
+/** Extracts a trimmed string field from a clipped JSON object (for metadata like cwd/description). */
 function extractPartialJsonStringField(raw: string, keys: readonly string[]): string | undefined {
   for (const key of keys) {
-    const marker = new RegExp(`"${key}"\\s*:\\s*"`);
+    const marker = new RegExp(`(?<!\\\\)"${key}"\\s*:\\s*"`);
     const match = marker.exec(raw);
     if (!match) continue;
-    let i = match.index + match[0].length;
-    let out = "";
-    while (i < raw.length) {
-      const ch = raw[i]!;
-      if (ch === "\"") return out.trim();
-      if (ch === "\\") {
-        if (i + 1 >= raw.length) break;
-        const next = raw[i + 1]!;
-        if (next === "n") { out += "\n"; i += 2; continue; }
-        if (next === "r") { out += "\r"; i += 2; continue; }
-        if (next === "t") { out += "\t"; i += 2; continue; }
-        if (next === "\"" || next === "\\" || next === "/") { out += next; i += 2; continue; }
-        if (next === "u" && i + 5 < raw.length) {
-          const hex = raw.slice(i + 2, i + 6);
-          const code = Number.parseInt(hex, 16);
-          if (!Number.isNaN(code)) {
-            out += String.fromCharCode(code);
-            i += 6;
-            continue;
-          }
-        }
-        out += next;
-        i += 2;
-        continue;
-      }
-      out += ch;
-      i += 1;
-    }
-    if (out.trim()) return out.trim();
+    const decoded = decodeJsonStringAt(raw, match.index + match[0].length - 1);
+    if (decoded.value.trim()) return decoded.value.trim();
   }
   return undefined;
 }
@@ -460,11 +578,11 @@ export function isDetailTruncated(detail: string | undefined): boolean {
   return detail.length >= CLI_LIMITS.requestDetail - 1;
 }
 
-/** True when a permission summary reached its wire truncation limit (2048/2047, or 1000/999 when detail is absent). */
-export function isSummaryTruncated(summary: string | undefined, detail: string | undefined): boolean {
+/** True when a permission summary used as the action body reached its own wire/slim limit. */
+export function isSummaryTruncated(summary: string | undefined, _detail?: string | undefined, _engine?: string): boolean {
   if (!summary) return false;
-  if (summary.length >= SUMMARY_MAX - 1) return true;
-  if (!detail?.trim() && summary.length >= CLI_LIMITS.requestDescription - 1) return true;
+  if (utf8ByteLength(summary) >= SUMMARY_MAX - 3) return true;
+  if (summary.length >= SLIM_STRING_LIMIT) return true;
   return false;
 }
 
@@ -472,9 +590,7 @@ const PATCH_PATH_KEYS = ["file_path", "filepath", "targetfile", "target_file", "
 const PATCH_BEFORE_KEYS = ["old_string", "oldstring", "old_str", "targetcontent", "target_content"] as const;
 const PATCH_AFTER_KEYS = ["new_string", "newstring", "new_str", "replacementcontent", "replacement_content"] as const;
 const PATCH_WHOLE_KEYS = ["content", "file_text", "codecontent", "code_content", "text"] as const;
-/** Only Codex's exact shell terminal prompt phrase treats plain-text detail as explanation rather than command. */
-const CODEX_TERMINAL_PROMPT_PHRASE = "Would you like to run the following command?";
-const FILE_EDIT_BODY_KEY_RE = /"(?:content|new_string|newString|new_str|replacementContent|replacement_content|patch|diff|edits|changes|file_text|codeContent|code_content)"\s*:/i;
+const FILE_EDIT_BODY_KEY_RE = /(?<!\\)"(?:content|new_string|newString|new_str|replacementContent|replacement_content|patch|diff|file_text|codeContent|code_content)"\s*:\s*"(?:\\.|[^"])|(?<!\\)"edits"\s*:\s*\[\s*\{|(?<!\\)"changes"\s*:\s*\{\s*"/i;
 
 function lowerField(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
   const map = new Map(Object.entries(obj).map(([k, v]) => [k.toLowerCase(), v]));
@@ -489,6 +605,217 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return Boolean(val && typeof val === "object" && !Array.isArray(val));
 }
 
+function markDiffWords(rows: DiffRow[]): void {
+  for (let i = 0; i < rows.length;) {
+    if (rows[i]!.kind !== "del") { i++; continue; }
+    let j = i;
+    while (j < rows.length && rows[j]!.kind === "del") j++;
+    let k = j;
+    while (k < rows.length && rows[k]!.kind === "add") k++;
+    for (let p = 0; p < Math.min(j - i, k - j); p++) {
+      const del = rows[i + p]!;
+      const add = rows[j + p]!;
+      const marks = wordPieces(
+        del.pieces.map((piece) => piece.text).join(""),
+        add.pieces.map((piece) => piece.text).join(""),
+      );
+      if (marks) {
+        del.pieces = marks[0];
+        add.pieces = marks[1];
+      }
+    }
+    i = k;
+  }
+}
+
+/** Hunk-line-count-aware unified/Codex patch parser for permission review (never breaks on `---`/`+++` inside hunk bodies). */
+function parsePermissionPatch(text: string): { diffs: DiffFile[]; mismatch: boolean } {
+  const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
+  if (rawLines.length > 1 && rawLines.at(-1) === "") rawLines.pop();
+  const files: { path: string; rows: (DiffRow | DiffHunk)[] }[] = [];
+  let file: { path: string; rows: (DiffRow | DiffHunk)[] } | undefined;
+  let oldNum: number | undefined;
+  let curNum: number | undefined;
+  let oldRemain: number | undefined;
+  let newRemain: number | undefined;
+  let inCountedHunk = false;
+  let gitHeader = false;
+  let mismatch = false;
+  let isCodexSection = false;
+
+  const closeHunk = () => {
+    if (inCountedHunk && ((oldRemain ?? 0) !== 0 || (newRemain ?? 0) !== 0)) {
+      mismatch = true;
+    }
+    inCountedHunk = false;
+    oldRemain = undefined;
+    newRemain = undefined;
+  };
+  const open = (path: string) => {
+    closeHunk();
+    file = { path, rows: [] };
+    files.push(file);
+    oldNum = curNum = undefined;
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]!;
+
+    // While inside a counted @@ hunk, treat lines starting with --- / +++ as hunk body, NOT file headers!
+    if (inCountedHunk && ((oldRemain ?? 0) > 0 || (newRemain ?? 0) > 0)) {
+      if (line.startsWith("\\ No newline")) continue;
+      if (line.startsWith("-")) {
+        if ((oldRemain ?? 0) <= 0) {
+          mismatch = true;
+          inCountedHunk = false;
+        } else {
+          oldRemain = (oldRemain ?? 0) - 1;
+          file!.rows.push({ kind: "del", old: oldNum === undefined ? undefined : oldNum++, pieces: [{ text: line.slice(1) }] });
+          if (oldRemain === 0 && newRemain === 0) inCountedHunk = false;
+          continue;
+        }
+      } else if (line.startsWith("+")) {
+        if ((newRemain ?? 0) <= 0) {
+          mismatch = true;
+          inCountedHunk = false;
+        } else {
+          newRemain = (newRemain ?? 0) - 1;
+          file!.rows.push({ kind: "add", cur: curNum === undefined ? undefined : curNum++, pieces: [{ text: line.slice(1) }] });
+          if (oldRemain === 0 && newRemain === 0) inCountedHunk = false;
+          continue;
+        }
+      } else if (line.startsWith(" ") || line === "") {
+        if ((oldRemain ?? 0) <= 0 || (newRemain ?? 0) <= 0) {
+          mismatch = true;
+          inCountedHunk = false;
+        } else {
+          oldRemain = (oldRemain ?? 0) - 1;
+          newRemain = (newRemain ?? 0) - 1;
+          file!.rows.push({
+            kind: "ctx",
+            old: oldNum === undefined ? undefined : oldNum++,
+            cur: curNum === undefined ? undefined : curNum++,
+            pieces: [{ text: line.slice(1) }],
+          });
+          if (oldRemain === 0 && newRemain === 0) inCountedHunk = false;
+          continue;
+        }
+      } else {
+        mismatch = true;
+        inCountedHunk = false;
+      }
+    }
+
+    const command = /^\*\*\* (Update File|Add File|Delete File|Move to): (.+)$/.exec(line);
+    if (command) {
+      isCodexSection = true;
+      if (command[1] === "Move to" && file) file.path = command[2]!.trim();
+      else open(command[2]!.trim());
+      continue;
+    }
+    if (/^\*\*\* (?:Begin|End) Patch/.test(line) || line === "*** End of File" || line.startsWith("\\ No newline")) continue;
+
+    const git = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (git) {
+      isCodexSection = false;
+      open(git[2]!);
+      gitHeader = true;
+      continue;
+    }
+    if (/^(?:index |old mode |new mode |new file mode|deleted file mode|similarity index|dissimilarity index|rename (?:from|to) |copy (?:from|to) )/.test(line)) {
+      continue;
+    }
+    if (!isCodexSection && line.startsWith("--- ") && rawLines[i + 1]?.startsWith("+++ ")) {
+      const minus = line.slice(4).replace(/^a\//, "").trim();
+      const plus = rawLines[i + 1]!.slice(4).replace(/^b\//, "").trim();
+      const path = plus !== "/dev/null" ? plus : minus !== "/dev/null" ? minus : "";
+      if (gitHeader && file) { if (!file.path) file.path = path; }
+      else open(path);
+      gitHeader = false;
+      i++;
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      closeHunk();
+      gitHeader = false;
+      if (!file) open("");
+      const numbers = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (numbers) {
+        oldNum = Number(numbers[1]);
+        oldRemain = numbers[2] !== undefined ? Number(numbers[2]) : 1;
+        curNum = Number(numbers[3]);
+        newRemain = numbers[4] !== undefined ? Number(numbers[4]) : 1;
+        inCountedHunk = oldRemain > 0 || newRemain > 0;
+      } else {
+        oldNum = curNum = undefined;
+        inCountedHunk = false;
+      }
+      file!.rows.push({ kind: "hunk", text: numbers ? line.replace(/^@@.*?@@ ?/, "").trim() : line.replace(/^@@ ?/, "").trim() });
+      continue;
+    }
+    if (!file) continue;
+    const mark = line[0];
+    const body = line.slice(1);
+    if (mark === "+") {
+      if (!isCodexSection && oldNum !== undefined) mismatch = true;
+      file.rows.push({ kind: "add", cur: curNum === undefined ? undefined : curNum++, pieces: [{ text: body }] });
+    } else if (mark === "-") {
+      if (!isCodexSection && oldNum !== undefined) mismatch = true;
+      file.rows.push({ kind: "del", old: oldNum === undefined ? undefined : oldNum++, pieces: [{ text: body }] });
+    } else if (mark === " " || line === "") {
+      file.rows.push({ kind: "ctx", old: oldNum === undefined ? undefined : oldNum++, cur: curNum === undefined ? undefined : curNum++, pieces: [{ text: body }] });
+    }
+  }
+  closeHunk();
+
+  const diffs: DiffFile[] = files
+    .filter((entry) => entry.rows.some((row) => row.kind === "add" || row.kind === "del"))
+    .map((entry) => {
+      let run: DiffRow[] = [];
+      for (const row of entry.rows) {
+        if (row.kind === "hunk") { markDiffWords(run); run = []; }
+        else run.push(row);
+      }
+      markDiffWords(run);
+      const outLines = entry.rows.filter((row) => row.kind !== "hunk" || row.text);
+      const added = outLines.reduce((sum, l) => sum + (l.kind === "add" ? 1 : 0), 0);
+      const removed = outLines.reduce((sum, l) => sum + (l.kind === "del" ? 1 : 0), 0);
+      return { path: entry.path, lines: outLines, added, removed };
+    });
+
+  return { diffs, mismatch };
+}
+
+function parentDirOf(rawPath: string): string {
+  const norm = rawPath.replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(0, idx) : "";
+}
+
+function isExecutableOctalMode(mode: string): boolean {
+  const parsed = Number.parseInt(mode.trim(), 8);
+  return !Number.isNaN(parsed) && (parsed & 0o111) !== 0;
+}
+
+function recordBeforeAfterEdit(
+  path: string,
+  before: string,
+  after: string,
+  diffs: DiffFile[],
+  fileOps: PermissionFileOpNotice[],
+): void {
+  const diff = diffFile(path, before, after);
+  if (diff.added === 0 && diff.removed === 0 && before !== after) {
+    const labelPath = path ? shortenHomeDir(path) : "";
+    fileOps.push({
+      kind: "note",
+      label: labelPath ? `${labelPath}：只改了换行格式` : "只改了换行格式",
+    });
+  } else {
+    diffs.push(diff);
+  }
+}
+
 function analyzePatchString(patchText: string, rawFallback: string, detailClipped: boolean): PermissionEditAnalysis {
   const lines = patchText.replace(/\r\n?/g, "\n").split("\n");
   const diffs: DiffFile[] = [];
@@ -496,11 +823,13 @@ function analyzePatchString(patchText: string, rawFallback: string, detailClippe
   let sourceOpCount = 0;
   let displayedOpCount = 0;
   let incomplete = detailClipped;
+  let unparseable = false;
 
   const isCodexPatch = /^\*\*\* (?:Begin Patch|Update File:|Add File:|Delete File:)/m.test(patchText);
   if (isCodexPatch) {
     if (/^\*\*\* Begin Patch\b/m.test(patchText) && !/^\*\*\* End Patch\b/m.test(patchText)) {
       incomplete = true;
+      unparseable = true;
     }
     interface CodexSection {
       kind: "Update File" | "Add File" | "Delete File";
@@ -522,6 +851,7 @@ function analyzePatchString(patchText: string, rawFallback: string, detailClippe
           } else {
             sourceOpCount += 1;
             incomplete = true;
+            unparseable = true;
           }
         } else {
           current = { kind: op as CodexSection["kind"], path: target, bodyLines: [line] };
@@ -529,36 +859,48 @@ function analyzePatchString(patchText: string, rawFallback: string, detailClippe
         }
         continue;
       }
-      if (/^\*\*\* (?:Begin|End) Patch/.test(line)) continue;
+      if (/^\*\*\* (?:Begin|End) Patch/.test(line) || line === "*** End of File") continue;
+      if (/^\*\*\* [A-Za-z].*:/.test(line)) {
+        // Unrecognized Codex patch directive.
+        sourceOpCount += 1;
+        incomplete = true;
+        unparseable = true;
+        continue;
+      }
       if (current) current.bodyLines.push(line);
     }
 
     for (const sec of sections) {
       sourceOpCount += 1;
+      const parsed = parsePermissionPatch(sec.bodyLines.join("\n"));
+      if (parsed.mismatch) {
+        incomplete = true;
+        unparseable = true;
+      }
       if (sec.kind === "Delete File") {
         fileOps.push({ kind: "delete", label: `删除 ${sec.path}` });
-        const parsed = parsePatch(sec.bodyLines.join("\n"));
-        if (parsed.length) diffs.push(...parsed);
+        if (parsed.diffs.length) diffs.push(...parsed.diffs);
         displayedOpCount += 1;
         continue;
       }
       if (sec.moveTo) {
         fileOps.push({ kind: "move", label: `移动 ${sec.path} → ${sec.moveTo}` });
-        const parsed = parsePatch(sec.bodyLines.join("\n"));
-        if (parsed.length) diffs.push(...parsed);
+        if (parsed.diffs.length) diffs.push(...parsed.diffs);
         displayedOpCount += 1;
         continue;
       }
-      const parsed = parsePatch(sec.bodyLines.join("\n"));
-      if (parsed.length > 0) {
-        diffs.push(...parsed);
+      if (sec.kind === "Add File") {
+        fileOps.push({ kind: "add", label: `新增 ${sec.path}` });
+        if (parsed.diffs.length) diffs.push(...parsed.diffs);
         displayedOpCount += 1;
-      } else if (sec.kind === "Add File" && sec.bodyLines.length <= 2) {
-        // Adding an empty file has no +/- content lines.
-        diffs.push({ path: sec.path, lines: [], added: 0, removed: 0 });
+        continue;
+      }
+      if (parsed.diffs.length > 0) {
+        diffs.push(...parsed.diffs);
         displayedOpCount += 1;
       } else {
         incomplete = true;
+        unparseable = true;
       }
     }
   } else if (/^diff --git /m.test(patchText)) {
@@ -575,35 +917,79 @@ function analyzePatchString(patchText: string, rawFallback: string, detailClippe
     for (const block of blocks) {
       sourceOpCount += 1;
       const text = block.join("\n");
+      const firstHunkIdx = block.findIndex((l) => l.startsWith("@@"));
+      const headerLines = firstHunkIdx >= 0 ? block.slice(0, firstHunkIdx) : block;
       const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(block[0] ?? "");
-      const renameFrom = block.map((l) => /^rename from (.+)$/.exec(l)?.[1]?.trim()).find(Boolean);
-      const renameTo = block.map((l) => /^rename to (.+)$/.exec(l)?.[1]?.trim()).find(Boolean);
-      const isDelete = block.some((l) => l.startsWith("deleted file mode ") || l === "+++ /dev/null");
-      const parsed = parsePatch(text);
-      if (parsed.length) diffs.push(...parsed);
-      let accounted = parsed.length > 0;
+      const renameFrom = headerLines.map((l) => /^rename from (.+)$/.exec(l)?.[1]?.trim()).find(Boolean);
+      const renameTo = headerLines.map((l) => /^rename to (.+)$/.exec(l)?.[1]?.trim()).find(Boolean);
+      const newFileMode = headerLines.map((l) => /^new file mode (\d+)/.exec(l)?.[1]).find(Boolean);
+      const oldMode = headerLines.map((l) => /^old mode (\d+)/.exec(l)?.[1]).find(Boolean);
+      const newMode = headerLines.map((l) => /^new mode (\d+)/.exec(l)?.[1]).find(Boolean);
+      const isDelete = headerLines.some((l) => l.startsWith("deleted file mode ") || l === "+++ /dev/null");
+      const isNewFile = Boolean(newFileMode) || headerLines.some((l) => l === "--- /dev/null");
+      const isBinary = headerLines.some((l) => l.startsWith("Binary files ") || l === "GIT binary patch");
+
+      const parsed = parsePermissionPatch(text);
+      if (parsed.mismatch) {
+        incomplete = true;
+        unparseable = true;
+      }
+      if (parsed.diffs.length) diffs.push(...parsed.diffs);
+      let accounted = parsed.diffs.length > 0;
+      const targetPath = header?.[2]?.trim() || parsed.diffs[0]?.path || header?.[1]?.trim() || "";
+
       if (renameFrom && renameTo) {
-        fileOps.push({ kind: "move", label: `移动 ${renameFrom} → ${renameTo}` });
+        const verb = parentDirOf(renameFrom) === parentDirOf(renameTo) ? "改名" : "移动";
+        fileOps.push({ kind: "move", label: `${verb} ${renameFrom} → ${renameTo}` });
         accounted = true;
       } else if (isDelete) {
-        const deletedPath = header?.[1]?.trim() || parsed[0]?.path || "";
+        const deletedPath = header?.[1]?.trim() || parsed.diffs[0]?.path || "";
         if (deletedPath) {
           fileOps.push({ kind: "delete", label: `删除 ${deletedPath}` });
           accounted = true;
         }
+      } else if (isNewFile && targetPath) {
+        const execSuffix = newFileMode && isExecutableOctalMode(newFileMode) ? "（可执行）" : "";
+        fileOps.push({ kind: "add", label: `新增 ${targetPath}${execSuffix}` });
+        accounted = true;
+      } else if (oldMode && newMode && oldMode !== newMode && targetPath) {
+        const becameExec = !isExecutableOctalMode(oldMode) && isExecutableOctalMode(newMode);
+        fileOps.push({
+          kind: "note",
+          label: becameExec ? `设为可执行 ${targetPath}` : `修改权限 ${targetPath}（${oldMode} → ${newMode}）`,
+        });
+        accounted = true;
+      }
+
+      if (isBinary) {
+        incomplete = true;
+        unparseable = true;
       }
       if (accounted) displayedOpCount += 1;
-      else incomplete = true;
+      else {
+        incomplete = true;
+        unparseable = true;
+      }
     }
   } else {
-    const parsed = parsePatch(patchText);
-    sourceOpCount = Math.max(1, parsed.length);
-    displayedOpCount = parsed.length;
-    diffs.push(...parsed);
-    if (displayedOpCount < sourceOpCount) incomplete = true;
+    const parsed = parsePermissionPatch(patchText);
+    if (parsed.mismatch) {
+      incomplete = true;
+      unparseable = true;
+    }
+    sourceOpCount = Math.max(1, parsed.diffs.length);
+    displayedOpCount = parsed.diffs.length;
+    diffs.push(...parsed.diffs);
+    if (displayedOpCount < sourceOpCount) {
+      incomplete = true;
+      unparseable = true;
+    }
   }
 
-  if (sourceOpCount !== displayedOpCount) incomplete = true;
+  if (sourceOpCount !== displayedOpCount) {
+    incomplete = true;
+    unparseable = true;
+  }
   const deleteCount = fileOps.filter((op) => op.kind === "delete").length;
   return {
     diffs,
@@ -613,26 +999,32 @@ function analyzePatchString(patchText: string, rawFallback: string, detailClippe
     fileCount: sourceOpCount,
     deleteCount,
     incomplete,
-    ...(incomplete ? { rawFallback } : {}),
+    ...(unparseable ? { unparseable: true, rawFallback } : {}),
   };
 }
 
-/** Analyzes file-edit / patch permission payloads without silently dropping Delete File, Move to, renames, or MultiEdit entries. */
+/** Analyzes file-edit / patch permission payloads without silently dropping Delete File, Move to, renames, executable mode, newline-only edits, or MultiEdit entries. */
 export function analyzePermissionEdits(
   tool: string | undefined,
   detail: string | undefined,
 ): PermissionEditAnalysis | undefined {
-  const cleanDetail = detail?.trim();
+  const trimmed = detail?.trim();
+  const cleanDetail = trimmed === "null" ? "" : (trimmed ?? "");
   if (!cleanDetail) return undefined;
   const detailClipped = isDetailTruncated(detail);
   const rec = parseJsonRecord(cleanDetail);
+  const jsonSlimmed = rec ? isJsonSlimmed(rec) : false;
   const isEdit = isFileEditTool(tool);
 
   const patchCandidate = rec
     ? lowerField(rec, ["patch", "input", "diff"])
     : cleanDetail;
   if (patchCandidate && looksLikePatch(patchCandidate) && (isEdit || !rec)) {
-    return analyzePatchString(patchCandidate, cleanDetail, detailClipped);
+    const analyzed = analyzePatchString(patchCandidate, cleanDetail, detailClipped || jsonSlimmed);
+    if (jsonSlimmed && !analyzed.incomplete) {
+      return { ...analyzed, incomplete: true };
+    }
+    return analyzed;
   }
 
   if (!rec || !isEdit) return undefined;
@@ -641,32 +1033,39 @@ export function analyzePermissionEdits(
   if (Array.isArray(rec.edits)) {
     const sourceOpCount = rec.edits.length;
     const diffs: DiffFile[] = [];
+    const fileOps: PermissionFileOpNotice[] = [];
     let displayedOpCount = 0;
-    let incomplete = detailClipped || sourceOpCount === 0;
+    let incomplete = detailClipped || jsonSlimmed || sourceOpCount === 0;
+    let unparseable = sourceOpCount === 0;
     for (const entry of rec.edits) {
       if (!isPlainRecord(entry)) {
         incomplete = true;
+        unparseable = true;
         continue;
       }
       const before = lowerField(entry, PATCH_BEFORE_KEYS);
       const after = lowerField(entry, PATCH_AFTER_KEYS);
       if (before !== undefined && after !== undefined) {
-        diffs.push(diffFile(path, before, after));
+        recordBeforeAfterEdit(path, before, after, diffs, fileOps);
         displayedOpCount += 1;
       } else {
         incomplete = true;
+        unparseable = true;
       }
     }
-    if (displayedOpCount !== sourceOpCount) incomplete = true;
+    if (displayedOpCount !== sourceOpCount) {
+      incomplete = true;
+      unparseable = true;
+    }
     return {
       diffs,
-      fileOps: [],
+      fileOps,
       sourceOpCount,
       displayedOpCount,
       fileCount: 1,
       deleteCount: 0,
       incomplete,
-      ...(incomplete ? { rawFallback: cleanDetail } : {}),
+      ...(unparseable ? { unparseable: true, rawFallback: cleanDetail } : {}),
     };
   }
 
@@ -676,47 +1075,68 @@ export function analyzePermissionEdits(
     const diffs: DiffFile[] = [];
     const fileOps: PermissionFileOpNotice[] = [];
     let displayedOpCount = 0;
-    let incomplete = detailClipped || entries.length === 0;
+    let incomplete = detailClipped || jsonSlimmed || entries.length === 0;
+    let unparseable = entries.length === 0;
+    const knownTypes = new Set(["", "add", "added", "create", "created", "update", "updated", "modify", "modified", "delete", "deleted", "remove", "removed", "move", "moved", "rename", "renamed"]);
     for (const [filePath, spec] of entries) {
       if (!isPlainRecord(spec)) {
         incomplete = true;
+        unparseable = true;
         continue;
       }
-      const changeType = typeof spec.type === "string" ? spec.type.toLowerCase() : "";
+      const changeType = typeof spec.type === "string" ? spec.type.trim().toLowerCase() : "";
+      if (!knownTypes.has(changeType)) {
+        incomplete = true;
+        unparseable = true;
+      }
       const movePath = typeof spec.move_path === "string" ? spec.move_path.trim()
         : typeof spec.movePath === "string" ? spec.movePath.trim()
           : "";
       const patch = lowerField(spec, ["unified_diff", "unifieddiff", "diff", "patch"]);
       let accounted = false;
-      if (changeType === "delete" || changeType === "deleted" || changeType === "remove") {
+      if (changeType === "delete" || changeType === "deleted" || changeType === "remove" || changeType === "removed") {
         fileOps.push({ kind: "delete", label: `删除 ${filePath}` });
+        accounted = true;
+      } else if (changeType === "add" || changeType === "added" || changeType === "create" || changeType === "created") {
+        fileOps.push({ kind: "add", label: `新增 ${filePath}` });
         accounted = true;
       }
       if (movePath) {
-        fileOps.push({ kind: "move", label: `移动 ${filePath} → ${movePath}` });
+        const verb = parentDirOf(filePath) === parentDirOf(movePath) ? "改名" : "移动";
+        fileOps.push({ kind: "move", label: `${verb} ${filePath} → ${movePath}` });
         accounted = true;
       }
       if (patch) {
-        const parsed = parsePatch(patch);
-        if (parsed.length) {
-          diffs.push(...parsed.map((f) => (f.path ? f : { ...f, path: movePath || filePath })));
+        const parsed = parsePermissionPatch(patch);
+        if (parsed.mismatch) {
+          incomplete = true;
+          unparseable = true;
+        }
+        if (parsed.diffs.length) {
+          diffs.push(...parsed.diffs.map((f) => (f.path ? f : { ...f, path: movePath || filePath })));
           accounted = true;
         }
       }
       const before = lowerField(spec, PATCH_BEFORE_KEYS);
       const after = lowerField(spec, PATCH_AFTER_KEYS);
       const whole = lowerField(spec, PATCH_WHOLE_KEYS);
-      if (!accounted && before !== undefined && after !== undefined) {
-        diffs.push(diffFile(movePath || filePath, before, after));
+      if (!patch && before !== undefined && after !== undefined) {
+        recordBeforeAfterEdit(movePath || filePath, before, after, diffs, fileOps);
         accounted = true;
-      } else if (!accounted && whole !== undefined) {
+      } else if (!patch && whole !== undefined) {
         diffs.push(diffFile(movePath || filePath, "", whole));
         accounted = true;
       }
       if (accounted) displayedOpCount += 1;
-      else incomplete = true;
+      else {
+        incomplete = true;
+        unparseable = true;
+      }
     }
-    if (displayedOpCount !== entries.length) incomplete = true;
+    if (displayedOpCount !== entries.length) {
+      incomplete = true;
+      unparseable = true;
+    }
     const deleteCount = fileOps.filter((op) => op.kind === "delete").length;
     return {
       diffs,
@@ -726,22 +1146,24 @@ export function analyzePermissionEdits(
       fileCount: entries.length,
       deleteCount,
       incomplete,
-      ...(incomplete ? { rawFallback: cleanDetail } : {}),
+      ...(unparseable ? { unparseable: true, rawFallback: cleanDetail } : {}),
     };
   }
 
   const before = lowerField(rec, PATCH_BEFORE_KEYS);
   const after = lowerField(rec, PATCH_AFTER_KEYS);
   if (before !== undefined && after !== undefined) {
+    const diffs: DiffFile[] = [];
+    const fileOps: PermissionFileOpNotice[] = [];
+    recordBeforeAfterEdit(path, before, after, diffs, fileOps);
     return {
-      diffs: [diffFile(path, before, after)],
-      fileOps: [],
+      diffs,
+      fileOps,
       sourceOpCount: 1,
       displayedOpCount: 1,
       fileCount: 1,
       deleteCount: 0,
-      incomplete: detailClipped,
-      ...(detailClipped ? { rawFallback: cleanDetail } : {}),
+      incomplete: detailClipped || jsonSlimmed,
     };
   }
 
@@ -754,8 +1176,7 @@ export function analyzePermissionEdits(
       displayedOpCount: 1,
       fileCount: 1,
       deleteCount: 0,
-      incomplete: detailClipped,
-      ...(detailClipped ? { rawFallback: cleanDetail } : {}),
+      incomplete: detailClipped || jsonSlimmed,
     };
   }
 
@@ -780,168 +1201,218 @@ function summaryAlreadyDisplayed(
   return false;
 }
 
-/** Parses a permission request's detail + summary into structured sections without dumping raw JSON or dropping summary. */
+/** Parses a permission request's detail + summary + engine under the unified approval-rules.md contract. */
 export function parsePermissionDetail(
   tool: string | undefined,
   summary: string | undefined,
   detail: string | undefined,
+  engine?: string,
 ): ParsedPermissionDetail {
-  const isTruncated = isDetailTruncated(detail) || isSummaryTruncated(summary, detail);
+  const rawDetail = detail ?? "";
+  const detailClipped = isDetailTruncated(rawDetail);
   const cleanSummary = (summary ?? "").trim();
-  const cleanDetail = (detail ?? "").trim();
+  const trimmedDetail = rawDetail.trim();
+  // Rule 6: literal "null" detail is treated as absent.
+  const cleanDetail = trimmedDetail === "null" ? "" : trimmedDetail;
+  const normEngine = (engine ?? "").trim().toLowerCase();
+  const normTool = (tool ?? "").trim().toLowerCase();
   const rec = parseJsonRecord(cleanDetail);
+  const jsonSlimmed = rec ? isJsonSlimmed(rec) : false;
   const isCmd = isCommandTool(tool);
+  const isEdit = isFileEditTool(tool);
   const editAnalysis = analyzePermissionEdits(tool, detail);
 
-  let result: ParsedPermissionDetail;
+  // Detect Rule 1 (JSON object carrying command/cmd/CommandLine) regardless of tool name (e.g. Antigravity).
+  let jsonCommandText = "";
+  let jsonRawArrayJoined: string | undefined;
+  if (rec) {
+    for (const key of COMMAND_KEYS) {
+      if (!(key in rec)) continue;
+      const text = commandValueToString(rec[key]);
+      if (text) {
+        jsonCommandText = text;
+        jsonRawArrayJoined = rawArrayCommandJoined(rec[key]);
+        break;
+      }
+    }
+  }
 
-  if (isCmd) {
-    if (rec) {
-      let commandText = "";
-      for (const key of COMMAND_KEYS) {
-        const text = commandValueToString(rec[key]);
-        if (text) {
-          commandText = text;
-          break;
+  const isClaudeScreenBash = normEngine === "claude" && normTool === "bash command";
+  const isCodexScreenShell = normEngine === "codex" && normTool === "shell";
+  const isClaudeBashNoDetail = normEngine === "claude" && normTool === "bash" && !cleanDetail;
+  // Clipped JSON detection: only when NOT valid JSON, starts like a JSON object `{"...`, and NOT Claude "Bash command" (Rule 4 allows commands starting with "{").
+  const isClippedJson = !rec && !isClaudeScreenBash && /^\{\s*(?:"|$)/.test(cleanDetail);
+  const clippedCommand = isClippedJson ? extractPartialJsonCommandField(cleanDetail, COMMAND_KEYS) : undefined;
+
+  let parsed: ParsedPermissionDetail;
+  let suppressSummarySafeguard = false;
+
+  if (jsonCommandText) {
+    // Command Rule 1: JSON object with command / cmd / CommandLine.
+    let cwd: { short: string; full: string } | undefined;
+    for (const key of CWD_KEYS) {
+      const val = rec![key];
+      if (typeof val === "string" && val.trim()) {
+        const full = val.trim();
+        cwd = { short: shortenHomeDir(full), full };
+        break;
+      }
+    }
+    const metaLines: string[] = [];
+    const seenDesc = new Set<string>();
+    for (const key of DESC_KEYS) {
+      const val = rec![key];
+      if (typeof val === "string" && val.trim()) {
+        const text = val.trim();
+        if (!seenDesc.has(text)) {
+          seenDesc.add(text);
+          metaLines.push(text);
         }
       }
-
-      let cwd: { short: string; full: string } | undefined;
-      for (const key of CWD_KEYS) {
-        const val = rec[key];
-        if (typeof val === "string" && val.trim()) {
-          const full = val.trim();
-          cwd = { short: shortenHomeDir(full), full };
-          break;
-        }
-      }
-
-      const metaLines: string[] = [];
-      const seenDesc = new Set<string>();
-      for (const key of DESC_KEYS) {
-        const val = rec[key];
-        if (typeof val === "string" && val.trim()) {
-          const text = val.trim();
-          if (!seenDesc.has(text)) {
-            seenDesc.add(text);
-            metaLines.push(text);
-          }
-        }
-      }
-
-      // Only fall back to summary as command if summary is distinct from description/reason!
-      if (!commandText && cleanSummary && !seenDesc.has(cleanSummary)) {
-        commandText = cleanSummary;
-      }
-
-      const extraPermissions = formatExtraPermissions(rec, false);
-
-      const unknown: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(rec)) {
-        if (KNOWN_COMMAND_KEYS.has(k) || isEmptyValue(v)) continue;
-        unknown[k] = v;
-      }
-      const unknownFieldsRaw = Object.keys(unknown).length > 0 ? JSON.stringify(unknown, null, 2) : undefined;
-
-      result = {
-        isTruncated,
-        isIncomplete: isTruncated,
-        hasActionBody: Boolean(commandText),
+    }
+    const extraPermissions = formatExtraPermissions(rec!, false);
+    const unknown: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec!)) {
+      if (KNOWN_COMMAND_KEYS.has(k) || isEmptyValue(v)) continue;
+      unknown[k] = v;
+    }
+    const unknownFieldsRaw = Object.keys(unknown).length > 0 ? JSON.stringify(unknown, null, 2) : undefined;
+    if (jsonRawArrayJoined && collapseSpaces(cleanSummary) === collapseSpaces(jsonRawArrayJoined)) {
+      suppressSummarySafeguard = true;
+    }
+    const partial = detailClipped || jsonSlimmed;
+    parsed = {
+      result: partial ? "partial" : "full",
+      isTruncated: detailClipped,
+      ...(jsonSlimmed ? { isSlimmed: true } : {}),
+      isIncomplete: partial,
+      hasActionBody: true,
+      mode: "command",
+      commandText: jsonCommandText,
+      ...(cwd ? { cwd } : {}),
+      metaLines,
+      extraPermissions,
+      ...(unknownFieldsRaw ? { unknownFieldsRaw } : {}),
+      fieldRows: [],
+    };
+  } else if (isClippedJson && (clippedCommand !== undefined || isCmd)) {
+    // Command Rule 2: clipped JSON -> extract received command prefix (leading spaces count) -> partial; else none.
+    const partialCwd = extractPartialJsonStringField(cleanDetail, CWD_KEYS);
+    const cwd = partialCwd ? { short: shortenHomeDir(partialCwd), full: partialCwd } : undefined;
+    const metaLines: string[] = [];
+    const partialDesc = extractPartialJsonStringField(cleanDetail, DESC_KEYS);
+    if (partialDesc) metaLines.push(partialDesc);
+    const extraPermissions: string[] = [];
+    if (/"(?:additionalPermissions|networkApprovalContext|dangerouslyDisableSandbox)"\s*:/.test(cleanDetail)) {
+      extraPermissions.push("包含额外授权参数（内容已截断）");
+    }
+    if (clippedCommand !== undefined) {
+      parsed = {
+        result: "partial",
+        isTruncated: true,
+        isIncomplete: true,
+        hasActionBody: true,
         mode: "command",
-        ...(commandText ? { commandText } : {}),
+        commandText: clippedCommand,
         ...(cwd ? { cwd } : {}),
         metaLines,
         extraPermissions,
-        ...(unknownFieldsRaw ? { unknownFieldsRaw } : {}),
         fieldRows: [],
       };
-    } else if (cleanDetail.startsWith("{")) {
-      const partialCmd = extractPartialJsonStringField(cleanDetail, COMMAND_KEYS);
-      const partialCwd = extractPartialJsonStringField(cleanDetail, CWD_KEYS);
-      const cwd = partialCwd ? { short: shortenHomeDir(partialCwd), full: partialCwd } : undefined;
-      const metaLines: string[] = [];
-      const partialDesc = extractPartialJsonStringField(cleanDetail, DESC_KEYS);
-      if (partialDesc) metaLines.push(partialDesc);
-      const extraPermissions: string[] = [];
-      if (/"(?:additionalPermissions|networkApprovalContext|dangerouslyDisableSandbox)"\s*:/.test(cleanDetail)) {
-        extraPermissions.push("包含额外授权参数（内容已截断）");
-      }
-      if (partialCmd) {
-        result = {
-          isTruncated,
-          isIncomplete: true,
-          hasActionBody: true,
-          mode: "command",
-          commandText: partialCmd,
-          ...(cwd ? { cwd } : {}),
-          metaLines,
-          extraPermissions,
-          fieldRows: [],
-        };
-      } else {
-        // Truncated/broken JSON without any extracted command: MUST NOT allow in-session approval.
-        result = {
-          isTruncated,
-          isIncomplete: true,
-          hasActionBody: false,
-          mode: "raw",
-          ...(cwd ? { cwd } : {}),
-          metaLines,
-          extraPermissions,
-          fieldRows: [],
-          rawText: cleanDetail || cleanSummary,
-        };
-      }
-    } else if (cleanDetail) {
-      // Plain-text terminal screen prompt:
-      // ONLY Codex's shell prompt carrying its fixed phrase puts the command in summary and explanation in detail.
-      // Claude's "Bash command" puts the real command in detail (even if commit messages contain "Reason:" or "?").
-      const isCodexTerminalPrompt =
-        tool?.trim().toLowerCase() === "shell"
-        && cleanDetail.includes(CODEX_TERMINAL_PROMPT_PHRASE);
-      if (isCodexTerminalPrompt) {
-        const metaLines = cleanDetail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        result = {
-          isTruncated,
-          isIncomplete: isTruncated,
-          hasActionBody: Boolean(cleanSummary),
-          mode: "command",
-          ...(cleanSummary ? { commandText: cleanSummary } : {}),
-          metaLines,
-          extraPermissions: [],
-          fieldRows: [],
-        };
-      } else {
-        const metaLines: string[] = [];
-        if (cleanSummary && !summaryAlreadyDisplayed(cleanSummary, [cleanDetail])) {
-          metaLines.push(cleanSummary);
-        }
-        result = {
-          isTruncated,
-          isIncomplete: isTruncated,
-          hasActionBody: true,
-          mode: "command",
-          commandText: cleanDetail,
-          metaLines,
-          extraPermissions: [],
-          fieldRows: [],
-        };
-      }
     } else {
-      // hooks.ts:1478 omits detail when detail === summary.
-      result = {
-        isTruncated,
-        isIncomplete: isTruncated,
-        hasActionBody: Boolean(cleanSummary),
-        mode: "command",
-        ...(cleanSummary ? { commandText: cleanSummary } : {}),
-        metaLines: [],
-        extraPermissions: [],
+      parsed = {
+        result: "none",
+        isTruncated: detailClipped,
+        isIncomplete: false,
+        hasActionBody: false,
+        mode: "raw",
+        ...(cwd ? { cwd } : {}),
+        metaLines,
+        extraPermissions,
         fieldRows: [],
       };
     }
+  } else if (isCodexScreenShell && !rec) {
+    // Command Rule 3: Codex + tool "shell" + non-JSON or absent detail -> terminal popup: summary is command, detail is explanation.
+    const metaLines = cleanDetail ? cleanDetail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+    const hasCmd = Boolean(cleanSummary);
+    const summaryClipped = hasCmd && isSummaryTruncated(summary, undefined, normEngine);
+    const res: PermissionParseResult = !hasCmd ? "none" : (detailClipped || summaryClipped) ? "partial" : "full";
+    parsed = {
+      result: res,
+      isTruncated: detailClipped || summaryClipped,
+      isIncomplete: res === "partial",
+      hasActionBody: res !== "none",
+      mode: "command",
+      ...(hasCmd ? { commandText: cleanSummary } : {}),
+      metaLines,
+      extraPermissions: [],
+      fieldRows: [],
+    };
+  } else if (isClaudeScreenBash && !rec) {
+    // Command Rule 4: Claude + tool "Bash command" -> detail is full command (even if starting with { / [ / [[ or containing Reason:/?), summary is explanation.
+    const hasCmd = Boolean(cleanDetail);
+    const metaLines: string[] = [];
+    if (cleanSummary && (!hasCmd || !summaryAlreadyDisplayed(cleanSummary, [cleanDetail]))) {
+      metaLines.push(cleanSummary);
+    }
+    const res: PermissionParseResult = !hasCmd ? "none" : detailClipped ? "partial" : "full";
+    parsed = {
+      result: res,
+      isTruncated: detailClipped,
+      isIncomplete: res === "partial",
+      hasActionBody: res !== "none",
+      mode: "command",
+      ...(hasCmd ? { commandText: cleanDetail } : {}),
+      metaLines,
+      extraPermissions: [],
+      fieldRows: [],
+    };
+  } else if (isClaudeBashNoDetail) {
+    // Command Rule 5: Claude + tool "Bash" + no detail -> omitted because identical to summary.
+    const hasCmd = Boolean(cleanSummary);
+    const summaryClipped = hasCmd && isSummaryTruncated(summary, undefined, normEngine);
+    const res: PermissionParseResult = !hasCmd ? "none" : summaryClipped ? "partial" : "full";
+    parsed = {
+      result: res,
+      isTruncated: summaryClipped,
+      isIncomplete: res === "partial",
+      hasActionBody: res !== "none",
+      mode: "command",
+      ...(hasCmd ? { commandText: cleanSummary } : {}),
+      metaLines: [],
+      extraPermissions: [],
+      fieldRows: [],
+    };
+  } else if (isCmd) {
+    // Command Rule 6: any other command case (e.g. ZCode without JSON detail, JSON without command key) -> none.
+    const metaLines: string[] = [];
+    if (rec) {
+      for (const key of DESC_KEYS) {
+        const val = rec[key];
+        if (typeof val === "string" && val.trim() && !metaLines.includes(val.trim())) {
+          metaLines.push(val.trim());
+        }
+      }
+    }
+    if (cleanSummary && !summaryAlreadyDisplayed(cleanSummary, metaLines)) {
+      metaLines.push(cleanSummary);
+    }
+    const extraPermissions = rec ? formatExtraPermissions(rec, false) : [];
+    parsed = {
+      result: "none",
+      isTruncated: detailClipped,
+      ...(jsonSlimmed ? { isSlimmed: true } : {}),
+      isIncomplete: false,
+      hasActionBody: false,
+      mode: "command",
+      metaLines,
+      extraPermissions,
+      fieldRows: [],
+    };
   } else if (rec) {
-    const includePerms = tool?.trim().toLowerCase() === "permissions";
+    // Structured JSON for file-edit or non-command tools.
+    const includePerms = normTool === "permissions";
     const extraPermissions = formatExtraPermissions(rec, includePerms);
     const skipKeys = new Set<string>(EXTRA_PERM_KEYS);
     if (includePerms) skipKeys.add("permissions");
@@ -958,7 +1429,6 @@ export function parsePermissionDetail(
 
     const fieldRows: PermissionFieldRow[] = [];
     const editExtra: Record<string, unknown> = {};
-    const isEdit = isFileEditTool(tool);
     let hasNonMetaField = false;
     const metaOnlyKeys = new Set<string>([...CWD_KEYS, ...DESC_KEYS]);
     for (const [k, v] of Object.entries(rec)) {
@@ -975,15 +1445,16 @@ export function parsePermissionDetail(
     }
     const unknownFieldsRaw = Object.keys(editExtra).length > 0 ? JSON.stringify(editExtra, null, 2) : undefined;
     const hasEditBody = Boolean(editAnalysis && (editAnalysis.diffs.length > 0 || editAnalysis.fileOps.length > 0));
-    // File-edit tools require an actual edit body (content/new_string/patch/edits/changes), not just file_path/reason.
-    const hasBody = isEdit
-      ? hasEditBody
-      : (hasNonMetaField || extraPermissions.length > 0);
+    const hasBody = isEdit ? hasEditBody : (hasNonMetaField || extraPermissions.length > 0);
+    const isPartial = detailClipped || jsonSlimmed || Boolean(editAnalysis?.incomplete);
+    const res: PermissionParseResult = !hasBody ? "none" : isPartial ? "partial" : "full";
 
-    result = {
-      isTruncated,
-      isIncomplete: isTruncated || Boolean(editAnalysis?.incomplete),
-      hasActionBody: hasBody,
+    parsed = {
+      result: res,
+      isTruncated: detailClipped,
+      ...(jsonSlimmed ? { isSlimmed: true } : {}),
+      isIncomplete: res === "partial",
+      hasActionBody: res !== "none",
       mode: "fields",
       ...(cwd ? { cwd } : {}),
       metaLines: [],
@@ -993,13 +1464,15 @@ export function parsePermissionDetail(
       ...(editAnalysis ? { editAnalysis } : {}),
     };
   } else {
-    // Non-command, non-JSON detail (e.g. Claude terminal Read, raw patch, truncated JSON for Edit/Write, or omitted detail).
-    const isEdit = isFileEditTool(tool);
+    // Non-command, non-JSON detail: raw patch, clipped Edit/Write JSON, Claude terminal Read, or ZCode/absent detail.
     const hasEditBody = Boolean(editAnalysis && (editAnalysis.diffs.length > 0 || editAnalysis.fileOps.length > 0));
     if (hasEditBody) {
-      result = {
-        isTruncated,
-        isIncomplete: isTruncated || Boolean(editAnalysis?.incomplete),
+      const isPartial = detailClipped || Boolean(editAnalysis?.incomplete);
+      const res: PermissionParseResult = isPartial ? "partial" : "full";
+      parsed = {
+        result: res,
+        isTruncated: detailClipped,
+        isIncomplete: res === "partial",
         hasActionBody: true,
         mode: "raw",
         metaLines: [],
@@ -1007,25 +1480,42 @@ export function parsePermissionDetail(
         fieldRows: [],
         ...(editAnalysis ? { editAnalysis } : {}),
       };
-    } else if (isEdit && cleanDetail.startsWith("{")) {
-      // Truncated JSON for a file-edit tool: only allow in-session approval if an actual edit body key started!
-      const hasPartialEditBody = FILE_EDIT_BODY_KEY_RE.test(cleanDetail);
-      result = {
-        isTruncated,
-        isIncomplete: true,
-        hasActionBody: hasPartialEditBody,
+    } else if (isClippedJson) {
+      // Clipped JSON for a file-edit or other tool (already checked command keys above).
+      const hasPartialEditBody = isEdit && FILE_EDIT_BODY_KEY_RE.test(cleanDetail);
+      const res: PermissionParseResult = hasPartialEditBody ? "partial" : "none";
+      parsed = {
+        result: res,
+        isTruncated: detailClipped || hasPartialEditBody,
+        isIncomplete: res === "partial",
+        hasActionBody: res !== "none",
         mode: "raw",
         metaLines: [],
         extraPermissions: [],
         fieldRows: [],
-        rawText: cleanDetail || cleanSummary,
+        ...(hasPartialEditBody ? { rawText: cleanDetail } : {}),
+      };
+    } else if (normEngine === "zcode" && !cleanDetail) {
+      // ZCode summary is always a reason/tool label, never an executable action body.
+      parsed = {
+        result: "none",
+        isTruncated: false,
+        isIncomplete: false,
+        hasActionBody: false,
+        mode: "raw",
+        metaLines: cleanSummary ? [cleanSummary] : [],
+        extraPermissions: [],
+        fieldRows: [],
       };
     } else if (cleanSummary && cleanDetail && !summaryAlreadyDisplayed(cleanSummary, [cleanDetail])) {
       // Terminal prompt like Read(path) with detail="Read file": summary holds the target path, detail is the label.
       const metaLines = cleanDetail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      result = {
-        isTruncated,
-        isIncomplete: isTruncated,
+      const summaryClipped = isSummaryTruncated(summary, undefined, normEngine);
+      const res: PermissionParseResult = (detailClipped || summaryClipped) ? "partial" : "full";
+      parsed = {
+        result: res,
+        isTruncated: detailClipped || summaryClipped,
+        isIncomplete: res === "partial",
         hasActionBody: true,
         mode: "raw",
         metaLines,
@@ -1035,48 +1525,60 @@ export function parsePermissionDetail(
       };
     } else {
       const text = cleanDetail || cleanSummary;
-      result = {
-        isTruncated,
-        isIncomplete: isTruncated,
-        hasActionBody: isEdit ? false : Boolean(text),
+      const summaryUsedAsBody = !cleanDetail && Boolean(cleanSummary);
+      const summaryClipped = summaryUsedAsBody && isSummaryTruncated(summary, undefined, normEngine);
+      const hasBody = !isEdit && Boolean(text);
+      const res: PermissionParseResult = !hasBody ? "none" : (detailClipped || summaryClipped) ? "partial" : "full";
+      parsed = {
+        result: res,
+        isTruncated: detailClipped || summaryClipped,
+        isIncomplete: res === "partial",
+        hasActionBody: res !== "none",
         mode: "raw",
         metaLines: [],
         extraPermissions: [],
         fieldRows: [],
-        ...(text ? { rawText: text } : {}),
+        ...(text && res !== "none" ? { rawText: text } : {}),
       };
     }
   }
 
   // Universal safeguard: if summary still did not appear anywhere in the rendered fields, include it in metaLines.
-  if (cleanSummary) {
+  if (cleanSummary && !suppressSummarySafeguard) {
     const shown: (string | undefined)[] = [
-      result.commandText,
-      result.rawText,
-      result.cwd?.full,
-      result.cwd?.short,
-      ...result.metaLines,
-      ...result.fieldRows.map((r) => r.value),
-      ...(result.editAnalysis?.diffs.map((d) => d.path) ?? []),
-      ...(result.editAnalysis?.fileOps.map((op) => op.label) ?? []),
+      parsed.commandText,
+      parsed.rawText,
+      parsed.cwd?.full,
+      parsed.cwd?.short,
+      ...parsed.metaLines,
+      ...parsed.fieldRows.map((r) => r.value),
+      ...(parsed.editAnalysis?.diffs.map((d) => d.path) ?? []),
+      ...(parsed.editAnalysis?.fileOps.map((op) => op.label) ?? []),
     ];
     if (!summaryAlreadyDisplayed(cleanSummary, shown)) {
-      result = {
-        ...result,
-        metaLines: [...result.metaLines, cleanSummary],
+      parsed = {
+        ...parsed,
+        metaLines: [...parsed.metaLines, cleanSummary],
       };
     }
   }
 
-  return result;
+  return parsed;
 }
 
-/** True when a permission request is incomplete (truncated / missing operations / no action body) and must not be blindly approved. */
+/** Unified verdict ("full" | "partial" | "none") for a permission request (automatically extracts engine from session key). */
+export function permissionRequestResult(
+  request: Pick<CliRequestView, "tool" | "summary" | "detail"> & { key?: CliSessionKey; engine?: string },
+): PermissionParseResult {
+  const engine = request.engine ?? (request.key ? parseCliKey(request.key)?.engine : undefined);
+  return parsePermissionDetail(request.tool, request.summary, request.detail, engine).result;
+}
+
+/** True when a permission request is not "full" (must not offer one-tap approve outside the session). */
 export function isPermissionRequestIncomplete(
-  request: Pick<CliRequestView, "tool" | "summary" | "detail">,
+  request: Pick<CliRequestView, "tool" | "summary" | "detail"> & { key?: CliSessionKey; engine?: string },
 ): boolean {
-  const parsed = parsePermissionDetail(request.tool, request.summary, request.detail);
-  return parsed.isIncomplete || !parsed.hasActionBody;
+  return permissionRequestResult(request) !== "full";
 }
 
 export function extractPermissionFileName(
@@ -1144,7 +1646,8 @@ export function formatRequestWaitingLine(request: CliRequestView): string {
     return formatSecretPurpose(purpose);
   }
   if (isCommandTool(tool)) {
-    const cmd = extractPermissionCommand(tool, request.summary, request.detail);
+    const engine = parseCliKey(request.key)?.engine;
+    const cmd = extractPermissionCommand(tool, request.summary, request.detail, undefined, engine);
     return cmd ? `要运行 ${cmd}` : "要运行命令";
   }
   if (isFileEditTool(tool)) {
