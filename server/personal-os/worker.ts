@@ -11,9 +11,10 @@ import { Check, Errors } from "typebox/value";
 import type { TSchema } from "typebox";
 import { toolFields } from "./tool-fields.ts";
 import { isImagePart, tokens } from './token-estimate.ts';
-import { CONTEXT_OVERHEAD, OUTPUT_TRUNCATED, canReusePrefix, contextPressure, digestCandidates, dropStaleSystemEntries, editedTargets, entryPage, entryTarget, entryText, episodeStart, foldBlocked, foldable, historySource, hygieneScope, imageCandidates, rangeTarget, reductionLimits, systemMessage, systemPromptText, tailBudgetFor, tailCut, targetStart, type SourceItem } from './context-tools.ts';
+import { CALIBRATION } from './calibration.ts';
+import { COLLAPSE_TOKENS, CONTEXT_OVERHEAD, OUTPUT_TRUNCATED, calibrationTrusted, canReusePrefix, collapseCandidates, collapseToolResult, contextPressure, dropStaleSystemEntries, editedTargets, effectiveTokens, entryPage, entryText, episodeStart, foldBlocked, foldable, historySource, hygieneScope, imageCandidates, imageMarkers, rangeTarget, reductionLimits, systemMessage, systemPromptText, tailBudgetFor, tailCut, targetStart, type SourceItem } from './context-tools.ts';
 import { applyRequestPrompt } from './request-prompt.ts';
-import { localContext, protectedResults, splitHistoryItems } from './context-relief.ts';
+import { isContextOverflow, localContext, protectedResults, splitHistoryItems } from './context-relief.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
 import { publicFetch, PublicNetGuardError } from './net-guard.ts';
 import { createBuiltinPiExtensions, isBridgedExtensionTool, resolveBridgedExtensionTool, type NexBotCoreToolBridge } from './pi-extensions/index.ts';
@@ -29,6 +30,9 @@ let requestEstimate: number | undefined;
 let purpose: "answer" | "compact" = "answer";
 let config: WorkerConfig;
 let manager: SessionManager;
+// Effective calibration ratio for this worker; only moves upward conservatively from receipts or overflow.
+let taskCalibration = 1;
+let retryLocalOnly = false;
 let started = false;
 // The episode boundary is closed at the first model boundary of a worker only.
 let episodeDone = false;
@@ -118,116 +122,92 @@ function withExtensionPrompt(basePrompt: string): string {
   return extensionPrompt ? `${basePrompt}\n\n${extensionPrompt}` : basePrompt;
 }
 /**
- * Decide once at each model boundary. A warm fold runs before any prefix-changing edits.
- * Cold folds carry a running summary. Only the final local fallback is request-scoped.
+ * Decide once at each model boundary. Local collapsing runs before history summarization when it alone
+ * brings the context below 60%; otherwise a warm fold runs before any prefix-changing edits. Cold folds
+ * carry a running summary. Only the final local fallback is request-scoped.
  */
-async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
+async function reduceContext(signal: AbortSignal | undefined, maintain: boolean, localOnly = false) {
   // Re-project at EVERY model boundary, including tool continuations. The
   // append-only transcript retains original tool outputs and old summaries.
-  let messages=manager.buildSessionContext().messages;
-  const clean=(input:typeof messages)=>{
+  let messages = manager.buildSessionContext().messages;
+  const clean = (input: typeof messages) => {
     // Capacity, not message age or individual result length, controls eviction.
     // Compaction omits old system entries; keep counting the current prompt.
-    return [systemMessage(withExtensionPrompt(config.systemPrompt),extraToolDeclarations),...input.filter(message=>message.role!=='system')];
+    return [systemMessage(withExtensionPrompt(config.systemPrompt), extraToolDeclarations), ...input.filter(message => message.role !== 'system')];
   };
-  messages=clean(messages);
-  const overhead=CONTEXT_OVERHEAD;
-  const extraToolTokens=tokens(extraToolDeclarations);
+  messages = clean(messages);
+  const overhead = CONTEXT_OVERHEAD;
+  const extraToolTokens = tokens(extraToolDeclarations);
   // The volatile block is injected at the request boundary but still takes window space.
-  const volatileTokens=tokens(config.volatilePrompt),promptTokens=tokens(withExtensionPrompt(config.systemPrompt))+volatileTokens;
-  let estimated=tokens(messages)+overhead+volatileTokens;
-  const count=()=>estimated;
-  const limits=reductionLimits(config),{hard,soft,calibration,ceiling}=limits;
-  const pressure = contextPressure(count(), config.contextWindow, limits);
-  const urgent = pressure === 'urgent' || pressure === 'overflow';
-  const target = maintain ? limits.target : Math.floor(config.contextWindow * (pressure === 'tidy' ? .6 : .35));
+  const volatileTokens = tokens(config.volatilePrompt), promptTokens = tokens(withExtensionPrompt(config.systemPrompt)) + volatileTokens;
+  let estimated = tokens(messages) + overhead + volatileTokens;
+  const count = () => estimated;
+  const limits = reductionLimits({ ...config, calibration: taskCalibration }), { hard, soft, calibration, ceiling } = limits;
+  const trusted = calibrationTrusted(limits);
   const liveInputs = new Set([...(config.taskInputIds ?? []), ...projected]);
-  // Calibration scales the count compared with those lines. Capacity checks (summarizer windows, paging
-  // budgets, the window check at fetch) stay on the raw count(). A skewed receipt must never strand a request
-  // that only reduction could make sendable, so the raw count reaching 90% of the window counts as over H.
-  const level=()=>count()*calibration;
-  const unfit=()=>contextPressure(count(),config.contextWindow,limits)==='overflow';
-  const aboveTarget=()=>level()>target||count()>=ceiling;
-  const aboveSoft=()=>level()>soft||count()>=ceiling;
-  const cancelled=()=>!!signal?.aborted||stopped;
-  // Background work and light cleanup honor backoff. A foreground fold gets one fresh attempt.
-  const respectBackoff=maintain||pressure==='tidy';
-  const skip=(name:string)=>compressionOffline||failedHere.has(name)||(respectBackoff&&retryable.has(name));
-  const refresh=(next=manager.buildSessionContext().messages)=>{
-    messages=clean(next);
-    estimated=tokens(messages)+overhead+volatileTokens;
+  const level = () => count() * calibration;
+  const unfit = () => contextPressure(count(), config.contextWindow, limits) === 'overflow';
+  const cancelled = () => !!signal?.aborted || stopped;
+  const refresh = (next = manager.buildSessionContext().messages) => {
+    messages = clean(next);
+    estimated = tokens(messages) + overhead + volatileTokens;
   };
-  const save=async()=>{await rpc({type:'snapshot',entries:snapshot()});refresh();};
-  const guard=async(step:()=>Promise<void>)=>{try{await step();}catch(error){if(cancelled())throw error;}};
+  const save = async () => { await rpc({ type: 'snapshot', entries: snapshot() }); refresh(); };
+  const guard = async (step: () => Promise<void>) => { try { await step(); } catch (error) { if (cancelled()) throw error; } };
   // The summarizer shares this window and needs room for its instruction and
   // output. Every compact request targets half of it; the carried summary and
   // a single capped item can still exceed that softly without reaching the limit.
   // Batches must also fit when Core needs to retry with the current chat model.
-  const tidyWindow=config.tidyWindow??config.contextWindow,summaryBudget=Math.floor(tidyWindow*.5),itemBudget=Math.floor(summaryBudget*.8);
-  const page=(entry:FileEntry)=>{
-    const limit=Math.max(1,Math.min(12000,Math.floor(hard*.1)));
-    manager.appendContextEdit(entry.id,{content:[{type:'text',text:JSON.stringify({notice:'工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.source(ref,offset,limit) 继续读取。',ref:`entry:${entry.id}`,query:`entry:${entry.id}`,...entryPage(entry.id,entryText(entry),0,limit)})}]});
+  const tidyWindow = config.tidyWindow ?? config.contextWindow, summaryBudget = Math.floor(tidyWindow * .5), itemBudget = Math.floor(summaryBudget * .8);
+  const page = (entry: FileEntry) => {
+    const limit = Math.max(1, Math.min(12000, Math.floor(hard * .1)));
+    manager.appendContextEdit(entry.id, { content: [{ type: 'text', text: JSON.stringify({ notice: '工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.source(ref,offset,limit) 继续读取。', ref: `entry:${entry.id}`, query: `entry:${entry.id}`, ...entryPage(entry.id, entryText(entry), 0, limit) }) }] });
   };
-  type ToolResult=Extract<(typeof messages)[number],{role:'toolResult'}>;
-  // Replace one tool body with a short summary; the original entry stays intact.
-  const summarizeResult=async(entry:FileEntry,message:ToolResult,imageMarker='[图片]')=>{
-    const source=[{ref:`entry:${entry.id}`,role:message.role,status:message.isError?'failed':'succeeded',content:message.content.map(part=>isImagePart(part)?{type:'text',text:imageMarker}:part)}];
-    // Alone with a 1024-token answer, a body may use most of the window.
-    if(tokens(source)>Math.floor(tidyWindow*.8)){page(entry);return;}
-    const result=await rpc({type:'compact',summaryKind:'result',entries:snapshot(),inputs:[...projected],text:JSON.stringify(source),firstEntry:entry.id,lastEntry:entry.id,contextTokens:count(),summaryMaxTokens:1024}) as {summary:string;checkpoint:string};
-    if(signal?.aborted)throw new Error('压缩已取消');
-    const content=[{type:'text' as const,text:`工具结果摘要（${message.isError?'失败':'完成'}），原文 entry:${entry.id}：\n${result.summary}`}];
-    if(tokens(content)<tokens(message.content))manager.appendContextEdit(entry.id,{content});
-  };
-  // attachment.read results carry the attachment only in the call; other images have no durable id.
-  const imageMarkers=(items:ReturnType<typeof manager.buildSessionProjection>['entries'])=>{
-    const calls=new Map<string,Record<string,unknown>>();
-    for(const item of items)for(const message of item.messages)if(message.role==='assistant')for(const part of message.content)if(part.type==='toolCall')calls.set(part.id,part.arguments);
-    return (toolCallId:string)=>{const call=calls.get(toolCallId),id=call?.action==='attachment.read'?call.attachmentId:undefined;return typeof id==='string'&&id?`[图片 attachment:${id}]`:'[图片]';};
-  };
-  const projectionOf=()=>new Map(manager.buildSessionProjection().entries.map(item=>[item.sourceEntry.id,item.messages]));
+  const projectionOf = () => new Map(manager.buildSessionProjection().entries.map(item => [item.sourceEntry.id, item.messages]));
   // Summarize in tidy-model-window-sized batches, carrying the running summary forward; an oversized
   // item is split into referenced pieces. The last request has the given kind (an episode archive is
   // produced by the final request, which reads the running summary instead of re-reading earlier batches).
   // A batch's output cap grows with its input; a batch whose summary hits the cap is split in half and retried once.
   // If that fails too the whole fold fails and the caller installs nothing: no partial compaction.
-  const foldBatches=async(source:SourceItem[],finalKind:'history'|'episode',episode?:WorkerEvent['episode'])=>{
-    const items=splitHistoryItems(source,itemBudget);
-    const firstEntry=items[0]?.ref.slice(6);
-    const carried=(done:Folded):SourceItem=>({ref:`checkpoint:${done.checkpoint}`,role:'summary',content:done.summary});
+  const foldBatches = async (source: SourceItem[], finalKind: 'history' | 'episode', episode?: WorkerEvent['episode']) => {
+    const items = splitHistoryItems(source, itemBudget);
+    const firstEntry = items[0]?.ref.slice(6);
+    const carried = (done: Folded): SourceItem => ({ ref: `checkpoint:${done.checkpoint}`, role: 'summary', content: done.summary });
     // One request for the items [from,to) after the carried summary. The failure is remembered by its range.
-    const request=async(carry:Folded|undefined,from:number,to:number,kind:'history'|'episode')=>{
-      const batch:SourceItem[]=[...(carry?[carried(carry)]:[]),...items.slice(from,to)];
-      const target=rangeTarget(firstEntry!,items[to-1].ref.slice(6));
-      try{
-        const folded=await rpc({type:'compact',summaryKind:kind,partialBatch:to<items.length,
-          ...(kind==='episode'&&episode?{episode}:{}),entries:snapshot(),inputs:[...projected],text:JSON.stringify(batch),
-          firstEntry,lastEntry:items[to-1].ref.slice(6),contextTokens:count(),
-          summaryMaxTokens:Math.min(8192,Math.max(2048,Math.ceil(tokens(batch)*.1)))}) as Folded;
+    const request = async (carry: Folded | undefined, from: number, to: number, kind: 'history' | 'episode') => {
+      const batch: SourceItem[] = [...(carry ? [carried(carry)] : []), ...items.slice(from, to)];
+      const target = rangeTarget(firstEntry!, items[to - 1].ref.slice(6));
+      try {
+        const folded = await rpc({
+          type: 'compact', summaryKind: kind, partialBatch: to < items.length,
+          ...(kind === 'episode' && episode ? { episode } : {}), entries: snapshot(), inputs: [...projected], text: JSON.stringify(batch),
+          firstEntry, lastEntry: items[to - 1].ref.slice(6), contextTokens: count(),
+          summaryMaxTokens: Math.min(8192, Math.max(2048, Math.ceil(tokens(batch) * .1))),
+        }) as Folded;
         failedHere.delete(target); // The second half of a split batch can recover the original range.
         return folded;
-      }catch(error){
-        if(!cancelled())recordFailure(target,error);
+      } catch (error) {
+        if (!cancelled()) recordFailure(target, error);
         throw error;
       }
     };
-    let result:Folded|undefined;
-    for(let start=0;start<items.length;){
-      const carry=result?tokens(carried(result)):0;
-      let size=carry,end=start;
-      while(end<items.length&&(end===start||size+tokens(items[end])<=summaryBudget)){size+=tokens(items[end]);end++;}
-      const kind=end>=items.length?finalKind:'history';
-      try{result=await request(result,start,end,kind);}
-      catch(error){
-        if(cancelled()||!(error instanceof Error)||error.message!==OUTPUT_TRUNCATED||end-start<2)throw error;
-        const middle=start+Math.ceil((end-start)/2),half=await request(result,start,middle,'history');
-        if(signal?.aborted)throw new Error('压缩已取消');
-        result=await request(half,middle,end,kind);
+    let result: Folded | undefined;
+    for (let start = 0; start < items.length;) {
+      const carry = result ? tokens(carried(result)) : 0;
+      let size = carry, end = start;
+      while (end < items.length && (end === start || size + tokens(items[end]) <= summaryBudget)) { size += tokens(items[end]); end++; }
+      const kind = end >= items.length ? finalKind : 'history';
+      try { result = await request(result, start, end, kind); }
+      catch (error) {
+        if (cancelled() || !(error instanceof Error) || error.message !== OUTPUT_TRUNCATED || end - start < 2) throw error;
+        const middle = start + Math.ceil((end - start) / 2), half = await request(result, start, middle, 'history');
+        if (signal?.aborted) throw new Error('压缩已取消');
+        result = await request(half, middle, end, kind);
       }
-      if(signal?.aborted)throw new Error('压缩已取消');
-      start=end;
+      if (signal?.aborted) throw new Error('压缩已取消');
+      start = end;
     }
-    if(!result)throw new Error('压缩来源缺失');
+    if (!result) throw new Error('压缩来源缺失');
     return result;
   };
   // Episode boundary. When Core says the input of this run opens a new episode (a 6 h gap or an explicit new
@@ -235,171 +215,223 @@ async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
   // the short "上一段要点", leaving the new episode a clean working context. Archiving never fails the turn:
   // invalid output, a failed summarizer call or a missing source leaves the episode open and the turn goes on.
   // Only a cancellation propagates. Answers only: a maintenance run has no input and so no boundary.
-  const closeEpisode=async()=>{
-    if(episodeDone||maintain||!config.episode)return;
-    episodeDone=true;
-    try{
-      const opening=manager.getBranch().find(entry=>entry.type==='custom_message'&&entry.customType==='nex.input'&&(entry.details as {inputId?:string}|undefined)?.inputId===config.episode!.inputId);
-      if(!opening)return;
-      const entries=manager.buildContextEntries(),index=entries.findIndex(entry=>entry.id===opening.id),earlier=entries.slice(0,Math.max(index,0));
-      if(index<=0||!foldable(earlier,projectionOf()))return;
-      const source=historySource(earlier,projectionOf());
+  const closeEpisode = async () => {
+    if (episodeDone || maintain || localOnly || !config.episode) return;
+    episodeDone = true;
+    try {
+      const opening = manager.getBranch().find(entry => entry.type === 'custom_message' && entry.customType === 'nex.input' && (entry.details as { inputId?: string } | undefined)?.inputId === config.episode!.inputId);
+      if (!opening) return;
+      const entries = manager.buildContextEntries(), index = entries.findIndex(entry => entry.id === opening.id), earlier = entries.slice(0, Math.max(index, 0));
+      if (index <= 0 || !foldable(earlier, projectionOf())) return;
+      const source = historySource(earlier, projectionOf());
       // An archive is not held back by the backoff of a history fold that happens to start at the same entry.
-      if(!source.length||foldBlocked(source,failedHere.keys()))return;
-      const time=(entry:FileEntry|undefined)=>{const value=entry&&entry.type!=='session'?Date.parse(entry.timestamp):NaN;return Number.isFinite(value)?value:Date.now();};
-      const all=snapshot(),firstId=episodeStart(all,earlier[0]);
-      const result=await foldBatches(source,'episode',{firstEntry:firstId,lastEntry:earlier.at(-1)!.id,startedAt:time(all.find(entry=>entry.type!=='session'&&entry.id===firstId)),endedAt:time(earlier.at(-1))});
-      manager.appendCompaction(result.summary,opening.id,count(),{checkpoint:result.checkpoint,sourceFirst:earlier[0].id,sourceLast:earlier.at(-1)!.id,episode:result.episode});
+      if (!source.length || foldBlocked(source, failedHere.keys())) return;
+      const time = (entry: FileEntry | undefined) => { const value = entry && entry.type !== 'session' ? Date.parse(entry.timestamp) : NaN; return Number.isFinite(value) ? value : Date.now(); };
+      const all = snapshot(), firstId = episodeStart(all, earlier[0]);
+      const result = await foldBatches(source, 'episode', { firstEntry: firstId, lastEntry: earlier.at(-1)!.id, startedAt: time(all.find(entry => entry.type !== 'session' && entry.id === firstId)), endedAt: time(earlier.at(-1)) });
+      manager.appendCompaction(result.summary, opening.id, count(), { checkpoint: result.checkpoint, sourceFirst: earlier[0].id, sourceLast: earlier.at(-1)!.id, episode: result.episode });
       await save();
-    }catch(error){
-      if(cancelled())throw error;
+    } catch (error) {
+      if (cancelled()) throw error;
     }
   };
-  // 0. A single oversized text result cannot be sent to the summarizer either: page it, keeping the raw entry.
-  const pageOversized=async()=>{
-    const resultBudget=hard-overhead-promptTokens-tokens(brokerParameters)-tokens(brokerDescription)-extraToolTokens-4096;
-    let paged=false;
-    for(const {sourceEntry,messages:projectedMessages} of manager.buildSessionProjection().entries){
-      const message=projectedMessages[0];
-      if(sourceEntry.type!=='message'||message?.role!=='toolResult'||tokens(message.content)<=resultBudget)continue;
-      page(sourceEntry);paged=true;
+  if (!localOnly) await closeEpisode();
+  const pressure = contextPressure(count(), config.contextWindow, limits);
+  const urgent = localOnly || pressure === 'urgent' || pressure === 'overflow';
+  const target = maintain ? limits.target : Math.floor(config.contextWindow * (!localOnly && pressure === 'tidy' ? .6 : .35));
+  const aboveTarget = () => level() > target || (!trusted && count() >= ceiling);
+  const aboveSoft = () => level() > soft || (!trusted && count() >= ceiling);
+  // Background work and light cleanup honor backoff. A foreground fold gets one fresh attempt.
+  const respectBackoff = maintain || pressure === 'tidy';
+  // 0. A single oversized text result cannot fit either: page it, keeping the raw entry.
+  const pageOversized = async () => {
+    const fixed = overhead + promptTokens + tokens(brokerParameters) + tokens(brokerDescription) + extraToolTokens;
+    const resultBudget = hard - effectiveTokens(fixed, limits) - 4096;
+    let paged = false;
+    for (const { sourceEntry, messages: projectedMessages } of manager.buildSessionProjection().entries) {
+      const message = projectedMessages[0];
+      if (sourceEntry.type !== 'message' || message?.role !== 'toolResult' || effectiveTokens(tokens(message.content), limits) <= resultBudget) continue;
+      page(sourceEntry); paged = true;
     }
-    if(paged)await save();
+    if (paged) await save();
   };
-  // 1. Individual digests of large results of turns older than the latest completed one (it and the current turn
-  // stay complete: "continue comparing that list" needs the detail). A maintenance run has no input of its own
-  // and keeps the latest completed turn, as the next turn will.
+  // 1. Local collapse of large tool results of turns older than the latest completed one (it and the current turn
+  // stay complete: "continue comparing that list" needs the detail). Collapses all eligible results at once with a
+  // single snapshot so the prompt cache is not invalidated repeatedly.
   const olderScope = (items: ReturnType<typeof manager.buildSessionProjection>['entries']) => {
-    const older = hygieneScope(items,maintain);
+    const older = hygieneScope(items, maintain);
     if (older && !maintain) {
       const current = tailCut(items.map(item => item.sourceEntry), 0, undefined, liveInputs);
       for (const item of items.slice(current)) older.delete(item.sourceEntry.id);
     }
     return older;
   };
-  const digestOlder=async()=>{
-    const items=manager.buildSessionProjection().entries,older=olderScope(items);
-    if(!older)return;
-    const marker=imageMarkers(items);
-    for(const item of digestCandidates(items,older,editedTargets(manager.getBranch()),skip)){
-      if(!aboveTarget())break;
-      const entry=item.sourceEntry,message=item.messages[0];
-      if(message?.role!=='toolResult')continue;
-      const before=manager.getBranch().length;
-      try{
-        await summarizeResult(entry,message,marker(message.toolCallId));
-        if(manager.getBranch().length!==before)await save();
-      }catch(error){
-        if(cancelled())throw error;
-        recordFailure(entryTarget(entry.id),error);
-      }
+  type CollapsePlan = { edits: Array<{ id: string; content: Array<{ type: 'text'; text: string }> }>; saving: number };
+  const olderCollapsePlan = (): CollapsePlan => {
+    const items = manager.buildSessionProjection().entries, older = olderScope(items);
+    if (!older) return { edits: [], saving: 0 };
+    const marker = imageMarkers(items);
+    const edits: CollapsePlan['edits'] = [];
+    let saving = 0;
+    for (const item of collapseCandidates(items, older, editedTargets(manager.getBranch()))) {
+      const message = item.messages[0];
+      if (message?.role !== 'toolResult') continue;
+      const content = collapseToolResult(item.sourceEntry.id, message, marker(message.toolCallId));
+      if (!content) continue;
+      const delta = tokens(message.content) - tokens(content);
+      if (delta <= 0) continue;
+      edits.push({ id: item.sourceEntry.id, content });
+      saving += delta;
     }
+    return { edits, saving };
+  };
+  const collapseOlder = async (existing?: CollapsePlan) => {
+    const plan = existing ?? olderCollapsePlan();
+    if (!plan.edits.length) return;
+    for (const edit of plan.edits) manager.appendContextEdit(edit.id, { content: edit.content });
+    await save();
   };
   // 2. Older history folded into a summary at a turn boundary.
   let folded = false;
-  const foldHistory=async(warm=false)=>{
-    const entries=manager.buildContextEntries();
+  const foldHistory = async (warm = false) => {
+    const entries = manager.buildContextEntries();
     // Use the same conservative estimator for both trigger and retained tail.
     // Cuts are only at user turns, never between a tool call and its result.
-    const projection=projectionOf();
-    const index=tailCut(entries,tailBudgetFor(limits,promptTokens,extraToolTokens),projection,liveInputs);
-    const first=entries[index];
-    const earlier=entries.slice(0,index);
+    const projection = projectionOf();
+    const index = tailCut(entries, tailBudgetFor(limits, promptTokens, extraToolTokens), projection, liveInputs);
+    const first = entries[index];
+    const earlier = entries.slice(0, index);
     // A leading summary alone is not folded into a summary of itself.
-    if(!first||!foldable(earlier,projection)||(!warm&&compressionOffline))return;
-    const original=historySource(earlier,projection);
-    if(!original.length||foldBlocked(original,respectBackoff?[...retryable,...failedHere.keys()]:failedHere.keys()))return;
+    if (!first || !foldable(earlier, projection) || (!warm && compressionOffline)) return;
+    const original = historySource(earlier, projection);
+    if (!original.length || foldBlocked(original, respectBackoff ? [...retryable, ...failedHere.keys()] : failedHere.keys())) return;
     const install = async (result: Folded) => {
-      if(cancelled())throw new Error('压缩已取消');
-      manager.appendCompaction(result.summary,first.id,count(),{checkpoint:result.checkpoint,sourceFirst:earlier[0].id,sourceLast:earlier.at(-1)!.id});
-      folded=true;
-      config.cacheReceipt=undefined;
+      if (cancelled()) throw new Error('压缩已取消');
+      manager.appendCompaction(result.summary, first.id, count(), { checkpoint: result.checkpoint, sourceFirst: earlier[0].id, sourceLast: earlier.at(-1)!.id });
+      folded = true;
+      config.cacheReceipt = undefined;
       await save();
     };
     if (warm) {
       if (!prefixSummary || prefixUnavailable || maintain) return;
-      const prefix=clean(earlier.flatMap(entry=>projection.get(entry.id)??[]));
-      const size=tokens(prefix);
-      const cap=Math.min(8192,config.maxOutputTokens,Math.max(2048,Math.ceil(size*.1)));
-      if (!canReusePrefix(config.cacheReceipt, size*calibration, Date.now()) ||
-          size+cap+overhead>=config.contextWindow || size>=ceiling) return;
-      const prepared=await prefixSummary(prefix,original.map(item=>item.ref),cap,signal);
+      const prefix = clean(earlier.flatMap(entry => projection.get(entry.id) ?? []));
+      const size = tokens(prefix);
+      const prefixUsed = effectiveTokens(size + overhead, limits);
+      const cap = Math.min(8192, config.maxOutputTokens, Math.max(2048, Math.ceil(effectiveTokens(size, limits) * .1)));
+      if (!canReusePrefix(config.cacheReceipt, size * calibration, Date.now()) ||
+          prefixUsed + cap + 256 > config.contextWindow || prefixUsed >= ceiling) return;
+      const prepared = await prefixSummary(prefix, original.map(item => item.ref), cap, signal);
       if (cancelled()) throw new Error('压缩已取消');
-      if (!prepared) { prefixUnavailable=true; return; }
-      const result=await rpc({type:'compact',summaryKind:'history',entries:snapshot(),inputs:[...projected],
-        text:JSON.stringify(original),firstEntry:original[0].ref.slice(6),lastEntry:original.at(-1)!.ref.slice(6),
-        contextTokens:count(),...prepared}) as Folded;
+      if (!prepared) { prefixUnavailable = true; return; }
+      const result = await rpc({
+        type: 'compact', summaryKind: 'history', entries: snapshot(), inputs: [...projected],
+        text: JSON.stringify(original), firstEntry: original[0].ref.slice(6), lastEntry: original.at(-1)!.ref.slice(6),
+        contextTokens: count(), ...prepared,
+      }) as Folded;
       await install(result);
       return;
     }
-    // A backlog (for example, history accepted under earlier projection
-    // rules) can far exceed the window. Dominant tool bodies get their own
-    // summaries first so the turn summary keeps the rest of the history.
-    const edited=editedTargets(manager.getBranch());
-    const before=new Set(earlier.map(entry=>entry.id));
-    for(const {sourceEntry,messages:projectedMessages} of manager.buildSessionProjection().entries){
-      const message=projectedMessages[0];
-      if(!before.has(sourceEntry.id)||sourceEntry.type!=='message'||message?.role!=='toolResult'||edited.has(sourceEntry.id)||tokens(message.content)<=summaryBudget/4||skip(entryTarget(sourceEntry.id)))continue;
-      try{await summarizeResult(sourceEntry,message);await save();}
-      catch(error){if(cancelled())throw error;recordFailure(entryTarget(sourceEntry.id),error);}
+    // A backlog (for example, history accepted under earlier projection rules) can far exceed
+    // the summarizer window. Collapse dominant tool bodies locally first so the turn summary
+    // keeps the rest of the history without calling the model per result.
+    const items = manager.buildSessionProjection().entries;
+    const edited = editedTargets(manager.getBranch());
+    const before = new Set(earlier.map(entry => entry.id));
+    const marker = imageMarkers(items);
+    let collapsed = false;
+    for (const { sourceEntry, messages: projectedMessages } of items) {
+      const message = projectedMessages[0];
+      if (!before.has(sourceEntry.id) || sourceEntry.type !== 'message' || message?.role !== 'toolResult' || edited.has(sourceEntry.id) || tokens(message.content) <= summaryBudget / 4) continue;
+      const content = collapseToolResult(sourceEntry.id, message, marker(message.toolCallId));
+      if (!content) continue;
+      manager.appendContextEdit(sourceEntry.id, { content });
+      collapsed = true;
     }
-    const source=historySource(earlier,projectionOf());
+    if (collapsed) await save();
+    const source = historySource(earlier, projectionOf());
     // Core persists source snapshot and checkpoint before the worker changes
     // projection. Failure leaves the preceding projection intact.
-    if(!source.length||compressionOffline)return;
-    const result=await foldBatches(source,'history');
+    if (!source.length || compressionOffline) return;
+    const result = await foldBatches(source, 'history');
     await install(result);
   };
   // 3. Images of older turns become text markers; the original entries keep the bytes.
-  const markOldImages=async()=>{
-    const items=manager.buildSessionProjection().entries,older=olderScope(items);
-    if(!older)return;
-    const marker=imageMarkers(items);
-    let changed=false;
-    for(const item of imageCandidates(items,older)){
-      const entry=item.sourceEntry,message=item.messages[0];
-      if(!message||(message.role!=='user'&&message.role!=='toolResult'&&message.role!=='custom')||!Array.isArray(message.content))continue;
-      const text=message.role==='toolResult'?marker(message.toolCallId):'[图片]';
-      manager.appendContextEdit(entry.id,{content:message.content.map(part=>isImagePart(part)?{type:'text' as const,text}:part) as never});
-      changed=true;
+  const markOldImages = async () => {
+    const items = manager.buildSessionProjection().entries, older = olderScope(items);
+    if (!older) return;
+    const marker = imageMarkers(items);
+    let changed = false;
+    for (const item of imageCandidates(items, older)) {
+      const entry = item.sourceEntry, message = item.messages[0];
+      if (!message || (message.role !== 'user' && message.role !== 'toolResult' && message.role !== 'custom') || !Array.isArray(message.content)) continue;
+      const text = message.role === 'toolResult' ? marker(message.toolCallId) : '[图片]';
+      manager.appendContextEdit(entry.id, { content: message.content.map(part => isImagePart(part) ? { type: 'text' as const, text } : part) as never });
+      changed = true;
     }
-    if(changed)await save();
+    if (changed) await save();
   };
-  // 4. Last resort for a request that still does not fit: preserve the user's exact inputs, the newest
-  // tool-call group, and any explicitly retrieved originals in this turn. Only older result bodies
-  // become useful summaries; their call/result metadata remains paired.
-  const trimCurrentTurn=async()=>{
-    const projectedEntries=manager.buildSessionProjection().entries;
-    const start=tailCut(projectedEntries.map(item=>item.sourceEntry),0,undefined,liveInputs);
-    const keep=protectedResults(projectedEntries,start);
-    const edited=editedTargets(manager.getBranch());
-    for(const [index,item] of projectedEntries.entries()){
-      if(!aboveTarget())break;
-      const entry=item.sourceEntry,message=item.messages[0];
-      if(entry.type!=='message'||message?.role!=='toolResult'||edited.has(entry.id)||keep(index,message.toolCallId)||tokens(message.content)<2048||skip(entryTarget(entry.id)))continue;
-      try{await summarizeResult(entry,message);await save();}
-      catch(error){if(cancelled())throw error;recordFailure(entryTarget(entry.id),error);}
+  // 4. Last resort for urgent/overflow requests: preserve the user's exact inputs, the newest
+  // tool-call group, and any explicitly retrieved originals in this turn. Earlier large result bodies
+  // in the current turn are collapsed locally; their call/result metadata remains paired.
+  const trimCurrentTurn = async () => {
+    const projectedEntries = manager.buildSessionProjection().entries;
+    const start = tailCut(projectedEntries.map(item => item.sourceEntry), 0, undefined, liveInputs);
+    const keep = protectedResults(projectedEntries, start);
+    const edited = editedTargets(manager.getBranch());
+    const marker = imageMarkers(projectedEntries);
+    let changed = false;
+    for (let index = start; index < projectedEntries.length; index++) {
+      const item = projectedEntries[index];
+      const entry = item.sourceEntry, message = item.messages[0];
+      if (entry.type !== 'message' || message?.role !== 'toolResult' || edited.has(entry.id) || keep(index, message.toolCallId) || tokens(message.content) <= COLLAPSE_TOKENS) continue;
+      const content = collapseToolResult(entry.id, message, marker(message.toolCallId));
+      if (!content) continue;
+      manager.appendContextEdit(entry.id, { content });
+      changed = true;
     }
+    if (changed) await save();
   };
-  await closeEpisode();
-  const reduce = maintain ? aboveSoft() : pressure !== 'none' && aboveTarget();
-  if (reduce) {
-    const full = maintain || pressure !== 'tidy';
-    if (!maintain && full && config.cacheReceipt && !unfit()) await guard(() => foldHistory(true));
-    if (full && aboveTarget()) await guard(pageOversized);
-    if (aboveTarget()) await guard(digestOlder);
-    if (full && !folded && aboveTarget()) await guard(foldHistory);
-    if (full || aboveTarget()) await guard(markOldImages);
-    if (!maintain && urgent && aboveTarget()) await guard(trimCurrentTurn);
+  const beforeCount = count();
+  if (localOnly) {
+    await guard(pageOversized);
+    await guard(() => collapseOlder());
+    await guard(markOldImages);
+    await guard(trimCurrentTurn);
+  } else if (maintain) {
+    if (aboveSoft()) {
+      if (aboveTarget()) await guard(pageOversized);
+      if (aboveTarget()) await guard(() => collapseOlder());
+      if (!folded && aboveTarget()) await guard(foldHistory);
+      await guard(markOldImages);
+    }
+  } else if (pressure === 'tidy') {
+    const plan = olderCollapsePlan();
+    if (plan.edits.length && plan.saving * calibration >= config.contextWindow * .05) {
+      await guard(() => collapseOlder(plan));
+      if (aboveTarget()) await guard(markOldImages);
+    }
+  } else if (pressure !== 'none') {
+    const plan = olderCollapsePlan();
+    const collapseEnough = plan.edits.length > 0 && contextPressure(count() - plan.saving, config.contextWindow, limits) === 'none';
+    if (collapseEnough) {
+      await guard(() => collapseOlder(plan));
+    } else {
+      if (config.cacheReceipt && !unfit()) await guard(() => foldHistory(true));
+      if (aboveTarget()) await guard(pageOversized);
+      if (aboveTarget()) await guard(() => collapseOlder());
+      if (!folded && aboveTarget()) await guard(foldHistory);
+      await guard(markOldImages);
+      if (urgent && aboveTarget()) await guard(trimCurrentTurn);
+    }
   }
   refresh();
-  if (!maintain && urgent && (unfit() || level() >= config.contextWindow * .85)) {
-    const items=manager.buildSessionProjection().entries;
-    const start=tailCut(items.map(item=>item.sourceEntry),0,undefined,liveInputs);
-    const goal=Math.min(target/calibration, ceiling*.8);
-    refresh(localContext(items,start,count()-goal));
+  if (!maintain && urgent && (unfit() || level() >= config.contextWindow * .85 || (localOnly && count() >= beforeCount))) {
+    const items = manager.buildSessionProjection().entries;
+    const start = tailCut(items.map(item => item.sourceEntry), 0, undefined, liveInputs);
+    const goal = trusted ? target / calibration : Math.min(target / calibration, ceiling * .8);
+    refresh(localContext(items, start, Math.max(1, count() - goal)));
   }
-  return {messages,count,level,unfit,calibration,hard:Math.min(hard,ceiling),ceiling,window:config.contextWindow};
+  return { messages, count, level, unfit, calibration, trusted, hard: Math.min(hard, ceiling), ceiling, window: config.contextWindow };
 }
 // Background maintenance: the reduction a turn would start with, run ahead of the turn.
 async function runMaintenance(){
@@ -411,6 +443,8 @@ async function runMaintenance(){
 
 async function main(value: WorkerConfig) {
   config = value;
+  taskCalibration = reductionLimits(config).calibration;
+  retryLocalOnly = false;
   retryable = new Set(config.blocked ?? []);
   mkdirSync(config.dir, { recursive: true });
   const cwd = path.join(config.dir, "work"), agentDir = path.join(config.dir, "pi");
@@ -573,16 +607,18 @@ async function main(value: WorkerConfig) {
   const transform=session.agent.transformContext;
   session.agent.transformContext=async (_messages,signal)=>{
     refreshExtensionState();
-    const state=await reduceContext(signal,false);
+    const localOnly = retryLocalOnly;
+    retryLocalOnly = false;
+    const state=await reduceContext(signal,false,localOnly);
     // Only a request that cannot fit the input budget is an error: after the reductions that could be made
     // (failed ones are skipped and leave their originals), or when there was nothing to reduce. Being above the
     // soft threshold or the target is not.
-    // Name the limit that was actually hit: the calibrated count against the input limit, or the raw count against
-    // 90% of the window. Read by the user (on a job's failure card) and by the model, so it leads in plain words.
+    // Name the limit that was actually hit: the calibrated count against the input limit, or (when calibration
+    // is untrusted) the raw count against 90% of the window.
     if(state.unfit()){
       const wan=(value:number)=>`${(value/10_000).toFixed(1)} 万`;
-      const detail=state.level()>=state.hard?`约 ${wan(state.level())} Token，上限 ${wan(state.hard)}`:`约 ${wan(state.count())} Token，已到模型窗口 ${wan(state.window)}的九成`;
-      // An earlier failed digest may already be covered by a successful history fold.
+      const detail=state.trusted||state.level()>=state.hard?`约 ${wan(state.level())} Token，上限 ${wan(state.hard)}`:`约 ${wan(state.count())} Token，已到模型窗口 ${wan(state.window)}的九成`;
+      // An earlier failed fold may already be covered by a successful compaction.
       const live=new Set(manager.buildContextEntries().map(entry=>entry.id));
       const failure=[...failedHere].findLast(([target])=>live.has(targetStart(target)));
       if(failure){
@@ -622,10 +658,17 @@ async function main(value: WorkerConfig) {
     if (event.type === "message_end" && event.message.role === "assistant") {
       startsParagraph = streamedLength > 0;
       const usage=event.message.usage;
-      if (event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted') {
+      const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+      const overflow = isContextOverflow(event.message, config.contextWindow, httpFailure?.status);
+      const succeeded = event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted' && !overflow;
+      if (succeeded) {
         config.cacheReceipt={at:Date.now(),tokens:usage.cacheRead+usage.cacheWrite};
+        // Conservatively recalibrate within this task only; DB persistence remains in Core.
+        if (requestEstimate !== undefined && requestEstimate >= CALIBRATION.minEstimate && Number.isFinite(inputTokens) && inputTokens > 0) {
+          taskCalibration = Math.max(taskCalibration, inputTokens / requestEstimate);
+        }
       }
-      send({ type: "snapshot", invokeId: activeInvoke, inputTokens: event.message.usage.input + event.message.usage.cacheRead + event.message.usage.cacheWrite, estimatedTokens: requestEstimate, cacheRead:event.message.usage.cacheRead,cacheWrite:event.message.usage.cacheWrite,outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
+      send({ type: "snapshot", invokeId: activeInvoke, inputTokens, estimatedTokens: requestEstimate, cacheRead:event.message.usage.cacheRead,cacheWrite:event.message.usage.cacheWrite,outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" || overflow ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
     }
     if (event.type === "tool_execution_start" && !event.parentToolCallId && event.toolName !== "broker" && !isBridgedExtensionTool(event.toolName)) {
       const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === event.toolCallId));
@@ -677,10 +720,12 @@ async function main(value: WorkerConfig) {
       });
       const estimated = tokens(payload);
       requestEstimate = estimated;
-      const available = Math.floor(config.contextWindow - estimated - 256);
+      const limits = reductionLimits({ ...config, calibration: taskCalibration });
+      const used = Math.ceil(effectiveTokens(estimated, limits));
+      const available = Math.floor(config.contextWindow - used - 256);
       const outputKey = config.provider !== 'anthropic' && payload.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
       const requested = Number(payload[outputKey] ?? config.maxOutputTokens);
-      if (available < 256 || (purpose === 'compact' && (estimated >= config.contextWindow * .9 || available < requested))) {
+      if (available < 256 || (purpose === 'compact' && (used >= limits.ceiling || available < requested))) {
         throw new Error('当前请求超出上下文窗口，原文已保留');
       }
       payload[outputKey] = Math.min(requested, available);
@@ -708,7 +753,9 @@ async function main(value: WorkerConfig) {
     const instruction = '仅整理以上历史，不执行工具，不回答旧请求，不推断授权。保留用户目标、有效约束、决定、工具结果与未完成事项。' +
       '仅输出 JSON {"history":"分段历史摘要"}。下列引用按消息顺序排列，按需引用原文。\n' + refs.join(' ');
     const messages = convertToLlm([...prefix, { role: 'user', content: instruction, timestamp: Date.now() }]);
-    if (tokens(messages) + maxTokens + CONTEXT_OVERHEAD >= config.contextWindow) return;
+    const limits = reductionLimits({ ...config, calibration: taskCalibration });
+    const summaryUsed = effectiveTokens(tokens(messages) + CONTEXT_OVERHEAD, limits);
+    if (summaryUsed + maxTokens + 256 > config.contextWindow || summaryUsed >= limits.ceiling) return;
     purpose = 'compact';
     activeInvoke = undefined;
     let receipt: WorkerEvent = { type: 'snapshot', purpose: 'compact', modelStatus: 'failed', inputTokens: 0, outputTokens: 0 };
@@ -741,25 +788,46 @@ async function main(value: WorkerConfig) {
       if (invokeId && !stopped) await rpc({ ...receipt, invokeId });
     }
   };
+  let overflowRetried = false;
   try {
-    await session.agent.continue();
-    const last = manager.buildSessionContext().messages.at(-1);
-    if (last?.role !== "assistant" || last.stopReason !== "stop") {
+    for (;;) {
+      await session.agent.continue();
+      const last = manager.buildSessionContext().messages.at(-1);
+      if (last?.role === "assistant" && last.stopReason === "stop") {
+        const result = last.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+        // Only entries actually consumed by the SDK are acknowledged, not the
+        // volatile steering queue. New input arriving at this boundary stays pending.
+        const inputs = manager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "nex.input").map((e) => (e as { details?: { inputId?: string } }).details?.inputId).filter((x): x is string => typeof x === "string");
+        manager.appendCustomEntry("nex.settled", { inputs, text: result });
+        // Wait for Core's durable acknowledgement before closing IPC. A large
+        // snapshot can otherwise still be buffered when the process disconnects.
+        await rpc({ type: "done", entries: snapshot(), inputs, text: result, progressLength: finalStart });
+        break;
+      }
+      const overflow = !requestFailure && last?.role === "assistant" && isContextOverflow(last, config.contextWindow, httpFailure?.status);
+      if (overflow && !overflowRetried && !stopped && streamedLength === finalStart) {
+        const failedEntry = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message === last)
+          ?? manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "stop");
+        if (failedEntry) {
+          overflowRetried = true;
+          if (requestEstimate !== undefined && requestEstimate > 0) {
+            taskCalibration = Math.max(taskCalibration, config.contextWindow / requestEstimate);
+          }
+          manager.appendContextEdit(failedEntry.id, null);
+          await rpc({ type: "snapshot", entries: snapshot() });
+          session.agent.state.messages = manager.buildSessionProjection().messages;
+          retryLocalOnly = true;
+          continue;
+        }
+      }
       if (httpFailure?.status === 503 || httpFailure?.status === 529) throw new Error(SERVICE_BUSY);
       if (httpFailure?.status === 504) throw new Error(`模型服务返回 504。请求地址：${httpFailure.address}`);
       if (httpFailure && httpFailure.status >= 500) throw new Error(`模型服务连接失败（HTTP ${httpFailure.status}）。请求地址：${httpFailure.address}`);
       const detail = last?.role === "assistant" ? last.errorMessage ?? "Model did not finish" : "Model did not finish";
       if (httpFailure?.status === 404) throw new Error(`模型服务返回 404。请求地址：${httpFailure.address}。请检查 API 基础地址（OpenAI 兼容地址通常包含 /v1）、API 协议和模型 ID。`);
+      if (overflow) throw new Error("内容超出模型上下文长度，原文已保留，请缩短内容或换用窗口更大的模型。");
       throw requestFailure ?? new Error(detail);
     }
-    const result = last.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
-    // Only entries actually consumed by the SDK are acknowledged, not the
-    // volatile steering queue. New input arriving at this boundary stays pending.
-    const inputs = manager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "nex.input").map((e) => (e as { details?: { inputId?: string } }).details?.inputId).filter((x): x is string => typeof x === "string");
-    manager.appendCustomEntry("nex.settled", { inputs, text: result });
-    // Wait for Core's durable acknowledgement before closing IPC. A large
-    // snapshot can otherwise still be buffered when the process disconnects.
-    await rpc({ type: "done", entries: snapshot(), inputs, text: result, progressLength: finalStart });
   } catch (error) { throw requestFailure ?? error; }
   finally { globalThis.fetch = originalFetch; session.dispose(); }
 }
