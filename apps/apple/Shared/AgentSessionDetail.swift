@@ -2867,7 +2867,19 @@ struct AgentSessionDetail: View {
         }
         #endif
 
-        if let activeModalCard, !modalMinimized {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone, !modalMinimized {
+            ConversationWaitingOverlay(
+                agents: model, workspace: workspace,
+                candidates: pendingCards.map { WaitingItem($0.view) }.filter { !$0.board.isSecretRequest }
+            ) { discuss in
+                minimizedRequestID = pendingCards.first?.id
+                if discuss { discussionFocusRequest += 1 }
+            }
+            .id(requestKey)
+        }
+        #endif
+        if let activeModalCard, !modalMinimized, !AgentSessionLayout.isPhone {
             #if os(iOS)
             let modalAlignment: Alignment = .bottom
             #else

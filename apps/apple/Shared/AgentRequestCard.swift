@@ -90,6 +90,10 @@ struct AgentRequestCard: View {
     var onMinimize: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
+    #if os(iOS)
+    var phone: WaitingActions?
+    @State private var armedStep: Int?
+    #endif
     @State private var selection: CliRequestStore.Selection = [:]
     @State private var other: CliRequestStore.OtherAnswers = [:]
     @State private var step = 0
@@ -111,17 +115,15 @@ struct AgentRequestCard: View {
         let state = model.cardState(record)
         let open = state == .pending
         Group {
-            if (request.kind == .secretFill || request.kind == .secretReveal), let card = request.secret {
-                SecretCardPanel(card: card, client: model.currentClient, compact: true)
-            } else if state == .expired, let onRetry {
-                lapsedCard(onRetry: onRetry, onDismiss: onDismiss)
-            } else if !open {
-                resolvedPill(state)
-            } else if request.kind == .question {
-                questionIsland
+            #if os(iOS)
+            if let phone {
+                phoneContent(phone)
             } else {
-                permissionIsland
+                standardContent(state, open: open)
             }
+            #else
+            standardContent(state, open: open)
+            #endif
         }
         .chatFeedback(.confirmation, trigger: busy != nil) { _, started in started }
         .onChange(of: request.id) { _, _ in
@@ -148,6 +150,22 @@ struct AgentRequestCard: View {
         #endif
         .sheet(item: $detailItem) { item in
             requestDetailSheet(item)
+        }
+    }
+
+    @ViewBuilder private func standardContent(_ state: CliCardState, open: Bool) -> some View {
+        Group {
+            if (request.kind == .secretFill || request.kind == .secretReveal), let card = request.secret {
+                SecretCardPanel(card: card, client: model.currentClient, compact: true)
+            } else if state == .expired, let onRetry {
+                lapsedCard(onRetry: onRetry, onDismiss: onDismiss)
+            } else if !open {
+                resolvedPill(state)
+            } else if request.kind == .question {
+                questionIsland
+            } else {
+                permissionIsland
+            }
         }
     }
 
@@ -919,13 +937,27 @@ struct AgentRequestCard: View {
     private func submit(_ decision: CliDecision, always: Bool = false) {
         guard busy == nil else { return }
         cancelPendingAdvance()
+        #if os(iOS)
+        if let phone {
+            guard model.requests.pending(request.key, now: PhoneWaitingInbox.now).contains(where: { $0.view == request }),
+                  request.expiresAt > PhoneWaitingInbox.now,
+                  request.kind != .permission || request.fullPermissionDetail != nil else { return }
+            phone.busy(true)
+        }
+        #endif
         busy = decision
         busyAlways = always
         error = ""
         Task {
             do {
                 try await model.answer(request, decision: decision, selection: selection, other: other, always: always)
-                if decision == .discuss { onDiscuss?() }
+                if decision == .discuss {
+                    onDiscuss?()
+                } else {
+                    #if os(iOS)
+                    phone?.answered()
+                    #endif
+                }
             } catch {
                 let message = CliAgentsModel.answerErrorText(error)
                 self.error = message
@@ -933,7 +965,116 @@ struct AgentRequestCard: View {
                     onGuidanceError?(message)
                 }
             }
+            #if os(iOS)
+            phone?.busy(false)
+            #endif
             busy = nil; busyAlways = false
         }
     }
 }
+
+#if os(iOS)
+private extension AgentRequestCard {
+    func phoneContent(_ actions: WaitingActions) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if request.kind == .question, let questions = request.questions, questions.indices.contains(step) {
+                phoneQuestion(questions, actions)
+                    .disabled(armedStep != step)
+                    .task(id: step) {
+                        armedStep = nil
+                        try? await Task.sleep(for: .milliseconds(500))
+                        if !Task.isCancelled { armedStep = step }
+                    }
+            } else if let detail = request.fullPermissionDetail {
+                WaitingHeading(title: request.permissionHeading)
+                if let reason = request.reviewReason {
+                    Text(reason).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.bottom, 8)
+                }
+                if let diffs = CliToolEdits.permissionDiffs(tool: request.tool, detail: detail) {
+                    ForEach(Array(diffs.enumerated()), id: \.offset) { _, file in
+                        DiffBlockView(file: file).padding(.bottom, 8)
+                    }
+                }
+                WaitingDetail(text: detail, limit: actions.limit)
+                WaitingDecisionButtons(deny: { submit(.deny) }, allow: { submit(.allow) })
+                WaitingLinks {
+                    Button("稍后", action: actions.later)
+                    Button("打开会话", action: actions.open)
+                    Button("先聊两句") { submit(.discuss) }
+                    if request.offersAlways {
+                        Button("本会话都允许") { submit(.allow, always: true) }
+                    }
+                }
+            } else {
+                WaitingHeading(title: WaitingItem(request).line)
+                WaitingLinks { Button("打开会话", action: actions.open) }
+            }
+            if !error.isEmpty { Text(error).font(Theme.font(13)).foregroundStyle(Theme.danger) }
+        }
+    }
+
+    func phoneQuestion(_ questions: [CliQuestion], _ actions: WaitingActions) -> some View {
+        let entry = questions[step]
+        let index = step
+        let multi = questions.count > 1
+        let custom = selection[index]?.contains(CliRequestStore.otherChoice) == true
+        let canAdvance = CliRequestStore.questionAnswered(entry, index: index, selection: selection, other: other)
+        let complete = CliRequestStore.answersComplete(questions, selection, other: other)
+        let direct = !multi && !entry.multiSelect
+        return VStack(alignment: .leading, spacing: 0) {
+            WaitingHeading(title: (multi ? "\(index + 1)/\(questions.count)  " : "") + entry.question
+                           + (entry.multiSelect ? "（可多选）" : ""))
+            VStack(spacing: 8) {
+                ForEach(Array(entry.options.enumerated()), id: \.offset) { _, option in
+                    HStack {
+                        WaitingOption(label: option.label, description: option.description,
+                                      selected: selection[index]?.contains(option.label) == true) {
+                            if direct {
+                                selection = [index: [option.label]]
+                                other = [:]
+                                submit(.allow)
+                            } else {
+                                selectOption(label: option.label, at: index, question: entry, multiQ: multi, total: questions.count)
+                            }
+                        }
+                        if option.label.count > 26 || (option.description?.count ?? 0) > 26 {
+                            Button("详情") {
+                                cancelPendingAdvance()
+                                detailItem = .init(requestID: request.id, questionIndex: index, title: "选项详情",
+                                                   text: option.label, description: option.description, mono: false, pickLabel: option.label)
+                            }.font(Theme.font(13)).frame(minWidth: 44, minHeight: 44)
+                        }
+                    }
+                }
+                if custom || entry.options.isEmpty {
+                    TextField("输入回复…", text: otherBinding(index), axis: .vertical)
+                        .font(Theme.font(15)).lineLimit(1...5)
+                        .padding(14).background(Theme.inset, in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+            WaitingLinks {
+                if request.tool != "TerminalPrompt" && entry.allowOther && !entry.options.isEmpty {
+                    Button("自己写") {
+                        cancelPendingAdvance()
+                        selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: entry.multiSelect)
+                    }
+                }
+                if index > 0 { Button("上一题") { goToStep(index - 1, total: questions.count) } }
+                if index < questions.count - 1 {
+                    Button(entry.optional && !canAdvance ? "跳过本题" : "下一题") { goToStep(index + 1, total: questions.count) }
+                        .disabled(!canAdvance && !entry.optional)
+                } else if !direct || custom || entry.options.isEmpty || complete {
+                    Button("提交") { submit(.allow) }.disabled(!complete).foregroundStyle(complete ? Theme.brand : Theme.muted)
+                }
+                Button("稍后", action: actions.later)
+                Button("打开会话", action: actions.open)
+                Menu("更多") {
+                    Button("先聊两句") { submit(.discuss) }
+                    Button("跳过") { submit(.skip) }
+                    Button("拒绝") { submit(.deny) }
+                }
+            }
+        }
+    }
+}
+#endif
