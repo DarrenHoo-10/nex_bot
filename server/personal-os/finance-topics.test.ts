@@ -115,7 +115,7 @@ it('recovers durable FIFO after restart and refuses to replay a task with unknow
   expect(app.store.get('SELECT status FROM tasks WHERE id=?',long.taskId)?.status).toBe('succeeded');
   expect(app.store.all('SELECT id FROM tool_calls WHERE task_id=?',long.taskId)).toHaveLength(12);
   const hold=new Promise<void>(resolve=>{release=resolve;});
-  fake.scripts.push({kind:'openai-tool',calls:[{id:'effect',name:'broker',args:JSON.stringify({action:'memory.write',scope:'context',title:'工作笔记',content:'fixture note',expectedVersion:0})}]},{kind:'openai-text',text:'effect complete',waitFor:hold});
+  fake.scripts.push({kind:'openai-tool',calls:[{id:'effect',name:'broker',args:JSON.stringify({action:'memory.write',scope:'context',changes:[{op:'add',kind:'fact',text:'fixture note'}]})}]},{kind:'openai-text',text:'effect complete',waitFor:hold});
   const effect=app.agents.send(botId,'record this step','effect-input',undefined,{newConversation:true});
   deadline=Date.now()+20000;
   while(!app.store.get("SELECT id FROM tool_calls WHERE task_id=? AND status='succeeded'",effect.taskId)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,30));

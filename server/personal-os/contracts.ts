@@ -59,7 +59,7 @@ export interface WorkerEvent {
   summaryMaxTokens?: number;
   /** Intermediate batches carry history forward but cannot commit the conversation's working note. */
   partialBatch?: boolean;
-  // What a compact request is for: a summary of earlier turns (JSON {workingNote, history}, the default)
+  // What a compact request is for: a summary of earlier turns (JSON {noteChanges, history}, the default)
   // or the archive of a closed episode (structured JSON).
   summaryKind?: "history" | "episode";
   /** A text-only summary already obtained via a metered chat-prefix request. */

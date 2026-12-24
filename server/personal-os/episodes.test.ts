@@ -55,13 +55,13 @@ const summarizers = (fake: Fixture['fake']) => fake.requests.filter(row => !row.
 type Wire = Array<{ role: string; content: string }>;
 const instructionOf = (request: Record<string, unknown>) => String((request.messages as Wire).find(message => message.role === 'system')?.content ?? '');
 const episodeRequests = (fake: Fixture['fake']) => summarizers(fake).filter(row => instructionOf(row).includes('建立段落档案'));
-const historyRequests = (fake: Fixture['fake']) => summarizers(fake).filter(row => instructionOf(row).includes('"workingNote"') && !instructionOf(row).includes('建立段落档案'));
+const historyRequests = (fake: Fixture['fake']) => summarizers(fake).filter(row => instructionOf(row).includes('"noteChanges"') && !instructionOf(row).includes('建立段落档案'));
 const withoutSystem = (request: Record<string, unknown>) => JSON.stringify((request.messages as Wire).filter(message => message.role !== 'system' && message.role !== 'developer'));
 const runtimeOf = (app: App, bot: string) => String(app.store.get('SELECT id FROM runtime_sessions WHERE bot_id=?', bot)!.id);
 const stored = (app: App, bot: string) => app.runtime.projection.load(runtimeOf(app, bot))!;
 const episodes = (app: App) => app.store.all('SELECT * FROM conversation_episodes ORDER BY created_at');
 const episodeCompaction = (entries: FileEntry[]) => entries.find(entry => entry.type === 'compaction' && (entry.details as { episode?: string } | undefined)?.episode);
-const note = (app: App, bot: string) => app.store.get('SELECT * FROM conversation_working_notes WHERE bot_id=?', bot);
+const noteItems = (app: App, bot: string) => app.store.all('SELECT * FROM conversation_note_items WHERE bot_id=? AND deleted_at IS NULL ORDER BY seq', bot);
 const conversationOf = (app: App, bot: string) => String(app.store.get('SELECT id FROM conversations WHERE bot_id=?', bot)!.id);
 const post = (app: App, route: string, data: unknown, token = 'synthetic-token') => fetch(app.origin + '/api/agents/' + route, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 /** The volatile reminder of a request: the one user message that carries it. */
@@ -75,10 +75,10 @@ const pump = async (app: App) => { app.store.run('UPDATE assistant_memory_settin
 describe('Episode archives', () => {
   describe('archive validation', () => {
     const known = new Set(['aaaa1111', 'bbbb2222']);
-    const valid = { title: '标题', brief: '要点', topics: ['主题'], decisions: [{ decision: '决定', reason: '原因' }], operations: [{ operation: 'memory.read', outcome: 'success', identifiers: ['DOC-1'], detail: '成功' }, { operation: 'device.exec', outcome: '失败', identifiers: 'F-2' }], openItems: ['待办'], refs: ['entry:aaaa1111', 'entry:unknown', 'message:x', 'entry:aaaa1111'], workingNote: '笔记' };
+    const valid = { title: '标题', brief: '要点', topics: ['主题'], decisions: [{ decision: '决定', reason: '原因' }], operations: [{ operation: 'memory.read', outcome: 'success', identifiers: ['DOC-1'], detail: '成功' }, { operation: 'device.exec', outcome: '失败', identifiers: 'F-2' }], openItems: ['待办'], refs: ['entry:aaaa1111', 'entry:unknown', 'message:x', 'entry:aaaa1111'], noteChanges: [{ op: 'add', kind: 'fact', text: '笔记' }, { op: 'add', kind: 'invalid', text: '丢弃' }] };
     it('accepts a complete archive, normalizes outcomes and drops references to entries that are not in the conversation', () => {
       const archive = parseArchive('```json\n' + JSON.stringify(valid) + '\n```', known);
-      expect(archive).toMatchObject({ title: '标题', brief: '要点', topics: ['主题'], openItems: ['待办'], refs: ['entry:aaaa1111'], workingNote: '笔记' });
+      expect(archive).toMatchObject({ title: '标题', brief: '要点', topics: ['主题'], openItems: ['待办'], refs: ['entry:aaaa1111'], noteChanges: [{ op: 'add', kind: 'fact', text: '笔记' }] });
       expect(archive.operations.map(item => [item.outcome, item.identifiers])).toEqual([['success', ['DOC-1']], ['failure', ['F-2']]]);
       expect(archiveText(archive)).toContain('[失败] device.exec');
       expect(archiveText(archive)).toContain('（原因：原因）');
@@ -158,8 +158,8 @@ describe('Episode archives', () => {
       expect(historyRequests(fake)).toHaveLength(0);
       const request = withoutSystem(streamed(fake).at(-1)!);
       expect(request).toContain('EP2-FIRST'); expect(request).toContain('上一段要点'); expect(request).not.toContain('EP1-FIRST');
-      // Core wrote the working note from the same response; usage and the checkpoint belong to the task.
-      expect(note(app, bot)).toMatchObject({ content: '段落笔记：只讨论，不部署；待验证长期记忆。', version: 1, task_id: second });
+      // Core wrote the working note items from the same response; usage and the checkpoint belong to the task.
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', kind: 'fact', text: '段落笔记：只讨论，不部署；待验证长期记忆。', task_id: second }]);
       expect(app.store.get('SELECT task_id,summary FROM context_checkpoints')).toMatchObject({ task_id: second });
       expect(app.store.get("SELECT purpose,task_id FROM assistant_usage WHERE purpose='compact'")).toMatchObject({ task_id: second });
       // Originals are untouched and still retrievable, and the archive is searchable.
@@ -267,7 +267,7 @@ describe('Episode archives', () => {
         expect(withoutSystem(streamed(fake).at(-1)!)).toContain('OPEN-ONE');
         expect(episodeRequests(fake)).toHaveLength(index + 1);
         expect(count(app, 'context_checkpoints')).toBe(0);
-        expect(note(app, bot)).toBeUndefined();
+        expect(noteItems(app, bot)).toHaveLength(0);
       }
       mode = 'valid'; advance(7 * HOUR);
       await turn(app, bot, 'OPEN-LAST：最后的话题', 'open-last');
@@ -496,88 +496,87 @@ describe('Episode archives', () => {
   describe('working note maintained by Core', () => {
     // Two bulky turns exceed the input budget: the second turn folds the first into a turn summary.
     const folding = {};
-    const history = { choices: [{ message: { content: JSON.stringify({ workingNote: 'CORE-NOTE：沿用的约束', history: 'HISTORY-ONLY：旧回合摘要' }) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
-    it('writes workingNote of a turn summary into the note (version + 1) and uses history as the summary', async () => {
+    const historyEdit = (id: string) => ({ choices: [{ message: { content: JSON.stringify({ noteChanges: [{ op: 'edit', id, text: 'CORE-NOTE：被整理模型覆盖' }], history: 'HISTORY-ONLY：旧回合摘要' }) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    it('applies noteChanges of a turn summary into note items and uses history as the summary', async () => {
       const f = await fixture(folding), { app, fake, bot } = f;
       await turn(app, bot, bulk('NOTE-ONE：第一轮'), 'note-1');
       const task = await turn(app, bot, bulk('NOTE-TWO：第二轮'), 'note-2');
       const requests = historyRequests(fake);
       expect(requests.length).toBeGreaterThan(0);
-      expect(note(app, bot)).toMatchObject({ content: 'Core 笔记：只讨论，不部署。压缩阈值80%。尚需验证长期记忆。', version: 1, task_id: task });
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', kind: 'fact', text: 'Core 笔记：只讨论，不部署。压缩阈值80%。尚需验证长期记忆。', task_id: task }]);
       const summary = String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', task)!.summary);
       expect(summary).toContain('历史：已经讨论上下文连续性及登录问题'); expect(summary).not.toContain('Core 笔记');
       expect(episodes(app)).toHaveLength(0);
-      // The next compaction is shown the current note, writes version 2 and keeps the model's other writes safe.
+      // The next compaction is shown the complete current note items and updates them in place.
       expect(String(requests[0].messages && (requests[0].messages as Wire).at(-1)!.content)).toContain('"现有工作笔记":""');
       await turn(app, bot, bulk('NOTE-THREE：第三轮'), 'note-3');
       const latest = historyRequests(fake).at(-1)!;
-      expect(String((latest.messages as Wire).at(-1)!.content)).toContain('Core 笔记');
-      expect(note(app, bot)).toMatchObject({ version: 2 });
-      // The volatile reminder shows the maintained note.
-      expect(volatileOf(streamed(fake).at(-1)!)).toContain('"workingNote":{"content":"Core 笔记');
+      expect(String((latest.messages as Wire).at(-1)!.content)).toContain('[f1] Core 笔记');
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', kind: 'fact', text: 'Core 笔记：只讨论，不部署。压缩阈值80%。尚需验证长期记忆（已更新）。' }]);
+      // The volatile reminder shows the grouped note items.
+      expect(volatileOf(streamed(fake).at(-1)!)).toContain('已知：\\n- [f1] Core 笔记');
     }, 120000);
 
-    it('takes non-JSON output whole as the summary and leaves the note unchanged', async () => {
+    it('takes non-JSON output whole as the summary and leaves the note items unchanged', async () => {
       const f = await fixture(folding), { app, fake, bot } = f;
-      fake.setOverride(body => (!body.stream && instructionOf(body).includes('"workingNote"') && !instructionOf(body).includes('建立段落档案')) ? reply('PLAIN-SUMMARY：纯文本摘要，不是 JSON') : undefined);
+      fake.setOverride(body => (!body.stream && instructionOf(body).includes('"noteChanges"') && !instructionOf(body).includes('建立段落档案')) ? reply('PLAIN-SUMMARY：纯文本摘要，不是 JSON') : undefined);
       await turn(app, bot, bulk('PLAIN-ONE：第一轮'), 'plain-1');
-      app.store.run('INSERT INTO conversation_working_notes(conversation_id,bot_id,content,task_id,version,updated_at) VALUES(?,?,?,?,?,?)', conversationOf(app, bot), bot, 'EXISTING-NOTE', 'earlier-task', 3, 1);
+      app.store.run("INSERT INTO conversation_note_items(conversation_id,id,seq,bot_id,kind,text,source,task_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", conversationOf(app, bot), 'f1', 1, bot, 'fact', 'EXISTING-NOTE', null, 'earlier-task', 1, 1);
+      app.store.run("INSERT INTO conversation_note_counters(conversation_id,bot_id,next_seq) VALUES(?,?,2)", conversationOf(app, bot), bot);
       const task = await turn(app, bot, bulk('PLAIN-TWO：第二轮'), 'plain-2');
       expect(String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', task)!.summary)).toContain('PLAIN-SUMMARY：纯文本摘要，不是 JSON');
-      expect(note(app, bot)).toMatchObject({ content: 'EXISTING-NOTE', version: 3, task_id: 'earlier-task' });
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', text: 'EXISTING-NOTE', task_id: 'earlier-task' }]);
       // JSON without a history is not that shape either.
-      fake.setOverride(body => (!body.stream && instructionOf(body).includes('"workingNote"') && !instructionOf(body).includes('建立段落档案')) ? reply(JSON.stringify({ workingNote: 'IGNORED', summary: 'x' })) : undefined);
+      fake.setOverride(body => (!body.stream && instructionOf(body).includes('"noteChanges"') && !instructionOf(body).includes('建立段落档案')) ? reply(JSON.stringify({ noteChanges: [{ op: 'add', kind: 'fact', text: 'IGNORED' }], summary: 'x' })) : undefined);
       const third = await turn(app, bot, bulk('PLAIN-THREE：第三轮'), 'plain-3');
       expect(String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', third)!.summary)).toContain('IGNORED');
-      expect(note(app, bot)).toMatchObject({ content: 'EXISTING-NOTE', version: 3 });
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', text: 'EXISTING-NOTE' }]);
     }, 120000);
 
-    it('keeps a note the model wrote meanwhile (version conflict) and still keeps the summary', async () => {
+    it('keeps an item the model edited meanwhile (updated_at conflict) and still keeps the summary', async () => {
       const f = await fixture(folding), { app, fake, bot } = f;
-      // The model's own write path through memory.write(scope=context) is unchanged.
-      fake.scripts.push({ action: 'memory.write', args: { scope: 'context', title: '工作笔记', content: 'MODEL-NOTE-V1', expectedVersion: 0 } }, '第一轮完成');
+      fake.scripts.push({ action: 'memory.write', args: { scope: 'context', changes: [{ op: 'add', kind: 'fact', text: 'MODEL-NOTE-V1' }] } }, '第一轮完成');
       const first = await turn(app, bot, bulk('CONFLICT-ONE：第一轮'), 'conflict-1');
-      expect(note(app, bot)).toMatchObject({ content: 'MODEL-NOTE-V1', version: 1, task_id: first });
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', text: 'MODEL-NOTE-V1', task_id: first }]);
       let writes = 0;
       fake.setOverride(body => {
-        if (body.stream || !instructionOf(body).includes('"workingNote"') || instructionOf(body).includes('建立段落档案')) return undefined;
-        // The model's write lands while the summarizer is working.
+        if (body.stream || !instructionOf(body).includes('"noteChanges"') || instructionOf(body).includes('建立段落档案')) return undefined;
+        // The model's edit lands while the summarizer is working.
         writes++;
-        app.store.run('UPDATE conversation_working_notes SET content=?,version=version+1,updated_at=? WHERE bot_id=?', 'MODEL-NOTE-V2', Date.now(), bot);
-        return history;
+        app.store.run("UPDATE conversation_note_items SET text=?,updated_at=updated_at+10 WHERE bot_id=? AND id='f1'", 'MODEL-NOTE-V2', bot);
+        return historyEdit('f1');
       });
       const second = await turn(app, bot, bulk('CONFLICT-TWO：第二轮'), 'conflict-2');
       expect(writes).toBeGreaterThan(0);
-      expect(note(app, bot)).toMatchObject({ content: 'MODEL-NOTE-V2', version: 2 });
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', text: 'MODEL-NOTE-V2' }]);
       expect(String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', second)!.summary)).toContain('HISTORY-ONLY：旧回合摘要');
-      // Without a conflict Core's update lands with version + 1.
-      fake.setOverride(undefined);
+      // Without a conflict Core's update lands.
+      fake.setOverride(body => (!body.stream && instructionOf(body).includes('"noteChanges"') && !instructionOf(body).includes('建立段落档案')) ? historyEdit('f1') : undefined);
       const third = await turn(app, bot, bulk('CONFLICT-THREE：第三轮'), 'conflict-3');
-      expect(note(app, bot)).toMatchObject({ version: 3, task_id: third });
-      expect(String(note(app, bot)!.content)).toContain('Core 笔记');
+      expect(noteItems(app, bot)).toMatchObject([{ id: 'f1', text: 'CORE-NOTE：被整理模型覆盖', task_id: third }]);
     }, 120000);
 
-    it('does not create a note from an empty workingNote', async () => {
+    it('does not create items from an empty noteChanges array', async () => {
       const f = await fixture(folding), { app, fake, bot } = f;
-      fake.setOverride(body => (!body.stream && instructionOf(body).includes('"workingNote"') && !instructionOf(body).includes('建立段落档案')) ? reply(JSON.stringify({ workingNote: '  ', history: 'EMPTY-NOTE-HISTORY' })) : undefined);
+      fake.setOverride(body => (!body.stream && instructionOf(body).includes('"noteChanges"') && !instructionOf(body).includes('建立段落档案')) ? reply(JSON.stringify({ noteChanges: [], history: 'EMPTY-NOTE-HISTORY' })) : undefined);
       await turn(app, bot, bulk('EMPTY-ONE：第一轮'), 'empty-1');
       const task = await turn(app, bot, bulk('EMPTY-TWO：第二轮'), 'empty-2');
       expect(String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', task)!.summary)).toContain('EMPTY-NOTE-HISTORY');
-      expect(note(app, bot)).toBeUndefined();
+      expect(noteItems(app, bot)).toHaveLength(0);
     }, 120000);
 
-    it('collapses older tool results locally without calling the summarizer or touching the working note', async () => {
+    it('collapses older tool results locally without calling the summarizer or touching note items', async () => {
       const f = await fixture(), { app, fake, bot } = f;
       const doc = app.runtime.memory.write(bot, { title: '长资料', content: 'DIGEST-BODY ' + '资料'.repeat(1500) });
       fake.scripts.push({ action: 'memory.read', args: { documentId: doc.documentId } }, '第一轮完成', '第二轮完成', '第三轮完成');
       await turn(app, bot, 'DIGEST-ONE：读取资料', 'digest-1');
       await turn(app, bot, bulk('DIGEST-TWO：继续'), 'digest-2');
       await turn(app, bot, bulk('DIGEST-THREE：继续'), 'digest-3');
-      const nonHistory = summarizers(fake).filter(request => !instructionOf(request).includes('"workingNote"'));
+      const nonHistory = summarizers(fake).filter(request => !instructionOf(request).includes('"noteChanges"'));
       expect(nonHistory).toHaveLength(0);
       expect(stored(app, bot).some(entry => entry.type === 'context_edit' && JSON.stringify(entry).includes('工具结果已收起'))).toBe(true);
       // Only turn summaries touch the note; local tool-result collapses never call a model.
-      expect(Number(note(app, bot)?.version ?? 0)).toBeLessThanOrEqual(historyRequests(fake).length);
+      expect(noteItems(app, bot).length).toBeLessThanOrEqual(historyRequests(fake).length);
     }, 120000);
   });
 
@@ -611,7 +610,7 @@ describe('Episode archives', () => {
       await turn(app, bot, bulk('TIDY-THREE：继续'), 'tidy-3');
       advance(7 * HOUR);
       await turn(app, bot, 'TIDY-FOUR：新话题', 'tidy-4');
-      const kinds = new Set(summarizers(fake).map(request => instructionOf(request).includes('建立段落档案') ? 'episode' : instructionOf(request).includes('"workingNote"') ? 'history' : 'other'));
+      const kinds = new Set(summarizers(fake).map(request => instructionOf(request).includes('建立段落档案') ? 'episode' : instructionOf(request).includes('"noteChanges"') ? 'history' : 'other'));
       expect(kinds).toEqual(new Set(['history', 'episode']));
       expect(stored(app, bot).some(entry => entry.type === 'context_edit' && JSON.stringify(entry).includes('工具结果已收起'))).toBe(true);
       for (const request of summarizers(fake)) expect(request.model).toBe('fixture-memory');

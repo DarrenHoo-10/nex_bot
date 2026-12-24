@@ -2,6 +2,7 @@ import { CoreStore, hash, id, now, type Row } from './store.ts';
 import { jsonObject } from './assistant-model.ts';
 import { tokens } from './token-estimate.ts';
 import { invalidateTaskRecalls } from './recall-schema.ts';
+import { parseNoteChanges, type NoteChange } from './note-items.ts';
 import { dropVectors, indexBody, lexicalHits } from './retrieval-index.ts';
 import type { RetrievalResult } from './retrieval.ts';
 
@@ -21,8 +22,8 @@ export interface EpisodeArchive {
   decisions: Array<{ decision: string; reason: string }>;
   operations: Array<{ operation: string; outcome: 'success' | 'failure' | 'unknown'; identifiers: string[]; detail: string }>;
   openItems: string[]; refs: string[];
-  /** The updated working note the summarizer offers; Core applies it with the version check. */
-  workingNote?: string;
+  /** Itemized working note changes the summarizer proposes; Core validates and applies per item. */
+  noteChanges?: NoteChange[];
 }
 
 function clipTokens(value: string, limit: number) {
@@ -65,7 +66,7 @@ export function parseArchive(output: string, known: Set<string>): EpisodeArchive
     }),
     openItems: list(value.openItems, 'openItems', 30).map((item) => str(item, 500)).filter(Boolean),
     refs: [...new Set(list(value.refs, 'refs', 100).map((item) => str(item, 200)).filter((ref) => ref.startsWith('entry:') && known.has(ref.slice(6))))],
-    workingNote: str(value.workingNote, 6000) || undefined,
+    noteChanges: parseNoteChanges(value.noteChanges),
   };
 }
 

@@ -4,6 +4,7 @@ import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts"
 import { Episodes } from "./episodes.ts";
 import { CoreMemory } from "./core-memory.ts";
 import { invalidateTaskRecalls } from "./recall-schema.ts";
+import { deleteNotesForBot, deleteNotesForTask } from "./note-items.ts";
 import { dropVectors } from "./retrieval-index.ts";
 import { memoryId } from "./memory-delete.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
@@ -310,8 +311,8 @@ export class MemoryPrivacy {
       for (const task of plan.tasks) {
         if (!this.store.get("SELECT id FROM tasks WHERE id=?", task)) continue;
         this.store.run("INSERT OR IGNORE INTO memory_forgotten_tasks VALUES(?)", task);
-        // The task's recalled memories and its conversation's working note are derived from what is forgotten.
-        this.store.run("DELETE FROM conversation_working_notes WHERE conversation_id=(SELECT conversation_id FROM tasks WHERE id=?)", task);
+        // The task's recalled memories and the note items (plus pre-edit history) it wrote are deleted permanently.
+        deleteNotesForTask(this.store, task);
         this.store.run("DELETE FROM task_recall WHERE task_id=?", task);
         this.store.run("UPDATE tasks SET objective=?,result_summary=? WHERE id=?", redacted, redacted, task);
         this.store.run("UPDATE conversation_inputs SET content_json=? WHERE task_id=?", JSON.stringify({ text: redacted }), task);
@@ -340,7 +341,7 @@ export class MemoryPrivacy {
           this.store.run("UPDATE agent_jobs SET title=?,brief_json='{}',progress=NULL,stopped_at=COALESCE(stopped_at,?) WHERE id=?", redacted, now(), job.id);
           this.store.run("UPDATE agent_messages SET content=? WHERE source_key=?", redacted, `job-start:${job.id}`);
         }
-        this.store.run("UPDATE agent_job_reports SET summary=?,question=CASE WHEN question IS NULL THEN NULL ELSE ? END WHERE task_id=?", redacted, redacted, task);
+        this.store.run("UPDATE agent_job_reports SET summary=?,question=CASE WHEN question IS NULL THEN NULL ELSE ? END,detail=NULL WHERE task_id=?", redacted, redacted, task);
         this.store.run("UPDATE job_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", JSON.stringify({ forgotten: true }), task);
       }
       // Topic lines of core memory and stored task recalls that point at something forgotten go with it.
@@ -351,7 +352,7 @@ export class MemoryPrivacy {
       for (const bot of plan.bots) {
         this.store.run('DELETE FROM context_checkpoints WHERE bot_id=?',bot);
         this.store.run('DELETE FROM assistant_working_notes WHERE bot_id=?',bot);
-        this.store.run('DELETE FROM conversation_working_notes WHERE bot_id=?',bot);
+        deleteNotesForBot(this.store, bot);
         this.store.run('DELETE FROM task_recall WHERE bot_id=?',bot);
         // Compaction failure records name entries of this assistant's runtimes.
         this.store.run('DELETE FROM compaction_failures WHERE runtime_id IN (SELECT id FROM runtime_sessions WHERE bot_id=?)',bot);

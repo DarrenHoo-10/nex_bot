@@ -143,7 +143,7 @@ describe('Continuous personal assistant and memory',()=>{
   it('does not install a truncated summary or a temporary local edit',async()=>{
     const f=await fixture(),{app,fake,bot}=f;
     await fillFoldContext(f);
-    fake.setOverride(body=>body.stream?undefined:{choices:[{message:{content:'{"workingNote":"x","history":"被截断'},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:10}});
+    fake.setOverride(body=>body.stream?undefined:{choices:[{message:{content:'{"noteChanges":[],"history":"被截断'},finish_reason:'length'}],usage:{prompt_tokens:50,completion_tokens:10}});
     const task=app.agents.send(bot,'保留原文，摘要失败不得丢弃内容','pressure-failure').taskId;
     await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',task)?.status==='succeeded',app);
     expect(JSON.stringify(fake.requests.at(-1))).toContain('回复已临时收起');
@@ -217,7 +217,7 @@ describe('Continuous personal assistant and memory',()=>{
     const compact=await backlog(app,bot,fake,[[...notes.map(note=>({action:'memory.read',args:{documentId:note.documentId}})),'已读完']]);
     // Dominant tool bodies were collapsed locally before folding, so only history summary calls hit the summarizer.
     expect(compact.length).toBeGreaterThanOrEqual(1);
-    expect(compact.every(row=>JSON.stringify(row.messages).includes('"workingNote"'))).toBe(true);
+    expect(compact.every(row=>JSON.stringify(row.messages).includes('"noteChanges"'))).toBe(true);
     // Long-term memory recall may quote the notes in the system prompt.
     const last=JSON.stringify((fake.requests.filter(row=>row.stream).at(-1)!.messages as Array<{role:string}>).filter(message=>message.role!=='system'));
     expect(last).toContain('BACKLOG-NEXT');expect(last).not.toContain('BACKLOG-RESULT-0');
@@ -232,7 +232,7 @@ describe('Continuous personal assistant and memory',()=>{
     const {app,fake,bot}=await fixture();
     const compact=await backlog(app,bot,fake,Array.from({length:5},(_,i)=>[`BACKLOG-REPLY-${i} `+'回答'.repeat(5000)]));
     expect(compact.length).toBeGreaterThanOrEqual(2);
-    expect(app.store.get('SELECT version FROM conversation_working_notes WHERE bot_id=?',bot)?.version).toBe(1);
+    expect(app.store.all('SELECT id,kind,text FROM conversation_note_items WHERE bot_id=? AND deleted_at IS NULL',bot).length).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(compact[0])).toContain('BACKLOG-REPLY-0');expect(JSON.stringify(compact[0])).not.toContain('"role\\":\\"summary\\"');
     expect(JSON.stringify(compact.at(-1))).toContain('"role\\":\\"summary\\"');
     const last=JSON.stringify(fake.requests.filter(row=>row.stream).at(-1));
@@ -940,10 +940,10 @@ describe('Continuous personal assistant and memory',()=>{
   },60000);
   it('keeps a scoped working note even when long-term memory is off',async()=>{
     const {app,fake,bot}=await fixture();
-    fake.scripts.push({action:'memory.write',args:{scope:'context',title:'工作笔记',content:'当前只讨论，不部署。下一步等用户确认。',expectedVersion:0}},'已记录');
+    fake.scripts.push({action:'memory.write',args:{scope:'context',changes:[{op:'add',kind:'open',text:'当前只讨论，不部署。下一步等用户确认。'}]}},'已记录');
     const task=app.agents.send(bot,'记下当前工作的约束','working-note').taskId;
     await wait(()=>app.store.get('SELECT status FROM tasks WHERE id=?',task)?.status==='succeeded',app);
-    expect(app.store.get('SELECT version FROM conversation_working_notes WHERE bot_id=?',bot)?.version).toBe(1);
+    expect(app.store.all('SELECT id,kind,text FROM conversation_note_items WHERE bot_id=? AND deleted_at IS NULL',bot)).toMatchObject([{id:'o1',kind:'open',text:'当前只讨论，不部署。下一步等用户确认。'}]);
     expect(app.runtime.systemPrompt(task)).toContain('下一步等用户确认');
     expect(app.runtime.memory.personal.enabled(bot)).toBe(false);
     expect(app.store.all('SELECT * FROM assistant_memories')).toHaveLength(0);
