@@ -83,9 +83,12 @@ public struct WaitingItem: Identifiable, Hashable, Sendable {
         approval = value
         let title = Self.clean(value.rememberLabel) ?? Self.clean(value.title) ?? "审批操作"
         line = Self.singleLine(title.hasPrefix("要") ? title : "要" + title)
+        // Core's state projection exposes expires_at but omits created_at.
+        // runtime.ts issues these approvals with a fixed 24-hour lifetime.
+        let issued = value.row.int("created_at") ?? value.row.int("expires_at").map { max(0, $0) - 86_400_000 } ?? 0
         board = .init(id: "approval:" + value.id, sessionKey: value.botID, kind: .request,
-                      text: line, since: value.row.int("created_at") ?? 0, requestId: value.id,
-                      tool: value.toolName, dispatchId: value.argumentHash)
+                      text: line, since: issued, requestId: value.id, tool: value.toolName,
+                      options: [value.argumentHash])
     }
 }
 
@@ -122,7 +125,11 @@ public extension CliRequest {
     private var toolKey: String { tool.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
     private var shell: Bool {
         ["bash", "shell", "exec", "terminal", "command", "powershell", "run_command",
-         "shell_command", "exec_command", "run_shell_command", "commandexecution"].contains(toolKey)
+         "device.exec", "shell_command", "exec_command", "run_shell_command", "commandexecution"].contains(toolKey)
+    }
+    private var editsFiles: Bool {
+        ["edit", "write", "patch", "replace", "filechange"].contains(where: toolKey.contains)
+            && !toolKey.hasPrefix("mcp") && !toolKey.hasPrefix("connector.")
     }
     private var arguments: [String: Any]? {
         guard let detail else { return nil }
@@ -133,13 +140,15 @@ public extension CliRequest {
         let summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         if shell {
             let args = arguments
-            let command = (args?["command"] ?? args?["cmd"]) as? String
-            return "要运行 " + (command ?? (summary.isEmpty ? tool : summary))
+            let raw = args?["command"] ?? args?["cmd"]
+            let command = raw as? String ?? (raw as? [String])?.joined(separator: " ")
+            return "要运行 " + (command ?? (summary.isEmpty ? detail ?? tool : summary))
         }
-        if ["edit", "write", "patch", "replace", "filechange"].contains(where: toolKey.contains) {
+        if editsFiles {
             let args = arguments
-            let path = (args?["file_path"] ?? args?["path"] ?? args?["filePath"]) as? String
-                ?? CliToolEdits.toolEdits(name: tool, input: detail ?? "")?.first?.path ?? summary
+            let changed = (args?["changes"] as? [String: Any])?.keys.sorted().first
+            let target = (args?["file_path"] ?? args?["path"] ?? args?["filePath"]) as? String
+            let path = target ?? changed ?? CliToolEdits.permissionDiffs(tool: tool, detail: detail)?.first?.path ?? summary
             return "要修改 " + (path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "文件")
         }
         return "要使用 " + (tool.isEmpty ? summary : tool)
@@ -154,10 +163,53 @@ public extension CliRequest {
               detail.utf16.count < 4000, !detail.hasSuffix("…") else { return nil }
         if detail.drop(while: \.isWhitespace).first == "{" {
             guard let args = arguments, !args.isEmpty else { return nil }
-            if shell, args.count == 1, let command = (args["command"] ?? args["cmd"]) as? String {
-                return command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : command
+            if shell {
+                let raw = args["command"] ?? args["cmd"]
+                if let command = raw as? String {
+                    guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                    if args.count == 1 { return command }
+                } else if (raw as? [String])?.isEmpty != false { return nil }
             }
+            if editsFiles, CliToolEdits.toolEdits(name: tool, input: detail) == nil,
+               (args["changes"] as? [String: Any])?.isEmpty != false { return nil }
+        } else if shell {
+            // A screen prompt can contain just a reason in detail. It isn't a command.
+            let preview = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preview.isEmpty && !detail.contains(preview) { return nil }
+        } else if editsFiles && CliToolEdits.toolEdits(name: tool, input: detail) == nil {
+            return nil
         }
         return detail
+    }
+}
+
+
+/// Remote pushes can predate request IDs. Match the existing sanitized preview
+/// only within the addressed session. An unrelated reply must open the session.
+public struct WaitingNotification: Equatable, Sendable {
+    public let key: String?
+    public let botID: String?
+    public let requestID: String?
+    public let preview: String?
+    public let token = UUID()
+
+    public init(key: String?, botID: String?, requestID: String? = nil, preview: String? = nil) {
+        self.key = key
+        self.botID = botID
+        self.requestID = requestID
+        self.preview = preview
+    }
+
+    public func match(in items: [WaitingItem]) -> WaitingItem? {
+        items.first { item in
+            if let key {
+                guard let request = item.request, request.key == key else { return false }
+                if let requestID { return request.id == requestID }
+                guard let preview, let original = request.mobilePreview else { return true }
+                let line = original.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                return preview == line || (preview.hasSuffix("…") && line.hasPrefix(preview.dropLast()))
+            }
+            return botID != nil && item.approval?.botID == botID
+        }
     }
 }

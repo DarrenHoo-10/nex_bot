@@ -50,4 +50,27 @@ final class WaitingQueueTests: XCTestCase {
         XCTAssertEqual(snoozed.later.first?.request, ask)
         XCTAssertEqual(WaitingQueue(requests: store, attention: nil, approvals: [], snoozed: saved, now: 60).items.count, 1)
     }
+
+    func testNotificationNeverSubstitutesAnotherRequestOrAnUnrelatedReply() {
+        var request = CliRequest(id: "q", key: "a", kind: .question, expiresAt: 10)
+        request.mobilePreview = "请选择时间"
+        let items = [WaitingItem(request)]
+        XCTAssertNil(WaitingNotification(key: "a", botID: nil, requestID: "gone").match(in: items))
+        XCTAssertNil(WaitingNotification(key: "b", botID: nil, requestID: "q").match(in: items))
+        XCTAssertNil(WaitingNotification(key: "a", botID: nil, preview: "已经完成").match(in: items))
+        XCTAssertEqual(WaitingNotification(key: "a", botID: nil, requestID: "q").match(in: items)?.request, request)
+        XCTAssertEqual(WaitingNotification(key: "a", botID: nil, preview: "请选择时间").match(in: items)?.request, request)
+    }
+
+    func testRejectsReasonOnlyOrMissingChange() {
+        var request = CliRequest(id: "p", key: "a", tool: "shell", summary: "git push", detail: "原因：发布", expiresAt: 10)
+        XCTAssertNil(request.fullPermissionDetail)
+        request.detail = #"{"cwd":"/tmp","reason":"发布"}"#
+        XCTAssertNil(request.fullPermissionDetail)
+        request.tool = "Edit"
+        request.detail = #"{"file_path":"a/b.swift"}"#
+        XCTAssertNil(request.fullPermissionDetail)
+        request.detail = #"{"file_path":"a/b.swift","old_string":"b","new_string":"c"}"#
+        XCTAssertNotNil(request.fullPermissionDetail)
+    }
 }

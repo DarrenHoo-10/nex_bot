@@ -7,11 +7,16 @@ public enum CliNotificationKind: Sendable {
 
 /// Shows a local notification. The app supplies the implementation.
 public protocol CliNotifying: AnyObject {
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String)
     @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind)
     @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind)
 }
 
 public extension CliNotifying {
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: .request)
+    }
+
     @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
         notify(title: title, body: body, key: key, kind: kind)
     }
@@ -3119,7 +3124,7 @@ public final class CliAgentsModel {
             let title = CliNotify.mobileTitle(request.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(request.mobileSubtitle)
             let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
-            notifier.notify(title: title, subtitle: subtitle, body: body, key: request.key, kind: .request)
+            notifier.notifyRequest(title: title, subtitle: subtitle, body: body, key: request.key, id: request.id)
             #else
             let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
             let body = CliNotify.requestBody(request)
