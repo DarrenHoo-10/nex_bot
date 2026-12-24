@@ -1201,6 +1201,11 @@ async function handleApi(req, res) {
     return true;
   }
   if (p === "/api/agents/messages") { json(res, 200, { messages: [], streaming: [], sync: makeState().sync, hasMore: false }); return true; }
+  if (p === "/api/cli-agents/auto-approval/history") { json(res, 200, []); return true; }
+  if (p === "/api/cli-agents/auto-approval") {
+    json(res, 200, { enabled: false, selection: null, script: "", version: 1, available: true, defaultScript: "只读命令直接放行。\n会删除、覆盖或对外发送内容的操作先问我。", ...body });
+    return true;
+  }
   if (p.startsWith("/api/")) { json(res, 200, { ok: true }); return true; }
   return false;
 }

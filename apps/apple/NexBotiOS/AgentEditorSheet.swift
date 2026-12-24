@@ -1,7 +1,7 @@
 import SwiftUI
 import NexClientKit
 
-/// 添加 Agent (`botID == nil`) or Agent 身份: name plus optional instructions.
+/// 添加助手 (`botID == nil`) or 助手身份: name plus optional instructions.
 struct AgentEditorSheet: View {
     let workspace: WorkspaceStore
     var botID: String?
@@ -14,7 +14,7 @@ struct AgentEditorSheet: View {
     @State private var error: String?
     @State private var appearance: AgentAppearance?
 
-    private var title: String { botID == nil ? "添加 Agent" : "Agent 身份" }
+    private var title: String { botID == nil ? "添加助手" : "助手身份" }
     private var canSave: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !pending }
 
     var body: some View {
@@ -32,7 +32,7 @@ struct AgentEditorSheet: View {
                 } header: {
                     Text("补充身份、职责与沟通方式（选填）")
                 } footer: {
-                    Text("名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。")
+                    Text("名字也是身份的一部分，留空也可以。修改后，其他助手会自动获取最新资料。")
                 }
                 if let error { Section { SheetError(text: error) } }
             }

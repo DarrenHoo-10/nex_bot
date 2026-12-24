@@ -35,7 +35,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         editor.autoresizingMask = [.width]
         editor.textContainer?.widthTracksTextView = true
         editor.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        editor.setAccessibilityLabel("发送给 Agent 的消息")
+        editor.setAccessibilityLabel("发送给助手的消息")
         editor.delegate = context.coordinator
         scroll.documentView = editor
         return scroll

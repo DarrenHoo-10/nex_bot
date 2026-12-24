@@ -382,7 +382,7 @@ struct DeviceComputerCard: View {
                                 Image(systemName: "pencil")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Theme.muted)
-                                    .frame(width: 22, height: 22)
+                                    .frame(width: 22, height: 22).hitSlop()
                             }
                             .buttonStyle(.plain)
                             .help("重命名设备")
@@ -441,7 +441,7 @@ struct DeviceComputerCard: View {
                             Image(systemName: "trash")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(Theme.muted)
-                                .frame(width: 28, height: 28)
+                                .frame(width: 28, height: 28).hitSlop()
                                 .background(Theme.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                         .buttonStyle(.plain)
@@ -535,7 +535,7 @@ struct DeviceComputerCard: View {
                     Button(action: onManageHarnesses) {
                         HStack(spacing: 4) {
                             Image(systemName: "slider.horizontal.3").font(.system(size: 10.5))
-                            Text("Harness 管理").font(.system(size: 11.5, weight: .medium))
+                            Text("Harness 管理").font(.system(size: 12, weight: .medium))
                         }
                         .foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 9)
@@ -549,7 +549,7 @@ struct DeviceComputerCard: View {
                     Button(action: onManageAccounts) {
                         HStack(spacing: 4) {
                             Image(systemName: "key").font(.system(size: 10.5))
-                            Text("账号管理").font(.system(size: 11.5, weight: .medium))
+                            Text("账号管理").font(.system(size: 12, weight: .medium))
                         }
                         .foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 9)
@@ -743,7 +743,7 @@ struct DeviceClientRow: View {
                             Image(systemName: "pencil")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(Theme.muted)
-                                .frame(width: 22, height: 22)
+                                .frame(width: 22, height: 22).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("重命名设备")

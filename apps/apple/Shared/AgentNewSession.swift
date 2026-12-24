@@ -1525,7 +1525,7 @@ struct AgentNewSessionPage: View {
                             Image(systemName: restricted ? "exclamationmark.shield" : "checkmark.shield")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(restricted ? Theme.approval : Theme.nexAgentMuted)
-                                .frame(width: 24, height: 22)
+                                .frame(width: 24, height: 22).hitSlop()
                                 .background(
                                     restricted ? Theme.approvalSoft : (picker == .permissions ? Theme.nexAgentInk.opacity(0.07) : Color.clear),
                                     in: btnShape
@@ -1863,13 +1863,13 @@ struct AgentNewSessionPage: View {
                             editingNamedText = item.name
                         } label: {
                             Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain).help("重命名")
 
                         Button { Task { await removeNamed(item) } } label: {
                             Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
                     }
@@ -3529,7 +3529,7 @@ struct AgentDirectoryBrowser: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentMuted)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 28, height: 28).hitSlop()
                             .background(Theme.nexAgentInset, in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -3568,7 +3568,7 @@ struct AgentDirectoryBrowser: View {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(current.isEmpty ? Theme.nexAgentMuted.opacity(0.45) : Theme.nexAgentInk)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 28, height: 28).hitSlop()
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain).disabled(current.isEmpty).accessibilityLabel("上一级")
@@ -3758,7 +3758,7 @@ struct AgentDirectoryBrowser: View {
                     .font(.system(size: 13))
                     .foregroundStyle(icon.accent ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                     #if os(iOS)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
                     #else
                     .frame(width: 28, height: 28)
                     #endif
@@ -3775,7 +3775,7 @@ struct AgentDirectoryBrowser: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(row.name).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                         if recent, let parent = CliPaths.parent(row.path) {
-                            Text(parent).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
+                            Text(parent).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
                         }
                     }
                     Spacer(minLength: 4)

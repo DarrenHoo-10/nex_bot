@@ -615,8 +615,8 @@ it("opens assistant details from its own button and switches assistants only aft
 it("guides an empty workspace to create its first Agent", async () => {
   state = { ...state, bots: [] };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "no-agents" })); });
-  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的第一个 Agent");
-  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建第一个 Agent");
+  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的第一个助手");
+  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建第一个助手");
   await act(async () => { container.querySelector<HTMLButtonElement>(".welcome button.primary")!.click(); });
   const dialog = container.querySelector("dialog.create-hub-dialog")!;
   expect(dialog.getAttribute("aria-label")).toBe("创建助手");
@@ -874,7 +874,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     // no_provider
     state = { ...state, config: undefined, modelStatus: { agent: { ready: false, reason: "no_provider" } }, modelStatusDefault: { ready: false, reason: "no_provider" } };
     await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
-    expect(noticeDiv()?.textContent).toContain("连接模型后，Agent 就能开始工作。");
+    expect(noticeDiv()?.textContent).toContain("连接模型后，助手就能开始工作。");
     expect(noticeButton()?.textContent).toBe("选择模型");
     expect(sendButton().disabled).toBe(true);
 
@@ -1354,10 +1354,10 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(container.querySelector(".job-chat-bar")).not.toBeNull();
     expect(inspector.querySelector('.job-row[aria-current="true"]')?.textContent).toBe("整理下载文件夹执行中");
     expect(container.querySelector('textarea[aria-label="发送给子代理的消息"]')).not.toBeNull();
-    expect(container.querySelector('textarea[aria-label="发送给 Agent 的消息"]')).toBeNull();
+    expect(container.querySelector('textarea[aria-label="发送给助手的消息"]')).toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>(".job-chat-back")!.click());
     expect([...inspector.querySelectorAll(".job-list .job-row")].map(row => row.textContent)).toEqual(["整理下载文件夹执行中", "导出报告等待你回答"]);
-    expect(container.querySelector('textarea[aria-label="发送给 Agent 的消息"]')).not.toBeNull();
+    expect(container.querySelector('textarea[aria-label="发送给助手的消息"]')).not.toBeNull();
     expect(container.querySelector('.contact-item[data-working="true"]')).not.toBeNull();
   });
 });

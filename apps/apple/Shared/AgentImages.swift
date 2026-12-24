@@ -601,7 +601,7 @@ private struct AgentImageDraft: View {
                     .frame(width: 18, height: 18)
                     .background(.black.opacity(0.72), in: Circle())
                     .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
-                    .contentShape(Circle().inset(by: -6))
+                    .contentShape(Circle().inset(by: -6)).hitSlop()
             }
             .chatPress(.icon)
             #if os(macOS)
@@ -924,7 +924,7 @@ private struct AgentSentPasteRow: View {
             } label: {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .foregroundStyle(Theme.nexAgentMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copied ? "已复制" : "复制")
@@ -1548,7 +1548,7 @@ struct AgentImageViewer: View {
                 HStack(spacing: 4) {
                     Button { step(-1) } label: {
                         Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
@@ -1566,7 +1566,7 @@ struct AgentImageViewer: View {
 
                     Button { step(1) } label: {
                         Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)

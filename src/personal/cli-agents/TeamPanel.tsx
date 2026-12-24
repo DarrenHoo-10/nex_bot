@@ -8,6 +8,7 @@ import { fetchTeamSettings } from "./api";
 import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
+import { Select } from "../ui/Select";
 import { ReviewIssues } from "../components/ReviewIssues";
 import { reviewState } from "../review-phase";
 import { useCliSessionActions } from "./session-actions";
@@ -119,11 +120,9 @@ function RetryPicker({ engines, device, blocker, disabled, onRetry, onCancel }: 
   return (
     <div className="na-team-worker-body">
       <div className="na-team-worker-meta">
-        <select aria-label="引擎" value={activeEngine} disabled={disabled} onChange={(event) => {
-          setSelection({ engine: event.target.value as CliEngine, choice: EMPTY_LAUNCH_CHOICE });
-        }}>
-          {engines.map((entry) => <option key={entry} value={entry}>{AGENT_LABEL[entry]}</option>)}
-        </select>
+        <Select aria-label="引擎" value={activeEngine} disabled={disabled}
+          options={engines.map((entry) => ({ value: entry, label: AGENT_LABEL[entry] }))}
+          onChange={(engine) => setSelection({ engine: engine as CliEngine, choice: EMPTY_LAUNCH_CHOICE })}/>
         {canPickModels && device ? (
           <CliModelMenu
             key={`${device.id}:${activeEngine}`}

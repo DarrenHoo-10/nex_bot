@@ -300,7 +300,7 @@ struct AgentTeamPanel: View {
                             }
                             Text(permLabel).foregroundStyle(worker.permissions == .readonly ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                             Text("·")
-                            Text(worker.name).font(.system(size: 11, design: .monospaced))
+                            Text(worker.name).font(.system(size: 12, design: .monospaced))
                             if let remoteDevice {
                                 Text("·")
                                 Text(remoteDevice).lineLimit(1)
@@ -362,7 +362,7 @@ struct AgentTeamPanel: View {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(Theme.danger)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 24, height: 24).hitSlop()
                         .background(Theme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -722,7 +722,7 @@ struct AgentTeamWorkerBanner: View {
                     .font(Theme.font(11.5))
                     .foregroundStyle(binding.worker.permissions == .readonly ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                 Text("·").font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted)
-                Text(binding.worker.name).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                Text(binding.worker.name).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                 teamStatusPill(statusLabel, tone: statusTone)
             }
         }
@@ -1071,7 +1071,7 @@ struct AgentTeamMessageCard: View {
                             ForEach(visibleFiles, id: \.self) { file in
                                 HStack(spacing: 4) {
                                     Image(systemName: "doc.text").font(.system(size: 10.5))
-                                    Text(file).font(.system(size: 11.5, design: .monospaced)).lineLimit(1)
+                                    Text(file).font(.system(size: 12, design: .monospaced)).lineLimit(1)
                                 }
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .padding(.horizontal, 8).padding(.vertical, 3)

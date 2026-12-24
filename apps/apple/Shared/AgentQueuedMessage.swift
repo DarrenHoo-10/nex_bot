@@ -380,7 +380,7 @@ struct AgentQueueTray: View {
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
+                                .contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .disabled(sending)
@@ -420,7 +420,7 @@ struct AgentQueueTray: View {
                                 Image(systemName: "ellipsis")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentMuted)
-                                    .frame(width: 28, height: 28)
+                                    .frame(width: 28, height: 28).hitSlop()
                                     .background(Theme.nexAgentInset.opacity(0.85), in: Circle())
                             }
                             .menuStyle(.borderlessButton)
@@ -454,7 +454,7 @@ struct AgentQueueTray: View {
             Image(systemName: symbol)
                 .font(.system(size: 13.5, weight: .medium))
                 .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .buttonStyle(.plain)
         .foregroundStyle(Theme.nexAgentMuted)

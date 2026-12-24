@@ -171,7 +171,7 @@ private struct DispatchTargetEditor: View {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(Theme.muted)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 34, height: 34).hitSlop()
                                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 1))
                             }
@@ -352,7 +352,7 @@ struct GlobalDispatchDefaultsSection: View {
                 Image(systemName: "terminal")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentAccent)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
                     .background(Theme.nexAgentAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Bot 派发 NexAgent").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)

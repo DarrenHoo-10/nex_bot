@@ -131,7 +131,7 @@
   border-radius: 999px;
   background: var(--na-inset, var(--secondary));
   color: var(--na-muted, var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.35;
 }
 .na-queue-status[data-warning] {
@@ -344,7 +344,7 @@
   border: 1px solid var(--na-line, var(--border));
   background: var(--na-paper, var(--card));
   color: var(--na-muted, var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
 }
 .na-queue-attachment > img {
@@ -420,7 +420,7 @@
   background: transparent;
   color: var(--na-accent, var(--brand));
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
 }
 .na-queue-note {

@@ -442,7 +442,7 @@ struct NativeImageViewer: View {
                     Spacer()
                     Button { dismiss() } label: {
                         Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white)
                             .background(.black.opacity(0.55), in: Circle())
                     }
@@ -458,7 +458,7 @@ struct NativeImageViewer: View {
                 HStack(spacing: 4) {
                     Button { step(-1) } label: {
                         Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
@@ -472,7 +472,7 @@ struct NativeImageViewer: View {
 
                     Button { step(1) } label: {
                         Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)

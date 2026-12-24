@@ -246,7 +246,7 @@ public struct MemoryDocumentDetail: Decodable, Sendable, Equatable, Identifiable
     public let previous: MemoryDocumentSnapshot?
 
     public var isShared: Bool { scope == "workspace" }
-    public var scopeLabel: String { isShared ? "所有 Agent 共享" : "仅当前 Agent" }
+    public var scopeLabel: String { isShared ? "所有助手共享" : "仅当前 Agent" }
     public var updatedDate: Date? { updatedAt > 0 ? Date(timeIntervalSince1970: updatedAt / 1000) : nil }
 
     public var asMemory: Memory {

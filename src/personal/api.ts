@@ -139,7 +139,7 @@ export function modelStatusBanner(status: ModelStatus): ModelStatusBanner | null
       return { message: `还差一步：为「${provider}」选择默认模型。`, actionLabel: "选择模型" };
     case "no_provider":
     default:
-      return { message: "连接模型后，Agent 就能开始工作。", actionLabel: "选择模型" };
+      return { message: "连接模型后，助手就能开始工作。", actionLabel: "选择模型" };
   }
 }
 export interface State {

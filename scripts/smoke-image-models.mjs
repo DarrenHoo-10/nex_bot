@@ -150,7 +150,7 @@ try {
   if(!await evaluate(`${section}.querySelector('.model-selection-value').textContent==='image-fixture'`))throw new Error('Auto-saved model not restored');
   cases.push('both-autosaved-selections-persist-after-reload');
   await click('.contact-item');
-  await until(()=>evaluate("!!document.querySelector('textarea[aria-label=\"发送给 Agent 的消息\"]')"));
+  await until(()=>evaluate("!!document.querySelector('textarea[aria-label=\"发送给助手的消息\"]')"));
   await textButton('设置', "document.querySelector('.inspector-tabs')");
   await evaluate(`(()=>{const button=[...document.querySelectorAll('button')].find(el=>el.textContent.includes('已授权')&&el.textContent.includes('配置'));if(!button)throw new Error('Missing tool permissions');button.click();})()`);
   await until(()=>evaluate("document.querySelector('.policy-grid')!==null"));
@@ -158,7 +158,7 @@ try {
   await textButton('取消', "document.querySelector('.policy-grid').closest('form')");
   cases.push('restricted-agent-image-permissions-always-on');
   model.scripts.push({kind:"openai-tool",calls:[{id:"fixture-image",name:"broker",args:JSON.stringify({action:"image.generate",prompt:"a blue bird"})}]},{kind:"openai-text",text:"图片已生成"});
-  await input('textarea[aria-label="发送给 Agent 的消息"]',"画一只蓝色小鸟");
+  await input('textarea[aria-label="发送给助手的消息"]',"画一只蓝色小鸟");
   await click('[aria-label="发送消息"]');
   await until(()=>evaluate("!!document.querySelector('.message-image img')?.naturalWidth"),"decoded generated image",45000);
   if(imageRequests!==1)throw new Error("Unexpected image requests");
@@ -188,7 +188,7 @@ try {
   ws.on('message', raw => { const event = JSON.parse(raw); if (event.method === 'Network.requestWillBeSent' && event.params.request.url.includes('static-html-probe')) htmlProbeRequests.push(event.params.request.url); });
   await command('Network.enable');
   model.scripts.push({kind:'openai-text', text: '<h2>静态 HTML 验收</h2><p>支持 <b>加粗</b>、<span style="color:red;font-weight:bold;position:fixed">红色文字</span> 和换行<br>第二行。</p><table><tr><th>项目</th><th>状态</th></tr><tr><td>静态表格</td><td><strong>已完成</strong></td></tr></table><ul><li>原生列表</li></ul>\n\n- [x] Markdown 任务\n\n<a href="https://example.com">普通链接</a><script>window.__staticHTMLExecuted=true</script><img src="https://static-html-probe.invalid/pixel" onerror="window.__staticHTMLExecuted=true" alt="外部图片"><form><input value="禁止表单"></form><iframe src="https://static-html-probe.invalid"></iframe>'});
-  await input('textarea[aria-label="发送给 Agent 的消息"]', '展示静态 HTML 示例');
+  await input('textarea[aria-label="发送给助手的消息"]', '展示静态 HTML 示例');
   await click('[aria-label="发送消息"]');
   await until(()=>core.store.get("SELECT status FROM tasks ORDER BY created_at DESC LIMIT 1")?.status==="succeeded");
   const htmlState = `(()=>{const el=[...document.querySelectorAll('.markdown')].find(e=>e.querySelector('h2')?.textContent==='静态 HTML 验收');if(!el)return null;const span=el.querySelector('span[style]');return {table:el.querySelectorAll('table td').length,red:span&&getComputedStyle(span).color,position:span&&getComputedStyle(span).position,blocked:!!el.querySelector('script,iframe,form,img,[onclick],[onerror]'),checked:el.querySelector('input[type=checkbox]')?.checked,disabled:el.querySelector('input[type=checkbox]')?.disabled,executed:!!window.__staticHTMLExecuted,externalTarget:el.querySelector('a')?.target};})()`;
@@ -207,7 +207,7 @@ try {
   ];
   const chartReply = '以下为示例数据。\n\n' + chartSamples.map(s=>'```chart\n'+JSON.stringify(s)+'\n```').join('\n\n') + '\n\n<b>四种图表验收</b>';
   model.scripts.push({kind:'openai-text',text:chartReply});
-  await input('textarea[aria-label="发送给 Agent 的消息"]','展示四种统计图表'); await click('[aria-label="发送消息"]');
+  await input('textarea[aria-label="发送给助手的消息"]','展示四种统计图表'); await click('[aria-label="发送消息"]');
   await until(()=>evaluate("document.querySelectorAll('.nex-chart[data-chart-type]').length===4"),'four chart types');
   if(!model.requests.some(r=>r.body.includes('直方图格式')))throw new Error('Chart contract not sent to model');
   if(await evaluate("!!document.querySelector('.chat-chart pre > code.language-chart')"))throw new Error('Chart JSON shown as code');

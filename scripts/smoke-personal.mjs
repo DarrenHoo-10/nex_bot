@@ -63,7 +63,7 @@ try {
   await until(async () => (await call("state")).node.connected);
   const initialDevice = await call("state");
   if (!initialDevice.hostDeviceId || initialDevice.node.root || !initialDevice.node.exec || !initialDevice.node.computer || !initialDevice.node.computerSupported) throw new Error("Primary device bootstrap/capability boundary failed");
-  await until(() => evaluate("document.querySelector('.welcome')?.innerText.includes('创建你的第一个 Agent')&&!document.querySelector('.composer')"));
+  await until(() => evaluate("document.querySelector('.welcome')?.innerText.includes('创建你的第一个助手')&&!document.querySelector('.composer')"));
   await evaluate("document.querySelector('.welcome button').click()");
   await evaluate("document.querySelector('.modal input[name=name]').value='Alpha';document.querySelector('.modal form').requestSubmit()");
   await until(async () => (await call("state")).bots.length === 1);
@@ -89,7 +89,7 @@ try {
   await evaluate("document.querySelector('.modal form').requestSubmit()");
   await until(() => evaluate("!document.querySelector('.modal')&&document.querySelector('header')?.textContent.includes('私人秘书')"));
   if ((await call("state")).bots[0].instructions !== "") throw new Error("Blank identity was not saved");
-  await evaluate("document.querySelector('[aria-label=\"添加 Agent\"]').click()");
+  await evaluate("document.querySelector('[aria-label=\"添加助手\"]').click()");
   await evaluate("document.querySelector('.modal input[name=name]').value='消息助手';document.querySelector('.modal form').requestSubmit()");
   await until(async () => (await call("state")).bots.some((b) => b.name === "消息助手" && b.instructions === ""));
   if (fake.requests.length !== 0) throw new Error("Identity changes unexpectedly called a model");

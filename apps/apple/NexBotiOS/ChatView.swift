@@ -250,7 +250,7 @@ struct ChatView: View {
             .debugCommand { command, arg in
                 switch command {
                 case "quote": if let m = conv.messages.last(where: { ["assistant", "user", "peer"].contains($0.role) && !$0.content.isEmpty }) {
-                    quote = QuoteDraft(author: m.role == "user" ? "我" : (bot?.name ?? "Agent"), text: m.content)
+                    quote = QuoteDraft(author: m.role == "user" ? "我" : (bot?.name ?? "助手"), text: m.content)
                 }
                 case "filechip": openFile(arg)
                 case "toolstep": if let step = conv.messages.reversed().compactMap({ $0.toolSteps.last }).first { Task { await openStep(step) } }
@@ -410,7 +410,7 @@ struct ChatView: View {
             Image(systemName: "sidebar.right")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Theme.foreground)
-                .frame(width: 34, height: 34)
+                .frame(width: 34, height: 34).hitSlop()
                 .overlay(alignment: .topTrailing) {
                     if hasOpenJobs {
                         Circle()
@@ -504,7 +504,7 @@ struct ChatView: View {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
             } else if !(isPhone && inlineCardInputFocused) {
                 let scrollPillVisible = (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil
-                ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent",
+                ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "助手",
                              quote: $quote, notes: $notes, menu: $composerMenu, composerFocused: $composerFocused,
                              hideCompanions: scrollPillVisible || !isTopChat || computerPreviewTarget != nil)
             }
@@ -883,7 +883,7 @@ struct ChatView: View {
                     NexBotPlanCard(plan: endedPlan)
                         .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
                 }
-                let row = MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", bot: bot,
+                let row = MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "助手", bot: bot,
                            groupEnd: MessageGrouping.ends(message, next: nextMsg),
                            hasJobReply: hasJobReply,
                            askAnswer: askAnswer,
@@ -910,7 +910,7 @@ struct ChatView: View {
                            onConnectAsk: { nav.openSettings(for: $0) },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onReplyCollaboration: { item in
-                               quote = QuoteDraft(author: bot?.name ?? "Agent", text: item.question ?? item.title)
+                               quote = QuoteDraft(author: bot?.name ?? "助手", text: item.question ?? item.title)
                                nav.composerFocusBotID = botID
                            },
                            onOpenStep: { step in Task { await openStep(step) } },
@@ -1042,7 +1042,7 @@ struct ChatView: View {
             .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
         }
         .chatPress(.button)
-        .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
+        .accessibilityLabel("\(bot?.name ?? "助手")，切换助手")
         .popover(isPresented: $switchingAssistant, arrowEdge: .top) {
             AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                 switchingAssistant = false

@@ -30,7 +30,7 @@ struct ApprovalCard: View {
         return prettyJSON(.object(object)) ?? approval.argumentsText
     }
 
-    private var botName: String { workspace.bot(approval.botID)?.name ?? "Agent" }
+    private var botName: String { workspace.bot(approval.botID)?.name ?? "助手" }
 
     var body: some View {
         if approval.isPlanProposal, let plan = workspace.state?.plan(for: approval) ?? NexBotPlan.fromApproval(approval) {

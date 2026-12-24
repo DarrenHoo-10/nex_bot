@@ -408,7 +408,7 @@ private struct DictationFloatingBar: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .frame(width: 30, height: 30)
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous)).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("取消听写")
@@ -439,7 +439,7 @@ private struct DictationFloatingBar: View {
                         .foregroundStyle(canSend ? .white : Theme.nexAgentMuted)
                         .frame(width: 32, height: 32)
                         .background(canSend ? accent : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous)).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)

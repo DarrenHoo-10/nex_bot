@@ -200,7 +200,7 @@ struct ComposerView: View {
                         )
                             .padding(.horizontal, 14).padding(.vertical, 10)
                             .layoutPriority(1)
-                            .accessibilityLabel("发送给 Agent 的消息")
+                            .accessibilityLabel("发送给助手的消息")
                             .onChange(of: conversation.draft) { _, _ in
                                 showMentionsDismissed = false
                                 menu = nil
@@ -220,7 +220,7 @@ struct ComposerView: View {
                                 Image(systemName: "plus")
                                     .font(.system(size: 17, weight: .medium))
                                     .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 34, height: 34).hitSlop()
                                     .background(
                                         menu == .add ? Theme.wash : Color.clear,
                                         in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
@@ -448,7 +448,7 @@ struct ComposerView: View {
             Rectangle().fill(Theme.identityAccent).frame(width: 3)
             Text("回复后台任务：\(job.title)").font(.caption.weight(.semibold)).foregroundStyle(Theme.identityAccent).lineLimit(1)
             Spacer(minLength: 4)
-            Button { conversation.replyJob = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
+            Button { conversation.replyJob = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28).hitSlop() }
                 .chatPress(.icon).accessibilityLabel("取消回复")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -464,7 +464,7 @@ struct ComposerView: View {
                 Text(quote.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
             }
             Spacer(minLength: 4)
-            Button { self.quote = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
+            Button { self.quote = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28).hitSlop() }
                 .chatPress(.icon).accessibilityLabel("取消引用")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -798,7 +798,7 @@ struct ComposerView: View {
                 }
             }
             Button { conversation.removeAttachment(file) } label: {
-                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 24, height: 24)
+                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 24, height: 24).hitSlop()
             }
             .chatPress(.icon).disabled(conversation.isSending)
             .accessibilityLabel("移除 \(file.name)")

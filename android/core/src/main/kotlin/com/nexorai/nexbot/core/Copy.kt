@@ -95,7 +95,7 @@ object Copy {
     val approvalLabels: Map<String, String> = mapOf(
         "agent.delegate" to "联系其他 Agent",
         "agent.create" to "创建新的 Agent",
-        "agent.update" to "修改 Agent 的名字和身份说明",
+        "agent.update" to "修改助手的名字和身份说明",
         "memory.write" to "写入长期记忆",
         "memory.forget" to "彻底遗忘原文与相关副本（相关工作会停止）",
         "device.read" to "读取设备文件",

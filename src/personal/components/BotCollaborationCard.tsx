@@ -34,7 +34,7 @@ export function CollaborationRequest({ request, who }: { request: CliRequestView
     try { await store?.answer(request, choice.decision, choice.answers); }
     catch (failure) { setError(userErrorText(failure, "没有提交成功，请再试一次")); setChosen(undefined); }
   };
-  return <div className="collab-ask" role="group" aria-label={`${who ?? "Agent"} 等你决定`}>
+  return <div className="collab-ask" role="group" aria-label={`${who ?? "助手"} 等你决定`}>
     <strong>{who ? <span>{who}</span> : null}{requestTitle(request)}</strong>
     {detail ? <pre>{detail}</pre> : null}
     <div>

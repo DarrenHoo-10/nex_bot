@@ -90,7 +90,7 @@ struct AgentMemoryTab: View {
             HStack(spacing: 8) {
                 Button("编辑") { editor = EditorTarget(memory: memory) }.buttonStyle(PillButtonStyle())
                 Spacer()
-                Button { deleting = memory } label: { Image(systemName: "trash").frame(width: 32, height: 30) }
+                Button { deleting = memory } label: { Image(systemName: "trash").frame(width: 32, height: 30).hitSlop() }
                     .iosTonePress(.icon).foregroundStyle(Theme.danger).accessibilityLabel("撤回\(memory.title)")
             }
         }
@@ -141,7 +141,7 @@ struct PreviewCard: View {
                 }
                 Spacer(minLength: 8)
                 Button(copied ? "已复制" : "复制") { copy() }.buttonStyle(PillButtonStyle())
-                Button(action: close) { Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30) }
+                Button(action: close) { Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30).hitSlop() }
                     .buttonStyle(.plain).foregroundStyle(Theme.muted).accessibilityLabel("关闭预览")
             }
             if item.isTool {

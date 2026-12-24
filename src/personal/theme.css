@@ -321,7 +321,7 @@
     border-radius: var(--radius-md);
     padding: 9px 16px;
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
   }
   .rk-workspace .primary:hover:not(:disabled) {
@@ -339,7 +339,7 @@
     border-radius: var(--radius-md);
     padding: 9px 16px;
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
   }
 
   /* Shared geometry for the assistant and coding workspaces. The phone directory
@@ -437,7 +437,7 @@
 
   .rk-workspace .workspace-brand strong {
     font-size: 15.5px;
-    font-weight: 680;
+    font-weight: 600;
     letter-spacing: -0.02em;
   }
 
@@ -461,7 +461,7 @@
   .rk-workspace .contact-list-label,
   .rk-workspace .sidebar-section-title {
     font-size: 12px;
-    font-weight: 550;
+    font-weight: 500;
     color: var(--muted-foreground);
   }
 
@@ -497,7 +497,7 @@
     font-weight: 600;
   }
   .rk-workspace .contact-item-heading time {
-    font-size: 11px;
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
     transition: opacity 0.12s ease;
   }
@@ -544,7 +544,7 @@
     border-radius: 9999px;
     background: var(--primary);
     color: var(--primary-foreground);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
@@ -572,7 +572,7 @@
   }
   .rk-workspace .workspace-account-name strong {
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .rk-workspace .account-menu {
     border-radius: var(--radius-lg);
@@ -582,7 +582,7 @@
   .rk-workspace .account-menu button.is-selected {
     background: var(--brand-soft);
     color: var(--brand-ink);
-    font-weight: 550;
+    font-weight: 500;
   }
   .rk-workspace .account-menu button.is-selected svg {
     color: var(--brand);
@@ -729,8 +729,8 @@
     background: var(--brand-soft);
     border: 1px solid color-mix(in srgb, var(--brand) 22%, transparent);
     color: var(--brand-ink);
-    font-size: 11.5px;
-    font-weight: 550;
+    font-size: 12px;
+    font-weight: 500;
     letter-spacing: 0.01em;
     line-height: 1.4;
   }
@@ -762,7 +762,7 @@
     backdrop-filter: blur(22px) saturate(1.4);
     color: var(--foreground);
     font-size: 12.5px;
-    font-weight: 550;
+    font-weight: 500;
     line-height: 1;
     white-space: nowrap;
     box-shadow: 0 8px 24px rgba(20, 42, 86, 0.12), 0 1px 3px rgba(20, 42, 86, 0.06), inset 0 1px 0 var(--surface-highlight);
@@ -852,7 +852,7 @@
   .rk-workspace .markdown h2,
   .rk-workspace .markdown h3,
   .rk-workspace .markdown h4 {
-    font-weight: 650;
+    font-weight: 600;
     letter-spacing: -0.015em;
     line-height: 1.4;
     margin: 0.85em 0 0.35em;
@@ -1039,7 +1039,7 @@
     background: var(--secondary);
   }
   .rk-workspace .ds-usage-grid small {
-    font-size: 11.5px;
+    font-size: 12px;
   }
   .rk-workspace .ds-usage-grid strong {
     font-size: 14px;
@@ -1137,13 +1137,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 1.4;
     color: var(--muted-foreground);
   }
   .rk-workspace .job-row .job-stage {
-    font-size: 11px;
-    font-weight: 550;
+    font-size: 12px;
+    font-weight: 500;
     padding: 2px 8px;
     white-space: nowrap;
   }
@@ -1161,7 +1161,7 @@
     margin: 0 0 0 2px;
   }
   .rk-workspace .group-chats-heading span {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--muted-foreground);
     font-variant-numeric: tabular-nums;
   }
@@ -1249,7 +1249,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 1.35;
     color: var(--muted-foreground);
   }
@@ -1261,7 +1261,7 @@
     color: var(--muted-foreground);
   }
   .rk-workspace .group-chat-time {
-    font-size: 11px;
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
   .rk-workspace .group-chat-chevron {
@@ -1304,7 +1304,7 @@
     border-radius: 5px;
     background: var(--secondary);
     color: var(--muted-foreground);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 600;
     line-height: 1.45;
   }
@@ -1326,7 +1326,7 @@
   }
   .rk-workspace .group-chat-subtopic-meta {
     flex: none;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--muted-foreground);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -1600,7 +1600,7 @@
   .rk-workspace .preferences-panel .na-stats-title-row h2 {
     margin: 0;
     font-size: 26px;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: -0.02em;
     line-height: 1.3;
   }
@@ -1616,17 +1616,17 @@
   }
   .rk-workspace .preferences-page h3 {
     font-size: 15px;
-    font-weight: 620;
+    font-weight: 600;
     letter-spacing: -0.01em;
   }
   .rk-workspace .preferences-page h4 {
     font-size: 13.5px;
-    font-weight: 620;
+    font-weight: 600;
   }
   .rk-workspace .preferences-page :is(.pref-group-label, .ms-group-label) {
     padding: 0;
     font-size: 15px;
-    font-weight: 620;
+    font-weight: 600;
     letter-spacing: -0.005em;
     line-height: 1.4;
     color: var(--foreground);
@@ -1666,15 +1666,15 @@
     border-radius: 9999px;
     background: var(--secondary);
     color: var(--secondary-foreground);
-    font-size: 11.5px;
-    font-weight: 550;
+    font-size: 12px;
+    font-weight: 500;
   }
 
   .rk-workspace .preferences-page .field {
     gap: 7px;
     margin: 0 0 18px;
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .rk-workspace .preferences-page .field input,
   .rk-workspace .preferences-page .field select,
@@ -1746,7 +1746,7 @@
     border-color: transparent;
     color: var(--primary-foreground);
     border-radius: var(--radius-md);
-    font-weight: 550;
+    font-weight: 500;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
   }
   .rk-workspace .preferences-page button.primary:hover:not(:disabled),
@@ -1770,7 +1770,7 @@
   .rk-workspace .preferences-page .ds-current-pill {
     padding: 2px 8px;
     border-radius: 9999px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--brand-ink);
     background: var(--brand-soft);
@@ -1806,11 +1806,11 @@
     height: 46px;
     flex-basis: 46px;
     font-size: 18px;
-    font-weight: 650;
+    font-weight: 600;
   }
   .rk-workspace .preferences-account .ds-account-name {
     font-size: 16px;
-    font-weight: 650;
+    font-weight: 600;
     letter-spacing: -0.015em;
   }
   .rk-workspace .preferences-account .ds-account-meta p {
@@ -1865,7 +1865,7 @@
     background: var(--brand-soft);
     color: var(--brand-ink);
     font-size: 14px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .rk-workspace .method-row button:hover { background: var(--secondary); }
   .rk-workspace .method-dialog {
@@ -1884,7 +1884,7 @@
   }
   .rk-workspace .method-dialog::backdrop { background: rgb(10 23 45 / 38%); }
   .rk-workspace .method-heading { margin-bottom: 14px; }
-  .rk-workspace .method-heading h2 { display: flex; align-items: center; gap: 9px; margin: 0; font-size: 19px; font-weight: 620; }
+  .rk-workspace .method-heading h2 { display: flex; align-items: center; gap: 9px; margin: 0; font-size: 19px; font-weight: 600; }
   .rk-workspace .method-dialog button,
   .rk-workspace .method-dialog a {
     display: flex;
@@ -1895,7 +1895,7 @@
     border: 0;
     padding: 0;
     font-size: 14px;
-    font-weight: 550;
+    font-weight: 500;
     text-decoration: none;
   }
   .rk-workspace .method-dialog button:not(.primary),
@@ -2054,8 +2054,8 @@
   .provider-tag.accent {
     background: var(--brand-soft);
     color: var(--brand-ink);
-    font-size: 11.5px;
-    font-weight: 550;
+    font-size: 12px;
+    font-weight: 500;
   }
   .provider-model-label {
     display: flex;
@@ -2066,17 +2066,17 @@
   .provider-model-name {
     color: var(--foreground);
     font-size: 13.5px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .provider-model-rows > li.off .provider-model-name {
     color: var(--muted-foreground);
-    font-weight: 450;
+    font-weight: 400;
   }
   .provider-model-id {
-    font-size: 11.5px;
+    font-size: 12px;
   }
   .provider-tag {
-    font-size: 11.5px;
+    font-size: 12px;
     border-color: var(--border-strong);
   }
   .provider-model-editor {
@@ -2093,7 +2093,7 @@
     color: var(--brand-ink);
     border-color: color-mix(in srgb, var(--brand) 24%, transparent);
     font-size: 12px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .rk-workspace .model-picker-trigger {
     border-radius: var(--radius-md);
@@ -2129,7 +2129,7 @@
   }
   .rk-workspace .retrieval-model .preferences-form-grid .field > label {
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
     color: var(--foreground);
     line-height: inherit;
   }
@@ -2208,7 +2208,7 @@
   }
   .rk-workspace .connector-profile-heading .connector-profile-title {
     font-size: 22px;
-    font-weight: 660;
+    font-weight: 600;
     letter-spacing: -0.02em;
   }
   .rk-workspace .connector-profile-description {
@@ -2234,7 +2234,7 @@
     min-height: 36px;
     padding: 7px 14px;
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .rk-workspace .feishu-add {
     border: 1px solid var(--border-strong);
@@ -2355,7 +2355,7 @@
   .rk-workspace .about-hero h3 {
     margin: 0;
     font-size: 28px;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: -0.02em;
     line-height: 1.25;
   }
@@ -2502,7 +2502,7 @@
     flex: 1;
     min-width: 0;
     font-size: 14px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .create-bot-avatar-chevron {
     flex: none;
@@ -2514,7 +2514,7 @@
     gap: 7px;
     margin: 0;
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 500;
     line-height: 1.4;
     color: var(--foreground);
   }
@@ -2574,7 +2574,7 @@
     padding: 0 18px;
     border-radius: 11px;
     font-size: 13.5px;
-    font-weight: 550;
+    font-weight: 500;
   }
   .create-bot-dialog .actions button:not(.primary):not(.danger) {
     border: 1px solid var(--border-strong);
@@ -2625,7 +2625,7 @@
   .rk-workspace .modal .modal-heading h2 {
     margin: 0;
     font-size: 17px;
-    font-weight: 660;
+    font-weight: 600;
     letter-spacing: -0.02em;
   }
   .rk-workspace .modal .field input,
@@ -2719,7 +2719,7 @@
   }
   .model-menu-stops,
   .model-menu-tag {
-    font-size: 11.5px;
+    font-size: 12px;
   }
 
   /* ---------- 8. Todo Workspace Harmonization (NexBot Bright Blue, Zero Teal Clashes) ---------- */
@@ -2798,7 +2798,7 @@
     color: var(--brand-ink);
   }
   .todo-app .glass-switch small {
-    font-size: 11.5px;
+    font-size: 12px;
   }
 
   /* ---------- 9. Mobile Viewport Polish ---------- */
@@ -3148,7 +3148,7 @@
     }
     .na-stage .cli-app[data-page="settings"] .cli-main .contact-heading.who strong {
       font-size: 13.5px;
-      font-weight: 650;
+      font-weight: 600;
     }
   }
   .na-directory-footer {
@@ -3172,7 +3172,7 @@
     background: var(--na-paper);
     color: var(--na-ink);
     font-size: 13px;
-    font-weight: 560;
+    font-weight: 500;
     box-shadow: 0 1px 1px rgba(28, 25, 23, 0.03);
     transition: background-color 140ms var(--na-ease), border-color 140ms var(--na-ease), transform 110ms var(--na-ease);
   }
@@ -3197,7 +3197,7 @@
     min-height: var(--directory-label-height);
     padding: 0 4px 0 10px;
     font-size: 12px;
-    font-weight: 580;
+    font-weight: 600;
     letter-spacing: 0.015em;
     color: var(--na-muted);
   }
@@ -3236,7 +3236,7 @@
   }
   .na-stage .cli-app .cli-row.is-selected .cli-row-title {
     color: var(--na-ink);
-    font-weight: 590;
+    font-weight: 600;
   }
   .na-stage .cli-app .cli-row-title {
     flex: 1 1 0;
@@ -3269,8 +3269,8 @@
     height: 20px;
     padding: 0 8px;
     border-radius: 9999px;
-    font-size: 11px;
-    font-weight: 550;
+    font-size: 12px;
+    font-weight: 500;
   }
   .na-stage .cli-app .cli-chip[data-tone="running"] {
     color: var(--brand-ink);
@@ -3367,8 +3367,8 @@
     border-radius: 11px 11px 11px 3px;
     background: #0b84ff;
     color: #ffffff;
-    font-size: 11.5px;
-    font-weight: 650;
+    font-size: 12px;
+    font-weight: 600;
     line-height: 1;
     font-variant-numeric: tabular-nums;
     cursor: pointer;
@@ -3433,7 +3433,7 @@
   .na-note-editor .na-note-menu small {
     padding: 0 8px;
     color: var(--destructive, #dc2626);
-    font-size: 11.5px;
+    font-size: 12px;
   }
 
   .na-note-editor[data-mode="write"] {
@@ -3817,7 +3817,7 @@
   }
   .na-stage .cli-app .cli-pane-title strong {
     font-size: 15.5px;
-    font-weight: 640;
+    font-weight: 600;
     letter-spacing: -0.015em;
     line-height: 1.35;
     color: var(--na-ink);
@@ -3957,7 +3957,7 @@
     background: color-mix(in srgb, currentColor 16%, transparent);
     border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
     color: inherit;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     line-height: 1;
     vertical-align: 1px;
@@ -4021,7 +4021,7 @@
     background: transparent;
     color: var(--na-muted);
     font-size: 13px;
-    font-weight: 450;
+    font-weight: 400;
     line-height: 1.45;
     cursor: pointer;
     list-style: none;
@@ -4178,7 +4178,7 @@
   .na-stage .cli-app .na-step-card-head {
     padding: 6px 12px;
     border-bottom: 1px solid var(--na-line);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--na-muted);
   }
@@ -4225,7 +4225,7 @@
     gap: 4px;
     padding: 5px 12px;
     border-top: 1px solid var(--na-line);
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--na-muted);
   }
   .na-stage .cli-app .na-step-card-foot[data-status="error"] {
@@ -4313,7 +4313,7 @@
     background: var(--destructive);
   }
   .na-stage .cli-app .na-island-resolved-name {
-    font-weight: 580;
+    font-weight: 600;
     color: var(--na-ink);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -4348,11 +4348,11 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 1.3;
   }
   .na-stage .cli-app .na-island-meta strong {
-    font-weight: 620;
+    font-weight: 600;
     color: var(--na-accent);
   }
   .na-stage .cli-app .na-island-meta span {
@@ -4388,7 +4388,7 @@
     border: 0;
     border-radius: 9999px;
     font-size: 12px;
-    font-weight: 560;
+    font-weight: 500;
     --action-surface: transparent;
     --action-hover: var(--na-hover);
     --action-pressed: color-mix(in srgb, var(--na-accent) 18%, transparent);
@@ -4409,7 +4409,7 @@
   }
   .na-stage .cli-app .cli-request-actions.na-island-pill button.conversation-action:last-child {
     padding: 5px 16px;
-    font-weight: 620;
+    font-weight: 600;
     --action-surface: var(--na-accent-solid);
     --action-hover: var(--na-accent-solid-hover);
     --action-pressed: var(--na-accent-solid-active);
@@ -4467,7 +4467,7 @@
     border-radius: 9999px;
     background: var(--na-soft);
     color: var(--na-accent);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     line-height: 1.35;
   }
@@ -4479,7 +4479,7 @@
   .na-stage .cli-app .na-island-q-text {
     min-width: 0;
     font-size: 13.5px;
-    font-weight: 620;
+    font-weight: 600;
     line-height: 1.45;
     color: var(--na-ink);
     overflow-wrap: anywhere;
@@ -4549,14 +4549,14 @@
     border: 1px solid var(--na-line);
     color: var(--na-muted);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     line-height: 1.4;
     white-space: nowrap;
   }
   .na-stage .cli-app .na-island-q-hint {
     flex: none;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--na-muted);
   }
 
@@ -4638,7 +4638,7 @@
     border: 0;
     background: transparent;
     color: var(--na-muted);
-    font-size: 11px;
+    font-size: 12px;
   }
   .na-stage .cli-app .na-island-chips .na-island-opt[data-checked="1"] .na-island-mark {
     background: transparent;
@@ -4654,8 +4654,8 @@
     align-items: center;
     justify-content: center;
     font-family: var(--font-mono);
-    font-size: 11.5px;
-    font-weight: 650;
+    font-size: 12px;
+    font-weight: 600;
     background: var(--na-inset);
     color: var(--na-muted);
     transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
@@ -4667,7 +4667,7 @@
     border-radius: 6px;
     border: 1.5px solid var(--na-line-strong);
     background: transparent;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--on-solid);
   }
   .na-stage .cli-app .na-island-opt[data-checked="1"] .na-island-mark,
@@ -4685,7 +4685,7 @@
   }
   .na-stage .cli-app .na-island-opt-label {
     font-size: 13px;
-    font-weight: 540;
+    font-weight: 500;
     line-height: 1.38;
     color: var(--na-ink);
   }
@@ -4793,7 +4793,7 @@
     }
     .na-stage .cli-app .na-island-q-tag,
     .na-stage .cli-app .na-island-q-step {
-      font-size: 10.5px;
+      font-size: 12px;
     }
     .na-stage .cli-app .cli-choice.na-island-opt,
     .na-stage .cli-app button.na-island-opt {
@@ -4804,11 +4804,11 @@
       font-size: 12px;
     }
     .na-stage .cli-app .na-island-opt-copy small {
-      font-size: 11px;
+      font-size: 12px;
       line-height: 1.35;
     }
     .na-stage .cli-app .na-island-summary {
-      font-size: 11.5px;
+      font-size: 12px;
     }
   }
   @media (max-width: 520px) {
@@ -5008,7 +5008,7 @@
     left: 50%;
     transform: translateX(-50%);
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 600;
     line-height: 1;
     color: var(--pet-tint, #ffa40e);
     text-shadow: 0 1px 5px color-mix(in srgb, var(--pet-tint, #ffa40e) 55%, transparent);
@@ -5034,7 +5034,7 @@
   }
   .na-pet-ctx-head {
     padding: 4px 9px 5px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--muted-foreground, var(--na-muted, #656a74));
   }
@@ -5185,13 +5185,13 @@
     border-radius: 8px;
     background: transparent;
     color: var(--na-muted);
-    font-size: 11.5px;
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
   }
   .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-pill strong {
-    font-weight: 620;
+    font-weight: 600;
     color: var(--na-ink);
   }
   .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-tps {
@@ -5225,7 +5225,7 @@
     color: var(--na-ink);
   }
   .na-stage .cli-app .na-context-pct {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--na-ink);
@@ -5259,7 +5259,7 @@
   }
   .na-stage .cli-app .na-tps-tip-title {
     font-size: 12.5px;
-    font-weight: 680;
+    font-weight: 600;
     color: var(--na-ink);
     margin-bottom: 1px;
   }
@@ -5275,7 +5275,7 @@
     color: var(--na-muted);
   }
   .na-stage .cli-app .na-tps-tip-row strong {
-    font-weight: 620;
+    font-weight: 600;
     color: var(--na-ink);
   }
 
@@ -5724,7 +5724,7 @@
     background: var(--popover, var(--na-paper));
     color: var(--na-ink);
     box-shadow: var(--na-shadow-float);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -5797,7 +5797,7 @@
   .na-stage .cli-app .na-new .na-new-hero h2 {
     margin: 0;
     font-size: 23px;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: -0.03em;
     color: var(--na-ink);
   }
@@ -5849,7 +5849,7 @@
     flex: none;
     color: var(--na-muted);
     opacity: 0.55;
-    font-size: 11px;
+    font-size: 12px;
     user-select: none;
   }
   .na-stage .cli-app .na-new .na-ctx-new-badge {
@@ -5858,7 +5858,7 @@
     border-radius: 999px;
     background: var(--na-soft);
     color: var(--na-accent);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 600;
     font-style: normal;
     line-height: 16px;
@@ -5874,7 +5874,7 @@
     background: color-mix(in srgb, var(--na-paper) 82%, transparent);
     color: var(--na-accent);
     font: inherit;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     box-shadow: none;
@@ -5908,7 +5908,7 @@
     background: var(--na-soft);
     color: var(--na-accent);
     font-family: var(--font-mono, "SF Mono", ui-monospace, Menlo, Consolas, monospace);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     line-height: 20px;
     max-width: 100%;
@@ -5939,7 +5939,7 @@
     background: transparent;
     color: var(--na-muted);
     font: inherit;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
@@ -6060,7 +6060,7 @@
   }
   .na-stage .cli-app .na-new .na-cap-dir-btn,
   .na-stage .cli-app .na-new .na-cap-branch-btn {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--na-muted);
   }
@@ -6157,7 +6157,7 @@
     align-items: center;
     gap: 4px;
     min-width: 0;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--na-muted);
   }
   .na-stage .cli-app .na-new .na-ctx-line2 > .na-dir-slot {
@@ -6170,7 +6170,7 @@
   }
   .na-stage .cli-app .na-new .na-ctx-dir-btn {
     padding: 1px 0;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--na-muted);
   }
   .na-stage .cli-app .na-new .na-ctx-line2 > .na-options-slot {
@@ -6182,7 +6182,7 @@
     justify-content: space-between;
     gap: 6px;
     padding: 1px 0;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--na-muted);
   }
   .na-stage .cli-app .na-new .na-ctx-branch-btn[data-on]:not([data-worktree]) {
@@ -6203,7 +6203,7 @@
     line-height: 17px;
     padding: 0 6px;
     font-family: inherit;
-    font-size: 10px;
+    font-size: 12px;
     max-width: 76px;
   }
 
@@ -6332,7 +6332,7 @@
   .na-dir-menu .na-dir-title strong {
     flex: none;
     font-size: 16px;
-    font-weight: 660;
+    font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--mm-ink);
   }
@@ -6346,7 +6346,7 @@
     border-radius: 9999px;
     background: var(--mm-inset);
     color: var(--mm-muted);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
   }
   .na-dir-menu .na-dir-device-badge > svg {
@@ -6448,7 +6448,7 @@
   }
   .na-dir-menu .na-dir-devices small {
     color: var(--mm-muted);
-    font-size: 10.5px;
+    font-size: 12px;
   }
 
   .model-menu.na-model-menu.na-dir-menu .na-dir-search {
@@ -6584,7 +6584,7 @@
   }
   .na-dir-menu .na-dir-crumbs button[aria-current] {
     color: var(--mm-ink);
-    font-weight: 620;
+    font-weight: 600;
   }
 
   .model-menu.na-model-menu.na-dir-menu .na-dir-list {
@@ -6616,7 +6616,7 @@
     gap: 5px;
     padding: 8px 10px 4px;
     color: var(--mm-muted);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     letter-spacing: 0.02em;
   }
@@ -6709,7 +6709,7 @@
     overflow: hidden;
     color: var(--mm-muted);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 400;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -6720,7 +6720,7 @@
     border-radius: 6px;
     background: var(--mm-soft);
     color: var(--mm-accent);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 600;
     font-style: normal;
     line-height: 16px;
@@ -6767,7 +6767,7 @@
     overflow: hidden;
     color: var(--mm-ink);
     font-size: 13px;
-    font-weight: 620;
+    font-weight: 600;
     line-height: 1.3;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -6776,7 +6776,7 @@
     overflow: hidden;
     color: var(--mm-muted);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.3;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -6889,7 +6889,7 @@
   }
   .na-options-menu .na-options-sheet-head strong {
     font-size: 16px;
-    font-weight: 660;
+    font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--mm-ink);
   }
@@ -6928,7 +6928,7 @@
     color: var(--mm-muted);
   }
   .na-options-menu .na-option-text small {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--mm-muted);
   }
   .na-options-menu .na-switch {
@@ -6972,7 +6972,7 @@
   }
   .na-options-menu .na-option-field > span:first-child {
     padding: 0 4px;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--mm-muted);
   }
@@ -6987,7 +6987,7 @@
     border-radius: 999px;
     background: color-mix(in srgb, #d97706 13%, transparent);
     color: light-dark(#9a5204, #f5b963);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     font-style: normal;
   }
@@ -7061,7 +7061,7 @@
     border-radius: 6px;
     background: var(--mm-soft, rgba(14, 122, 95, 0.11));
     color: var(--mm-accent, #0e7a5f);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 600;
     font-style: normal;
     line-height: 16px;
@@ -7230,7 +7230,7 @@
     border-radius: 999px;
     background: var(--mm-soft);
     color: var(--mm-accent);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 600;
     line-height: 16px;
   }
@@ -7333,7 +7333,7 @@
     background: var(--mm-inset);
     color: var(--mm-muted);
     font-family: ui-monospace, Consolas, monospace;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 17px;
     transition: background-color 0.12s ease, border-color 0.12s ease;
   }
@@ -7557,7 +7557,7 @@
   }
   .na-options-menu .na-subhead strong {
     font-size: 13.5px;
-    font-weight: 650;
+    font-weight: 600;
     color: var(--mm-ink);
   }
   .na-options-menu button.na-back-btn {
@@ -7588,7 +7588,7 @@
   }
   .na-options-menu .na-bind-sec {
     padding: 4px 6px 2px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--mm-muted);
   }
@@ -7629,7 +7629,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--mm-muted);
   }
   .na-options-menu .na-tool-tag {
@@ -7638,7 +7638,7 @@
     border-radius: 6px;
     background: var(--mm-inset);
     color: var(--mm-muted);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 600;
   }
   .na-options-menu button.na-collapse-toggle {
@@ -7651,7 +7651,7 @@
     border-radius: 8px;
     background: transparent;
     color: var(--mm-muted);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     transform: none;
   }
@@ -7661,7 +7661,7 @@
     gap: 4px;
   }
   .na-options-menu button.na-collapse-toggle small {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 400;
   }
   .na-options-menu button.na-collapse-toggle:hover {
@@ -7696,7 +7696,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--mm-muted);
   }
   .na-options-menu .na-name-actions {
@@ -7725,7 +7725,7 @@
     border-radius: 7px;
     background: var(--na-paper, #ffffff);
     color: var(--na-accent, #0e7a5f);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     transform: none;
   }
@@ -7834,7 +7834,7 @@
     border: 1px solid var(--na-line);
     border-radius: 10px;
     padding: 8px 12px;
-    font-weight: 550;
+    font-weight: 500;
     transition: background-color 0.12s ease, border-color 0.12s ease;
   }
   .na-info-card footer button:hover:not(:disabled) {
@@ -7925,7 +7925,7 @@
     flex: 1;
     margin: 0;
     font-size: 17px;
-    font-weight: 670;
+    font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--fk-ink);
   }
@@ -7975,7 +7975,7 @@
   }
   .na-fork-session-copy strong {
     font-size: 13.5px;
-    font-weight: 620;
+    font-weight: 600;
     color: var(--fk-ink);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -7987,7 +7987,7 @@
     gap: 5px;
     min-width: 0;
     font-family: var(--font-mono);
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--fk-muted);
   }
   .na-fork-session-cwd > svg {
@@ -8032,7 +8032,7 @@
     text-align: left;
     font: inherit;
     font-size: 13.5px;
-    font-weight: 550;
+    font-weight: 500;
     cursor: pointer;
     transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
   }
@@ -8066,10 +8066,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-weight: 560;
+    font-weight: 500;
   }
   .na-fork-bot[aria-pressed="true"] .na-fork-bot-name {
-    font-weight: 650;
+    font-weight: 600;
   }
   .na-fork-bot-check {
     flex: none;
@@ -8117,7 +8117,7 @@
     border-radius: 11px;
     font: inherit;
     font-size: 13px;
-    font-weight: 560;
+    font-weight: 500;
     cursor: pointer;
     transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   }

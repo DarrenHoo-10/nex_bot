@@ -22,7 +22,7 @@ struct Composer: View {
 
     private var agentUI: AgentUI { AgentUI.shared }
     private var botID: String { conversation.botID }
-    private var botName: String { bot?.name ?? "Agent" }
+    private var botName: String { bot?.name ?? "助手" }
     private var quote: QuoteDraft? { agentUI.quotes[botID] }
     private var pastedCards: [PastedTextCard] { agentUI.pastedTextCards[botID] ?? [] }
     private var notes: [CliNote] { agentUI.notes[botID] ?? [] }
@@ -179,7 +179,7 @@ struct Composer: View {
                         .padding(.leading, 5).allowsHitTesting(false)
                 }
             }
-            .accessibilityLabel("发送给 Agent 的消息")
+            .accessibilityLabel("发送给助手的消息")
     }
 
     /// ＋ opens 添加 / 指令.

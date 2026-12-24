@@ -366,8 +366,8 @@ public struct Memory: RowBacked {
     public var version: Int { row.int("version") ?? 1 }
     public var updatedAt: Date? { dateFromMilliseconds(row.double("updated_at")) }
     public var content: String { row.string("content") ?? "" }
-    /// 所有 Agent 共享 / 仅当前 Agent.
-    public var scopeLabel: String { isShared ? "所有 Agent 共享" : "仅当前 Agent" }
+    /// 所有助手共享 / 仅当前 Agent.
+    public var scopeLabel: String { isShared ? "所有助手共享" : "仅当前 Agent" }
 }
 
 /// `journal[]`: a finished task's record.

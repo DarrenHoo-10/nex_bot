@@ -134,7 +134,7 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(s.connectors(grantedTo: "b1").count, 1); XCTAssertEqual(s.connectors(grantedTo: "b2").count, 1); XCTAssertEqual(s.enabledConnectorCount, 1)
         XCTAssertEqual(s.devices.map(\.online), [true, false]); XCTAssertEqual(s.devices[1].statusText, "已撤销"); XCTAssertEqual(s.boundDevices.count, 1)
         XCTAssertEqual(s.onlineDeviceCount, 1); XCTAssertTrue(s.isHost(s.devices[0]))
-        XCTAssertEqual(s.memories(botID: "b1").map(\.id), ["m1", "m2"]); XCTAssertEqual(s.memories[1].scopeLabel, "所有 Agent 共享")
+        XCTAssertEqual(s.memories(botID: "b1").map(\.id), ["m1", "m2"]); XCTAssertEqual(s.memories[1].scopeLabel, "所有助手共享")
         XCTAssertEqual(s.journal(botID: "b1")[0].result, "结果"); XCTAssertEqual(s.usage(botID: "b1").inputTokens, 1200); XCTAssertEqual(s.usage(botID: "zz").calls, 0)
         XCTAssertEqual(s.config?.defaultModel, "m"); XCTAssertEqual(s.config?.providerID, "openai")
         XCTAssertEqual(s.node?.unknownCalls.first?.version, 9); XCTAssertEqual(s.node?.root, "/tmp/r"); XCTAssertFalse(s.node?.hosted ?? true)

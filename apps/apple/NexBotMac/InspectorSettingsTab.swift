@@ -55,12 +55,12 @@ struct InspectorSettingsTab: View {
                 }
                 Spacer()
                 Button { confirmArchive = true } label: {
-                    Text("归档 Agent").font(Theme.font(11)).foregroundStyle(Theme.danger).contentShape(Rectangle())
+                    Text("归档助手").font(Theme.font(11)).foregroundStyle(Theme.danger).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .alert("归档这个 Agent？", isPresented: $confirmArchive) {
+        .alert("归档这个助手？", isPresented: $confirmArchive) {
             Button("取消", role: .cancel) {}.keyboardShortcut(.cancelAction)
             Button("确认", role: .destructive) { archive() }
         } message: { Text("保留消息与记忆，停用例行任务。") }

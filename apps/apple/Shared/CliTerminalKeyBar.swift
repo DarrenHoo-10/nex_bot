@@ -310,7 +310,7 @@ private struct CliTermShortcutsPopover: View {
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(Theme.nexAgentAccent)
                                         .frame(width: 28, height: 28)
-                                        .contentShape(Rectangle())
+                                        .contentShape(Rectangle()).hitSlop()
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("执行 \(cmd)")

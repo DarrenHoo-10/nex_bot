@@ -10,11 +10,13 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import "@fontsource-variable/inter";
 import "@luzixu/mi-sans";
 import "./theme.css";
+import { installFocusReturn } from "./ui/focus-return";
 import { installMenuGlide } from "./ui/glide";
 import { installKeepKeyboard } from "./ui/keep-keyboard";
 import { installThemeSync } from "./theme-sync";
 export async function mount(initialStatus?: Promise<IdentityStatus | undefined>) {
  installMenuGlide();
+ installFocusReturn();
  installKeepKeyboard();
  const render = (content: ReactNode) => createRoot(document.getElementById("root")!).render(
    <ErrorBoundary><TooltipLayer/>{content}</ErrorBoundary>

@@ -2224,7 +2224,7 @@ struct AgentSelectionFloatingOverlay: View {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundStyle(canSave ? Theme.primaryForeground : Theme.nexAgentMuted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 30).hitSlop()
                     .background(canSave ? Theme.nexAgentSolid : Theme.nexAgentInset, in: Circle())
             }
             .buttonStyle(.plain)
@@ -2326,7 +2326,7 @@ private struct AgentSelectionDeleteButton: View {
                 .foregroundStyle(hovered ? Theme.danger : Theme.nexAgentMuted)
                 .frame(width: 30, height: 30)
                 .background(hovered ? Theme.danger.opacity(0.10) : .clear, in: Circle())
-                .contentShape(Circle())
+                .contentShape(Circle()).hitSlop()
         }
         .buttonStyle(.plain)
         .accessibilityLabel("删除注释")

@@ -786,7 +786,7 @@ struct DictationButton: View {
                     .foregroundStyle(Theme.muted)
                     .frame(width: 28, height: 28)
                     .background(Theme.nexAgentInset.opacity(0.85), in: Circle())
-                    .contentShape(Circle())
+                    .contentShape(Circle()).hitSlop()
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.escape, modifiers: [])

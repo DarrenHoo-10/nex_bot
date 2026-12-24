@@ -3362,7 +3362,7 @@ struct AgentSessionDetail: View {
                         Spacer()
                         Button { sidePaneOpen = false } label: {
                             Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("收起右侧面板")
@@ -3527,7 +3527,7 @@ struct AgentSessionDetail: View {
                             .foregroundStyle(sidePaneOpen && sidePaneMode == .terminal ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                             .frame(width: 28, height: 28)
                             .background(sidePaneOpen && sidePaneMode == .terminal ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .help(sidePaneOpen && sidePaneMode == .terminal ? "收起远程终端" : "打开远程终端")
@@ -3540,7 +3540,7 @@ struct AgentSessionDetail: View {
                             .font(.system(size: 13.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .help("在悬浮窗中打开")
@@ -3556,7 +3556,7 @@ struct AgentSessionDetail: View {
                         .foregroundStyle(sessionInfoOpen ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                         .frame(width: 28, height: 28)
                         .background(sessionInfoOpen ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .help(sessionInfoOpen ? "收起 Git 工作区" : "展开 Git 工作区")
@@ -3891,7 +3891,7 @@ private struct AgentTerminalPane: View {
                     .onExitCommand { findOpen = false; actions.focus() }
                     #endif
                 if !label.isEmpty {
-                    Text(label).font(.system(size: 11, design: .monospaced)).foregroundStyle(findMatches.isEmpty ? Theme.danger : Theme.nexAgentMuted)
+                    Text(label).font(.system(size: 12, design: .monospaced)).foregroundStyle(findMatches.isEmpty ? Theme.danger : Theme.nexAgentMuted)
                 }
                 Button { findCaseSensitive.toggle() } label: {
                     Text("Aa").font(Theme.font(11, weight: .semibold))
@@ -3918,7 +3918,7 @@ private struct AgentTerminalPane: View {
             }
             if let currentLine {
                 HStack(spacing: 6) {
-                    Text(currentLine).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
+                    Text(currentLine).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
                     Button("复制行") {
                         #if os(macOS)
@@ -3984,7 +3984,7 @@ private struct AgentTerminalPane: View {
             Circle().fill(statusColor(status)).frame(width: 7, height: 7)
             Text(status.text).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
             if !dims.isEmpty {
-                Text(dims).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
+                Text(dims).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
                     .lineLimit(1)
             }
         }
@@ -4049,7 +4049,7 @@ private struct AgentTerminalPane: View {
                 .foregroundStyle(active ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                 .frame(width: 28, height: 28)
                 .background(active ? Theme.nexAgentSoft : SwiftUI.Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .chatPress(.icon)
         .help(label)
@@ -5021,7 +5021,7 @@ private struct AgentTranscript: View {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentInk)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 34, height: 34).hitSlop()
                                     .background(Theme.nexAgentSurface, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.nexAgentBorderStrong))
                                     .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
@@ -6511,7 +6511,7 @@ private struct AgentRecalledMemoryRow: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(copied ? Theme.success : Theme.nexAgentMuted)
                     .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle()).hitSlop()
             }
             .buttonStyle(.plain)
             .help(copied ? "已复制" : "复制该条记忆")
@@ -7487,7 +7487,7 @@ private struct AgentToolRow: View, Equatable {
                                 VStack(alignment: .leading, spacing: 3) {
                                     ForEach(Array(inputFiles.enumerated()), id: \.offset) { _, ref in
                                         Button { openFile.open(ref) } label: {
-                                            Text(verbatim: ref.path).font(.system(size: 11, design: .monospaced))
+                                            Text(verbatim: ref.path).font(.system(size: 12, design: .monospaced))
                                                 .foregroundStyle(Theme.nexAgentAccent)
                                                 .multilineTextAlignment(.leading)
                                         }
@@ -7723,7 +7723,7 @@ struct AgentRequestCard: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 28, height: 28).hitSlop()
                         .background(Theme.nexAgentInset, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -9987,7 +9987,7 @@ private struct AgentComposer: View {
                                 Button {
                                     clearComposerNotes()
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26)
+                                    Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26).hitSlop()
                                 }
                                 .accessibilityLabel("清除待发送注释")
                                 .help("清除待发送注释")
@@ -10298,7 +10298,7 @@ private struct AgentComposer: View {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
                                         .foregroundStyle(Theme.nexAgentSurface)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                         .background(Theme.nexAgentInk, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
@@ -10310,7 +10310,7 @@ private struct AgentComposer: View {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(Theme.nexAgentMuted)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("取消编辑")
@@ -10346,7 +10346,7 @@ private struct AgentComposer: View {
                             Image(systemName: "trash")
                                 .font(.system(size: 13))
                                 .foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 26, height: 26)
+                                .frame(width: 26, height: 26).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("删除")
