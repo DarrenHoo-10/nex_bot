@@ -38,6 +38,8 @@ export function MemoryPage({ entry, projects, actions, close, edit, checkAccess,
     return () => controller.abort();
   }, [id, entry, attempt, checkAccess]);
   const item = detail ?? entry;
+  const freshDetail = detail && detail.id === entry.id && detail.updatedAt === entry.updatedAt &&
+    detail.title === entry.title && detail.conclusion === entry.conclusion ? detail : undefined;
   const page = detail?.page;
   const name = projects.find(p => p.key === item.project)?.name ?? "记忆";
   async function openEditor() {
@@ -69,7 +71,7 @@ export function MemoryPage({ entry, projects, actions, close, edit, checkAccess,
           })}><Star size={18}/></button>
         {page && <button className="lib-icon" type="button" aria-label="编辑" disabled={editing || actions.busy}
           onClick={() => void openEditor()}><Pencil size={17}/></button>}
-        {actions.more({ item, page })}
+        {actions.more({ item: freshDetail ?? entry, page })}
       </>}
     </header>
     {error ? <LibraryStatus error={error} retry={() => retry(n => n + 1)}/> : <>

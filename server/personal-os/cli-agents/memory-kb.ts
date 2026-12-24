@@ -12,7 +12,7 @@ import { shanghaiDate } from "../../../shared/cli-timeline.ts";
 import { cliKey, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../../shared/memory-library.ts";
 import type { MemoryModule } from "../memory.ts";
-import { followAlias, matterBook, namedProject, projectBooks, projectResolver } from "../matter-projects.ts";
+import { DAILY, followAlias, matterBook, namedProject, projectBooks, projectResolver } from "../matter-projects.ts";
 import { Matters, REFERENCE, RELEASE_NOTE, type MatterScope } from "../matters.ts";
 import { now, type CoreStore } from "../store.ts";
 import {
@@ -160,7 +160,7 @@ export class CliMemoryKbService {
   /** Null for a session whose folder does not name a project. */
   private sessionProjectKey(deviceId: string, ref: CliSessionRef): string | null {
     const row = this.store.get("SELECT cwd,repo_root FROM cli_agent_sessions WHERE key=?", cliKey(deviceId, ref));
-    return row?.cwd ? projectResolver(this.store)(row.cwd, row.repo_root) : null;
+    return row?.cwd ? projectResolver(this.store)(row.cwd, row.repo_root, deviceId) : null;
   }
 
   /** Where matter pages are looked for: everywhere with the session's project first, or in the one project that was named. */
@@ -170,7 +170,8 @@ export class CliMemoryKbService {
     const key = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
     // `--project workspace` asks for what belongs to no project, and a project without pages only has single memories.
     if (named && !(key && matterBook(this.store, key))) return;
-    const projectOnly = args.projectOnly === true && !!key;
+    if (args.projectOnly === true && !key) return;
+    const projectOnly = args.projectOnly === true;
     return { key, others: !named && !projectOnly, projectOnly };
   }
 
@@ -406,7 +407,7 @@ export class CliMemoryKbService {
           ) {
             return { ok: false, error: `参数冲突：--scope workspace 不能与 --project ${rawProjectArg} 同时使用` };
           }
-          const explicitWorkspace =
+          let explicitWorkspace =
             scopeRaw === "workspace" || rawProjectLower === "workspace" || rawProjectLower === "global";
           let projectKey: string | null = null;
           if (!explicitWorkspace) {
@@ -416,8 +417,11 @@ export class CliMemoryKbService {
             } else {
               projectKey = this.sessionProjectKey(deviceId, ref);
             }
-            // Never silently expand a project/auto write into global workspace memory when project detection fails.
-            if (!projectKey) {
+            if (projectKey === DAILY) {
+              explicitWorkspace = true;
+              projectKey = null;
+            } else if (!projectKey) {
+              // Never silently expand a project/auto write into global workspace memory when project detection fails.
               return { ok: false, error: "无法从当前会话目录识别项目标识，请显式指定 --project <项目名> 或 --scope workspace" };
             }
           }

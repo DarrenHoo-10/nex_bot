@@ -1,10 +1,11 @@
 import { DAY_MS } from '../../shared/cli-timeline.ts';
 import type { LibraryCover } from '../../shared/memory-library.ts';
+import { IdentityError } from './identity-provider.ts';
 import { pageAnchors } from './memory-library-content.ts';
 import { dropVectors } from './retrieval-index.ts';
-import { hash, now, type CoreStore, type Row } from './store.ts';
+import { hash, id, now, type CoreStore, type Row } from './store.ts';
 import { normalizeProjectKey } from './unified-memory.ts';
-import { refreshBookLinksTx, slugify, type WikiKnowledgeService } from './wiki-kb.ts';
+import { refreshBookLinksTx, slugify, VALID_COVERS, type WikiKnowledgeService } from './wiki-kb.ts';
 
 // Which project a coding session, and so what is learned in it, belongs to. A project is a book of matter pages
 // (matters.ts): its key is the name of the repository or a name chosen when the pages were sorted, the book's title is
@@ -17,15 +18,27 @@ export const NAME_CHARS = 24;
 
 const segments = (path: string) => path.replace(/^[\\/]{2}\?[\\/]/, '').replace(/\\/g, '/').split('/').filter(Boolean);
 
+function isLooseParts(parts: string[]): boolean {
+  const lower = parts.map((part) => part.toLowerCase());
+  if (/^[a-z]:$/.test(lower[0] ?? '')) lower.shift();
+  const clean = '/' + lower.join('/');
+  if (/^\/(?:private\/)?(?:tmp|var\/(?:folders|tmp))(?:\/|$)/.test(clean) || /\/appdata\/local\/temp(?:\/|$)/.test(clean)) return true;
+  if (/\/documents\/codex\/\d{4}-\d{2}-\d{2}(?:\/|$)/.test(clean)) return true;
+  const home = /^\/(?:(?:users|home)(?:\/[^/]+)?|root|var\/root)(?=\/|$)/.exec(clean)?.[0];
+  if (home === undefined) return clean === '/';
+  const inside = clean.slice(home.length);
+  return !inside || /^\/(?:desktop|documents|downloads)$/.test(inside) || inside.startsWith('/.');
+}
+
 /** The repository a linked worktree in a known place belongs to (`<repo>/.claude/worktrees/<name>`, `.nexbot-worktrees/<repo>/<name>`, `.codex/worktrees/<id>/<repo>`). */
 function worktreeRepository(parts: string[]) {
   const at = (name: string) => parts.findIndex((part) => part.toLowerCase() === name);
-  const claude = parts.findIndex((part, index) => part === '.claude' && parts[index + 1] === 'worktrees');
-  if (claude > 0) return parts[claude - 1];
+  const claude = parts.findIndex((part, index) => part.toLowerCase() === '.claude' && parts[index + 1]?.toLowerCase() === 'worktrees');
+  if (claude > 0 && !isLooseParts(parts.slice(0, claude))) return parts[claude - 1];
   const nexbot = at('.nexbot-worktrees');
   if (nexbot >= 0 && parts[nexbot + 1]) return parts[nexbot + 1];
-  const worktrees = at('worktrees');
-  if (worktrees >= 0 && parts.length > worktrees + 2) return parts[worktrees + 2];
+  const worktrees = parts.findIndex((part, index) => index > 0 && part.toLowerCase() === 'worktrees' && parts[index - 1].toLowerCase() === '.codex');
+  if (worktrees > 0 && parts.length > worktrees + 2) return parts[worktrees + 2];
 }
 
 /** The name of the folder a session works in, of the repository for a worktree. */
@@ -40,26 +53,31 @@ export const folderKeyOf = (cwd: unknown) => normalizeProjectKey(projectOf(cwd),
 export function looseFolder(path: string): boolean {
   const parts = segments(path);
   if (worktreeRepository(parts)) return false;
-  const lower = parts.map((part) => part.toLowerCase());
-  if (/^[a-z]:$/.test(lower[0] ?? '')) lower.shift();
-  const clean = '/' + lower.join('/');
-  if (/^\/(?:private\/)?(?:tmp|var\/(?:folders|tmp))(?:\/|$)/.test(clean) || /\/appdata\/local\/temp(?:\/|$)/.test(clean)) return true;
-  if (/\/documents\/codex\/\d{4}-\d{2}-\d{2}(?:\/|$)/.test(clean)) return true;
-  const home = /^\/(?:(?:users|home)(?:\/[^/]+)?|root|var\/root)(?=\/|$)/.exec(clean)?.[0];
-  if (home === undefined) return clean === '/';
-  const inside = clean.slice(home.length);
-  return !inside || /^\/(?:desktop|documents|downloads)$/.test(inside) || inside.startsWith('/.');
+  return isLooseParts(parts);
 }
 
-export type ProjectResolver = (cwd: unknown, repoRoot?: unknown) => string | null;
+function normalizePath(raw: unknown): string {
+  let p = String(raw ?? '').trim().replace(/^[\\/]{2}\?[\\/]/, '').replace(/\\/g, '/');
+  p = p.replace(/\/+$/g, (_match: string, offset: number) => (offset === 0 || (offset === 2 && /^[A-Za-z]:$/.test(p.slice(0, 2))) ? '/' : ''));
+  return p.replace(/^([A-Za-z]):(?=\/|$)/, (_match: string, drive: string) => drive.toLowerCase() + ':');
+}
+
+export type ProjectResolver = (cwd: unknown, repoRoot?: unknown, deviceId?: unknown) => string | null;
 
 /** Project of a folder, as things stand now; null when only the content can tell. */
 export function projectResolver(store: CoreStore): ProjectResolver {
-  const roots = new Map(store.all('SELECT cwd,repo_root FROM cli_agent_sessions WHERE repo_root IS NOT NULL ORDER BY last_activity_at')
-    .map((row) => [String(row.cwd), String(row.repo_root)]));
+  const byDevice = new Map<string, string>(), byPath = new Map<string, string>();
+  for (const row of store.all('SELECT device_id,cwd,repo_root FROM cli_agent_sessions WHERE repo_root IS NOT NULL ORDER BY last_activity_at')) {
+    const path = normalizePath(row.cwd), root = String(row.repo_root);
+    if (!path) continue;
+    if (row.device_id) byDevice.set(`${row.device_id}\0${path}`, root);
+    byPath.set(path, root);
+  }
   const aliases = aliasesOf(store);
-  return (cwd, repoRoot) => {
-    const root = repoRoot || roots.get(String(cwd ?? ''));
+  return (cwd, repoRoot, deviceId) => {
+    const clean = normalizePath(cwd);
+    const dev = typeof deviceId === 'string' && deviceId ? deviceId : '';
+    const root = repoRoot || (dev ? byDevice.get(`${dev}\0${clean}`) : byPath.get(clean));
     const path = String(root ?? cwd ?? '');
     const key = looseFolder(path) ? null : folderKeyOf(path);
     return key && (aliases.get(key) ?? key);
@@ -80,7 +98,7 @@ export function projectBooks(store: CoreStore): ProjectBook[] {
   return store.all(`SELECT id,slug,title,cover,project_key FROM kb_books WHERE workspace_id=? AND owner_user_id=? AND scope='workspace'
     AND status='active' AND project_key IS NOT NULL ORDER BY created_at,id`, store.workspace, store.owner).map((row) => ({
     id: String(row.id), slug: String(row.slug), key: String(row.project_key), name: projectName(String(row.title)),
-    cover: row.cover ? String(row.cover) as LibraryCover : null,
+    cover: row.cover && VALID_COVERS.has(String(row.cover) as LibraryCover) ? (String(row.cover) as LibraryCover) : null,
   }));
 }
 /** What a project is shown with: the cover it was given, or else the companion the fewest others have. `travel` and `notes` also stand for the user and for loose things. */
@@ -121,6 +139,18 @@ export function matterBookDeleted(store: CoreStore, key: string) {
     key, store.workspace, store.owner, key, matterBookSlug(key));
 }
 
+/** Leaves a deleted book tombstone when removing a project that only had `workspace_memories` notes. */
+export function tombstoneMatterBook(store: CoreStore, key: string, name = key) {
+  if (!key || key === DAILY || matterBook(store, key) || matterBookDeleted(store, key)) return;
+  const ts = now(), bookId = id();
+  store.insert('kb_books', {
+    id: bookId, ...store.scope(), slug: `deleted-${bookId}`, title: TITLE + name, description: '',
+    scope: 'workspace', bot_id: null, cover: null, index_document_id: null, status: 'deleted',
+    version: 1, created_at: ts, updated_at: ts, project_key: key,
+  });
+  store.audit('kb.book.delete', 'kb_book', bookId, { actor: 'owner', pagesDeleted: 0, projectKey: key });
+}
+
 export const plainName = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 
 /** The project a name stands for: an existing one by key or by the name shown, else a new key. Null for a name that cannot be used. */
@@ -142,21 +172,33 @@ export function namedProject(store: CoreStore, raw: unknown): { key: string; nam
 /** The name shown to the user. The key stays, so what is learned later still arrives. */
 export function renameProject(kb: WikiKnowledgeService, key: string, raw: string, cover?: LibraryCover) {
   const { store } = kb, book = matterBook(store, key), name = raw.replace(/\s+/g, ' ').trim();
-  if (!book) throw new Error('项目不存在或已删除');
-  if (!name || name.length > NAME_CHARS) throw new Error(`项目名须为 1 到 ${NAME_CHARS} 个字`);
-  const taken = projectBooks(store).some((entry) => entry.key !== key && plainName(entry.name) === plainName(name));
-  if (taken) throw new Error('已有同名项目');
+  if (!book) throw new IdentityError(404, '项目不存在或已删除');
+  const wanted = plainName(name);
+  if (!name || name.length > NAME_CHARS || !wanted) throw new IdentityError(400, `项目名须为 1 到 ${NAME_CHARS} 个字`);
+  if (wanted === DAILY) throw new IdentityError(400, `不能改名为「${DAILY}」`);
+  if (cover !== undefined && !VALID_COVERS.has(cover)) throw new IdentityError(400, '封面无效');
+  const books = projectBooks(store);
+  const takenByBook = books.some((entry) => entry.key !== key && plainName(entry.name) === wanted);
+  const bookKeys = new Set(books.map((entry) => entry.key));
+  const takenByNote = store.all(
+    `SELECT DISTINCT project_key FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key IS NOT NULL`,
+    store.workspace, store.owner,
+  ).some((entry) => {
+    const noteKey = String(entry.project_key);
+    return noteKey !== key && !bookKeys.has(noteKey) && plainName(noteKey) === wanted;
+  });
+  if (takenByBook || takenByNote) throw new IdentityError(400, '已有同名项目');
   const row = store.get('SELECT cover,index_document_id AS page FROM kb_books WHERE id=?', book.id)!;
   // The companion it has been shown with stays.
-  const kept = row.cover ? undefined : projectCovers(projectBooks(store)).get(key);
+  const kept = row.cover ? undefined : projectCovers(books).get(key);
   kb.updatePageSync({ book: String(book.id), targetKind: 'book', page: String(row.page), bookUpdate: { title: TITLE + name, cover: cover ?? kept } });
 }
 
 /** Repositories worked in lately that have no pages yet. */
 export function newRepositories(store: CoreStore, at: number) {
   const resolve = projectResolver(store), known = new Set(projectBooks(store).map((book) => book.key));
-  const keys = store.all('SELECT cwd,repo_root FROM cli_agent_sessions WHERE hidden=0 AND last_activity_at>=? ORDER BY last_activity_at DESC', at - 90 * DAY_MS)
-    .flatMap((row) => resolve(row.cwd, row.repo_root) ?? []);
+  const keys = store.all('SELECT device_id,cwd,repo_root FROM cli_agent_sessions WHERE hidden=0 AND last_activity_at>=? ORDER BY last_activity_at DESC', at - 90 * DAY_MS)
+    .flatMap((row) => resolve(row.cwd, row.repo_root, row.device_id) ?? []);
   return [...new Set(keys)].filter((key) => !known.has(key) && key !== DAILY && !matterBookDeleted(store, key)).slice(0, 40);
 }
 
@@ -251,8 +293,16 @@ export function mergeProjects(kb: WikiKnowledgeService, key: string, into: strin
     const book = projectBooks(store).find((entry) => entry.key === key);
     if (!matterBook(store, into) && into !== DAILY) throw new Error('要并入的项目不存在');
     if (book) emptyBook(kb, book, into);
-    store.run("UPDATE workspace_memories SET scope=?,project_key=? WHERE project_key=? AND scope='project'", into === DAILY ? 'workspace' : 'project', into === DAILY ? null : into, key);
-    store.run('UPDATE workspace_memory_search SET project_key=? WHERE project_key=?', into === DAILY ? '' : into, key);
+    store.run(
+      "UPDATE workspace_memories SET scope=?,project_key=? WHERE workspace_id=? AND owner_user_id=? AND status='active' AND project_key=? AND scope='project'",
+      into === DAILY ? 'workspace' : 'project', into === DAILY ? null : into, store.workspace, store.owner, key,
+    );
+    store.run(
+      `UPDATE workspace_memory_search SET project_key=? WHERE project_key=? AND memory_id IN (
+        SELECT id FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
+      )`,
+      into === DAILY ? '' : into, key, store.workspace, store.owner,
+    );
     store.run('UPDATE matter_aliases SET target=? WHERE target=?', into, key);
     store.run('DELETE FROM matter_aliases WHERE project_key=?', into);
     store.run('INSERT INTO matter_aliases(project_key,target) VALUES(?,?) ON CONFLICT(project_key) DO UPDATE SET target=excluded.target', key, into);

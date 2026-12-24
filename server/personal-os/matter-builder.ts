@@ -273,8 +273,6 @@ export function matterProjects(store: CoreStore) {
     if (!folders.has(key)) folders.set(key, []);
     folders.get(key)!.push(String(s.key));
   }
-  // The owner deleted the book that is named after the folder: its sessions stay unread.
-  for (const key of folders.keys()) if (matterBookDeleted(store, key)) folders.delete(key);
   return folders;
 }
 
@@ -319,13 +317,22 @@ export class MatterBuilder {
       return count;
     }
     // An external bot gets the batches of all projects together. Folders of one project take turns, or each would outdate the other's answer.
-    const resolve = projectResolver(store), lanes = new Map<string, typeof queue>();
+    // Folders that span multiple projects or have no project of their own run sequentially after the single-project lanes finish.
+    const resolve = projectResolver(store), lanes = new Map<string, typeof queue>(), serial: typeof queue = [];
     for (const entry of queue) {
-      const session = store.get('SELECT cwd,repo_root FROM cli_agent_sessions WHERE key=?', entry[1][0]);
-      const lane = resolve(session?.cwd, session?.repo_root) ?? '';
-      lanes.set(lane, [...(lanes.get(lane) ?? []), entry]);
+      const rows = store.all('SELECT device_id,cwd,repo_root FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))', JSON.stringify(entry[1]));
+      const targets = new Set(rows.map(row => resolve(row.cwd, row.repo_root, row.device_id) ?? ''));
+      if (targets.size === 1) {
+        const [lane] = targets;
+        if (lane) {
+          lanes.set(lane, [...(lanes.get(lane) ?? []), entry]);
+          continue;
+        }
+      }
+      serial.push(entry);
     }
     await Promise.all([...lanes.values()].map(async lane => { for (const entry of lane) count += await folder(entry); }));
+    for (const entry of serial) count += await folder(entry);
     return count;
   }
 
@@ -371,8 +378,8 @@ export class MatterBuilder {
         continue;
       }
       // Folders of the same name can belong to different projects: one batch is about one project, or about turns of which only the content tells.
-      const resolve = projectResolver(store), target = resolve(pending[0].cwd, pending[0].repo_root);
-      const apart = pending.findIndex(row => resolve(row.cwd, row.repo_root) !== target);
+      const resolve = projectResolver(store), target = resolve(pending[0].cwd, pending[0].repo_root, pending[0].device_id);
+      const apart = pending.findIndex(row => resolve(row.cwd, row.repo_root, row.device_id) !== target);
       const rows = apart < 0 ? pending : pending.slice(0, apart);
       const live = () => {
         if (!enabled() || (target && matterBookDeleted(store, target))) return false;
@@ -434,9 +441,9 @@ export class MatterBuilder {
       const { batch, content, shown } = modelInput(turns, pages, related, budget, target ? undefined : projectNames(store, at));
       if (batch.size < turns.length) last = consumed[batch.size - 1];
       const stillVisible = () => consumed.slice(0, batch.size).every(row => {
-        const session = store.get(`SELECT s.cwd,s.repo_root FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key
+        const session = store.get(`SELECT s.device_id,s.cwd,s.repo_root FROM cli_agent_turns t JOIN cli_agent_sessions s ON s.key=t.session_key
           WHERE t.session_key=? AND t.turn_id=? AND ${visibleTurn}`, row.session_key, row.turn_id);
-        return session && projectResolver(store)(session.cwd, session.repo_root) === target;
+        return session && projectResolver(store)(session.cwd, session.repo_root, session.device_id) === target;
       });
       // Also stands for nothing any more once the page was moved, or its open question settled, by the owner.
       const saved = (page: SavedMatter) => store.get(`SELECT d.version,d.title,d.summary FROM memory_documents d LEFT JOIN matter_pages p ON p.document_id=d.id
@@ -448,8 +455,11 @@ export class MatterBuilder {
       });
       if (!standing()) break;
       const inspect = (change: unknown) => {
-        const candidate = (change as { slug?: unknown })?.slug;
-        const old = typeof candidate === 'string' ? bySlug.get(slugify(candidate)) : undefined;
+        const record = change as { action?: unknown; slug?: unknown } | null;
+        const candidate = record?.slug;
+        const old = target === null && record?.action === 'create'
+          ? undefined
+          : typeof candidate === 'string' ? bySlug.get(slugify(candidate)) : undefined;
         return { old, checked: () => validateMatter(change, batch, old, old && automaticBody(store, old), !old || shown.has(old.slug)) };
       };
       let changes: unknown[];

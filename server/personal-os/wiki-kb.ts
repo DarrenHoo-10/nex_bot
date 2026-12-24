@@ -114,7 +114,7 @@ function assertNoKbSecretFields(fields: Array<[string, string | undefined | null
   }
 }
 
-const VALID_COVERS = new Set<LibraryCover>(["me", "nex", "invest", "work", "tech", "travel", "read", "notes"]);
+export const VALID_COVERS = new Set<LibraryCover>(["me", "nex", "invest", "work", "tech", "travel", "read", "notes"]);
 const FENCE_RE = /^\s*(`{3,}|~{3,})/;
 const WIKI_LINK_RE = /\[\[([^[\]\r\n]+)\]\]/g;
 
@@ -678,6 +678,9 @@ export class WikiKnowledgeService {
       nextContent = input.preserveWhitespace ? input.content : trimmed;
     }
     const edit = input.bookUpdate;
+    if (edit?.cover !== undefined && !VALID_COVERS.has(edit.cover)) {
+      throw new IdentityError(400, "封面无效");
+    }
     const oldBookTitle = resolved.bookRow ? String(resolved.bookRow.title) : "";
     const oldDocTitle = String(resolved.doc.title);
     if (edit && input.content === undefined && oldContent === "# " + oldBookTitle) {

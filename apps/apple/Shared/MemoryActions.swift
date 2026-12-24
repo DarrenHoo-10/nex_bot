@@ -3,45 +3,101 @@ import NexClientKit
 
 struct MemoryMoveUndo: Identifiable {
     let id = UUID()
-    let entryID, previous, destination: String
+    let entryID, previous: String
+    let previousName: String?
+    let destination: String
 }
 
 extension LibraryModel {
-    /// Serialize writes from menus, sheets and detail. Never resolve a client
-    /// again after suspension, including on the undo path.
-    @discardableResult func write(_ operation: (CoreClient) async throws -> Void) async -> Bool {
+    static let dailyProject = MemoryProject(key: "日常", kind: "daily", name: "日常", cover: .notes, count: 0)
+
+    /// Projects including "日常" even when it currently has 0 items, for add/move/merge pickers.
+    var selectableProjects: [MemoryProject] {
+        let projects = feed?.projects ?? []
+        if projects.contains(where: { $0.kind == "daily" || $0.key == Self.dailyProject.key }) {
+            return projects
+        }
+        return projects + [Self.dailyProject]
+    }
+
+    /// Serialize writes from menus, sheets and detail. Drain staged deletions first
+    /// so a pending delete cannot race with a follow-up write, and never resolve a
+    /// stale client after suspension.
+    @discardableResult func write(
+        onError: ((String) -> Void)? = nil,
+        _ operation: (CoreClient) async throws -> Void
+    ) async -> Bool {
+        await performWrite(replacingID: nil, onError: onError) { client in
+            try await operation(client)
+            return nil
+        }
+    }
+
+    @discardableResult func write(
+        replacingID from: String,
+        onError: ((String) -> Void)? = nil,
+        _ operation: (CoreClient) async throws -> String
+    ) async -> Bool {
+        await performWrite(replacingID: from, onError: onError) { client in
+            try await operation(client)
+        }
+    }
+
+    private func performWrite(
+        replacingID from: String?,
+        onError: ((String) -> Void)?,
+        _ operation: (CoreClient) async throws -> String?
+    ) async -> Bool {
         guard current, !writing else { return false }
         writing = true
         defer { writing = false }
-        notice = nil
+        if onError == nil { notice = nil }
+        await deletions.drain()
+        guard current else { return false }
+        if let error = deletions.failure, handle(error) {
+            deletions.failure = nil
+            return false
+        }
         do {
-            try await operation(workspace.client)
+            let nextID = try await operation(workspace.client)
             guard current else { return false }
-            await refresh()
+            if let from, let nextID, nextID != from {
+                if feed?.items.contains(where: { $0.id == nextID }) == true {
+                    if navigation.memoryID == from { navigation.memoryID = nextID }
+                } else {
+                    pendingReplacement = (from: from, to: nextID)
+                }
+            }
+            _ = await refresh()
             guard current else { return false }
             mutation += 1
             return true
         } catch {
-            if !handle(error) { notice = CoreError.wrap(error).message }
+            if !handle(error) {
+                let message = CoreError.wrap(error).message
+                if let onError { onError(message) }
+                else { notice = message }
+            }
             return false
         }
     }
 
-    func move(_ entry: MemoryEntry, to target: String? = nil, name: String? = nil) async -> Bool {
+    func move(_ entry: MemoryEntry, to target: String? = nil, name: String? = nil, onError: ((String) -> Void)? = nil) async -> Bool {
+        let previousName = project(entry.project)?.name
         var destination = ""
-        let moved = await write { client in
+        let moved = await write(onError: onError) { client in
             destination = try await client.moveLibraryMemory(id: entry.id, project: target, name: name)
         }
         guard moved else { return false }
         let title = project(destination)?.name ?? name ?? destination
-        moveUndo = MemoryMoveUndo(entryID: entry.id, previous: entry.project, destination: title)
+        moveUndo = MemoryMoveUndo(entryID: entry.id, previous: entry.project, previousName: previousName, destination: title)
         return true
     }
 
     func remove(_ entry: MemoryEntry) {
         guard current, !writing, entry.can.contains("delete") else { return }
         if moveUndo?.entryID == entry.id { moveUndo = nil }
-        deletions.stage(id: entry.id, client: workspace.client)
+        deletions.stage(id: entry.id)
         if navigation.memoryID == entry.id { navigation.home() }
     }
 }
@@ -49,6 +105,7 @@ extension LibraryModel {
 struct MemoryUndoBar: View {
     let model: LibraryModel
     let home: Bool
+    @State private var undoingMoveID: UUID?
 
     var body: some View {
         GeometryReader { geo in
@@ -58,16 +115,25 @@ struct MemoryUndoBar: View {
                     toast("已删除，助手不再使用") { model.deletions.undo() }
                 }
                 if let undo = model.moveUndo {
+                    let undoing = undoingMoveID == undo.id
                     toast("已移到「\(undo.destination)」") {
+                        guard !model.writing, undoingMoveID == nil else { return }
+                        undoingMoveID = undo.id
                         Task {
                             let ok = await model.write { client in
-                                _ = try await client.moveLibraryMemory(id: undo.entryID, project: undo.previous)
+                                _ = try await client.moveLibraryMemory(
+                                    id: undo.entryID,
+                                    project: undo.previous,
+                                    name: undo.previousName
+                                )
                             }
-                            if ok { model.moveUndo = nil }
+                            if undoingMoveID == undo.id { undoingMoveID = nil }
+                            if ok, model.moveUndo?.id == undo.id { model.moveUndo = nil }
                         }
                     }
-                    .disabled(model.writing)
-                    .task(id: undo.id) {
+                    .disabled(model.writing || undoing)
+                    .task(id: "\(undo.id.uuidString)|\(undoing)") {
+                        guard !undoing else { return }
                         do { try await Task.sleep(for: .seconds(5)) } catch { return }
                         if model.moveUndo?.id == undo.id { model.moveUndo = nil }
                     }
@@ -91,17 +157,18 @@ struct MemoryUndoBar: View {
 struct MemoryEntryMenu: View {
     let model: LibraryModel
     let entry: MemoryEntry
+    var editableText: String? = nil
     var share: (() -> Void)?
 
     var body: some View {
         if share != nil || entry.can.contains(where: { ["fix", "move", "delete"].contains($0) }) {
             Menu {
                 if entry.can.contains("fix") {
-                    Button("改正", systemImage: "pencil") { model.form = .fix(entry) }
+                    Button("改正", systemImage: "pencil") { model.form = .fix(entry, editableText: editableText) }
                 }
                 if entry.can.contains("move") {
                     Menu("换项目", systemImage: "folder") {
-                        ForEach(model.feed?.projects ?? []) { project in
+                        ForEach(model.selectableProjects) { project in
                             if project.key != entry.project && project.kind != "me" {
                                 Button(project.name) { Task { _ = await model.move(entry, to: project.key) } }
                             }
@@ -128,7 +195,7 @@ struct MemoryProjectMenu: View {
     @State private var deleting = false
 
     private var targets: [MemoryProject] {
-        (model.feed?.projects ?? []).filter { $0.key != project.key && $0.kind != "me" }
+        model.selectableProjects.filter { $0.key != project.key && $0.kind != "me" }
     }
 
     var body: some View {
@@ -153,6 +220,7 @@ struct MemoryProjectMenu: View {
             Button("删除", role: .destructive) {
                 Task {
                     if await model.write({ try await $0.deleteMemoryProject(key: project.key) }) {
+                        model.moveUndo = nil
                         model.navigation.project = nil
                     }
                 }
@@ -164,6 +232,7 @@ struct MemoryProjectMenu: View {
             Button("并入") {
                 Task {
                     if await model.write({ try await $0.mergeMemoryProject(key: project.key, into: target.key) }) {
+                        model.moveUndo = nil
                         model.navigation.project = target.key
                     }
                 }
@@ -173,9 +242,21 @@ struct MemoryProjectMenu: View {
 }
 
 enum MemoryForm: Identifiable {
-    case add, fix(MemoryEntry), newProject(MemoryEntry), rename(MemoryProject)
+    case add
+    case fix(MemoryEntry, editableText: String? = nil)
+    case newProject(MemoryEntry)
+    case rename(MemoryProject)
 
     var id: String {
+        switch self {
+        case .add: "add"
+        case .fix(let item, _): "fix:\(item.id)"
+        case .newProject(let item): "newProject:\(item.id)"
+        case .rename(let project): "rename:\(project.key)"
+        }
+    }
+
+    var title: String {
         switch self {
         case .add: "记一条"
         case .fix: "改正"
@@ -186,10 +267,20 @@ enum MemoryForm: Identifiable {
 
     var value: String {
         switch self {
-        case .fix(let item): item.conclusion.isEmpty ? item.title : item.conclusion
-        case .rename(let project): project.name
-        default: ""
+        case .fix(let item, let editableText):
+            if let editableText, !editableText.isEmpty { return editableText }
+            return item.conclusion.isEmpty ? item.title : item.conclusion
+        case .rename(let project):
+            return project.name
+        default:
+            return ""
         }
+    }
+
+    var needsDetailForEdit: Bool {
+        guard case .fix(let item, let editableText) = self else { return false }
+        guard editableText == nil else { return false }
+        return item.id.hasPrefix("note:") || item.id.hasPrefix("memory:") || item.id.hasPrefix("core:")
     }
 }
 
@@ -198,13 +289,19 @@ struct MemoryFormView: View {
     let form: MemoryForm
     @State private var input: String
     @State private var selected: String
+    @State private var error = ""
+    @State private var loadingEditableText: Bool
+    @State private var detailFailed = false
+    @State private var loadAttempt = 0
     @FocusState private var focused: Bool
 
     init(model: LibraryModel, form: MemoryForm) {
         self.model = model
         self.form = form
-        _input = State(initialValue: form.value)
-        let fallback = model.feed?.projects.first(where: { $0.kind == "me" })?.key ?? "me"
+        _input = State(initialValue: form.needsDetailForEdit ? "" : form.value)
+        _loadingEditableText = State(initialValue: form.needsDetailForEdit)
+        let fallback = model.selectableProjects.first(where: { $0.kind == "me" })?.key
+            ?? model.selectableProjects.first?.key ?? "me"
         let project = model.navigation.tab == .memories ? model.navigation.project : nil
         _selected = State(initialValue: project ?? fallback)
     }
@@ -212,41 +309,63 @@ struct MemoryFormView: View {
     private var text: String { input.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func save() async {
+        guard !loadingEditableText, !detailFailed, !text.isEmpty, !model.writing else { return }
+        error = ""
         let value = text
         let ok: Bool
         switch form {
         case .add:
-            ok = await model.write { _ = try await $0.addLibraryMemory(text: value, project: selected) }
-        case .fix(let item):
-            var next = item.id
-            ok = await model.write { next = try await $0.fixLibraryMemory(id: item.id, text: value) }
-            if ok, model.navigation.memoryID == item.id { model.navigation.memoryID = next }
+            ok = await model.write(onError: { error = $0 }) {
+                _ = try await $0.addLibraryMemory(text: value, project: selected)
+            }
+        case .fix(let item, _):
+            ok = await model.write(replacingID: item.id, onError: { error = $0 }) {
+                try await $0.fixLibraryMemory(id: item.id, text: value)
+            }
         case .newProject(let item):
-            ok = await model.move(item, name: value)
+            ok = await model.move(item, name: value, onError: { error = $0 })
         case .rename(let project):
-            ok = await model.write { try await $0.updateMemoryProject(key: project.key, name: value) }
+            ok = await model.write(onError: { error = $0 }) {
+                try await $0.updateMemoryProject(key: project.key, name: value)
+            }
         }
         if ok { model.form = nil }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(form.id).memoryHeading()
+            Text(form.title).memoryHeading()
             Group {
-                switch form {
-                case .add, .fix:
-                    TextField("写一句话", text: $input, axis: .vertical).lineLimit(3...8)
-                default:
-                    TextField("项目名", text: $input)
+                if loadingEditableText {
+                    ProgressView().frame(maxWidth: .infinity, minHeight: 72)
+                } else {
+                    switch form {
+                    case .add, .fix:
+                        TextField("写一句话", text: $input, axis: .vertical).lineLimit(3...8)
+                    default:
+                        TextField("项目名", text: $input)
+                            .onSubmit { Task { await save() } }
+                            #if os(iOS)
+                            .submitLabel(.done)
+                            #endif
+                    }
                 }
             }
             .textFieldStyle(.plain).memoryFont(16).focused($focused)
+            .disabled(loadingEditableText || detailFailed)
             .padding(14).background(Theme.wash, in: RoundedRectangle(cornerRadius: 12))
-            if let notice = model.notice { Text(verbatim: notice).foregroundStyle(Theme.danger) }
+            if !error.isEmpty {
+                HStack(spacing: 10) {
+                    Text(verbatim: error).foregroundStyle(Theme.danger)
+                    if detailFailed {
+                        Button("重试") { loadAttempt += 1 }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
+                    }
+                }
+            }
             HStack(spacing: 10) {
                 if case .add = form {
                     Picker("项目", selection: $selected) {
-                        ForEach(model.feed?.projects ?? []) { project in
+                        ForEach(model.selectableProjects) { project in
                             Text(verbatim: project.name).tag(project.key)
                         }
                     }.labelsHidden().pickerStyle(.menu).accessibilityLabel("项目")
@@ -256,11 +375,32 @@ struct MemoryFormView: View {
                 Button("保存") { Task { await save() } }
                     .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                     .tint(Theme.ink).foregroundStyle(Theme.onInk)
-                    .disabled(text.isEmpty || model.writing)
+                    .disabled(loadingEditableText || detailFailed || text.isEmpty || model.writing)
             }
         }
         .padding(22).disabled(model.writing).interactiveDismissDisabled(model.writing)
-        .onAppear { model.notice = nil; focused = true }
+        .onAppear { if !loadingEditableText { focused = true } }
+        .task(id: "\(form.id)|\(loadAttempt)") {
+            guard case .fix(let item, _) = form, form.needsDetailForEdit else { return }
+            loadingEditableText = true
+            detailFailed = false
+            error = ""
+            do {
+                let detail = try await model.workspace.memoryDetail(id: item.id)
+                guard !Task.isCancelled, model.current else { return }
+                let full = detail.editableText.flatMap { $0.isEmpty ? nil : $0 }
+                input = full ?? form.value
+                loadingEditableText = false
+                focused = true
+            } catch {
+                guard !Task.isCancelled else { return }
+                if !model.handle(error) {
+                    self.error = CoreError.wrap(error).message
+                }
+                loadingEditableText = false
+                detailFailed = true
+            }
+        }
         .privacySensitive()
         #if os(macOS)
         .frame(width: 460)

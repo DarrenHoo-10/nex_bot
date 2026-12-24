@@ -200,6 +200,10 @@
 .lib-trio > span { position: absolute; top: 19px; left: -1px; }
 .lib-trio > span:nth-child(2) { right: -1px; left: auto; }
 .lib-trio > span:nth-child(3) { left: 12px; top: 2px; }
+.lib-projects[data-many] .lib-trio { width: 46px; height: 46px; }
+.lib-projects[data-many] .lib-trio > span { top: 14px; left: -1px; }
+.lib-projects[data-many] .lib-trio > span:nth-child(2) { right: -1px; left: auto; }
+.lib-projects[data-many] .lib-trio > span:nth-child(3) { left: 9px; top: 1px; }
 .lib-shelves { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px 10px; margin: 0 -10px 30px; }
 .lib-volume { padding: 18px 8px 16px; }
 .lib-volume strong { font-size: 15.5px; margin-top: 12px; }
@@ -292,7 +296,7 @@
   .lib-shelves { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .lib-result { display: block; }
   .lib-result-open { width: 100%; }
-  .lib-result:has(.lib-action-trigger) :is(.lib-row-title, .lib-say) { padding-right: 30px; }
+  .lib-result:has(.lib-action-trigger) :is(.lib-row-title, .lib-say) { padding-right: 42px; }
   .lib-meta { max-width: 100%; height: auto; padding-top: 7px; }
   .lib-meta .lib-action-trigger { position: absolute; right: 12px; top: 10px; margin: 0; }
   .lib-shelf .lib-result .lib-meta .lib-action-trigger[aria-expanded] { opacity: 1; }

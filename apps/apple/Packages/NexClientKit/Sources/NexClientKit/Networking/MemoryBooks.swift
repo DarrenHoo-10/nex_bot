@@ -135,6 +135,10 @@ public struct MemoryProject: Decodable, Sendable, Identifiable {
     public let cover: LibraryCover
     public let count: Int
     public var id: String { key }
+
+    public init(key: String, kind: String, name: String, cover: LibraryCover, count: Int) {
+        self.key = key; self.kind = kind; self.name = name; self.cover = cover; self.count = count
+    }
 }
 
 public struct MemoryEntry: Decodable, Sendable, Identifiable {
@@ -150,6 +154,10 @@ public struct MemoryFeed: Decodable, Sendable {
     public let revision: String
     public let projects: [MemoryProject]
     public let items: [MemoryEntry]
+
+    public init(enabled: Bool, revision: String, projects: [MemoryProject], items: [MemoryEntry]) {
+        self.enabled = enabled; self.revision = revision; self.projects = projects; self.items = items
+    }
 }
 
 public struct MemoryOrigin: Decodable, Sendable {
@@ -175,8 +183,9 @@ public struct MemoryDetail: Decodable, Sendable {
     public let blocks: [LibraryBlock]
     public let origins: [MemoryOrigin]
     public let page: Page?
+    public let editableText: String?
 
-    private enum CodingKeys: CodingKey { case sections, blocks, origins, page }
+    private enum CodingKeys: CodingKey { case sections, blocks, origins, page, editableText }
 
     public init(from decoder: Decoder) throws {
         entry = try MemoryEntry(from: decoder)
@@ -185,6 +194,7 @@ public struct MemoryDetail: Decodable, Sendable {
         blocks = try values.decode([LibraryBlock].self, forKey: .blocks)
         origins = try values.decode([MemoryOrigin].self, forKey: .origins)
         page = try values.decodeIfPresent(Page.self, forKey: .page)
+        editableText = try values.decodeIfPresent(String.self, forKey: .editableText)
     }
 }
 
@@ -507,8 +517,8 @@ extension CoreClient {
     public func moveLibraryMemory(id: String, project: String? = nil, name: String? = nil) async throws -> String {
         struct Result: Decodable, Sendable { let ok: Bool; let project: String }
         var body = ["id": id]
-        body["project"] = project
-        body["name"] = name
+        if let project { body["project"] = project }
+        if let name { body["name"] = name }
         let result: Result = try await post("/api/memory/library/memory-move", body: body)
         guard result.ok else { throw CoreError(kind: .decoding, message: "记忆未移动") }
         return result.project

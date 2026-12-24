@@ -39,6 +39,7 @@ struct MemoryFeedView: View {
     let feed: MemoryFeed
     let entries: [MemoryEntry]
     let compact: Bool
+    var phone: Bool = false
     #if os(macOS)
     @Environment(UIState.self) private var ui
     #else
@@ -86,10 +87,18 @@ struct MemoryFeedView: View {
         }
     }
 
+    private var usesHorizontalStrip: Bool {
+        #if os(macOS)
+        false
+        #else
+        phone
+        #endif
+    }
+
     private var projectStrip: some View {
         let counts = Dictionary(grouping: entries, by: \.project).mapValues(\.count)
         return Group {
-            if compact {
+            if usesHorizontalStrip {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) { tiles(counts) }.padding(.horizontal, 13)
                 }.scrollIndicators(.hidden)
@@ -98,8 +107,8 @@ struct MemoryFeedView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 6)], spacing: 6) { tiles(counts) }
             }
         }
-        .padding(.horizontal, compact ? -19 : -14)
-        .padding(.bottom, selected == nil ? 0 : (compact ? 14 : 22))
+        .padding(.horizontal, usesHorizontalStrip ? -19 : -14)
+        .padding(.bottom, selected == nil ? 0 : (usesHorizontalStrip ? 14 : 22))
     }
 
     @ViewBuilder private func tiles(_ counts: [String: Int]) -> some View {
@@ -118,11 +127,11 @@ struct MemoryFeedView: View {
             VStack(spacing: 3) {
                 if let project { FeltLibraryMark(cover: project.cover, size: 62) }
                 else { allMark }
-                Text(verbatim: title).memoryFont(compact ? 13 : 14, .semibold).lineLimit(1).padding(.top, 6)
+                Text(verbatim: title).memoryFont(usesHorizontalStrip ? 13 : 14, .semibold).lineLimit(1).padding(.top, 6)
                 Text("\(count)").memoryFont(12).foregroundStyle(Theme.muted)
             }
-            .padding(.horizontal, 4).padding(.vertical, compact ? 10 : 14)
-            .frame(minWidth: 88, maxWidth: compact ? 88 : .infinity)
+            .padding(.horizontal, 4).padding(.vertical, usesHorizontalStrip ? 10 : 14)
+            .frame(minWidth: 88, maxWidth: usesHorizontalStrip ? 88 : .infinity)
             .background(active ? Theme.ink.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 20))
             .contentShape(Rectangle())
         }

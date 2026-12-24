@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { Ellipsis, FolderInput, GitMerge, Pencil, Plus, Shield, Trash2 } from "lucide-react";
 import type { MemoryDetail, MemoryEntry, MemoryFeed, MemoryProject } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
+import { api } from "./api";
 import { useAnchoredPopover } from "./components/anchored-popover";
 import { FeltLibraryMark } from "./components/FeltLibraryMark";
 import { Button } from "./ui/Button";
@@ -10,13 +11,24 @@ import { Select } from "./ui/Select";
 import { LibraryShare } from "./LibraryShare";
 import { postLibrary } from "./library-ui";
 
+const DAILY_PROJECT: MemoryProject = { key: "日常", kind: "daily", name: "日常", cover: "notes", count: 0 };
+const withDaily = (projects: MemoryProject[]) => projects.some(p => p.kind === "daily") ? projects : [...projects, DAILY_PROJECT];
+const isDetail = (item: MemoryEntry | MemoryDetail): item is MemoryDetail => "sections" in item;
+const needsEditableText = (item: MemoryEntry | MemoryDetail) => !isDetail(item) && (
+  item.id.startsWith("note:") ||
+  item.id.startsWith("memory:") ||
+  item.id.startsWith("core:") ||
+  (item.id.startsWith("document:") && (item.conclusion.endsWith("…") || item.title.endsWith("…")))
+);
+
 type ActionDialog =
   | { kind: "add"; project?: MemoryProject }
-  | { kind: "fix" | "move"; item: MemoryEntry }
+  | { kind: "fix"; item: MemoryEntry | MemoryDetail }
+  | { kind: "move"; item: MemoryEntry }
   | { kind: "rename" | "delete"; project: MemoryProject }
   | { kind: "merge"; project: MemoryProject; into: MemoryProject }
   | { kind: "share"; documentId: string };
-type MenuTarget = { item: MemoryEntry; page?: MemoryDetail["page"] } | { project: MemoryProject };
+type MenuTarget = { item: MemoryEntry | MemoryDetail; page?: MemoryDetail["page"] } | { project: MemoryProject };
 type Menu = { anchor: HTMLButtonElement; target: MenuTarget; picking?: boolean };
 type Notice = { text: string; undo?(): void };
 type Options = {
@@ -58,29 +70,39 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
   // Only the last deletion is undoable. Keep in-flight ids out of all three lists
   // even if a background refresh returns a snapshot from before the write.
   const restore = (id: string) => setHidden(ids => ids.filter(value => value !== id));
+  const cancelPending = useCallback(() => {
+    const deletion = pending.current;
+    if (deletion) {
+      clearTimeout(deletion.timer);
+      pending.current = undefined;
+    }
+    setUndoId(undefined);
+    setHidden([]);
+  }, []);
   const flush = useCallback(() => {
     const deletion = pending.current;
-    if (!deletion) return;
+    if (!deletion) return Promise.resolve();
     clearTimeout(deletion.timer);
     pending.current = undefined;
     const { id } = deletion;
     setUndoId(undefined);
     // Deliberately independent of the view lifetime. postLibrary uses fetch keepalive here.
-    void postLibrary("memory-delete", { id }).then(refresh).catch((failure: unknown) => {
+    return postLibrary("memory-delete", { id }).then(refresh).catch((failure: unknown) => {
       restore(id);
       if (!checkAccess(failure)) notify({ text: userErrorText(failure, "删除失败") });
     });
   }, [checkAccess, refresh]);
   useLayoutEffect(() => {
     lifetime.current = new AbortController();
-    const background = () => { if (document.hidden) flush(); };
-    window.addEventListener("pagehide", flush);
+    const background = () => { if (document.hidden) void flush(); };
+    const onPageHide = () => { void flush(); };
+    window.addEventListener("pagehide", onPageHide);
     document.addEventListener("visibilitychange", background);
     return () => {
-      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", background);
       lifetime.current.abort();
-      flush();
+      void flush();
     };
   }, [flush]);
   useEffect(() => {
@@ -91,10 +113,10 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
   }, [feed, hidden]);
 
   function remove(id: string) {
-    flush();
+    void flush();
     setHidden(ids => [...ids, id]);
     replaced(id);
-    pending.current = { id, timer: setTimeout(flush, 5000) };
+    pending.current = { id, timer: setTimeout(() => { void flush(); }, 5000) };
     notify(undefined);
     setUndoId(id);
   }
@@ -129,11 +151,15 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
   }
 
   function move(item: MemoryEntry, to: { project: string } | { name: string }) {
+    const available = withDaily(projects);
+    const previousName = available.find(p => p.key === item.project)?.name;
     return run(async signal => {
       const { project } = await postLibrary("memory-move", { id: item.id, ...to }, signal);
-      const name = "name" in to ? to.name : projects.find(p => p.key === project)?.name;
+      const name = "name" in to ? to.name : available.find(p => p.key === project)?.name;
       return { text: name ? `已移到「${name}」` : "已移动", undo() {
-        void run(async next => { await postLibrary("memory-move", { id: item.id, project: item.project }, next); });
+        void run(async next => {
+          await postLibrary("memory-move", { id: item.id, project: item.project, ...(previousName ? { name: previousName } : {}) }, next);
+        });
       } };
     }, "name" in to);
   }
@@ -153,10 +179,16 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
           await postLibrary("project-update", { key: action.project.key, name: text }, signal);
           break;
         case "merge":
+          await flush();
+          if (signal.aborted) return;
           await postLibrary("project-merge", { key: action.project.key, into: action.into.key }, signal);
+          notify(undefined);
           break;
         case "delete":
+          await flush();
+          if (signal.aborted) return;
           await postLibrary("project-delete", { key: action.project.key }, signal);
+          notify(undefined);
           break;
       }
     }, true);
@@ -203,7 +235,8 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
     {menu && <ActionMenu menu={menu} projects={projects} close={closeMenu} back={back}
       pick={() => setMenu({ ...menu, picking: true })} remove={remove} move={move} show={show}/>}
     {dialog && (dialog.kind === "share" ? <LibraryShare documentId={dialog.documentId} close={close} checkAccess={checkAccess}/>
-      : <ActionForm action={dialog} projects={projects} busy={busy} error={error} close={close} save={save}/>)}
+      : <ActionForm key={dialog.kind + ("item" in dialog ? ":" + dialog.item.id : "project" in dialog && dialog.project ? ":" + dialog.project.key : "")}
+          action={dialog} projects={projects} busy={busy} error={error} close={close} save={save} checkAccess={checkAccess}/>)}
     {(notice || undoId) && <div className="lib-notices" role="status">
       {notice && <div className="lib-notice"><span>{notice.text}</span>
         {notice.undo && <button type="button" disabled={busy} onClick={() => { notify(undefined); notice.undo?.(); }}>撤销</button>}
@@ -213,7 +246,7 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
       </div>}
     </div>}
   </>;
-  return { layers, hidden, reset, flush, more, back, run, busy, notify, add: (project?: MemoryProject) => show({ kind: "add", project }) };
+  return { layers, hidden, reset, flush, cancelPending, more, back, run, busy, notify, add: (project?: MemoryProject) => show({ kind: "add", project }) };
 }
 
 function ActionMenu({ menu, projects, close, back, pick, remove, move, show }: {
@@ -229,7 +262,7 @@ function ActionMenu({ menu, projects, close, back, pick, remove, move, show }: {
   const entries: { label: string; icon: ReactNode; action(): void; danger?: boolean }[] = [];
   const item = "item" in target ? target.item : undefined;
   const project = "project" in target ? target.project : undefined;
-  const destinations = projects.filter(p => p.kind !== "me" && p.key !== (item?.project ?? project?.key));
+  const destinations = withDaily(projects).filter(p => p.kind !== "me" && p.key !== (item?.project ?? project?.key));
   if (picking) {
     for (const into of destinations) entries.push({ label: into.name, icon: <FeltLibraryMark cover={into.cover} size={22}/>, action() {
       if (item) move(item, { project: into.key });
@@ -262,18 +295,51 @@ function ActionMenu({ menu, projects, close, back, pick, remove, move, show }: {
       event.stopPropagation();
     }}>
     {entries.map(({ label, icon, danger, action }, i) => <button key={i} type="button" tabIndex={-1} role="menuitem"
-      data-danger={danger} onClick={() => { if (action !== pick) close(); action(); }}>{icon}<span>{label}</span></button>)}
+      title={label} data-danger={danger} onClick={() => { if (action !== pick) close(); action(); }}>{icon}<span>{label}</span></button>)}
   </div>;
 }
 
-function ActionForm({ action, projects, close, save, busy, error }: {
+function ActionForm({ action, projects, close, save, busy, error, checkAccess }: {
   action: Exclude<ActionDialog, { kind: "share" }>; projects: MemoryProject[]; close(): void; busy: boolean; error: string;
-  save(action: ActionDialog, text: string, project?: string): Promise<void>;
+  save(action: ActionDialog, text: string, project?: string): Promise<void>; checkAccess(error: unknown): boolean;
 }) {
-  const [text, setText] = useState(action.kind === "fix" ? action.item.conclusion || action.item.title : action.kind === "rename" ? action.project.name : "");
-  const [project, select] = useState(action.kind === "add" ? action.project?.key ?? projects.find(p => p.kind === "me")?.key : undefined);
+  const choices = withDaily(projects);
+  const needsFullText = action.kind === "fix" && needsEditableText(action.item);
+  const fixId = action.kind === "fix" ? action.item.id : "";
+  const [text, setText] = useState(() => {
+    if (action.kind === "fix") {
+      if (needsFullText) return "";
+      return (isDetail(action.item) ? action.item.editableText : undefined) ?? (action.item.conclusion || action.item.title);
+    }
+    return action.kind === "rename" ? action.project.name : "";
+  });
+  const [loading, setLoading] = useState(needsFullText);
+  const [loadError, setLoadError] = useState("");
+  const [attempt, retryLoad] = useState(0);
+  const [project, select] = useState(action.kind === "add" ? action.project?.key ?? choices.find(p => p.kind === "me")?.key ?? DAILY_PROJECT.key : undefined);
   const form = useRef<HTMLFormElement>(null);
-  useEffect(() => { form.current?.querySelector<HTMLElement>("textarea, input")?.focus(); }, []);
+  useEffect(() => {
+    if (!needsFullText || !fixId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setLoadError("");
+    void api<MemoryDetail>(`memory/library/memory?id=${encodeURIComponent(fixId)}`, undefined, signal)
+      .then(detail => {
+        if (signal.aborted) return;
+        setText(detail.editableText ?? (detail.conclusion || detail.title));
+        setLoading(false);
+      })
+      .catch((failure: unknown) => {
+        if (signal.aborted || checkAccess(failure)) return;
+        setLoadError(userErrorText(failure, "记忆读取失败"));
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [needsFullText, fixId, attempt, checkAccess]);
+  useEffect(() => {
+    if (!loading && !loadError) form.current?.querySelector<HTMLElement>("textarea, input")?.focus();
+  }, [loading, loadError]);
   if (action.kind === "delete" || action.kind === "merge") {
     const merge = action.kind === "merge";
     return <ConfirmDialog open title={merge ? "并入其他项目？" : "删除项目？"}
@@ -283,19 +349,22 @@ function ActionForm({ action, projects, close, save, busy, error }: {
   }
   const title = { add: "记一条", fix: "改正", move: "新项目", rename: "改名" }[action.kind];
   return <Dialog open title={title} className="lib-action-form" busy={busy} onClose={close}>
-    <form ref={form} onSubmit={event => { event.preventDefault(); if (text.trim()) void save(action, text.trim(), project); }}>
+    <form ref={form} onSubmit={event => { event.preventDefault(); if (!loading && !loadError && text.trim()) void save(action, text.trim(), project); }}>
       {action.kind === "move" || action.kind === "rename"
-        ? <input autoFocus aria-label="项目名" placeholder="项目名" value={text} disabled={busy} onChange={e => setText(e.target.value)}/>
-        : <textarea autoFocus aria-label={title} placeholder="写一句话" value={text} disabled={busy} onChange={e => setText(e.target.value)}/>}
-      {error && <p role="alert" className="lib-editor-error">{error}</p>}
+        ? <input autoFocus aria-label="项目名" placeholder="项目名" maxLength={24} value={text} disabled={busy} onChange={e => setText(e.target.value)}/>
+        : <textarea autoFocus aria-label={title} placeholder={loading ? "正在读取完整内容…" : "写一句话"} value={text} disabled={busy || loading || !!loadError} onChange={e => setText(e.target.value)}/>}
+      {(loadError || error) && <p role="alert" className="lib-editor-error">
+        {loadError || error}
+        {loadError && <> <button type="button" className="lib-link" disabled={loading} onClick={() => retryLoad(n => n + 1)}>重试</button></>}
+      </p>}
       <footer>
         {action.kind === "add" && <div className="lib-project-picker">
-          <FeltLibraryMark size={22} cover={projects.find(p => p.key === project)?.cover}/>
+          <FeltLibraryMark size={22} cover={choices.find(p => p.key === project)?.cover}/>
           <Select aria-label="项目" value={project} onChange={select} disabled={busy}
-            options={projects.map(p => ({ label: p.name, value: p.key }))}/>
+            options={choices.map(p => ({ label: p.name, value: p.key }))}/>
         </div>}
         <Button variant="ghost" disabled={busy} onClick={close}>取消</Button>
-        <Button type="submit" variant="primary" disabled={busy || !text.trim()}>保存</Button>
+        <Button type="submit" variant="primary" disabled={busy || loading || !!loadError || !text.trim()}>保存</Button>
       </footer>
     </form>
   </Dialog>;

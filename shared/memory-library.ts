@@ -177,6 +177,8 @@ export interface MemoryDetail extends MemoryEntry {
   sections: { title: string; lines: MemoryLine[] }[];
   blocks: LibraryBlock[];
   origins: MemoryOrigin[];
+  /** Unclipped text for entries whose `memory-fix` replaces the whole body. */
+  editableText?: string;
   /** Its page in a book: what the editor and sharing work on. */
   page?: { bookId: string; chapterId: string; documentId: string };
 }

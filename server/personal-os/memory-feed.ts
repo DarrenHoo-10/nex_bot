@@ -6,7 +6,7 @@ import type { CoreContent } from './core-memory.ts';
 import { IdentityError } from './identity-provider.ts';
 import { appendSection, identity, ownerEdits } from './matter-builder.ts';
 import {
-  DAILY, freeSlug, matterBook, matterBookDeleted, mergeProjects, moveMatter, NAME_CHARS, namedProject, plainName, projectBook, projectBooks, projectCovers, renameProject,
+  DAILY, followAlias, freeSlug, matterBook, matterBookDeleted, mergeProjects, moveMatter, NAME_CHARS, namedProject, plainName, projectBook, projectBooks, projectCovers, renameProject, tombstoneMatterBook,
 } from './matter-projects.ts';
 import { matterPages, writeMatter, type SavedMatter } from './matters.ts';
 import { anchor, coverFor, documentBlocks, identify, pageAnchors, type BookInput } from './memory-library-content.ts';
@@ -14,7 +14,8 @@ import { libraryQuote, type LibraryMaterial } from './memory-library.ts';
 import { isPermissionMemory } from './memory-scope.ts';
 import type { MemoryModule } from './memory.ts';
 import { hash, now, text, type CoreStore, type Row } from './store.ts';
-import { slugify } from './wiki-kb.ts';
+import { normalizeProjectKey } from './unified-memory.ts';
+import { slugify, VALID_COVERS } from './wiki-kb.ts';
 
 // Everything NexBot remembers as one list, whatever keeps it:
 //   document:<id>          a matter page (matters.ts), or a decision document of the former extraction
@@ -167,6 +168,30 @@ function pageSections(body: string) {
   return sections.filter((section) => section.lines.length);
 }
 
+function rawBulletLine(body: string): string | undefined {
+  let found: string | undefined;
+  for (const raw of body.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || /^#{1,3}\s+/.test(trimmed)) continue;
+    const match = /^[-*]\s+(.+)$/.exec(trimmed);
+    if (!match || found !== undefined) return undefined;
+    found = match[1];
+  }
+  if (!found) return undefined;
+  const tail = TAIL.exec(found), tag = tail?.[1], date = tail?.[2];
+  return tail && (tag || date) ? found.slice(0, tail.index).trim() : found.trim();
+}
+
+/** True only when a matter page holds a single bullet fact whose text is what the title/conclusion were derived from. */
+function singleLineMatter(page: SavedMatter): { line: MemoryLine; raw: string } | undefined {
+  const sections = pageSections(page.body), lines = sections?.flatMap((section) => section.lines);
+  if (!lines || lines.length !== 1) return undefined;
+  const line = lines[0], title = plain(page.title), conclusion = plain(page.conclusion);
+  if (!title || !conclusion) return undefined;
+  if (!same(title, headline(line.text)) || !same(conclusion, clip(line.text, LINE_CHARS))) return undefined;
+  return { line, raw: rawBulletLine(page.body) ?? line.text };
+}
+
 function sessionOrigins(store: CoreStore, refs: { ref: string; at: number }[]): MemoryOrigin[] {
   const latest = new Map<string, number>();
   for (const { ref, at } of refs) {
@@ -187,6 +212,13 @@ export function memoryDetail(memory: MemoryModule, inventory: MemoryInventory, i
   const said = (value: string) => [entry.title, entry.conclusion].some((shown) => shown && same(shown, value));
   if (sections) detail.sections = lines.length === 1 && said(lines[0].text) ? [] : sections;
   else if (!said(plain(String(content)))) detail.blocks = identify(entry.chapter, documentBlocks(String(content), []));
+  if (entry.can.includes('fix')) {
+    const single = matter ? singleLineMatter(matter) : undefined;
+    if (single) detail.editableText = single.raw;
+    else if (note) detail.editableText = String(note.content);
+    else if (entry.id.startsWith('memory:') && material) detail.editableText = material.item.content;
+    else if (entry.id.startsWith('core:')) detail.editableText = entry.id.includes('#') ? entry.body : material?.item.content;
+  }
   if (matter) detail.origins = sessionOrigins(store, matter.turns);
   else if (note) detail.origins = sessionOrigins(store, [{ ref: 'cli:' + note.source_ref + ':', at: Number(note.created_at) }]);
   else if (material && !entry.chapter.startsWith('core:') && material.contributor && !material.documentId) {
@@ -218,14 +250,17 @@ export function memoryHits(memory: MemoryModule, inventory: MemoryInventory, que
   const seen = new Set<string>();
   const found = hits.flatMap((hit) => {
     const chapter = hit.chapterId ? chapters.get(hit.chapterId) : undefined;
-    // The first page a project's book is made with says nothing.
-    if (chapter?.isIndex && matters.has(hit.bookId!) && !chapter.material.item.content.includes('\n')) return [];
+    // The index page of a project's matter book is never a user document.
+    if (chapter?.isIndex && hit.bookId && matters.has(hit.bookId)) return [];
     const material = chapter?.material, id = hit.itemId ?? material?.item.id;
     const line = material?.profile ? entries.find((entry) => entry.material === material && matches(entry.body)) : undefined;
     const memoryId = line?.id ?? (id && ids.has(id) ? id : undefined);
-    if (!memoryId) return [hit];
-    seen.add(memoryId);
-    return [{ ...hit, memoryId, snippet: hit.snippet.replace(MARKS, '') }];
+    if (memoryId) {
+      seen.add(memoryId);
+      return [{ ...hit, memoryId, snippet: hit.snippet.replace(MARKS, '') }];
+    }
+    if ((hit.bookId && matters.has(hit.bookId)) || material?.profile || (material && (material.item.kind !== 'document' || material.projectDecision)) || hit.itemId) return [];
+    return [hit];
   });
   const loose = entries.flatMap((entry) => {
     const rank = entry.loose && !seen.has(entry.id) ? matches(entry.title + '\n' + entry.body) : 0;
@@ -238,12 +273,14 @@ export function memoryHits(memory: MemoryModule, inventory: MemoryInventory, que
 
 function checked(value: unknown) {
   const raw = text(value, PAGE_CHARS).trim();
+  if (!plain(raw)) throw new IdentityError(400, '请写一句话');
   if (looksSecret(raw)) throw new IdentityError(400, '可能含密码或密钥，没有保存');
   if (raw.split('\n').some(isPermissionMemory)) throw new IdentityError(400, '权限请在设置里改，没有保存');
   return raw;
 }
-const factLines = (raw: string) => raw.split('\n').map((line) => line.replace(/^\s*(?:[-*]|\d+[.)、])\s+/, '').trim()).filter(Boolean)
-  .map((line) => `- ${line}（用户定 ${shanghaiDate(now()).slice(5)}）`);
+const stripListPrefix = (line: string) => line.replace(/^\s*(?:[-*]|\d+[.)、])\s+/, '').trim();
+const cleanLines = (raw: string) => raw.split('\n').map(stripListPrefix).filter((line) => plain(line));
+const factLines = (items: string[]) => items.map((line) => `- ${line}（用户定 ${shanghaiDate(now()).slice(5)}）`);
 
 /** What the owner does to a memory. Undefined for a path that is none of these. */
 export async function writeMemory(memory: MemoryModule, inventory: () => MemoryInventory, path: string, body: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
@@ -270,11 +307,13 @@ export async function writeMemory(memory: MemoryModule, inventory: () => MemoryI
     case 'memory-move': {
       const found = entry();
       if (!found.can.includes('move')) throw new IdentityError(400, '这条记忆不能换项目');
-      const place = body.name === undefined ? target(store, body.project) : named(store, body.name);
+      const place = movePlace(store, body);
       if (found.matter) moveMatter(kb, found.matter.id, place.key, place.name);
       else {
-        if (place.key !== DAILY && !matterBook(store, place.key)) projectBook(kb, place.key, place.name);
-        memory.unified.moveSync(String(found.note!.id), place.key === DAILY ? null : place.key);
+        store.transaction(() => {
+          if (place.key !== DAILY && !matterBook(store, place.key)) projectBook(kb, place.key, place.name);
+          memory.unified.moveSync(String(found.note!.id), place.key === DAILY ? null : place.key);
+        });
       }
       return { ok: true, project: wireKey(place.key) };
     }
@@ -303,8 +342,13 @@ export async function writeMemory(memory: MemoryModule, inventory: () => MemoryI
     }
     case 'project-update': {
       const { key, name } = project(memory, inventory(), body.key);
-      projectBook(kb, key, name);
-      renameProject(kb, key, body.name === undefined ? name : text(body.name, 100), body.cover as LibraryCover | undefined);
+      if (body.cover !== undefined && (typeof body.cover !== 'string' || !VALID_COVERS.has(body.cover as LibraryCover))) {
+        throw new IdentityError(400, '封面无效');
+      }
+      store.transaction(() => {
+        projectBook(kb, key, name);
+        renameProject(kb, key, body.name === undefined ? name : text(body.name, 100), body.cover as LibraryCover | undefined);
+      });
       return { ok: true };
     }
     case 'project-merge': {
@@ -316,12 +360,13 @@ export async function writeMemory(memory: MemoryModule, inventory: () => MemoryI
       return { ok: true };
     }
     case 'project-delete': {
-      const { key } = project(memory, inventory(), body.key), book = matterBook(store, key);
+      const { key, name } = project(memory, inventory(), body.key), book = matterBook(store, key);
       store.transaction(() => {
         for (const note of store.all("SELECT id FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key=?", store.workspace, store.owner, key)) {
           memory.unified.delete(String(note.id), undefined, 'owner');
         }
         if (book) kb.deleteTarget(String(book.id), undefined, undefined, 'owner', undefined, 'book');
+        else if (key !== DAILY) tombstoneMatterBook(store, key, name);
       });
       return { ok: true };
     }
@@ -330,12 +375,48 @@ export async function writeMemory(memory: MemoryModule, inventory: () => MemoryI
 
 /** An existing project by its key, or `日常`. */
 function target(store: CoreStore, value: unknown) {
-  const key = projectKey(text(value, 100));
-  if (key === ME) throw new IdentityError(400, '不能放进「关于我」');
+  const raw = text(value, 100);
+  if (raw === ME) throw new IdentityError(400, '不能放进「关于我」');
+  const key = projectKey(raw);
   if (key !== DAILY && matterBookDeleted(store, key)) throw new IdentityError(404, '项目已删除');
   const book = projectBooks(store).find((item) => item.key === key);
   if (key !== DAILY && !book && !store.get("SELECT 1 FROM workspace_memories WHERE project_key=? AND status='active' AND workspace_id=? AND owner_user_id=?", key, store.workspace, store.owner)) throw new IdentityError(404, '项目不存在');
   return { key, name: book?.name ?? key };
+}
+
+/** Resolves the destination of `memory-move`, allowing `{ project, name }` to restore a project retired when its last item moved out. */
+function movePlace(store: CoreStore, body: Record<string, unknown>) {
+  if (body.name === undefined) return target(store, body.project);
+  if (body.project === undefined) return named(store, body.name);
+  const raw = text(body.project, 100);
+  if (raw === ME) throw new IdentityError(400, '不能放进「关于我」');
+  const key = projectKey(raw);
+  if (key === DAILY) return { key: DAILY, name: DAILY };
+  if (matterBookDeleted(store, key)) throw new IdentityError(404, '项目已删除');
+  const books = projectBooks(store), book = books.find((item) => item.key === key);
+  if (book) return { key, name: book.name };
+  if (store.get("SELECT 1 FROM workspace_memories WHERE project_key=? AND status='active' AND workspace_id=? AND owner_user_id=?", key, store.workspace, store.owner)) {
+    return { key, name: key };
+  }
+  if (followAlias(store, key) !== key) throw new IdentityError(404, '项目不存在');
+  if (normalizeProjectKey(key, { fromPath: true }) !== key) throw new IdentityError(400, '项目标识无效');
+  checked(key);
+  const cleanName = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+  const wanted = plainName(cleanName);
+  if (!cleanName || cleanName.length > NAME_CHARS || !wanted || wanted === DAILY) {
+    throw new IdentityError(400, `项目名须为 1 到 ${NAME_CHARS} 个字`);
+  }
+  checked(cleanName);
+  const bookKeys = new Set(books.map((item) => item.key));
+  const taken = books.some((item) => item.key !== key && plainName(item.name) === wanted) || store.all(
+    "SELECT DISTINCT project_key FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key IS NOT NULL",
+    store.workspace, store.owner,
+  ).some((row) => {
+    const noteKey = String(row.project_key);
+    return noteKey !== key && !bookKeys.has(noteKey) && plainName(noteKey) === wanted;
+  });
+  if (taken) throw new IdentityError(409, '已有同名项目');
+  return { key, name: cleanName };
 }
 function named(store: CoreStore, value: unknown) {
   const place = namedProject(store, value);
@@ -351,32 +432,39 @@ function project(memory: MemoryModule, inventory: MemoryInventory, value: unknow
 }
 
 function addPage({ store, kb }: MemoryModule, raw: string, key: string) {
-  const first = raw.split('\n').find((line) => line.trim())!.trim(), title = headline(plain(first)), lines = factLines(raw);
+  const items = cleanLines(raw);
+  if (!items.length) throw new IdentityError(400, '请写一句话');
+  const first = plain(items[0]), title = headline(first), lines = factLines(items);
   const body = ['## 已定的', ...lines].join('\n');
   if (!title || body.length > PAGE_CHARS) throw new IdentityError(400, title ? '内容太长，请写成资料' : '请写一句话');
   return store.transaction(() => {
     const book = projectBook(kb, key), at = now();
     // The lines are the owner's: automatic upkeep adds to them and never changes them.
     return 'document:' + writeMatter(kb, key, book, {
-      slug: freeSlug(store, book, slugify(title)), title, aliases: [], conclusion: clip(plain(first), LINE_CHARS), open: '', ongoing: false, concludedAt: at, body, turns: [], absorbed: [],
+      slug: freeSlug(store, book, slugify(title)), title, aliases: [], conclusion: clip(first, LINE_CHARS), open: '', ongoing: false, concludedAt: at, body, turns: [], absorbed: [],
     }, undefined, { kept: lines.map(identity) }, 'owner');
   });
 }
 
 function fixPage({ store, kb }: MemoryModule, page: SavedMatter, raw: string) {
-  const { kept, deleted } = ownerEdits(store, page), first = plain(raw.split('\n').find((line) => line.trim())!), lines = factLines(raw);
-  const single = same(page.title, page.conclusion);
-  let body = page.body.split(/\r?\n/);
-  if (single) {
-    // The memory is this one sentence: the old wording goes.
-    for (const line of body) if (line.trim()) { deleted.add(identity(line)); kept.delete(identity(line)); }
-    body = ['## 已定的', ...lines];
-  } else appendSection(body, '已定的', lines);
-  for (const line of ['## 已定的', ...lines]) { kept.add(identity(line)); deleted.delete(identity(line)); }
-  if (body.join('\n').length > PAGE_CHARS) throw new IdentityError(400, '这条记忆太长了，请在编辑里精简');
-  writeMatter(kb, page.projectKey, page.bookId, {
-    ...page, title: single ? headline(first) : page.title, conclusion: clip(first, LINE_CHARS), concludedAt: now(), body: body.join('\n'),
-  }, page, { ...page.edits, kept: [...kept], deleted: [...deleted] }, 'owner');
+  const items = cleanLines(raw);
+  if (!items.length) throw new IdentityError(400, '请写一句话');
+  const first = plain(items[0]), lines = factLines(items);
+  return store.transaction(() => {
+    const { kept, deleted } = ownerEdits(store, page);
+    const single = !!singleLineMatter(page);
+    let body = page.body.split(/\r?\n/);
+    if (single) {
+      // The memory is this one sentence: the old wording goes.
+      for (const line of body) if (line.trim()) { deleted.add(identity(line)); kept.delete(identity(line)); }
+      body = ['## 已定的', ...lines];
+    } else appendSection(body, '已定的', lines);
+    for (const line of ['## 已定的', ...lines]) { kept.add(identity(line)); deleted.delete(identity(line)); }
+    if (body.join('\n').length > PAGE_CHARS) throw new IdentityError(400, '这条记忆太长了，请在编辑里精简');
+    writeMatter(kb, page.projectKey, page.bookId, {
+      ...page, title: single ? headline(first) : page.title, conclusion: clip(first, LINE_CHARS), concludedAt: now(), body: body.join('\n'),
+    }, page, { ...page.edits, kept: [...kept], deleted: [...deleted] }, 'owner');
+  });
 }
 
 function addAbout({ core }: MemoryModule, raw: string) {
@@ -392,8 +480,9 @@ function changeCore({ core }: MemoryModule, entry: Entry, line: string | null) {
   if (entry.id.includes('#')) {
     const at = content.about.findIndex((item) => aboutId(botId, item) === entry.id);
     if (at < 0) throw new IdentityError(409, '内容已变化，请刷新后重试');
-    next = { ...content, about: line === null ? content.about.toSpliced(at, 1) : content.about.with(at, line) };
-    if (line !== null) id = aboutId(botId, line);
+    const clean = line === null ? null : line.replace(/\s+/g, ' ').trim();
+    next = { ...content, about: clean === null ? content.about.toSpliced(at, 1) : [...new Set(content.about.with(at, clean))] };
+    if (clean !== null) id = aboutId(botId, clean);
   } else {
     const at = content.topics.findIndex((item) => !item.ref && item.title === entry.material!.item.title && item.line === entry.material!.item.content);
     if (at < 0) throw new IdentityError(409, '内容已变化，请刷新后重试');

@@ -204,13 +204,28 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    // Only enter this path once quitting is confirmed. Let a staged deletion
-    // finish before AppKit tears down URLSession, even if its window closed.
-    private func finishQuit(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let queue = model?.workspace?.libraryDeletions, !queue.hidden.isEmpty else { return .terminateNow }
+    private func drainLibraryDeletions(timeout: Duration = .seconds(2.5)) async {
+        guard let queue = model?.workspace?.libraryDeletions, queue.hasPendingWork else { return }
         queue.flush()
-        Task {
-            await queue.drain()
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                await queue.drain()
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    // Only enter this path once quitting is confirmed. Let a staged deletion
+    // finish before AppKit tears down URLSession, bounded so slow networks never block logout/updates.
+    private func finishQuit(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let queue = model?.workspace?.libraryDeletions, queue.hasPendingWork else { return .terminateNow }
+        queue.flush()
+        Task { @MainActor in
+            await self.drainLibraryDeletions()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -250,7 +265,7 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
             return finishQuit(sender)
         case .alertSecondButtonReturn:
             Task { @MainActor in
-                await model?.workspace?.libraryDeletions.drain()
+                await self.drainLibraryDeletions()
                 let result = await device.stopAllAndVerify(timeout: 25, clearSession: false)
                 if result.verified {
                     FloatingPanelController.shared.close()

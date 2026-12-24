@@ -77,9 +77,16 @@ struct MemoryBookshelf: View {
     @State private var searchError: String?
     @State private var retry = 0
 
-    private var tab: LibraryTab { model.navigation.tab }
+    private var availableTabs: [LibraryTab] { model.legacyFeed ? [.documents, .saved] : LibraryTab.allCases }
+    private var defaultTab: LibraryTab { model.legacyFeed ? .documents : .memories }
+    private var tab: LibraryTab {
+        if model.legacyFeed && model.navigation.tab == .memories { return .documents }
+        return model.navigation.tab
+    }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var documents: [LibraryBookSummary] { shelf.books.filter { $0.kind == "document" && !$0.chapters.isEmpty } }
+    private var documents: [LibraryBookSummary] {
+        shelf.books.filter { ($0.kind == nil || $0.kind == "document") && !$0.chapters.isEmpty }
+    }
     private var entries: [MemoryEntry] {
         let hidden = model.deletions.hidden
         return feed.items.filter { !hidden.contains($0.id) }
@@ -91,7 +98,7 @@ struct MemoryBookshelf: View {
         }
         return (memories + pages).sorted { $0.date > $1.date }
     }
-    private var matches: MemoryMatches { MemoryMatches(hits: results ?? [], entries: entries) }
+    private var matches: MemoryMatches { MemoryMatches(hits: results ?? [], entries: entries, books: documents) }
 
     private func count(_ section: LibraryTab) -> Int {
         switch section {
@@ -105,7 +112,7 @@ struct MemoryBookshelf: View {
     private func back() {
         if !query.isEmpty || searching { query = ""; searching = false }
         else if tab == .memories && model.navigation.project != nil { model.navigation.project = nil }
-        else if tab != .memories { model.navigation.tab = .memories }
+        else if tab != defaultTab { model.navigation.tab = defaultTab }
         else { exit() }
     }
 
@@ -141,7 +148,7 @@ struct MemoryBookshelf: View {
         .onChange(of: visible) {
             if visible { headingFocused = true } else { searching = false }
         }
-        .task(id: [term, feed.revision, shelf.revision, String(retry)]) { await search(term) }
+        .task(id: [term, feed.revision, shelf.revision, String(model.workspace.sync?.privacyEpoch ?? 0), String(retry)]) { await search(term) }
     }
 
     private func search(_ text: String) async {
@@ -168,7 +175,7 @@ struct MemoryBookshelf: View {
         } else {
             switch tab {
             case .memories:
-                MemoryFeedView(model: model, feed: feed, entries: entries, compact: compact)
+                MemoryFeedView(model: model, feed: feed, entries: entries, compact: compact, phone: phone)
             case .documents:
                 LibraryDocuments(model: model, books: documents, compact: phone)
             case .saved:
@@ -186,7 +193,7 @@ struct MemoryBookshelf: View {
                     Text("NexBot").memoryFont(19, .semibold)
                 }.frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("返回 NexBot").padding(.bottom, 23)
-            ForEach(LibraryTab.allCases, id: \.self) { section in
+            ForEach(availableTabs, id: \.self) { section in
                 tabButton(section, phone: false)
             }
             Spacer()
@@ -197,7 +204,7 @@ struct MemoryBookshelf: View {
 
     private var tabs: some View {
         HStack(spacing: 3) {
-            ForEach(LibraryTab.allCases, id: \.self) { section in
+            ForEach(availableTabs, id: \.self) { section in
                 tabButton(section, phone: true)
             }
         }
@@ -236,8 +243,12 @@ struct MemoryBookshelf: View {
     }
 
     private func header(phone: Bool, stacked: Bool) -> some View {
-        let document = tab == .documents && term.isEmpty
-        let number = term.isEmpty ? count(tab) : matches.count
+        let document = (tab == .documents && term.isEmpty) || model.legacyFeed
+        let countText: String? = if !term.isEmpty {
+            results == nil ? nil : "\(matches.count) 条"
+        } else {
+            "\(count(tab)) " + (tab == .documents ? "份" : "条")
+        }
         return VStack(spacing: 10) {
             HStack(spacing: 10) {
                 if phone {
@@ -246,8 +257,10 @@ struct MemoryBookshelf: View {
                 }
                 Text(term.isEmpty ? tab.rawValue : "搜索").memoryFont(26, .semibold)
                     .accessibilityAddTraits(.isHeader).accessibilityFocused($headingFocused)
-                Text("\(number) " + (document ? "份" : "条")).memoryFont(13)
-                    .foregroundStyle(Theme.muted).padding(.top, 6)
+                if let countText {
+                    Text(countText).memoryFont(13)
+                        .foregroundStyle(Theme.muted).padding(.top, 6)
+                }
                 Spacer(minLength: 0)
                 if !stacked { searchBox.frame(maxWidth: 240); reminders }
                 Button {

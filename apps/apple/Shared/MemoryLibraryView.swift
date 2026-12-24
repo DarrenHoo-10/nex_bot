@@ -4,6 +4,8 @@ import NexClientKit
 
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 /// WorkspaceStore can keep its last state during a disconnect. A retained snapshot is
@@ -53,6 +55,38 @@ struct MemoryLibraryView: View {
     }
 }
 
+#if os(iOS)
+@MainActor
+private final class BackgroundDeletionDrain {
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+    private var drainTask: Task<Void, Never>?
+
+    func start(queue: LibraryDeletions) {
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "Memory deletion") { [weak self] in
+            self?.expire()
+        }
+        guard taskID != .invalid else { return }
+        drainTask = Task { @MainActor [self] in
+            await queue.drain()
+            self.finish()
+        }
+    }
+
+    private func expire() {
+        drainTask?.cancel()
+        finish()
+    }
+
+    private func finish() {
+        drainTask = nil
+        guard taskID != .invalid else { return }
+        let current = taskID
+        taskID = .invalid
+        UIApplication.shared.endBackgroundTask(current)
+    }
+}
+#endif
+
 /// Preserve unsaved input across foreground checks, but never reuse a book,
 /// excerpts, open sheets or results from a suspended session.
 private struct LibraryWindow: View {
@@ -71,12 +105,8 @@ private struct LibraryWindow: View {
         let queue = workspace.libraryDeletions
         queue.flush()
         #if os(iOS)
-        guard !queue.hidden.isEmpty else { return }
-        let task = UIApplication.shared.beginBackgroundTask(withName: "Memory deletion")
-        Task {
-            await queue.drain()
-            if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
-        }
+        guard queue.hasPendingWork else { return }
+        BackgroundDeletionDrain().start(queue: queue)
         #endif
     }
 
@@ -245,7 +275,7 @@ private struct LibraryWorkspace: View {
                     MemoryUndoBar(model: model, home: homeVisible)
                 }
                 .sheet(item: Bindable(model).form) { form in
-                    if model.current { MemoryFormView(model: model, form: form) }
+                    if model.current { MemoryFormView(model: model, form: form).id(form.id) }
                 }
                 .onChange(of: feed.revision, initial: true) { resolveReference() }
             } else {
@@ -355,12 +385,14 @@ final class LibraryModel {
     private(set) var shelf: MemoryShelf?
     private(set) var failure: String?
     private(set) var feed: MemoryFeed?
+    private(set) var legacyFeed = false
     let navigation: LibraryNavigation
     var deletions: LibraryDeletions { workspace.libraryDeletions }
     var form: MemoryForm?
     var moveUndo: MemoryMoveUndo?
     var writing = false
     var mutation = 0
+    @ObservationIgnored var pendingReplacement: (from: String, to: String)?
 
     func entry(_ id: String) -> MemoryEntry? {
         guard !deletions.hidden.contains(id) else { return nil }
@@ -391,10 +423,12 @@ final class LibraryModel {
         stopped = true
         form = nil
         moveUndo = nil
+        pendingReplacement = nil
         notice = nil
         version += 1
         feed = nil
         shelf = nil
+        legacyFeed = false
     }
 
     /// A rejected request must also evict the other surfaces behind it. A revision
@@ -408,9 +442,11 @@ final class LibraryModel {
         notice = nil
         form = nil
         moveUndo = nil
+        pendingReplacement = nil
         failure = denied ? "无权查看知识库" : "知识库已变化，请重新读取"
         feed = nil
         shelf = nil
+        legacyFeed = false
         version += 1
         return true
     }
@@ -431,26 +467,66 @@ final class LibraryModel {
         }
     }
 
-    func refresh() async {
-        guard current else { return }
+    private func fetchMemoryFeed() async -> Result<MemoryFeed, Error> {
+        do { return .success(try await workspace.memoryFeed()) }
+        catch { return .failure(error) }
+    }
+
+    @discardableResult
+    func refresh() async -> Bool {
+        guard current else { return false }
         version += 1
         let request = version
         do {
             if let error = deletions.failure {
                 deletions.failure = nil
-                guard !handle(error) else { return }
-                notice = "删除失败，已恢复这条记忆"
+                guard !handle(error) else { return false }
+                let detail = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if error.status == 404 || error.status == 410 {
+                    if !detail.isEmpty { notice = detail }
+                } else {
+                    notice = detail.isEmpty ? "删除失败，已恢复这条记忆" : "删除失败，已恢复这条记忆：\(detail)"
+                }
             }
             let revision = deletions.revision
-            let client = workspace.client
-            async let fetch = client.memoryFeed()
-            let next = try await workspace.memoryShelf()
-            let memories = try await fetch
-            guard request == version, current, !Task.isCancelled else { return }
-            guard revision == deletions.revision else { return }
+            async let shelfTask = workspace.memoryShelf()
+            async let feedTask = fetchMemoryFeed()
+            let next = try await shelfTask
+            let feedResult = await feedTask
+            let memories: MemoryFeed
+            let isLegacy: Bool
+            switch feedResult {
+            case .success(let value):
+                memories = value
+                isLegacy = false
+            case .failure(let error):
+                let wrapped = CoreError.wrap(error)
+                if wrapped.status == 404 {
+                    memories = MemoryFeed(enabled: next.enabled, revision: next.revision, projects: [], items: [])
+                    isLegacy = true
+                } else {
+                    throw error
+                }
+            }
+            guard request == version, current, !Task.isCancelled else { return false }
+            guard revision == deletions.revision else { return false }
             deletions.reconcile(memories, since: revision)
+            legacyFeed = isLegacy
             feed = memories
             shelf = next
+            if isLegacy, navigation.tab == .memories {
+                navigation.tab = .documents
+            }
+            if let replacing = pendingReplacement {
+                if memories.items.contains(where: { $0.id == replacing.to }) {
+                    pendingReplacement = nil
+                    if navigation.memoryID == replacing.from {
+                        navigation.memoryID = replacing.to
+                    }
+                } else if !memories.items.contains(where: { $0.id == replacing.from }) {
+                    pendingReplacement = nil
+                }
+            }
             if project(navigation.project) == nil { navigation.project = nil }
             if !initialized, next.needsBaseline == true {
                 initialized = true
@@ -460,8 +536,9 @@ final class LibraryModel {
                     handle(error)
                 }
             }
+            return true
         } catch {
-            guard !handle(error), request == version else { return }
+            guard !handle(error), request == version else { return false }
             let e = CoreError.wrap(error)
             if e.status == 404 || shelf == nil {
                 failure = e.message
@@ -469,6 +546,7 @@ final class LibraryModel {
                 shelf = nil
             }
             else { notice = e.message }
+            return false
         }
     }
 

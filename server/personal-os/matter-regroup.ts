@@ -23,10 +23,12 @@ items 每条都要给一个 project。优先用 projects 里已有的项目。�
 projects 里有几个其实是同一个项目的不同副本（名字只差 git、copy、数字、大小写或连字符）时，合成一组，keys 列出它们。name 是给人看的名字，items 里用这个名字；没有更好的叫法就用原来的 key。
 只返回一个 JSON 对象：{"projects":[{"name":"示例商店","keys":["example_shop","example-shop-git"]}],"items":[{"id":"1","project":"示例商店"},{"id":"2","project":"${DAILY}"}]}`;
 
+const COPY_SUFFIX = /^(?:git|copy|bak|backup|old|new|clone|worktree|repo|main|master|dev|v?\d+)*$/;
+
 /** Two keys that can only differ as copies of one repository do: `nex_bot` and `nex_bot_git`. The model alone must not join projects. */
-function copies(a: string, b: string) {
+export function copies(a: string, b: string) {
   const [short, long] = [plainName(a), plainName(b)].sort((x, y) => x.length - y.length);
-  return short.length >= 3 && long.startsWith(short);
+  return short.length >= 3 && long.startsWith(short) && COPY_SUFFIX.test(long.slice(short.length));
 }
 
 /** The books of that time that still carry their folder's name, with where the sessions of the folder belong now. */
@@ -34,8 +36,8 @@ function formerBooks(store: CoreStore) {
   const since = Number(store.get('SELECT since FROM matter_sorting WHERE id=1')?.since ?? 0);
   const old = new Set(store.all('SELECT id FROM kb_books WHERE created_at<?', since).map((row) => String(row.id)));
   const resolve = projectResolver(store), folders = new Map<string, Map<string | null, number>>();
-  for (const row of store.all('SELECT cwd,repo_root FROM cli_agent_sessions')) {
-    const folder = folderKeyOf(row.cwd), project = resolve(row.cwd, row.repo_root);
+  for (const row of store.all('SELECT device_id,cwd,repo_root FROM cli_agent_sessions')) {
+    const folder = folderKeyOf(row.cwd), project = resolve(row.cwd, row.repo_root, row.device_id);
     if (!folder) continue;
     const targets = folders.get(folder) ?? new Map<string | null, number>();
     folders.set(folder, targets.set(project, (targets.get(project) ?? 0) + 1));
@@ -100,24 +102,45 @@ async function sort(memory: MemoryModule, ask: Ask, pages: SavedMatter[], former
     const named = new Map<string, string>();
     for (const { name, keys } of answer.projects) {
       if (typeof name !== 'string' || !Array.isArray(keys)) continue;
-      const books = projectBooks(store), group = keys.flatMap((key) => books.find((book) => book.key === key && !loose.has(book.key)) ?? []);
+      const books = projectBooks(store), seenKeys = new Set<string>();
+      const group = keys.flatMap((key) => {
+        if (typeof key !== 'string' || seenKeys.has(key)) return [];
+        const book = books.find((entry) => entry.key === key && !loose.has(entry.key));
+        if (!book) return [];
+        seenKeys.add(key);
+        return [book];
+      });
       if (!group.length) continue;
       const size = (book: ProjectBook) => titles.get(book.key)?.length ?? 0;
       const [first, ...others] = group.sort((a, b) => size(b) - size(a));
-      named.set(plainName(name), first.key);
       for (const other of others) {
         if (other.key === first.key || !former.some((book) => book.id === other.id) || !copies(first.key, other.key)) continue;
         mergeProjects(kb, other.key, first.key);
-        named.set(plainName(other.key), first.key);
+        const otherPlain = plainName(other.key);
+        if (otherPlain && otherPlain !== DAILY) named.set(otherPlain, first.key);
       }
-      if (first.name === first.key && name !== first.key && !unsafeMatter(name) && copies(name, first.key)) {
-        try { renameProject(kb, first.key, name); } catch { /* the key stays its name */ }
+      const p = plainName(name);
+      const activeBooks = projectBooks(store), activeKeys = new Set(activeBooks.map((book) => book.key));
+      const noteKeys = store.all(
+        "SELECT DISTINCT project_key FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key IS NOT NULL",
+        store.workspace, store.owner,
+      ).map((row) => String(row.project_key)).filter((k) => !activeKeys.has(k));
+      const otherActive = activeBooks.some((book) => book.key !== first.key && (plainName(book.key) === p || plainName(book.name) === p)) ||
+        noteKeys.some((k) => k !== first.key && plainName(k) === p);
+      const allowedName = !!p && p !== DAILY && !unsafeMatter(name) && !otherActive &&
+        (name === first.key || p === plainName(first.name) || copies(name, first.key));
+      if (allowedName) {
+        let ok = true;
+        if (first.name === first.key && name !== first.key && copies(name, first.key)) {
+          try { renameProject(kb, first.key, name); } catch { ok = false; }
+        }
+        if (ok && (!named.has(p) || named.get(p) === first.key)) named.set(p, first.key);
       }
     }
     const choice = new Map<SavedMatter, { key: string; name: string; exists: boolean }>(), counts = new Map<string, number>();
     for (const { id, project } of answer.items) {
       const page = ids.get(String(id));
-      if (!page || typeof project !== 'string' || unsafeMatter(project)) continue;
+      if (!page || choice.has(page) || typeof project !== 'string' || unsafeMatter(project)) continue;
       const known = named.get(plainName(project)), place = known ? { key: known, name: known, exists: true } : namedProject(store, project);
       if (!place || matterBookDeleted(store, place.key)) continue;
       choice.set(page, place);
@@ -129,7 +152,7 @@ async function sort(memory: MemoryModule, ask: Ask, pages: SavedMatter[], former
       const settled = place && (place.exists || repositories.includes(place.key) || (counts.get(place.key) ?? 0) > 1) && !loose.has(place.key);
       if (!settled && !loose.has(page.projectKey)) continue;
       // Deleted while the model was thinking: nothing to move.
-      if (!store.get("SELECT 1 FROM memory_documents WHERE id=? AND book_id=? AND status='active'", page.id, page.bookId)) continue;
+      if (!store.get("SELECT 1 FROM memory_documents WHERE id=? AND status='active'", page.id)) continue;
       if (settled) moveMatter(kb, page.id, place.key, place.name);
       else moveMatter(kb, page.id, DAILY);
     }

@@ -56,7 +56,9 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
   const target = stack.at(-1);
   const summary = shelf?.books.find(book => book.id === target?.bookId);
 
-  const fail = useCallback((error: unknown) => {
+  const skipFlush = useRef(false);
+  const fail = useCallback((error: unknown, discardPending = false) => {
+    if (discardPending) skipFlush.current = true;
     shelfRead.current?.abort();
     writes.current.abort();
     writes.current = new AbortController();
@@ -69,7 +71,7 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
   }, []);
   const checkAccess = useCallback((error: unknown) => {
     if (statusOf(error) !== 401 && statusOf(error) !== 403) return false;
-    fail(error);
+    fail(error, true);
     return true;
   }, [fail]);
   const actions = useMemoryActions({ feed, refresh, checkAccess, replaced(id, next) {
@@ -81,7 +83,7 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
       fromReply.current = false;
     }
   } });
-  const { notify, hidden, reset, flush } = actions;
+  const { notify, hidden, reset, flush, cancelPending } = actions;
   const visible = useMemo(() => {
     if (!feed || !hidden.length) return feed;
     const removed = feed.items.filter(item => hidden.includes(item.id));
@@ -94,8 +96,11 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
 
   const loaded = !!shelf;
   useLayoutEffect(() => {
-    if (!loaded) { flush(); reset(); }
-  }, [loaded, flush, reset]);
+    if (loaded) { skipFlush.current = false; return; }
+    if (skipFlush.current) { skipFlush.current = false; cancelPending(); }
+    else void flush();
+    reset();
+  }, [loaded, flush, cancelPending, reset]);
   useLayoutEffect(() => {
     writes.current = new AbortController();
     return () => writes.current.abort();
@@ -106,7 +111,7 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
       clearTimeout(timer);
       if (!document.hidden) timer = setTimeout(refresh, 120);
     };
-    const expired = () => { clearTimeout(timer); fail(new Error("登录已失效")); };
+    const expired = () => { clearTimeout(timer); fail(new Error("登录已失效"), true); };
     window.addEventListener("focus", foreground);
     // Every correction and deletion of the owner arrives here too: read again in place, and keep the page as it is until then.
     window.addEventListener(PRIVACY_CHANGE, refresh);

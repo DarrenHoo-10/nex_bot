@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { LibraryRequests } from '../../shared/memory-library.ts';
-import { looseFolder, matterBookDeleted, projectBooks, projectResolver } from './matter-projects.ts';
+import { looseFolder, matterBookDeleted, projectBooks, projectOf, projectResolver } from './matter-projects.ts';
+import { copies } from './matter-regroup.ts';
 import { importMatters, matterPages, Matters } from './matters.ts';
 import { MemoryBookshelf } from './memory-bookshelf.ts';
 import { MemoryModule } from './memory.ts';
@@ -42,8 +43,10 @@ function fixture() {
   }
   const get = <K extends 'memories' | 'memory' | 'shelf'>(path: K, params: Record<string, string> = {}) =>
     shelf.handle('GET', path, new URLSearchParams(params), {}) as LibraryRequests[K]['response'];
-  const post = <K extends Exclude<keyof LibraryRequests, 'memories' | 'memory' | 'shelf' | 'book' | 'collected'>>(path: K, body: LibraryRequests[K]['body']) =>
-    shelf.handleWrite('POST', path, body as Record<string, unknown>) as Promise<LibraryRequests[K]['response']>;
+  const post = async <K extends Exclude<keyof LibraryRequests, 'memories' | 'memory' | 'shelf' | 'book' | 'collected'>>(path: K, body: LibraryRequests[K]['body']) => {
+    const written = await shelf.handleWrite('POST', path, body as Record<string, unknown>);
+    return (written ?? await shelf.handle('POST', path, new URLSearchParams(), body as Record<string, unknown>)) as LibraryRequests[K]['response'];
+  };
   const tick = (answer: (asked: Asked) => string, when = at) => new NexAgentMemory(db, memory, async (_, args) => answer(args)).tick(undefined, when);
   const titles = (key: string) => matterPages(db, key).map(page => page.title).sort();
   return { db, memory, shelf, session, former, get, post, tick, titles };
@@ -193,4 +196,111 @@ it('renames, joins and deletes projects, and later sessions follow', async () =>
   await tick(() => { asked++; return '{"pages":[]}'; });
   expect(asked).toBe(0);
   expect(projectBooks(db)).toEqual([]);
+});
+
+it('restricts worktree detection and normalizes resolver paths per device', () => {
+  const { db } = fixture();
+  expect(looseFolder('/Users/me/.claude/worktrees/feat')).toBe(true);
+  expect(looseFolder('/tmp/work/.claude/worktrees/feat')).toBe(true);
+  expect(looseFolder('/Users/me/work/shop/.CLAUDE/Worktrees/feat')).toBe(false);
+  expect(projectOf('/Users/me/work/shop/.CLAUDE/Worktrees/feat')).toBe('shop');
+  expect(projectOf('/Users/me/work/worktrees/a/b/c')).toBe('c');
+  expect(projectOf('/Users/me/.codex/worktrees/4e67/shop')).toBe('shop');
+
+  const insert = (key: string, device: string, cwd: string, root: string | null) =>
+    db.run(`INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,title,state,hidden,last_activity_at,first_seen_at,updated_at,repo_root)
+      VALUES(?,?,'claude',?,'c',?,?,'idle',0,?,1,1,?)`, key, device, key, cwd, key, at, root);
+  insert('win', 'devA', 'C:\\work\\sub\\', 'C:\\work\\repoA');
+  insert('macA', 'devA', '/work/app', '/work/repoA');
+  insert('macB', 'devB', '/work/app', null);
+  const resolve = projectResolver(db);
+  expect(resolve('c:/work/sub', null, 'devA')).toBe('repoA');
+  expect(resolve('/work/app/', null, 'devA')).toBe('repoA');
+  expect(resolve('/work/app', null, 'devB')).toBe('app');
+});
+
+it('only merges strict repository copies and blocks hijacking daily or active projects in regroup', async () => {
+  expect(copies('nex', 'nex_bot')).toBe(false);
+  expect(copies('app', 'apple')).toBe(false);
+  expect(copies('api', 'api_gateway')).toBe(false);
+  expect(copies('doc', 'docker')).toBe(false);
+  expect(copies('nex_bot', 'nex_bot_git')).toBe(true);
+  expect(copies('nex_bot', 'nex-bot-2')).toBe(true);
+  expect(copies('nex_bot', 'nex_bot_copy')).toBe(true);
+
+  const { db, session, former, tick, titles } = fixture();
+  former('shop', { slug: 's1', title: '商店一', conclusion: '商店一' });
+  former('gone', { slug: 'g1', title: '归档一', conclusion: '归档一' });
+  former('me', { slug: 'a', title: '杂项A', conclusion: '杂项A' }, { slug: 'b', title: '杂项B', conclusion: '杂项B' });
+  session('s', '/Users/me/work/shop', '/Users/me/work/shop');
+  session('g', '/Users/me/work/gone', '/Users/me/work/gone');
+  session('d', '/Users/me');
+  await tick(() => JSON.stringify({
+    projects: [{ name: '日常', keys: ['shop'] }, { name: 'gone', keys: ['shop'] }],
+    items: [{ id: '1', project: '日常' }, { id: '2', project: '单条新项目' }, { id: '2', project: '单条新项目' }],
+  }));
+  expect(titles('shop')).toEqual(['商店一']);
+  expect(titles('gone')).toEqual(['归档一']);
+  expect(titles('日常')).toEqual(['杂项A', '杂项B']);
+  expect(projectBooks(db).map(book => book.key).sort()).toEqual(['gone', 'shop', '日常']);
+});
+
+it('preserves multi-fact pages on fix, returns full editableText, handles @me and undo restore, and validates covers/tombstones/search', async () => {
+  const { db, memory, get, post } = fixture();
+  db.run('UPDATE matter_sorting SET done_at=1');
+
+  const { id: multi } = await post('memory-add', { text: '1. 第一条\n2. 第二条', project: '日常' });
+  const multiDetail = get('memory', { id: multi });
+  expect(multiDetail.title).toBe('第一条');
+  expect(multiDetail.editableText).toBeUndefined();
+  await post('memory-fix', { id: multi, text: '补充第三条' });
+  expect(get('memory', { id: multi }).sections[0].lines.map(l => l.text)).toEqual(['第一条', '第二条', '补充第三条']);
+  await expect(post('memory-fix', { id: multi, text: '** **' })).rejects.toThrow('请写一句话');
+
+  const longNote = '长笔记'.repeat(60);
+  const noteId = 'note:' + memory.unified.createSync({ scope: 'project', projectKey: 'solo', content: longNote }).item.id;
+  expect(get('memory', { id: noteId }).editableText).toBe(longNote);
+  const longSingle = '单句长记忆'.repeat(30);
+  const { id: longDocId } = await post('memory-add', { text: longSingle, project: '日常' });
+  expect(get('memory', { id: longDocId }).editableText).toBe(longSingle);
+
+  const { id: about1 } = await post('memory-add', { text: '喜欢简洁', project: 'me' });
+  await post('memory-add', { text: '用中文回复', project: 'me' });
+  expect(get('memory', { id: about1 }).editableText).toBe('喜欢简洁');
+  await post('memory-fix', { id: about1, text: '用中文回复' });
+  expect(memory.core.read('workspace').content.about).toEqual(['用中文回复']);
+  expect((await post('search', { query: '关于我' })).hits.every(hit => !!hit.memoryId)).toBe(true);
+
+  const movedMe = await post('memory-move', { id: longDocId, name: 'me' });
+  expect(movedMe.project).toBe('@me');
+  await post('memory-add', { text: 'me 仓库规范', project: '@me' });
+  expect(get('memories').items.filter(item => item.project === '@me')).toHaveLength(2);
+  await expect(post('memory-move', { id: longDocId, project: 'me' })).rejects.toThrow('关于我');
+
+  importMatters(db, { projectKey: 'alpha', coveredUntil: at, pages: [{
+    slug: 'a1', title: 'Alpha事', aliases: [], conclusion: 'Alpha结论', open: '', ongoing: false,
+    concludedAt: at, turns: [], absorbed: [], body: '## 已定的\n- Alpha结论（用户定 12-20）',
+  }] });
+  await post('project-update', { key: 'alpha', name: '阿尔法' });
+  const alphaEntry = get('memories').items.find(item => item.project === 'alpha')!;
+  await post('memory-move', { id: alphaEntry.id, project: '日常' });
+  expect(projectBooks(db).some(book => book.key === 'alpha')).toBe(false);
+  await post('memory-move', { id: alphaEntry.id, project: 'alpha', name: '阿尔法' });
+  expect(projectBooks(db).find(book => book.key === 'alpha')?.name).toBe('阿尔法');
+
+  await post('memory-move', { id: noteId, project: '日常' });
+  await post('memory-move', { id: noteId, project: 'solo', name: 'solo' });
+  expect(get('memories').items.find(item => item.id === noteId)?.project).toBe('solo');
+
+  memory.unified.createSync({ scope: 'project', projectKey: 'noteonly', content: '纯笔记项目内容' });
+  await expect(post('project-update', { key: 'alpha', cover: 'bad' as never })).rejects.toThrow('封面无效');
+  await expect(post('project-update', { key: 'alpha', name: '日常' })).rejects.toThrow('日常');
+  await expect(post('project-update', { key: 'alpha', name: '!!!' })).rejects.toThrow('项目名');
+  await expect(post('project-update', { key: 'alpha', name: 'noteonly' })).rejects.toThrow('同名');
+  db.run("UPDATE kb_books SET cover='corrupt' WHERE project_key='alpha'");
+  expect(projectBooks(db).find(book => book.key === 'alpha')?.cover).toBeNull();
+
+  await post('project-delete', { key: 'noteonly' });
+  expect(matterBookDeleted(db, 'noteonly')).toBe(true);
+  await expect(post('memory-move', { id: alphaEntry.id, project: 'noteonly', name: 'noteonly' })).rejects.toThrow('已删除');
 });

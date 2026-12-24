@@ -44,7 +44,7 @@ function CoverChooser({ cover, choose }: { cover: LibraryCover; choose(value: Li
     <FeltLibraryMark cover={cover} size={104}/>
     <div role="group" aria-label="封面">
       {covers.map(key => <button type="button" key={key} aria-label={coverLabels[key]}
-        aria-pressed={libraryCovers[key].companion === libraryCovers[cover].companion} onClick={() => choose(key)}>
+        aria-pressed={libraryCovers[key].companion === (libraryCovers[cover] ?? libraryCovers.nex).companion} onClick={() => choose(key)}>
         <AgentAvatar appearance={{ kind: "plush", id: libraryCovers[key].companion }} size={28} showBadge={false}/>
       </button>)}
     </div>
@@ -345,7 +345,7 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
         {preview && <LibraryPreview title={title} body={body} book={book}/>}
         <div hidden={preview} inert={busy}>
           {overview && <CoverChooser cover={cover} choose={key =>
-            setCover(libraryCovers[key].companion === libraryCovers[initialCover].companion ? initialCover : key)}/>}
+            setCover(libraryCovers[key].companion === (libraryCovers[initialCover] ?? libraryCovers.nex).companion ? initialCover : key)}/>}
           <textarea ref={titleField} rows={1} className="lib-edit-title" aria-label={overview ? "书名" : "标题"} placeholder={overview ? "书名" : "标题"}
             autoFocus={!chapter} value={title} maxLength={200} onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
             onChange={e => setTitle(e.target.value.replace(/[\r\n]+/g, " "))}

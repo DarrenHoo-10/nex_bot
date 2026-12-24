@@ -455,3 +455,34 @@ it('leaves an overflowing page and its versions alone, requests compression afte
     }
   }
 });
+
+it('keeps processing repo subdirectories even when a project with the same leaf name was deleted', async () => {
+  const { db, memory } = fixture(0);
+  db.run('UPDATE matter_sorting SET done_at=1');
+  importMatters(db, { projectKey: 'web', coveredUntil: 0, pages: [{ ...change, concludedAt: at, turns: [], absorbed: [], body: '## 已定的\n- 旧 web（用户定 12-20）' }] });
+  db.run("UPDATE kb_books SET status='deleted' WHERE project_key='web'");
+  const addWithRoot = (key: string, cwd: string, root: string | null) => {
+    db.run(`INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,state,hidden,last_activity_at,first_seen_at,updated_at,repo_root)
+      VALUES(?,'dev','claude',?,'c',?,'idle',0,1,1,1,?)`, key, key, cwd, root);
+    db.run("INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,'end',?,?)",
+      key, key + '0', at - 1, at, db.encrypt(JSON.stringify({ prompt: key + '前端约定', reply: '共用组件' })), at);
+  };
+  addWithRoot('sub', '/Users/me/shop/web', '/Users/me/shop');
+  addWithRoot('gone', '/Users/me/web', null);
+  const complete = vi.fn(async () => JSON.stringify({ pages: [{ ...change, slug: 'shop-web', title: '商店前端', conclusion: '共用组件' }] }));
+  await new NexAgentMemory(db, memory, complete).tick(undefined, at);
+  expect(complete).toHaveBeenCalledOnce();
+  expect(matterPages(db, 'shop').map(p => p.slug)).toEqual(['shop-web']);
+  expect(matterBook(db, 'web')).toBeUndefined();
+});
+
+it('allows loose-folder create even when another project has a related page with the same slug', async () => {
+  const { db, memory, add } = fixture(0);
+  db.run('UPDATE matter_sorting SET done_at=1');
+  importMatters(db, { projectKey: 'other', coveredUntil: 0, pages: [{ ...change, concludedAt: at - 1, turns: [], absorbed: [], body: '## 已定的\n- 先预演（记录 12-20）' }] });
+  add('loose', '/Users/me', 1);
+  const complete = vi.fn(async () => JSON.stringify({ pages: [{ ...change, slug: 'backup', title: '新项目预演', conclusion: '独立备份', project: 'shop' }] }));
+  await new NexAgentMemory(db, memory, complete).tick(undefined, at);
+  expect(matterPages(db, 'shop').map(p => [p.slug, p.title])).toEqual([['backup', '新项目预演']]);
+  expect(matterPages(db, 'other')[0].title).toBe('迁移预演');
+});
