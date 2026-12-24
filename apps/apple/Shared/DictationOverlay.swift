@@ -465,15 +465,11 @@ private struct DictationFloatingBar: View {
 
 private struct DictationBackdropView: View {
     @ObservedObject var controller: DictationController
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
+    @Environment(\.colorScheme) private var systemScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var editorFocused: Bool
     @State private var previewHeight: CGFloat = 28
-
-    private static let sendColor = Color(red: 0.584, green: 0.925, blue: 0.412) // #95EC69
-    private static let sendInk = Color(red: 0.067, green: 0.094, blue: 0.153)
-    private static let cancelColor = Color(red: 0.949, green: 0.333, blue: 0.333) // #F25555
-    private static let editColor = Color.white
-    private static let editInk = Color(red: 0.094, green: 0.094, blue: 0.106)
 
     private var hasPreview: Bool {
         !controller.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -485,17 +481,17 @@ private struct DictationBackdropView: View {
 
     private var surfaceColor: Color {
         switch controller.zone {
-        case .send: return Self.sendColor
-        case .cancel: return Self.cancelColor
-        case .edit: return Self.editColor
+        case .send: return Theme.primary
+        case .cancel: return Theme.danger
+        case .edit: return Theme.card
         }
     }
 
     private var surfaceInk: Color {
         switch controller.zone {
-        case .send: return Self.sendInk
-        case .cancel: return .white
-        case .edit: return Self.editInk
+        case .send: return Theme.primaryForeground
+        case .cancel: return Theme.onDanger
+        case .edit: return Theme.foreground
         }
     }
 
@@ -530,7 +526,7 @@ private struct DictationBackdropView: View {
         switch controller.zone {
         case .cancel: return Color(red: 0.988, green: 0.647, blue: 0.647)
         case .edit: return Color.white.opacity(0.62)
-        case .send: return Self.sendColor
+        case .send: return Theme.primaryForeground
         }
     }
 
@@ -553,6 +549,8 @@ private struct DictationBackdropView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The overlay has its own hosting view outside the chat's SwiftUI hierarchy.
+        .environment(\.colorScheme, AppAppearance(rawValue: appearance)?.colorScheme ?? systemScheme)
         .accessibilityHidden(!controller.isEditing)
         .onAppear {
             if controller.isEditing {
@@ -643,14 +641,14 @@ private struct DictationBackdropView: View {
 
             VStack(spacing: 14) {
                 HStack {
-                    zonePill(title: "取消", active: controller.zone == .cancel, activeBg: Self.cancelColor, activeFg: .white)
+                    zonePill(title: "取消", active: controller.zone == .cancel, activeBg: Theme.danger, activeFg: Theme.onDanger)
                         .rotationEffect(.degrees(-10))
                         .offset(y: controller.zone == .cancel ? 4 : 10)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
                             controller.cancelTarget = $0.insetBy(dx: -18, dy: -18)
                         }
                     Spacer(minLength: 48)
-                    zonePill(title: "发送", active: controller.zone == .send, activeBg: Self.sendColor, activeFg: Self.sendInk)
+                    zonePill(title: "发送", active: controller.zone == .send, activeBg: Theme.primary, activeFg: Theme.primaryForeground)
                         .rotationEffect(.degrees(10))
                         .offset(y: controller.zone == .send ? 4 : 10)
                         .opacity(controller.canSend ? 1 : 0.42)
@@ -697,7 +695,7 @@ private struct DictationBackdropView: View {
                     if controller.editText.isEmpty {
                         Text("编辑或输入文字…")
                             .font(Theme.font(18, weight: .medium))
-                            .foregroundStyle(Self.editInk.opacity(0.38))
+                            .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 8)
                             .allowsHitTesting(false)
@@ -705,7 +703,8 @@ private struct DictationBackdropView: View {
 
                     TextEditor(text: Binding(get: { controller.editText }, set: { controller.updateEditText($0) }))
                         .font(Theme.font(18, weight: .medium))
-                        .foregroundStyle(Self.editInk)
+                        .foregroundStyle(Theme.foreground)
+                        .tint(Theme.brand)
                         .scrollContentBackground(.hidden)
                         .focused($editorFocused)
                         .frame(minHeight: 112, maxHeight: maxEditorHeight)
@@ -714,8 +713,8 @@ private struct DictationBackdropView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
                 .frame(width: cardWidth)
-                .background(Self.editColor, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .environment(\.colorScheme, .light)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.borderStrong))
                 .shadow(color: .black.opacity(0.34), radius: 22, y: 10)
 
                 if let error = controller.editError {
@@ -754,10 +753,10 @@ private struct DictationBackdropView: View {
                     } label: {
                         Text("发送")
                             .font(Theme.font(15, weight: .semibold))
-                            .foregroundStyle(Self.sendInk)
+                            .foregroundStyle(Theme.primaryForeground)
                             .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(Self.sendColor, in: Capsule())
-                            .shadow(color: Self.sendColor.opacity(0.24), radius: 12, y: 4)
+                            .background(Theme.primary, in: Capsule())
+                            .shadow(color: Theme.primary.opacity(0.24), radius: 12, y: 4)
                     }
                     .buttonStyle(.plain)
                     .disabled(!canCommitEdit || !controller.canSend)

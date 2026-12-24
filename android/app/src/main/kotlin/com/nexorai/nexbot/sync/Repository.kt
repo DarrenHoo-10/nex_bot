@@ -2481,7 +2481,8 @@ class Repository(
         val knownApprovals = previous.approvals.map { it.id }.toSet()
         val approvedBots = mutableSetOf<String>()
         for (approval in next.approvals) {
-            if (approval.externalGroup != 0 || approval.id in knownApprovals || approval.botId == suppressedBotId) continue
+            // An open conversation suppresses replies, but approvals still need a decision.
+            if (approval.externalGroup != 0 || approval.id in knownApprovals) continue
             if (!approvedBots.add(approval.botId)) continue
             val bot = next.bots.firstOrNull { it.id == approval.botId }
             notifier.approval(

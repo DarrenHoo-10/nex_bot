@@ -67,6 +67,7 @@ struct ConversationView: View {
                     conversation: conv,
                     bot: bot,
                     isActive: isMainChatActive,
+                    hasPendingApprovals: !pendingApprovals.isEmpty,
                     messageSelection: $messageSelection,
                     scrollPillVisible: $scrollPillVisible,
                     onOpenImage: { imagePreview = $0 },
@@ -100,7 +101,11 @@ struct ConversationView: View {
                             workspace: workspace,
                             approval: approval,
                             jobTitle: jobTitle,
-                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id
+                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id,
+                            onDiscuss: {
+                                guard workspace.selectedBotID == botID, ui.page == .conversation, openTopicID == nil else { return }
+                                ui.composerFocusTick += 1
+                            }
                         )
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
@@ -323,6 +328,7 @@ private struct MessageList: View {
     let conversation: ConversationStore
     let bot: Bot?
     let isActive: Bool
+    let hasPendingApprovals: Bool
     @Binding var messageSelection: Set<String>?
     @Binding var scrollPillVisible: Bool
     @State private var actionMessageID: String?
@@ -430,6 +436,9 @@ private struct MessageList: View {
         let showsScrollPill = (!atBottom && !items.isEmpty) || focusedID != nil
         let botPlans = workspace.state?.plans(botID: botID) ?? []
         let livePlans = livePlans(from: botPlans)
+        let primaryPlanID = hasPendingApprovals ? nil : livePlans.first {
+            $0.status == .waiting && $0.approvalID != nil && $0.argumentHash != nil
+        }?.id
         let tasks = visibleTasks()
         let latestUserJobSeq: [String: Int] = conversation.messages.reduce(into: [:]) { result, message in
             guard message.isFromUser, let jobID = message.jobID else { return }
@@ -613,7 +622,8 @@ private struct MessageList: View {
                             },
                             onStop: {
                                 try await workspace.cancelTask(plan.taskID)
-                            }
+                            },
+                            isKeyboardPrimary: plan.id == primaryPlanID
                         )
                         .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
                     }

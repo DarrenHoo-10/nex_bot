@@ -39,12 +39,12 @@
 
 @media (pointer: coarse) {
   :is(.rk-workspace, .cli-app) button.conversation-action { position: relative; }
-  :is(.rk-workspace, .cli-app) button.conversation-action::after {
+  :is(.rk-workspace, .cli-app) button.conversation-action::before {
     content: "";
     position: absolute;
     inset: -4px 0;
   }
-  :is(.rk-workspace, .cli-app) button.conversation-action[data-size="compact"]::after { inset: -6px 0; }
+  :is(.rk-workspace, .cli-app) button.conversation-action[data-size="compact"]::before { inset: -6px 0; }
 }
 
 @media (hover: hover) {

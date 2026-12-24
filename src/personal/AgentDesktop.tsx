@@ -867,7 +867,7 @@ export function AgentDesktop() {
   const [deviceActionError, setDeviceActionError] = useState<{ kind: "wake" | "sleep"; deviceId: string; message: string } | null>(null);
   const [externalDeviceMenu, setExternalDeviceMenu] = useState<{ botId: string; anchor: HTMLElement; allowAvatarEdit?: boolean } | null>(null);
   const [externalBotLaunch, setExternalBotLaunch] = useState<{ platform?: ExternalBotPlatform; botId?: string } | null>(null);
-  const [connected, setConnected] = useState(true), [linkDown, setLinkDown] = useState(false), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
+  const [connected, setConnected] = useState(true), [linkDown, setLinkDown] = useState(false), linkDownRef = useRef(false), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
   const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
   const modelReady = currentModelStatus?.ready ?? false;
@@ -1600,7 +1600,7 @@ export function AgentDesktop() {
         setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS });
       }
       if (pendingCreatedBotId.current === current) setCreatedBot(undefined);
-      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setConnected(true); setLinkDown(false); setError("");
+      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setConnected(true); linkDownRef.current = false; setLinkDown(false); setError("");
       if (!deferChat) { setHistoryLoading(false); releaseSend(); }
     }
   }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty, changeGeneration]);
@@ -1855,7 +1855,7 @@ export function AgentDesktop() {
           catch (error) { if (!scope.signal.aborted) {
             // No answer, or a gateway error: the account says it is reconnecting until a refresh succeeds.
             const code = (error as { status?: number }).status;
-            if (!code || code >= 502) setLinkDown(true);
+            if (!code || code >= 502) { linkDownRef.current = true; setLinkDown(true); }
             setError(userErrorText(error, "操作失败")); setHistoryLoading(false); } }
           if (!forceHistory && !needed()) stale = false;
         }
@@ -1880,7 +1880,8 @@ export function AgentDesktop() {
       const changed = needed() || value.reset;
       const catchUp = catchUpAfterOpen && (changed || hasUnfinishedReply.current);
       catchUpAfterOpen = false;
-      if (changed || catchUp) refresh(!!value.reset || catchUp);
+      // The link is back but nothing changed meanwhile: one refresh still has to succeed to say so.
+      if (changed || catchUp || linkDownRef.current) refresh(!!value.reset || catchUp);
     };
     const delta = (event: MessageEvent) => {
       lastFrame = Date.now();
@@ -3591,7 +3592,7 @@ export function AgentDesktop() {
             deviceName={targetDeviceName}
             online={targetOnline}
             busy={deviceActionBusy}
-            connected={connected}
+            connected={online}
             wakeFailed={targetWakeFailed}
             signalLive={isExternalSignalLive(signalLastSeenAt)}
             checkinEveryMinutes={checkinEveryMinutes}
@@ -3612,7 +3613,7 @@ export function AgentDesktop() {
           <MePage
             asSheet
             userName={userDisplayName}
-            connected={connected}
+            connected={online}
             onlineDevices={state.onlineDevices.length}
             theme={themePreference}
             onSettings={(category) => {

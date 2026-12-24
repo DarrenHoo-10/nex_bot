@@ -149,6 +149,7 @@ struct LoginView: View {
             HStack(spacing: 10) {
                 TextField("", text: $code, prompt: Text("输入验证码").foregroundStyle(Theme.muted.opacity(0.7)))
                     .textContentType(.oneTimeCode)
+                    .onChange(of: code) { _, value in code = AppModel.smsCodeInput(value) }
                     .focused($focus, equals: .code)
                     .onSubmit(verify)
                 SMSCodeButton(model: model, phone: phone, action: sendCode)
@@ -161,9 +162,9 @@ struct LoginView: View {
         }
     }
 
-    /// The code was sent to the number in the field, and one was typed.
     private var canVerify: Bool {
-        !model.isLoggingIn && model.smsLogin?.phone == phone.trimmingCharacters(in: .whitespaces) && !code.trimmingCharacters(in: .whitespaces).isEmpty
+        !model.isLoggingIn && !model.isSendingCode && AppModel.isValidSMSCode(code)
+            && model.smsLogin?.phone == phone.trimmingCharacters(in: .whitespaces)
     }
 
     private func sendCode() {

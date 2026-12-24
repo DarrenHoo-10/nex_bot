@@ -673,6 +673,26 @@ class RepositoryTest {
     }
 
     @Test
+    fun `the open bot still announces new approvals once but suppresses ordinary replies`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            val pending = listOf(approval("a1", "h1"))
+            for (unread in 1..2) {
+                val bots = listOf(bot("bot-1", "Ada", unread), bot("bot-2", "Beta", unread))
+                fixture.enqueue(json(stateBody(bots = bots, approvals = pending)))
+                repo.retry()
+                notifier.awaitReplies(unread)
+            }
+            assertEquals(listOf("bot-1" to "NexBot"), notifier.approvals.toList())
+            assertEquals(listOf("bot-2", "bot-2"), notifier.replies.map { it.id })
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
     fun `Bot replies propagate Core urgency and only notification titles reach the notifier`() = runBlocking {
         val notifier = RecordingNotifier()
         val repo = readyRepo(notifier)

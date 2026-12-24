@@ -1,3 +1,4 @@
+import { useModalFocus } from "../ui/modal-layer";
 import { onScreen } from "../ui/overlay";
 // One permission or question request of a session.
 // Pending permission & question requests open as an independent modal (bottom sheet on mobile,
@@ -86,9 +87,6 @@ function ownsEnter(target: EventTarget | null) {
   if (target instanceof HTMLInputElement) return target.type !== "radio" && target.type !== "checkbox";
   return target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || !!target.closest("button, a, [role='button'], summary");
 }
-
-/** A sheet the user opened takes the focus; closing it returns the focus (ui/focus-return.ts). */
-const focusOnce = (node: HTMLElement | null) => { node?.focus({ preventScroll: true }); };
 
 /** While the card is the open dialog, Enter takes its primary action and Esc backs out. */
 function useDialogKeys(enabled: boolean, card: RefObject<HTMLElement | null>, primary: (() => void) | undefined, escape: (() => void) | undefined) {
@@ -462,6 +460,19 @@ export function RequestCard({
       window.visualViewport?.removeEventListener("resize", measure);
     };
   }, [modalOpen, question]);
+  // Closing the full text hands the focus back: left on <body>, the next Enter would approve the request.
+  const detailRef = useRef<HTMLDivElement>(null);
+  const detailOpener = useRef<HTMLElement | null>(null);
+  const openDetail = (next: DetailSheetState) => {
+    detailOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setDetail(next);
+  };
+  useModalFocus(!!detail, detailRef);
+  useLayoutEffect(() => {
+    if (detail) return;
+    detailOpener.current?.focus({ preventScroll: true });
+    detailOpener.current = null;
+  }, [detail]);
   useDialogKeys(pending && !secret && !minimized && !!onMinimize, overlayRef, detail ? undefined : primary, detail ? () => setDetail(null) : onMinimize);
 
   if (secret && view.secret) {
@@ -548,7 +559,7 @@ export function RequestCard({
         if (event.target === event.currentTarget) setDetail(null);
       }}
     >
-      <div className="na-request-detail-card" role="dialog" aria-modal="true" aria-label={detail.title} tabIndex={-1} ref={focusOnce}>
+      <div className="na-request-detail-card" role="dialog" aria-modal="true" aria-label={detail.title} tabIndex={-1} ref={detailRef}>
         <div className="na-request-detail-head">
           <strong>{detail.title}</strong>
           <button
@@ -629,7 +640,7 @@ export function RequestCard({
                 <PermissionCommandRow
                   summary={summary}
                   disabled={!!busy}
-                  onInspect={() => setDetail({ title: `${view.tool} 完整内容`, text: summary, mono: true })}
+                  onInspect={() => openDetail({ title: `${view.tool} 完整内容`, text: summary, mono: true })}
                 />
               ) : null}
               {view.reviewReason ? <small>转人工：{view.reviewReason}</small> : null}
@@ -686,7 +697,7 @@ export function RequestCard({
         live={live}
         onPick={(label) => pick(index, item, label)}
         onOther={(text) => typeOther(index, item, text)}
-        onInspect={(option) => setDetail({ title: "选项完整内容", text: option.label, description: option.description, pickLabel: option.label })}
+        onInspect={(option) => openDetail({ title: "选项完整内容", text: option.label, description: option.description, pickLabel: option.label })}
         onTextEnter={onTextEnter}
       />
     );

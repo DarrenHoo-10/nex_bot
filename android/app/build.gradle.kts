@@ -67,6 +67,8 @@ android {
         compose = true
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/workspaceAssets").get().asFile)
+    // Native notifications need stable filenames independent of Vite's asset hashes.
+    sourceSets["main"].assets.srcDir(rootProject.file("../src/personal/assets/external-bots"))
 
     testOptions {
         unitTests {

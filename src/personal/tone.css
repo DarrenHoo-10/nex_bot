@@ -1048,5 +1048,7 @@ button:hover > .rail-toggle-icon[data-dir="expand"] .rail-toggle-arrow {
     height: 40px;
     transform: translate(-50%, -50%);
   }
+  /* Grows down only: the row above has a menu in the same corner. */
+  .rk-workspace .assistant-more::after { top: 0; transform: translateX(-50%); }
   .rk-workspace :is(.todo-modal-heading, .avatar-dialog-heading, .right-inspector, .header-actions, .group-editor, dialog) .icon-button { min-width: 36px; min-height: 36px; }
 }

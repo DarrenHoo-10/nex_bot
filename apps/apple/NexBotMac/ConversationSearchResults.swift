@@ -32,6 +32,7 @@ struct ConversationSearchResults: View {
     let workspace: WorkspaceStore
     var keyboard: ConversationSearchKeyboard? = nil
     @Environment(UIState.self) private var ui
+    @Environment(GroupSearch.self) private var groupSearch
     @State private var search: ConversationSearch
     @State private var activeIndex = -1
     @State private var keyed = false
@@ -46,6 +47,7 @@ struct ConversationSearchResults: View {
     }
 
     var body: some View {
+        let status = groupSearch.status(for: search, sync: workspace.sync)
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 2) {
@@ -62,13 +64,13 @@ struct ConversationSearchResults: View {
                             .accessibilityLabel("\(match.botName)：\(SearchExcerpt.plain(match.snippet, query: search.query))")
                             .accessibilityAddTraits(index == activeIndex ? .isSelected : [])
                     }
-                    if search.isLoading {
+                    if status.isLoading {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text("正在搜索…").font(Theme.font(12)).foregroundStyle(Theme.muted)
                         }
                         .frame(maxWidth: .infinity).padding(.top, 20)
-                    } else if search.isEmpty {
+                    } else if status.isEmpty {
                         VStack(spacing: 6) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 14, weight: .medium))
@@ -80,22 +82,23 @@ struct ConversationSearchResults: View {
                                 .font(Theme.font(12.5, weight: .semibold))
                                 .foregroundStyle(Theme.foreground)
                             Text("换个关键词试试")
-                                .font(Theme.font(11.5))
+                                .font(Theme.font(12))
                                 .foregroundStyle(Theme.muted)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.top, 28)
                     }
-                    if let error = search.error {
+                    if let error = status.error {
                         VStack(spacing: 8) {
                             Text(error).font(Theme.font(12)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
-                            Button { Task { await search.retry() } } label: {
+                            Button { groupSearch.retry(search) } label: {
                                 Text("重试").font(Theme.font(12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                         .frame(maxWidth: .infinity).padding(.top, 28)
-                    } else if search.hasMore && !search.isLoading {
+                    }
+                    if search.error == nil && search.hasMore && !search.isLoading {
                         Button { Task { await search.loadMore() } } label: {
                             Text("加载更多结果").font(Theme.font(12)).foregroundStyle(Theme.brand)
                                 .frame(maxWidth: .infinity).frame(height: 32).contentShape(Rectangle())
@@ -164,7 +167,7 @@ struct ConversationSearchResults: View {
                 Text(match.botName).font(Theme.font(13, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 4)
                 if let at = match.createdAt {
-                    Text(TimeFormat.formatTime(at)).font(Theme.font(10)).foregroundStyle(Theme.muted)
+                    Text(TimeFormat.formatTime(at)).font(Theme.font(12)).foregroundStyle(Theme.muted)
                 }
             }
             Text(highlightedSnippet(match.snippet, query: search.query))

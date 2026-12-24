@@ -7,6 +7,8 @@ import NexClientKit
 final class PushAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AgentNotifier.shared.installDelegate()
+        let message = UNNotificationCategory(identifier: NotificationLook.category, actions: [], intentIdentifiers: [], options: [])
+        UNUserNotificationCenter.current().setNotificationCategories([message])
         return true
     }
 

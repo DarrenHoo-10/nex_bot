@@ -65,6 +65,7 @@ data class NexExtraColors(
     /** `--primary`: NexBot blue for strong primary buttons. */
     val strong: Color,
     val onStrong: Color,
+    val link: Color,
     val warning: Color,
     val success: Color,
     val loginBackground: Color,
@@ -79,6 +80,7 @@ val LightExtra = NexExtraColors(
     chatUserBubble = Color(0xFFEDF2FE),
     strong = Color(0xFF3569E8),
     onStrong = Color(0xFFFFFFFF),
+    link = Color(0xFF3569E8),
     warning = Color(0xFFA96A00),
     success = Color(0xFF12805C),
     loginBackground = Color(0xFFF5F6F8),
@@ -93,6 +95,7 @@ val DarkExtra = NexExtraColors(
     chatUserBubble = Color(0xFF1F2A45),
     strong = Color(0xFF3A6CF0),
     onStrong = Color(0xFFFFFFFF),
+    link = Color(0xFF5B8CFF),
     warning = Color(0xFFF2B54A),
     success = Color(0xFF3CCF91),
     loginBackground = Color(0xFF161618),

@@ -1,9 +1,10 @@
 import { useEffect, useRef, type ReactNode } from "react";
 
-const CONTROLS = 'button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), [tabindex="0"]';
+const CONTROLS = 'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), details > summary:first-of-type, [tabindex="0"]';
 
-/** Focus moves into the sheet when it opens (unless a field took it) and Tab stays inside. */
-export function useModalFocus(open: boolean, sheet: { current: HTMLElement | null }) {
+/** Focus moves into the sheet when it opens (unless a field took it) and Tab stays inside.
+ *  Sheets that replace each other pass a name, so each one takes the focus. */
+export function useModalFocus(open: boolean | string, sheet: { current: HTMLElement | null }) {
   useEffect(() => {
     if (!open) return;
     const node = sheet.current;
@@ -11,7 +12,7 @@ export function useModalFocus(open: boolean, sheet: { current: HTMLElement | nul
     const trap = (event: KeyboardEvent) => {
       const root = sheet.current;
       if (event.key !== "Tab" || !root || document.querySelector("dialog[open]")) return;
-      const controls = [...root.querySelectorAll<HTMLElement>(CONTROLS)].filter((item) => item.getClientRects().length);
+      const controls = [...root.querySelectorAll<HTMLElement>(CONTROLS)].filter((item) => item.tabIndex >= 0 && item.getClientRects().length);
       const first = controls[0], last = controls.at(-1), current = document.activeElement;
       if (!root.contains(current) || (event.shiftKey && (current === first || current === root))) { event.preventDefault(); (event.shiftKey ? last : first)?.focus(); }
       else if (!event.shiftKey && current === last) { event.preventDefault(); first?.focus(); }

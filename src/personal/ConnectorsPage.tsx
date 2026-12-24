@@ -179,7 +179,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
     target?.focus({ preventScroll: true });
     page.current?.scrollIntoView({ block: "start" });
   }, [view]);
-  useModalFocus(!!(editing || monitorEditor || webhookNote), modal);
+  useModalFocus(editing ? "mcp" : monitorEditor ? "monitor" : webhookNote ? "webhook" : false, modal);
   // Gmail 与 GitHub 各自成组；其余全部是通用 MCP 连接器。
   const accounts = (state.connectors ?? []).filter((item) => item.provider === "gmail");
   const githubAccounts = (state.connectors ?? []).filter((item) => item.provider === "github");

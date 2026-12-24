@@ -19,6 +19,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 final class Navigation {
     enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
     enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
+    var groupTarget: NativeGroupTarget?
     var selectedTodo: String?
     var composerFocusBotID: String?
     /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
@@ -173,6 +174,7 @@ final class Navigation {
         history = ConversationTabHistory()
         agentDirectory = AgentSessionList.DirectoryCache()
         parkedChat = nil
+        groupTarget = nil
         openTopics.removeAll()
         path = []
         stackID = UUID()
