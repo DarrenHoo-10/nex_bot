@@ -1519,6 +1519,38 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertNotEqual(run1.strippingLiveStats(), runAlertChanged.strippingLiveStats())
     }
 
+    #if os(macOS)
+    @MainActor
+    func testMacDirectoryIgnoresLiveMetricsButTracksDisplayChanges() {
+        let core = StubCore()
+        let model = CliAgentsModel(client: { core.client(token: "tok") })
+        var session = cliSession(state: .running, title: "A")
+        model.handle(.message(.list(devices: [], sessions: [session])))
+        nonisolated(unsafe) var changed = false
+        withObservationTracking {
+            _ = model.macDirectoryDisplaySessions
+        } onChange: {
+            changed = true
+        }
+
+        session.context = CliContextUsage(used: 256, window: 1024)
+        session.telemetry = CliSessionTelemetry(liveTps: 37, streaming: true)
+        model.handle(.message(.listDelta(upserts: [session], removes: [], devices: nil, summarySettingsChanged: false)))
+        XCTAssertFalse(changed)
+        XCTAssertEqual(model.displaySession(for: session.key)?.telemetry?.liveTps, 37)
+        XCTAssertEqual(model.displaySession(for: session.key)?.context?.used, 256)
+
+        session.title = "B"
+        session.state = .waiting
+        model.handle(.message(.listDelta(upserts: [session], removes: [], devices: nil, summarySettingsChanged: false)))
+        XCTAssertTrue(changed)
+        XCTAssertEqual(model.macDirectoryDisplaySessions.first?.title, "B")
+        XCTAssertEqual(model.macDirectoryDisplaySessions.first?.state, .waiting)
+        model.handle(.message(.listDelta(upserts: [], removes: [session.key], devices: nil, summarySettingsChanged: false)))
+        XCTAssertTrue(model.macDirectoryDisplaySessions.isEmpty)
+    }
+    #endif
+
     @MainActor
     func testModelPerKeyObservationIsolatesUnrelatedSessionAndTeamStats() {
         let core = StubCore()

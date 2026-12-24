@@ -498,8 +498,8 @@ struct AgentPixelCompanions: View {
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var epoch = Date().timeIntervalSinceReferenceDate
     @State private var burstStarts: [PlushAvatar: TimeInterval] = [:]
-    @State private var burst = 0
     #if os(iOS)
+    @State private var burst = 0
     @State private var bursting = false
     #endif
     @State private var hoveredAvatar: PlushAvatar?
@@ -509,18 +509,17 @@ struct AgentPixelCompanions: View {
 
     private var animate: Bool { !reduceMotion && scenePhase == .active }
 
+    #if os(iOS)
     /// The phone plays the steady bob, hop and blink in the render server (`PhonePlushLoop`). A per-frame clock runs only
     /// for the short jump after a tap, or while a pointer leads their eyes.
     private var needsClock: Bool {
-        #if os(iOS)
         bursting || pointerLocation != nil
-        #else
-        true
-        #endif
     }
+    #endif
 
     var body: some View {
         Group {
+            #if os(iOS)
             if animate && needsClock {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
                     companionsRow(at: max(0, context.date.timeIntervalSinceReferenceDate - epoch))
@@ -528,6 +527,9 @@ struct AgentPixelCompanions: View {
             } else {
                 companionsRow(at: nil)
             }
+            #else
+            companionsRow(at: nil)
+            #endif
         }
         .contentShape(Rectangle())
         .contextMenu {
@@ -559,7 +561,9 @@ struct AgentPixelCompanions: View {
             for slot in Self.roster {
                 burstStarts[slot.avatar] = base + Double(slot.index) * 0.09
             }
+            #if os(iOS)
             burst += 1
+            #endif
         }
         #if os(iOS)
         .task(id: burst) {
@@ -581,7 +585,9 @@ struct AgentPixelCompanions: View {
     private func poke(_ avatar: PlushAvatar) {
         guard !reduceMotion else { return }
         burstStarts[avatar] = max(0, Date().timeIntervalSinceReferenceDate - epoch)
+        #if os(iOS)
         burst += 1
+        #endif
     }
 
     private func companionsRow(at now: TimeInterval?) -> some View {
@@ -653,7 +659,15 @@ struct AgentPixelCompanions: View {
             posedSprite(slot: slot, pose: pose)
         }
         #else
-        posedSprite(slot: slot, pose: pose)
+        if animate, PlushArtwork.image(slot.avatar.rawValue, small: true) != nil,
+           PlushArtwork.image(slot.avatar.eyesAssetName, small: true) != nil {
+            MacPerchedCompanion(slot: slot, size: Self.petSize, running: running, epoch: epoch,
+                                burstStart: burstStarts[slot.avatar], gaze: gazeOffset(for: slot))
+                .frame(width: Self.petSize, height: Self.petSize)
+                .allowsHitTesting(false)
+        } else {
+            posedSprite(slot: slot, pose: pose)
+        }
         #endif
     }
 

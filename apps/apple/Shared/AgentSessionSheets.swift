@@ -261,21 +261,33 @@ private struct GeminiStepSparkle: View {
     }
 }
 
-#if os(iOS)
+#if os(macOS)
+typealias AgentLoopArtwork = MacLoopArtwork
+#else
+typealias AgentLoopArtwork = PhoneLoopArtwork
+#endif
+
 /// The three marks above with the same curves, played by the render server instead of a 24 fps timeline.
-private struct PhoneWorkingMark: View {
+private struct AgentWorkingMark: View {
     let engine: CliEngine
     let size: CGFloat
     @Environment(\.colorScheme) private var scheme
 
-    private typealias Track = PhoneLoopArtwork.Track
-    private typealias Pose = PhoneLoopArtwork.Pose
+    #if os(macOS)
+    private typealias WorkingColor = NSColor
+    private typealias WorkingLoop = MacLoop
+    #else
+    private typealias WorkingColor = UIColor
+    private typealias WorkingLoop = PhoneLoop
+    #endif
+    private typealias Track = AgentLoopArtwork.Track
+    private typealias Pose = AgentLoopArtwork.Pose
 
     private func fraction(_ time: Double, of period: Double) -> Double {
         (time / period + 10).truncatingRemainder(dividingBy: 1)
     }
 
-    private func color(_ light: UInt32, _ dark: UInt32) -> UIColor { UIColor(Color(hex: scheme == .dark ? dark : light)) }
+    private func color(_ light: UInt32, _ dark: UInt32) -> WorkingColor { WorkingColor(Color(hex: scheme == .dark ? dark : light)) }
 
     @MainActor private var claude: [Track] {
         let ink = color(0xD97757, 0xE28666)
@@ -284,9 +296,9 @@ private struct PhoneWorkingMark: View {
             return Pose(scale: 0.72 + 0.52 * wave, opacity: 0.25 + 0.67 * wave)
         }
         return [
-            Track(layer: PhoneLoop.glow(ink.withAlphaComponent(scheme == .dark ? 0.26 : 0.22), diameter: size + 6, radius: size * 0.68), period: 2.2, pose: halo),
-            Track(layer: PhoneLoop.glow(ink.withAlphaComponent(0.14), diameter: size + 2, radius: size * 0.56), period: 2.2) { halo($0 - 0.22) },
-            Track(layer: PhoneLoopArtwork.mark("HarnessClaude", color: ink, size: size), period: 2.2) {
+            Track(layer: WorkingLoop.glow(ink.withAlphaComponent(scheme == .dark ? 0.26 : 0.22), diameter: size + 6, radius: size * 0.68), period: 2.2, pose: halo),
+            Track(layer: WorkingLoop.glow(ink.withAlphaComponent(0.14), diameter: size + 2, radius: size * 0.56), period: 2.2) { halo($0 - 0.22) },
+            Track(layer: AgentLoopArtwork.mark("HarnessClaude", color: ink, size: size), period: 2.2) {
                 let wave = ClaudeEmberStarburst.wave($0)
                 return Pose(scale: 0.91 + 0.15 * wave, angle: -3 + 6 * wave, opacity: 0.74 + 0.26 * wave)
             },
@@ -301,9 +313,9 @@ private struct PhoneWorkingMark: View {
             return Pose(scale: halo.scale, opacity: halo.opacity)
         }
         return [
-            Track(layer: PhoneLoop.glow(ink.withAlphaComponent(scheme == .dark ? 0.16 : 0.12), diameter: size + 6, radius: size * 0.66), period: 2.2, pose: halo),
-            Track(layer: PhoneLoop.glow(UIColor(Color(hex: 0x10A37F)).withAlphaComponent(0.14), diameter: size + 4, radius: size * 0.58), period: 2.2) { halo($0 - 0.16) },
-            Track(layer: PhoneLoopArtwork.mark("HarnessCodex", color: ink, size: size), period: 2.2) {
+            Track(layer: WorkingLoop.glow(ink.withAlphaComponent(scheme == .dark ? 0.16 : 0.12), diameter: size + 6, radius: size * 0.66), period: 2.2, pose: halo),
+            Track(layer: WorkingLoop.glow(WorkingColor(Color(hex: 0x10A37F)).withAlphaComponent(0.14), diameter: size + 4, radius: size * 0.58), period: 2.2) { halo($0 - 0.16) },
+            Track(layer: AgentLoopArtwork.mark("HarnessCodex", color: ink, size: size), period: 2.2) {
                 let step = mark.evalStep(fraction($0, of: 2.2))
                 return Pose(scale: step.scale, angle: step.angle, opacity: step.opacity)
             },
@@ -316,13 +328,13 @@ private struct PhoneWorkingMark: View {
             let halo = mark.evalHalo(fraction(time, of: 1.2))
             return Pose(scale: halo.scale, opacity: halo.opacity)
         }
-        let sparkle = PhoneLoopArtwork.drawn(size: size) { box, context in
+        let sparkle = AgentLoopArtwork.drawn(size: size) { box, context in
             context.addPath(GeminiSparkleShape().path(in: box).cgPath)
             context.clip()
-            context.setFillColor(UIColor(Color(hex: 0x4285F4)).cgColor)
+            context.setFillColor(WorkingColor(Color(hex: 0x4285F4)).cgColor)
             context.fill(box)
             for (hex, x, y) in [(UInt32(0xEA4335), 0.79, 0.21), (0xFBBC04, 0.21, 0.21), (0x34A853, 0.21, 0.79)] {
-                let petal = UIColor(Color(hex: hex))
+                let petal = WorkingColor(Color(hex: hex))
                 let colors = [petal.withAlphaComponent(0.88).cgColor, petal.withAlphaComponent(0).cgColor] as CFArray
                 guard let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors, locations: nil) else { continue }
                 let center = CGPoint(x: x * box.width, y: y * box.height)
@@ -330,8 +342,8 @@ private struct PhoneWorkingMark: View {
             }
         }
         return [
-            Track(layer: PhoneLoop.glow(color(0x4285F4, 0x6AA4FF).withAlphaComponent(scheme == .dark ? 0.28 : 0.24), diameter: size + 8, radius: size * 0.70), period: 1.2, pose: halo),
-            Track(layer: PhoneLoop.glow(UIColor(Color(hex: 0xFBBC04)).withAlphaComponent(0.16), diameter: size + 4, radius: size * 0.58), period: 1.2) { halo($0 - 0.16) },
+            Track(layer: WorkingLoop.glow(color(0x4285F4, 0x6AA4FF).withAlphaComponent(scheme == .dark ? 0.28 : 0.24), diameter: size + 8, radius: size * 0.70), period: 1.2, pose: halo),
+            Track(layer: WorkingLoop.glow(WorkingColor(Color(hex: 0xFBBC04)).withAlphaComponent(0.16), diameter: size + 4, radius: size * 0.58), period: 1.2) { halo($0 - 0.16) },
             Track(layer: sparkle, period: 4.8) {
                 let step = mark.evalStep(fraction($0, of: 4.8))
                 return Pose(scale: step.scale, angle: step.angle, opacity: step.opacity)
@@ -340,7 +352,7 @@ private struct PhoneWorkingMark: View {
     }
 
     var body: some View {
-        PhoneLoopArtwork(id: "\(engine.rawValue):\(size):\(scheme == .dark)", size: size) {
+        AgentLoopArtwork(id: "\(engine.rawValue):\(size):\(scheme == .dark)", size: size) {
             switch engine {
             case .claude: claude
             case .codex: codex
@@ -350,7 +362,6 @@ private struct PhoneWorkingMark: View {
         .frame(width: size, height: size)
     }
 }
-#endif
 
 /// One reply animation for the current assistant and the generic NexAgent indicator.
 private struct ThinkingAvatar: View {
@@ -371,7 +382,12 @@ private struct ThinkingAvatar: View {
             breathing(moving)
         }
         #else
-        breathing(moving)
+        if moving, case .plush(let avatar) = appearance,
+           let loop = MacPlushLoop(avatar: avatar, state: .thinking, size: size, aura: appearance.accent) {
+            loop.allowsHitTesting(false).frame(width: size, height: size).accessibilityHidden(true)
+        } else {
+            breathing(moving)
+        }
         #endif
     }
 
@@ -423,26 +439,8 @@ private struct LiveWorkingCommandText: View {
                 #if os(iOS)
                 PhoneShimmerText(text: displayedText, base: mutedColor.opacity(0.88), peak: inkColor)
                 #else
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
-                    let p = (context.date.timeIntervalSinceReferenceDate / 2.4).truncatingRemainder(dividingBy: 1.0)
-                    let center = -0.35 + p * 1.70
-                    let base = mutedColor.opacity(0.88)
-                    let peak = inkColor
-                    Text(displayedText)
-                        .font(Theme.font(13, weight: .regular))
-                        .lineLimit(1)
-                        .foregroundStyle(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: base, location: max(0, center - 0.24)),
-                                    .init(color: peak, location: min(1, max(0, center))),
-                                    .init(color: base, location: min(1, center + 0.24)),
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                }
+                MacShimmerText(text: displayedText, base: mutedColor.opacity(0.88), peak: inkColor)
+                    .accessibilityLabel(displayedText)
                 #endif
             }
         }
@@ -524,44 +522,16 @@ struct AgentWorkingRow: View {
     private var indicator: some View {
         let paused = reduceMotion || !isEnabled || scenePhase != .active
         return HStack(spacing: 7) {
-            if engine == .claude {
-                if paused {
-                    ClaudeEmberStarburst(size: 15, staticMode: true, time: 0)
-                } else {
-                    #if os(iOS)
-                    PhoneWorkingMark(engine: engine, size: 15)
-                    #else
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        ClaudeEmberStarburst(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                    #endif
-                }
-            } else if engine == .codex {
-                if paused {
-                    CodexStepBlossom(size: 15, staticMode: true, time: 0)
-                } else {
-                    #if os(iOS)
-                    PhoneWorkingMark(engine: engine, size: 15)
-                    #else
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        CodexStepBlossom(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                    #endif
-                }
-            } else if engine == .agy {
-                if paused {
-                    GeminiStepSparkle(size: 15, staticMode: true, time: 0)
-                } else {
-                    #if os(iOS)
-                    PhoneWorkingMark(engine: engine, size: 15)
-                    #else
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        GeminiStepSparkle(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                    #endif
-                }
-            } else {
+            if engine == .zcode {
                 ThinkingAvatar(appearance: .plush(.green), size: 17)
+            } else if !paused {
+                AgentWorkingMark(engine: engine, size: 15)
+            } else if engine == .claude {
+                ClaudeEmberStarburst(size: 15, staticMode: true, time: 0)
+            } else if engine == .codex {
+                CodexStepBlossom(size: 15, staticMode: true, time: 0)
+            } else {
+                GeminiStepSparkle(size: 15, staticMode: true, time: 0)
             }
             LiveWorkingCommandText(text: label)
         }

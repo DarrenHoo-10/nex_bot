@@ -12,8 +12,9 @@ struct MacPlushLoop: NSViewRepresentable, Equatable {
     let period: TimeInterval
     let coatImage: CGImage
     let eyeImage: CGImage
+    let aura: Color?
 
-    init?(avatar: PlushAvatar, state: CompanionState, size: CGFloat) {
+    init?(avatar: PlushAvatar, state: CompanionState, size: CGFloat, aura: Color? = nil) {
         switch state {
         case .idle: period = PlushMotion.idlePeriod
         case .thinking: period = PlushMotion.thinkingPeriod
@@ -25,6 +26,7 @@ struct MacPlushLoop: NSViewRepresentable, Equatable {
               let eyes = PlushArtwork.image(avatar.eyesAssetName, small: size <= 48) else { return nil }
         coatImage = coat
         eyeImage = eyes
+        self.aura = aura
         self.avatar = avatar
         self.state = state
         self.size = size
@@ -40,23 +42,18 @@ struct MacPlushLoop: NSViewRepresentable, Equatable {
         view.configure(self)
     }
 
-    final class Portrait: NSView {
+    final class Portrait: MacVisibleArtwork {
+        private var glow: CALayer?
         private let coat = CALayer()
         private let eyes = CALayer()
         private var portrait: MacPlushLoop?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
-            layer = CALayer()
-            wantsLayer = true
             layer?.addSublayer(coat)
             coat.anchorPoint = CGPoint(x: 0.5, y: 0)
             coat.addSublayer(eyes)
             eyes.contentsGravity = .resizeAspect
-            let center = NotificationCenter.default
-            for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
-                center.addObserver(self, selector: #selector(visibilityChanged(_:)), name: name, object: NSApp)
-            }
         }
 
         required init?(coder: NSCoder) { nil }
@@ -82,33 +79,21 @@ struct MacPlushLoop: NSViewRepresentable, Equatable {
                                     y: (1 - face.y) * size - width * 0.61 * pose.gazeY)
             eyes.transform = CATransform3DMakeRotation(-face.tilt * .pi / 180, 0, 0, 1)
             coat.transform = Self.transform(pose)
+            glow?.removeFromSuperlayer()
+            glow = next.aura.map { MacLoop.glow(NSColor($0), diameter: size + 8, radius: size * 0.68) }
+            if let glow {
+                glow.position = CGPoint(x: size / 2, y: size / 2)
+                glow.opacity = 0.18
+                layer?.insertSublayer(glow, at: 0)
+            }
             setPlaying(false)
             updatePlayback()
             CATransaction.commit()
         }
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            let center = NotificationCenter.default
-            center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
-            if let window {
-                center.addObserver(self, selector: #selector(visibilityChanged(_:)),
-                                   name: NSWindow.didChangeOcclusionStateNotification, object: window)
-            }
-            updatePlayback()
-        }
-
-        override func viewDidHide() { super.viewDidHide(); setPlaying(false) }
-        override func viewDidUnhide() { super.viewDidUnhide(); updatePlayback() }
-
-        @objc private func visibilityChanged(_ notification: Notification) { updatePlayback() }
-
-        private func updatePlayback() {
-            setPlaying(NSApp.isActive && window?.occlusionState.contains(.visible) == true && !isHiddenOrHasHiddenAncestor)
-        }
-
-        func setPlaying(_ playing: Bool) {
+        override func setPlaying(_ playing: Bool) {
             guard playing, let portrait else {
+                glow?.removeAllAnimations()
                 coat.removeAllAnimations()
                 eyes.removeAllAnimations()
                 return
@@ -143,6 +128,22 @@ struct MacPlushLoop: NSViewRepresentable, Equatable {
                 body.values = poses.map { NSValue(caTransform3D: Self.transform($0)) }
                 body.repeatCount = .infinity
                 coat.add(body, forKey: "body")
+            }
+            if let glow {
+                func breathe(_ path: String, from: CGFloat, to: CGFloat) -> CABasicAnimation {
+                    let animation = CABasicAnimation(keyPath: path)
+                    animation.fromValue = from
+                    animation.toValue = to
+                    animation.duration = 1.3
+                    animation.autoreverses = true
+                    animation.repeatCount = .infinity
+                    animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    return animation
+                }
+                coat.add(breathe("position.y", from: -0.8, to: 1.6), forKey: "lift")
+                coat.add(breathe("transform.scale", from: 0.96, to: 1.03), forKey: "breath")
+                glow.add(breathe("transform.scale", from: 0.78, to: 1.22), forKey: "scale")
+                glow.add(breathe("opacity", from: 0.10, to: 0.28), forKey: "opacity")
             }
             if portrait.state == .thinking {
                 let gaze = CAKeyframeAnimation(keyPath: "position.x")
