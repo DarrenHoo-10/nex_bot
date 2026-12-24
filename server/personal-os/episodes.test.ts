@@ -464,7 +464,7 @@ describe('Episode archives', () => {
       const request = streamed(fake).at(-1)!, wire = request.messages as Wire;
       const volatile = wire.filter(message => message.role === 'user' && String(message.content).includes('<system-reminder>'));
       expect(volatile).toHaveLength(1);
-      expect(String(volatile[0].content)).toContain('按本次输入召回的相关记忆');
+      expect(String(volatile[0].content)).toContain('可能与本次输入有关的记忆');
       expect(String(volatile[0].content)).toContain('[episode:' + episode.id + ']');
       expect(String(volatile[0].content)).not.toContain('relatedEpisodes');
       // Not in the stable prompt, nor anywhere else in the request.
@@ -473,19 +473,22 @@ describe('Episode archives', () => {
       expect(wire.filter(message => String(message.content).includes('[episode:' + episode.id + ']'))).toHaveLength(1);
       // A turn that has nothing to do with it recalls nothing.
       await turn(app, bot, '今天午餐吃什么', 'recall-4');
-      expect(volatileOf(streamed(fake).at(-1)!)).not.toContain('按本次输入召回的相关记忆');
+      expect(volatileOf(streamed(fake).at(-1)!)).not.toContain('可能与本次输入有关的记忆');
     }, 90000);
 
-    it('recalls an archive by its brief, cut at 400 tokens with a pointer to the original, within the budget', async () => {
+    it('recalls at most 5 archives as title and one-line conclusion only, without full body', async () => {
       const { app, fake, bot } = await fixture();
       app.runtime.memory.personal.saveGlobal({ version: 0, enabled: true });
-      for (let index = 0; index < 6; index++) app.runtime.episodes.save({ botId: bot, conversationId: 'c', firstEntry: 'f' + index, lastEntry: 'l' + index, startedAt: index, endedAt: index + 1, archive: { title: `项目记录${index}`, brief: '项目进展 ' + '详细内容'.repeat(900), topics: ['项目'], decisions: [], operations: [], openItems: [], refs: [] } });
+      for (let index = 0; index < 6; index++) app.runtime.episodes.save({ botId: bot, conversationId: 'c', firstEntry: 'f' + index, lastEntry: 'l' + index, startedAt: index, endedAt: index + 1, archive: { title: `项目记录${index}`, brief: `项目进展${index}摘要。` + '详细内容EPISODE_BODY_TAIL'.repeat(400), topics: ['项目'], decisions: [], operations: [], openItems: [], refs: [] } });
       const task = await turn(app, bot, '项目进展如何', 'recall-bound');
       const row = app.store.get('SELECT * FROM task_recall WHERE task_id=?', task)!, block = String(row.block);
-      expect(block).toContain('（原文见 episode:');
-      // No reranker is configured here, so the smaller budget applies.
-      expect(Number(row.tokens)).toBeLessThanOrEqual(1000); expect(tokens(block)).toBe(Number(row.tokens));
-      for (const line of block.split('\n').slice(1)) expect(tokens(line)).toBeLessThanOrEqual(400);
+      expect(block).toContain('可能与本次输入有关的记忆');
+      expect(block).not.toContain('（原文见 episode:');
+      expect(block).not.toContain('EPISODE_BODY_TAIL');
+      const lines = block.split('\n').slice(1);
+      expect(lines).toHaveLength(5);
+      for (const line of lines) expect(line).toMatch(/^- \[episode:[^\]]+\] \d{4}-\d{2}-\d{2} 对话档案｜项目记录\d：/);
+      expect(tokens(block)).toBe(Number(row.tokens));
       expect(volatileOf(streamed(fake).at(-1)!)).toContain(block);
     });
   });

@@ -137,6 +137,7 @@ export class CoreStore {
   /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */
   allowedPrivateModelHosts: string[] = [];
   readonly attachmentJobs = new Map<string, Promise<void>>();
+  readonly taskRecallListeners = new Set<(taskIds: readonly string[], refs: ReadonlySet<string>) => void>();
   private transactionDepth = 0;
   readonly db: DatabaseSync;
   readonly dir: string;

@@ -5,6 +5,7 @@ import { AssistantMemory } from './assistant-memory.ts';
 import { reviewDeletionSources } from './deleted-message-sources.ts';
 import { documentVisibleSql, dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
 import { CoreMemory } from './core-memory.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
 import type { Retrieval, RetrievalResult } from './retrieval.ts';
 import type { Audience } from './memory-scope.ts';
 import { looksSecret } from '../../shared/secrets.ts';
@@ -177,6 +178,7 @@ export class MemoryModule {
       if (existing?.book_id) this.kb.syncBookAfterDocumentChange(String(existing.book_id), documentId, true);
       // Retract any workspace_memories mirrored from this document (and their full supersede chains)
       retractWorkspaceMemoriesTx(this.store, findDocMirrorMemoryIds(this.store, documentId), "delete");
+      invalidateTaskRecalls(this.store, [`memory:${documentId}`]);
       this.store.audit("memory.delete", "memory", documentId, { expectedVersion });
     });
   }

@@ -27,9 +27,6 @@ export const RETRIEVAL_TIMEOUT_MS = 4000;
  * tell "closest of an unrelated pool" from "relevant". (Qwen3-Embedding: paraphrases ~0.7, unrelated text ~0.45.)
  */
 export const VECTOR_ONLY_MIN_SIMILARITY = 0.6;
-/** Token budget a caller should use for the result: the full one when a reranker vouched for the order, else less. */
-export const RECALL_BUDGET = 2000;
-export const RECALL_BUDGET_UNRANKED = 1000;
 const QUERY_CHARS = 2000;
 /** Query embeddings and rerank scores are remembered briefly: both are pure functions of their inputs. */
 const CACHE_ENTRIES = 64, CACHE_MS = 5 * 60_000;
@@ -52,12 +49,10 @@ export interface Candidate {
 }
 export interface RetrievalResult {
   candidates: Candidate[];
-  /** A reranker scored the candidates; otherwise the order is rank fusion only and callers should use the smaller budget. */
+  /** A reranker scored the candidates; otherwise the order is rank fusion only. */
   reranked: boolean;
   /** Vectors took part. */
   vector: boolean;
-  /** The token budget this result deserves (2000, or 1000 without rerank). */
-  budget: number;
   /** Stages ('embedding', 'rerank') that were configured but failed or timed out. */
   degraded: string[];
   /** The containers (topic ids) the query was routed to; absent when it was routed nowhere. */
@@ -199,10 +194,10 @@ export class Retrieval {
   async retrieve(botId: string, query: string, options: RetrieveOptions = {}): Promise<RetrievalResult> {
     const text = query.trim(), kinds = options.kinds ?? POOL_KINDS, degraded: string[] = [];
     const audience = options.audience ?? taskAudience(this.store, options.taskId);
-    if (!text) return { candidates: [], reranked: false, vector: false, budget: RECALL_BUDGET_UNRANKED, degraded };
+    if (!text) return { candidates: [], reranked: false, vector: false, degraded };
     const group = audience === 'public' ? taskGroup(this.store, options.taskId) : undefined;
     const direct = this.exact(botId, text, audience, group);
-    if (direct) return { candidates: direct, reranked: false, vector: false, budget: RECALL_BUDGET, degraded };
+    if (direct) return { candidates: direct, reranked: false, vector: false, degraded };
     const timeout = options.timeoutMs ?? RETRIEVAL_TIMEOUT_MS;
     const overall = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
     const lexical = lexicalHits(this.store, botId, text, kinds, { accept: this.accept(botId, audience, group) });
@@ -262,7 +257,7 @@ export class Retrieval {
     }
     if (!reranked) ranked = ranked.filter((item) => item.sources.includes('bm25') || (item.similarity ?? 0) >= VECTOR_ONLY_MIN_SIMILARITY);
     ranked = revalidate(ranked);
-    return { candidates: ranked.slice(0, options.limit ?? FUSED_TOP).map(({ similarity: _similarity, ...item }) => item), reranked, vector: vectorUsed, budget: reranked ? RECALL_BUDGET : RECALL_BUDGET_UNRANKED, degraded, ...(routing?.topics.length ? { routed: routing.topics } : {}), ...(routing?.blocked?.length ? { blocked: routing.blocked } : {}) };
+    return { candidates: ranked.slice(0, options.limit ?? FUSED_TOP).map(({ similarity: _similarity, ...item }) => item), reranked, vector: vectorUsed, degraded, ...(routing?.topics.length ? { routed: routing.topics } : {}), ...(routing?.blocked?.length ? { blocked: routing.blocked } : {}) };
   }
 
   /** Items of an assistant that still need an embedding under the configured model (at most `limit`). */

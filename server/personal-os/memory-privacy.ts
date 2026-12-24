@@ -3,6 +3,7 @@ import path from "node:path";
 import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts";
 import { Episodes } from "./episodes.ts";
 import { CoreMemory } from "./core-memory.ts";
+import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { dropVectors } from "./retrieval-index.ts";
 import { memoryId } from "./memory-delete.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
@@ -342,8 +343,11 @@ export class MemoryPrivacy {
         this.store.run("UPDATE agent_job_reports SET summary=?,question=CASE WHEN question IS NULL THEN NULL ELSE ? END WHERE task_id=?", redacted, redacted, task);
         this.store.run("UPDATE job_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", JSON.stringify({ forgotten: true }), task);
       }
-      // Topic lines of core memory that point at something forgotten go with it.
-      const forgotten = new Set<string>(plan.documents.map((document) => `memory:${document}`)), erased = new Set<string>(plan.messages);
+      // Topic lines of core memory and stored task recalls that point at something forgotten go with it.
+      const forgotten = new Set<string>([
+        ...plan.documents.map((document) => `memory:${document}`),
+        ...retractedWorkspaceMemoryIds.map((memId) => `memory:${memId}`),
+      ]), erased = new Set<string>(plan.messages);
       for (const bot of plan.bots) {
         this.store.run('DELETE FROM context_checkpoints WHERE bot_id=?',bot);
         this.store.run('DELETE FROM assistant_working_notes WHERE bot_id=?',bot);
@@ -379,6 +383,7 @@ export class MemoryPrivacy {
       // Its grants go and the user topics it looked after pass to another steward; they are the user's, not the assistant's.
       if (!assistantLifecycle) for(const bot of plan.bots)forgetBotAccess(this.store,bot);
       new CoreMemory(this.store).dropRefs(forgotten);
+      invalidateTaskRecalls(this.store, forgotten);
       if (!assistantLifecycle) this.store.run("INSERT INTO memory_forget_rules VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at", ruleId, plan.selectorHash, JSON.stringify(plan), "completed", now(), now());
       this.store.run("UPDATE memory_privacy_maintenance SET active=0 WHERE id=1");
       if (!assistantLifecycle) {

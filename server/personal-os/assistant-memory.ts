@@ -4,6 +4,7 @@ import { assistantCompletion, BACKGROUND_TIMEOUT_MS, BudgetSpent, effectiveDaily
 import { policyTools } from './policy.ts';
 import { episodeText } from './episodes.ts';
 import { Retrieval, type RetrievalResult } from './retrieval.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
 import { dropVectors, indexBody } from './retrieval-index.ts';
 import { EMBED_BATCH, embedRequests } from './embeddings.ts';
 import { TopicMemory, sourceRefs, type Source } from './topic-memory.ts';
@@ -574,6 +575,7 @@ export class AssistantMemory {
       this.store.run('DELETE FROM assistant_memory_search WHERE memory_id=?', key);
       dropVectors(this.store, 'memory', key);
     }
+    invalidateTaskRecalls(this.store, ids.map((key) => `memory:${key}`));
   }
   withdraw(byBot: string, reference: string, expectedVersion: unknown, callId: string) {
     return this.withdrawMemory(reference, { byBot, callId }, expectedVersion);

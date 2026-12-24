@@ -1,6 +1,7 @@
 import { CoreStore, hash, id, now, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { CORE_MEMORY_TOKENS, CoreMemory, renderCore, type CoreTopic } from './core-memory.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
 import { EVERYONE, TopicAccess, residentCandidates, visibility, type Role } from './topic-access.ts';
 import { embeddingHash, sourceRow, unpackVector, type PoolKind } from './retrieval-index.ts';
 import type { EmbeddingSettings } from './retrieval-config.ts';
@@ -107,6 +108,7 @@ function eraseContainer(store: CoreStore, key: string) {
   store.run('DELETE FROM assistant_topics WHERE topic_id=?', key);
   store.run('DELETE FROM assistant_memories WHERE id=?', key);
   new CoreMemory(store).dropRefs(new Set([`memory:${key}`]));
+  invalidateTaskRecalls(store, [`memory:${key}`]);
 }
 /** A container whose overview may carry what was forgotten: nothing but a pending title until the overview is written again. */
 function blankContainer(store: CoreStore, key: string) {
@@ -116,6 +118,7 @@ function blankContainer(store: CoreStore, key: string) {
   vectorCache(store).invalidate();
   store.run("UPDATE assistant_topics SET summary='',aliases_json='[]',overview_stale=2,indexed_title=NULL,indexed_summary=NULL,indexed_at=NULL WHERE topic_id=?", key);
   store.run('DELETE FROM assistant_topic_moves WHERE topic_id=?', key);
+  invalidateTaskRecalls(store, [`memory:${key}`]);
 }
 /** A topic left its container (it was forgotten or retired): the container's overview is pending, and it is dissolved below two children. */
 function leave(store: CoreStore, key: string, parent: string, forgotten?: Set<string>) {
@@ -280,9 +283,10 @@ export class TopicTree {
     const roles = this.memory.access.roles(botId);
     if (!roles.size) return [];
     return this.store.all("SELECT m.*,t.anchor,t.aliases_json,t.overview_stale FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.owner='user' AND t.parent_id IS NULL AND t.special IS NULL AND m.status='active' ORDER BY m.rowid").flatMap((row): Array<{ row: Row; kind: 'blocked' | 'rival' }> => {
-      const role = roles.get(String(row.id));
-      if (role === undefined) return [];
-      return [{ row, kind: 'rival' as const }];
+      const key = String(row.id);
+      if (!roles.has(key)) return [];
+      if (this.memory.access.canRead(key, botId)) return [{ row, kind: 'rival' as const }];
+      return this.memory.access.pickSteward(key) !== undefined ? [{ row, kind: 'blocked' as const }] : [];
     });
   }
   /**

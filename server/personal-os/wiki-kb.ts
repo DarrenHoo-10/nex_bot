@@ -9,6 +9,7 @@ import type { LibraryCover } from "../../shared/memory-library.ts";
 import { looksSecret } from "../../shared/secrets.ts";
 import { embedTexts } from "./embeddings.ts";
 import { IdentityError } from "./identity-provider.ts";
+import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { rerankDocuments } from "./rerank.ts";
 import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, documentVisibleSql, dropVectors, indexBody, matchExpression, queryTerms, storeVector, unpackVector } from "./retrieval-index.ts";
@@ -1406,6 +1407,7 @@ export class WikiKnowledgeService {
     this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", docId);
     this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", docId);
     retractWorkspaceMemoriesTx(this.store, findDocMirrorMemoryIds(this.store, docId), "delete");
+    invalidateTaskRecalls(this.store, [`memory:${docId}`]);
   }
 
   private softDeleteDocTx(docId: string, ts: number): void {
