@@ -15,6 +15,40 @@
   min-height: 0;
 }
 
+.na-stage .cli-app .na-island-file-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.na-stage .cli-app .na-island-file-op {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--na-ink, var(--foreground));
+  overflow-wrap: anywhere;
+}
+
+.na-stage .cli-app .na-island-file-op.is-delete {
+  color: var(--destructive);
+}
+
+.na-stage .cli-app .na-island-file-op.is-note {
+  font-family: inherit;
+  font-weight: 400;
+}
+
+.na-stage .cli-app .na-island-trunc-note {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 500;
+  color: var(--na-warn, var(--warning));
+}
+
 @media (max-width: 720px) {
   .na-stage .cli-app .na-request-modal-overlay {
     background: rgba(10, 12, 18, 0.34);
@@ -311,6 +345,12 @@
   .na-stage .cli-app .is-mobile-sheet .na-sheet-file-op.is-delete {
     color: var(--destructive);
     background: transparent;
+  }
+
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-file-op.is-note {
+    font-family: inherit;
+    font-weight: 400;
+    color: var(--na-ink, var(--foreground));
   }
 
   .na-stage .cli-app .is-mobile-sheet .na-sheet-extra-perms {

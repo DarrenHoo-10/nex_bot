@@ -3781,6 +3781,7 @@ export function AgentDesktop() {
               onResolvedLocally={waitingQueue.markResolvedLocally}
               onBeginGuidance={waitingQueue.beginGuidanceAction}
               onFailGuidance={waitingQueue.failGuidanceAction}
+              onUncertainGuidance={waitingQueue.noteGuidanceUncertain}
               onEndGuidance={waitingQueue.endGuidanceAction}
               onOpenCliSession={(key) => openCliSession(key)}
               onOpenBot={(id, focusComposer) => {

@@ -13,14 +13,21 @@ import { Check, ChevronDown, ChevronUp, Clock3, RotateCcw, X } from "lucide-reac
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
 import { PlushTabMark } from "../components/WorkspaceTabs";
-import type { CliAnswerDecision, CliRequestQuestion } from "../../../shared/cli-agents";
+import { parseCliKey, type CliAnswerDecision, type CliRequestQuestion } from "../../../shared/cli-agents";
 import { prefersReducedMotion, RollText, useHoverLens } from "../ui/motion";
 import { DiffBlock } from "../ui/code-block";
 import { diffFile, parsePatch, type DiffFile } from "../ui/text-diff";
 import { toolEdits } from "../../../shared/cli-tool-edits";
 import { cliErrorText, CliApiError } from "./api";
 import { usePhoneWidth } from "./use-phone-width";
-import { formatAgentSheetTitle, parsePermissionDetail, splitQuestionHeading, type ParsedPermissionDetail } from "./waiting-queue";
+import {
+  formatAgentSheetTitle,
+  GUIDANCE_UNCERTAIN_TEXT,
+  isGuidanceUncertainError,
+  parsePermissionDetail,
+  splitQuestionHeading,
+  type ParsedPermissionDetail,
+} from "./waiting-queue";
 import {
   answersComplete,
   answersFor,
@@ -155,7 +162,7 @@ export function PermissionDetailBody({
             ) : null}
             {effectiveDiffs?.map((file, index) => <DiffBlock key={index} file={file} />)}
           </div>
-          {editAnalysis?.incomplete && editAnalysis.rawFallback ? (
+          {editAnalysis?.unparseable && editAnalysis.rawFallback ? (
             <pre className="na-sheet-code">{editAnalysis.rawFallback}</pre>
           ) : null}
         </>
@@ -208,12 +215,14 @@ export function PermissionDetailBody({
         </div>
       ) : null}
 
-      {parsed.isTruncated ? (
-        <div className="na-sheet-trunc-note" role="status">内容太长，这里只显示了开头</div>
-      ) : parsed.isIncomplete ? (
-        <div className="na-sheet-trunc-note" role="status">部分改动无法解析，已附原文</div>
-      ) : !parsed.hasActionBody ? (
-        <div className="na-sheet-trunc-note" role="status">未收到完整操作内容，请打开会话确认</div>
+      {parsed.result === "none" ? (
+        <div className="na-sheet-trunc-note" role="status">没有收到具体内容，请到电脑上确认</div>
+      ) : parsed.result === "partial" ? (
+        <div className="na-sheet-trunc-note" role="status">
+          {parsed.editAnalysis?.unparseable && !parsed.isTruncated && !parsed.isSlimmed
+            ? "部分改动无法解析，已附原文"
+            : "内容太长，这里只显示了开头"}
+        </div>
       ) : null}
 
       {parsed.unknownFieldsRaw ? (
@@ -608,12 +617,16 @@ export function RequestCard({
         && (result as { outcome?: unknown }).outcome === "unknown"
       ) {
         setGuidanceFailed(true);
-        setError("请求已拒绝，但你的说明没有送到");
+        setError(GUIDANCE_UNCERTAIN_TEXT);
       }
     } catch (cause) {
-      if ((decision === "discuss" || decision === "skip") && cause instanceof CliApiError && cause.code === "unknown") {
+      const isGuidance = decision === "discuss" || decision === "skip";
+      if (isGuidance && cause instanceof CliApiError && cause.code === "unknown") {
         setGuidanceFailed(true);
-        setError("请求已拒绝，但你的说明没有送到");
+        setError(GUIDANCE_UNCERTAIN_TEXT);
+      } else if (isGuidance && record.closed && isGuidanceUncertainError(cause)) {
+        setGuidanceFailed(true);
+        setError(GUIDANCE_UNCERTAIN_TEXT);
       } else {
         setError(answerErrorText(cause));
       }
@@ -655,11 +668,14 @@ export function RequestCard({
   const complete = !question || answersComplete(questions, selection, other);
   const currentAnswered = entry ? questionAnswered(entry, currentStep, selection, other) : false;
   const canAdvance = currentAnswered || entry?.optional === true;
-  const parsedDetail = !question && phone ? parsePermissionDetail(view.tool, view.summary, view.detail) : null;
-  const cannotApproveOutside = Boolean(parsedDetail && (parsedDetail.isIncomplete || !parsedDetail.hasActionBody) && sheetContext?.fullViewport);
-  const cannotApproveInSession = Boolean(parsedDetail && !parsedDetail.hasActionBody);
-  const primary = !pending || secret || guidanceFailed || cannotApproveOutside || cannotApproveInSession ? undefined
-    : !question ? () => void run("allow")
+  const requestEngine = parseCliKey(view.key)?.engine;
+  const parsedDetail = !question ? parsePermissionDetail(view.tool, view.summary, view.detail, requestEngine) : null;
+  const permResult = parsedDetail?.result ?? "full";
+  const outsideSession = Boolean(sheetContext?.fullViewport);
+  const canAllowPermission = outsideSession ? permResult === "full" : permResult !== "none";
+  const canAlwaysPermission = !outsideSession && !question && view.always === true && permResult === "full";
+  const primary = !pending || secret || guidanceFailed ? undefined
+    : !question ? (canAllowPermission ? () => void run("allow") : undefined)
     : multiQ && !isLast ? (canAdvance ? () => goTo(currentStep + 1) : undefined)
     : complete ? () => void run("allow") : undefined;
   const cardRef = useRef<HTMLElement>(null);
@@ -760,7 +776,6 @@ export function RequestCard({
       </article>
     );
   }
-  const canAlways = !question && view.always === true;
 
   if (state === "expired" && onRetry) {
     const title = question ? (view.questions?.map((item) => item.question).join(" / ") || view.summary || "Agent 的提问") : `${view.tool} · ${toolVerb(view.tool)}`;
@@ -895,14 +910,12 @@ export function RequestCard({
         view,
       );
       const whoName = sheetContext?.who || view.tool;
-      const isIncomplete = parsedDetail.isIncomplete;
-      const canAllowOnce = parsedDetail.hasActionBody && !cannotApproveOutside;
       return (
         <>
           <div
             className="na-request-modal-overlay"
-            data-full-viewport={sheetContext?.fullViewport ? "1" : undefined}
-            style={sheetContext?.fullViewport ? undefined : overlayStyle}
+            data-full-viewport={outsideSession ? "1" : undefined}
+            style={outsideSession ? undefined : overlayStyle}
             onClick={(event) => {
               if (event.target === event.currentTarget && dismissSheet) dismissSheet();
             }}
@@ -950,18 +963,18 @@ export function RequestCard({
                     {sheetContext?.onOpenSession ? "打开会话" : "关闭"}
                   </button>
                 </div>
-              ) : !canAllowOnce ? (
+              ) : !canAllowPermission ? (
                 <>
-                  <div className="na-sheet-two">
-                    <button
-                      type="button"
-                      className="na-sheet-act is-no"
-                      disabled={!!busy || locked}
-                      onClick={() => void run("deny")}
-                    >
-                      {busy === "deny" ? "拒绝中…" : "拒绝"}
-                    </button>
-                    {sheetContext?.onOpenSession ? (
+                  {outsideSession && sheetContext?.onOpenSession ? (
+                    <div className="na-sheet-two">
+                      <button
+                        type="button"
+                        className="na-sheet-act is-no"
+                        disabled={!!busy || locked}
+                        onClick={() => void run("deny")}
+                      >
+                        {busy === "deny" ? "拒绝中…" : "拒绝"}
+                      </button>
                       <button
                         type="button"
                         className="na-sheet-act is-yes"
@@ -970,25 +983,25 @@ export function RequestCard({
                       >
                         打开会话
                       </button>
-                    ) : (
+                    </div>
+                  ) : (
+                    <div className="na-sheet-single">
                       <button
                         type="button"
-                        className="na-sheet-act is-yes"
+                        className="na-sheet-act is-no"
                         disabled={!!busy || locked}
-                        onClick={() => void run("discuss")}
+                        onClick={() => void run("deny")}
                       >
-                        {busy === "discuss" ? "处理中…" : "先聊两句"}
+                        {busy === "deny" ? "拒绝中…" : "拒绝"}
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   <div className="na-sheet-links">
                     {sheetContext?.onSnooze ? (
                       <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
                     ) : null}
-                    {sheetContext?.onOpenSession ? (
-                      <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
-                    ) : null}
+                    <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
                   </div>
                 </>
               ) : (
@@ -1020,7 +1033,7 @@ export function RequestCard({
                       <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
                     ) : null}
                     <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
-                    {canAlways && !isIncomplete ? (
+                    {canAlwaysPermission ? (
                       <button
                         type="button"
                         disabled={!!busy || locked}
@@ -1038,6 +1051,18 @@ export function RequestCard({
         </>
       );
     }
+
+    const desktopEditAnalysis = parsedDetail?.editAnalysis;
+    const desktopDiffs = desktopEditAnalysis ? desktopEditAnalysis.diffs : diffs;
+    const desktopFileOps = desktopEditAnalysis?.fileOps ?? [];
+    const desktopCommand = parsedDetail?.commandText;
+    const desktopNote = permResult === "none"
+      ? "没有收到具体内容，请到电脑上确认"
+      : permResult === "partial"
+        ? (desktopEditAnalysis?.unparseable && !parsedDetail?.isTruncated && !parsedDetail?.isSlimmed
+            ? "部分改动无法解析，已附原文"
+            : "内容太长，这里只显示了开头")
+        : "";
 
     return (
       <>
@@ -1069,13 +1094,32 @@ export function RequestCard({
             </div>
 
             <div className="na-request-modal-body">
-              {diffs ? diffs.map((file, index) => <DiffBlock key={index} file={file}/>) : summary ? (
+              {desktopFileOps.length > 0 ? (
+                <div className="na-island-file-ops">
+                  {desktopFileOps.map((op, idx) => (
+                    <div key={idx} className={`na-island-file-op is-${op.kind}`}>{op.label}</div>
+                  ))}
+                </div>
+              ) : null}
+              {desktopDiffs?.length ? desktopDiffs.map((file, index) => <DiffBlock key={index} file={file}/>) : null}
+              {desktopEditAnalysis?.unparseable && desktopEditAnalysis.rawFallback ? (
                 <PermissionCommandRow
-                  summary={summary}
+                  summary={desktopEditAnalysis.rawFallback}
                   disabled={!!busy}
-                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: summary, mono: true })}
+                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: desktopEditAnalysis.rawFallback!, mono: true })}
                 />
               ) : null}
+              {!desktopDiffs?.length && !desktopFileOps.length && (desktopCommand || (permResult !== "none" && summary)) ? (
+                <PermissionCommandRow
+                  summary={desktopCommand || summary}
+                  disabled={!!busy}
+                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: desktopCommand || summary, mono: true })}
+                />
+              ) : null}
+              {!desktopDiffs?.length && !desktopFileOps.length && permResult === "none" && parsedDetail?.metaLines.length ? (
+                parsedDetail.metaLines.map((line, idx) => <small key={idx}>{line}</small>)
+              ) : null}
+              {desktopNote ? <small role="status" className="na-island-trunc-note">{desktopNote}</small> : null}
               {view.reviewReason ? <small>转人工：{view.reviewReason}</small> : null}
               {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
             </div>
@@ -1087,7 +1131,7 @@ export function RequestCard({
                 <ConversationActionButton tone="dark" disabled={!!busy} onClick={() => void run("deny")}>
                   {busy === "deny" ? "拒绝中…" : "拒绝"}
                 </ConversationActionButton>
-                {canAlways ? (
+                {canAlwaysPermission ? (
                   <ConversationActionButton
                     disabled={!!busy}
                     aria-label="本会话总是允许"
@@ -1098,9 +1142,11 @@ export function RequestCard({
                     {busy === "always" ? "处理中…" : "总是"}
                   </ConversationActionButton>
                 ) : null}
-                <ConversationActionButton disabled={!!busy} data-key={onMinimize ? "↩" : undefined} onClick={() => void run("allow")}>
-                  {busy === "allow" ? "允许中…" : "允许"}
-                </ConversationActionButton>
+                {canAllowPermission ? (
+                  <ConversationActionButton disabled={!!busy} data-key={onMinimize ? "↩" : undefined} onClick={() => void run("allow")}>
+                    {busy === "allow" ? "允许中…" : "允许"}
+                  </ConversationActionButton>
+                ) : null}
               </div>
             </div>
           </article>

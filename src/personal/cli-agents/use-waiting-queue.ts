@@ -133,6 +133,8 @@ export interface WaitingQueueController {
   markResolvedLocally(item: WaitingQueueItem): void;
   beginGuidanceAction(itemId: string): void;
   failGuidanceAction(item: WaitingQueueItem): void;
+  /** Called when a guidance (discuss/skip) call hits network timeout/drop. Returns true if the request already closed (sheet switched to uncertain-guidance state). */
+  noteGuidanceUncertain(item: WaitingQueueItem): boolean;
   endGuidanceAction(itemId: string): void;
   /** Fetches ONLY board waiting items with deduped in-flight sharing and timeout cap (for Android notification tap). */
   refreshBoardForNotification(timeoutMs?: number): Promise<NotificationBoardOutcome>;
@@ -182,6 +184,7 @@ export function useWaitingQueue({
   const elsewhereTimerRef = useRef<number | undefined>(undefined);
   const locallyHandledIdsRef = useRef(new Set<string>());
   const guidanceInFlightIdRef = useRef<string | null>(null);
+  const guidanceUncertainItemRef = useRef<WaitingQueueItem | null>(null);
   const lastSheetItemRef = useRef<WaitingQueueItem | null>(null);
 
   const clearNoticeTimer = useCallback(() => {
@@ -226,6 +229,7 @@ export function useWaitingQueue({
     clearElsewhereTimer();
     locallyHandledIdsRef.current.clear();
     guidanceInFlightIdRef.current = null;
+    guidanceUncertainItemRef.current = null;
     lastSheetItemRef.current = null;
     setAgentData(emptyAgentData(scope));
     setTrayPinnedId(null);
@@ -574,6 +578,7 @@ export function useWaitingQueue({
   const closeSheet = useCallback(() => {
     clearElsewhereTimer();
     guidanceInFlightIdRef.current = null;
+    guidanceUncertainItemRef.current = null;
     setSheetOpen(false);
     setSheetPinnedId(null);
     setSheetResolvedElsewhere(null);
@@ -595,11 +600,19 @@ export function useWaitingQueue({
 
   // When the pinned item disappears while the sheet is open:
   // - If discuss/skip guidance is in-flight or failed (unknown): hold sheet open on that item, never auto-advance.
+  // - If a discuss/skip call had a network timeout/drop and the original request then closes: stay on sheet with uncertain-guidance notice.
   // - If handled locally: skip non-sheet items and advance to the next item that can be handled in-sheet (or close if none).
   // - If resolved elsewhere: show result for ~1s, then advance or close.
   useEffect(() => {
     if (!sheetOpen || !sheetPinnedId || liveSheetItem || sheetResolvedElsewhere || sheetGuidanceFailed) return;
     if (guidanceInFlightIdRef.current === sheetPinnedId) return;
+
+    if (guidanceUncertainItemRef.current?.id === sheetPinnedId) {
+      const uncertain = guidanceUncertainItemRef.current;
+      guidanceUncertainItemRef.current = null;
+      setSheetGuidanceFailed(uncertain);
+      return;
+    }
 
     const wasLocal = locallyHandledIdsRef.current.has(sheetPinnedId);
     if (wasLocal) {
@@ -644,6 +657,7 @@ export function useWaitingQueue({
 
     clearElsewhereTimer();
     guidanceInFlightIdRef.current = null;
+    guidanceUncertainItemRef.current = null;
     setSheetResolvedElsewhere(null);
     setSheetGuidanceFailed(null);
     lastSheetItemRef.current = target;
@@ -678,6 +692,7 @@ export function useWaitingQueue({
 
     clearElsewhereTimer();
     guidanceInFlightIdRef.current = null;
+    guidanceUncertainItemRef.current = null;
     setSheetResolvedElsewhere(null);
     setSheetGuidanceFailed(null);
     setSheetPinnedId(boardItem.id);
@@ -711,16 +726,33 @@ export function useWaitingQueue({
 
   const beginGuidanceAction = useCallback((itemId: string) => {
     guidanceInFlightIdRef.current = itemId;
+    guidanceUncertainItemRef.current = null;
   }, []);
 
   const failGuidanceAction = useCallback((item: WaitingQueueItem) => {
     guidanceInFlightIdRef.current = null;
+    guidanceUncertainItemRef.current = null;
     setSheetGuidanceFailed(item);
+  }, []);
+
+  const noteGuidanceUncertain = useCallback((item: WaitingQueueItem): boolean => {
+    guidanceInFlightIdRef.current = null;
+    const stillOpen = queueItemsRef.current.some((entry) => entry.id === item.id);
+    if (!stillOpen) {
+      guidanceUncertainItemRef.current = null;
+      setSheetGuidanceFailed(item);
+      return true;
+    }
+    guidanceUncertainItemRef.current = item;
+    return false;
   }, []);
 
   const endGuidanceAction = useCallback((itemId: string) => {
     if (guidanceInFlightIdRef.current === itemId) {
       guidanceInFlightIdRef.current = null;
+    }
+    if (guidanceUncertainItemRef.current?.id === itemId) {
+      guidanceUncertainItemRef.current = null;
     }
   }, []);
 
@@ -789,6 +821,7 @@ export function useWaitingQueue({
     markResolvedLocally,
     beginGuidanceAction,
     failGuidanceAction,
+    noteGuidanceUncertain,
     endGuidanceAction,
     refreshBoardForNotification,
   };

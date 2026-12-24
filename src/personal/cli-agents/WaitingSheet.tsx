@@ -14,6 +14,8 @@ import { PermissionDetailBody, RequestCard, useSheetSwipeDown } from "./RequestC
 import type { RequestRecord } from "./requests";
 import {
   formatWaitingRemainingLabel,
+  GUIDANCE_UNCERTAIN_TEXT,
+  isGuidanceUncertainError,
   parsePermissionDetail,
   type BotWaitingEntry,
   type WaitingQueueItem,
@@ -37,6 +39,7 @@ export interface WaitingSheetProps {
   onResolvedLocally(item: WaitingQueueItem): void;
   onBeginGuidance(itemId: string): void;
   onFailGuidance(item: WaitingQueueItem): void;
+  onUncertainGuidance(item: WaitingQueueItem): boolean;
   onEndGuidance(itemId: string): void;
   onOpenCliSession(key: CliSessionKey): void;
   onOpenBot(botId: string, focusComposer?: boolean): void;
@@ -293,7 +296,7 @@ function StatusFallbackSheet({
           ) : mode === "resolved-elsewhere" ? (
             <div className="na-sheet-status-box is-resolved" role="status">已在其他设备处理</div>
           ) : mode === "guidance-failed" ? (
-            <div className="na-sheet-status-box is-error" role="alert">请求已拒绝，但你的说明没有送到</div>
+            <div className="na-sheet-status-box is-error" role="alert">{GUIDANCE_UNCERTAIN_TEXT}</div>
           ) : (
             <div className="na-sheet-status-box" role="status">暂时无法读取完整内容</div>
           )}
@@ -340,6 +343,7 @@ export default function WaitingSheet({
   onResolvedLocally,
   onBeginGuidance,
   onFailGuidance,
+  onUncertainGuidance,
   onEndGuidance,
   onOpenCliSession,
   onOpenBot,
@@ -444,6 +448,12 @@ export default function WaitingSheet({
             if (isGuidance && cause instanceof CliApiError && cause.code === "unknown") {
               onFailGuidance(shown);
               return { outcome: "unknown" };
+            }
+            if (isGuidance && isGuidanceUncertainError(cause)) {
+              if (onUncertainGuidance(shown)) {
+                return { outcome: "unknown" };
+              }
+              throw cause;
             }
             if (isGuidance) onEndGuidance(shown.id);
             throw cause;

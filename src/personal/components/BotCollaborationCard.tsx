@@ -9,7 +9,7 @@ import {
 } from "../bot-collaborations";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
 import { usePhoneWidth } from "../cli-agents/use-phone-width";
-import { isPermissionRequestIncomplete } from "../cli-agents/waiting-queue";
+import { permissionRequestResult } from "../cli-agents/waiting-queue";
 import { ReviewIssues } from "./ReviewIssues";
 import "./bot-collaboration.css";
 
@@ -31,7 +31,7 @@ export function CollaborationRequest({ request, who }: { request: CliRequestView
   // The choice stays marked until Core drops the request, so nothing jumps back between the click and the next refresh.
   const [chosen, setChosen] = useState<string>(), [error, setError] = useState("");
   const isPermission = request.kind === "permission";
-  const incompletePerm = isPermission && isPermissionRequestIncomplete(request);
+  const incompletePerm = isPermission && permissionRequestResult(request) !== "full";
   const choices = phone && isPermission ? undefined : requestChoices(request);
   const detail = requestDetail(request);
   const run = async (choice: RequestChoice) => {

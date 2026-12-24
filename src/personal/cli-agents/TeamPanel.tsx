@@ -13,7 +13,7 @@ import { ReviewIssues } from "../components/ReviewIssues";
 import { reviewState } from "../review-phase";
 import { useCliSessionActions } from "./session-actions";
 import { usePhoneWidth } from "./use-phone-width";
-import { isPermissionRequestIncomplete } from "./waiting-queue";
+import { permissionRequestResult } from "./waiting-queue";
 import {
   buildTeamReportBrief,
   isRunLive,
@@ -191,12 +191,17 @@ function WorkerRow({
   const { pendingRequest, sessionKey } = worker;
   const liveRequest = sessionKey && pendingRequest ? requestFor?.(sessionKey, pendingRequest.id) : undefined;
   const detail = sessionKey && pendingRequest?.kind === "permission" ? (liveRequest?.detail?.trim() || permissionDetail?.(sessionKey, pendingRequest.id)) : undefined;
-  const incompletePerm = Boolean(
-    pendingRequest?.kind === "permission"
-    && isPermissionRequestIncomplete(
-      liveRequest ?? { tool: pendingRequest.tool ?? "", summary: pendingRequest.summary ?? "", detail },
-    ),
-  );
+  const permResult = pendingRequest?.kind === "permission"
+    ? permissionRequestResult(
+        liveRequest ?? {
+          tool: pendingRequest.tool ?? "",
+          summary: pendingRequest.summary ?? "",
+          detail,
+          engine: worker.engine,
+        },
+      )
+    : "full";
+  const incompletePerm = permResult !== "full";
   const summary = pendingRequest?.trust ? "等你确认目录信任" : pendingRequest?.summary || pendingRequest?.tool;
   return (
     <div

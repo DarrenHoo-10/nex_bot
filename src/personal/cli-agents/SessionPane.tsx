@@ -22,7 +22,7 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
-import { formatAgentSessionMeta } from "./waiting-queue";
+import { formatAgentSessionMeta, GUIDANCE_UNCERTAIN_TEXT, isGuidanceUncertainError } from "./waiting-queue";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone, terminalBlocker } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
@@ -1029,8 +1029,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                   await onAnswer(id, decision, answers, always);
                 } catch (cause) {
                   // The close push can unmount the modal before the HTTP error.
-                  if ((decision === "discuss" || decision === "skip" || activeModalCard.view.tool === "request_user_input_async") && cause instanceof CliApiError && cause.code === "unknown" && input === composerInput.current) {
-                    setQueueError(cliErrorText(cause));
+                  const isGuidance = decision === "discuss" || decision === "skip";
+                  if (
+                    (isGuidance || activeModalCard.view.tool === "request_user_input_async")
+                    && input === composerInput.current
+                    && ((cause instanceof CliApiError && cause.code === "unknown") || (isGuidance && isGuidanceUncertainError(cause)))
+                  ) {
+                    setQueueError(isGuidance ? GUIDANCE_UNCERTAIN_TEXT : cliErrorText(cause));
                   }
                   throw cause;
                 }

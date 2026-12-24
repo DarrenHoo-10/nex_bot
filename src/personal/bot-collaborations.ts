@@ -9,7 +9,7 @@ import { api } from "./api";
 import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
 import { parseTeamCard } from "./cli-agents/team";
-import { isPermissionRequestIncomplete } from "./cli-agents/waiting-queue";
+import { permissionRequestResult } from "./cli-agents/waiting-queue";
 import { isGateReviewer, reviewState } from "./review-phase";
 
 /** The names people use in a sentence. */
@@ -92,7 +92,7 @@ export function requestChoices(request: CliRequestView): RequestChoice[] | undef
       hint: option.description, decision: "allow", answers: { [question.question]: option.label }, primary: index === first,
     }));
   }
-  if (isPermissionRequestIncomplete(request)) {
+  if (permissionRequestResult(request) !== "full") {
     return [{ label: "拒绝", decision: "deny" }];
   }
   return [{ label: "允许", decision: "allow", primary: true }, { label: "拒绝", decision: "deny" }];
