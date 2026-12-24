@@ -1,5 +1,5 @@
 import { pageResolver, titleSlug } from "../../shared/library-content.ts";
-import { anchor, documentBlocks, documentParts, identify, revisionFor } from "./memory-library-content.ts";
+import { anchor, coverFor, documentBlocks, documentParts, pageAnchors, revisionFor } from "./memory-library-content.ts";
 // LLM Wiki Knowledge Base service: manages multi-page books (`kb_books`),
 // wiki pages (`memory_documents` linked via `book_id` + `page_slug`), automatic
 // `[[page]]` cross-link extraction (`kb_links`) with backlinks & broken-link audits,
@@ -625,7 +625,8 @@ export class WikiKnowledgeService {
     return this.updatePage({
       book: String(book.id), targetKind: "book", page: String(book.index_document_id),
       expectedVersion: input.expectedVersion, content: input.content?.trim() === "" ? "# " + title : input.content,
-      bookUpdate: { title, cover: input.cover },
+      // A cover that was only derived from the title must not change with it.
+      bookUpdate: { title, cover: input.cover ?? (book.cover ? undefined : coverFor(String(book.title), String(book.id))) },
     });
   }
 
@@ -1492,13 +1493,11 @@ export class WikiKnowledgeService {
     const revisions = new Map(rows.map(row => [row.chapter_id, row.seen_revision]));
     const seen = documentParts(item).every(({ id, section }) =>
       revisions.get(id) === revisionFor(id, scope, documentBlocks(section.text, [])));
-    const chapter = anchor("wiki-page", bookId, String(doc.id));
-    const passages = documentBlocks(item.content, []);
-    const blocks = identify(chapter, passages).map(block => block.id);
+    const { chapter, revision, blocks } = pageAnchors(bookId, String(doc.id), scope, item.content);
     this.store.run("DELETE FROM library_reading WHERE book_id=?", oldBook);
     this.store.run(
       "INSERT INTO library_reading(chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at) VALUES(?,?,?,?,?,?,0,?)",
-      chapter, bookId, rows.some(row => row.saved) ? 1 : 0, seen ? revisionFor(chapter, scope, passages) : null,
+      chapter, bookId, rows.some(row => row.saved) ? 1 : 0, seen ? revision : null,
       seen ? JSON.stringify(blocks) : null, blocks[0] ?? null, Math.max(...rows.map(row => Number(row.opened_at))),
     );
   }

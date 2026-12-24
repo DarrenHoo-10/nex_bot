@@ -931,6 +931,17 @@ export class UnifiedMemoryService {
     return { item: updated };
   }
 
+  /** Files a memory under another project, or under none. */
+  moveSync(memId: string, projectKey: string | null): void {
+    this.store.transaction(() => {
+      const row = this.store.get("SELECT id,scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active' AND scope<>'bot'", memId, this.store.workspace, this.store.owner);
+      if (!row) throw new Error("记忆不存在或已删除");
+      this.store.run("UPDATE workspace_memories SET scope=?,project_key=? WHERE id=?", projectKey ? "project" : "workspace", projectKey, memId);
+      this.store.run("UPDATE workspace_memory_search SET project_key=? WHERE memory_id=?", projectKey ?? "", memId);
+      this.store.audit("workspace_memory.move", "workspace_memory", memId, { projectKey });
+    });
+  }
+
   /** Creates a replacement synchronously so automatic session capture can update a conflicting memory atomically. */
   supersedeSync(input: UpdateWorkspaceMemoryInput): { item: WorkspaceMemoryItem; supersededId: string } {
     const memId = text(input.id, 100);

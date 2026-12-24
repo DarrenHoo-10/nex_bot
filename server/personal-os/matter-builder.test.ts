@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { botSenderHeader, promptSpeaker, SUPERVISOR_SENDER_HEADER, TEAM_REPORT_HEADER, TEAM_SENDER_HEADER } from './cli-agents/sender-label.ts';
 import { MATTER_PURPOSE, validateMatter } from './matter-builder.ts';
-import { embedMatterPages, importMatters, matterBook, matterPages, type SavedMatter } from './matters.ts';
+import { matterBook } from './matter-projects.ts';
+import { embedMatterPages, importMatters, matterPages, type SavedMatter } from './matters.ts';
 import { MemoryModule } from './memory.ts';
 import { NexAgentMemory } from './nexagent-memory.ts';
 import { CoreStore } from './store.ts';
@@ -19,7 +20,7 @@ const change = {
   open: '', facts: [fact],
 };
 const old: SavedMatter = {
-  ...change, version: 2, updatedAt: at, autoVersion: 1, id: 'd', concludedAt: at, edits: {}, turns: [source], absorbed: ['legacy'],
+  ...change, projectKey: 'demo', bookId: 'b', bookSlug: 'matters-demo', version: 2, updatedAt: at, autoVersion: 1, id: 'd', concludedAt: at, edits: {}, turns: [source], absorbed: ['legacy'],
   body: '- 改成用户的说法\n原样保留\n- 没有解释不得删除\n- 允许移除',
 };
 const update = { action: 'update', slug: 'backup' };
@@ -199,7 +200,7 @@ it('batches distinct turn queries and includes numbered pages for both topics, e
     return Response.json({ data: input.map(text => ({ embedding: text.includes('自动亮度') ? [0, 1] : text.startsWith('其他') ? [-1, 0] : [1, 0] })) });
   });
   try {
-    await embedMatterPages(memory.retrieval, 'demo', () => true);
+    await embedMatterPages(memory.retrieval, () => true);
     requests.length = 0;
     const complete = vi.fn(async (_store: CoreStore, _args: { content: string }) => '{"pages":[]}');
     await new NexAgentMemory(db, memory, complete).tick(undefined, at);

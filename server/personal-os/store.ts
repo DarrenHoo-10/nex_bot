@@ -37,7 +37,7 @@ import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveRea
 import { groupDispatchSchema, groupLeadSchema, groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
-import { matterSchema } from "./matter-schema.ts";
+import { matterProjectSchema, matterSchema } from "./matter-schema.ts";
 import { memorySharesSchema } from "./memory-shares-schema.ts";
 
 export type Row = Record<string, string | number | null>;
@@ -1407,6 +1407,11 @@ CREATE TABLE personal_connector_deliveries (
     if (!this.get("SELECT version FROM schema_migrations WHERE version=132")) this.transaction(() => {
       this.db.exec(groupDispatchSchema);
       this.insert("schema_migrations", { version: 132, checksum: hash(groupDispatchSchema), applied_at: now() });
+    });
+    // 133 is taken by the launch profiles, which are not merged yet.
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=134")) this.transaction(() => {
+      applyCliAdditions(matterProjectSchema);
+      this.insert("schema_migrations", { version: 134, checksum: hash(matterProjectSchema), applied_at: now() });
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

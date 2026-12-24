@@ -59,3 +59,23 @@ CREATE TABLE IF NOT EXISTS matter_lookups (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS matter_lookups_at ON matter_lookups(at);
 `;
+
+/** Where a session works (its repository, also from a linked worktree), the project a book is for, which project a merged one went into, and the one sorting of the
+ * pages that were filed by folder name before this (matter-regroup.ts). */
+export const matterProjectSchema = `ALTER TABLE cli_agent_sessions ADD COLUMN repo_root TEXT;
+ALTER TABLE kb_books ADD COLUMN project_key TEXT;
+UPDATE kb_books SET project_key=(SELECT p.project_key FROM matter_pages p JOIN memory_documents d ON d.id=p.document_id WHERE d.book_id=kb_books.id LIMIT 1)
+WHERE project_key IS NULL AND slug LIKE 'matters-%';
+CREATE TABLE IF NOT EXISTS matter_aliases (
+  project_key TEXT PRIMARY KEY,
+  target TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS matter_sorting (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  since INTEGER NOT NULL,
+  failures INTEGER NOT NULL DEFAULT 0,
+  next_at INTEGER NOT NULL DEFAULT 0,
+  done_at INTEGER
+) STRICT;
+INSERT OR IGNORE INTO matter_sorting(id,since) VALUES(1,CAST(unixepoch('subsec')*1000 AS INTEGER));
+`;

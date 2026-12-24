@@ -38,7 +38,7 @@ const projectTitle = (m: LibraryMaterial) => m.item.origin === "nexagent" ? m.it
 const boundaryOf = ({ item, botId }: LibraryMaterial) => item.scope === "restricted" ? item.id : item.scope === "bot" ? `bot:${botId}` : "workspace";
 
 // Cover selection is decorative. A keyword match here must never merge materials or affect access.
-function coverFor(title: string, key: string): LibraryCover {
+export function coverFor(title: string, key: string): LibraryCover {
   if (/关于我|个人偏好/.test(title)) return "me";
   if (/nexbot|nexagent|nex_bot/i.test(title)) return "nex";
   if (/投资|财报|金融|市场|研究/.test(title)) return "invest";
@@ -72,6 +72,12 @@ export function chapterRevision(input: ChapterInput) {
 
 export function revisionFor(id: string, scope: MemoryLibraryItem["scope"], paragraphs: Passage[]) {
   return anchor(id, scope, paragraphs.map(block => semantic(block)));
+}
+
+/** What reading state refers to for one page of a book: the chapter, the revision of its text, its blocks. */
+export function pageAnchors(bookId: string, documentId: string, scope: MemoryLibraryItem["scope"], content: string) {
+  const chapter = anchor("wiki-page", bookId, documentId), passages = documentBlocks(content, []);
+  return { chapter, revision: revisionFor(chapter, scope, passages), blocks: identify(chapter, passages).map(block => block.id) };
 }
 
 function documentSections(item: Pick<MemoryLibraryItem, "title" | "content">) {
