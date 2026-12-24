@@ -355,10 +355,9 @@ export class WikiKnowledgeService {
         this.store.owner,
         slug,
       );
+      if (conflict && input.slug?.trim()) throw new Error(`知识库标识「${slug}」已存在`);
+      if (this.hasActiveBookTitle(title)) throw new Error(`知识库「${title}」已存在`);
       if (conflict) {
-        if (input.slug?.trim()) throw new Error(`知识库标识「${slug}」已存在`);
-        if (this.store.get("SELECT 1 FROM kb_books WHERE workspace_id=? AND owner_user_id=? AND title=? AND status='active'",
-          this.store.workspace, this.store.owner, title)) throw new Error(`知识库「${title}」已存在`);
         // A renamed book keeps its slug; its former title must stay usable.
         slug = this.allocateUniqueBookSlug(slug);
       }
@@ -538,12 +537,17 @@ export class WikiKnowledgeService {
         slug,
       );
       const dup = taken(pageSlug);
-      if (dup && !input.slug?.trim() && !input.isIndex &&
-          !this.store.get("SELECT 1 FROM memory_documents WHERE book_id=? AND title=? AND status='active'", bookRow.id, pageTitle)) {
+      if (dup && (input.slug?.trim() || input.isIndex)) {
+        throw new Error(`知识库「${bookRow.title}」中已存在页面「${pageSlug}」，请使用 update 更新`);
+      }
+      if (this.hasActivePageTitle(String(bookRow.id), pageTitle)) {
+        throw new Error(`知识库「${bookRow.title}」中已存在同名页面「${pageTitle}」，请使用 update 更新`);
+      }
+      if (dup) {
         // As with books: a renamed page keeps its slug.
         const base = pageSlug.slice(0, 58);
         for (let suffix = 2; taken(pageSlug); suffix++) pageSlug = `${base}-${suffix}`;
-      } else if (dup) throw new Error(`知识库「${bookRow.title}」中已存在页面「${pageSlug}」，请使用 update 更新`);
+      }
 
       const nextOrder =
         typeof input.order === "number" && Number.isFinite(input.order)
@@ -673,12 +677,18 @@ export class WikiKnowledgeService {
       nextContent = input.preserveWhitespace ? input.content : trimmed;
     }
     const edit = input.bookUpdate;
-    if (edit && input.content === undefined && oldContent === "# " + resolved.bookRow?.title) {
+    const oldBookTitle = resolved.bookRow ? String(resolved.bookRow.title) : "";
+    const oldDocTitle = String(resolved.doc.title);
+    if (edit && input.content === undefined && oldContent === "# " + oldBookTitle) {
       nextContent = "# " + edit.title;
     }
-    const syncTitle = edit && resolved.doc.title === resolved.bookRow?.title + " · 总览";
-    const nextTitle = syncTitle ? (edit.title.length <= 194 ? edit.title + " · 总览" : edit.title)
-      : input.title !== undefined ? text(input.title, 200) : String(resolved.doc.title);
+    const syncOverviewTitle = !!edit && oldDocTitle === oldBookTitle + " · 总览";
+    const syncPlainBookTitle = !!edit && oldDocTitle === oldBookTitle;
+    const nextTitle = syncOverviewTitle
+      ? (edit.title.length <= 194 ? edit.title + " · 总览" : edit.title)
+      : syncPlainBookTitle
+        ? edit.title
+        : input.title !== undefined ? text(input.title, 200) : oldDocTitle;
     const nextSummary = input.summary !== undefined ? input.summary.trim().slice(0, 300) : String(resolved.doc.summary ?? "");
     const nextOrder = input.order !== undefined && Number.isFinite(input.order) ? Math.round(input.order) : Number(resolved.doc.page_order ?? 0);
     const currentVersion = Number(resolved.doc.version);
@@ -695,6 +705,16 @@ export class WikiKnowledgeService {
     const nextSourceJson = JSON.stringify({ actor, callId: null, kind: "wiki" });
 
     const brokenLinks = this.store.transaction(() => {
+      if (resolved.bookRow) {
+        if (edit && edit.title.trim().toLowerCase() !== oldBookTitle.trim().toLowerCase() &&
+            this.hasActiveBookTitle(edit.title, String(resolved.bookRow.id))) {
+          throw new IdentityError(400, `知识库「${edit.title}」已存在`);
+        }
+        if (!edit && input.title !== undefined && nextTitle.trim().toLowerCase() !== oldDocTitle.trim().toLowerCase() &&
+            this.hasActivePageTitle(String(resolved.bookRow.id), nextTitle, docId)) {
+          throw new IdentityError(400, `知识库「${resolved.bookRow.title}」中已存在同名页面「${nextTitle}」`);
+        }
+      }
       const upd = this.store.run(
         `UPDATE memory_documents
          SET title=?, content_hash=?, source_json=?, summary=?, page_order=?, updated_at=?, version=?
@@ -1341,6 +1361,25 @@ export class WikiKnowledgeService {
     return candidate;
   }
 
+  private hasActiveBookTitle(title: string, excludeBookId?: string): boolean {
+    const target = title.trim().toLowerCase();
+    const rows = this.store.all(
+      "SELECT id, title FROM kb_books WHERE workspace_id=? AND owner_user_id=? AND status='active'",
+      this.store.workspace,
+      this.store.owner,
+    );
+    return rows.some((row) => String(row.id) !== excludeBookId && String(row.title).trim().toLowerCase() === target);
+  }
+
+  private hasActivePageTitle(bookId: string, title: string, excludeDocId?: string): boolean {
+    const target = title.trim().toLowerCase();
+    const rows = this.store.all(
+      "SELECT id, title FROM memory_documents WHERE book_id=? AND status='active'",
+      bookId,
+    );
+    return rows.some((row) => String(row.id) !== excludeDocId && String(row.title).trim().toLowerCase() === target);
+  }
+
   private allocateUniqueBookSlug(baseSlug: string): string {
     let candidate = baseSlug;
     let suffix = 2;
@@ -1495,11 +1534,18 @@ export class WikiKnowledgeService {
     const chapter = anchor("wiki-page", bookId, String(doc.id));
     const passages = documentBlocks(item.content, []);
     const blocks = identify(chapter, passages).map(block => block.id);
+    const openedTimes = rows
+      .filter(row => row.opened_at !== null && row.opened_at !== undefined)
+      .map(row => Number(row.opened_at))
+      .filter(Number.isFinite);
+    const openedAt = openedTimes.length ? Math.max(...openedTimes) : null;
+    const positionBlock = openedAt !== null ? (blocks[0] ?? null) : null;
+    const positionOffset = positionBlock !== null ? 0 : null;
     this.store.run("DELETE FROM library_reading WHERE book_id=?", oldBook);
     this.store.run(
-      "INSERT INTO library_reading(chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at) VALUES(?,?,?,?,?,?,0,?)",
+      "INSERT INTO library_reading(chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at) VALUES(?,?,?,?,?,?,?,?)",
       chapter, bookId, rows.some(row => row.saved) ? 1 : 0, seen ? revisionFor(chapter, scope, passages) : null,
-      seen ? JSON.stringify(blocks) : null, blocks[0] ?? null, Math.max(...rows.map(row => Number(row.opened_at))),
+      seen ? JSON.stringify(blocks) : null, positionBlock, positionOffset, openedAt,
     );
   }
 

@@ -39,8 +39,9 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
   const [refreshId, setRefreshId] = useState(0);
   const [editor, setEditor] = useState<EditTarget>();
   const [stack, setStack] = useState<ReadingTarget[]>([]);
-  const [memories, setMemories] = useState<MemoryTarget | undefined>(initialTarget);
-  const wanted = useRef(initialTarget?.selectedId);
+  const deferredDocument = initialTarget?.selectedId?.startsWith("document:") ? initialTarget : undefined;
+  const [memories, setMemories] = useState<MemoryTarget | undefined>(deferredDocument ? undefined : initialTarget);
+  const wanted = useRef(deferredDocument);
   const controls = useRef<LibraryControls["current"]>(undefined);
   const writes = useRef(new AbortController());
   const shelfRead = useRef<AbortController | undefined>(undefined);
@@ -110,13 +111,17 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
       }
       setShelf(value);
       // A page chosen in Settings opens in its book, laid out, not as raw text among the memories.
-      const documentId = wanted.current?.startsWith("document:") ? wanted.current.slice("document:".length) : undefined;
-      const book = documentId ? value.books.find(entry => entry.chapters.some(chapter => chapter.documentId === documentId)) : undefined;
+      const pendingTarget = wanted.current;
       wanted.current = undefined;
+      const documentId = pendingTarget?.selectedId?.slice("document:".length);
+      const book = documentId ? value.books.find(entry => entry.chapters.some(chapter => chapter.documentId === documentId)) : undefined;
       if (book) {
         setMemories(undefined);
         setStack([{ bookId: book.id, chapterId: book.chapters.find(chapter => chapter.documentId === documentId)!.id }]);
-      } else setStack(entries => entries.filter(entry => value.books.some(item => item.id === entry.bookId)));
+      } else {
+        if (pendingTarget) setMemories(pendingTarget);
+        setStack(entries => entries.filter(entry => value.books.some(item => item.id === entry.bookId)));
+      }
     }).catch((error: unknown) => {
       if (signal.aborted) return;
       if (statusOf(error) === 404) {
@@ -187,7 +192,10 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
     });
   }, []);
   const editPage = useCallback((restore: NonNullable<ReadingTarget["restore"]>, book: LibraryBook, chapter?: LibraryChapter) => {
-    setStack(current => [...current.slice(0, -1), { bookId: book.id, restore }]);
+    setStack(current => {
+      const previous = current.at(-1);
+      return [...current.slice(0, -1), { bookId: book.id, ...(previous?.query ? { query: previous.query } : {}), restore }];
+    });
     setEditor({ book, chapter });
   }, []);
   const back = () => {
@@ -235,7 +243,10 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
       {editor && <LibraryEditor {...editor} controls={controls} leaveRef={leaveRef} settings={prefs}
         cancel={() => setEditor(undefined)}
         saved={next => {
-          setStack(current => [...current.slice(0, -1), next]);
+          setStack(current => {
+            const previous = current.at(-1);
+            return [...current.slice(0, -1), { ...(previous?.query ? { query: previous.query } : {}), ...next }];
+          });
           setEditor(undefined);
         }}/>}
       {!editor && target && !summary && <LibraryStatus/>}

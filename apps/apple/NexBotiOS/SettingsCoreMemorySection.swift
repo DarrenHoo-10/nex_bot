@@ -5,17 +5,23 @@ import NexClientKit
 /// 关于用户 is one fact per line; 主题索引 is one "标题 — 一句话 (memory:<id>)" per line.
 struct CoreMemorySection: View {
     let workspace: WorkspaceStore
+    let active: Bool
 
     @State private var botID = ""
     @State private var view: CoreMemoryView?
     @State private var error = ""
+    @State private var generation = 0
 
     private var bots: [Bot] { workspace.bots }
     private var selected: String { bots.contains { $0.id == botID } ? botID : (bots.first?.id ?? "") }
     private var selectedName: String { bots.first { $0.id == selected }?.name ?? "" }
+    private var scope: String {
+        "\(active)|\(ObjectIdentifier(workspace))|\(workspace.connection == .connected)|\(workspace.workspaceGeneration)|\(workspace.currentSessionID ?? "")|\(workspace.state?.sync.coreId ?? "")|\(workspace.state?.sync.bootId ?? "")|\(workspace.state?.sync.privacyEpoch ?? 0)|\(selected)"
+    }
 
     var body: some View {
         if !bots.isEmpty {
+            let mine = generation
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("核心记忆").font(.subheadline.weight(.semibold))
@@ -34,19 +40,36 @@ struct CoreMemorySection: View {
                 }
                 if !error.isEmpty { InlineBanner(text: error) }
                 if let view {
-                    CoreScopeForm(workspace: workspace, botID: selected, scope: .bot, title: selectedName, entry: view.bot, onSaved: { self.view = $0 })
-                    CoreScopeForm(workspace: workspace, botID: selected, scope: .workspace, title: "共享", entry: view.workspace, onSaved: { self.view = $0 })
+                    CoreScopeForm(workspace: workspace, botID: selected, scope: .bot, title: selectedName, entry: view.bot, onSaved: { updated in
+                        if active && generation == mine { self.view = updated }
+                    })
+                    .id("\(mine)|bot|\(selected)")
+                    CoreScopeForm(workspace: workspace, botID: selected, scope: .workspace, title: "共享", entry: view.workspace, onSaved: { updated in
+                        if active && generation == mine { self.view = updated }
+                    })
+                    .id("\(mine)|workspace|\(selected)")
                 }
             }
-            .task(id: selected) {
+            .task(id: scope) {
+                generation += 1
                 view = nil
-                guard !selected.isEmpty else { return }
+                error = ""
+                guard active, workspace.connection == .connected, !selected.isEmpty else { return }
+                let current = generation
                 do {
                     let result = try await workspace.coreMemory(botID: selected)
-                    if !Task.isCancelled { view = result; error = "" }
+                    guard !Task.isCancelled, generation == current else { return }
+                    view = result
+                    error = ""
                 } catch {
-                    if !Task.isCancelled { self.error = coreMessage(error) }
+                    guard !Task.isCancelled, generation == current else { return }
+                    self.error = coreMessage(error)
                 }
+            }
+            .onDisappear {
+                generation += 1
+                view = nil
+                error = ""
             }
         }
     }

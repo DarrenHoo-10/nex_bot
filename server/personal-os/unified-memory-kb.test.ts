@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliKey, cliRef, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import { requestText } from "../../shared/cli-turn-text.ts";
 import type { LibraryBook, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library.ts";
+import { withoutWikiMarkup } from "../../shared/library-content.ts";
 import { parseNexKbArgs } from "../../shared/cli-kb-args.mjs";
 import { parseNexMemoryArgs } from "../../shared/cli-memory-args.mjs";
 import { parsePureNexCommand } from "../../shared/cli-team.ts";
@@ -296,7 +297,8 @@ describe("Unified Memory & LLM Wiki KB", () => {
 
   it("preserves stars and the read baseline across a multi-section legacy promotion", async () => {
     const { store, memory, bookshelf } = createFixture();
-    const legacy = memory.write(store.createBot("助手"), {
+    const bot = store.createBot("助手");
+    const legacy = memory.write(bot, {
       scope: "workspace", title: "发布规范", content: "# 发布规范\n\n## 准备\n检查版本。\n\n## 回滚\n恢复备份。",
     });
     const shelf = () => bookshelf.handle("GET", "shelf", new URLSearchParams(), {}) as MemoryShelf;
@@ -309,8 +311,94 @@ describe("Unified Memory & LLM Wiki KB", () => {
     const result = await memory.kb.createPage({ book: String(legacy.documentId), title: "附录", content: "链接" });
     const promoted = shelf().books.find(book => book.id === result.book.id)!;
     expect(promoted.chapters[0]).toMatchObject({ isIndex: true, saved: true, unread: false });
-    expect(promoted.position).toMatchObject({ chapterId: promoted.chapters[0].id, offset: 0 });
+    expect(promoted.position).toBeUndefined();
+    expect(store.get("SELECT position_block, opened_at FROM library_reading WHERE book_id=?", result.book.id)).toEqual({
+      position_block: null, opened_at: null,
+    });
     expect(store.all("SELECT chapter_id FROM library_reading WHERE book_id=?", original.id)).toEqual([]);
+
+    // When a real reading position (opened_at) exists, promotion migrates opened_at and position_block.
+    const openedLegacy = memory.write(bot, {
+      scope: "workspace", title: "巡检规范", content: "# 巡检规范\n\n## 第一步\n检查磁盘。",
+    });
+    const beforeOpened = shelf(), openedOriginal = beforeOpened.books.find(book => book.title === "巡检规范")!;
+    const rendered = bookshelf.handle("GET", "book", new URLSearchParams({ bookId: openedOriginal.id }), {}) as LibraryBook;
+    const firstChapter = rendered.chapters[0];
+    reading({
+      bookId: openedOriginal.id,
+      chapterId: firstChapter.id,
+      revision: firstChapter.revision,
+      position: { blockId: firstChapter.blocks[0].id, offset: 0.4 },
+    });
+    const promotedOpened = await memory.kb.createPage({ book: String(openedLegacy.documentId), title: "补充", content: "说明" });
+    const shelfOpened = shelf().books.find(book => book.id === promotedOpened.book.id)!;
+    expect(shelfOpened.position).toMatchObject({ chapterId: shelfOpened.chapters[0].id, offset: 0 });
+    const readingRow = store.get("SELECT opened_at FROM library_reading WHERE book_id=?", promotedOpened.book.id);
+    expect(typeof readingRow?.opened_at).toBe("number");
+    expect(Number(readingRow?.opened_at)).toBeGreaterThan(0);
+  });
+
+  it("rejects duplicate book and page titles case-insensitively across renames and syncs promoted index titles", async () => {
+    const { store, memory } = createFixture();
+    const first = await memory.kb.createBook({ title: "API 手册" });
+    await memory.kb.updateBook({ book: first.book.id, title: "接口指南", expectedVersion: first.indexPage.version });
+    // Renamed book's new title is blocked even though its slug stays "api-手册".
+    await expect(memory.kb.createBook({ title: "接口指南" })).rejects.toThrow("已存在");
+    // Unicode & ASCII case-insensitive title collision check.
+    await memory.kb.createBook({ title: "Éclair Guide" });
+    await expect(memory.kb.createBook({ title: "éclair guide" })).rejects.toThrow("已存在");
+    // Former title of a renamed book remains reusable with a -2 slug.
+    const reused = await memory.kb.createBook({ title: "API 手册" });
+    expect(reused.book.slug).toBe(`${first.book.slug}-2`);
+    // updateBook blocks renaming into another active book's title (case-insensitive, status 400).
+    await expect(
+      memory.kb.updateBook({ book: reused.book.id, title: "éclair guide", expectedVersion: reused.indexPage.version }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // Promoted legacy doc index page keeps doc.title === book.title and syncs on book rename.
+    const legacy = memory.write(store.createBot("同步助手"), {
+      scope: "workspace", title: "旧单篇", content: "单篇正文",
+    });
+    const promoted = await memory.kb.createPage({ book: String(legacy.documentId), title: "子页", content: "说明" });
+    const promotedIndex = memory.kb.read(promoted.book.id, "index");
+    expect(promotedIndex.title).toBe("旧单篇");
+    await memory.kb.updateBook({ book: promoted.book.id, title: "新单篇", expectedVersion: promotedIndex.version });
+    expect(memory.kb.read(promoted.book.id, "index").title).toBe("新单篇");
+
+    // Same-book page titles are checked case-insensitively even across renames.
+    const apiPage = await memory.kb.createPage({ book: first.book.id, title: "API", content: "v1" });
+    await expect(memory.kb.createPage({ book: first.book.id, title: "api", content: "dup" })).rejects.toThrow("已存在");
+    await memory.kb.updatePage({ book: first.book.id, page: apiPage.page.id, title: "接口", expectedVersion: apiPage.page.version });
+    await expect(memory.kb.createPage({ book: first.book.id, title: "接口", content: "dup" })).rejects.toThrow("已存在");
+    const reusedPage = await memory.kb.createPage({ book: first.book.id, title: "API", content: "reused" });
+    expect(reusedPage.page.slug).toBe("api-2");
+    await expect(
+      memory.kb.updatePage({ book: first.book.id, page: reusedPage.page.id, title: "接口", expectedVersion: reusedPage.page.version }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("preserves code and template blocks verbatim in bookshelf search and withoutWikiMarkup", async () => {
+    const { memory, bookshelf } = createFixture();
+    const resolve = (target: string) =>
+      target === "cert" ? { id: "c1", documentId: "d1", pageSlug: "cert", title: "证书" } : undefined;
+    expect(
+      withoutWikiMarkup(
+        "外层 [[cert|证书]] 与行内 `[[cert|证书]]`。\n```md\n[[cert|证书]]\n```\n~~~\n[[cert]]\n~~~\n末尾 [[cert]]。",
+        resolve,
+      ),
+    ).toBe("外层 证书 与行内 `[[cert|证书]]`。\n```md\n[[cert|证书]]\n```\n~~~\n[[cert]]\n~~~\n末尾 证书。");
+
+    const { book } = await memory.kb.createBook({
+      title: "代码搜索手册",
+      indexContent: "```ts\nconst raw = `[[cert|证书]]`;\n```\n\n```template\n**[[cert|模板]]**\n```",
+    });
+    expect(book.id).toBeTruthy();
+    const codeRes = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "`[[cert|证书]]`" }) as { hits: LibrarySearchHit[] };
+    expect(codeRes.hits).toHaveLength(1);
+    expect(codeRes.hits[0].snippet).toContain("const raw = `[[cert|证书]]`;");
+    const tplRes = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "**[[cert|模板]]**" }) as { hits: LibrarySearchHit[] };
+    expect(tplRes.hits).toHaveLength(1);
+    expect(tplRes.hits[0].snippet).toContain("**[[cert|模板]]**");
   });
 
   it("ranks literal, distributed and visible semantic matches and strips wiki markup from snippets", async () => {

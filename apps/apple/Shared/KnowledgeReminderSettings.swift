@@ -46,31 +46,42 @@ struct ReminderContent<Content: View>: View {
         return trimmed.isEmpty ? fallback : trimmed
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if unsupported {
-                if !inSettings { Text("当前无法查看主动提醒。").foregroundStyle(Theme.muted) }
-            } else if let snapshot {
-                content(snapshot, busy, request)
-            } else if error.isEmpty {
-                ProgressView().controlSize(.small)
+    @ViewBuilder var body: some View {
+        if unsupported && inSettings && error.isEmpty {
+            EmptyView()
+                .onChange(of: scope) { _, _ in
+                    if active { reset() }
+                }
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                if unsupported {
+                    Text("当前无法查看主动提醒。").foregroundStyle(Theme.muted)
+                } else if let snapshot {
+                    content(snapshot, busy, request)
+                } else if error.isEmpty {
+                    ProgressView().controlSize(.small)
+                }
+                if !error.isEmpty {
+                    HStack {
+                        Text(error).font(.caption).foregroundStyle(Theme.danger)
+                        Spacer()
+                        Button("刷新") { request(.reload) }.disabled(busy)
+                    }
+                }
             }
-            if !error.isEmpty {
-                HStack {
-                    Text(error).font(.caption).foregroundStyle(Theme.danger)
-                    Spacer()
-                    Button("刷新") { request(.reload) }.disabled(busy)
+            .task(id: scope) {
+                reset()
+                request(.reload)
+            }
+            .onChange(of: workspace.bots.map(\.id)) { _, _ in
+                if !unsupported && !busy { request(.reload) }
+            }
+            .onDisappear {
+                if !(unsupported && inSettings && error.isEmpty) {
+                    reset()
                 }
             }
         }
-        .task(id: scope) {
-            reset()
-            request(.reload)
-        }
-        .onChange(of: workspace.bots.map(\.id)) { _, _ in
-            if !unsupported && !busy { request(.reload) }
-        }
-        .onDisappear { reset() }
     }
 
     private func reset() {
@@ -115,7 +126,7 @@ struct ReminderContent<Content: View>: View {
                 if e.status == 409 {
                     let latest = try? await workspace.knowledgeReminders()
                     guard !Task.isCancelled, generation == mine else { return }
-                    snapshot = latest
+                    if let latest { snapshot = latest }
                 }
                 self.error = Self.errorText(e, fallback: "暂时无法更新主动提醒")
             }

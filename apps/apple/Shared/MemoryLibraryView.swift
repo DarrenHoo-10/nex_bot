@@ -139,7 +139,7 @@ private struct LibraryWorkspace: View {
         if !path.isEmpty && draft.bookID != nil { path[path.count - 1] = next }
         else { path.append(next) }
         showingDirectItem = false
-        model.notice = receipt.warning
+        if let warning = receipt.warning { model.notice = warning }
         model.editor.draft = nil
     }
 
@@ -486,7 +486,9 @@ struct LibraryBrowser: View {
                     .interactiveDismissDisabled(deleting)
             }
         }
-        .onChange(of: model.workspace.sync?.privacyEpoch) { Task { await load() } }
+        .onChange(of: model.workspace.sync?.privacyEpoch) {
+            if !deleting { Task { await load() } }
+        }
         .onChange(of: model.shelf?.revision) {
             if !deleting { Task { await load() } }
         }

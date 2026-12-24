@@ -154,7 +154,7 @@ export function KnowledgeReminders() {
         </div>
         <Switch aria-label="主动提醒" checked={enabled} disabled={busy || (!enabled && !valid)}
           onChange={event => change(event.target.checked
-            ? { enabled: true, timeZone: localZone || timeZone, discover: true, audit: true }
+            ? { enabled: true, timeZone: timeZone.trim() || localZone || "Asia/Shanghai", discover: true, audit: true }
             : { enabled: false })}/>
       </div>
       {!valid && bots.length > 0 && botRow}
@@ -190,6 +190,19 @@ function ReminderMenu({ busy, canMute, act }: {
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   useAnchoredPopover(open, panel, () => trigger.current, () => [trigger.current], () => setOpen(false), 148, "end", true);
+  useEffect(() => {
+    if (!open) return;
+    const doc = panel.current?.ownerDocument ?? document;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    };
+    doc.addEventListener("keydown", onKeyDown, true);
+    return () => doc.removeEventListener("keydown", onKeyDown, true);
+  }, [open]);
   const choose = (action: "dismiss" | "mute-kind") => { setOpen(false); act(action); };
   return <>
     <button type="button" className="kr-btn kr-btn-ghost" aria-label="更多操作" aria-expanded={open}

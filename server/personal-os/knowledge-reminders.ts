@@ -73,6 +73,7 @@ export class KnowledgeReminders {
 
   private candidates(options: Options, at: number): Candidate[] {
     if (!options.enabled) return [];
+    const mutedKinds = new Set(options.mutedKinds ?? []);
     const today = todayForTodos(new Date(at));
     const classify = reminderPriority(options, options.useTopics ? this.shelf.reminderTopics(options.botId) : []);
     const rows = this.store.all(`SELECT id,title,status,updated_at,version,priority,due_date,undated FROM todos
@@ -91,22 +92,26 @@ export class KnowledgeReminders {
       return { key: hash(JSON.stringify(["todo", row.id, row.version])), title, kind, ...priority,
         updatedAt: Number(row.updated_at), reason: why ? age + " · " + why : age };
     });
-    const insights = options.discover || options.audit
-      ? knowledgeInsights(this.shelf.insightSources(options.botId, !!options.discover && options.useTopics), options, at)
+    const discover = !!options.discover && !mutedKinds.has("connection");
+    const audit = !!options.audit && !mutedKinds.has("audit");
+    const insights = discover || audit
+      ? knowledgeInsights(this.shelf.insightSources(options.botId, discover && options.useTopics), { ...options, discover, audit }, at)
       : undefined;
     for (const finding of insights?.findings ?? []) {
       const connection = finding.insight.kind === "connection";
       items.push({ ...finding, kind: connection ? "connection" : "audit", muted: false,
         rank: finding.high ? 101 : finding.insight.kind === "conflict" ? 42 : connection ? 32 : 22 });
     }
-    for (const chapter of this.shelf.savedChanges()) {
-      // A disputed chapter must not bypass review by also qualifying as an unread update.
-      if (insights?.disputed.has(chapter.id)) continue;
-      const { why, ...priority } = classify({ title: chapter.title, kind: "chapter" });
-      items.push({ key: hash(JSON.stringify(["chapter", chapter.id, chapter.revision])), kind: "chapter", ...priority,
-        updatedAt: chapter.updatedAt, title: chapter.title, reason: "收藏章节有未读更新" + (why ? " · " + why : "") });
+    if (!mutedKinds.has("chapter")) {
+      for (const chapter of this.shelf.savedChanges()) {
+        // A disputed chapter must not bypass review by also qualifying as an unread update.
+        if (insights?.disputed.has(chapter.id)) continue;
+        const { why, ...priority } = classify({ title: chapter.title, kind: "chapter" });
+        items.push({ key: hash(JSON.stringify(["chapter", chapter.id, chapter.revision])), kind: "chapter", ...priority,
+          updatedAt: chapter.updatedAt, title: chapter.title, reason: "收藏章节有未读更新" + (why ? " · " + why : "") });
+      }
     }
-    return items.filter(item => !options.mutedKinds?.includes(item.kind)).sort((a, b) => b.rank - a.rank || a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
+    return items.filter(item => !mutedKinds.has(item.kind)).sort((a, b) => b.rank - a.rank || a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
   }
 
   view(at = now()): ReminderView {
@@ -210,7 +215,7 @@ export class KnowledgeReminders {
   }
 
   private auditDue(state: State, at: number) {
-    if (!state.options.enabled || !state.options.audit) return;
+    if (!state.options.enabled || !state.options.audit || state.options.mutedKinds?.includes("audit")) return;
     const { day, hour } = clock(at, state.options.timeZone);
     return hour === state.options.hour && this.audited !== day ? day : undefined;
   }

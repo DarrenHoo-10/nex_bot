@@ -15,7 +15,8 @@ struct LibraryBookView: View {
     var body: some View {
         ZStack {
             if let document, let summary, compatible(document.book, summary) {
-                LibraryReader(document: document, summary: summary, model: model, route: route, back: back, open: open, reload: reload)
+                LibraryReader(document: document, summary: summary, model: model, route: route,
+                              back: back, open: open, reload: reload, prepareReload: prepareReload)
                     .id(document.book.revision)
             } else {
                 VStack(spacing: 0) {
@@ -60,6 +61,7 @@ struct LibraryBookView: View {
         return book.chapters.allSatisfy { ids.contains($0.id) }
     }
 
+    private func prepareReload() { document = nil; error = nil }
     private func reload() { document = nil; error = nil; request += 1 }
 
     private func load() async {
@@ -85,6 +87,7 @@ private struct LibraryReader: View {
     let back: () -> Void
     let open: (LibraryRoute) -> Void
     let reload: () -> Void
+    let prepareReload: () -> Void
     @State private var position: LibraryReadingPosition
     @State private var focus: Bool
     @State private var expanded: Bool
@@ -104,9 +107,10 @@ private struct LibraryReader: View {
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
 
     init(document: LibraryDocument, summary: LibraryBookSummary, model: LibraryModel, route: LibraryRoute,
-         back: @escaping () -> Void, open: @escaping (LibraryRoute) -> Void, reload: @escaping () -> Void) {
+         back: @escaping () -> Void, open: @escaping (LibraryRoute) -> Void, reload: @escaping () -> Void,
+         prepareReload: @escaping () -> Void) {
         self.document = document; self.summary = summary; self.model = model; self.route = route
-        self.back = back; self.open = open; self.reload = reload
+        self.back = back; self.open = open; self.reload = reload; self.prepareReload = prepareReload
         _position = State(initialValue: LibraryReadingPosition(document: document, route: route, model: model))
         _focus = State(initialValue: route.focus)
         _expanded = State(initialValue: route.outline)
@@ -161,7 +165,7 @@ private struct LibraryReader: View {
             Button("删除", role: .destructive) { submitDelete(target) }
         } message: { _ in Text("助手也不能再使用这一页。") }
         .sheet(item: $sharing) { LibraryShareView(documentID: $0.id, model: model) }
-        .onChange(of: sharing != nil) { _, open in route.editing = open }
+        .onChange(of: sharing != nil || deleting) { _, active in route.editing = active }
         .libraryBack(stepBack)
         .libraryFind(enabled: panel == nil && !findFocused) { finding = true; findFocused = true }
         .onAppear {
@@ -172,7 +176,10 @@ private struct LibraryReader: View {
             }
         }
         .onChange(of: scenePhase) { _, next in if next != .active { position.flush() } }
-        .onDisappear { position.flush(); route.editing = false }
+        .onDisappear {
+            if !deleting { position.flush() }
+            route.editing = false
+        }
         .task(id: dwell) { [dwell] in await position.acknowledge(dwell) }
         .task(id: position.flash) {
             guard position.flash != nil else { return }
@@ -329,9 +336,15 @@ private struct LibraryReader: View {
                     page: wiki ? id : nil, expectedVersion: version
                 )
                 guard model.current else { return }
-                await model.refresh()
-                guard model.current, model.editor.draft == nil else { return }
-                if result.bookDeleted { back() } else { reload() }
+                if result.bookDeleted {
+                    back()
+                    await model.refresh()
+                } else {
+                    prepareReload()
+                    await model.refresh()
+                    guard model.current, model.editor.draft == nil else { return }
+                    reload()
+                }
             } catch {
                 if !model.handle(error) { model.notice = CoreError.wrap(error).message }
             }

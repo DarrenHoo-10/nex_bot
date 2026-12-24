@@ -120,11 +120,7 @@ struct MemorySettingsSection: View {
                 LibraryCompositionSetting(workspace: workspace, active: active && advanced)
             }
             RetrievalSection(workspace: workspace, active: active && advanced)
-            #if os(macOS)
             CoreMemorySection(workspace: workspace, active: active && advanced)
-            #else
-            CoreMemorySection(workspace: workspace)
-            #endif
         }
     }
 
@@ -288,23 +284,9 @@ private struct RecentMemories: View {
             }
         }
         .sheet(item: $destination, onDismiss: { reload += 1 }) { target in
-            VStack(spacing: 0) {
-                HStack {
-                    Text("全部记忆").font(.headline)
-                    Spacer()
-                    Button("完成") { destination = nil }.keyboardShortcut(.cancelAction)
-                }
-                .padding(16)
-                if let error = target.model.failure {
-                    Text(error).foregroundStyle(Theme.danger)
-                } else if scenePhase != .background && target.model.current {
-                    LibraryBrowser(model: target.model, pendingOnly: false, initialItemID: target.itemID)
-                }
+            RecentMemoriesSheet(workspace: workspace, itemID: target.itemID, initialModel: target.model) {
+                destination = nil
             }
-            .privacySensitive()
-            #if os(macOS)
-            .frame(width: 640, height: 580)
-            #endif
         }
     }
 
@@ -344,5 +326,60 @@ private struct RecentMemories: View {
         guard scope == LibraryScope(workspace) else { return }
         let model = LibraryModel(workspace: workspace, scope: scope, editor: LibraryEditing())
         destination = Destination(itemID: itemID, model: model)
+    }
+}
+
+private struct RecentMemoriesSheet: View {
+    let workspace: WorkspaceStore
+    let itemID: String?
+    let dismiss: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var model: LibraryModel
+
+    init(workspace: WorkspaceStore, itemID: String?, initialModel: LibraryModel, dismiss: @escaping () -> Void) {
+        self.workspace = workspace
+        self.itemID = itemID
+        self.dismiss = dismiss
+        _model = State(initialValue: initialModel)
+    }
+
+    private var liveScope: LibraryScope? { LibraryScope(workspace) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("全部记忆").font(.headline)
+                Spacer()
+                Button("完成", action: dismiss).keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            Group {
+                if scenePhase == .background {
+                    Theme.card
+                } else if let error = model.failure {
+                    LibraryFailure(message: error) { syncModel(force: true) }
+                } else if model.current {
+                    LibraryBrowser(model: model, pendingOnly: false, initialItemID: itemID)
+                        .id(model.scope)
+                } else {
+                    ProgressView(workspace.connection == .connected ? "正在同步…" : (workspace.notice ?? "正在连接…"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .privacySensitive()
+        .task(id: liveScope) { syncModel(force: false) }
+        .onDisappear { model.stop() }
+        #if os(macOS)
+        .frame(width: 640, height: 580)
+        #endif
+    }
+
+    private func syncModel(force: Bool) {
+        guard let liveScope else { return }
+        if !force, model.scope == liveScope, model.current { return }
+        model.stop()
+        model = LibraryModel(workspace: workspace, scope: liveScope, editor: LibraryEditing())
     }
 }
