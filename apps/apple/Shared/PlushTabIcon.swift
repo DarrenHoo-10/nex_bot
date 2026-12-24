@@ -111,6 +111,9 @@ struct FeltLibraryMark: View {
     var cover: LibraryCover = .nex
     var size: CGFloat = 23
 
+    var companion: PlushAvatar { style.companion }
+    var projectColor: Color { Color(hex: style.binding) }
+
     private var style: (companion: PlushAvatar, binding: UInt32, ribbon: UInt32) {
         switch cover {
         case .nex: (.blue, 0x355BC7, 0xFF8252)

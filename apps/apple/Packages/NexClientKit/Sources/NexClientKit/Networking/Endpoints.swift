@@ -145,30 +145,15 @@ public struct ModelSettings: Sendable, Hashable, Encodable {
 
 // MARK: - Responses
 
-/// Owner's read-only snapshot, including saved items when long-term memory is disabled.
-public struct MemoryLibrary: Decodable, Sendable {
-    public enum Kind: String, Decodable, Sendable { case core, topic, fact, experience, document }
+public enum MemoryLibrary {
     public enum Origin: String, Decodable, Sendable { case core, summary, user, assistant, tool, conversation, nexagent, manual }
-    public enum Scope: String, Decodable, Sendable { case workspace, bot, restricted }
+    public enum Scope: String, Decodable, Sendable {
+        case workspace, bot, restricted
 
-    public struct Evidence: Decodable, Sendable {
-        public let content, assistant: String
-        public let origin: Origin
-        public let updatedAt: Double
+        public init(from decoder: Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .restricted
+        }
     }
-    public struct Item: Decodable, Sendable, Identifiable {
-        public let id, title, content: String
-        public let preview: String?
-        public let kind: Kind
-        public let updatedAt: Double
-        public let origin: Origin
-        public let scope: Scope
-        public let assistants: [String]
-        public let evidence: [Evidence]
-        public let pending: Bool?
-    }
-    public let enabled: Bool
-    public let items: [Item]
 }
 
 /// `memory/recall` result.
@@ -758,7 +743,6 @@ extension CoreClient {
     }
 
     // Memory
-    public func memoryLibrary() async throws -> MemoryLibrary { try await get("/api/memory/library") }
     public func memoryDocument(id: String, fromVersion: Int? = nil) async throws -> MemoryDocumentDetail {
         var query: [(String, String)] = [("id", id)]
         if let fromVersion { query.append(("fromVersion", String(fromVersion))) }

@@ -415,7 +415,7 @@ try {
   await until(() => evaluate("document.querySelector('.model-picker-popover [role=option]')?.textContent.includes('fixture-settings-draft')"));
   await click(".model-picker-popover [role=option]");
   await until(() => evaluate("document.querySelector('input[name=model]').value==='fixture-settings-draft'"), "custom model draft selected");
-  await textButton("长期记忆", settingsNav); await textButton("模型", settingsNav);
+  await textButton("知识库", settingsNav); await textButton("模型", settingsNav);
   if (!await evaluate("document.querySelector('input[name=model]').value==='fixture-settings-draft'&&document.querySelectorAll('.preferences-panel:not([hidden])').length===1")) throw new Error("Category navigation lost draft or exposed multiple panels");
   await until(() => evaluate("!document.querySelector('[data-model-settings] button.primary').disabled"), "model form ready");
   await textButton("保存配置", "document.querySelector('[data-model-settings]')");
@@ -432,7 +432,7 @@ try {
   await until(async () => (await api("state")).config.default_model === "fixture-reasoning");
   if (await evaluate("/个人工作空间|后端连接|高级设置|系统信息/.test(document.body.innerText)")) throw new Error("Removed technical UI still visible");
   await geometry(); await screenshot("settings-model-light");
-  await textButton("长期记忆", settingsNav);
+  await textButton("知识库", settingsNav);
   await screenshot("settings-memory-light");
   await click(".workspace-account-name"); await textButton("切换深色模式", "document.querySelector('.account-menu')");
   await geometry(); await screenshot("settings-memory-dark");

@@ -1,5 +1,6 @@
 import { MatterBuilder, matterProjects } from './matter-builder.ts';
-import { matterBook, projectKeyOf, REFERENCE, type MatterHub } from './matters.ts';
+import { matterBook, projectResolver } from './matter-projects.ts';
+import { REFERENCE, type MatterHub } from './matters.ts';
 import { DAY_MS } from '../../shared/cli-timeline.ts';
 import { looksSecret } from '../../shared/secrets.ts';
 import { assistantCompletion } from './assistant-model.ts';
@@ -8,8 +9,6 @@ import type { MemoryModule } from './memory.ts';
 import { reconcileNexAgentSummaryDocs } from './unified-memory.ts';
 
 export const NEXAGENT_INTERVAL_MS = 10 * 60_000;
-
-export { projectOf } from './matters.ts';
 
 /** What NexAgent coding sessions leave behind: one page per matter in a book per project (matter-builder.ts), and the entry a new session starts with. */
 export class NexAgentMemory {
@@ -51,7 +50,7 @@ export class NexAgentMemory {
 
   async autoContext(cwd: unknown, initialPrompt?: string, mode: 'index' | 'recall' | 'none' = 'index', signal?: AbortSignal): Promise<string> {
     if (mode === 'none' || signal?.aborted || !this.readMemorySettings().enabled || (initialPrompt && looksSecret(initialPrompt))) return '';
-    const key = projectKeyOf(cwd);
+    const key = projectResolver(this.store)(cwd);
     const rules = this.store.all(`SELECT title FROM workspace_memories WHERE workspace_id=? AND owner_user_id=?
       AND kind='rule' AND status='active' AND sensitivity!='restricted' AND (scope='workspace' OR (scope='project' AND project_key=?))
       ORDER BY updated_at DESC,id LIMIT 12`, this.store.workspace, this.store.owner, key);

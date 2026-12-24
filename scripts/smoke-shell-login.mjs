@@ -122,7 +122,7 @@ try {
     await until(() => first.evaluate("document.querySelector('.model-picker-popover')?.textContent.includes('fixture-reasoning')"));
     await first.command('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
     await first.evaluate("window.fetch=window.fixtureFetch;delete window.fixtureFetch;true");
-    await first.evaluate("document.querySelector('button[aria-label=\"显示 API Key\"]').click();[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='长期记忆').click();true");
+    await first.evaluate("document.querySelector('button[aria-label=\"显示 API Key\"]').click();[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='知识库').click();true");
     await first.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='模型').click();true");
     if (!await first.evaluate("document.querySelector('input[name=apiKey]').type==='password'&&document.querySelector('input[name=apiKey]').value==='synthetic-catalog-key'")) throw new Error("Category navigation exposed or lost the key");
     await first.evaluate("(()=>{const el=document.querySelector('input[name=endpoint]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'https://other.example.test/v1');el.dispatchEvent(new Event('input',{bubbles:true}));})()");
@@ -168,10 +168,7 @@ try {
     writeFileSync(path.resolve("release/client-executor-verification", file), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
   }
   cases.push("minimal-settings-copy");
-  // Standalone 长期记忆 tab was removed in 390eb1743; in 1d4d7cacf it moved under 模型 -> 记忆与压缩.
-  if (await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].some(button=>button.textContent==='长期记忆')")) throw new Error("Standalone memory tab remains");
-  await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='模型').click();true");
-  await second.evaluate("document.querySelector('button[data-model-entry=memory]')?.click();true");
+  await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='知识库').click();true");
   await until(() => second.evaluate("!!document.querySelector('input[name=personalMemoryEnabled]:not(:disabled)')"));
   mkdirSync(path.resolve("release/personal-client-mac"), { recursive: true });
   writeFileSync(path.resolve("release/personal-client-mac/shell-settings.png"), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));

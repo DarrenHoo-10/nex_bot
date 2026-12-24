@@ -87,7 +87,8 @@ for (const [name, id, x, y, width, tilt] of [["NexBotMark", "blue", 41.4, 54.2, 
   ctx.rotate(tilt * Math.PI / 180);
   ctx.drawImage(eyes, -w / 2, -h / 2, w, h);
   writeFileSync(`public/brand/${name === "NexBotMark" ? "nexbot" : "nexagent"}-mark.webp`, resize(mark, 256).toBuffer("image/webp", 92));
-  writeFileSync(`${marks}/${name}.imageset/${name}.png`, pngAt(mark, 256));
+  // The Apple apps draw NexAgent from the companion layers, so only NexBot needs an asset.
+  if (name === "NexBotMark") writeFileSync(`${marks}/NexBotMark.imageset/NexBotMark.png`, pngAt(mark, 256));
 }
 
 const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];

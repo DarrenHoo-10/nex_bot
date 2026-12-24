@@ -1053,6 +1053,10 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || !value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         deviceArg = value;
+      } else if (name === "account") {
+        if (sub !== "start" && sub !== "models") return null;
+        const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
+        if (!value || !value.trim() || (eq < 0 && value.startsWith("--"))) return null;
       } else if (name === "in") {
         if (sub !== "start" || inArg !== undefined) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];

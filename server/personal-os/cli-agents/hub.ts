@@ -55,6 +55,7 @@ import {
   parseDeviceCliMessage,
   type CliAgentsCapability,
   type CliAnswerDecision,
+  type CliAccountApi,
   type CliAccountEngine,
   type CliAccountUpsertInput,
   type CliAccountView,
@@ -250,7 +251,7 @@ const SECRET_HELD_MAX = 32;
 const MAX_REQUEST_MS = 2 * 3_600_000;
 const SESSION_COLUMNS = [
   "device_id", "engine", "native_id", "config_dir", "cwd", "title", "git_branch", "state", "waiting_for",
-  "live_in", "terminal", "model", "cli_version", "last_activity_at", "account_id",
+  "live_in", "terminal", "model", "cli_version", "last_activity_at", "account_id", "repo_root",
 ] as const;
 
 const asKey = (value: string) => value as CliSessionKey;
@@ -392,7 +393,7 @@ export class CliAgentHub {
   private readonly sendVia = new Map<string, CliSendVia>();
   /** Device-reported effort for sessions without a Core-recorded choice; volatile with the connection. */
   private readonly reportedEfforts = new Map<string, string>();
-  /** `repoRoot` and `forkOf` have no column either (no migration): same lifetime as `sendVia`. */
+  /** What the device reported last: same lifetime as `sendVia`. The matter pages read `repoRoot` from its column. */
   private readonly placement = new Map<string, { repoRoot?: string; forkOf?: string; sideOf?: string }>();
   /** what each session's last request carried; it changes every turn, so it is kept here and not in the table */
   private readonly contexts = new Map<string, CliContextUsage>();
@@ -1561,8 +1562,9 @@ export class CliAgentHub {
           this.sessionLiveGens.delete(key);
           droppedManagedKeys.add(key);
         }
-        const values = this.columnsOf(deviceId, wire);
         const previous = existing.get(key);
+        // The device looks the repository up in the background, so an announcement without it takes nothing back.
+        const values = { ...this.columnsOf(deviceId, wire), repo_root: wire.repoRoot ?? (previous?.cwd === wire.cwd ? previous.repo_root : null) ?? null };
         const reportedCreated = wire.createdAt !== undefined && wire.createdAt > 0 ? wire.createdAt : null;
         const previousCreated = previous?.created_at == null ? null : Number(previous.created_at);
         const nextCreated = reportedCreated ?? previousCreated;
@@ -3060,6 +3062,8 @@ export class CliAgentHub {
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
           : op === "auth_submit"
             ? { flowId: (parsed as CliOpArgs["auth_submit"]).flowId, redacted: true }
+            : op === "account_upsert" && (parsed as CliOpArgs["account_upsert"]).api?.key
+              ? { ...(parsed as CliOpArgs["account_upsert"]), api: { ...(parsed as CliOpArgs["account_upsert"]).api, key: "redacted" } }
             : op === "start" && (parsed as CliOpArgs["start"]).handoffContext !== undefined
               ? { ...(parsed as CliOpArgs["start"]), handoffContext: `<${(parsed as CliOpArgs["start"]).handoffContext!.length} chars>` }
               : parsed;
@@ -3356,8 +3360,20 @@ export class CliAgentHub {
   }
 
   async upsertAccount(actor: string, deviceId: string, input: CliAccountUpsertInput): Promise<CliOpResult["account_upsert"]> {
-    this.requireFeature(deviceId, "accounts");
+    this.requireFeature(deviceId, input.api || input.team !== undefined ? "accountApi" : "accounts");
     return this.op(actor, deviceId, null, "account_upsert", input);
+  }
+
+  async scanShellAccounts(actor: string, deviceId: string): Promise<CliOpResult["account_shell_scan"]> {
+    this.requireFeature(deviceId, "accountShell");
+    return this.op(actor, deviceId, null, "account_shell_scan", {});
+  }
+
+  async importShellAccounts(actor: string, deviceId: string, ids: string[]): Promise<CliOpResult["account_shell_import"]> {
+    this.requireFeature(deviceId, "accountShell");
+    const result = await this.op(actor, deviceId, null, "account_shell_import", { ids });
+    this.onAccountsMessage(deviceId, result.accounts);
+    return result;
   }
 
   async removeAccount(actor: string, deviceId: string, accountId: string): Promise<CliOpResult["account_remove"]> {
@@ -3910,6 +3926,8 @@ export class CliAgentHub {
         status: row.status as CliAccountView["status"],
         ...(row.status_detail !== null && row.status_detail !== undefined ? { statusDetail: String(row.status_detail) } : {}),
         ...(weekly ? { weekly } : {}),
+        ...(typeof row.api_json === "string" ? { api: JSON.parse(row.api_json) as CliAccountApi } : {}),
+        ...(row.team === 1 ? { team: true } : {}),
       };
     });
   }
@@ -3933,6 +3951,8 @@ export class CliAgentHub {
           status: acc.status,
           status_detail: acc.statusDetail ?? null,
           quota_json: acc.weekly?.length ? JSON.stringify(acc.weekly) : null,
+          api_json: acc.api ? JSON.stringify(acc.api) : null,
+          team: acc.team ? 1 : 0,
           updated_at: ts,
         });
       }

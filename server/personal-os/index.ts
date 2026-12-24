@@ -67,7 +67,8 @@ import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
 import { KnowledgeReminders } from "./knowledge-reminders.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
-import { NexAgentMemory, projectOf } from "./nexagent-memory.ts";
+import { projectOf, projectResolver } from "./matter-projects.ts";
+import { NexAgentMemory } from "./nexagent-memory.ts";
 import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
@@ -1755,7 +1756,7 @@ export async function createPersonalApp(options: AppOptions) {
         }
         const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
         if (written !== undefined) { changed(); json(response, 200, written); return; }
-        json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
+        json(response, 200, await bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
       }
       if (url.pathname === "/api/memory/items" || url.pathname.startsWith("/api/memory/items/") || url.pathname === "/api/memory/auto-context") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有管理记忆的权限");
@@ -1804,10 +1805,7 @@ export async function createPersonalApp(options: AppOptions) {
           const normalizedProject = rawExplicitProject
             ? normalizeProjectKey(rawExplicitProject)
             : typeof data.cwd === "string" && data.cwd.trim()
-              ? (() => {
-                  const p = projectOf(data.cwd);
-                  return p === "未知项目" ? null : normalizeProjectKey(p, { fromPath: true });
-                })()
+              ? projectResolver(store)(data.cwd)
               : null;
           if (sourceKind === "session_auto" && data.scope !== "workspace" && !normalizedProject) {
             json(response, 200, { created: false, skipped: "no_project" }); return;

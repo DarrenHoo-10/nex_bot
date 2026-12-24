@@ -453,6 +453,13 @@ CREATE TABLE IF NOT EXISTS cli_team_call_receipts (
 CREATE INDEX IF NOT EXISTS cli_team_call_receipts_updated ON cli_team_call_receipts(updated_at);
 `;
 
+/** Migration 133: which accounts are an endpoint and key, and which of them lead agents may use.
+ * The key stays on the computer; `api_json` has the endpoint, the model and the key's last characters. */
+export const cliAccountApiSchema = `
+ALTER TABLE cli_agent_accounts ADD COLUMN api_json TEXT;
+ALTER TABLE cli_agent_accounts ADD COLUMN team INTEGER NOT NULL DEFAULT 0 CHECK (team IN (0,1));
+`;
+
 /** Migration 101: per-device CLI account metadata cache, logical session segments
  * (for in-place cross-account switching / handoff), and synthetic switch events.
  * Account credentials stay strictly on the device node; never stored here. */

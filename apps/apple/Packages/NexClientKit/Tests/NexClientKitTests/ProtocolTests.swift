@@ -110,6 +110,31 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(s.activityItems)
     }
 
+    func testMemoryFeedAndDetailAllowNewWireValues() throws {
+        let fields = """
+        "id":"document:1","project":"p","title":"标题","conclusion":"","open":"","updatedAt":1,
+        "saved":true,"scope":"future","assistants":[],"can":["fix","future"]
+        """
+        let feed = try decode(MemoryFeed.self, """
+        {"enabled":true,"revision":"r","items":[{\(fields)}],
+         "projects":[{"key":"p","kind":"future","name":"项目","cover":"future","count":1}]}
+        """)
+        XCTAssertEqual(feed.projects.first?.cover, .notes)
+        XCTAssertEqual(feed.items.first?.scope, .restricted)
+        XCTAssertEqual(feed.items.first?.can, ["fix", "future"])
+        let detail = try decode(MemoryDetail.self, """
+        {\(fields),"sections":[],"blocks":[{"id":"b","kind":"future","text":"body","sourceIds":[]}],
+         "origins":[{"title":"讨论","at":1,"sessionKey":"s"}],
+         "page":{"bookId":"b","chapterId":"c","documentId":"1"}}
+        """)
+        XCTAssertEqual(detail.entry.id, feed.items.first?.id)
+        XCTAssertEqual(detail.blocks.first?.kind, .paragraph)
+        XCTAssertEqual(detail.origins.first?.sessionKey, "s")
+        XCTAssertEqual(detail.page?.documentId, "1")
+        let hit = try decode(LibrarySearchHit.self, #"{"memoryId":"document:1","title":"标题","snippet":"摘要"}"#)
+        XCTAssertEqual(hit.memoryId, detail.entry.id)
+    }
+
     func testLibraryReminderShortcutAndMinimalTogglePayload() throws {
         let legacy = try decode(MemoryShelf.self, #"{"enabled":true,"composeEnabled":false,"revision":"r","pendingCount":0,"books":[]}"#)
         XCTAssertNil(legacy.remindersAvailable)

@@ -48,7 +48,18 @@ export const CLI_ACCOUNT_LIMITS = {
   submitValue: 16_384,
   error: 500,
   handoffContext: 24_000,
+  apiKey: 4096,
+  model: 200,
+  keyHint: 8,
+  shellImports: 64,
 } as const;
+
+/** The CLIs that can run on a custom endpoint and key instead of a sign-in. */
+export const CLI_API_ENGINES = ["codex", "claude"] as const;
+
+export function supportsCliApi(engine: CliAccountEngine): engine is (typeof CLI_API_ENGINES)[number] {
+  return (CLI_API_ENGINES as readonly string[]).includes(engine);
+}
 
 export const CLI_ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -75,6 +86,34 @@ export interface CliAccountWeeklyWindow {
   observedAt: number;
 }
 
+/** An API configuration as other devices see it. The key itself never leaves the computer that runs it. */
+export interface CliAccountApi {
+  baseUrl: string;
+  /** The key's last characters, to tell two keys apart. */
+  keyHint: string;
+  model?: string;
+}
+
+/** Endpoint, key and model as typed. An omitted key keeps the saved one. */
+export interface CliAccountApiInput {
+  baseUrl: string;
+  key?: string;
+  model?: string;
+}
+
+/** One shell alias or function that starts a CLI with its own endpoint and key. */
+export interface CliShellImport {
+  id: string;
+  /** The name typed in the terminal. */
+  name: string;
+  engine: CliAccountEngine;
+  baseUrl: string;
+  keyHint: string;
+  model?: string;
+  /** Already saved with this endpoint and key. */
+  added: boolean;
+}
+
 export interface CliAccountView {
   id: string;
   deviceId?: string;
@@ -89,6 +128,10 @@ export interface CliAccountView {
   status: CliAccountStatus;
   statusDetail?: string;
   weekly?: CliAccountWeeklyWindow[];
+  /** Set when this account is an endpoint and key rather than a sign-in. */
+  api?: CliAccountApi;
+  /** Lead agents may pick this account for their workers. The default account is always available to them. */
+  team?: boolean;
 }
 
 export interface CliAuthFlowView {
@@ -113,6 +156,8 @@ export interface CliAccountUpsertInput {
   sharedHome?: boolean;
   configDir?: string;
   mainDir?: string;
+  api?: CliAccountApiInput;
+  team?: boolean;
 }
 
 export interface CliAuthStartInput {
@@ -148,6 +193,58 @@ const optInt = (o: Rec, k: string, min: number, max: number): number | undefined
   !has(o, k) ? undefined : int(o[k], min, max);
 const oneOf = <T extends string>(v: unknown, list: readonly T[]): T | null =>
   typeof v === "string" && (list as readonly string[]).includes(v) ? (v as T) : null;
+
+/** The base URL a CLI appends its own paths to, or null. Credentials, queries and fragments are refused. */
+export function cliApiBaseUrl(value: unknown): string | null {
+  const raw = str(value, CLI_ACCOUNT_LIMITS.url, 1)?.trim();
+  if (!raw || /\s/.test(raw)) return null;
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.search || url.hash) return null;
+  return url.href.replace(/\/+$/, "");
+}
+
+function parseApi(value: unknown): CliAccountApi | null {
+  if (!isRec(value)) return null;
+  const baseUrl = cliApiBaseUrl(value.baseUrl);
+  const keyHint = str(value.keyHint, CLI_ACCOUNT_LIMITS.keyHint);
+  const model = optStr(value, "model", CLI_ACCOUNT_LIMITS.model, 1);
+  if (!baseUrl || keyHint === null || model === null) return null;
+  return clean({ baseUrl, keyHint, model });
+}
+
+function parseApiInput(value: unknown): CliAccountApiInput | null {
+  if (!isRec(value)) return null;
+  const baseUrl = cliApiBaseUrl(value.baseUrl);
+  const key = optStr(value, "key", CLI_ACCOUNT_LIMITS.apiKey, 1);
+  const model = optStr(value, "model", CLI_ACCOUNT_LIMITS.model);
+  if (!baseUrl || key === null || model === null) return null;
+  // Sent as an HTTP header, so nothing outside visible ASCII can be right.
+  if (key !== undefined && !/^[\x21-\x7e]+$/.test(key.trim())) return null;
+  if (model !== undefined && !/^[\x21-\x7e]*$/.test(model.trim())) return null;
+  return clean({ baseUrl, key: key?.trim(), model: model?.trim() });
+}
+
+export function parseCliShellImports(value: unknown): CliShellImport[] | null {
+  if (!Array.isArray(value) || value.length > CLI_ACCOUNT_LIMITS.shellImports) return null;
+  const out: CliShellImport[] = [];
+  for (const entry of value) {
+    const api = parseApi(entry);
+    if (!api || !isRec(entry)) return null;
+    const id = str(entry.id, CLI_ACCOUNT_LIMITS.flowId, 1);
+    const name = str(entry.name, CLI_ACCOUNT_LIMITS.name, 1);
+    const engine = oneOf(entry.engine, CLI_API_ENGINES);
+    if (!id || !name || !engine || typeof entry.added !== "boolean") return null;
+    out.push({ id, name, engine, ...api, added: entry.added });
+  }
+  return out;
+}
+
+export function parseCliShellImportIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || !value.length || value.length > CLI_ACCOUNT_LIMITS.shellImports) return null;
+  const ids = value.map((id) => str(id, CLI_ACCOUNT_LIMITS.flowId, 1));
+  return ids.every((id): id is string => id !== null) ? [...new Set(ids)] : null;
+}
 
 export function parseCliAccountWeeklyWindow(value: unknown): CliAccountWeeklyWindow | null {
   if (!isRec(value)) return null;
@@ -194,6 +291,8 @@ export function parseCliAccountView(value: unknown): CliAccountView | null {
       weekly.push(parsed);
     }
   }
+  const api = has(value, "api") ? parseApi(value.api) : undefined;
+  if (api === null || (has(value, "team") && typeof value.team !== "boolean")) return null;
   return clean({
     id: value.id,
     deviceId,
@@ -207,6 +306,8 @@ export function parseCliAccountView(value: unknown): CliAccountView | null {
     status,
     statusDetail,
     weekly,
+    api,
+    team: value.team === true ? true : undefined,
   });
 }
 
@@ -275,6 +376,9 @@ export function parseCliAccountUpsertInput(value: unknown): CliAccountUpsertInpu
   const mainDir = optStr(value, "mainDir", CLI_ACCOUNT_LIMITS.dir);
   if (id === null || !engine || !name || !name.trim() || configDir === null || mainDir === null) return null;
   if (has(value, "sharedHome") && typeof value.sharedHome !== "boolean") return null;
+  if (has(value, "team") && typeof value.team !== "boolean") return null;
+  const api = has(value, "api") ? parseApiInput(value.api) : undefined;
+  if (api === null || (api && !supportsCliApi(engine))) return null;
   return clean({
     id,
     engine,
@@ -282,6 +386,8 @@ export function parseCliAccountUpsertInput(value: unknown): CliAccountUpsertInpu
     sharedHome: value.sharedHome as boolean | undefined,
     configDir,
     mainDir,
+    api,
+    team: value.team as boolean | undefined,
   });
 }
 

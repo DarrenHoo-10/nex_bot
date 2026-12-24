@@ -9,7 +9,6 @@ export type ReadingTarget = {
   chapterId?: string;
   blockId?: string;
   sourceId?: string;
-  preferChange?: boolean;
   query?: string;
   notice?: string;
   /** `still`: the page was replaced under the reader, so the keyboard focus stays where it is. */
@@ -26,10 +25,10 @@ export function useLibraryControls(controls: LibraryControls, active: boolean, b
   }, [controls, active, back, find]);
 }
 
-export function postLibrary<K extends Exclude<keyof LibraryRequests, "shelf" | "book">>(
+export function postLibrary<K extends Exclude<keyof LibraryRequests, "shelf" | "book" | "collected" | "memories" | "memory">>(
   path: K, body: LibraryRequests[K]["body"], signal?: AbortSignal,
 ) {
-  return api<LibraryRequests[K]["response"]>(`memory/library/${path}`, body, signal);
+  return api<LibraryRequests[K]["response"]>(`memory/library/${path}`, body, signal, "POST", path === "memory-delete");
 }
 
 export function statusOf(error: unknown) {
@@ -43,11 +42,10 @@ export const origins = {
   tool: "工具记录", conversation: "对话提取", nexagent: "NexAgent", manual: "手动添加",
 };
 
-/** Reading preferences, set in Settings → 长期记忆 → 知识库 (user, 12-17: no settings inside the library).
+/** Reading preferences, set in Settings → 通用 (user, 12-17: no settings inside the library).
  * Light and dark follow NexBot's appearance. */
 interface Preferences {
   size: 15 | 16 | 18;
-  wide: boolean;
 }
 export interface LibrarySettings {
   prefs: Preferences;
@@ -60,9 +58,8 @@ function loadPreferences(): Preferences {
     const value = JSON.parse(localStorage.getItem(preferencesKey) || "{}");
     return {
       size: value?.size === 15 || value?.size === 18 ? value.size : 16,
-      wide: value?.wide === true,
     };
-  } catch { return { size: 16, wide: false }; }
+  } catch { return { size: 16 }; }
 }
 
 export function useLibrarySettings() {
@@ -89,6 +86,13 @@ export function Highlight({ text, query }: { text: string; query?: string }) {
   const phrase = query?.trim().toLowerCase();
   if (!phrase) return text;
   const lower = text.toLowerCase(), nodes: ReactNode[] = [];
+  // Core also returns partial matches split on punctuation or spaces.
+  if (!lower.includes(phrase)) {
+    const terms = phrase.split(/[\s\p{P}]+/u).filter(Boolean);
+    if (!terms.length || terms[0] === phrase) return text;
+    const parts = terms.sort((a, b) => b.length - a.length).map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    return text.split(new RegExp("(" + parts.join("|") + ")", "iu")).map((part, i) => i % 2 ? <mark key={i}>{part}</mark> : part);
+  }
   let start = 0;
   for (let index = lower.indexOf(phrase); index >= 0; index = lower.indexOf(phrase, start)) {
     nodes.push(text.slice(start, index));

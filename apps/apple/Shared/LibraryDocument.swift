@@ -23,7 +23,7 @@ struct LibraryBookmark {
     let chapterID, blockID: String?
     let sourceID: String?
     var openedSource = false
-    let preferChange, fromSearch: Bool
+    let fromSearch: Bool
     var resume: LibraryBookmark?
     var focus = false
     var outline = true
@@ -31,9 +31,9 @@ struct LibraryBookmark {
     var editing = false
 
     init(bookID: String, chapterID: String? = nil, blockID: String? = nil, sourceID: String? = nil,
-         preferChange: Bool = false, fromSearch: Bool = false) {
+         fromSearch: Bool = false) {
         self.bookID = bookID; self.chapterID = chapterID; self.blockID = blockID; self.sourceID = sourceID
-        self.preferChange = preferChange; self.fromSearch = fromSearch
+        self.fromSearch = fromSearch
     }
 }
 
@@ -43,22 +43,21 @@ struct LibraryMatch: Equatable {
     let textLength: Int
 }
 
-/// Only two inline constructs are recognized. In particular no link, HTML, file
-/// path, image or instruction supplied by a memory can become an action here.
+/// Only locally resolved page indices and numbered citations become links.
 struct LibraryInline {
     let plain: String
     let styled: AttributedString
 
-    init(_ raw: String, verbatim: Bool = false) {
-        guard !verbatim, raw.contains("**") || raw.contains("`") else {
+    init(_ raw: String, verbatim: Bool = false, links: LibraryPageLinks = .init()) {
+        guard !verbatim, raw.contains("**") || raw.contains("`") || raw.contains("[[") else {
             plain = raw; styled = AttributedString(raw); return
         }
         var result = AttributedString()
         var start = raw.startIndex
-        for match in raw.matches(of: /\*\*(.+?)\*\*|`([^`]+)`/) {
+        for match in raw.matches(of: /\*\*(.+?)\*\*|`([^`\n]+)`|\[\[([^\[\]\r\n]+)\]\]/) {
             result.append(AttributedString(String(raw[start..<match.range.lowerBound])))
             if let strong = match.output.1 {
-                var fragment = LibraryInline(String(strong)).styled
+                var fragment = LibraryInline(String(strong), links: links).styled
                 fragment.inlinePresentationIntent = .stronglyEmphasized
                 result.append(fragment)
             } else if let code = match.output.2 {
@@ -66,6 +65,18 @@ struct LibraryInline {
                 fragment.inlinePresentationIntent = .code
                 fragment.backgroundColor = Theme.wash
                 fragment.foregroundColor = Theme.dynamic(light: 0xB3403B, dark: 0xFFAEA2)
+                result.append(fragment)
+            } else if let wiki = match.output.3 {
+                let pieces = wiki.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                let target = pieces[0].trimmingCharacters(in: .whitespaces)
+                let label = pieces.count == 2 ? pieces[1].trimmingCharacters(in: .whitespaces) : ""
+                let page = links.resolve(target)
+                var fragment = AttributedString(label.isEmpty ? (page?.title ?? target) : label)
+                if let page {
+                    fragment.link = URL(string: "nxb-page://chapter/\(page.index)")
+                    fragment.foregroundColor = Theme.brandInk
+                    fragment.underlineStyle = .single
+                }
                 result.append(fragment)
             }
             start = match.range.upperBound
@@ -117,15 +128,17 @@ struct LibraryLine: Identifiable {
     let citations: [Int]
     let changed: Bool
     let heading: Bool
+    let emptyOverview: Bool
 
     init(_ id: Int, _ location: LibraryLocation, chapter: Int? = nil, title: String, block: LibraryBlock? = nil,
-         citations: [Int] = [], changed: Bool = false) {
+         citations: [Int] = [], changed: Bool = false, links: LibraryPageLinks = .init(), emptyOverview: Bool = false) {
         self.id = id; self.location = location; self.chapter = chapter; kind = block?.kind
+        self.emptyOverview = emptyOverview
         self.citations = citations; self.changed = changed
         let isLinks: Bool = { if case .chapterLinks = location { return true }; return false }()
         heading = !isLinks && (block == nil || block?.kind == .heading)
-        content = LibraryInline(title, verbatim: block == nil || block?.kind == .code || block?.kind == .template)
-        cells = (block?.rows ?? []).map { $0.map { LibraryInline($0) } }
+        content = LibraryInline(title, verbatim: block == nil || block?.kind == .code || block?.kind == .template, links: links)
+        cells = (block?.rows ?? []).map { row in row.map { LibraryInline($0, links: links) } }
     }
 
     func matches(_ term: String) -> [LibraryMatch] {
@@ -151,19 +164,26 @@ struct LibraryDocument {
     init(_ book: LibraryBook) {
         self.book = book
         let numbers = Dictionary(book.sourceIds.enumerated().map { ($0.element, $0.offset + 1) }, uniquingKeysWith: min)
+        let links = LibraryPageLinks(book)
         var rows = [LibraryLine(0, .title, title: book.title)]
         for (index, chapter) in book.chapters.enumerated() {
-            rows.append(LibraryLine(rows.count, .chapter(chapter.id), chapter: index, title: "\(index + 1). \(chapter.title)"))
-            var section = 0
+            let overview = book.wikiBook == true && chapter.isIndex == true
+            let name = overview ? "总览" : chapter.title
+            let blocks = book.wikiBook == true ? LibraryMarkdown.readingBlocks(chapter, bookTitle: book.title) : chapter.blocks
             let changed = Set(chapter.changedBlockIds)
-            for block in chapter.blocks {
+            let changedHeading = chapter.unread && !changed.isEmpty && !blocks.contains { changed.contains($0.id) }
+            let label = book.chapters.count > 1 ? "\(index + 1). \(name)" : name
+            rows.append(LibraryLine(rows.count, .chapter(chapter.id), chapter: index, title: label,
+                                    changed: changedHeading, emptyOverview: overview && blocks.isEmpty))
+            var section = 0
+            for block in blocks {
                 if block.kind == .heading { section += 1 }
-                let title = (block.kind == .heading ? "\(index + 1).\(section) " : "") + block.text
+                let title = (book.chapters.count > 1 && block.kind == .heading ? "\(index + 1).\(section) " : "") + block.text
                 let citations = block.sourceIds.compactMap { numbers[$0] }
                 rows.append(LibraryLine(rows.count, .block(chapter.id, block.id), chapter: index, title: title, block: block,
-                                        citations: citations, changed: chapter.unread && changed.contains(block.id)))
+                                        citations: citations, changed: chapter.unread && changed.contains(block.id), links: links))
             }
-            if !(chapter.outLinks?.isEmpty ?? true) || !(chapter.backLinks?.isEmpty ?? true) {
+            if chapter.backLinks?.isEmpty == false {
                 rows.append(LibraryLine(rows.count, .chapterLinks(chapter.id), chapter: index, title: ""))
             }
         }
@@ -188,10 +208,6 @@ struct LibraryDocument {
             return LibraryBookmark(location: line.location)
         }
         if let id = route.chapterID {
-            if route.preferChange, let line = lines.first(where: { line in
-                guard let index = line.chapter else { return false }
-                return line.changed && book.chapters[index].id == id
-            }) { return LibraryBookmark(location: line.location) }
             return LibraryBookmark(location: .chapter(id))
         }
         if route.fromSearch { return LibraryBookmark(location: .title) }
@@ -235,12 +251,12 @@ struct LibraryLineView: View {
     let size, width: CGFloat
     let match: LibraryMatch?
     let saved, saving: Bool
+    let edit: (() -> Void)?
     let toggleSaved: () -> Void
     let open: (LibraryRoute) -> Void
-    @State private var checked: Set<Int> = []
     @State private var hovering = false
     @FocusState private var starFocused: Bool
-    @State private var copied = false
+    @FocusState private var editFocused: Bool
 
     private var highlight: Range<Int>? { match?.row == -1 ? match?.range : nil }
     private var headingSize: CGFloat { (width <= 640 ? 23 : 26) * size / 16 }
@@ -249,10 +265,17 @@ struct LibraryLineView: View {
         Group {
             switch line.location {
             case .title: title
-            case .chapter: chapter
+            case .chapter:
+                VStack(alignment: .leading, spacing: 16) {
+                    chapter
+                    if line.emptyOverview {
+                        Text("还没有内容").font(Theme.font(size)).foregroundStyle(Theme.muted)
+                        if let edit { Button("开始写", action: edit).primaryProminentButton() }
+                    }
+                }
             case .chapterLinks: chapterWikiLinks
             case .related: related
-            case .block: blockBody
+            case .block: LibraryBlockView(line: line, size: size, width: width, match: match)
             }
         }
         .frame(width: width, alignment: .leading)
@@ -262,9 +285,13 @@ struct LibraryLineView: View {
 
     private var title: some View {
         VStack(alignment: .leading, spacing: 14) {
-            line.content.text(size: size, highlight: highlight)
-                .font(Theme.font(size * (width <= 640 ? 1.875 : 2.1875), weight: .semibold))
-                .accessibilityAddTraits(.isHeader).textSelection(.enabled)
+            HStack(spacing: 8) {
+                line.content.text(size: size, highlight: highlight)
+                    .font(Theme.font(size * (width <= 640 ? 1.875 : 2.1875), weight: .semibold))
+                    .accessibilityAddTraits(.isHeader).textSelection(.enabled)
+                editButton
+                Spacer(minLength: 0)
+            }.contentShape(Rectangle()).onHover { hovering = $0 }
             HStack(spacing: 7) {
                 BrandMark(size: 20)
                 Text("NexBot").fontWeight(.medium)
@@ -286,10 +313,24 @@ struct LibraryLineView: View {
         #endif
     }
 
+    @ViewBuilder private var editButton: some View {
+        if let edit {
+            Button(action: edit) {
+                Image(systemName: "pencil").font(.system(size: size)).foregroundStyle(Theme.muted)
+                    .frame(width: 38, height: 38).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).focused($editFocused).help("编辑").accessibilityLabel("编辑")
+            #if os(macOS)
+            .opacity(hovering || editFocused ? 1 : 0)
+            #endif
+        }
+    }
+
     private var chapter: some View {
         HStack(spacing: 8) {
             line.content.text(size: size, highlight: highlight)
                 .font(Theme.font(headingSize, weight: .semibold)).accessibilityAddTraits(.isHeader).textSelection(.enabled)
+            editButton
             Button(action: toggleSaved) {
                 Image(systemName: saved ? "star.fill" : "star").font(.system(size: size))
                     .foregroundStyle(saved ? Theme.approval : Theme.muted)
@@ -304,36 +345,17 @@ struct LibraryLineView: View {
     @ViewBuilder private var chapterWikiLinks: some View {
         if let chapterIdx = line.chapter, book.chapters.indices.contains(chapterIdx) {
             let current = book.chapters[chapterIdx]
-            let wikiOut = current.outLinks ?? []
             let wikiBack = current.backLinks ?? []
-            VStack(alignment: .leading, spacing: 10) {
-                if !wikiOut.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("关联页面").font(Theme.font(max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
-                        ForEach(wikiOut.indices, id: \.self) { index in
-                            let link = wikiOut[index]
-                            Button { open(LibraryRoute(bookID: link.bookId, chapterID: link.chapterId)) } label: {
-                                Label(link.linkText.isEmpty ? link.title : link.linkText, systemImage: "link")
-                                    .font(Theme.font(max(13, size * 0.9)))
-                            }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
-                        }
-                    }
-                }
-                if !wikiBack.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("被引用").font(Theme.font(max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
-                        ForEach(wikiBack.indices, id: \.self) { index in
-                            let link = wikiBack[index]
-                            Button { open(LibraryRoute(bookID: link.bookId, chapterID: link.chapterId)) } label: {
-                                Label(link.title, systemImage: "arrow.turn.up.left")
-                                    .font(Theme.font(max(13, size * 0.9)))
-                            }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("被引用").font(Theme.font(max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
+                ForEach(wikiBack.indices, id: \.self) { index in
+                    let link = wikiBack[index]
+                    Button { open(LibraryRoute(bookID: link.bookId, chapterID: link.chapterId)) } label: {
+                        Text(verbatim: link.pageSlug == "index" ? "总览" : link.title).font(Theme.font(max(13, size * 0.9)))
+                    }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                 }
             }
-            .padding(.top, 8)
-            .padding(.bottom, 4)
+            .padding(.top, 8).padding(.bottom, 4)
         }
     }
 
@@ -349,12 +371,23 @@ struct LibraryLineView: View {
         }
     }
 
+}
+
+/// Shared by the reader and the local editor preview.
+struct LibraryBlockView: View {
+    let line: LibraryLine
+    let size, width: CGFloat
+    let match: LibraryMatch?
+    @State private var checked: Set<Int> = []
+    @State private var copied = false
+    private var highlight: Range<Int>? { match?.row == -1 ? match?.range : nil }
+
     private var prose: some View {
         line.content.text(size: size, highlight: highlight, citations: line.citations)
             .font(Theme.font(size)).lineSpacing(size * 0.48).textSelection(.enabled)
     }
 
-    @ViewBuilder private var blockBody: some View {
+    @ViewBuilder var body: some View {
         switch line.kind {
         case .heading:
             line.content.text(size: size, highlight: highlight, citations: line.citations)

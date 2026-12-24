@@ -100,6 +100,22 @@ export function saveNewSessionPermission(engine:CliEngine,mode:CliPermissionMode
     localStorage.setItem(newSessionPermissionsKey,JSON.stringify(next));
   }catch{/* lasts for the page */}
 }
+const newSessionAccountsKey="nexagent.new-session.accounts";
+/** The account last picked for each computer and CLI, by `<device>\n<engine>`. Absent means the computer's default. */
+export function getNewSessionAccounts():Record<string,string>{
+  try{
+    const raw=JSON.parse(localStorage.getItem(newSessionAccountsKey)||"{}") as Record<string,unknown>;
+    return Object.fromEntries(Object.entries(raw??{}).filter((entry):entry is [string,string]=>typeof entry[1]==="string"));
+  }catch{return {}}
+}
+export function saveNewSessionAccount(deviceId:string,engine:CliEngine,accountId?:string){
+  try{
+    const next=getNewSessionAccounts();
+    if(accountId)next[`${deviceId}\n${engine}`]=accountId;
+    else delete next[`${deviceId}\n${engine}`];
+    localStorage.setItem(newSessionAccountsKey,JSON.stringify(next));
+  }catch{/* lasts for the page */}
+}
 export function transferGoal(from:string,to:string){
   const goal=getExtras(from).goal;
   if(goal!==null && from!==to)saveExtras(to,{...getExtras(to),goal});

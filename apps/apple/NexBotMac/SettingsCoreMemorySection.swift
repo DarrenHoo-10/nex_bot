@@ -5,7 +5,7 @@ import NexClientKit
 /// 关于用户 is one fact per line; 主题索引 is one "标题 — 一句话 (memory:<id>)" per line.
 struct CoreMemorySection: View {
     let workspace: WorkspaceStore
-    /// The 长期记忆 category is showing: the lines are read on every show and whenever the assistant changes.
+    /// The 知识库 category is showing: the lines are read on every show and whenever the assistant changes.
     let active: Bool
 
     @State private var botID = ""

@@ -209,8 +209,7 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
 
     expect(settingsCss).toMatch(/\.preferences-toggle input::after\s*\{[^}]*background:\s*#fff;/);
     expect(settingsCss).toMatch(/\.preferences-toggle input:checked::after\s*\{[^}]*background:\s*var\(--primary-foreground/);
-    expect(settingsCss).toMatch(/\.knowledge-reminders input\.kr-switch::after\s*\{[^}]*background:\s*#fff;/);
-    expect(settingsCss).toMatch(/\.knowledge-reminders input\.kr-switch:checked::after\s*\{[^}]*background:\s*var\(--primary-foreground/);
+    expect(read("./KnowledgeReminders.tsx")).toContain('<Switch aria-label="主动提醒"');
     expect(settingsCss).not.toContain("var(--on-solid)");
 
     expect(providerSettingsCss).toMatch(/\.provider-switch span::after\s*\{[^}]*background:\s*#fff;/);

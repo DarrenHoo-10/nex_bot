@@ -63,7 +63,7 @@ function ModelForm({ kind, item, onSaved, compact = false }: { kind: Kind; item:
     </fieldset>
   </form>;
   if (!compact) return formBody;
-  return <div className="ms-card ms-ret-card">
+  return <div className="ms-ret-card">
     <div className="ms-row">
       <div className="ms-row-left">
         <div className="ms-row-title-wrap">
@@ -99,7 +99,6 @@ export function RetrievalSettings({ active, compact = false }: { active: boolean
   }, [active]);
   if (compact) {
     return <div className="ms-group" aria-label="记忆检索" data-retrieval-settings>
-      <div className="ms-group-head"><span className="ms-group-label">记忆检索</span></div>
       {error && <p role="alert" className="model-error">{error}</p>}
       {view && <div className="ms-ret-stack"><ModelForm kind="embedding" item={view.embedding} onSaved={setView} compact/><ModelForm kind="rerank" item={view.rerank} onSaved={setView} compact/></div>}
     </div>;
