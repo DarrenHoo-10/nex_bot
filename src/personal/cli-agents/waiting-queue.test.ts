@@ -805,6 +805,25 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(isGuidanceUncertainError({ code: "unknown", status: 502 })).toBe(true);
     expect(isGuidanceUncertainError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isGuidanceUncertainError({ status: 400, code: "invalid" })).toBe(false);
+
+    // Core assistant (Bot) approvals come complete from Core: never truncated/slimmed even over 2000 or 3999 chars
+    const longBotExec = parsePermissionDetail(
+      "device.exec",
+      "",
+      JSON.stringify({ command: "echo " + "a".repeat(4500), cwd: "/Users/fan/work" }),
+    );
+    expect(longBotExec.result).toBe("full");
+    expect(longBotExec.isTruncated).toBe(false);
+    expect(longBotExec.mode).toBe("command");
+
+    const longBotMemory = parsePermissionDetail(
+      "memory.write",
+      "",
+      JSON.stringify({ content: "备".repeat(4200), tags: Array.from({ length: 60 }, (_, i) => `t${i}`) }),
+    );
+    expect(longBotMemory.result).toBe("full");
+    expect(longBotMemory.isTruncated).toBe(false);
+    expect(longBotMemory.mode).toBe("fields");
   });
 
   it("preserves Delete File, Move to, pure rename, multi-file titles/copy, and detects unparseable MultiEdit entries", () => {
