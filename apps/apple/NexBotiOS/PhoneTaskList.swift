@@ -44,12 +44,8 @@ struct PhoneTaskList: View {
                 return view?.phase == .decide && view?.dispatch?.status == .needsUser && view?.dispatch?.id == row.dispatchId
             }
         }
-        // An obsolete needsUser dispatch must not return as a separate action
-        // when its old waiting row is filtered out.
-        if ready {
-            let decisions = Set(live.compactMap { $0.board.dispatchId })
-            snapshot.dispatches.removeAll { $0.status == .needsUser && !decisions.contains($0.id) }
-        }
+        // Dispatches are independent of online attention. A different
+        // permission can occupy the waiting row for the same session.
         let ids = Set(live.map(\.id))
         // A board snapshot can precede its socket card. Keep that row navigable
         // without authorizing a board summary or reviving a known closed request.
