@@ -20,9 +20,33 @@ struct PhoneTaskList: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingLater = false
+    @Environment(Navigation.self) private var nav
+    @Environment(WorkspaceStore.self) private var workspace
+    @AccessibilityFocusState private var focusedRow: String?
+    @FocusState private var keyboardRow: String?
+    @State private var decision: CliBoardDispatch?
+    @State private var armedDecision: CliBoardDispatch?
+
+    private var phone: Bool { AgentSessionLayout.isPhone }
+
+    private var currentBoard: CliBoard {
+        guard phone else { return board }
+        var snapshot = board
+        let live = nav.inbox.items + nav.inbox.later
+        let ids = Set(live.map(\.id))
+        // A board snapshot can precede its socket card. Keep that row navigable
+        // without authorizing a board summary or reviving a known closed request.
+        let unmatched = board.waiting.filter { row in
+            guard !ids.contains(row.id) else { return false }
+            guard let requestID = row.requestId else { return true }
+            return !model.cards(row.sessionKey).contains { $0.id == requestID }
+        }
+        snapshot.waiting = live.map(\.board) + unmatched
+        return snapshot
+    }
 
     var body: some View {
-        let rows = CliBoardRows(board, tab: tab, snoozed: snoozed, now: Int(Date().timeIntervalSince1970 * 1000))
+        let rows = CliBoardRows(currentBoard, tab: tab, snoozed: phone ? nav.inbox.snoozed : snoozed, now: Int(Date().timeIntervalSince1970 * 1000))
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if !rows.waiting.isEmpty {
@@ -30,8 +54,12 @@ struct PhoneTaskList: View {
                     ForEach(rows.waiting) { item in
                         let dispatch = rows.decisionDispatches[item.id]
                         let linked = dispatch.flatMap { rows.linkedRuns[$0.id] } ?? []
-                        waitingRow(item, dispatch: dispatch, runs: linked)
-                            .padding(.bottom, 10)
+                        if phone {
+                            compactRow(item, dispatch: dispatch)
+                        } else {
+                            waitingRow(item, dispatch: dispatch, runs: linked)
+                                .padding(.bottom, 10)
+                        }
                     }
                 }
                 if !rows.dispatches.isEmpty {
@@ -66,6 +94,62 @@ struct PhoneTaskList: View {
         .id(tab)
         .scrollBounceBehavior(.always)
         .refreshable { await model.refreshBoard() }
+        .onChange(of: nav.inbox.current == nil) { _, closed in
+            if closed, let id = nav.inbox.focus, rows.waiting.contains(where: { $0.id == id }) {
+                focusedRow = id
+                keyboardRow = id
+            }
+        }
+        .sheet(item: $decision) { dispatch in
+            if let live = rows.waiting.first(where: { $0.dispatchId == dispatch.id }),
+               let current = rows.decisionDispatches[live.id] {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        WaitingHeading(title: current.question ?? current.title)
+                        dispatchDetails(current)
+                        ForEach(rows.linkedRuns[current.id] ?? []) { linkedRun($0) }
+                        dispatchActions(current)
+                            .disabled(armedDecision != current || accepting.contains(current.id))
+                            .task(id: current) {
+                                armedDecision = nil
+                                try? await Task.sleep(for: .milliseconds(500))
+                                if !Task.isCancelled { armedDecision = current }
+                            }
+                        WaitingLinks {
+                            Button("稍后") {
+                                if let value = nav.inbox.items.first(where: { $0.id == live.id }) { nav.inbox.deferItem(value) }
+                                decision = nil
+                            }
+                            Button("打开会话") { decision = nil; open(live.sessionKey) }
+                        }
+                    }.padding(18)
+                }
+                .presentationDetents([.medium, .large])
+            }
+        }
+        .onChange(of: rows.waiting) { _, items in
+            if let decision, !items.contains(where: { $0.dispatchId == decision.id }) { self.decision = nil }
+        }
+    }
+
+    private func compactRow(_ row: CliBoardWaitingItem, dispatch: CliBoardDispatch?) -> some View {
+        let live = nav.inbox.items.first { $0.id == row.id }
+        let name = live?.name(model, workspace) ?? row.sessionTitle
+        return Button {
+            if let dispatch { armedDecision = nil; decision = dispatch }
+            else if let live { nav.inbox.show(live, nav: nav, fromBoard: open) }
+            else { open(row.sessionKey) }
+        } label: {
+            PhoneWaitingRow(name: name, time: CliBoard.relativeTime(row.since, now: PhoneWaitingInbox.now),
+                            line: live?.line ?? row.text, failed: row.kind == .error)
+        }
+        .chatPress(.row)
+        .focused($keyboardRow, equals: row.id)
+        .accessibilityFocused($focusedRow, equals: row.id)
+        .contextMenu {
+            if live?.approval == nil { sessionMenu(row.sessionKey) }
+            if let live { Button("稍后") { nav.inbox.deferItem(live) } }
+        }
     }
 
     private func heading(_ title: String, count: Int) -> some View {
@@ -101,13 +185,13 @@ struct PhoneTaskList: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.text).font(.subheadline).foregroundStyle(Theme.ink).lineLimit(2)
-                            if let until = snoozed[item.id]?.until {
+                            if let until = (phone ? nav.inbox.snoozed : snoozed)[item.id]?.until {
                                 let time = Date(timeIntervalSince1970: Double(until) / 1000)
                                 Text("\(time, style: .time) 回到列表").font(.caption).foregroundStyle(Theme.muted)
                             }
                         }
                         Spacer()
-                        Button("放回") { restore(item) }
+                        Button("放回") { if phone { nav.inbox.restore(item.id) } else { restore(item) } }
                             .font(.subheadline.weight(.medium)).foregroundStyle(Theme.ink).chatPress()
                     }
                 }
