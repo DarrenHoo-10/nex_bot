@@ -19,7 +19,9 @@ export function nextRatio(previous: number | undefined, real: number, estimate: 
 }
 
 export class ModelCalibration {
-  constructor(private readonly store: Pick<CoreStore, "get" | "run">) {}
+  // Workers load this file through Node's strip-only TypeScript, which rejects parameter properties.
+  private readonly store: Pick<CoreStore, "get" | "run">;
+  constructor(store: Pick<CoreStore, "get" | "run">) { this.store = store; }
   /** Ratio, sample count and whether capacity checks may trust it. */
   state(scope: ModelScope): CalibrationState {
     const row = this.store.get("SELECT ratio,samples FROM model_calibration WHERE provider=? AND endpoint=? AND model=?", scope.provider, scope.endpoint, scope.model);

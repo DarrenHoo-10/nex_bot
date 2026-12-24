@@ -665,7 +665,7 @@ async function main(value: WorkerConfig) {
         config.cacheReceipt={at:Date.now(),tokens:usage.cacheRead+usage.cacheWrite};
         // Conservatively recalibrate within this task only; DB persistence remains in Core.
         if (requestEstimate !== undefined && requestEstimate >= CALIBRATION.minEstimate && Number.isFinite(inputTokens) && inputTokens > 0) {
-          taskCalibration = Math.max(taskCalibration, inputTokens / requestEstimate);
+          taskCalibration = Math.max(taskCalibration, Math.min(CALIBRATION.max, inputTokens / requestEstimate));
         }
       }
       send({ type: "snapshot", invokeId: activeInvoke, inputTokens, estimatedTokens: requestEstimate, cacheRead:event.message.usage.cacheRead,cacheWrite:event.message.usage.cacheWrite,outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" || overflow ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });

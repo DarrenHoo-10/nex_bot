@@ -577,7 +577,7 @@ export class TaskRuntime {
     return fork(entry, [], { execArgv: entry.endsWith(".ts") ? ["--experimental-strip-types"] : [], env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: workerDir, TMP: workerDir, HOME: workerDir, USERPROFILE: workerDir, PI_CODING_AGENT_DIR: path.join(workerDir, "pi"), ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
   }
   /**
-   * The tidy-up model: every summarizer request (tool result digests, turn summaries, background maintenance,
+   * The tidy-up model: every summarizer request (turn summaries, background maintenance,
    * episode archives) goes to the assistant's memory model when one is set, else to the conversation's chat
    * model. Size batches for every eligible connection, including the backup and the last-resort chat model.
    */
