@@ -659,8 +659,11 @@ describe('owner memory library', () => {
       { title: '工作方法' }, { id: `memory:${topic}`, title: '受限内容' },
     ] });
     expect(JSON.stringify(collected)).not.toContain('交付约定');
-    expect(items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手'],
+    expect(items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手', '合成研究助手'],
       evidence: [{ content: '周五交付', origin: 'user', assistant: '合成研究助手' }] });
+    memory.personal.access.set(topic, peer, 'none', bot);
+    expect((await read()).items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手'] });
+    memory.personal.access.unset(topic, peer);
     expect(items.find(item => item.kind === 'experience')).toMatchObject({ scope: 'bot', content: '先列提纲' });
     expect(items.find(item => item.kind === 'core')).toMatchObject({ scope: 'workspace', content: '使用中文' });
     expect(items.find(item => item.kind === 'document')).toMatchObject({ origin: 'nexagent', content: decisions, preview: '2026-12-02 · 新版默认开启' });

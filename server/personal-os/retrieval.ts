@@ -7,6 +7,7 @@ import { createPublicFetch } from './net-guard.ts';
 import { POOL_KINDS, describe, embeddingHash, lexicalHits, pendingEmbeddings, sourceRow, storeVector, type Hit, type PendingEmbedding, type PoolKind } from './retrieval-index.ts';
 import { vectorCache } from './vector-cache.ts';
 import { publicItem, publicSource, taskAudience, taskGroup, type Audience, type ChatGroup } from './memory-scope.ts';
+import { publicMemoryAllowed, publicRestrictedBlocked } from './topic-access.ts';
 
 // Hybrid retrieval over one pool: assistant memories, episode archives and memory documents.
 //   BM25 (FTS5 trigram, top 50)  +  vectors (cosine, top 50)  ->  RRF (k=60, top 20)  ->  rerank (>= 0.3)
@@ -102,7 +103,10 @@ export class Retrieval {
     return { kind, refId: String(row.id), ref: item.ref, title: item.title, text: item.text, tokens: tokens(item.text), score, sources, updatedAt: item.updatedAt, row };
   }
   private accept(botId: string, audience: Audience, group?: ChatGroup) {
-    return (kind: PoolKind, row: Row) => (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience))) && (audience === 'private' || publicItem(this.store, kind, row, group));
+    const publicBlocked = audience === 'public' ? publicRestrictedBlocked(this.store, botId) : undefined;
+    return (kind: PoolKind, row: Row) =>
+      (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience) && (!publicBlocked || publicMemoryAllowed(this.store, botId, row, publicBlocked)))) &&
+      (audience === 'private' || publicItem(this.store, kind, row, group));
   }
 
   /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. A public audience opens only what was said in public or what the owner opened to its group. */
@@ -122,7 +126,9 @@ export class Retrieval {
       if (row && (audience === 'private' || publicItem(this.store, 'episode', row))) found.push(this.candidate('episode', row, 1, ['exact']));
     } else {
       const memory = sourceRow(this.store, 'memory', botId, ident);
-      if (memory && this.valid(botId, memory) && (audience === 'private' || publicItem(this.store, 'memory', memory))) found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
+      if (memory && this.valid(botId, memory) && (audience === 'private' || (publicItem(this.store, 'memory', memory) && publicMemoryAllowed(this.store, botId, memory)))) {
+        found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
+      }
       const document = sourceRow(this.store, 'document', botId, ident);
       if (document && (audience === 'private' || publicItem(this.store, 'document', document, group))) found.push(this.candidate('document', document, 1, ['exact']));
     }

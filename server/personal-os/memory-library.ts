@@ -151,7 +151,7 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
     const shared = row.topic_owner === "user";
     const restricted = row.topic_sensitivity === "restricted" || row.sensitivity === "restricted";
     const assistants = !shared ? [names.get(botId)!] : restricted
-      ? personal.access.readers(id).flatMap(key => names.has(key) ? [names.get(key)!] : []) : [];
+      ? personal.access.readableBots(id).flatMap(key => names.has(key) ? [names.get(key)!] : []) : [];
     const item: MemoryLibraryItem = {
       id: `memory:${id}`, kind: row.kind === "topic" ? "topic" : row.kind === "experience" ? "experience" : "fact",
       title: String(row.title), content: String(row.content), updatedAt: Number(row.updated_at),

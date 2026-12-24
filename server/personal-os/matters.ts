@@ -4,20 +4,26 @@ import { looksSecret } from '../../shared/secrets.ts';
 import type { AssistantMemory } from './assistant-memory.ts';
 import { promptSpeaker } from './cli-agents/sender-label.ts';
 import type { CliAgentHub } from './cli-agents/hub.ts';
-import { embedRequests, embedTexts, type EmbeddingSettings } from './embeddings.ts';
+import { embedRequests } from './embeddings.ts';
 import { isPermissionMemory } from './memory-scope.ts';
 import {
   FIND_HINT,
-  HOME_BOOST,
   REFERENCE,
   RELEASE_NOTE,
+  denseRanks,
+  embedQueryVectors,
   findMemories,
   matterBot,
+  matterCandidate,
+  matterEmbedCandidates,
   matterPages,
+  matterPieces,
   openForAgent,
   openMessageForAgent,
   recordMemoryLookup,
+  scoreCandidates,
   withDeadline,
+  type FindCandidate,
   type MatterPage,
   type MatterScope,
   type MatterTurn,
@@ -25,11 +31,10 @@ import {
   type SavedMatter,
 } from './memory-find.ts';
 import { Retrieval } from './retrieval.ts';
-import { tokens } from './token-estimate.ts';
-import { documentVisibleSql, embeddingHash, packVector, unpackVector } from './retrieval-index.ts';
+import { documentVisibleSql, packVector } from './retrieval-index.ts';
 import { hash, now, type CoreStore, type Row } from './store.ts';
-import { createMatterBook, matterBook, projectBooks } from './matter-projects.ts';
-import { embedBody, normalizeProjectKey } from './unified-memory.ts';
+import { createMatterBook, matterBook } from './matter-projects.ts';
+import { normalizeProjectKey } from './unified-memory.ts';
 import { slugify, WikiKnowledgeService } from './wiki-kb.ts';
 
 export { FIND_HINT, REFERENCE, RELEASE_NOTE, matterBot, matterPages };
@@ -156,123 +161,29 @@ export async function readMatterTurn(store: CoreStore, hub: MatterHub | undefine
   return { ref: 'cli:' + key + ':' + turnId, at: Number(row.ended_at), speaker, digestOnly, prompt: prompt.slice(0, 3000), reply: looksSecret(reply) ? '' : reply.slice(0, 3000) };
 }
 
-interface Candidate {
-  id: string; version: number; updatedAt: number; slug: string; title: string; aliases: string[]; conclusion: string; body: string;
-  open: string; concludedAt: number; kind?: string; projectKey?: string | null; bookSlug?: string; vectorHash?: string;
-}
-
-function otherCandidates(store: CoreStore, { key, others, projectOnly }: MatterScope) {
-  const absorbed = new Set(store.all(
-    `SELECT j.value FROM matter_pages p JOIN memory_documents d ON d.id=p.document_id,json_each(p.absorbed_json) j WHERE d.status='active'`,
-  ).map(r => String(r.value)));
-  const rows = store.all(`SELECT * FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
-    AND sensitivity='normal' AND (scope='workspace' OR (scope='project' AND (? OR project_key=?)))`, store.workspace, store.owner, Number(others), key);
-  const result: Candidate[] = [];
-  for (const row of rows) {
-    if (absorbed.has(String(row.id)) || (projectOnly && row.project_key !== key)) continue;
-    const title = String(row.title), body = String(row.content), aliases = JSON.parse(String(row.tags_json));
-    result.push({ id: String(row.id), slug: String(row.id), title, aliases, body, conclusion: body.split('\n')[0].slice(0, 120),
-      open: '', concludedAt: Number(row.updated_at), updatedAt: Number(row.updated_at), version: Number(row.version), kind: String(row.kind),
-      projectKey: row.project_key ? String(row.project_key) : null, vectorHash: hash(embedBody(title, body, aliases)) });
-  }
-  if (projectOnly) return result;
-  const documents = store.all(`SELECT d.*, b.slug AS book_slug,c.content FROM memory_documents d
-    JOIN memory_content c ON c.document_id=d.id LEFT JOIN kb_books b ON b.id=d.book_id
-    WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND d.scope='workspace'
-    AND (d.book_id IS NULL OR (b.status='active' AND b.scope='workspace' AND b.id NOT IN (SELECT value FROM json_each(?))))
-    AND d.id NOT LIKE 'nexagent-%' AND COALESCE(json_extract(d.source_json,'$.generatedBy'),'')!='nexagent-decisions'
-    AND COALESCE(json_extract(d.source_json,'$.origin'),'')!='nexagent-decisions' AND ${documentVisibleSql('d')}`, store.workspace, store.owner,
-    JSON.stringify(projectBooks(store).map(book => book.id)));
-  for (const row of documents) {
-    result.push({ id: String(row.id), version: Number(row.version), bookSlug: String(row.book_slug ?? ''),
-      slug: row.page_slug ? row.book_slug + '/' + row.page_slug : String(row.id), title: String(row.title),
-      aliases: [], conclusion: String(row.summary || '').slice(0, 120), body: String(row.content),
-      open: '', concludedAt: Number(row.updated_at), updatedAt: Number(row.updated_at), vectorHash: embeddingHash('document', row) });
-  }
-  return result;
-}
-
-function terms(text: string) {
-  const words: string[] = [];
-  for (const [s] of text.toLowerCase().matchAll(/[㐀-鿿]+|(?:(?![㐀-鿿])[\p{L}\p{N}_])+/gu)) {
-    if (/^[㐀-鿿]/.test(s) && s.length > 1) {
-      for (let i = 1; i < s.length; i++) words.push(s.slice(i - 1, i + 1));
-    } else words.push(s);
-  }
-  return words;
-}
-
-type TermIndex = { version: number; length: number; counts: Map<string, number> };
-const indexes = new WeakMap<CoreStore, Map<string, TermIndex>>();
-function bm25(store: CoreStore, docs: Candidate[], query: string) {
-  const cache = indexes.get(store) ?? new Map<string, TermIndex>();
-  indexes.set(store, cache);
-  if (cache.size > Math.max(1000, docs.length * 2)) cache.clear();
-  const fields = docs.map(doc => {
-    const hit = cache.get(doc.id);
-    if (hit?.version === doc.version) return hit;
-    const counts = new Map<string, number>();
-    let length = 0;
-    for (const [field, weight] of [[doc.title, 3], [doc.aliases.join(' '), 2], [doc.conclusion, 2], [doc.body, 1]] as const) {
-      for (const word of terms(field)) {
-        counts.set(word, (counts.get(word) ?? 0) + weight);
-        length++;
-      }
-    }
-    const value = { version: doc.version, length, counts };
-    cache.set(doc.id, value);
-    return value;
-  });
-  const average = fields.reduce((n, f) => n + f.length, 0) / fields.length || 1;
-  const scores = new Map<string, number>();
-  for (const term of new Set(terms(query))) {
-    const df = fields.reduce((n, f) => n + Number(f.counts.has(term)), 0);
-    if (!df) continue;
-    const idf = Math.log(1 + (docs.length - df + 0.5) / (df + 0.5));
-    fields.forEach(({ counts, length }, i) => {
-      const tf = counts.get(term);
-      if (!tf) return;
-      const score = idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / average));
-      scores.set(docs[i].id, (scores.get(docs[i].id) ?? 0) + score);
-    });
-  }
-  return scores;
-}
-
-// Piece zero is the joint embedding. The remaining pieces compete for a single rank per page.
-function pieces(doc: Candidate) {
-  const parts = [doc.title, ...doc.aliases, doc.conclusion].filter(Boolean);
-  return [parts.join('\n'), ...parts];
-}
-
-function vectorsFor(retrieval: Retrieval, cfg: EmbeddingSettings, input: string[], signal?: AbortSignal) {
-  const bot = matterBot(retrieval.store);
-  const run = () => embedTexts(cfg, input, signal);
-  return bot ? retrieval.recorded({ botId: String(bot), purpose: 'embed', model: cfg.model, reserved: tokens(input) }, run) : run();
-}
-
 /** Gives every page, and what is searched along with them, the vectors it still lacks. */
 export async function embedMatterPages(retrieval: Retrieval, current: () => boolean, signal?: AbortSignal) {
   const { store, config } = retrieval, cfg = config.embedding();
   if (!cfg || !current()) return;
   const fingerprint = config.embeddingFingerprint(cfg);
-  const docs: Candidate[] = [...matterPages(store), ...otherCandidates(store, { key: null, others: true })];
+  const docs = matterEmbedCandidates(store);
   const saved = new Map(store.all('SELECT document_id,piece,dims,content_hash FROM matter_vectors WHERE model=?', cfg.model)
     .filter(r => !cfg.dimensions || r.dims === cfg.dimensions).map(r => [r.document_id + ':' + r.piece, r.content_hash]));
-  const pending = docs.flatMap(doc => pieces(doc).flatMap((input, piece) => {
+  const pending = docs.flatMap(doc => matterPieces(doc).flatMap((input, piece) => {
     const digest = hash(input);
     if (unsafeMatter(input) || saved.get(doc.id + ':' + piece) === digest) return [];
     return [{ input, piece, digest, doc }];
   }));
   const valid = () => !signal?.aborted && current() && config.embeddingFingerprint() === fingerprint;
-  const live = (doc: Candidate) => doc.kind
+  const live = (doc: FindCandidate) => doc.kind === 'note'
     ? store.get("SELECT 1 FROM workspace_memories WHERE id=? AND version=? AND status='active' AND sensitivity='normal'", doc.id, doc.version)
     : store.get(`SELECT 1 FROM memory_documents d WHERE d.id=? AND d.version=? AND d.status='active' AND ${documentVisibleSql('d')}`, doc.id, doc.version);
+  const bot = matterBot(store);
   for (const request of embedRequests(pending)) {
     if (!valid()) return;
     const batch = request.filter(item => live(item.doc));
     if (!batch.length) continue;
-    const { vectors } = await vectorsFor(retrieval, cfg, batch.map(p => p.input), signal);
+    const { vectors } = await embedQueryVectors(retrieval, cfg, batch.map(p => p.input), { botId: bot ? String(bot) : undefined, signal });
     store.transaction(() => {
       if (!valid()) return;
       batch.forEach(({ doc, piece, digest }, i) => {
@@ -285,95 +196,33 @@ export async function embedMatterPages(retrieval: Retrieval, current: () => bool
   }
 }
 
-function denseRanks(store: CoreStore, docs: Candidate[], model: string, queries: Float32Array[]) {
-  const dims = queries[0].length;
-  const scores = queries.map(() => ({ joint: new Map<string, number>(), best: new Map<string, number>() }));
-  const expected = new Map(docs.map(doc => [doc.id, pieces(doc).map(hash)]));
-  const legacy = new Map(docs.map(doc => [doc.id, doc.vectorHash]));
-  const ids = JSON.stringify([...expected.keys()]);
-  const rows = store.all(`SELECT document_id,piece,vector,content_hash FROM matter_vectors
-    WHERE document_id IN (SELECT value FROM json_each(?)) AND model=? AND dims=?
-    UNION ALL SELECT ref_id,-1,vector,content_hash FROM memory_vectors
-    WHERE kind IN ('workspace_memory','document') AND ref_id IN (SELECT value FROM json_each(?)) AND model=? AND dims=?`,
-    ids, model, dims, ids, model, dims);
-  for (const row of rows) {
-    const id = String(row.document_id), piece = Number(row.piece);
-    if (piece < 0 ? scores[0].joint.has(id) || legacy.get(id) !== row.content_hash : expected.get(id)?.[piece] !== row.content_hash) continue;
-    const v = unpackVector(row.vector, dims);
-    if (!v) continue;
-    // Read each stored piece once, then compare it to every turn in the batch.
-    queries.forEach((query, index) => {
-      const { joint, best } = scores[index];
-      let dot = 0;
-      for (let i = 0; i < v.length; i++) dot += v[i] * query[i];
-      if (piece <= 0) joint.set(id, dot);
-      else best.set(id, Math.max(best.get(id) ?? -Infinity, dot));
-    });
-  }
-  return scores;
-}
-
-const HOME = HOME_BOOST;
-
-function scoreMatters(store: CoreStore, docs: Candidate[], key: string | null, query: string, dense?: ReturnType<typeof denseRanks>[number]) {
-  const ranks = new Map<string, { score: number; stages: string[] }>();
-  function fuse(scores: Map<string, number>, stage: string) {
-    [...scores].sort((a, b) => b[1] - a[1]).slice(0, 20).forEach(([id], i) => {
-      const entry = ranks.get(id) ?? { score: 0, stages: [] };
-      entry.score += 1 / (30 + i + 1);
-      entry.stages.push(stage);
-      ranks.set(id, entry);
-    });
-  }
-  fuse(bm25(store, docs, query), 'bm25');
-  if (dense) {
-    fuse(dense.joint, 'vector');
-    fuse(dense.best, 'best');
-  }
-  const weight = ({ doc, score }: { doc: Candidate; score: number }) => key && doc.projectKey === key ? score * HOME : score;
-  return docs.flatMap(doc => {
-    const rank = ranks.get(doc.id);
-    return rank ? [{ doc, ...rank }] : [];
-  }).sort((a, b) => weight(b) - weight(a));
-}
-
-interface RankOptions { pagesOnly?: boolean; signal?: AbortSignal }
-
-async function rankQueries(retrieval: Retrieval, scope: MatterScope, queries: string[], options: RankOptions) {
-  const { store, config } = retrieval, { pagesOnly, signal } = options;
-  const degraded: string[] = [];
-  const read = () => matterPages(store, scope.others ? undefined : scope.key ?? '');
-  if (pagesOnly && !read().length) return { rankings: [], vector: false, degraded, pages: [] };
-  // A person waits for a lookup; the background builder embeds a whole batch at once.
-  const limit = pagesOnly ? 30_000 : 600, timeout = AbortSignal.timeout(limit);
+/** The pages turns may be about: of their project, or of all when it is not known. */
+export async function relatedMatters(retrieval: Retrieval, key: string | null, turns: { prompt: string; reply: string }[], signal?: AbortSignal) {
+  const { store, config } = retrieval;
+  const read = () => matterPages(store, key === null ? undefined : key);
+  if (!read().length) return { pages: [], related: [] };
+  const queries = turns.map(t => [t.prompt.slice(0, 600), t.reply.slice(0, 300)].filter(Boolean).join('\n'));
+  const limit = 30_000, timeout = AbortSignal.timeout(limit);
   let dense: { model: string; vectors: Float32Array[] } | undefined;
   try {
     const cfg = config.embedding();
     if (cfg && queries.length && !queries.some(looksSecret)) {
-      const input = pagesOnly ? queries : queries.map(q => q.slice(0, 3000));
-      const { vectors } = await withDeadline(vectorsFor(retrieval, cfg, input, signal ? AbortSignal.any([timeout, signal]) : timeout), limit);
+      const bot = matterBot(store);
+      const { vectors } = await withDeadline(
+        embedQueryVectors(retrieval, cfg, queries, {
+          botId: bot ? String(bot) : undefined,
+          signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+        }),
+        limit,
+      );
       dense = { model: cfg.model, vectors };
-    } else degraded.push('embedding_unavailable');
-  } catch { degraded.push(timeout.aborted ? 'embedding_timeout' : 'embedding'); }
+    }
+  } catch { /* degrade to BM25 */ }
   // Resolve visibility and versions after the network wait.
   const pages = read();
-  const docs: Candidate[] = pagesOnly ? pages : [...pages, ...otherCandidates(store, scope)];
+  const docs = pages.map(page => matterCandidate(page));
   const scores = dense ? denseRanks(store, docs, dense.model, dense.vectors) : [];
-  const vector = scores.some(({ joint, best }) => joint.size + best.size > 0);
-  if (dense && !vector) degraded.push('embedding_pending');
-  const rankings = queries.map((query, i) => scoreMatters(store, docs, scope.key, query, scores[i]));
-  return { rankings, vector, degraded, pages };
-}
-
-export async function rankMatters(retrieval: Retrieval, scope: MatterScope, query: string, options: RankOptions = {}) {
-  const { rankings, ...result } = await rankQueries(retrieval, scope, [query], options);
-  return { ...result, ranked: rankings[0] ?? [] };
-}
-
-/** The pages turns may be about: of their project, or of all when it is not known. */
-export async function relatedMatters(retrieval: Retrieval, key: string | null, turns: { prompt: string; reply: string }[], signal?: AbortSignal) {
-  const queries = turns.map(t => [t.prompt.slice(0, 600), t.reply.slice(0, 300)].filter(Boolean).join('\n'));
-  const { pages, rankings } = await rankQueries(retrieval, { key, others: key === null }, queries, { pagesOnly: true, signal });
+  const rankings = queries.map((query, i) => scoreCandidates(store, docs, key, query, scores[i]));
   // All first choices precede all second choices. The first occurrence is a page's best rank.
   const ids = new Set<string>();
   for (let rank = 0; rank < 3; rank++) {

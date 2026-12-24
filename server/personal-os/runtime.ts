@@ -36,7 +36,6 @@ import { TaskRecall } from './task-recall.ts';
 import { publicItem, publicTopic, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
 import { memoryId } from './memory-delete.ts';
 import {
-  canBotAccessAutomaticMemory,
   findMemories,
   openForBot,
   openNoteForBotSearch,
@@ -1880,7 +1879,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         });
       }
       else if (call.tool_name === "memory.search") {
-        const query = text(args.query, 200);
+        const query = text(args.query, 200), trimmedQuery = query.trim();
         const audience = taskAudience(this.store, String(call.task_id)), asked = projectQuery(query);
         // `project:<仓库名> <问题>` asks only what the coding agents know about that repository (read-only, never in a group chat).
         if (asked) {
@@ -1904,39 +1903,33 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
           this.memory.consume(String(call.task_id), refDocIds);
           result = { project };
         }
-        else if (/^(entry|message|episode|memory):/.test(query)) {
+        else if (/^(entry|message|episode|memory):(\S+)$/.test(trimmedQuery)) {
           const at = now();
           const page = args.offset !== undefined || args.limit !== undefined ? { offset: args.offset as number | undefined, limit: args.limit as number | undefined } : undefined;
-          if (page && !query.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
-          const found = await this.memory.retrieval.retrieve(String(call.bot_id), query, { taskId: String(call.task_id), audience });
-          // Ensure revoked creators cannot bypass restricted user topic access via exact `memory:<id>`.
-          if (query.startsWith('memory:')) {
-            found.candidates = found.candidates.filter(
-              (item) => item.kind !== 'memory' || canBotAccessAutomaticMemory(this.memory.personal, String(call.bot_id), item.row, audience),
-            );
-          }
-          const semantic = await this.memory.recall(String(call.bot_id), query, String(call.task_id), found);
+          if (page && !trimmedQuery.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
+          const found = await this.memory.retrieval.retrieve(String(call.bot_id), trimmedQuery, { taskId: String(call.task_id), audience });
+          const semantic = await this.memory.recall(String(call.bot_id), trimmedQuery, String(call.task_id), found);
           if (evaluateTool(this.store, String(call.bot_id), args).policy.version !== JSON.parse(String(call.authorization_snapshot_json)).policyVersion) throw new Error("记忆权限已变化");
-          const documents = this.memory.search(String(call.bot_id), query, found);
+          const documents = this.memory.search(String(call.bot_id), trimmedQuery, found);
           const realDocIds = documents.map(doc => String(doc.id));
-          if (query.startsWith('memory:')) {
-            const note = openNoteForBotSearch(this.store, String(call.bot_id), memoryId(query), audience);
+          if (trimmedQuery.startsWith('memory:')) {
+            const note = openNoteForBotSearch(this.store, String(call.bot_id), memoryId(trimmedQuery), audience);
             if (note && !documents.some(doc => String(doc.id) === String(note.id))) documents.push(note);
             recordMemoryLookup(
               this.store,
               `task:${String(call.task_id)}`,
               '',
               'open',
-              query,
+              trimmedQuery,
               [...documents.map(doc => String(doc.id)), ...semantic.facts.map(fact => memoryId(fact.ref))],
               at,
             );
           }
-          const messages = this.historySearch?.(String(call.bot_id), query, page, audience) ?? [];
-          if (query.startsWith('episode:') && messages.length) {
-            this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)', String(call.task_id), query);
-          } else if (query.startsWith('message:') && messages.length) {
-            this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)', String(call.task_id), query.slice(8));
+          const messages = this.historySearch?.(String(call.bot_id), trimmedQuery, page, audience) ?? [];
+          if (trimmedQuery.startsWith('episode:') && messages.length) {
+            this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)', String(call.task_id), trimmedQuery);
+          } else if (trimmedQuery.startsWith('message:') && messages.length) {
+            this.store.run('INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)', String(call.task_id), trimmedQuery.slice(8));
           }
           this.memory.consume(String(call.task_id), realDocIds);
           result = { documents, messages, episodes: [], semantic };

@@ -59,11 +59,6 @@ export const EMBED_BUDGET_EXHAUSTED = '今日向量化预算已用完';
 const backoff = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 /** Kinds that were recalled before topics replaced them; they are only migrated (folded into topics), never recalled. */
 export const SUPERSEDED_MEMORY_KINDS: readonly string[] = ['observation', 'understanding'];
-const personalByRetrieval = new WeakMap<Retrieval, AssistantMemory>();
-const personalByStore = new WeakMap<CoreStore, AssistantMemory>();
-/** Resolves the live AssistantMemory bound to a Retrieval or CoreStore without triggering constructor side effects. */
-export const personalMemoryForRetrieval = (retrieval: Retrieval) => personalByRetrieval.get(retrieval);
-export const personalMemoryForStore = (store: CoreStore) => personalByStore.get(store);
 /** `check` lets an external bot correct an answer at once; `live` tells whether the material still stands. */
 type CallOptions = Pick<OrganizerRequest, 'check' | 'live'>;
 export class AssistantMemory {
@@ -109,8 +104,6 @@ export class AssistantMemory {
       (botId, row) => this.isMemoryValid(botId, row),
       (botId, row, audience) => this.isMemoryCovered(botId, row, audience),
     );
-    personalByRetrieval.set(this.retrieval, this);
-    personalByStore.set(store, this);
     this.topics = new TopicMemory(this);
     this.access = new TopicAccess(store);
     // Who may see what changed: the vectors an assistant scans are those of the rows it may see.

@@ -2,8 +2,6 @@ import { shanghaiDate } from '../../shared/cli-timeline.ts';
 import { looksSecret } from '../../shared/secrets.ts';
 import {
   SUPERSEDED_MEMORY_KINDS,
-  personalMemoryForRetrieval,
-  personalMemoryForStore,
   type AssistantMemory,
 } from './assistant-memory.ts';
 import { embedTexts, type EmbeddingSettings } from './embeddings.ts';
@@ -11,14 +9,14 @@ import type { Episodes } from './episodes.ts';
 import { matterBook, projectBooks } from './matter-projects.ts';
 import type { MemoryModule } from './memory.ts';
 import { memoryId } from './memory-delete.ts';
-import { isPermissionMemory, publicItem, sensitivityOf, type Audience, type ChatGroup } from './memory-scope.ts';
+import { isPermissionMemory, publicItem, type Audience, type ChatGroup } from './memory-scope.ts';
 import { createPublicFetch } from './net-guard.ts';
 import { policyTools } from './policy.ts';
 import { documentVisibleSql, embeddingHash, poolRows, sourceRow, unpackVector } from './retrieval-index.ts';
 import { RERANK_DOC_TOKENS, type Retrieval } from './retrieval.ts';
 import { hash, id, now, type CoreStore, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
-import { visibility } from './topic-access.ts';
+import { publicRestrictedBlocked, visibility } from './topic-access.ts';
 import { sourceRefs } from './topic-memory.ts';
 import { embedBody, type WorkspaceMemoryRecallHit } from './unified-memory.ts';
 
@@ -27,11 +25,11 @@ export const RELEASE_NOTE = '是否已发布请用 git 实时核对';
 export const FIND_HINT = '看正文：nex find --open <标识>（或 nex memory show <标识>）；都不相关就说明没有记录，不要硬套。';
 export const BOT_FIND_HINT = '看正文：memory.read(documentId="<标识>") 或 memory.search(query="<标识>")；都不相关就说明没有记录，不要硬套。';
 
-export const FIND_LIMIT = 5;
-export const FIND_EMBED_TIMEOUT_MS = 600;
-export const FIND_RERANK_TOP = 20;
+const FIND_LIMIT = 5;
+const FIND_EMBED_TIMEOUT_MS = 600;
+const FIND_RERANK_TOP = 20;
 /** Between equally good matches the project at hand wins; a clearly better one from elsewhere still comes first. */
-export const HOME_BOOST = 1.1;
+const HOME_BOOST = 1.1;
 
 export interface MatterTurn { ref: string; at: number }
 export interface MatterPage {
@@ -57,11 +55,9 @@ export interface MemoryFindOptions {
   /** Optional top-20 rerank using Retrieval's configured reranker (default false; for offline comparison). */
   rerank?: boolean;
   signal?: AbortSignal;
-  /** Whether to record this find in `matter_lookups` (default true). */
-  recordLookup?: boolean;
 }
 
-export type FindCandidateKind = 'matter' | 'note' | 'document' | 'memory' | 'episode';
+type FindCandidateKind = 'matter' | 'note' | 'document' | 'memory' | 'episode';
 
 export interface FindCandidate {
   /** Collision-free internal key across tables (`${kind}:${id}`). */
@@ -151,7 +147,7 @@ export interface MemoryFindResult {
   agentHits: AgentFindHit[];
 }
 
-export interface AgentMemoryGuard {
+interface AgentMemoryGuard {
   enabledBots: Map<string, string>;
   blockedTopics: Set<string>;
   blockedEvidence: Set<string>;
@@ -159,12 +155,12 @@ export interface AgentMemoryGuard {
 
 const MAX_CONCLUSION_CHARS = 120;
 
-export function oneLine(value: string, max = MAX_CONCLUSION_CHARS): string {
+function oneLine(value: string, max = MAX_CONCLUSION_CHARS): string {
   return value.replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
 /** Strips common Markdown markers from one line while keeping underscores inside identifiers. */
-export function stripMarkdownLine(line: string): string {
+function stripMarkdownLine(line: string): string {
   return line
     .replace(/^\s{0,3}#{1,6}\s+/, '')
     .replace(/^\s*(?:>\s?)+/, '')
@@ -259,9 +255,6 @@ export function recordMemoryLookup(
 function isUnsafeAutomaticMemoryText(title: string, content: string): boolean {
   const combined = `${title}\n${content}`;
   return (
-    sensitivityOf(undefined, title) === 'restricted' ||
-    sensitivityOf(undefined, content) === 'restricted' ||
-    sensitivityOf(undefined, combined) === 'restricted' ||
     looksSecret(title) ||
     looksSecret(content) ||
     isPermissionMemory(title) ||
@@ -270,8 +263,11 @@ function isUnsafeAutomaticMemoryText(title: string, content: string): boolean {
   );
 }
 
-/** Precomputes enabled internal bots, blocked topics (restricted or user-configured via quote<>''), and their evidence. */
-export function buildAgentMemoryGuard(personal: AssistantMemory): AgentMemoryGuard {
+/**
+ * Precomputes enabled internal bots, topics with user-configured permissions (and their descendants, evidence, and
+ * ancestor containers whose overviews summarize blocked children).
+ */
+function buildAgentMemoryGuard(personal: AssistantMemory): AgentMemoryGuard {
   const { store } = personal;
   const enabledBots = new Map<string, string>();
   const bots = store.all(
@@ -285,50 +281,59 @@ export function buildAgentMemoryGuard(personal: AssistantMemory): AgentMemoryGua
     if (personal.enabled(botId)) enabledBots.set(botId, String(bot.name));
   }
 
-  const blockedTopics = new Set<string>();
-  for (const row of store.all("SELECT topic_id FROM assistant_topics WHERE sensitivity='restricted'")) {
-    blockedTopics.add(String(row.topic_id));
+  const configured = new Set<string>();
+  for (const row of store.all(
+    "SELECT DISTINCT topic_id FROM user_topic_access WHERE role='none' OR (principal<>'*' AND (role='reader' OR task_id<>'' OR quote<>''))",
+  )) {
+    configured.add(String(row.topic_id));
   }
-  for (const row of store.all("SELECT id FROM assistant_memories WHERE kind='topic' AND sensitivity='restricted'")) {
-    blockedTopics.add(String(row.id));
+
+  const parentOf = new Map<string, string>();
+  for (const row of store.all('SELECT topic_id, parent_id FROM assistant_topics WHERE parent_id IS NOT NULL')) {
+    parentOf.set(String(row.topic_id), String(row.parent_id));
   }
-  for (const row of store.all("SELECT DISTINCT topic_id FROM user_topic_access WHERE quote<>''")) {
-    blockedTopics.add(String(row.topic_id));
-  }
-  // Propagate downward from blocked containers / parent topics to all descendant topics.
-  const links = store.all('SELECT topic_id, parent_id FROM assistant_topics WHERE parent_id IS NOT NULL');
+
+  // Propagate downward from user-configured containers / topics to all descendants.
+  const downBlocked = new Set(configured);
   let grew = true;
   while (grew) {
     grew = false;
-    for (const row of links) {
-      const child = String(row.topic_id), parent = String(row.parent_id);
-      if (blockedTopics.has(parent) && !blockedTopics.has(child)) {
-        blockedTopics.add(child);
+    for (const [child, parent] of parentOf) {
+      if (downBlocked.has(parent) && !downBlocked.has(child)) {
+        downBlocked.add(child);
         grew = true;
       }
     }
   }
 
   const blockedEvidence = new Set<string>();
-  if (blockedTopics.size) {
+  if (downBlocked.size) {
     for (const row of store.all(
       'SELECT memory_id FROM assistant_topic_evidence WHERE topic_id IN (SELECT value FROM json_each(?))',
-      JSON.stringify([...blockedTopics]),
+      JSON.stringify([...downBlocked]),
     )) {
       blockedEvidence.add(String(row.memory_id));
     }
   }
+
+  // Propagate upward: containers holding any blocked child are also hidden because their overview summarizes children.
+  const blockedTopics = new Set(downBlocked);
+  for (const key of downBlocked) {
+    for (let cur = parentOf.get(key), depth = 0; cur && depth < 10; cur = parentOf.get(cur), depth++) {
+      blockedTopics.add(cur);
+    }
+  }
+
   return { enabledBots, blockedTopics, blockedEvidence };
 }
 
-/** Pre-ranking permission & sensitivity check for whether an Agent may see an automatic memory row (fails closed). */
-export function isAgentVisibleAutomaticMemory(row: Row, guard: AgentMemoryGuard): boolean {
+/** Pre-ranking permission & secret/rule check for whether an Agent may see an automatic memory row (fails closed). */
+function isAgentVisibleAutomaticMemory(row: Row, guard: AgentMemoryGuard): boolean {
   if (!row || row.status !== 'active') return false;
   const kind = String(row.kind ?? '');
   if (!['topic', 'fact', 'experience'].includes(kind) || SUPERSEDED_MEMORY_KINDS.includes(kind)) return false;
   const botId = String(row.bot_id ?? '');
   if (!guard.enabledBots.has(botId)) return false;
-  if (row.sensitivity !== 'normal') return false;
   const key = String(row.id ?? '');
   if (!key || guard.blockedTopics.has(key) || guard.blockedEvidence.has(key)) return false;
   const title = String(row.title ?? ''), content = String(row.content ?? '');
@@ -337,39 +342,49 @@ export function isAgentVisibleAutomaticMemory(row: Row, guard: AgentMemoryGuard)
 }
 
 /** Whether a bot's policy allows `memory.search` (required by `memory.read` for automatic memories, notes, and episodes). */
-export function botHasSearchPolicy(store: CoreStore, botId: string): boolean {
-  const policy = store.get('SELECT * FROM bot_policies WHERE bot_id=?', botId);
+function botHasSearchPolicy(store: CoreStore, botId: string): boolean {
+  const policy = store.get(
+    `SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id
+     WHERE b.id=? AND b.status='active' AND b.id NOT IN (SELECT bot_id FROM external_bots)
+       AND b.workspace_id=? AND b.owner_user_id=?`,
+    botId, store.workspace, store.owner,
+  );
   return Boolean(policy && policyTools(policy).includes('memory.search'));
 }
 
 /** Pre-ranking bot visibility check for a `workspace_memories` note row. */
-export function canBotAccessNote(store: CoreStore, botId: string, row: Row, audience: Audience): boolean {
+function canBotAccessNote(store: CoreStore, botId: string, row: Row, audience: Audience): boolean {
   if (audience === 'public') return false;
   if (row.workspace_id !== store.workspace || row.owner_user_id !== store.owner) return false;
-  if (row.status !== 'active' || row.sensitivity !== 'normal') return false;
+  if (row.status !== 'active') return false;
   const scope = String(row.scope ?? '');
   if (scope === 'bot') return String(row.bot_id ?? '') === botId;
   return scope === 'workspace' || scope === 'project';
 }
 
 /** Visibility check for a `memory_documents` row (including matter pages) for a bot. */
-export function canBotAccessDocument(store: CoreStore, row: Row, audience: Audience, group?: ChatGroup): boolean {
+function canBotAccessDocument(store: CoreStore, row: Row, audience: Audience, group?: ChatGroup): boolean {
   if (row.workspace_id !== store.workspace || row.owner_user_id !== store.owner || row.status !== 'active') return false;
   if (audience === 'public') return publicItem(store, 'document', row, group);
   return true;
 }
 
 /** Visibility check for a `conversation_episodes` row for a bot. */
-export function canBotAccessEpisode(store: CoreStore, botId: string, row: Row, audience: Audience): boolean {
+function canBotAccessEpisode(store: CoreStore, botId: string, row: Row, audience: Audience): boolean {
   if (String(row.bot_id ?? '') !== botId) return false;
   return audience === 'private' || publicItem(store, 'episode', row);
 }
 
-/** Unreadable restricted user topics (and their evidence) for a bot, used to exclude revoked creators as well. */
-function botUnreadableSet(store: CoreStore, botId: string): { topics: Set<string>; evidence: Set<string> } {
+/** Unreadable user topics (explicitly revoked, plus restricted topics without a role in public chats) and their evidence. */
+function botUnreadableSet(store: CoreStore, botId: string, audience: Audience): { topics: Set<string>; evidence: Set<string> } {
   const seen = visibility(store, botId);
   const topics = new Set(seen?.unreadable ?? []);
   const evidence = new Set<string>();
+  if (audience === 'public') {
+    const pub = publicRestrictedBlocked(store, botId);
+    for (const key of pub.topics) topics.add(key);
+    for (const key of pub.evidence) evidence.add(key);
+  }
   if (topics.size) {
     for (const row of store.all(
       'SELECT memory_id FROM assistant_topic_evidence WHERE topic_id IN (SELECT value FROM json_each(?))',
@@ -382,12 +397,12 @@ function botUnreadableSet(store: CoreStore, botId: string): { topics: Set<string
 }
 
 /** Pre-ranking bot visibility check for an `assistant_memories` row (validity checked separately). */
-export function canBotAccessAutomaticMemory(
+function canBotAccessAutomaticMemory(
   personal: AssistantMemory,
   botId: string,
   row: Row,
   audience: Audience,
-  unreadable = botUnreadableSet(personal.store, botId),
+  unreadable = botUnreadableSet(personal.store, botId, audience),
 ): boolean {
   if (!personal.enabled(botId)) return false;
   if (row.status !== 'active') return false;
@@ -421,8 +436,9 @@ function parseAliases(raw: unknown, anchor?: unknown): string[] {
   return [...new Set(list)];
 }
 
-function matterCandidate(page: SavedMatter, contentHash?: string): FindCandidate {
-  const title = page.title, conclusion = oneLine(page.conclusion);
+export function matterCandidate(page: SavedMatter, contentHash?: string): FindCandidate {
+  // Keep raw conclusion so piece hashes match embedMatterPages even with consecutive spaces or long summaries.
+  const title = page.title, conclusion = page.conclusion;
   return {
     key: `matter:${page.id}`,
     kind: 'matter',
@@ -442,6 +458,30 @@ function matterCandidate(page: SavedMatter, contentHash?: string): FindCandidate
     subKind: 'matter',
     cacheStamp: `${page.version}:${hash(`${title}\0${page.aliases.join('\0')}\0${conclusion}\0${contentHash ?? page.body}`)}`,
   };
+}
+
+/** Candidates embedded by `embedMatterPages`: all matter pages, active normal workspace/project notes, and workspace KB docs. */
+export function matterEmbedCandidates(store: CoreStore): FindCandidate[] {
+  const absorbed = absorbedNoteIds(store);
+  const matterBookIds = JSON.stringify(projectBooks(store).map((b) => b.id));
+  const pages = matterPages(store).map((page) => matterCandidate(page));
+  const notes = store.all(
+    `SELECT * FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
+     AND sensitivity='normal' AND scope IN ('workspace','project')`,
+    store.workspace, store.owner,
+  ).filter((row) => !absorbed.has(String(row.id))).map(noteCandidate);
+  const documents = store.all(
+    `SELECT d.*, b.slug AS book_slug, c.content FROM memory_documents d
+     JOIN memory_content c ON c.document_id=d.id LEFT JOIN kb_books b ON b.id=d.book_id
+     WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND d.scope='workspace'
+       AND (d.book_id IS NULL OR (b.status='active' AND b.scope='workspace' AND b.id NOT IN (SELECT value FROM json_each(?))))
+       AND d.id NOT LIKE 'nexagent-%'
+       AND COALESCE(json_extract(d.source_json,'$.generatedBy'),'')!='nexagent-decisions'
+       AND COALESCE(json_extract(d.source_json,'$.origin'),'')!='nexagent-decisions'
+       AND ${documentVisibleSql('d')}`,
+    store.workspace, store.owner, matterBookIds,
+  ).map(documentCandidate);
+  return [...pages, ...notes, ...documents];
 }
 
 function noteCandidate(row: Row): FindCandidate {
@@ -567,7 +607,7 @@ function episodeCandidate(row: Row): FindCandidate {
 }
 
 /** Collects all pre-ranking visible candidates for either an Agent or a Bot through one shared code path. */
-export function collectCandidates(
+function collectCandidates(
   store: CoreStore,
   personal: AssistantMemory | undefined,
   caller: MemoryFindCaller,
@@ -616,12 +656,12 @@ export function collectCandidates(
   );
   for (const page of pages) candidates.push(matterCandidate(page, pageHashes.get(page.id)));
 
-  // 2. Notes (workspace_memories: normal, active, excluding absorbed)
+  // 2. Notes (workspace_memories: active, excluding absorbed)
   if (caller.kind === 'agent') {
     const { key, others, projectOnly } = caller.scope;
     const rows = store.all(
       `SELECT * FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
-       AND sensitivity='normal' AND (scope='workspace' OR (scope='project' AND (? OR project_key=?)))
+       AND (scope='workspace' OR (scope='project' AND (? OR project_key=?)))
        ORDER BY updated_at DESC, id`,
       store.workspace, store.owner, Number(others), key,
     );
@@ -634,13 +674,13 @@ export function collectCandidates(
       ? (caller.projectKey
           ? store.all(
               `SELECT * FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
-               AND sensitivity='normal' AND scope='project' AND project_key=? ORDER BY updated_at DESC, id`,
+               AND scope='project' AND project_key=? ORDER BY updated_at DESC, id`,
               store.workspace, store.owner, caller.projectKey,
             )
           : [])
       : store.all(
           `SELECT * FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
-           AND sensitivity='normal' AND (scope IN ('workspace','project') OR (scope='bot' AND bot_id=?))
+           AND (scope IN ('workspace','project') OR (scope='bot' AND bot_id=?))
            ORDER BY updated_at DESC, id`,
           store.workspace, store.owner, caller.botId,
         );
@@ -707,7 +747,7 @@ export function collectCandidates(
         }
       }
     } else if (caller.botId && personal.enabled(caller.botId)) {
-      const unreadable = botUnreadableSet(store, caller.botId);
+      const unreadable = botUnreadableSet(store, caller.botId, caller.audience);
       const rows = poolRows(store, 'memory', caller.botId)
         .sort((a, b) => Number(b.updated_at ?? 0) - Number(a.updated_at ?? 0) || (String(a.id) < String(b.id) ? -1 : 1));
       for (const row of rows) {
@@ -736,7 +776,7 @@ export function collectCandidates(
 
 // ---- Ranking (shared BM25 + two-channel dense vectors + RRF k=30 + HOME 1.1x) -------------------------------
 
-export function bigramTerms(text: string): string[] {
+function bigramTerms(text: string): string[] {
   const words: string[] = [];
   for (const [s] of text.toLowerCase().matchAll(/[㐀-鿿]+|(?:(?![㐀-鿿])[\p{L}\p{N}_])+/gu)) {
     if (/^[㐀-鿿]/.test(s) && s.length > 1) {
@@ -749,7 +789,7 @@ export function bigramTerms(text: string): string[] {
 type TermIndex = { stamp: string; length: number; counts: Map<string, number> };
 const termCaches = new WeakMap<CoreStore, Map<string, TermIndex>>();
 
-export function bm25Score(store: CoreStore, docs: FindCandidate[], query: string): Map<string, number> {
+function bm25Score(store: CoreStore, docs: FindCandidate[], query: string): Map<string, number> {
   const cache = termCaches.get(store) ?? new Map<string, TermIndex>();
   termCaches.set(store, cache);
   if (cache.size > Math.max(1000, docs.length * 2)) cache.clear();
@@ -785,7 +825,8 @@ export function bm25Score(store: CoreStore, docs: FindCandidate[], query: string
 }
 
 /** Piece zero is the joint embedding. The remaining pieces compete for a single rank per page. */
-export function matterPieces(doc: Pick<FindCandidate, 'title' | 'aliases' | 'conclusion'>): string[] {
+export function matterPieces(doc: Pick<FindCandidate, 'title' | 'aliases' | 'conclusion' | 'matterPieceTexts'>): string[] {
+  if (doc.matterPieceTexts) return doc.matterPieceTexts;
   const parts = [doc.title, ...doc.aliases, doc.conclusion].filter(Boolean);
   return [parts.join('\n'), ...parts];
 }
@@ -808,7 +849,7 @@ export function denseRanks(store: CoreStore, docs: FindCandidate[], model: strin
     const expected = new Map<string, string[]>();
     for (const doc of matterLike) {
       byId.set(doc.id, [...(byId.get(doc.id) ?? []), doc]);
-      expected.set(doc.key, (doc.matterPieceTexts ?? matterPieces(doc)).map(hash));
+      expected.set(doc.key, matterPieces(doc).map(hash));
     }
     const ids = JSON.stringify([...byId.keys()]);
     const rows = store.all(
@@ -870,7 +911,7 @@ export function denseRanks(store: CoreStore, docs: FindCandidate[], model: strin
   return scores;
 }
 
-export interface RankedCandidate {
+interface RankedCandidate {
   doc: FindCandidate;
   score: number;
   stages: string[];
@@ -905,7 +946,7 @@ export function scoreCandidates(
   }).sort((a, b) => weight(b) - weight(a));
 }
 
-function embedQueryVectors(
+export function embedQueryVectors(
   retrieval: Retrieval,
   cfg: EmbeddingSettings & { source?: 'custom' | 'default' },
   input: string[],
@@ -931,8 +972,7 @@ export async function findMemories(
   query: string,
   options: MemoryFindOptions = {},
 ): Promise<MemoryFindResult> {
-  const { store, retrieval } = deps;
-  const personal = deps.personal ?? personalMemoryForRetrieval(retrieval) ?? personalMemoryForStore(store);
+  const { store, retrieval, personal } = deps;
   const at = now();
   const limit = Math.min(FIND_LIMIT, Math.max(1, options.limit ?? FIND_LIMIT));
   const homeProjectKey = caller.kind === 'agent' ? caller.scope.key : (caller.projectKey ?? null);
@@ -1084,12 +1124,10 @@ export async function findMemories(
     };
   });
 
-  if (options.recordLookup !== false) {
-    const sessionKey = caller.kind === 'agent'
-      ? (caller.sessionKey ?? '')
-      : (caller.taskId ? `task:${caller.taskId}` : `bot:${caller.botId}`);
-    recordMemoryLookup(store, sessionKey, homeProjectKey, 'find', query, hits.map((h) => h.id), at);
-  }
+  const sessionKey = caller.kind === 'agent'
+    ? (caller.sessionKey ?? '')
+    : (caller.taskId ? `task:${caller.taskId}` : `bot:${caller.botId}`);
+  recordMemoryLookup(store, sessionKey, homeProjectKey, 'find', query, hits.map((h) => h.id), at);
 
   const botHits: BotFindHit[] = hits.map((h) => ({
     ref: h.ref,
@@ -1150,7 +1188,7 @@ export async function findMemories(
 
 // ---- Opening & Source Verification (same visibility rules as search) ----------------------------------------
 
-/** Opens an active normal note for Bot `memory.search(query="memory:<id>")`, returning undefined when absent or forbidden. */
+/** Opens an active note for Bot `memory.search(query="memory:<id>")`, returning undefined when absent or forbidden. */
 export function openNoteForBotSearch(store: CoreStore, botId: string, ident: string, audience: Audience): Row | undefined {
   const row = store.get(
     'SELECT * FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?',
@@ -1170,12 +1208,6 @@ export function openNoteForBotSearch(store: CoreStore, botId: string, ident: str
   };
 }
 
-export interface OpenForBotOptions {
-  /** Override search-policy check for tests; defaults to `botHasSearchPolicy(store, botId)`. */
-  canSearch?: (botId: string) => boolean;
-  recordLookup?: boolean;
-}
-
 /**
  * Opens a document (including matter pages), automatic memory, note, or episode for Bot `memory.read`.
  * Re-checks policy (`memory.search` required for non-document items), audience/group rules, enabled state,
@@ -1186,16 +1218,12 @@ export function openForBot(
   episodes: Episodes,
   caller: { botId: string; audience: Audience; group?: ChatGroup; taskId?: string },
   rawRef: string,
-  options: OpenForBotOptions = {},
 ): Record<string, unknown> {
   const { store, personal } = memory;
   const { botId, audience, group, taskId } = caller;
   const at = now();
-  const canSearch = options.canSearch ?? ((id: string) => botHasSearchPolicy(store, id));
   const sessionKey = taskId ? `task:${taskId}` : `bot:${botId}`;
-  const log = (results: string[]) => {
-    if (options.recordLookup !== false) recordMemoryLookup(store, sessionKey, '', 'open', rawRef, results, at);
-  };
+  const log = (results: string[]) => recordMemoryLookup(store, sessionKey, '', 'open', rawRef, results, at);
   const trimmed = rawRef.trim();
 
   // 1. Episode archive (`episode:<id>`)
@@ -1203,7 +1231,7 @@ export function openForBot(
     const epId = trimmed.slice('episode:'.length);
     const ep = store.get('SELECT * FROM conversation_episodes WHERE id=?', epId);
     if (!ep) { log([]); throw new Error('没有这条记忆'); }
-    if (!canSearch(botId)) { log([]); throw new Error('该助手策略未允许检索记忆，不能在这里看'); }
+    if (!botHasSearchPolicy(store, botId)) { log([]); throw new Error('该助手策略未允许检索记忆，不能在这里看'); }
     if (!canBotAccessEpisode(store, botId, ep, audience)) {
       log([]);
       throw new Error(audience === 'public' ? '群聊中不能读取私人记忆，不能在这里看' : '这条对话档案不能在这里看');
@@ -1245,7 +1273,7 @@ export function openForBot(
     ident, store.workspace, store.owner,
   );
   if (memRow) {
-    if (!canSearch(botId)) { log([]); throw new Error('该助手策略未允许检索记忆，不能在这里看'); }
+    if (!botHasSearchPolicy(store, botId)) { log([]); throw new Error('该助手策略未允许检索记忆，不能在这里看'); }
     if (!personal.enabled(botId)) { log([]); throw new Error('长期记忆已关闭，不能在这里看'); }
     const inPool = sourceRow(store, 'memory', botId, ident);
     if (!inPool || !canBotAccessAutomaticMemory(personal, botId, memRow, audience)) {
@@ -1281,7 +1309,7 @@ export function openForBot(
     ident, store.workspace, store.owner,
   );
   if (noteRow) {
-    if (!canSearch(botId)) { log([]); throw new Error('该助手策略未允许检索记忆，不能在这里看'); }
+    if (!botHasSearchPolicy(store, botId)) { log([]); throw new Error('该助手策略未允许检索记忆，不能在这里看'); }
     if (!canBotAccessNote(store, botId, noteRow, audience)) {
       log([]);
       throw new Error(audience === 'public' ? '群聊中不能读取私人记忆，不能在这里看' : '这条笔记不能在这里看');
@@ -1328,8 +1356,7 @@ export function openForAgent(
   caller: { scope: MatterScope; sessionKey: string },
   rawRef: string,
 ) {
-  const { store } = deps;
-  const personal = deps.personal ?? personalMemoryForStore(store);
+  const { store, personal } = deps;
   const { scope, sessionKey } = caller;
   const at = now();
   const trimmed = rawRef.trim();
@@ -1457,15 +1484,14 @@ export function openForAgent(
 /**
  * Opens an original chat message (`message:<id>`) for a coding Agent (`nex find --source message:<id>`).
  * Allowed only when cited by at least one currently Agent-visible valid automatic memory and the message itself
- * is not deleted, under deletion review, secret-like, or restricted.
+ * is not deleted, under deletion review, or secret-like.
  */
 export function openMessageForAgent(
   deps: { store: CoreStore; personal?: AssistantMemory },
   caller: { scope: MatterScope; sessionKey: string },
   rawRef: string,
 ) {
-  const { store } = deps;
-  const personal = deps.personal ?? personalMemoryForStore(store);
+  const { store, personal } = deps;
   const { scope, sessionKey } = caller;
   const at = now();
   const trimmed = rawRef.trim();
@@ -1497,8 +1523,7 @@ export function openMessageForAgent(
     sourceKey.startsWith('secret-submit:') ||
     sourceKey.startsWith('secret-dismiss:') ||
     personal.underReview([{ id: msgId, hash: '' }]) ||
-    looksSecret(content) ||
-    sensitivityOf(undefined, content) === 'restricted';
+    looksSecret(content);
 
   if (blockedByMessageState) {
     recordMemoryLookup(store, sessionKey, scope.key, 'source', trimmed, [], at);

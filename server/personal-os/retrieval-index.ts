@@ -73,12 +73,22 @@ const POOLS: Record<PoolKind, Pool> = {
   memory: {
     source: 'assistant_memories r',
     from: 'assistant_memory_search JOIN assistant_memories r ON r.id=assistant_memory_search.memory_id', select: 'r.*', fts: 'assistant_memory_search', columns: ['body'], bm25: 'bm25(assistant_memory_search)',
-    // Its own rows plus all active user topics (and their evidence).
+    // Its own rows plus readable active user topics (and their evidence), excluding explicitly revoked topics and their evidence.
     scope: (store, botId) => {
       const seen = visibility(store, botId);
       if (!seen) return { where: "r.bot_id=? AND r.status='active'", args: [botId] };
       const readable = JSON.stringify(seen.readable);
-      return { where: "r.status='active' AND (r.bot_id=? OR r.id IN (SELECT value FROM json_each(?)) OR r.id IN (SELECT memory_id FROM assistant_topic_evidence WHERE topic_id IN (SELECT value FROM json_each(?))))", args: [botId, readable, readable] };
+      if (!seen.unreadable.length) {
+        return {
+          where: "r.status='active' AND (r.bot_id=? OR r.id IN (SELECT value FROM json_each(?)) OR r.id IN (SELECT memory_id FROM assistant_topic_evidence WHERE topic_id IN (SELECT value FROM json_each(?))))",
+          args: [botId, readable, readable],
+        };
+      }
+      const unreadable = JSON.stringify(seen.unreadable);
+      return {
+        where: "r.status='active' AND (r.bot_id=? OR r.id IN (SELECT value FROM json_each(?)) OR r.id IN (SELECT memory_id FROM assistant_topic_evidence WHERE topic_id IN (SELECT value FROM json_each(?)))) AND r.id NOT IN (SELECT value FROM json_each(?)) AND r.id NOT IN (SELECT memory_id FROM assistant_topic_evidence WHERE topic_id IN (SELECT value FROM json_each(?)))",
+        args: [botId, readable, readable, unreadable, unreadable],
+      };
     },
   },
   episode: {

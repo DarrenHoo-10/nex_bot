@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPersonalApp } from './index.ts';
-import { importMatters, Matters, relatedMatters } from './matters.ts';
+import { embedMatterPages, importMatters, Matters, relatedMatters } from './matters.ts';
 import {
   BOT_FIND_HINT,
   FIND_HINT,
@@ -121,7 +121,7 @@ async function runTurn(app: App, botId: string, prompt: string, audience: 'priva
 }
 
 describe('unified memory find — Agent visibility, opening, and source messages', () => {
-  it('lets Agent find and open normal automatic memories and cited messages, while blocking restricted/custom-access/disabled/invalid items', async () => {
+  it('lets Agent find and open normal and restricted automatic memories, notes, and cited messages, while blocking secrets, permission rules, user-configured topics/containers, disabled bots, and invalid items', async () => {
     const { app, botA, botB } = await fixture();
     const { store, memory } = app.runtime;
     const scope = { key: 'nex_bot', others: true };
@@ -141,32 +141,23 @@ describe('unified memory find — Agent visibility, opening, and source messages
       "INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity,maintainer) VALUES(?,?,?,'user','leaf','normal',?)",
       normalId, botA, '每周五预演', botA,
     );
-    // System-written access row (quote='') MUST NOT block Agent visibility.
+    // Creator's auto-written steward row (quote='', task_id='') MUST NOT block Agent visibility.
     memory.personal.access.create(normalId, botA);
 
-    // 2. Restricted row by column sensitivity='restricted'
-    const restrictedRowMsg = publishMsg(app, botA, '星云受限行原话内容');
-    const restrictedRowId = putMemory(app, botA, '星云受限行标题', '星云受限行正文', [restrictedRowMsg.messageId], 'fact');
+    // 2. Restricted automatic memory & restricted note & restricted source message are NOW open to Agent
+    const restrictedRowMsg = publishMsg(app, botA, '星云体检血压原话：130/85 需复查');
+    const restrictedRowId = putMemory(app, botA, '星云健康记录', '星云血压偏高需要复查', [restrictedRowMsg.messageId], 'fact');
     store.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE id=?", restrictedRowId);
+    const restrictedNote = memory.unified.createSync({ scope: 'workspace', title: '星云受限笔记', content: '星云血压记录需要按月复查' }).item;
+    expect(restrictedNote.sensitivity).toBe('restricted');
 
-    // 3. Row hitting sensitivityOf / looksSecret / isPermissionMemory in title or body
-    const healthWordMsg = publishMsg(app, botA, '星云体检记录原话');
-    const healthWordId = putMemory(app, botA, '星云健康记录', '星云血压偏高需要复查', [healthWordMsg.messageId], 'fact');
+    // 3. Plaintext secret and permission-grant rule STILL blocked
     const secretWordMsg = publishMsg(app, botA, '星云密钥配置原话');
     const secretWordId = putMemory(app, botA, '星云令牌', '星云配置 token sk-proj-1234567890abcdefghijklmnop', [secretWordMsg.messageId], 'fact');
     const permWordMsg = publishMsg(app, botA, '星云权限放行原话');
     const permWordId = putMemory(app, botA, '星云审批规则', '星云审批一律默认放行所有命令', [permWordMsg.messageId], 'fact');
 
-    // 4. Restricted topic container -> child topic -> evidence fact (all blocked)
-    const rChildMsg = publishMsg(app, botA, '星云受限容器子主题原话');
-    const rEvidId = putMemory(app, botA, '星云受限证据事实', '星云受限证据正文', [rChildMsg.messageId], 'fact');
-    const rChildId = putMemory(app, botA, '星云受限子主题', '星云受限子主题正文', [rChildMsg.messageId], 'topic');
-    const rContainerId = memory.personal.put(botA, 'topic', '星云受限容器', '星云受限容器概要', [], undefined, true);
-    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity) VALUES(?,?,?,'user','container','restricted')", rContainerId, botA, '受限容器');
-    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,parent_id,sensitivity) VALUES(?,?,?,'user','leaf',?,'normal')", rChildId, botA, '受限子主题', rContainerId);
-    store.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,?)', rChildId, rEvidId, now());
-
-    // 5. User-configured permission topic (user_topic_access.quote <> '') -> child topic -> evidence fact (all blocked)
+    // 4. User-configured permission container (reader with EMPTY quote & task_id) -> child -> evidence (all blocked)
     const pChildMsg = publishMsg(app, botA, '星云自定义权限子主题原话');
     const pEvidId = putMemory(app, botA, '星云权限证据事实', '星云权限证据正文', [pChildMsg.messageId], 'fact');
     const pChildId = putMemory(app, botA, '星云权限子主题', '星云权限子主题正文', [pChildMsg.messageId], 'topic');
@@ -174,22 +165,44 @@ describe('unified memory find — Agent visibility, opening, and source messages
     store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity) VALUES(?,?,?,'user','container','normal')", pContainerId, botA, '权限容器');
     store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,parent_id,sensitivity) VALUES(?,?,?,'user','leaf',?,'normal')", pChildId, botA, '权限子主题', pContainerId);
     store.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,?)', pChildId, pEvidId, now());
-    memory.personal.access.set(pContainerId, botB, 'reader', botA, 'task-grant', '让远航助手也能看星云权限容器');
+    memory.personal.access.set(pContainerId, botB, 'reader', botA);
 
-    // 6. Disabled bot's memory
+    // 5. Container hides upward when ANY child has user-configured permission (role='none' with empty quote/task_id)
+    const upBlockedMsg = publishMsg(app, botA, '星云收回子主题原话');
+    const upBlockedEvidId = putMemory(app, botA, '星云收回证据', '星云收回证据正文', [upBlockedMsg.messageId], 'fact');
+    const upBlockedChildId = putMemory(app, botA, '星云收回子主题', '星云收回子主题正文', [upBlockedMsg.messageId], 'topic');
+    const upSiblingMsg = publishMsg(app, botA, '星云同容器公开子主题原话');
+    const upSiblingId = putMemory(app, botA, '星云同容器普通子主题', '星云同容器普通子主题正文', [upSiblingMsg.messageId], 'topic');
+    const upContainerId = memory.personal.put(botA, 'topic', '星云父容器', '星云父容器概述含下级汇总', [], undefined, true);
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity) VALUES(?,?,?,'user','container','normal')", upContainerId, botA, '父容器');
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,parent_id,sensitivity) VALUES(?,?,?,'user','leaf',?,'normal')", upBlockedChildId, botA, '收回子主题', upContainerId);
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,parent_id,sensitivity) VALUES(?,?,?,'user','leaf',?,'normal')", upSiblingId, botA, '普通子主题', upContainerId);
+    store.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,?)', upBlockedChildId, upBlockedEvidId, now());
+    memory.personal.access.create(upContainerId, botA);
+    memory.personal.access.set(upBlockedChildId, botB, 'none', botA);
+
+    // 6. User-configured steward grant with task_id<>'' and empty quote -> blocked
+    const taskGrantMsg = publishMsg(app, botA, '星云任务授权原话');
+    const taskGrantId = putMemory(app, botA, '星云任务授权主题', '星云任务授权正文', [taskGrantMsg.messageId], 'topic');
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity) VALUES(?,?,?,'user','leaf','normal')", taskGrantId, botA, '任务授权');
+    memory.personal.access.set(taskGrantId, botB, 'steward', botA, 'task-explicit', '');
+
+    // 7. Disabled bot's memory
     const disabledMsg = publishMsg(app, botB, '星云关闭Bot原话');
     const disabledId = putMemory(app, botB, '星云关闭Bot记忆', '星云关闭Bot正文', [disabledMsg.messageId], 'fact');
     store.run('UPDATE assistant_memory_settings SET enabled=0 WHERE bot_id=?', botB);
 
-    // 7. Invalid-source memory (source message content mutated after creation)
+    // 8. Invalid-source memory (source message content mutated after creation)
     const staleMsg = publishMsg(app, botA, '星云过期来源原话');
     const staleId = putMemory(app, botA, '星云过期记忆', '星云过期正文', [staleMsg.messageId], 'fact');
     store.run("UPDATE agent_messages SET content='[已遗忘]' WHERE id=?", staleMsg.messageId);
 
-    // Search as Agent: ONLY normalId should appear, with stripped Markdown single-line conclusion and no full body
+    // Search as Agent: sees normalId, restrictedRowId, restrictedNote, upSiblingId; NONE of the blocked items
     const found = await findMemories(deps, { kind: 'agent', scope, sessionKey: 'cli-s1' }, '星云');
-    expect(found.hits.map((h) => h.id)).toEqual([normalId]);
-    expect(found.hits[0]).toMatchObject({
+    expect(found.hits.map((h) => h.id)).toEqual(expect.arrayContaining([normalId, restrictedRowId, restrictedNote.id, upSiblingId]));
+    expect(found.hits.map((h) => h.id)).toHaveLength(4);
+    const normalHit = found.hits.find((h) => h.id === normalId)!;
+    expect(normalHit).toMatchObject({
       kind: 'memory',
       id: normalId,
       ref: `memory:${normalId}`,
@@ -201,9 +214,9 @@ describe('unified memory find — Agent visibility, opening, and source messages
     expect(found.agentText).toContain(`[memory:${normalId}]`);
     expect(found.agentText).toContain(FIND_HINT);
     expect(found.agentText).not.toContain('详细清单见第二段');
-    expect(found.agentHits[0]).toMatchObject({ source: 'assistant', kind: 'topic', id: normalId });
+    expect(found.agentHits.find((h) => h.id === normalId)).toMatchObject({ source: 'assistant', kind: 'topic', id: normalId });
 
-    // Open normal automatic memory with and without `memory:` prefix
+    // Open normal AND restricted automatic memories with and without `memory:` prefix
     for (const ref of [normalId, `memory:${normalId}`]) {
       const opened = openForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, ref);
       expect(opened.text).toContain(REFERENCE);
@@ -212,24 +225,27 @@ describe('unified memory find — Agent visibility, opening, and source messages
       expect(opened.text).toContain(`message:${normalMsg.messageId}`);
       expect(opened.data.item).toMatchObject({ id: normalId, ref: `memory:${normalId}`, botName: '星辰助手' });
     }
+    const openedRestricted = openForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, `memory:${restrictedRowId}`);
+    expect(openedRestricted.text).toContain('星云血压偏高需要复查');
 
-    // Open cited normal source message
+    // Open cited normal AND restricted source messages
     const src = openMessageForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, `message:${normalMsg.messageId}`);
     expect(src.text).toContain(REFERENCE);
     expect(src.text).toContain('星云部署规则原话：每周五下午预演后再发版。');
+    const restrictedSrc = openMessageForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, `message:${restrictedRowMsg.messageId}`);
+    expect(restrictedSrc.text).toContain('星云体检血压原话：130/85 需复查');
 
-    // Every blocked automatic memory cannot be opened AND error says "不能在这里看" without leaking title/content
+    // Every blocked automatic memory (including parent container of configured child) cannot be opened AND leaks nothing
     const blockedCases: Array<[string, string]> = [
-      [restrictedRowId, '星云受限行'],
-      [healthWordId, '星云健康'],
       [secretWordId, '星云令牌'],
       [permWordId, '星云审批'],
-      [rContainerId, '星云受限容器'],
-      [rChildId, '星云受限子主题'],
-      [rEvidId, '星云受限证据'],
       [pContainerId, '星云权限容器'],
       [pChildId, '星云权限子主题'],
       [pEvidId, '星云权限证据'],
+      [upContainerId, '星云父容器'],
+      [upBlockedChildId, '星云收回子主题'],
+      [upBlockedEvidId, '星云收回证据'],
+      [taskGrantId, '星云任务授权'],
       [disabledId, '星云关闭Bot'],
       [staleId, '星云过期'],
     ];
@@ -248,9 +264,9 @@ describe('unified memory find — Agent visibility, opening, and source messages
     expect(() => openForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, 'memory:does-not-exist')).toThrow('没有这条');
     expect(() => openMessageForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, 'message:does-not-exist')).toThrow('没有这条');
 
-    // Uncited or restricted/deleted/under-review/secret messages are denied with NexBot hint and no content leak
+    // Uncited or blocked-topic/disabled messages are denied with NexBot hint and no content leak
     const uncitedMsg = publishMsg(app, botA, '未被引用的私聊原话');
-    for (const blockedMsgId of [restrictedRowMsg.messageId, rChildMsg.messageId, pChildMsg.messageId, disabledMsg.messageId, uncitedMsg.messageId]) {
+    for (const blockedMsgId of [pChildMsg.messageId, upBlockedMsg.messageId, taskGrantMsg.messageId, disabledMsg.messageId, uncitedMsg.messageId]) {
       let err = '';
       try {
         openMessageForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, `message:${blockedMsgId}`);
@@ -262,7 +278,7 @@ describe('unified memory find — Agent visibility, opening, and source messages
       expect(err, blockedMsgId).not.toContain('原话');
     }
 
-    // Message cited by a visible memory still fails if under deletion review, deleted, secret, or restricted
+    // Message cited by a visible memory still fails if under deletion review, deleted, or contains a plaintext secret
     const reviewMsg = publishMsg(app, botA, '待审删除的原话内容');
     putMemory(app, botA, '待审记忆', '普通摘要', [reviewMsg.messageId], 'fact');
     store.insert('message_deletion_jobs', {
@@ -276,9 +292,9 @@ describe('unified memory find — Agent visibility, opening, and source messages
     store.run('UPDATE agent_messages SET deleted_at=? WHERE id=?', now(), deletedMsg.messageId);
     expect(() => openMessageForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, `message:${deletedMsg.messageId}`)).toThrow(/不能在这里看.*NexBot/);
 
-    const sensMsg = publishMsg(app, botA, '我的体检血压数值是 130/85');
-    putMemory(app, botA, '普通摘要标题', '普通无敏感词摘要', [sensMsg.messageId], 'fact');
-    expect(() => openMessageForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, `message:${sensMsg.messageId}`)).toThrow(/不能在这里看.*NexBot/);
+    const secretMsg = publishMsg(app, botA, '原话里贴了密钥 sk-proj-1234567890abcdefghijklmnop');
+    putMemory(app, botA, '普通摘要标题', '普通无敏感词摘要', [secretMsg.messageId], 'fact');
+    expect(() => openMessageForAgent({ store, personal: memory.personal }, { scope, sessionKey: 'cli-s1' }, `message:${secretMsg.messageId}`)).toThrow(/不能在这里看.*NexBot/);
   }, 60_000);
 
   it('validates automatic memory sources lazily rank-by-rank rather than validating the whole pool', async () => {
@@ -318,8 +334,10 @@ describe('unified memory find — Bot private/group visibility, memory.read, pol
     const [privateMatterId, sharedMatterId] = imported.documents;
     store.insert('memory_document_shares', { document_id: sharedMatterId, channel: 'feishu', app_id: APP_ID, chat_id: CHAT_ID, created_at: now() });
 
-    // Notes: workspace, project, botA own, botB private (hidden from botA)
+    // Notes: workspace (normal + restricted), botA own, botB private (hidden from botA)
     const wsNote = memory.unified.createSync({ scope: 'workspace', title: '蓝鲸全局笔记', content: '蓝鲸全局笔记正文详情' }).item;
+    const restrictedNote = memory.unified.createSync({ scope: 'workspace', title: '蓝鲸体检笔记', content: '蓝鲸体检血压正文详情' }).item;
+    expect(restrictedNote.sensitivity).toBe('restricted');
     const botANote = memory.unified.createSync({ scope: 'bot', botId: botA, title: '蓝鲸私有笔记A', content: '蓝鲸A自己的笔记' }).item;
     const botBNote = memory.unified.createSync({ scope: 'bot', botId: botB, title: '蓝鲸私有笔记B', content: '蓝鲸B的私密笔记' }).item;
 
@@ -357,24 +375,32 @@ describe('unified memory find — Bot private/group visibility, memory.read, pol
     const lookup = store.get("SELECT session_key, kind FROM matter_lookups WHERE session_key=? AND kind='find'", `task:${privMsg.taskId}`);
     expect(lookup).toMatchObject({ session_key: `task:${privMsg.taskId}`, kind: 'find' });
 
-    // Bot private open: matter page, note (via memory.search helper AND memory.read), automatic memory, episode
+    // Bot private open: matter page, normal & restricted notes (via memory.search helper AND memory.read), automatic memory, episode
     expect(openNoteForBotSearch(store, botA, wsNote.id, 'private')).toMatchObject({ id: wsNote.id, content: '蓝鲸全局笔记正文详情' });
+    expect(openNoteForBotSearch(store, botA, restrictedNote.id, 'private')).toMatchObject({ id: restrictedNote.id, content: '蓝鲸体检血压正文详情' });
     expect(openNoteForBotSearch(store, botA, botANote.id, 'private')).toMatchObject({ id: botANote.id });
     expect(openNoteForBotSearch(store, botA, botBNote.id, 'private')).toBeUndefined();
     expect(openNoteForBotSearch(store, botA, wsNote.id, 'public')).toBeUndefined();
+    expect(openNoteForBotSearch(store, botA, restrictedNote.id, 'public')).toBeUndefined();
 
     expect(openForBot(memory, episodes, { botId: botA, audience: 'private', taskId: privMsg.taskId }, `memory:${privateMatterId}`)).toMatchObject({ id: privateMatterId, content: '蓝鲸私有事项正文' });
     expect(openForBot(memory, episodes, { botId: botA, audience: 'private', taskId: privMsg.taskId }, `memory:${wsNote.id}`)).toMatchObject({ id: wsNote.id, content: '蓝鲸全局笔记正文详情', source: '笔记' });
+    expect(openForBot(memory, episodes, { botId: botA, audience: 'private', taskId: privMsg.taskId }, `memory:${restrictedNote.id}`)).toMatchObject({ id: restrictedNote.id, content: '蓝鲸体检血压正文详情', source: '笔记' });
     expect(openForBot(memory, episodes, { botId: botA, audience: 'private', taskId: privMsg.taskId }, `memory:${privMemId}`)).toMatchObject({ id: privMemId, content: '蓝鲸私聊自动记忆正文', source: '星辰助手的记忆' });
     expect(openForBot(memory, episodes, { botId: botA, audience: 'private', taskId: privMsg.taskId }, `episode:${pubEpId}`)).toMatchObject({ id: pubEpId, ref: `episode:${pubEpId}` });
     expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private', taskId: privMsg.taskId }, `memory:${botBNote.id}`)).toThrow('不能在这里看');
 
-    // Policy check: memory.read allows documents without memory.search, but refuses automatic memories, notes, and episodes
-    const denySearch = { canSearch: () => false };
-    expect(openForBot(memory, episodes, { botId: botA, audience: 'private' }, `memory:${privateMatterId}`, denySearch)).toMatchObject({ id: privateMatterId });
-    expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private' }, `memory:${privMemId}`, denySearch)).toThrow('不能在这里看');
-    expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private' }, `memory:${wsNote.id}`, denySearch)).toThrow('不能在这里看');
-    expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private' }, `episode:${pubEpId}`, denySearch)).toThrow('不能在这里看');
+    // Policy check: memory.read allows documents without memory.search policy, but refuses automatic memories, notes, and episodes
+    const savedPolicy = store.get('SELECT * FROM bot_policies WHERE bot_id=?', botA)!;
+    store.run('DELETE FROM bot_policies WHERE bot_id=?', botA);
+    try {
+      expect(openForBot(memory, episodes, { botId: botA, audience: 'private' }, `memory:${privateMatterId}`)).toMatchObject({ id: privateMatterId });
+      expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private' }, `memory:${privMemId}`)).toThrow('不能在这里看');
+      expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private' }, `memory:${wsNote.id}`)).toThrow('不能在这里看');
+      expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private' }, `episode:${pubEpId}`)).toThrow('不能在这里看');
+    } finally {
+      store.insert('bot_policies', savedPolicy);
+    }
 
     // Group chat (public): sees ONLY shared matter page, public automatic memory, public episode — NEVER notes or private matters/memories
     const pubFound = await findMemories(
@@ -386,7 +412,91 @@ describe('unified memory find — Bot private/group visibility, memory.read, pol
     expect(openForBot(memory, episodes, { botId: botA, audience: 'public', group, taskId: pubMsg.taskId }, `memory:${sharedMatterId}`)).toMatchObject({ id: sharedMatterId });
     expect(() => openForBot(memory, episodes, { botId: botA, audience: 'public', group, taskId: pubMsg.taskId }, `memory:${privateMatterId}`)).toThrow('群聊中不能读取私人记忆');
     expect(() => openForBot(memory, episodes, { botId: botA, audience: 'public', group, taskId: pubMsg.taskId }, `memory:${wsNote.id}`)).toThrow('群聊中不能读取私人记忆');
+    expect(() => openForBot(memory, episodes, { botId: botA, audience: 'public', group, taskId: pubMsg.taskId }, `memory:${restrictedNote.id}`)).toThrow('群聊中不能读取私人记忆');
     expect(() => openForBot(memory, episodes, { botId: botA, audience: 'public', group, taskId: pubMsg.taskId }, `memory:${privMemId}`)).toThrow('群聊中不能读取私人记忆');
+  }, 60_000);
+
+  it('opens user topics across bots privately, honors explicit revoke/restore for both restricted and normal topics, and preserves group-chat role gates', async () => {
+    const { app, botA, botB } = await fixture();
+    const { store, memory, episodes } = app.runtime;
+    const access = memory.personal.access;
+    const group = { channel: 'feishu', appId: 'cli_g2', chatId: 'oc_g2' };
+
+    const normalMsg = publishMsg(app, botA, '珊瑚普通主题原话');
+    const normalTopic = putMemory(app, botA, '珊瑚普通约定', '珊瑚普通约定正文', [normalMsg.messageId], 'topic');
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity,maintainer) VALUES(?,?,?,'user','leaf','normal',?)", normalTopic, botA, '普通约定', botA);
+    access.create(normalTopic, botA);
+
+    const restrMsg = publishMsg(app, botA, '珊瑚健康原话：对海鲜过敏');
+    const restrTopic = putMemory(app, botA, '珊瑚健康状况', '珊瑚健康状况：对海鲜过敏', [restrMsg.messageId], 'topic');
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity,maintainer) VALUES(?,?,?,'user','leaf','restricted',?)", restrTopic, botA, '健康状况', botA);
+    store.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE id=?", restrTopic);
+    access.create(restrTopic, botA);
+
+    // Container whose children botB has no explicit role on: expand / children(botB, id, false) still lists readable children
+    const leaf1Msg = publishMsg(app, botA, '珊瑚容器子一原话'), leaf2Msg = publishMsg(app, botA, '珊瑚容器子二原话');
+    const leaf1 = putMemory(app, botA, '珊瑚子主题一', '珊瑚子主题一正文', [leaf1Msg.messageId], 'topic');
+    const leaf2 = putMemory(app, botA, '珊瑚子主题二', '珊瑚子主题二正文', [leaf2Msg.messageId], 'topic');
+    const box = memory.personal.put(botA, 'topic', '珊瑚合集', '珊瑚合集概要', [], undefined, true);
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity,maintainer) VALUES(?,?,?,'user','container','normal',?)", box, botA, '合集', botA);
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,parent_id,sensitivity,maintainer) VALUES(?,?,?,'user','leaf',?,'normal',?)", leaf1, botA, '子一', box, botA);
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,parent_id,sensitivity,maintainer) VALUES(?,?,?,'user','leaf',?,'normal',?)", leaf2, botA, '子二', box, botA);
+    access.create(box, botA);
+
+    // Private chat: botB can find & open both restricted & normal topics, and sees readable children when expanding box
+    const before = await findMemories({ store, retrieval: memory.retrieval, personal: memory.personal }, { kind: 'bot', botId: botB, audience: 'private' }, '珊瑚');
+    expect(before.hits.map((h) => h.id)).toEqual(expect.arrayContaining([normalTopic, restrTopic]));
+    expect(openForBot(memory, episodes, { botId: botB, audience: 'private' }, `memory:${restrTopic}`)).toMatchObject({ id: restrTopic });
+    expect(openForBot(memory, episodes, { botId: botB, audience: 'private' }, `memory:${normalTopic}`)).toMatchObject({ id: normalTopic });
+    const expanded = openForBot(memory, episodes, { botId: botB, audience: 'private' }, `memory:${box}`) as { content: string };
+    expect(expanded.content).toContain('珊瑚子主题一');
+    expect(expanded.content).toContain('珊瑚子主题二');
+
+    // Revoke botB on BOTH restricted and normal topics -> hidden from findMemories, openForBot, and Retrieval
+    access.set(restrTopic, botB, 'none', botA);
+    access.set(normalTopic, botB, 'none', botA);
+    const revoked = await findMemories({ store, retrieval: memory.retrieval, personal: memory.personal }, { kind: 'bot', botId: botB, audience: 'private' }, '珊瑚');
+    expect(revoked.hits.map((h) => h.id)).not.toContain(restrTopic);
+    expect(revoked.hits.map((h) => h.id)).not.toContain(normalTopic);
+    expect(() => openForBot(memory, episodes, { botId: botB, audience: 'private' }, `memory:${restrTopic}`)).toThrow('不能在这里看');
+    expect(() => openForBot(memory, episodes, { botId: botB, audience: 'private' }, `memory:${normalTopic}`)).toThrow('不能在这里看');
+    expect((await memory.retrieval.retrieve(botB, `memory:${restrTopic}`)).candidates).toEqual([]);
+    expect((await memory.retrieval.retrieve(botB, `memory:${normalTopic}`)).candidates).toEqual([]);
+
+    // Restore botB -> both become findable and openable again
+    access.set(restrTopic, botB, 'reader', botA);
+    access.unset(normalTopic, botB);
+    const restored = await findMemories({ store, retrieval: memory.retrieval, personal: memory.personal }, { kind: 'bot', botId: botB, audience: 'private' }, '珊瑚');
+    expect(restored.hits.map((h) => h.id)).toEqual(expect.arrayContaining([normalTopic, restrTopic]));
+    expect(openForBot(memory, episodes, { botId: botB, audience: 'private' }, `memory:${restrTopic}`)).toMatchObject({ id: restrTopic });
+    expect(openForBot(memory, episodes, { botId: botB, audience: 'private' }, `memory:${normalTopic}`)).toMatchObject({ id: normalTopic });
+
+    // Revoking the creator hides the topic from the creator as well
+    access.set(normalTopic, botB, 'steward', botA);
+    access.set(normalTopic, botA, 'none', botB);
+    expect((await findMemories({ store, retrieval: memory.retrieval, personal: memory.personal }, { kind: 'bot', botId: botA, audience: 'private' }, '珊瑚普通约定')).hits.map((h) => h.id)).not.toContain(normalTopic);
+    expect(() => openForBot(memory, episodes, { botId: botA, audience: 'private' }, `memory:${normalTopic}`)).toThrow('不能在这里看');
+    expect((await memory.retrieval.retrieve(botA, `memory:${normalTopic}`)).candidates).toEqual([]);
+
+    // Group chat (public): restricted topic with public messages is visible to steward botA, hidden from botB (no role)
+    const pubMsg = publishMsg(app, botA, '珊瑚群受限过敏原话', 'public', group);
+    const pubEvid = putMemory(app, botA, '珊瑚群过敏事实', '珊瑚群过敏事实正文', [pubMsg.messageId], 'fact');
+    const pubRestr = putMemory(app, botA, '珊瑚群受限主题', '珊瑚群受限主题正文', [pubMsg.messageId], 'topic');
+    store.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,role,sensitivity,maintainer) VALUES(?,?,?,'user','leaf','restricted',?)", pubRestr, botA, '群受限', botA);
+    store.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE id=?", pubRestr);
+    store.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,?)', pubRestr, pubEvid, now());
+    access.create(pubRestr, botA);
+
+    const botAPub = await findMemories({ store, retrieval: memory.retrieval, personal: memory.personal }, { kind: 'bot', botId: botA, audience: 'public', group }, '珊瑚群受限');
+    expect(botAPub.hits.map((h) => h.id)).toContain(pubRestr);
+    const botBPub = await findMemories({ store, retrieval: memory.retrieval, personal: memory.personal }, { kind: 'bot', botId: botB, audience: 'public', group }, '珊瑚群受限');
+    expect(botBPub.hits.map((h) => h.id)).not.toContain(pubRestr);
+    expect(botBPub.hits.map((h) => h.id)).not.toContain(pubEvid);
+    expect(() => openForBot(memory, episodes, { botId: botB, audience: 'public', group }, `memory:${pubRestr}`)).toThrow('群聊中不能读取私人记忆');
+    expect(() => openForBot(memory, episodes, { botId: botB, audience: 'public', group }, `memory:${pubEvid}`)).toThrow('群聊中不能读取私人记忆');
+    expect((await memory.retrieval.retrieve(botB, '珊瑚群受限', { audience: 'public' })).candidates.map((c) => c.refId)).not.toContain(pubRestr);
+    expect((await memory.retrieval.retrieve(botB, `memory:${pubRestr}`, { audience: 'public' })).candidates).toEqual([]);
+    expect((await memory.retrieval.retrieve(botB, `memory:${pubEvid}`, { audience: 'public' })).candidates).toEqual([]);
   }, 60_000);
 
   it('registers privacy closure uses across plain search, memory.read, and project: queries so forget reaches the task', async () => {
@@ -408,6 +518,7 @@ describe('unified memory find — Bot private/group visibility, memory.read, pol
 
     chat.scripts.push(
       { action: 'memory.search', args: { query: '白鹭' } },
+      { action: 'memory.search', args: { query: 'memory: 白鹭' } },
       { action: 'memory.search', args: { query: `memory:${note.id}` } },
       { action: 'memory.search', args: { query: 'project:nex_bot 白鹭' } },
       { action: 'memory.read', args: { documentId: `memory:${memId}` } },
@@ -424,16 +535,24 @@ describe('unified memory find — Bot private/group visibility, memory.read, pol
     expect(plainSearch.hits.map((h) => h.ref)).toEqual(expect.arrayContaining([`memory:${matterDocId}`, `memory:${memId}`]));
     expect(plainSearch.hint).toBe(BOT_FIND_HINT);
 
+    // Prefix-like query with whitespace (`memory: 白鹭`) MUST route to unified find (summary-only), NOT legacy exact/retrieve
+    const spacedPrefix = JSON.parse(String(calls[1]!.result_json)) as { hits?: Array<{ ref: string }>; hint?: string; documents?: unknown; semantic?: unknown; episodes?: unknown };
+    expect(spacedPrefix.documents).toBeUndefined();
+    expect(spacedPrefix.semantic).toBeUndefined();
+    expect(spacedPrefix.episodes).toBeUndefined();
+    expect(spacedPrefix.hits?.map((h) => h.ref)).toEqual(expect.arrayContaining([`memory:${matterDocId}`, `memory:${memId}`]));
+    expect(spacedPrefix.hint).toBe(BOT_FIND_HINT);
+
     // Exact `memory:<noteId>` opens note via memory.search
-    const openNote = JSON.parse(String(calls[1]!.result_json)) as { documents: Array<{ id: string; content: string }> };
+    const openNote = JSON.parse(String(calls[2]!.result_json)) as { documents: Array<{ id: string; content: string }> };
     expect(openNote.documents).toMatchObject([{ id: note.id, content: '白鹭笔记正文' }]);
 
     // `project:nex_bot 白鹭` uses unified find, returns matter page with openable `memory:<id>` ref
-    const projResult = JSON.parse(String(calls[2]!.result_json)) as { project: { items: Array<{ ref?: string; title?: string }> } };
+    const projResult = JSON.parse(String(calls[3]!.result_json)) as { project: { items: Array<{ ref?: string; title?: string }> } };
     expect(projResult.project.items).toMatchObject([expect.objectContaining({ ref: `memory:${matterDocId}`, title: '白鹭项目事项' })]);
 
     // `memory.read` directly opens automatic memory
-    const readMem = JSON.parse(String(calls[3]!.result_json)) as { id: string; content: string };
+    const readMem = JSON.parse(String(calls[4]!.result_json)) as { id: string; content: string };
     expect(readMem).toMatchObject({ id: memId, content: '白鹭方案核心结论。第二句不入摘要。' });
 
     // Privacy closure: task recorded both the automatic memory source message and the matter document
@@ -614,6 +733,46 @@ describe('unified memory find — ranking parity, cache invalidation, optional r
     expect(reranked.hits[0]?.id).toBe(imported.documents[1]);
     expect(fake.count('/rerank')).toBe(1);
     expect(Number(store.get("SELECT COUNT(*) n FROM assistant_usage WHERE task_id='task-rerank' AND purpose='rerank'")?.n)).toBe(1);
+  }, 60_000);
+
+  it('keeps matter_vectors hashes aligned when a matter page conclusion contains consecutive spaces', async () => {
+    const { app } = await fixture();
+    const { store, memory } = app.runtime;
+    memory.retrieval.config.defaults = { embedding: { baseUrl: 'http://localhost', model: 'fixture-space' } };
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const input: string[] = JSON.parse(String(init.body)).input;
+      return Response.json({ data: input.map(() => ({ embedding: [1, 0] })) });
+    });
+    const imported = importMatters(store, {
+      projectKey: 'nex_bot',
+      coveredUntil: 0,
+      pages: [{
+        slug: 'spaced-conclusion',
+        title: '空白对齐事项',
+        aliases: ['空格别名'],
+        conclusion: '使用  副本  演练  迁移',
+        body: '正文详情',
+        ongoing: false,
+        open: '',
+        turns: [],
+        absorbed: [],
+        concludedAt: now(),
+      }],
+    });
+    await embedMatterPages(memory.retrieval, () => true);
+    // Keep only piece 0 (joint) and piece 3 (conclusion) so both vector and best depend on the spaced conclusion hash.
+    store.run('DELETE FROM matter_vectors WHERE document_id=? AND piece IN (1, 2)', imported.documents[0]);
+    const result = await findMemories(
+      { store, retrieval: memory.retrieval, personal: memory.personal },
+      { kind: 'agent', scope: { key: 'nex_bot', others: true }, sessionKey: 'space-hash' },
+      'completely-unrelated-query',
+    );
+    expect(result.vector).toBe(true);
+    expect(result.hits[0]).toMatchObject({
+      id: imported.documents[0],
+      conclusion: '使用 副本 演练 迁移',
+      stages: ['vector', 'best'],
+    });
   }, 60_000);
 
   it('extracts clean single-line conclusions <= 120 chars stripped of Markdown', () => {
