@@ -1,20 +1,32 @@
 import SwiftUI
 
-/// Measure a single subtree. Resizing the keyboard must not remount the
-/// answer editor, its selection, or an in-flight request.
+/// Ask the scroll view for its content height at the actual width before
+/// placement. A new card never presents an unmeasured, full-height frame.
+private struct WaitingViewport: Layout {
+    let limit: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let scroll = subviews.first else { return .zero }
+        let ideal = scroll.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: ideal.width, height: min(ceil(ideal.height), limit, proposal.height ?? .infinity))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 struct WaitingScroll<Content: View>: View {
     var limit: CGFloat = .infinity
     @ViewBuilder var content: () -> Content
-    @State private var measured: CGFloat?
 
     var body: some View {
-        ScrollView {
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { measured = $0 }
+        WaitingViewport(limit: limit) {
+            ScrollView {
+                content().frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(maxHeight: min(limit, measured ?? limit))
     }
 }
 
@@ -103,28 +115,38 @@ struct WaitingDetail: View {
     }
 }
 
+struct WaitingActionButton: View {
+    let title: String
+    var destructive = false
+    var enabled = true
+    let action: () -> Void
+    @ScaledMetric private var scale: CGFloat = 1
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(Theme.font(15 * scale, weight: .semibold))
+                .foregroundStyle(destructive ? Theme.danger : Theme.primaryForeground)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(destructive ? Theme.danger.opacity(0.10) : Theme.primary, in: RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+}
+
 struct WaitingDecisionButtons: View {
     let deny: () -> Void
     let allow: () -> Void
     var primaryTitle = "允许一次"
-    @ScaledMetric private var scale: CGFloat = 1
 
     var body: some View {
         HStack(spacing: 10) {
-            action("拒绝", color: Theme.danger, fill: Theme.danger.opacity(0.10), run: deny)
-            action(primaryTitle, color: Theme.primaryForeground, fill: Theme.primary, run: allow)
+            WaitingActionButton(title: "拒绝", destructive: true, action: deny)
+            WaitingActionButton(title: primaryTitle, action: allow)
         }
         .padding(.top, 14)
-    }
-
-    private func action(_ title: String, color: Color, fill: Color, run: @escaping () -> Void) -> some View {
-        Button(action: run) {
-            Text(title).font(Theme.font(15 * scale, weight: .semibold))
-                .foregroundStyle(color).minimumScaleFactor(0.75)
-                .frame(maxWidth: .infinity, minHeight: 46)
-                .background(fill, in: RoundedRectangle(cornerRadius: 14))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain)
     }
 }
 
@@ -194,7 +216,50 @@ struct WaitingGuidanceFailure: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("请求已拒绝，但你的说明没有送到").font(Theme.font(15)).foregroundStyle(Theme.danger)
-            WaitingLinks { Button("打开会话", action: open) }
+            WaitingActionButton(title: "打开会话", action: open).padding(.top, 14)
+        }
+    }
+}
+
+/// Terminal prompts can wrap the warning onto the same line as the question.
+/// Keep all original text, separating the path from the explanatory copy.
+struct WaitingQuestionHeading: View {
+    let question: String
+    var trust = false
+    var prefix = ""
+    var multiSelect = false
+    @ScaledMetric private var scale: CGFloat = 1
+
+    var body: some View {
+        let lines = question.split(whereSeparator: \.isNewline).map(String.init)
+        let first = lines.first ?? question
+        let end = trust ? first.firstIndex(where: { $0 == "?" || $0 == "？" }).map { first.index(after: $0) } : nil
+        let title = end.map { String(first[..<$0]) } ?? first
+        let rest = end.map { String(first[$0...]).trimmingCharacters(in: .whitespaces) } ?? ""
+        let detail = (rest.isEmpty ? [] : [rest]) + lines.dropFirst()
+        VStack(alignment: .leading, spacing: 0) {
+            WaitingHeading(title: prefix + title + (multiSelect ? "（可多选）" : ""))
+            if !detail.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(detail.enumerated()), id: \.offset) { _, line in
+                        contextLine(line)
+                    }
+                }
+                .font(Theme.font(13 * scale)).foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+
+    @ViewBuilder private func contextLine(_ line: String) -> some View {
+        if let path = line.range(of: #"(?:^|\s)(?:[A-Za-z]:[/\\]|\\\\|~/|/|\.\.?/)"#, options: .regularExpression) {
+            let label = line[..<path.lowerBound].trimmingCharacters(in: .whitespaces)
+            if !label.isEmpty { Text(verbatim: label) }
+            Text(verbatim: line[path.lowerBound...].trimmingCharacters(in: .whitespaces))
+                .foregroundStyle(Theme.ink).textSelection(.enabled)
+        } else {
+            Text(verbatim: line)
         }
     }
 }

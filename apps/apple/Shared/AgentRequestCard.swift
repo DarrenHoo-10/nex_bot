@@ -1030,8 +1030,8 @@ private extension AgentRequestCard {
         }
         return VStack(alignment: .leading, spacing: 0) {
             WaitingQuestionLabel(header: entry.header, optional: entry.optional)
-            WaitingHeading(title: (multi ? "\(index + 1)/\(questions.count)  " : "") + entry.question
-                           + (entry.multiSelect ? "（可多选）" : ""))
+            WaitingQuestionHeading(question: entry.question, trust: terminal && entry.header == "目录信任",
+                                   prefix: multi ? "\(index + 1)/\(questions.count)  " : "", multiSelect: entry.multiSelect)
             VStack(spacing: 8) {
                 ForEach(Array(entry.options.enumerated()), id: \.offset) { _, option in
                     HStack {
@@ -1065,6 +1065,16 @@ private extension AgentRequestCard {
                         .padding(14).background(Theme.inset, in: RoundedRectangle(cornerRadius: 14))
                 }
             }
+            if index < questions.count - 1 {
+                WaitingActionButton(title: entry.optional && !canAdvance ? "跳过本题" : "下一题",
+                                    enabled: canAdvance || entry.optional, action: confirm)
+                    .keyboardShortcut(.defaultAction)
+                    .padding(.top, 14)
+            } else if !direct || custom || entry.options.isEmpty || complete {
+                WaitingActionButton(title: terminal ? "确认" : "提交", enabled: complete, action: confirm)
+                    .keyboardShortcut(.defaultAction)
+                    .padding(.top, 14)
+            }
             WaitingLinks {
                 if request.tool != "TerminalPrompt" && entry.allowOther && !entry.options.isEmpty {
                     Button("自己写") {
@@ -1073,14 +1083,6 @@ private extension AgentRequestCard {
                     }
                 }
                 if index > 0 { Button("上一题") { goToStep(index - 1, total: questions.count) } }
-                if index < questions.count - 1 {
-                    Button(entry.optional && !canAdvance ? "跳过本题" : "下一题", action: confirm)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!canAdvance && !entry.optional)
-                } else if !direct || custom || entry.options.isEmpty || complete {
-                    Button(terminal ? "确认" : "提交", action: confirm)
-                        .keyboardShortcut(.defaultAction).disabled(!complete).foregroundStyle(complete ? Theme.brand : Theme.muted)
-                }
                 Button("稍后", action: actions.later)
                 Button("打开会话", action: actions.open)
                 Menu("更多") {
