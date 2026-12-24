@@ -93,7 +93,7 @@
 
 /* GitHub 监视配置。 */
 .connector-monitor-copy { margin: 6px 0 0; color: var(--muted-foreground); font-size: 12px; word-break: break-all; }
-.connector-webhook-note { margin: 12px 0; padding: 12px; background: var(--secondary, #f5f5f4); border-radius: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.connector-webhook-note { margin: 12px 0; padding: 12px; background: var(--secondary, #f4f5f7); border-radius: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
 
 /* Feishu: app list, per-app group settings. */
 .connectors-page .connector-icon.feishu-icon { background: #fff; overflow: hidden; }

@@ -86,7 +86,7 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.rt-tag[data-tone="ink"] { --rt-tone: #1a1a17; }
+.rt-tag[data-tone="ink"] { --rt-tone: #19191d; }
 .rt-tag[data-tone="violet"] { --rt-tone: #7a5ad8; }
 .rt-tag[data-tone="amber"] { --rt-tone: #c98a12; }
 .rt-tag[data-tone="teal"] { --rt-tone: #13867f; }
@@ -94,8 +94,8 @@
 .rt-tag[data-tone="green"] { --rt-tone: #1f8a5b; }
 .rt-tag[data-tone="rose"] { --rt-tone: #d3423a; }
 .rt-tag[data-tone="orange"] { --rt-tone: #d46a1f; }
-[data-dark="1"] .rt-tag { background: color-mix(in srgb, var(--rt-tone) 18%, var(--card)); color: color-mix(in srgb, var(--rt-tone) 55%, #f0f0ec); }
-[data-dark="1"] .rt-tag[data-tone="ink"] { --rt-tone: #f0f0ec; }
+[data-dark="1"] .rt-tag { background: color-mix(in srgb, var(--rt-tone) 18%, var(--card)); color: color-mix(in srgb, var(--rt-tone) 55%, #eff0f2); }
+[data-dark="1"] .rt-tag[data-tone="ink"] { --rt-tone: #eff0f2; }
 .rt-tags { display: flex; flex-wrap: nowrap; gap: 4px; overflow: hidden; }
 
 /* ---------- NexAgent statistics ---------- */

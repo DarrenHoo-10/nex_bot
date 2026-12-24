@@ -169,7 +169,7 @@
   border: 0;
   border-radius: 12px;
   background: var(--trough, var(--secondary));
-  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 14%, transparent), 0 1px 2px rgba(26, 26, 23, 0.06), 0 6px 18px -8px rgba(26, 26, 23, 0.18);
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 14%, transparent), 0 1px 2px rgba(19, 20, 23, 0.06), 0 6px 18px -8px rgba(19, 20, 23, 0.18);
   cursor: zoom-in;
   transition: box-shadow 150ms var(--ease-out), translate 150ms var(--ease-out);
 }
@@ -216,7 +216,7 @@
   pointer-events: none;
 }
 @media (hover: hover) and (pointer: fine) {
-  .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover { box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 18%, transparent), 0 2px 4px rgba(26, 26, 23, 0.08), 0 12px 28px -10px rgba(26, 26, 23, 0.26); }
+  .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover { box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 18%, transparent), 0 2px 4px rgba(19, 20, 23, 0.08), 0 12px 28px -10px rgba(19, 20, 23, 0.26); }
   .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover::after { background: rgba(17, 17, 16, 0.16); }
   .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover .agent-screen-open { opacity: 1; translate: -50% -50%; }
 }

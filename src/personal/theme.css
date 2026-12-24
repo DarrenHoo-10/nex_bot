@@ -91,7 +91,7 @@
     --brand-hover: #2859dc;
     --brand-active: #1f4cc4;
     --brand-ink: #2859dc;
-    --brand-soft: rgba(26, 26, 23, 0.06); /* selection tint stays neutral; blue is for text, badges and focus */
+    --brand-soft: rgba(19, 20, 23, 0.06); /* selection tint stays neutral; blue is for text, badges and focus */
     --brand-ring: rgba(53, 105, 232, 0.40);
     --identity-accent: var(--brand);
     --accent-blue: var(--brand);
@@ -106,45 +106,45 @@
 
     --background: #f5f6f8;
     --card: #ffffff;
-    --card-foreground: #1a1a17;
+    --card-foreground: #19191d;
     --popover: rgba(255, 255, 255, 0.94);
-    --popover-foreground: #1a1a17;
+    --popover-foreground: #19191d;
     --sidebar: #f5f6f8;
-    --sidebar-foreground: #1a1a17;
-    --sidebar-border: rgba(26, 26, 23, 0.07);
-    --sidebar-accent: rgba(26, 26, 23, 0.06);
-    --sidebar-accent-foreground: #1a1a17;
+    --sidebar-foreground: #19191d;
+    --sidebar-border: rgba(19, 20, 23, 0.07);
+    --sidebar-accent: rgba(19, 20, 23, 0.06);
+    --sidebar-accent-foreground: #19191d;
     --drawer-surface: #f5f6f8;
 
     /* Glass is for floating overlays only; panels that used it become opaque */
     --glass: #f5f6f8;
     --glass-strong: #ffffff;
-    --glass-edge: rgba(26, 26, 23, 0.08);
+    --glass-edge: rgba(19, 20, 23, 0.08);
     --surface-highlight: #ffffff;
 
     /* Ink & Controls */
-    --foreground: #1a1a17;
+    --foreground: #19191d;
     --secondary: #f2f3f5;
     --secondary-foreground: #3b3f47;
     --muted: #f2f3f5;
     --muted-foreground: #656a74;
     --accent: #e9ebef;
-    --accent-foreground: #1a1a17;
-    --primary: #1a1a17;
-    --primary-foreground: #fdfdfc;
-    --on-solid: #fdfdfc;
+    --accent-foreground: #19191d;
+    --primary: #19191d;
+    --primary-foreground: #fcfdff;
+    --on-solid: #fcfdff;
     --link: var(--brand-ink);
     --ring: var(--brand);
 
     /* Hairlines & Washes */
-    --border: rgba(26, 26, 23, 0.08);
-    --border-strong: rgba(26, 26, 23, 0.14);
-    --border-hover: rgba(26, 26, 23, 0.22);
-    --input: rgba(26, 26, 23, 0.14);
-    --hair: rgba(26, 26, 23, 0.06);
-    --wash: rgba(26, 26, 23, 0.045);
+    --border: rgba(19, 20, 23, 0.08);
+    --border-strong: rgba(19, 20, 23, 0.14);
+    --border-hover: rgba(19, 20, 23, 0.22);
+    --input: rgba(19, 20, 23, 0.14);
+    --hair: rgba(19, 20, 23, 0.06);
+    --wash: rgba(19, 20, 23, 0.045);
     --switch-track: #d2d1cb;
-    --overlay: rgba(26, 26, 23, 0.22);
+    --overlay: rgba(19, 20, 23, 0.22);
 
     /* Semantic status: exceptions only */
     --success: #1a7e64;
@@ -154,26 +154,26 @@
     --warning-ink: #9a6a0a;
     --destructive: #ce2d32;
     --destructive-foreground: #ffffff;
-    --status-working: #504f4a;
+    --status-working: #4f4f53;
 
     /* User bubble: ink */
-    --me-a: #1a1a17;
-    --me-b: #1a1a17;
-    --chat-user: #1a1a17;
+    --me-a: #19191d;
+    --me-b: #19191d;
+    --chat-user: #19191d;
     --chat-user-foreground: #f5f6f8;
     --chat-assistant: #f2f3f5;
 
     /* Elevation: hairline ring plus layered soft shadow, tinted with ink */
-    --ring-hair: 0 0 0 0.5px rgba(26, 26, 23, 0.16);
-    --shadow-card: 0 1px 2px rgba(26, 26, 23, 0.04), 0 8px 24px -10px rgba(26, 26, 23, 0.10);
-    --shadow-float: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 1px 2px rgba(26, 26, 23, 0.06), 0 12px 32px -10px rgba(26, 26, 23, 0.18), 0 14px 28px -12px rgba(26, 26, 23, 0.14);
-    --surface-shadow: 0 1px 2px rgba(26, 26, 23, 0.05);
+    --ring-hair: 0 0 0 0.5px rgba(19, 20, 23, 0.16);
+    --shadow-card: 0 1px 2px rgba(19, 20, 23, 0.04), 0 8px 24px -10px rgba(19, 20, 23, 0.10);
+    --shadow-float: 0 0 0 0.5px rgba(19, 20, 23, 0.14), 0 1px 2px rgba(19, 20, 23, 0.06), 0 12px 32px -10px rgba(19, 20, 23, 0.18), 0 14px 28px -12px rgba(19, 20, 23, 0.14);
+    --surface-shadow: 0 1px 2px rgba(19, 20, 23, 0.05);
     --floating-shadow: var(--shadow-float);
-    --shadow-raised: 0 0 0 0.5px rgba(26, 26, 23, 0.16), 0 1px 2px rgba(26, 26, 23, 0.07), 0 2px 6px -2px rgba(26, 26, 23, 0.06);
-    --recessed: inset 0 1px 0 rgba(26, 26, 23, 0.08), inset 0 -1px 0 rgba(26, 26, 23, 0.02), inset 1px 0 0 rgba(26, 26, 23, 0.04), inset -1px 0 0 rgba(26, 26, 23, 0.04);
-    --trough: rgba(26, 26, 23, 0.035);
-    --scrollbar: rgba(26, 26, 23, 0.18);
-    --scrollbar-hover: rgba(26, 26, 23, 0.32);
+    --shadow-raised: 0 0 0 0.5px rgba(19, 20, 23, 0.16), 0 1px 2px rgba(19, 20, 23, 0.07), 0 2px 6px -2px rgba(19, 20, 23, 0.06);
+    --recessed: inset 0 1px 0 rgba(19, 20, 23, 0.08), inset 0 -1px 0 rgba(19, 20, 23, 0.02), inset 1px 0 0 rgba(19, 20, 23, 0.04), inset -1px 0 0 rgba(19, 20, 23, 0.04);
+    --trough: rgba(19, 20, 23, 0.035);
+    --scrollbar: rgba(19, 20, 23, 0.18);
+    --scrollbar-hover: rgba(19, 20, 23, 0.32);
 
     /* Radius Scale */
     --radius-sm: 6px;
@@ -196,55 +196,55 @@
     --brand-hover: #6c98ff;
     --brand-active: #4173f2;
     --brand-ink: #8fb6ff;
-    --brand-soft: rgba(240, 240, 236, 0.08);
+    --brand-soft: rgba(237, 237, 240, 0.08);
     --brand-ring: rgba(110, 156, 255, 0.50);
     --identity-accent: var(--brand);
     --accent-blue: var(--brand);
 
-    --stage: #0c0c0b;
-    --atmosphere-base: #111110;
-    --atmosphere-blue: #111110;
-    --atmosphere-blush: #111110;
-    --atmosphere-light: #111110;
+    --stage: #0b0b0f;
+    --atmosphere-base: #101014;
+    --atmosphere-blue: #101014;
+    --atmosphere-blush: #101014;
+    --atmosphere-light: #101014;
     --swirl: transparent;
 
-    --background: #111110;
-    --card: #191918;
-    --card-foreground: #f0f0ec;
-    --popover: rgba(30, 30, 28, 0.94);
-    --popover-foreground: #f0f0ec;
-    --sidebar: #111110;
-    --sidebar-foreground: #f0f0ec;
-    --sidebar-border: rgba(240, 240, 236, 0.07);
-    --sidebar-accent: rgba(240, 240, 236, 0.08);
-    --sidebar-accent-foreground: #f0f0ec;
-    --drawer-surface: #141413;
+    --background: #101014;
+    --card: #18181c;
+    --card-foreground: #eff0f2;
+    --popover: rgba(33, 33, 36, 0.94);
+    --popover-foreground: #eff0f2;
+    --sidebar: #101014;
+    --sidebar-foreground: #eff0f2;
+    --sidebar-border: rgba(237, 237, 240, 0.07);
+    --sidebar-accent: rgba(237, 237, 240, 0.08);
+    --sidebar-accent-foreground: #eff0f2;
+    --drawer-surface: #131317;
 
-    --glass: #111110;
-    --glass-strong: #1e1e1c;
-    --glass-edge: rgba(240, 240, 236, 0.10);
+    --glass: #101014;
+    --glass-strong: #1d1d21;
+    --glass-edge: rgba(237, 237, 240, 0.10);
     --surface-highlight: rgba(255, 255, 255, 0.06);
 
-    --foreground: #f0f0ec;
-    --secondary: #222220;
+    --foreground: #eff0f2;
+    --secondary: #212125;
     --secondary-foreground: #d2d0c9;
-    --muted: #1e1e1c;
+    --muted: #1d1d21;
     --muted-foreground: #a19f97;
-    --accent: #262624;
-    --accent-foreground: #f0f0ec;
-    --primary: #f0f0ec;
-    --primary-foreground: #111110;
-    --on-solid: #111110;
+    --accent: #252529;
+    --accent-foreground: #eff0f2;
+    --primary: #eff0f2;
+    --primary-foreground: #101014;
+    --on-solid: #101014;
     --link: var(--brand-ink);
     --ring: var(--brand);
 
-    --border: rgba(240, 240, 236, 0.08);
-    --border-strong: rgba(240, 240, 236, 0.14);
-    --border-hover: rgba(240, 240, 236, 0.24);
-    --input: rgba(240, 240, 236, 0.14);
-    --hair: rgba(240, 240, 236, 0.06);
-    --wash: rgba(240, 240, 236, 0.05);
-    --switch-track: #43423d;
+    --border: rgba(237, 237, 240, 0.08);
+    --border-strong: rgba(237, 237, 240, 0.14);
+    --border-hover: rgba(237, 237, 240, 0.24);
+    --input: rgba(237, 237, 240, 0.14);
+    --hair: rgba(237, 237, 240, 0.06);
+    --wash: rgba(237, 237, 240, 0.05);
+    --switch-track: #414145;
     --overlay: rgba(0, 0, 0, 0.5);
 
     --success: #3dd68c;
@@ -256,11 +256,11 @@
     --destructive-foreground: #ffffff;
     --status-working: #b3b1a9;
 
-    --me-a: #e9e8e3;
-    --me-b: #e9e8e3;
-    --chat-user: #e9e8e3;
-    --chat-user-foreground: #111110;
-    --chat-assistant: #232321;
+    --me-a: #e7e8ea;
+    --me-b: #e7e8ea;
+    --chat-user: #e7e8ea;
+    --chat-user-foreground: #101014;
+    --chat-assistant: #222226;
 
     --ring-hair: 0 0 0 0.5px rgba(255, 255, 255, 0.12);
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.36), 0 8px 24px -10px rgba(0, 0, 0, 0.5);
@@ -270,8 +270,8 @@
     --shadow-raised: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.5);
     --recessed: inset 0 1px 0 rgba(0, 0, 0, 0.35), inset 0 -1px 0 rgba(255, 255, 255, 0.04), inset 1px 0 0 rgba(0, 0, 0, 0.2), inset -1px 0 0 rgba(0, 0, 0, 0.2);
     --trough: rgba(0, 0, 0, 0.22);
-    --scrollbar: rgba(240, 240, 236, 0.16);
-    --scrollbar-hover: rgba(240, 240, 236, 0.30);
+    --scrollbar: rgba(237, 237, 240, 0.16);
+    --scrollbar-hover: rgba(237, 237, 240, 0.30);
   }
 
   /* ---------- 2. Base Typography & Controls ---------- */
@@ -322,7 +322,7 @@
     padding: 9px 16px;
     font-size: 13px;
     font-weight: 550;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
   }
   .rk-workspace .primary:hover:not(:disabled) {
     background: color-mix(in srgb, var(--primary) 88%, var(--background));
@@ -1648,7 +1648,7 @@
   }
   .rk-workspace .preferences-page .pref-row .nb-select-trigger {
     border-color: transparent;
-    background: light-dark(#ffffff, #333331);
+    background: light-dark(#ffffff, #323236);
   }
   .rk-workspace .pref-group .preferences-actions {
     margin-top: 4px;
@@ -1747,7 +1747,7 @@
     color: var(--primary-foreground);
     border-radius: var(--radius-md);
     font-weight: 550;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
   }
   .rk-workspace .preferences-page button.primary:hover:not(:disabled),
   .rk-workspace .preferences-actions button.primary:hover:not(:disabled),
@@ -2379,7 +2379,7 @@
   }
   .rk-workspace .about-hero .preferences-actions button:not(.primary) {
     border: 0;
-    background: light-dark(#ffffff, #333331);
+    background: light-dark(#ffffff, #323236);
   }
   .rk-workspace .about-hero > .plush-avatar {
     position: absolute;
@@ -2589,7 +2589,7 @@
     border: 1px solid transparent;
     background: var(--primary);
     color: var(--primary-foreground);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
   }
   .create-bot-dialog .actions button.primary:hover:not(:disabled) {
     background: color-mix(in srgb, var(--primary) 88%, var(--background));
@@ -2756,7 +2756,7 @@
   .todo-app .todo-send {
     background: var(--primary);
     color: var(--primary-foreground);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
   }
   .todo-app .todo-send:hover:not(:disabled) {
     background: color-mix(in srgb, var(--primary) 88%, var(--background));
@@ -2958,8 +2958,8 @@
     --na-accent: #3569e8;
     --na-accent-hover: #2859dc;
     --na-accent-active: #1f4cc4;
-    --na-accent-solid: #1a1a17;
-    --na-accent-solid-hover: #2e2d2a;
+    --na-accent-solid: #19191d;
+    --na-accent-solid-hover: #2d2d31;
     --na-accent-solid-active: #000000;
     --na-accent-2: #5586ff;
     --na-tps: #17785e;
@@ -2967,30 +2967,30 @@
     --na-warn: #9a6a0a;
     --na-danger: #ce2d32;
     --na-soft: rgba(53, 105, 232, 0.10);
-    --na-ink: #1a1a17;
+    --na-ink: #19191d;
     --na-nav: #f5f6f8;
     --na-canvas: #f5f6f8;
     --na-paper: #ffffff;
     --na-muted: #656a74;
-    --na-line: rgba(26, 26, 23, 0.08);
-    --na-line-strong: rgba(26, 26, 23, 0.14);
+    --na-line: rgba(19, 20, 23, 0.08);
+    --na-line-strong: rgba(19, 20, 23, 0.14);
     --na-inset: #f2f3f5;
     --na-selected: #e9ebef;
-    --na-hover: rgba(26, 26, 23, 0.045);
+    --na-hover: rgba(19, 20, 23, 0.045);
     --na-control: #e9ebef;
     --na-user-bubble: #f2f3f5;
-    --na-user-bubble-ink: #1a1a17;
+    --na-user-bubble-ink: #19191d;
     --na-user-bubble-border: transparent;
-    --na-send-bg: #1a1a17;
-    --na-send-fg: #fdfdfc;
-    --na-send-hover: #2e2d2a;
-    --na-bubble-a: #1a1a17;
-    --na-bubble-b: #1a1a17;
+    --na-send-bg: #19191d;
+    --na-send-fg: #fcfdff;
+    --na-send-hover: #2d2d31;
+    --na-bubble-a: #19191d;
+    --na-bubble-b: #19191d;
     --na-sheen: none;
     --na-composer-aura: none;
-    --na-shadow-float: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 12px 32px -10px rgba(26, 26, 23, 0.18), 0 2px 6px rgba(26, 26, 23, 0.06);
-    --na-shadow-card: 0 1px 2px rgba(26, 26, 23, 0.04), 0 8px 24px -10px rgba(26, 26, 23, 0.10);
-    --na-card-shadow: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 1px 2px rgba(26, 26, 23, 0.04);
+    --na-shadow-float: 0 0 0 0.5px rgba(19, 20, 23, 0.14), 0 12px 32px -10px rgba(19, 20, 23, 0.18), 0 2px 6px rgba(19, 20, 23, 0.06);
+    --na-shadow-card: 0 1px 2px rgba(19, 20, 23, 0.04), 0 8px 24px -10px rgba(19, 20, 23, 0.10);
+    --na-card-shadow: 0 0 0 0.5px rgba(19, 20, 23, 0.14), 0 1px 2px rgba(19, 20, 23, 0.04);
   }
 
   .workspace-stage.na-stage,
@@ -3026,7 +3026,7 @@
     --na-accent: #5586ff;
     --na-accent-hover: #6c98ff;
     --na-accent-active: #4173f2;
-    --na-accent-solid: #f0f0ec;
+    --na-accent-solid: #eff0f2;
     --na-accent-solid-hover: #ffffff;
     --na-accent-solid-active: #d2d0c9;
     --na-accent-2: #8fb6ff;
@@ -3035,25 +3035,25 @@
     --na-warn: #ffc53d;
     --na-danger: #e5484d;
     --na-soft: rgba(85, 134, 255, 0.16);
-    --na-ink: #f0f0ec;
-    --na-nav: #111110;
-    --na-canvas: #111110;
-    --na-paper: #1e1e1c;
+    --na-ink: #eff0f2;
+    --na-nav: #101014;
+    --na-canvas: #101014;
+    --na-paper: #1d1d21;
     --na-muted: #a19f97;
-    --na-line: rgba(240, 240, 236, 0.08);
-    --na-line-strong: rgba(240, 240, 236, 0.14);
-    --na-inset: #222220;
-    --na-selected: #2a2a27;
-    --na-hover: rgba(240, 240, 236, 0.06);
-    --na-control: #2a2a27;
-    --na-user-bubble: #232321;
-    --na-user-bubble-ink: #f0f0ec;
+    --na-line: rgba(237, 237, 240, 0.08);
+    --na-line-strong: rgba(237, 237, 240, 0.14);
+    --na-inset: #212125;
+    --na-selected: #29292d;
+    --na-hover: rgba(237, 237, 240, 0.06);
+    --na-control: #29292d;
+    --na-user-bubble: #222226;
+    --na-user-bubble-ink: #eff0f2;
     --na-user-bubble-border: transparent;
-    --na-send-bg: #f0f0ec;
-    --na-send-fg: #111110;
+    --na-send-bg: #eff0f2;
+    --na-send-fg: #101014;
     --na-send-hover: #ffffff;
-    --na-bubble-a: #2a2a27;
-    --na-bubble-b: #2a2a27;
+    --na-bubble-a: #29292d;
+    --na-bubble-b: #29292d;
     --na-sheen: none;
     --na-composer-aura: none;
     --na-shadow-float: 0 0 0 0.5px rgba(255, 255, 255, 0.13), 0 16px 38px -10px rgba(0, 0, 0, 0.65), 0 2px 6px rgba(0, 0, 0, 0.3);
@@ -5022,7 +5022,7 @@
     min-width: 176px;
     padding: 5px;
     border-radius: 12px;
-    border: 1px solid var(--border-strong, var(--na-line-strong, rgba(26, 26, 23, 0.15)));
+    border: 1px solid var(--border-strong, var(--na-line-strong, rgba(19, 20, 23, 0.15)));
     background: color-mix(in srgb, var(--card, var(--na-paper, #ffffff)) 94%, transparent);
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
@@ -5030,7 +5030,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    color: var(--foreground, var(--na-ink, #1a1a17));
+    color: var(--foreground, var(--na-ink, #19191d));
   }
   .na-pet-ctx-head {
     padding: 4px 9px 5px;
@@ -5063,7 +5063,7 @@
     color: var(--muted-foreground, var(--na-muted, #656a74));
   }
   .na-pet-ctx-item:hover {
-    background: var(--secondary, var(--na-inset, rgba(26, 26, 23, 0.06)));
+    background: var(--secondary, var(--na-inset, rgba(19, 20, 23, 0.06)));
   }
   .na-pet-ctx-item.is-danger:hover {
     background: color-mix(in srgb, var(--destructive, #dc2626) 11%, transparent);
@@ -5075,7 +5075,7 @@
   .na-pet-ctx-sep {
     height: 1px;
     margin: 3px 6px;
-    background: var(--border, var(--na-line, rgba(26, 26, 23, 0.09)));
+    background: var(--border, var(--na-line, rgba(19, 20, 23, 0.09)));
   }
   .na-pet-undo-toast {
     position: fixed;
@@ -5089,7 +5089,7 @@
     max-width: calc(100vw - 24px);
     padding: 8px 12px 8px 14px;
     border-radius: 12px;
-    background: var(--foreground, #1a1a17);
+    background: var(--foreground, #19191d);
     color: var(--background, #ffffff);
     font-size: 12.5px;
     box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24), 0 2px 8px rgba(15, 23, 42, 0.1);
@@ -5833,7 +5833,7 @@
   }
   .na-stage .cli-app .na-new .na-ctx-hit:hover:enabled,
   .na-stage .cli-app .na-new .na-ctx-hit[aria-expanded="true"] {
-    background: color-mix(in srgb, var(--na-ink, #1a1a17) 7%, transparent);
+    background: color-mix(in srgb, var(--na-ink, #19191d) 7%, transparent);
   }
   .na-stage .cli-app .na-new .na-ctx-hit:disabled {
     opacity: 0.5;
@@ -5952,7 +5952,7 @@
   }
   .na-stage .cli-app .na-new .na-ctx-perm-btn:hover,
   .na-stage .cli-app .na-new .na-ctx-perm-btn[aria-expanded="true"] {
-    background: color-mix(in srgb, var(--na-ink, #1a1a17) 7%, transparent);
+    background: color-mix(in srgb, var(--na-ink, #19191d) 7%, transparent);
     color: var(--na-ink);
   }
   .na-stage .cli-app .na-new .na-ctx-perm-btn[data-warn] {

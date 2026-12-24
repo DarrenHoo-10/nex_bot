@@ -53,7 +53,7 @@
   color: var(--primary-foreground);
   border-color: transparent;
   font-weight: 500;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
 }
 .rk-workspace .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--primary) 88%, var(--background)); }
 .rk-workspace .primary:active:not(:disabled) { background: var(--primary); box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.14); }
@@ -109,7 +109,7 @@
   border-color: transparent;
   box-shadow: var(--shadow-raised);
 }
-.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222220; }
+.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #212125; }
 .rk-workspace .contact-item.todo-entry.is-selected,
 .rk-workspace .contact-item.todo-entry.is-selected svg { color: var(--foreground); }
 .rk-workspace .contact-item-heading strong { font-size: 14px; font-weight: 500; }
@@ -207,7 +207,7 @@
 .rk-workspace .composer .send:not(:disabled):not(.stop) {
   background: var(--primary);
   color: var(--primary-foreground);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
 }
 .rk-workspace .composer .send:disabled {
   background: var(--secondary);
@@ -285,22 +285,22 @@
   background: var(--background, var(--rail-bg));
   --rail-bg: #f5f6f8;
   --rail-border: transparent;
-  --rail-fg: #1a1a17;
+  --rail-fg: #19191d;
   --rail-muted: #656a74;
-  --rail-hover: rgba(26, 26, 23, 0.045);
+  --rail-hover: rgba(19, 20, 23, 0.045);
   --rail-active-bg: #ffffff;
-  --rail-active-fg: #1a1a17;
+  --rail-active-fg: #19191d;
   --rail-active-bar: transparent;
 }
 .nex-app-shell[data-dark="1"],
 .nex-app-shell[data-mode="agent"][data-dark="1"] {
-  --rail-bg: #111110;
+  --rail-bg: #101014;
   --rail-border: transparent;
-  --rail-fg: #f0f0ec;
+  --rail-fg: #eff0f2;
   --rail-muted: #a19f97;
-  --rail-hover: rgba(240, 240, 236, 0.06);
-  --rail-active-bg: #222220;
-  --rail-active-fg: #f0f0ec;
+  --rail-hover: rgba(237, 237, 240, 0.06);
+  --rail-active-bg: #212125;
+  --rail-active-fg: #eff0f2;
   --rail-active-bar: transparent;
 }
 .workspace-tab-label { font-size: 12px; }
@@ -371,7 +371,7 @@
   color: var(--foreground);
   box-shadow: var(--shadow-raised);
 }
-.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a27; }
+.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #29292d; }
 .rk-workspace .field-seg {
   display: flex;
   width: 100%;

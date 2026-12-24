@@ -103,7 +103,7 @@
 .preferences-page .provider-layout .provider-model-rows > li { border-color: var(--settings-line); }
 .preferences-page .provider-layout :is(.model-picker-trigger, input:not([type="checkbox"])) {
   border-color: transparent;
-  background: light-dark(#ffffff, #333331);
+  background: light-dark(#ffffff, #323236);
 }
 @media (max-width: 720px) {
   .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="index"] .preferences-nav { border: 0; border-radius: 20px; box-shadow: none; }
