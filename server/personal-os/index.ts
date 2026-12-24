@@ -874,7 +874,7 @@ export async function createPersonalApp(options: AppOptions) {
       bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1, notification_report: bot.notification_report === 1,
         ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), ...externalBots.botMetadata(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
-      approvals: (taskStatus ? base.approvals : []).map((approval) => {
+      approvals: (taskStatus || page === "sessions" ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
         const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[]; rememberDisabled?: boolean };
         const mismatch = snapshot.secretOriginMismatch === true;

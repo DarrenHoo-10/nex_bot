@@ -968,6 +968,8 @@ export function AgentDesktop() {
   const waitingQueue = useWaitingQueue({
     enabled: !wide,
     scope: waitingQueueScope,
+    account: accountStatus?.sessionId ?? "",
+    serverReady: serverStateLoaded,
     agentSection,
     showingAgent: showingAgentWorkspace,
     liveAgentFeed: wide ? null : liveAgentFeed,
@@ -982,7 +984,7 @@ export function AgentDesktop() {
   stateRef.current = state;
   const serverStateLoadedRef = useRef(serverStateLoaded);
   serverStateLoadedRef.current = serverStateLoaded;
-  const pendingAndroidBotRef = useRef<{ botId: string; seq: number; open: () => void } | null>(null);
+  const pendingAndroidBotRef = useRef<{ botId: string; seq: number; timer: number; open: () => void } | null>(null);
   const fallbackWaitingLines = useMemo(() => {
     const map = new Map<CliSessionKey, string>();
     for (const item of waitingQueue.items) {
@@ -993,16 +995,24 @@ export function AgentDesktop() {
     return map;
   }, [waitingQueue.items]);
   const androidNotifySeqRef = useRef(0);
+  const cancelBotNotification = useCallback(() => {
+    window.clearTimeout(pendingAndroidBotRef.current?.timer);
+    pendingAndroidBotRef.current = null;
+  }, []);
+  useLayoutEffect(() => () => {
+    ++androidNotifySeqRef.current;
+    cancelBotNotification();
+  }, [accountStatus?.sessionId, cancelBotNotification]);
   // Cold-start Android bot notification waits for the initial state load (never fires a duplicate state request).
   useEffect(() => {
     if (!serverStateLoaded || !pendingAndroidBotRef.current) return;
     const pending = pendingAndroidBotRef.current;
-    pendingAndroidBotRef.current = null;
+    cancelBotNotification();
     if (androidNotifySeqRef.current !== pending.seq) return;
     const match = findWaitingItemForTarget(waitingQueue.items, { kind: "bot", botId: pending.botId });
     if (match) waitingQueue.openSheet(match, null);
     else pending.open();
-  }, [serverStateLoaded, waitingQueue]);
+  }, [serverStateLoaded, waitingQueue, cancelBotNotification]);
   useEffect(() => retainIdleGate(), []);
   useEffect(() => {
     if (!serverStateLoaded) return;
@@ -1126,9 +1136,10 @@ export function AgentDesktop() {
       };
       if (wide) { openTargetBot(); return; }
       const seq = ++androidNotifySeqRef.current;
-      pendingAndroidBotRef.current = null;
+      cancelBotNotification();
+      waitingQueueRef.current.resetSheet();
       const existing = findWaitingItemForTarget(waitingQueueRef.current.items, { kind: "bot", botId: targetBot });
-      if (existing) {
+      if (serverStateLoadedRef.current && existing) {
         waitingQueueRef.current.openSheet(existing, null);
         return;
       }
@@ -1138,7 +1149,12 @@ export function AgentDesktop() {
         return;
       }
       // Cold start: wait for the initial workspace state fetch already in flight instead of firing another one.
-      pendingAndroidBotRef.current = { botId: targetBot, seq, open: openTargetBot };
+      const timer = window.setTimeout(() => {
+        if (pendingAndroidBotRef.current?.seq !== seq || androidNotifySeqRef.current !== seq) return;
+        pendingAndroidBotRef.current = null;
+        openTargetBot();
+      }, 5_000);
+      pendingAndroidBotRef.current = { botId: targetBot, seq, open: openTargetBot, timer };
     };
     const selectCliSession = (event: Event) => {
       const targetKey = String((event as CustomEvent).detail ?? "");
@@ -1156,7 +1172,8 @@ export function AgentDesktop() {
       };
       if (wide) { openTargetCli(); return; }
       const seq = ++androidNotifySeqRef.current;
-      pendingAndroidBotRef.current = null;
+      cancelBotNotification();
+      waitingQueueRef.current.resetSheet();
       const existing = findWaitingItemForTarget(waitingQueueRef.current.items, { kind: "cli", sessionKey: targetKey });
       if (existing) {
         waitingQueueRef.current.openSheet(existing, null);
@@ -1173,7 +1190,7 @@ export function AgentDesktop() {
         if (outcome.status === "ok") {
           const match = findWaitingItemForTarget(outcome.items, { kind: "cli", sessionKey: targetKey });
           if (match) {
-            waitingQueueRef.current.openSheet(match, null);
+            waitingQueueRef.current.openSheet(match, null, outcome.items);
             return;
           }
         }
@@ -1193,7 +1210,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-cli-session", selectCliSession);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen, guardLibraryLeave]);
+  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen, guardLibraryLeave, cancelBotNotification, agentSection]);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
     syncAndroidCliNotifyPreference();
@@ -1925,7 +1942,12 @@ export function AgentDesktop() {
       // Treat SSE `revoked` as a suspected auth signal bound to the stream's opening version; NEVER
       // tear down the workspace until Daemon confirms invalidation (S2.34).
       next.addEventListener("revoked", () => reportSuspectedAuthFailure(capturedVersion, "nex-session-expired"));
-      next.onopen = () => { lastFrame = Date.now(); catchUpAfterOpen = opened; opened = true; };
+      next.onopen = () => {
+        lastFrame = Date.now();
+        catchUpAfterOpen = opened;
+        if (opened) waitingQueueRef.current.workspaceChanged(true);
+        opened = true;
+      };
       next.onerror = () => { if (document.visibilityState !== "hidden") refresh(true); };
       return next;
     };
@@ -1976,6 +1998,7 @@ export function AgentDesktop() {
         changeGeneration(value, cursorRewound);
       }
       const changed = needed() || value.reset;
+      if (changed) waitingQueueRef.current.workspaceChanged();
       const catchUp = catchUpAfterOpen && (changed || hasUnfinishedReply.current);
       catchUpAfterOpen = false;
       // The link is back but nothing changed meanwhile: one refresh still has to succeed to say so.
@@ -2492,8 +2515,13 @@ export function AgentDesktop() {
   const matchesApprovalScope = (approval: RecordRow) => conversation
     ? (str(approval.root_conversation_id) || str(approval.conversation_id)) === conversation
     : Number(approval.external_group) !== 1;
-  const visibleApprovals = state?.approvals.filter((a) => a.tool_name !== "plan.propose" && matchesApprovalScope(a) && (conversation ? true : a.bot_id === botId)) ?? [];
-  const hasScopedApproval = state?.approvals.some((a) => matchesApprovalScope(a) && (conversation ? true : a.bot_id === botId)) ?? false;
+  const decideApproval = async (approval: RecordRow, decision: { allow: boolean; remember?: boolean; action?: "discuss" }) => {
+    if (Number(approval.expires_at) > 0 && Number(approval.expires_at) <= Date.now()) return;
+    await api("approvals", { id: approval.id, hash: approval.argument_hash, ...decision });
+    waitingQueue.hideApproval(approval);
+  };
+  const visibleApprovals = waitingQueue.approvals.filter((a) => a.tool_name !== "plan.propose" && matchesApprovalScope(a) && (conversation || a.bot_id === botId));
+  const hasScopedApproval = waitingQueue.approvals.some((a) => matchesApprovalScope(a) && (conversation || a.bot_id === botId));
   const completedTaskIds = useMemo(
     () => new Set((state?.tasks ?? []).filter((task) => terminal.includes(str(task.status))).map((task) => str(task.id))),
     [state?.tasks],
@@ -2636,13 +2664,13 @@ export function AgentDesktop() {
   const descendantTasks = new Set(tasks.map((task) => task.id));
   for (let depth = 0; depth < 3; depth++) for (const link of state?.delegations ?? []) if (descendantTasks.has(link.parent_task_id)) descendantTasks.add(link.child_task_id);
   const visibleApprovalIds = new Set(visibleApprovals.map((a) => str(a.id)));
-  const waitingPeers = state?.approvals.filter((approval) =>
+  const waitingPeers = waitingQueue.approvals.filter((approval) =>
     approval.bot_id !== botId
     && !visibleApprovalIds.has(str(approval.id))
     && Number(approval.external_group) !== 1
     && descendantTasks.has(approval.task_id)
     && matchesApprovalScope(approval),
-  ) ?? [];
+  );
   const peers = state?.bots.filter((b) => b.id !== botId) ?? [];
   useEffect(()=>{
     if(!focusedMessage||scrolledTarget.current===focusedMessage)return;
@@ -3077,7 +3105,11 @@ export function AgentDesktop() {
   const collaborationStore = useMemo<CollaborationStore>(() => ({
     byId: collaborations.byId, placed: placedDispatches,
     open: (id, member) => setCollabFocus({ id, member }),
-    answer: async (request, decision, answers) => { await answerCollaboration(request, decision, answers); reloadCollaborations(); },
+    answer: async (request, decision, answers) => {
+      await answerCollaboration(request, decision, answers);
+      waitingQueueRef.current.workspaceChanged(true);
+      reloadCollaborations();
+    },
     stop: async (id) => { await stopCollaboration(id); reloadCollaborations(); },
     reply: (item) => {
       bumpDraftRevision(destination.current);
@@ -3094,7 +3126,8 @@ export function AgentDesktop() {
   const livePlans = (conversation ? (state?.plans ?? []) : botPlans).filter((plan) => {
     if (plan.status !== "waiting" && plan.status !== "running") return false;
     const planTask = state?.tasks.find((t) => str(t.id) === plan.taskId);
-    const planApproval = plan.approvalId ? state?.approvals.find((a) => str(a.id) === plan.approvalId) : undefined;
+    const planApproval = plan.approvalId ? waitingQueue.approvals.find((a) => str(a.id) === plan.approvalId) : undefined;
+    if (plan.status === "waiting" && plan.approvalId && !planApproval) return false;
     if (conversation) {
       if (planApproval) return (str(planApproval.root_conversation_id) || str(planApproval.conversation_id)) === conversation;
       if (planTask) return (str(planTask.root_conversation_id) || str(planTask.conversation_id)) === conversation || topic?.activeTask?.id === plan.taskId;
@@ -3242,9 +3275,9 @@ export function AgentDesktop() {
   const createBot = useCallback(() => setDialog("create-bot"), []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
   const sidebarState = useMemo(() => state && ({
-    bots: state.bots, tasks: state.tasks, jobs: state.jobs, approvals: state.approvals, todoSummary: state.todoSummary,
+    bots: state.bots, tasks: state.tasks, jobs: state.jobs, approvals: [...waitingQueue.approvals], todoSummary: state.todoSummary,
     sync: { coreId: state.sync.coreId, privacyEpoch: state.sync.privacyEpoch, bootId: state.sync.bootId },
-  }), [state?.bots, state?.tasks, state?.jobs, state?.approvals, state?.todoSummary, state?.sync.coreId, state?.sync.privacyEpoch, state?.sync.bootId]);
+  }), [state?.bots, state?.tasks, state?.jobs, waitingQueue.approvals, state?.todoSummary, state?.sync.coreId, state?.sync.privacyEpoch, state?.sync.bootId]);
   if (!state && !error) return <div className="boot"><LaunchMascot/></div>;
   if (!state || !sidebarState) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
   const botUsage = state.usage?.find((u) => u.bot_id === botId);
@@ -3483,12 +3516,12 @@ export function AgentDesktop() {
           {activeComputerTask ? <ComputerPreviewEntry deviceName={activeComputerTask.deviceName} subtitle={activeComputerTask.taskSummary} onOpen={() => setComputerPreview(activeComputerTask)}/> : null}
           {visibleApprovals.map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); const approvalBotName = state.bots.find((entry) => entry.id === a.bot_id)?.name ?? (a.bot_id === botId ? (bot?.name ?? "助手") : "助手"); const approvalJob = state.jobs?.find((item) => item.taskId === a.task_id); return <section className="approval" key={str(a.id)}><strong>{approvalBotName} 需要你的批准{approvalJob ? ` · 后台任务「${approvalJob.title}」` : ""}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他助手", "agent.create": "创建新的助手", "agent.update": "修改助手的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small>{a.review_reason ? <small>转人工：{a.review_reason}</small> : null}<details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
             <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(async () => {
-              await api("approvals", { id: a.id, hash: a.argument_hash, allow: false, action: "discuss" });
+              await decideApproval(a, { allow: false, action: "discuss" });
               if (destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
             })}>先聊两句</ConversationActionButton>
-            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: false }))}>拒绝</ConversationActionButton>
-            {!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许 ${approvalBotName}：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}
-            <ConversationActionButton data-decision="once" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true }))}>允许一次</ConversationActionButton>
+            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => decideApproval(a, { allow: false }))}>拒绝</ConversationActionButton>
+            {!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许 ${approvalBotName}：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => decideApproval(a, { allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}
+            <ConversationActionButton data-decision="once" disabled={busy} onClick={() => void run(() => decideApproval(a, { allow: true }))}>允许一次</ConversationActionButton>
           </div></section>; })}
           {waitingPeers.map((approval) => <div className="task-status" key={str(approval.id)}><span>{state.bots.find((peer) => peer.id === approval.bot_id)?.name ?? "同伴"} 等待你的批准</span><button onClick={() => select(str(approval.bot_id))}>前往处理</button></div>)}
           {replyJob ? <div className="quote-bar reply-job-bar"><div><strong>回复后台任务：{replyJob.title}</strong></div><button type="button" aria-label="取消回复" onClick={() => { bumpDraftRevision(draftKey); replyJobDrafts.current.delete(draftKey); retries.current.delete(`job:${draftKey}:${replyJob.id}`); setReplyJob(undefined); }}><X size={14}/></button></div> : null}
@@ -3766,23 +3799,9 @@ export function AgentDesktop() {
         {!wide && waitingQueue.sheetOpen ? (
           <Suspense fallback={null}>
             <WaitingSheet
-              open={waitingQueue.sheetOpen}
+              queue={waitingQueue}
               dark={dark}
-              item={waitingQueue.sheetItem}
-              resolvedElsewhere={waitingQueue.sheetItemResolvedElsewhere}
-              guidanceFailedItem={waitingQueue.sheetGuidanceFailedItem}
-              totalCount={waitingQueue.items.length}
-              truncated={waitingQueue.truncated}
-              snapshotLoading={waitingQueue.snapshotLoading}
-              snapshotFailed={waitingQueue.snapshotFailed}
               bots={state.bots}
-              onClose={waitingQueue.closeSheet}
-              onSnooze={waitingQueue.snoozeItem}
-              onResolvedLocally={waitingQueue.markResolvedLocally}
-              onBeginGuidance={waitingQueue.beginGuidanceAction}
-              onFailGuidance={waitingQueue.failGuidanceAction}
-              onUncertainGuidance={waitingQueue.noteGuidanceUncertain}
-              onEndGuidance={waitingQueue.endGuidanceAction}
               onOpenCliSession={(key) => openCliSession(key)}
               onOpenBot={(id, focusComposer) => {
                 navigate("agent");

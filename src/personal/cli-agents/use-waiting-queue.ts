@@ -1,7 +1,7 @@
 // Mobile-only on-demand data controller for the "等你处理" floating tray,
 // shared action sheet, and Android notification interception.
 // Keeps AgentDesktop thin and never mounts CliAgentsWorkspace on the Bot tab.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   CliDeviceView,
   CliRequestView,
@@ -11,6 +11,7 @@ import type {
 import type { CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { Job, RecordRow, State } from "../api";
 import { fetchBoard, fetchSnapshot } from "./api";
+import { canAct, reduceSheet, sameIssue, type SheetEvent, type SheetItem, type SheetState } from "./waiting-sheet-state";
 import {
   pruneWaitingSnoozes,
   readWaitingSnoozes,
@@ -20,7 +21,9 @@ import {
 } from "./board";
 import {
   buildWaitingQueue,
-  nextAutoAdvanceSheetItem,
+  GUIDANCE_UNCERTAIN_TEXT,
+  isGuidanceUncertainError,
+  botApprovalSignature,
   nextWaitingExpiryAt,
   resolvePinnedWaitingId,
   shouldFetchAgentWaiting,
@@ -36,12 +39,16 @@ export const WAITING_CLI_SYNC_EVENT = "nex-cli-waiting-sync";
 const LATER_NOTICE_MS = 6_000;
 const DONE_NOTICE_MS = 1_800;
 const MAX_TIMEOUT_MS = 2_147_483_000;
+const EMPTY_APPROVALS: readonly RecordRow[] = [];
 const EMPTY_BOARD_WAITING: readonly CliBoardWaitingItem[] = [];
 const EMPTY_REQUESTS: readonly CliRequestView[] = [];
 const EMPTY_SESSIONS: readonly CliSessionView[] = [];
 const EMPTY_DEVICES: readonly CliDeviceView[] = [];
 
 export interface LiveAgentWaitingFeed {
+  synced: boolean;
+  closed: string[];
+  pendingKeys?: CliSessionKey[];
   scope: string;
   boardWaiting: readonly CliBoardWaitingItem[];
   requests: readonly CliRequestView[];
@@ -65,31 +72,20 @@ interface InFlightRequest<T> {
   scope: string;
   controller: AbortController;
   promise: Promise<FetchOutcome<T>>;
+  refreshAfter?: boolean;
 }
 
 interface AgentWaitingData {
   scope: string;
   boardWaiting: CliBoardWaitingItem[];
-  requests: CliRequestView[];
-  sessions: CliSessionView[];
-  devices: CliDeviceView[];
-  workbenchTitles: ReadonlyMap<CliSessionKey, string>;
   boardLoaded: boolean;
-  snapshotLoaded: boolean;
-  snapshotFailed: boolean;
 }
 
 function emptyAgentData(scope: string): AgentWaitingData {
   return {
     scope,
     boardWaiting: [],
-    requests: [],
-    sessions: [],
-    devices: [],
-    workbenchTitles: new Map(),
     boardLoaded: false,
-    snapshotLoaded: false,
-    snapshotFailed: false,
   };
 }
 
@@ -100,6 +96,8 @@ export type WaitingTransientNotice =
 
 export interface UseWaitingQueueInput {
   enabled: boolean;
+  serverReady: boolean;
+  account: string;
   scope: string;
   agentSection: boolean;
   /** True while the mobile Agent workspace is active (uses live WS feed, zero HTTP fetches). */
@@ -112,6 +110,119 @@ export interface UseWaitingQueueInput {
   jobs?: readonly Job[];
 }
 
+export type SubmitResult = "submitOk" | "submitFailed" | "submitUnknown";
+
+// Both surfaces use this dispatcher. Update the cursor synchronously so two
+// taps in a single React batch cannot start two submissions.
+export function useSheetMachine<T extends SheetItem>(
+  scope: string, items: T[], synced: (item: T) => boolean, closed: string[], autoOpen = false,
+) {
+  const [state, setState] = useState<SheetState>({ open: false });
+  const cursor = useRef(state);
+  const list = useRef(items);
+  const owner = useRef(scope);
+  const send = useCallback((event: SheetEvent, queue = list.current) => {
+    const next = reduceSheet(cursor.current, event, queue);
+    if (next !== cursor.current) {
+      cursor.current = next;
+      setState(next);
+    }
+    return next;
+  }, []);
+  useLayoutEffect(() => {
+    list.current = items;
+    if (owner.current !== scope) {
+      owner.current = scope;
+      send({ type: "scope" });
+    }
+    const current = cursor.current;
+    if (current.open) {
+      send({ type: "queue", items, synced: synced(current.item as T), closed, at: Date.now() });
+    } else if (autoOpen && items[0]?.inline) {
+      send({ type: "open", item: items[0], at: Date.now() });
+    }
+  });
+  useLayoutEffect(() => () => { cursor.current = { open: false, token: cursor.current.token }; }, []);
+  useEffect(() => {
+    if (!state.open || state.status !== "elsewhere") return;
+    const until = state.until!;
+    const timer = window.setTimeout(() => send({ type: "tick", token: state.token, at: Math.max(until, Date.now()) }),
+      Math.max(0, until - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [state, send]);
+
+  const begin = (token: number, guidance = false) => {
+    const current = cursor.current;
+    if (!current.open || current.token !== token || !canAct(current, Date.now())
+      || !list.current.some(item => sameIssue(current.item, item))) return false;
+    send({ type: "submit", token, guidance, at: Date.now() });
+    return true;
+  };
+  const finish = (token: number, type: SubmitResult) => {
+    const current = cursor.current;
+    if (!current.open || current.token !== token || current.status !== "submitting") return false;
+    send({ type, token, at: Date.now() });
+    return true;
+  };
+  return { state, item: state.open ? state.item as T : null, send, begin, finish };
+}
+
+// The lazy chunk or a minimized session may reveal the body later than readyAt.
+export function useSheetLock(state: SheetState, visible = true) {
+  const [unlocked, setUnlocked] = useState<number>();
+  const token = visible && state.open && state.readyAt !== undefined ? state.token : undefined;
+  useLayoutEffect(() => {
+    setUnlocked(undefined);
+    if (token === undefined) return;
+    const timer = window.setTimeout(() => setUnlocked(token), 500);
+    return () => window.clearTimeout(timer);
+  }, [token]);
+  return token === undefined || token !== unlocked || !canAct(state, Date.now());
+}
+
+export function uncertainText(sheet: SheetState): string {
+  return sheet.open && sheet.guidance ? GUIDANCE_UNCERTAIN_TEXT : "请求已关闭，但操作结果还不确定";
+}
+
+// Keep transport errors retryable while the request is still open. Only
+// the state machine knows whether a close arrived before or after the reply.
+export async function submitSheetAnswer(answer: () => Promise<unknown>, finish: (result: SubmitResult) => boolean) {
+  let result;
+  try {
+    result = await answer();
+  } catch (cause) {
+    const unknown = isGuidanceUncertainError(cause);
+    if (!finish(unknown ? "submitUnknown" : "submitFailed")) return false;
+    if (unknown) throw new Error("暂时无法确认是否送达");
+    throw cause;
+  }
+  if (result && typeof result === "object" && "outcome" in result && result.outcome === "unknown") {
+    if (finish("submitUnknown")) throw new Error("暂时无法确认是否送达");
+    return false;
+  }
+  return finish("submitOk");
+}
+
+export type WaitingRequestTarget = Pick<CliRequestView, "id" | "key" | "kind" | "tool" | "summary"> & { createdAt?: number };
+function approvalIssue(row: RecordRow) {
+  return JSON.stringify(["approval", row.id, row.argument_hash || botApprovalSignature(row)]);
+}
+
+function agentIssue(row: CliBoardWaitingItem) {
+  return JSON.stringify([row.sessionKey, row.id, row.since]);
+}
+
+function sheetItemOf(entry: WaitingQueueItem) {
+  const kind = entry.side === "agent" && entry.boardItem.requestKind;
+  return {
+    id: entry.id, createdAt: entry.since, entry,
+    signature: entry.side === "bot" ? botApprovalSignature(entry.approval) : entry.sessionKey,
+    inline: entry.canHandleInSheet && kind !== "secret-fill" && kind !== "secret-reveal",
+    needsContent: entry.side === "agent" && !!entry.boardItem.requestId
+      && (!entry.request || entry.request.createdAt !== entry.since || entry.request.key !== entry.sessionKey),
+  };
+}
+
 export interface WaitingQueueController {
   items: WaitingQueueItem[];
   truncated: boolean;
@@ -119,47 +230,45 @@ export interface WaitingQueueController {
   trayItem: WaitingQueueItem | null;
   sheetOpen: boolean;
   sheetItem: WaitingQueueItem | null;
-  sheetItemResolvedElsewhere: WaitingQueueItem | null;
-  sheetGuidanceFailedItem: WaitingQueueItem | null;
-  snapshotLoading: boolean;
+  sheet: SheetState;
   snapshotFailed: boolean;
+  retryContent(): void;
+  resetSheet(): void;
+  beginSubmit(token: number, guidance: boolean): boolean;
+  finishSubmit(token: number, result: SubmitResult, discuss?: boolean): boolean;
+  workspaceChanged(reconnect?: boolean): void;
+  hideApproval(approval: RecordRow): void;
+  approvals: readonly RecordRow[];
   transientNotice: WaitingTransientNotice;
-  openSheet(item?: WaitingQueueItem, opener?: HTMLElement | null): void;
+  openSheet(item?: WaitingQueueItem, opener?: HTMLElement | null, fresh?: WaitingQueueItem[]): void;
   openBoardItem(boardItem: CliBoardWaitingItem, request: CliRequestView | undefined, opener?: HTMLElement | null): void;
-  openRequestItem(request: CliRequestView, opener?: HTMLElement | null): void;
+  openRequestItem(request: WaitingRequestTarget, opener?: HTMLElement | null): void;
   closeSheet(): void;
   snoozeItem(item: WaitingQueueItem): void;
   restoreAllSnoozed(): void;
-  markResolvedLocally(item: WaitingQueueItem): void;
-  beginGuidanceAction(itemId: string): void;
-  failGuidanceAction(item: WaitingQueueItem): void;
-  /** Called when a guidance (discuss/skip) call hits network timeout/drop. Returns true if the request already closed (sheet switched to uncertain-guidance state). */
-  noteGuidanceUncertain(item: WaitingQueueItem): boolean;
-  endGuidanceAction(itemId: string): void;
   /** Fetches ONLY board waiting items with deduped in-flight sharing and timeout cap (for Android notification tap). */
   refreshBoardForNotification(timeoutMs?: number): Promise<NotificationBoardOutcome>;
 }
 
 export function useWaitingQueue({
   enabled,
+  serverReady,
+  account,
   scope,
   agentSection,
   showingAgent,
   liveAgentFeed,
   cliAgents,
-  approvals,
+  approvals: serverApprovals,
   bots,
   jobs,
 }: UseWaitingQueueInput): WaitingQueueController {
   const snoozeKey = waitingSnoozeStorageKey(scope);
   const [snoozes, setSnoozes] = useState<WaitingSnoozeMap>(() => readWaitingSnoozes(snoozeKey, Date.now()));
   const [agentData, setAgentData] = useState<AgentWaitingData>(() => emptyAgentData(scope));
-  const [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [failedToken, setFailedToken] = useState<number>();
+  const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set());
   const [trayPinnedId, setTrayPinnedId] = useState<string | null>(null);
-  const [sheetOpen, setSheetOpen] = useState(false);
-  const [sheetPinnedId, setSheetPinnedId] = useState<string | null>(null);
-  const [sheetResolvedElsewhere, setSheetResolvedElsewhere] = useState<WaitingQueueItem | null>(null);
-  const [sheetGuidanceFailed, setSheetGuidanceFailed] = useState<WaitingQueueItem | null>(null);
   const [transientNotice, setTransientNotice] = useState<WaitingTransientNotice>(null);
   const [expiryTick, setExpiryTick] = useState(0);
 
@@ -168,6 +277,15 @@ export function useWaitingQueue({
   snoozeKeyRef.current = snoozeKey;
   const snoozesRef = useRef(snoozes);
   snoozesRef.current = snoozes;
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
+  const approvals = useMemo(() => {
+    if (!serverReady) return EMPTY_APPROVALS;
+    void expiryTick;
+    const now = Date.now();
+    return serverApprovals.filter(row => !(Number(row.expires_at) > 0 && Number(row.expires_at) <= now)
+      && !hidden.has(approvalIssue(row)));
+  }, [serverReady, serverApprovals, hidden, expiryTick]);
   const approvalsRef = useRef(approvals);
   approvalsRef.current = approvals;
   const botsRef = useRef(bots);
@@ -179,14 +297,9 @@ export function useWaitingQueue({
 
   const openerRef = useRef<HTMLElement | null>(null);
   const boardInFlightRef = useRef<InFlightRequest<CliBoardWaitingItem[]> | null>(null);
-  const snapshotInFlightRef = useRef<InFlightRequest<boolean> | null>(null);
   const noticeTimerRef = useRef<number | undefined>(undefined);
-  const elsewhereTimerRef = useRef<number | undefined>(undefined);
-  const locallyHandledIdsRef = useRef(new Set<string>());
-  const guidanceInFlightIdRef = useRef<string | null>(null);
-  const guidanceUncertainItemRef = useRef<WaitingQueueItem | null>(null);
-  const lastSheetItemRef = useRef<WaitingQueueItem | null>(null);
-
+  const trailingBoard = useRef<number | undefined>(undefined);
+  const lastBoardAt = useRef(-Infinity);
   const clearNoticeTimer = useCallback(() => {
     if (noticeTimerRef.current !== undefined) {
       window.clearTimeout(noticeTimerRef.current);
@@ -194,19 +307,11 @@ export function useWaitingQueue({
     }
   }, []);
 
-  const clearElsewhereTimer = useCallback(() => {
-    if (elsewhereTimerRef.current !== undefined) {
-      window.clearTimeout(elsewhereTimerRef.current);
-      elsewhereTimerRef.current = undefined;
-    }
-  }, []);
-
-  const abortAllInFlight = useCallback(() => {
+  const cancelBoard = useCallback(() => {
     boardInFlightRef.current?.controller.abort();
     boardInFlightRef.current = null;
-    snapshotInFlightRef.current?.controller.abort();
-    snapshotInFlightRef.current = null;
-    setSnapshotLoading(false);
+    window.clearTimeout(trailingBoard.current);
+    trailingBoard.current = undefined;
   }, []);
 
   const showTransientNotice = useCallback((notice: WaitingTransientNotice) => {
@@ -221,31 +326,27 @@ export function useWaitingQueue({
   }, [clearNoticeTimer]);
 
   // Reset all cached state when switching accounts or workspaces.
-  useEffect(() => {
-    if (scopeRef.current === scope) return;
+  const accountRef = useRef(account);
+  useLayoutEffect(() => {
+    if (scopeRef.current === scope && accountRef.current === account) return;
+    accountRef.current = account;
     scopeRef.current = scope;
-    abortAllInFlight();
+    cancelBoard();
     clearNoticeTimer();
-    clearElsewhereTimer();
-    locallyHandledIdsRef.current.clear();
-    guidanceInFlightIdRef.current = null;
-    guidanceUncertainItemRef.current = null;
-    lastSheetItemRef.current = null;
+    lastBoardAt.current = -Infinity;
+    setHidden(new Set());
+    setFailedToken(undefined);
     setAgentData(emptyAgentData(scope));
     setTrayPinnedId(null);
-    setSheetOpen(false);
-    setSheetPinnedId(null);
-    setSheetResolvedElsewhere(null);
-    setSheetGuidanceFailed(null);
     setTransientNotice(null);
+    openerRef.current = null;
     setSnoozes(readWaitingSnoozes(waitingSnoozeStorageKey(scope), Date.now()));
-  }, [scope, abortAllInFlight, clearNoticeTimer, clearElsewhereTimer]);
+  }, [scope, account, cancelBoard, clearNoticeTimer]);
 
   useEffect(() => () => {
-    abortAllInFlight();
+    cancelBoard();
     clearNoticeTimer();
-    clearElsewhereTimer();
-  }, [abortAllInFlight, clearNoticeTimer, clearElsewhereTimer]);
+  }, [cancelBoard, clearNoticeTimer]);
 
   // Sync snoozes written by TaskBoard or another tab.
   useEffect(() => {
@@ -264,20 +365,22 @@ export function useWaitingQueue({
     };
   }, [enabled]);
 
-  const agentDataRef = useRef(agentData);
-  agentDataRef.current = agentData;
 
   /** Shared, deduped board fetch (GET /api/cli-agents/board). Identical concurrent calls share one request. */
-  const fetchBoardShared = useCallback((): Promise<FetchOutcome<CliBoardWaitingItem[]>> => {
+  const fetchBoardShared = useCallback(function getBoard(afterChange = false): Promise<FetchOutcome<CliBoardWaitingItem[]>> {
     const currentScope = scopeRef.current;
     if (!agentSection) {
       return Promise.resolve({ status: "ok", data: [] });
     }
     const existing = boardInFlightRef.current;
     if (existing && existing.scope === currentScope) {
+      if (afterChange) existing.refreshAfter = true;
       return existing.promise;
     }
     const controller = new AbortController();
+    lastBoardAt.current = Date.now();
+    window.clearTimeout(trailingBoard.current);
+    trailingBoard.current = undefined;
     const promise: Promise<FetchOutcome<CliBoardWaitingItem[]>> = fetchBoard(controller.signal)
       .then((board): FetchOutcome<CliBoardWaitingItem[]> => {
         if (controller.signal.aborted || scopeRef.current !== currentScope) {
@@ -287,17 +390,7 @@ export function useWaitingQueue({
         if (!Array.isArray(board.waiting)) {
           return { status: "error" };
         }
-        const prev = agentDataRef.current.scope === currentScope
-          ? agentDataRef.current
-          : emptyAgentData(currentScope);
-        const nextData: AgentWaitingData = {
-          ...prev,
-          scope: currentScope,
-          boardWaiting: board.waiting,
-          boardLoaded: true,
-        };
-        agentDataRef.current = nextData;
-        setAgentData(nextData);
+        setAgentData({ scope: currentScope, boardWaiting: board.waiting, boardLoaded: true });
         return { status: "ok", data: board.waiting };
       })
       .catch((): FetchOutcome<CliBoardWaitingItem[]> => {
@@ -308,7 +401,9 @@ export function useWaitingQueue({
       })
       .finally(() => {
         if (boardInFlightRef.current?.controller === controller) {
+          const { refreshAfter } = boardInFlightRef.current;
           boardInFlightRef.current = null;
+          if (refreshAfter && document.visibilityState !== "hidden") void getBoard();
         }
       });
 
@@ -316,76 +411,13 @@ export function useWaitingQueue({
     return promise;
   }, [agentSection]);
 
-  /** Shared, deduped snapshot fetch (GET /api/cli-agents), invoked ONLY on-demand when opening an Agent sheet on Bot tab. */
-  const fetchSnapshotShared = useCallback((): Promise<FetchOutcome<boolean>> => {
-    const currentScope = scopeRef.current;
-    if (!agentSection) {
-      return Promise.resolve({ status: "ok", data: true });
-    }
-    const existing = snapshotInFlightRef.current;
-    if (existing && existing.scope === currentScope) {
-      return existing.promise;
-    }
-    const controller = new AbortController();
-    setSnapshotLoading(true);
-    const promise: Promise<FetchOutcome<boolean>> = fetchSnapshot(controller.signal)
-      .then((snap): FetchOutcome<boolean> => {
-        if (controller.signal.aborted || scopeRef.current !== currentScope) {
-          return { status: "aborted" };
-        }
-        const prev = agentDataRef.current.scope === currentScope
-          ? agentDataRef.current
-          : emptyAgentData(currentScope);
-        const titles = new Map<CliSessionKey, string>();
-        for (const wb of snap.workbench) {
-          if (wb.sessionKey && wb.title.trim()) titles.set(wb.sessionKey, wb.title.trim());
-        }
-        const nextData: AgentWaitingData = {
-          ...prev,
-          scope: currentScope,
-          requests: snap.requests,
-          sessions: snap.sessions,
-          devices: snap.devices,
-          workbenchTitles: titles,
-          snapshotLoaded: true,
-          snapshotFailed: false,
-        };
-        agentDataRef.current = nextData;
-        setAgentData(nextData);
-        return { status: "ok", data: true };
-      })
-      .catch((): FetchOutcome<boolean> => {
-        if (controller.signal.aborted || scopeRef.current !== currentScope) {
-          return { status: "aborted" };
-        }
-        const prev = agentDataRef.current.scope === currentScope
-          ? agentDataRef.current
-          : emptyAgentData(currentScope);
-        if (!prev.snapshotLoaded) {
-          const nextData: AgentWaitingData = { ...prev, scope: currentScope, snapshotFailed: true };
-          agentDataRef.current = nextData;
-          setAgentData(nextData);
-        }
-        return { status: "error" };
-      })
-      .finally(() => {
-        if (snapshotInFlightRef.current?.controller === controller) {
-          snapshotInFlightRef.current = null;
-          setSnapshotLoading(false);
-        }
-      });
-
-    snapshotInFlightRef.current = { scope: currentScope, controller, promise };
-    return promise;
-  }, [agentSection]);
-
   const refreshBoardForNotification = useCallback(async (timeoutMs = 1_500): Promise<NotificationBoardOutcome> => {
     const currentScope = scopeRef.current;
-    const activeLive = liveFeedRef.current && liveFeedRef.current.scope === currentScope ? liveFeedRef.current : null;
-    if (activeLive) {
+    const activeLive = showingAgent && liveFeedRef.current && liveFeedRef.current.scope === currentScope ? liveFeedRef.current : null;
+    if (activeLive?.synced) {
       const now = Date.now();
       const items = buildWaitingQueue({
-        boardWaiting: activeLive.boardWaiting,
+        boardWaiting: activeLive.boardWaiting.filter(row => !hiddenRef.current.has(agentIssue(row))),
         requests: activeLive.requests,
         sessions: activeLive.sessions,
         devices: activeLive.devices,
@@ -411,15 +443,8 @@ export function useWaitingQueue({
     if (outcome.status !== "ok") {
       return { status: outcome.status };
     }
-    const data = agentDataRef.current.scope === currentScope
-      ? agentDataRef.current
-      : emptyAgentData(currentScope);
     const items = buildWaitingQueue({
-      boardWaiting: outcome.data,
-      requests: data.requests,
-      sessions: data.sessions,
-      devices: data.devices,
-      workbenchTitles: data.workbenchTitles,
+      boardWaiting: outcome.data.filter(row => !hiddenRef.current.has(agentIssue(row))),
       approvals: approvalsRef.current,
       bots: botsRef.current,
       jobs: jobsRef.current,
@@ -427,38 +452,40 @@ export function useWaitingQueue({
       now: Date.now(),
     }).items;
     return { status: "ok", items };
-  }, [fetchBoardShared]);
+  }, [fetchBoardShared, showingAgent]);
 
   const activeLive = liveAgentFeed && liveAgentFeed.scope === scope ? liveAgentFeed : null;
-  const useLiveFeed = showingAgent || Boolean(activeLive);
-  const wantAgentOnBotTab = enabled && agentSection && !showingAgent && !useLiveFeed && shouldFetchAgentWaiting(cliAgents);
-  const agentCountKey = wantAgentOnBotTab ? `${cliAgents?.needsYou ?? 0}:${cliAgents?.waiting ?? 0}` : "0:0";
-
-  // On Bot tab: fetch ONLY board waiting items when needsYou > 0 or waiting > 0; clear when Core explicitly reports 0.
-  // On Agent tab (showingAgent === true): never fire HTTP fetches; CliAgentsWorkspace provides live WS data.
+  const wantAgentOnBotTab = enabled && serverReady && agentSection && !showingAgent && shouldFetchAgentWaiting(cliAgents);
+  // Load when the first pending session appears. Further changes (including
+  // count changes) arrive through workspace hints and share the same throttle.
   useEffect(() => {
-    if (!enabled || !agentSection || showingAgent || useLiveFeed) return;
-    if (!wantAgentOnBotTab) {
-      abortAllInFlight();
-      setAgentData((prev) => (prev.boardWaiting.length || prev.requests.length
-        ? { ...prev, boardWaiting: [], requests: [], boardLoaded: true }
-        : prev));
-      return;
+    if (wantAgentOnBotTab) void fetchBoardShared();
+    else if (enabled && serverReady && !showingAgent) {
+      setAgentData(prev => prev.boardWaiting.length || prev.boardLoaded ? emptyAgentData(scope) : prev);
     }
-    void fetchBoardShared();
-  }, [enabled, agentSection, showingAgent, useLiveFeed, wantAgentOnBotTab, agentCountKey, scope, fetchBoardShared, abortAllInFlight]);
+    return cancelBoard;
+  }, [enabled, serverReady, showingAgent, wantAgentOnBotTab, account, scope, fetchBoardShared, cancelBoard]);
 
-  // Refetch board ONLY on Bot tab when returning to foreground and wantAgentOnBotTab is true.
+  // Change hints are independent of session counts: a second request in
+  // the same session need not change either count. Coalesce the trailing hint.
+  const workspaceChanged = useCallback((immediate = false) => {
+    if (!wantAgentOnBotTab || document.visibilityState === "hidden") return;
+    const delay = immediate ? 0 : lastBoardAt.current + 3_000 - Date.now();
+    if (delay <= 0) {
+      void fetchBoardShared(true);
+    } else if (trailingBoard.current === undefined) {
+      trailingBoard.current = window.setTimeout(() => {
+        trailingBoard.current = undefined;
+        if (document.visibilityState !== "hidden") void fetchBoardShared(true);
+      }, delay);
+    }
+  }, [wantAgentOnBotTab, fetchBoardShared]);
   useEffect(() => {
-    if (!enabled || !agentSection || showingAgent || useLiveFeed) return;
-    const onVisible = () => {
-      if (document.visibilityState === "visible" && wantAgentOnBotTab) {
-        void fetchBoardShared();
-      }
-    };
+    if (!wantAgentOnBotTab) return;
+    const onVisible = () => workspaceChanged(true);
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [enabled, agentSection, showingAgent, useLiveFeed, wantAgentOnBotTab, fetchBoardShared]);
+  }, [wantAgentOnBotTab, workspaceChanged]);
 
   const activeAgentData = agentData.scope === scope ? agentData : emptyAgentData(scope);
 
@@ -466,58 +493,34 @@ export function useWaitingQueue({
   const { queue, effectiveRequests, now } = useMemo(() => {
     const currentNow = Date.now();
     void expiryTick;
-    if (useLiveFeed) {
-      const liveBoard = activeLive?.boardWaiting ?? EMPTY_BOARD_WAITING;
-      const liveRequests = activeLive?.requests ?? EMPTY_REQUESTS;
-      const liveSessions = activeLive?.sessions ?? EMPTY_SESSIONS;
-      const liveDevices = activeLive?.devices ?? EMPTY_DEVICES;
-      return {
-        now: currentNow,
-        effectiveRequests: liveRequests,
-        queue: buildWaitingQueue({
-          boardWaiting: liveBoard,
-          requests: liveRequests,
-          sessions: liveSessions,
-          devices: liveDevices,
-          workbenchTitles: activeLive?.workbenchTitles,
-          approvals,
-          bots,
-          jobs,
-          snoozes,
-          now: currentNow,
-        }),
-      };
-    }
+    const live = showingAgent ? activeLive : null;
+    const board = showingAgent ? live?.boardWaiting ?? EMPTY_BOARD_WAITING : activeAgentData.boardWaiting;
+    const effectiveRequests = live?.requests ?? EMPTY_REQUESTS;
     return {
-      now: currentNow,
-      effectiveRequests: activeAgentData.requests,
+      now: currentNow, effectiveRequests,
       queue: buildWaitingQueue({
-        boardWaiting: activeAgentData.boardWaiting,
-        requests: activeAgentData.requests,
-        sessions: activeAgentData.sessions,
-        devices: activeAgentData.devices,
-        workbenchTitles: activeAgentData.workbenchTitles,
-        approvals,
-        bots,
-        jobs,
-        snoozes,
-        now: currentNow,
+        boardWaiting: board.filter(row => !hidden.has(agentIssue(row))),
+        requests: effectiveRequests,
+        sessions: live?.sessions ?? EMPTY_SESSIONS,
+        devices: live?.devices ?? EMPTY_DEVICES,
+        workbenchTitles: live?.workbenchTitles,
+        approvals, bots, jobs, snoozes, now: currentNow,
       }),
     };
-  }, [useLiveFeed, activeLive, activeAgentData, approvals, bots, jobs, snoozes, expiryTick]);
+  }, [showingAgent, activeLive, activeAgentData, approvals, bots, jobs, snoozes, expiryTick, hidden]);
 
   // Schedule a single wake-up timer at the exact next snooze or request expiration (never polling every second).
   const nextExpiry = useMemo(
-    () => (enabled ? nextWaitingExpiryAt({ snoozes, requests: effectiveRequests, approvals, now }) : null),
+    () => nextWaitingExpiryAt({ snoozes: enabled ? snoozes : {}, requests: effectiveRequests, approvals, now }),
     [enabled, snoozes, effectiveRequests, approvals, now],
   );
   useEffect(() => {
-    if (!enabled || nextExpiry === null) return;
-    const delay = Math.min(Math.max(50, nextExpiry - Date.now() + 25), MAX_TIMEOUT_MS);
+    if (nextExpiry === null) return;
+    const delay = Math.min(Math.max(1, nextExpiry - Date.now()), MAX_TIMEOUT_MS);
     const timer = window.setTimeout(() => {
       const currentNow = Date.now();
       const pruned = pruneWaitingSnoozes(snoozesRef.current, currentNow);
-      if (Object.keys(pruned).length !== Object.keys(snoozesRef.current).length) {
+      if (enabled && Object.keys(pruned).length !== Object.keys(snoozesRef.current).length) {
         writeWaitingSnoozes(snoozeKeyRef.current, pruned, currentNow);
         snoozesRef.current = pruned;
         setSnoozes(pruned);
@@ -526,9 +529,6 @@ export function useWaitingQueue({
     }, delay);
     return () => window.clearTimeout(timer);
   }, [enabled, nextExpiry]);
-
-  const queueItemsRef = useRef(queue.items);
-  queueItemsRef.current = queue.items;
 
   // Keep tray item pinned until resolved/snoozed.
   // Do not lock onto a Bot approval before the initial Agent fetch settles, so the true oldest item wins.
@@ -551,214 +551,114 @@ export function useWaitingQueue({
     }
   }, [queue.items.length, transientNotice, showTransientNotice]);
 
-  // Keep sheet item pinned; detect cross-device resolution while viewing.
-  const liveSheetItem = useMemo(() => {
-    if (!sheetOpen) return null;
-    if (sheetPinnedId) {
-      const exact = queue.items.find((entry) => entry.id === sheetPinnedId);
-      if (exact) return exact;
-    }
-    return null;
-  }, [sheetOpen, sheetPinnedId, queue.items]);
+  const items = useMemo(() => queue.items.map(sheetItemOf), [queue.items]);
+  const machine = useSheetMachine(JSON.stringify([enabled, account, scope]), items,
+    ({ entry }) => entry.side === "bot" ? serverReady : showingAgent
+      ? !!activeLive?.synced && !activeLive.pendingKeys?.includes(entry.sessionKey)
+      : serverReady && (!wantAgentOnBotTab || activeAgentData.boardLoaded),
+    showingAgent ? activeLive?.closed ?? [] : []);
+  const { state: sheet, send } = machine;
+  const sheetItem = machine.item?.entry ?? null;
+  const loading = sheet.open && sheet.status === "loading" && sheetItem?.side === "agent" ? sheetItem : null;
+  const [attempt, retry] = useState(0);
 
-  // Whenever the open sheet switches to an Agent request that lacks its full CliRequestView on Bot tab, fetch snapshot on-demand.
+  // Keep fetched content on this opening only. Background board updates never
+  // trigger another fetch or lend a previous issuance its replacement's body.
   useEffect(() => {
-    if (!sheetOpen || !liveSheetItem || useLiveFeed) return;
-    if (liveSheetItem.side === "agent" && liveSheetItem.boardItem.requestId && !liveSheetItem.request) {
-      void fetchSnapshotShared();
-    }
-  }, [sheetOpen, liveSheetItem, useLiveFeed, fetchSnapshotShared]);
-
-  useEffect(() => {
-    if (liveSheetItem) {
-      lastSheetItemRef.current = liveSheetItem;
-    }
-  }, [liveSheetItem]);
-
-  const closeSheet = useCallback(() => {
-    clearElsewhereTimer();
-    guidanceInFlightIdRef.current = null;
-    guidanceUncertainItemRef.current = null;
-    setSheetOpen(false);
-    setSheetPinnedId(null);
-    setSheetResolvedElsewhere(null);
-    setSheetGuidanceFailed(null);
-    lastSheetItemRef.current = null;
-    const opener = openerRef.current;
-    const wasTray = opener?.classList.contains("waiting-tray") ?? false;
-    openerRef.current = null;
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        if (opener && opener.isConnected) {
-          opener.focus({ preventScroll: true });
-        } else if (wasTray) {
-          document.querySelector<HTMLElement>(".waiting-tray")?.focus({ preventScroll: true });
-        }
-      });
-    });
-  }, [clearElsewhereTimer]);
-
-  // When the pinned item disappears while the sheet is open:
-  // - If discuss/skip guidance is in-flight or failed (unknown): hold sheet open on that item, never auto-advance.
-  // - If a discuss/skip call had a network timeout/drop and the original request then closes: stay on sheet with uncertain-guidance notice.
-  // - If handled locally: skip non-sheet items and advance to the next item that can be handled in-sheet (or close if none).
-  // - If resolved elsewhere: show result for ~1s, then advance or close.
-  useEffect(() => {
-    if (!sheetOpen || !sheetPinnedId || liveSheetItem || sheetResolvedElsewhere || sheetGuidanceFailed) return;
-    if (guidanceInFlightIdRef.current === sheetPinnedId) return;
-
-    if (guidanceUncertainItemRef.current?.id === sheetPinnedId) {
-      const uncertain = guidanceUncertainItemRef.current;
-      guidanceUncertainItemRef.current = null;
-      setSheetGuidanceFailed(uncertain);
-      return;
-    }
-
-    const wasLocal = locallyHandledIdsRef.current.has(sheetPinnedId);
-    if (wasLocal) {
-      locallyHandledIdsRef.current.delete(sheetPinnedId);
-      const next = nextAutoAdvanceSheetItem(queue.items);
-      if (next) {
-        setSheetPinnedId(next.id);
-      } else {
-        closeSheet();
+    if (!loading || !sheet.open) return;
+    const { token } = sheet;
+    const controller = new AbortController();
+    void Promise.resolve().then(async () => {
+      if (controller.signal.aborted) return;
+      const snap = await fetchSnapshot(controller.signal);
+      if (controller.signal.aborted) return;
+      const now = Date.now();
+      const request = snap.requests.find(row => row.id === loading.boardItem.requestId
+        && row.key === loading.sessionKey && row.createdAt === loading.since && row.expiresAt > now);
+      if (!request) {
+        send({ type: "missing", token });
+        return;
       }
-      return;
+      const [entry] = buildWaitingQueue({
+        boardWaiting: [loading.boardItem], requests: [request], sessions: snap.sessions, devices: snap.devices,
+        snoozes: {}, now,
+      }).items;
+      send({ type: "content", token, id: loading.id, createdAt: loading.since, at: now }, [sheetItemOf(entry)]);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailedToken(token);
+    });
+    return () => controller.abort();
+  }, [loading, sheet, attempt, send]);
+
+  useEffect(() => {
+    if (sheet.open || !openerRef.current) return;
+    const opener = openerRef.current;
+    openerRef.current = null;
+    const frame = window.requestAnimationFrame(() => {
+      const target = opener.isConnected ? opener : opener.classList.contains("waiting-tray")
+        ? document.querySelector<HTMLElement>(".waiting-tray") : null;
+      target?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [sheet.open]);
+
+  const openSheet: WaitingQueueController["openSheet"] = (entry = trayItem ?? undefined, opener, fresh) => {
+    if (!entry) return;
+    openerRef.current = opener === undefined
+      ? document.activeElement instanceof HTMLElement ? document.activeElement : null
+      : opener;
+    const targets = fresh?.map(sheetItemOf) ?? items;
+    const target = sheetItemOf(entry);
+    const item = targets.find(row => sameIssue(row, target)) ?? target;
+    send({ type: "open", item, at: Date.now() }, targets);
+  };
+
+  const openBoardItem: WaitingQueueController["openBoardItem"] = (row, request, opener) => {
+    const [target] = buildWaitingQueue({
+      boardWaiting: [row], requests: request && request.createdAt === row.since && request.key === row.sessionKey ? [request] : [],
+      snoozes: {}, now: Date.now(),
+    }).items;
+    openSheet(target, opener);
+  };
+  const openRequestItem: WaitingQueueController["openRequestItem"] = (request, opener) => {
+    openBoardItem({
+      id: "request:" + request.id, sessionKey: request.key, sessionTitle: request.tool || "Agent 会话",
+      kind: "request", text: request.summary || request.tool || "等待审批", since: request.createdAt ?? 0,
+      requestId: request.id, requestKind: request.kind, tool: request.tool,
+    }, undefined, opener);
+  };
+
+  const refreshRef = useRef(workspaceChanged);
+  refreshRef.current = workspaceChanged;
+  const hide = (signature: string) => {
+    if (scopeRef.current !== scope || accountRef.current !== account) return;
+    const next = new Set(hiddenRef.current).add(signature);
+    hiddenRef.current = next;
+    setHidden(next);
+    refreshRef.current(true);
+  };
+  const beginSubmit = (token: number, guidance: boolean) => {
+    if (!sheetItem) return false;
+    const expiry = sheetItem.side === "bot" ? Number(sheetItem.approval.expires_at) : sheetItem.request?.expiresAt;
+    if (expiry && expiry <= Date.now()) return false;
+    return machine.begin(token, guidance);
+  };
+  const finishSubmit = (token: number, result: SubmitResult, discuss = false) => {
+    if (!sheetItem || !machine.finish(token, result)) return false;
+    if (result === "submitOk") {
+      hide(sheetItem.side === "bot" ? approvalIssue(sheetItem.approval) : agentIssue(sheetItem.boardItem));
+      if (sheetItem.side === "agent") window.dispatchEvent(new Event(WAITING_CLI_SYNC_EVENT));
+      if (!queue.items.some(row => row.id !== sheetItem.id)) showTransientNotice({ kind: "done" });
+      if (discuss) send({ type: "dismiss" });
     }
+    return true;
+  };
 
-    const vanished = lastSheetItemRef.current;
-    if (vanished && vanished.id === sheetPinnedId) {
-      setSheetResolvedElsewhere(vanished);
-      clearElsewhereTimer();
-      elsewhereTimerRef.current = window.setTimeout(() => {
-        elsewhereTimerRef.current = undefined;
-        setSheetResolvedElsewhere(null);
-        lastSheetItemRef.current = null;
-        const next = nextAutoAdvanceSheetItem(queueItemsRef.current);
-        if (next) {
-          setSheetPinnedId(next.id);
-        } else {
-          closeSheet();
-        }
-      }, 1_000);
-      return;
-    }
-
-    const next = nextAutoAdvanceSheetItem(queue.items);
-    if (next) setSheetPinnedId(next.id);
-    else closeSheet();
-  }, [sheetOpen, sheetPinnedId, liveSheetItem, sheetResolvedElsewhere, sheetGuidanceFailed, queue.items, closeSheet, clearElsewhereTimer]);
-
-  const openSheet = useCallback((item?: WaitingQueueItem, opener?: HTMLElement | null) => {
-    const target = item ?? trayItem ?? nextAutoAdvanceSheetItem(queue.items) ?? null;
-    if (!target) return;
-    if (opener !== undefined) openerRef.current = opener;
-    else if (document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
-
-    clearElsewhereTimer();
-    guidanceInFlightIdRef.current = null;
-    guidanceUncertainItemRef.current = null;
-    setSheetResolvedElsewhere(null);
-    setSheetGuidanceFailed(null);
-    lastSheetItemRef.current = target;
-    setSheetPinnedId(target.id);
-    setSheetOpen(true);
-
-    // Fetch full request detail on-demand only if missing and not already on live WS feed.
-    if (!useLiveFeed && target.side === "agent" && target.boardItem.requestId && !target.request) {
-      void fetchSnapshotShared();
-    }
-  }, [trayItem, queue.items, clearElsewhereTimer, useLiveFeed, fetchSnapshotShared]);
-
-  const openBoardItem = useCallback((boardItem: CliBoardWaitingItem, request: CliRequestView | undefined, opener?: HTMLElement | null) => {
-    if (opener !== undefined) openerRef.current = opener;
-    else if (document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
-
-    if (!useLiveFeed) {
-      setAgentData((prev) => {
-        const base = prev.scope === scopeRef.current ? prev : emptyAgentData(scopeRef.current);
-        const hasBoard = base.boardWaiting.some((entry) => entry.id === boardItem.id);
-        const hasReq = !request || base.requests.some((entry) => entry.id === request.id);
-        if (hasBoard && hasReq) return base;
-        const next: AgentWaitingData = {
-          ...base,
-          boardWaiting: hasBoard ? base.boardWaiting : [...base.boardWaiting, boardItem],
-          requests: hasReq || !request ? base.requests : [...base.requests, request],
-        };
-        agentDataRef.current = next;
-        return next;
-      });
-    }
-
-    clearElsewhereTimer();
-    guidanceInFlightIdRef.current = null;
-    guidanceUncertainItemRef.current = null;
-    setSheetResolvedElsewhere(null);
-    setSheetGuidanceFailed(null);
-    setSheetPinnedId(boardItem.id);
-    setSheetOpen(true);
-
-    if (!useLiveFeed && boardItem.requestId && !request && !agentDataRef.current.requests.some((r) => r.id === boardItem.requestId)) {
-      void fetchSnapshotShared();
-    }
-  }, [clearElsewhereTimer, useLiveFeed, fetchSnapshotShared]);
-
-  const openRequestItem = useCallback((request: CliRequestView, opener?: HTMLElement | null) => {
-    const id = `request:${request.id}`;
-    const existing = queueItemsRef.current.find((entry) => entry.id === id);
-    if (existing) {
-      openSheet(existing, opener);
-      return;
-    }
-    const boardItem: CliBoardWaitingItem = {
-      id,
-      sessionKey: request.key,
-      sessionTitle: request.tool || "Agent 会话",
-      kind: "request",
-      text: request.summary || request.tool || "等待审批",
-      since: request.createdAt,
-      requestId: request.id,
-      requestKind: request.kind,
-      ...(request.tool ? { tool: request.tool } : {}),
-    };
-    openBoardItem(boardItem, request, opener);
-  }, [openSheet, openBoardItem]);
-
-  const beginGuidanceAction = useCallback((itemId: string) => {
-    guidanceInFlightIdRef.current = itemId;
-    guidanceUncertainItemRef.current = null;
-  }, []);
-
-  const failGuidanceAction = useCallback((item: WaitingQueueItem) => {
-    guidanceInFlightIdRef.current = null;
-    guidanceUncertainItemRef.current = null;
-    setSheetGuidanceFailed(item);
-  }, []);
-
-  const noteGuidanceUncertain = useCallback((item: WaitingQueueItem): boolean => {
-    guidanceInFlightIdRef.current = null;
-    const stillOpen = queueItemsRef.current.some((entry) => entry.id === item.id);
-    if (!stillOpen) {
-      guidanceUncertainItemRef.current = null;
-      setSheetGuidanceFailed(item);
-      return true;
-    }
-    guidanceUncertainItemRef.current = item;
-    return false;
-  }, []);
-
-  const endGuidanceAction = useCallback((itemId: string) => {
-    if (guidanceInFlightIdRef.current === itemId) {
-      guidanceInFlightIdRef.current = null;
-    }
-    if (guidanceUncertainItemRef.current?.id === itemId) {
-      guidanceUncertainItemRef.current = null;
-    }
-  }, []);
-
-  const snoozeItem = useCallback((item: WaitingQueueItem) => {
+  const snoozeItem = (item: WaitingQueueItem) => {
     const currentNow = Date.now();
-    locallyHandledIdsRef.current.add(item.id);
+    if (sheet.open && sameIssue(sheet.item, sheetItemOf(item))) {
+      send({ type: "submitOk", token: sheet.token, at: currentNow }, items.filter(row => row.id !== item.id));
+    }
     const nextMap = snoozeQueueItem(snoozesRef.current, item, currentNow);
     writeWaitingSnoozes(snoozeKeyRef.current, nextMap, currentNow);
     snoozesRef.current = nextMap;
@@ -769,8 +669,7 @@ export function useWaitingQueue({
     if (remaining.length === 0) {
       showTransientNotice({ kind: "later", count: queue.snoozedCount + 1 });
     }
-  }, [queue.items, queue.snoozedCount, showTransientNotice]);
-
+  };
   const restoreAllSnoozed = useCallback(() => {
     writeWaitingSnoozes(snoozeKeyRef.current, {}, Date.now());
     snoozesRef.current = {};
@@ -779,50 +678,14 @@ export function useWaitingQueue({
     window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT));
   }, [showTransientNotice]);
 
-  const markResolvedLocally = useCallback((item: WaitingQueueItem) => {
-    locallyHandledIdsRef.current.add(item.id);
-    const remaining = queue.items.filter((entry) => entry.id !== item.id);
-    if (item.side === "agent") {
-      if (!useLiveFeed) {
-        setAgentData((prev) => ({
-          ...prev,
-          boardWaiting: prev.boardWaiting.filter((entry) => entry.id !== item.id),
-          requests: item.boardItem.requestId
-            ? prev.requests.filter((req) => req.id !== item.boardItem.requestId)
-            : prev.requests,
-        }));
-      }
-      // Notify an open TaskBoard to refresh once; useWaitingQueue itself does not listen to this event.
-      window.dispatchEvent(new Event(WAITING_CLI_SYNC_EVENT));
-    }
-    if (remaining.length === 0) {
-      showTransientNotice({ kind: "done" });
-    }
-  }, [queue.items, useLiveFeed, showTransientNotice]);
-
   return {
-    items: queue.items,
-    truncated: queue.truncated,
-    snoozedCount: queue.snoozedCount,
-    trayItem,
-    sheetOpen,
-    sheetItem: liveSheetItem,
-    sheetItemResolvedElsewhere: sheetResolvedElsewhere,
-    sheetGuidanceFailedItem: sheetGuidanceFailed,
-    snapshotLoading: !useLiveFeed && snapshotLoading,
-    snapshotFailed: !useLiveFeed && activeAgentData.snapshotFailed,
-    transientNotice,
-    openSheet,
-    openBoardItem,
-    openRequestItem,
-    closeSheet,
-    snoozeItem,
-    restoreAllSnoozed,
-    markResolvedLocally,
-    beginGuidanceAction,
-    failGuidanceAction,
-    noteGuidanceUncertain,
-    endGuidanceAction,
-    refreshBoardForNotification,
+    ...queue, trayItem, sheet, sheetOpen: sheet.open, sheetItem, transientNotice, approvals,
+    openSheet, openBoardItem, openRequestItem, beginSubmit, finishSubmit, workspaceChanged,
+    snapshotFailed: sheet.open && failedToken === sheet.token,
+    retryContent: () => { setFailedToken(undefined); retry(n => n + 1); },
+    resetSheet: () => { openerRef.current = null; send({ type: "scope" }); },
+    closeSheet: () => send({ type: "dismiss" }),
+    hideApproval: approval => hide(approvalIssue(approval)),
+    snoozeItem, restoreAllSnoozed, refreshBoardForNotification,
   };
 }

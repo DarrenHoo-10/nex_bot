@@ -6,6 +6,7 @@ import { formatWorkerStats } from "../../../shared/cli-team";
 import { userErrorText } from "../../lib/http-errors";
 import { fetchTeamSettings } from "./api";
 import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
+import type { WaitingRequestTarget } from "./use-waiting-queue";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { Select } from "../ui/Select";
@@ -32,7 +33,7 @@ import {
 export interface TeamPanelProps {
   permissionDetail?(key: CliSessionKey, id: string): string | undefined;
   requestFor?(key: CliSessionKey, id: string): CliRequestView | undefined;
-  onOpenWaitingRequest?(request: CliRequestView, opener: HTMLElement): void;
+  onOpenWaitingRequest?(request: WaitingRequestTarget, opener: HTMLElement): void;
   runs: readonly CliTeamRunView[];
   selectedKey: CliSessionKey;
   onOpenSession(key: CliSessionKey): void;
@@ -287,8 +288,8 @@ function WorkerRow({
               type="button"
               className="text-button"
               onClick={(event) => {
-                if (phone && pendingRequest.kind === "permission" && liveRequest && onOpenWaitingRequest) {
-                  onOpenWaitingRequest(liveRequest, event.currentTarget);
+                if (phone && (pendingRequest.kind === "permission" || pendingRequest.kind === "question") && onOpenWaitingRequest) {
+                  onOpenWaitingRequest(liveRequest ?? { ...pendingRequest, key: sessionKey }, event.currentTarget);
                 } else {
                   onOpen(sessionKey);
                 }

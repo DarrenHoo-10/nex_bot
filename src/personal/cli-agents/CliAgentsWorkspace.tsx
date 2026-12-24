@@ -127,6 +127,7 @@ interface SelectedSessionPaneHostProps {
   review: boolean;
   launching: ReturnType<typeof useLaunches>["launches"][number] | null | undefined;
   statusConnected: boolean;
+  waitingSynced: boolean;
   dark: boolean;
   paneVisible: boolean;
   transcriptPaneVisible: boolean;
@@ -306,6 +307,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
     <SessionPane
       session={paneSession}
       attention={paneAttention}
+      waitingSynced={props.waitingSynced}
       bots={bots}
       onOpenBot={onOpenBot}
       onCancelDispatch={onCancelDispatch}
@@ -451,7 +453,7 @@ export interface CliAgentsWorkspaceProps {
   /** Opens the shared mobile action sheet when tapping a waiting row in TaskBoard. */
   onOpenWaitingItem?(item: CliBoardWaitingItem, request: CliRequestView | undefined, opener: HTMLElement): void;
   /** Opens the shared mobile action sheet for a live permission request (e.g. from TeamPanel). */
-  onOpenWaitingRequest?(request: CliRequestView, opener: HTMLElement): void;
+  onOpenWaitingRequest?: SessionPaneProps["onOpenWaitingRequest"];
   /** Optional fallback waiting summary lines from the outer waiting queue (keeps list and tray in sync). */
   fallbackWaitingLines?: ReadonlyMap<CliSessionKey, string>;
   /** Publishes live WebSocket waiting state to the mobile shell (avoids HTTP fetches on Agent tab). */
@@ -1185,6 +1187,30 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     }
     return map;
   }, [active, sidebarList, tree, pendingRemoval]);
+  // A fresh list clears open cards before its per-session request frames.
+  // Until this connection's attention and corresponding frames arrive, an
+  // empty store cannot establish that another device answered.
+  const [pendingKeys, setPendingKeys] = useState<CliSessionKey[] | null>(null);
+  useEffect(() => {
+    let awaitingAttention = true;
+    return stream.on(event => {
+      if (event.type === "status" || (event.type === "message" && event.message.type === "list")) {
+        awaitingAttention = true;
+        setPendingKeys(null);
+      } else if (event.type === "message") {
+        const msg = event.message;
+        if (msg.type === "attention") {
+          const waiting = new Set(msg.sessions.filter(row => row.phase === "needs_you").map(row => row.key));
+          if (awaitingAttention) setPendingKeys([...waiting]);
+          else setPendingKeys(keys => keys?.some(key => !waiting.has(key)) ? keys.filter(key => waiting.has(key)) : keys);
+          awaitingAttention = false;
+        } else if (msg.type === "requests" || msg.type === "request.resolved") {
+          setPendingKeys(keys => keys?.includes(msg.key) ? keys.filter(key => key !== msg.key) : keys);
+        }
+      }
+    });
+  }, [stream]);
+  const waitingSynced = status === "open" && serverLoaded && pendingKeys !== null;
   const lastSentLiveFeedSigRef = useRef("");
   const onLiveWaitingChangeRef = useRef(onLiveWaitingChange);
   onLiveWaitingChangeRef.current = onLiveWaitingChange;
@@ -1206,12 +1232,9 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       workbench: liveWorkbench,
       now: requests.now,
     });
-    if (boardWaiting.length === 0) {
-      if (lastSentLiveFeedSigRef.current !== "") {
-        lastSentLiveFeedSigRef.current = "";
-        publish(null);
-      }
-      return;
+    const closed: string[] = [];
+    for (const records of requests.store.values()) {
+      for (const record of records) if (record.closed) closed.push("request:" + record.view.id);
     }
     const waitingKeys = new Set<CliSessionKey>(boardWaiting.map((item) => item.sessionKey));
     const waitingRequests = livePendingRequests
@@ -1231,7 +1254,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
         if (title) waitingTitles.set(key, title);
       }
     }
-    const sig = liveWaitingFeedSignature({
+    const signature = liveWaitingFeedSignature({
       scope,
       boardWaiting,
       requests: waitingRequests,
@@ -1239,9 +1262,11 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       devices: waitingDevices,
       workbenchTitles: waitingTitles,
     });
+    const sig = JSON.stringify([scope, signature, waitingSynced, pendingKeys, closed, waitingRequests.map(row => row.createdAt)]);
     if (sig === lastSentLiveFeedSigRef.current) return;
     lastSentLiveFeedSigRef.current = sig;
     publish({
+      synced: waitingSynced, pendingKeys: pendingKeys ?? [], closed,
       scope,
       boardWaiting,
       requests: waitingRequests,
@@ -1249,7 +1274,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       devices: waitingDevices,
       workbenchTitles: waitingTitles,
     });
-  }, [active, sidebarList, loaded, accountScope, livePendingRequests, sessions, devices, attention, liveWorkbench, requests.now]);
+  }, [active, sidebarList, loaded, accountScope, livePendingRequests, sessions, devices, attention, liveWorkbench, requests.now, requests.store, waitingSynced, pendingKeys]);
   useEffect(() => () => {
     if (lastSentLiveFeedSigRef.current !== "") {
       lastSentLiveFeedSigRef.current = "";
@@ -1541,6 +1566,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   review={Boolean(review)}
                   launching={launching}
                   statusConnected={status === "open"}
+                  waitingSynced={waitingSynced && !pendingKeys?.includes(launching?.target ?? paneSession.key)}
                   dark={dark}
                   paneVisible={paneVisible}
                   transcriptPaneVisible={transcriptPaneVisible}
@@ -1681,6 +1707,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                         sideChats.changeSession(next, side.key);
                       }}
                       requests={requests.store.get(side.key)}
+                      waitingSynced={waitingSynced && !pendingKeys?.includes(side.key)}
                       now={requests.now}
                       onAnswer={(id, d, a, al) => answer(side.key, id, d, a, al)}
                       onDismissRequests={(ids) => requests.dismiss(side.key, ids)}
