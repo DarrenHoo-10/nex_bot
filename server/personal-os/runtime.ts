@@ -1399,7 +1399,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   /** Automatic memory deletion and note edits/deletions are accepted only from owner messages in NexBot itself. */
   private assertMemoryDeletable(taskId: string, args: Record<string, unknown>) {
     const isDelete = args.action === "memory.delete" || args.action === "memory.forget";
-    const isNoteEdit = args.action === "memory.write" && typeof args.documentId === "string";
+    const isNoteEdit = args.action === "memory.write" && args.scope !== "context" && typeof args.documentId === "string";
     if (!isDelete && !isNoteEdit) return;
     const ident = memoryId(text(args.documentId, 200));
     if (this.store.get("SELECT 1 AS ok FROM memory_documents WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", ident, this.store.workspace, this.store.owner)) return;

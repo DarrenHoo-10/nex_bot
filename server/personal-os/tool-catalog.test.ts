@@ -40,7 +40,9 @@ it("lists authorized tools with pagination and returns usable action-specific sc
   for (const visible of ["memory.find", "memory.open", "memory.source", "memory.save", "memory.delete", "memory.write"]) {
     expect(searchTools(store, bot, { query: visible }).items[0]?.action).toBe(visible);
   }
-  expect(searchTools(store, bot, { query: "memory.write" }).items[0]?.description).toContain("scope=context");
+  const memoryWriteTool = searchTools(store, bot, { query: "memory.write" }).items[0];
+  expect(memoryWriteTool?.description).toContain("scope=context");
+  expect(memoryWriteTool?.parameters?.properties).not.toHaveProperty("documentId");
   expect(evaluateTool(store, bot, { action: "memory.search", query: "旧查询" }).approvalRequired).toBe(false);
   expect(evaluateTool(store, bot, { action: "memory.read", documentId: "doc-1" }).approvalRequired).toBe(false);
   const result = searchTools(store, bot, { query: "routine.save" });

@@ -1032,11 +1032,18 @@ describe('unified memory commands — Bot forwarding, note mutations, and wrong-
     expect(() => normalizeMemoryAction({ action: 'memory.delete', ref: `episode:${epId}` })).toThrow('对话档案不支持删除');
     expect(() => evaluateTool(store, botA, { action: 'memory.save', title: '改自动记忆', content: '新内容', ref: `memory:${memId}` })).toThrow('memory.delete');
 
-    // Real turn exercising all 5 unified actions
+    // Review fixes: memory.find and memory.open silently ignore offset/limit, memory.source still blocks message: pagination,
+    // and working notes (scope='context') are unaffected by documentId target validation.
+    expect(normalizeMemoryAction({ action: 'memory.find', query: '统一命令', limit: 10, offset: 0 })).toEqual({ action: 'memory.search', query: '统一命令' });
+    expect(normalizeMemoryAction({ action: 'memory.open', ref: `memory:${docId}`, limit: 50, offset: 0 })).toEqual({ action: 'memory.read', documentId: `memory:${docId}` });
+    expect(() => normalizeMemoryAction({ action: 'memory.source', ref: `message:${msg.messageId}`, limit: 10 })).toThrow('分页仅支持 entry:<id> 原文查询');
+    expect(() => evaluateTool(store, botA, { action: 'memory.write', scope: 'context', title: '工作笔记', content: '当前进展', documentId: 'nonexistent-doc', expectedVersion: 0 })).not.toThrow();
+
+    // Real turn exercising all 5 unified actions (including limit/offset passed to find/open)
     chat.scripts.push(
-      { action: 'memory.find', args: { query: '统一命令' } },
+      { action: 'memory.find', args: { query: '统一命令', limit: 10, offset: 0 } },
       { action: 'memory.find', args: { query: '统一命令', project: 'nex_bot' } },
-      { action: 'memory.open', args: { ref: `memory:${memId}` } },
+      { action: 'memory.open', args: { ref: `memory:${memId}`, limit: 100 } },
       { action: 'memory.open', args: { ref: docId } },
       { action: 'memory.open', args: { ref: `episode:${epId}` } },
       { action: 'memory.source', args: { ref: `message:${msg.messageId}` } },

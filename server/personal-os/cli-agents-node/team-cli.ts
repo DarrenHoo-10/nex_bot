@@ -158,7 +158,7 @@ const NEX_TODO_INSTRUCTION =
   "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
   "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。" +
   "查以前的事用 `nex find <问题>`，看正文用 `nex find --open <标识>`，核对原话用 `nex find --source <标识>`（或 `nex_find`）。" +
-  "读写项目与工作区记忆用 `nex memory save|delete|list|status`（或 `nex_memory_save` / `nex_memory_delete` / `nex_memory_list` / `nex_memory_status`）。改正已有记忆用 `nex memory save <标识> --text <新内容> [--supersede]`；`delete` 和 `delete --purge` 都要等用户确认卡通过；" +
+  "读写项目与工作区记忆用 `nex memory save|delete|list|status`（或 `nex_memory_save` / `nex_memory_delete` / `nex_memory_list` / `nex_memory_status`）。改正已有记忆用 `nex memory save <标识> --text <新内容>`；当前用户明确纠正记忆时加 `--supersede`，保留取代关系；`delete` 和 `delete --purge` 都要等用户确认卡通过；" +
   "维护多页互链知识库用 `nex kb list|toc|read|search|create-book|create|update|delete|links`（或 `nex_kb_*`，大块知识请按 LLM Wiki 思路拆成多页并用 `[[页标识]]` 互链；删除操作会弹审批确认）。";
 
 /** Static session prompt injected on managed Claude / AGY / Codex lead sessions:
@@ -1640,14 +1640,21 @@ async function runMemoryCli(rawArgv) {
   else if (flags.text !== undefined) args.content = flags.text;
 
   const stripMemoryPrefix = (value) => (typeof value === "string" ? value.trim().replace(/^memory:/, "") : value);
+  const invalidMemoryIdRe = /\\s|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]/u;
   if (flags.purge && parsed.sub !== "delete") {
     throw new Error("--purge 仅用于 nex memory delete");
   }
   let wireCommand = parsed.sub;
   if (parsed.sub === "save") {
-    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    if (positional.length > 1) {
+      throw new Error("记录新记忆请用：nex memory save --text <内容>（改正已有记忆只传一个 <标识>）");
+    }
     if (positional[0]) {
-      args.id = stripMemoryPrefix(positional[0]);
+      const candidate = positional[0].trim();
+      if (!candidate || invalidMemoryIdRe.test(positional[0])) {
+        throw new Error("记忆标识不能包含空白或中日韩文字；记录新记忆请用：nex memory save --text <内容>");
+      }
+      args.id = stripMemoryPrefix(candidate);
       wireCommand = "update";
     } else {
       if (flags.supersede || flags.version !== undefined) {
@@ -2633,6 +2640,9 @@ async function invokeTool(tool, rawArgs, meta = null) {
     delete args.text;
     const rawId = typeof args.id === "string" ? args.id.trim() : "";
     if (rawId) {
+      if (/\\s|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]/u.test(rawId)) {
+        return { ok: false, error: "id 不能包含空白或中日韩文字；记录新记忆请省略 id 并传 content/text（CLI 用 nex memory save --text <内容>）" };
+      }
       args.id = stripMemoryPrefix(rawId);
       wireCommand = "update";
     } else {

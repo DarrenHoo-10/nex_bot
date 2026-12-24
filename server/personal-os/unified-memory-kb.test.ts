@@ -644,6 +644,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(isSafeAutoApproveNexCommand("nex memory delete memory:mem_1 --purge", undefined)).toBe(true);
     expect(sessionInstruction("off")).toContain("nex find");
     expect(sessionInstruction("off")).toContain("nex memory save");
+    expect(sessionInstruction("off")).toContain("当前用户明确纠正记忆时加 `--supersede`，保留取代关系");
     const expectedTools = [
       "nex_find",
       "nex_memory_save",
@@ -896,31 +897,32 @@ describe("Unified Memory & LLM Wiki KB", () => {
     await app.cliHub.answer("owner", prefConfirm.id, "allow");
     expect((await prefForgetPromise).ok).toBe(true);
 
-    // Matter page / KB page delete or forget points to `nex kb delete` without leaking page title
-    for (const cmd of ["delete", "forget"] as const) {
+    // Matter page / KB page delete, forget, or update points to `nex kb delete/update` without leaking page title
+    for (const cmd of ["delete", "forget", "update"] as const) {
       for (const target of [imported.documents[0]!, `memory:${imported.documents[0]!}`, "issue"]) {
-        const res = await callRpc("cli.memory.call", cmd, { id: target });
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
         expect(res.ok).toBe(false);
-        expect(res.error).toContain("nex kb delete");
+        expect(res.error).toContain(cmd === "update" ? "nex kb update" : "nex kb delete");
         expect(res.error).not.toContain("预演范围");
       }
     }
 
-    // Automatic memory and private bot note/doc point to NexBot without leaking title
+    // Automatic memory and private bot note/doc give clear guidance without leaking title
     const botId = app.store.createBot("内部记忆助手");
     const privDoc = app.runtime.memory.write(botId, { scope: "bot", title: "绝密助手文档标题", content: "秘密正文" });
     const privNote = app.runtime.memory.unified.createSync({ scope: "bot", botId, title: "绝密助手笔记标题", content: "私有笔记" }).item;
     const autoMemId = app.runtime.memory.personal.put(botId, "fact", "绝密自动记忆标题", "自动记忆正文", []);
-    for (const cmd of ["delete", "forget"] as const) {
-      for (const [target, secretTitle] of [
-        [autoMemId, "绝密自动记忆标题"],
-        [`memory:${autoMemId}`, "绝密自动记忆标题"],
-        [privNote.id, "绝密助手笔记标题"],
-        [String(privDoc.documentId), "绝密助手文档标题"],
+    for (const cmd of ["delete", "forget", "update"] as const) {
+      for (const [target, secretTitle, isAuto] of [
+        [autoMemId, "绝密自动记忆标题", true],
+        [`memory:${autoMemId}`, "绝密自动记忆标题", true],
+        [privNote.id, "绝密助手笔记标题", false],
+        [String(privDoc.documentId), "绝密助手文档标题", false],
       ] as const) {
-        const res = await callRpc("cli.memory.call", cmd, { id: target });
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
         expect(res.ok).toBe(false);
         expect(res.error).toContain("NexBot");
+        if (cmd === "update" && isAuto) expect(res.error).toContain("新记一条");
         expect(res.error).not.toContain(secretTitle);
       }
     }
@@ -974,6 +976,16 @@ describe("Unified Memory & LLM Wiki KB", () => {
       { path: "/memory", command: "create", args: { content: "旧创建命令" } },
       { path: "/memory", command: "forget", args: { id: "m_99" } },
     ]);
+    // Mispassing body text as positional id on CLI `nex memory save` is rejected with `--text` guidance (no request sent)
+    const beforeBadCli = received.length;
+    const cjkPositional = await runCli(["memory", "save", "一段中文正文"]);
+    expect(cjkPositional.code).not.toBe(0);
+    expect(cjkPositional.stderr).toContain("nex memory save --text");
+    const spacedPositional = await runCli(["memory", "save", "hello world"]);
+    expect(spacedPositional.code).not.toBe(0);
+    expect(spacedPositional.stderr).toContain("nex memory save --text");
+    expect(received).toHaveLength(beforeBadCli);
+
     // Both delete and forget (including delete --purge) use the 560s approval timeout
     expect(NEX_CLI_SOURCE).toContain('wireCommand === "delete" || wireCommand === "forget" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS');
     expect(NEX_MCP_SOURCE).toContain('(wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : TIMEOUT_MS');
@@ -1019,6 +1031,8 @@ describe("Unified Memory & LLM Wiki KB", () => {
     // New MCP calls translate cleanly
     expect((await rpc(2, "tools/call", { name: "nex_memory_save", arguments: { text: "MCP 新建", title: "标题" } })).result).toMatchObject({ content: [{ text: "ok:create" }] });
     expect((await rpc(3, "tools/call", { name: "nex_memory_save", arguments: { id: "memory:m_7", content: "MCP 改正", supersede: true } })).result).toMatchObject({ content: [{ text: "ok:update" }] });
+    expect((await rpc(11, "tools/call", { name: "nex_memory_save", arguments: { id: "一段中文正文", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
+    expect((await rpc(12, "tools/call", { name: "nex_memory_save", arguments: { id: "hello world", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
     expect((await rpc(4, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7", purge: true } })).result).toMatchObject({ content: [{ text: "ok:forget" }] });
     expect((await rpc(5, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7" } })).result).toMatchObject({ content: [{ text: "ok:delete" }] });
     // Legacy MCP tool names remain callable

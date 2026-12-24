@@ -65,7 +65,6 @@ export function normalizeMemoryAction(rawArgs: Record<string, unknown>): Record<
   const action = typeof rawArgs.action === "string" ? rawArgs.action.trim() : "";
   if (action === "memory.find") {
     if (rawArgs.ref !== undefined) throw new Error("memory.find 用于按问题查找；按标识打开正文请用 memory.open(ref)，看原话请用 memory.source(ref)");
-    if (rawArgs.offset !== undefined || rawArgs.limit !== undefined) throw new Error("memory.find 不支持分页；分页读取运行原文请用 memory.source(ref='entry:<id>', offset, limit)");
     const q = text(rawArgs.query, 200).trim();
     if (EXACT_OPEN_REF_RE.test(q)) throw new Error("这是记忆或档案标识，请改用 memory.open(ref) 打开正文");
     if (EXACT_SOURCE_REF_RE.test(q)) throw new Error("这是原文或运行记录标识，请改用 memory.source(ref) 查看原文");
@@ -80,7 +79,6 @@ export function normalizeMemoryAction(rawArgs: Record<string, unknown>): Record<
     return { action: "memory.search", query: forwardedQuery };
   }
   if (action === "memory.open") {
-    if (rawArgs.offset !== undefined || rawArgs.limit !== undefined) throw new Error("memory.open 不支持分页；分页读取运行原文请用 memory.source(ref='entry:<id>', offset, limit)");
     if (rawArgs.ref === undefined || rawArgs.ref === null || (typeof rawArgs.ref === "string" && !rawArgs.ref.trim())) {
       throw new Error("memory.open 需要提供 ref（如 memory:<id> 或 episode:<id>）");
     }
@@ -245,7 +243,7 @@ export function evaluateTool(store: CoreStore, botId: string, rawArgs: Record<st
     text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
     if (args.scope !== undefined && args.scope !== "bot" && args.scope !== "workspace" && args.scope !== "context") throw new Error("记忆范围无效");
     if(args.scope==='context')text(args.content,6000);
-    if (args.documentId !== undefined) {
+    if (args.scope !== "context" && args.documentId !== undefined) {
       const rawRef = text(args.documentId, 200).trim();
       if (rawRef.startsWith("episode:")) throw new Error("对话档案不支持修改；如需记录结论，请不传 ref 新记一条记忆");
       if (rawRef.startsWith("message:") || rawRef.startsWith("entry:")) throw new Error("原文消息和运行记录不支持修改");

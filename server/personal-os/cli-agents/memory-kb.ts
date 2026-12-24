@@ -213,7 +213,8 @@ export class CliMemoryKbService {
     });
   }
 
-  private explainNonNoteDeleteTarget(memId: string, rawId: string, command: "delete" | "forget"): string {
+  private explainNonNoteTarget(memId: string, rawId: string, command: "update" | "delete" | "forget"): string {
+    const isUpdate = command === "update";
     const note = this.store.get(
       "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
       memId,
@@ -221,8 +222,15 @@ export class CliMemoryKbService {
       this.store.owner,
     );
     if (note) {
-      if (note.scope === "bot") return "这是助手私有笔记，不能通过 CLI 删除，请到 NexBot 里删除";
-      if (note.status === "deleted") return command === "forget" ? "该记忆已彻底遗忘" : "该记忆已删除";
+      if (note.scope === "bot") {
+        return isUpdate
+          ? "这是助手私有笔记，不能通过 CLI 修改，请到 NexBot 里处理"
+          : "这是助手私有笔记，不能通过 CLI 删除，请到 NexBot 里删除";
+      }
+      if (note.status !== "active") {
+        if (isUpdate) return "该记忆已失效或已删除，无法直接更新";
+        return command === "forget" ? "该记忆已彻底遗忘" : "该记忆已删除";
+      }
     }
     const doc = this.store.get(
       `SELECT d.scope FROM memory_documents d LEFT JOIN kb_books b ON b.id=d.book_id
@@ -238,8 +246,13 @@ export class CliMemoryKbService {
       rawId,
     );
     if (doc) {
-      return doc.scope === "bot"
-        ? "这是助手的私人记忆文档，不能通过 CLI 删除，请到 NexBot 里删除"
+      if (doc.scope === "bot") {
+        return isUpdate
+          ? "这是助手的私人记忆文档，不能通过 CLI 修改，请到 NexBot 里处理"
+          : "这是助手的私人记忆文档，不能通过 CLI 删除，请到 NexBot 里删除";
+      }
+      return isUpdate
+        ? "这是事项页或知识库页面，请用 nex kb update <知识库> [页标识] 修改"
         : "这是事项页或知识库页面，请用 nex kb delete <知识库> [页标识] 删除";
     }
     const autoMem = this.store.get(
@@ -250,7 +263,11 @@ export class CliMemoryKbService {
       this.store.workspace,
       this.store.owner,
     );
-    if (autoMem) return "这是助手的自动记忆，不能通过 CLI 删除，请到 NexBot 里删除";
+    if (autoMem) {
+      return isUpdate
+        ? "这是助手的自动记忆，不能通过 CLI 修改；请用 nex memory save --text <内容> 新记一条，或到 NexBot 里处理"
+        : "这是助手的自动记忆，不能通过 CLI 删除，请到 NexBot 里删除";
+    }
     return "记忆不存在";
   }
 
@@ -263,7 +280,7 @@ export class CliMemoryKbService {
       switch (command) {
         case "recall": {
           const query = typeof args.query === "string" ? args.query.trim() : "";
-          if (!query) return { ok: false, error: "用法: nex memory recall <查询词>" };
+          if (!query) return { ok: false, error: "用法: nex find <问题>" };
           const allScopes = args.all === true || args.project === "all";
           const projectKey = this.resolveProjectArg(deviceId, ref, args.project, allScopes);
           const kindRaw = typeof args.kind === "string" ? args.kind.trim() : undefined;
@@ -381,7 +398,7 @@ export class CliMemoryKbService {
 
         case "show": {
           const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory show <id>" };
+          if (!memId) return { ok: false, error: "用法: nex find --open <标识>" };
           const all = args.all === true || args.project === "all";
           const named = typeof args.project === "string" && !["", "auto", "all"].includes(args.project.trim());
           const showKey = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
@@ -446,7 +463,7 @@ export class CliMemoryKbService {
                 : typeof args.text === "string"
                   ? args.text
                   : "";
-          if (!content.trim()) return { ok: false, error: "用法: nex memory create --text <内容> 或 --file <路径>" };
+          if (!content.trim()) return { ok: false, error: "用法: nex memory save --text <内容> 或 --file <路径>" };
           const scopeRaw = typeof args.scope === "string" ? args.scope.trim() : undefined;
           if (scopeRaw === "bot") return { ok: false, error: "CLI 暂不支持 --scope bot，请使用 workspace 或 project" };
           const rawProjectArg = typeof args.project === "string" ? args.project.trim() : "";
@@ -521,6 +538,15 @@ export class CliMemoryKbService {
           const rawId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
           const memId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
           if (!memId) return { ok: false, error: "用法: nex memory save <标识> --text <新内容> [--supersede]" };
+          const noteRow = this.store.get(
+            "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            memId,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow || noteRow.scope === "bot" || noteRow.status !== "active") {
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "update") };
+          }
           const content =
             typeof args.content === "string"
               ? args.content
@@ -579,7 +605,7 @@ export class CliMemoryKbService {
             this.store.owner,
           );
           if (!noteRow || noteRow.scope === "bot" || noteRow.status === "deleted") {
-            return { ok: false, error: this.explainNonNoteDeleteTarget(memId, rawId, "delete") };
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "delete") };
           }
           const preview = this.memory.unified.get(memId, { excludeBotScope: true });
           const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
@@ -615,7 +641,7 @@ export class CliMemoryKbService {
             this.store.owner,
           );
           if (!noteRow || noteRow.scope === "bot" || noteRow.status === "deleted") {
-            return { ok: false, error: this.explainNonNoteDeleteTarget(memId, rawId, "forget") };
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "forget") };
           }
           const preview = this.memory.unified.get(memId, { excludeBotScope: true });
           const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
