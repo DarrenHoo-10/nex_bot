@@ -639,6 +639,9 @@ struct DiffBlockView: View {
     #endif
 
     let file: DiffFile
+    #if os(iOS)
+    var scrollsVertically = true
+    #endif
     var note: String? = nil
     var fontSize: CGFloat = 13.5
     #if os(macOS)
@@ -748,7 +751,7 @@ struct DiffBlockView: View {
         let isLong = totalVisible > Self.previewRowLimit
         let canCollapse = (isLong && activeLimit > Self.previewRowLimit) || !activeOpened.isEmpty
         #else
-        let isLong = visibleRowCount > 18
+        let isLong = scrollsVertically && visibleRowCount > 18
         #endif
 
         VStack(alignment: .leading, spacing: 0) {

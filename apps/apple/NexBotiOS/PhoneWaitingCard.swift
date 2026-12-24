@@ -13,7 +13,7 @@ struct PhoneWaitingCard<Avatar: View, BodyContent: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(spacing: 14) {
-                Capsule().fill(Theme.sidebarAccent).frame(width: 36, height: 4)
+                Capsule().fill(Theme.muted.opacity(0.65)).frame(width: 36, height: 4)
                 HStack(spacing: 10) {
                     avatar().frame(width: 34, height: 34)
                     VStack(alignment: .leading, spacing: 1) {
@@ -88,19 +88,20 @@ struct WaitingDetail: View {
             ScrollView { detail }.frame(height: limit)
         }
         .frame(maxHeight: limit)
-        .background(Theme.inset, in: RoundedRectangle(cornerRadius: 12))
+        .background(Theme.waitingInset, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
 struct WaitingDecisionButtons: View {
     let deny: () -> Void
     let allow: () -> Void
+    var primaryTitle = "允许一次"
     @ScaledMetric private var scale: CGFloat = 1
 
     var body: some View {
         HStack(spacing: 10) {
             action("拒绝", color: Theme.danger, fill: Theme.danger.opacity(0.10), run: deny)
-            action("允许一次", color: Theme.primaryForeground, fill: Theme.primary, run: allow)
+            action(primaryTitle, color: Theme.primaryForeground, fill: Theme.primary, run: allow)
         }
         .padding(.top, 14)
     }
@@ -138,7 +139,7 @@ struct WaitingOption: View {
                 if selected { Image(systemName: "checkmark").foregroundStyle(Theme.brand) }
             }
             .padding(.horizontal, 14).padding(.vertical, 9).frame(minHeight: 52)
-            .background(selected ? Theme.brandSoft : Theme.inset, in: RoundedRectangle(cornerRadius: 14))
+            .background(selected ? Theme.brandSoft : Theme.waitingInset, in: RoundedRectangle(cornerRadius: 14))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }

@@ -9,6 +9,7 @@ enum Theme {
     static let card = dynamic(light: 0xFFFFFF, dark: 0x1C1C1F)
     static let popover = dynamic(light: 0xFFFFFF, dark: 0x212124)
     static let inset = dynamic(light: 0xF2F3F5, dark: 0x222226)
+    static let waitingInset = dynamic(light: 0xF2F3F5, dark: 0x26262B)
     static let secondary = inset
     static let sidebarAccent = dynamic(light: 0xE9EBEF, dark: 0x26262A)
     static let selectedRow = dynamic(light: 0xFFFFFF, dark: 0x222226)
