@@ -17,6 +17,7 @@ import {
 } from "../../shared/personal-groups.ts";
 import { Episodes } from "./episodes.ts";
 import { GroupFiles } from "./group-files.ts";
+import { deleteNotesForConversations } from "./note-items.ts";
 
 type Input = Record<string, unknown>;
 interface Actor {
@@ -536,7 +537,7 @@ export class GroupChats {
       group,
     ))
       episodes.remove(String(entry.id));
-    this.store.run(`DELETE FROM conversation_working_notes WHERE conversation_id IN (${conversations})`, group);
+    deleteNotesForConversations(this.store, conversations, group);
     this.store.run(`DELETE FROM context_checkpoints WHERE conversation_id IN (${conversations})`, group);
     this.store.run(`UPDATE conversations SET status='deleted',title='' WHERE id IN (${conversations})`, group);
   }

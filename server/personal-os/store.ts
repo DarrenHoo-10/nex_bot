@@ -15,7 +15,8 @@ import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
-import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
+import { recallSchema } from "./recall-schema.ts";
+import { LEGACY_NOTE_PREFIX, noteItemsSchema } from "./note-items.ts";
 import { routineRetrySchema, routineSchema } from "./routine-schema.ts";
 import { adapterActivitySql, dropAdapterSchema, memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { memoryLibrarySchema } from "./memory-library-schema.ts";
@@ -458,7 +459,8 @@ CREATE INDEX IF NOT EXISTS assistant_usage_maintain ON assistant_usage(conversat
       for (const note of this.all("SELECT * FROM assistant_working_notes")) {
         const target = this.get("SELECT c.id FROM conversations c WHERE c.bot_id=? AND c.status='open' AND c.id NOT IN (SELECT child_conversation_id FROM a2a_messages) ORDER BY COALESCE((SELECT MAX(i.created_at) FROM conversation_inputs i WHERE i.conversation_id=c.id),c.created_at) DESC,c.created_at DESC,c.rowid DESC LIMIT 1", note.bot_id);
         if (!target) continue;
-        const marker = "\n（已截断；完整内容在旧工作笔记表）", content = tokens(note.content) > WORKING_NOTE_TOKENS ? clipTokens(String(note.content), WORKING_NOTE_TOKENS - tokens(marker)).trimEnd() + marker : String(note.content);
+        const legacyLimit = 1000;
+        const marker = "\n（已截断；完整内容在旧工作笔记表）", content = tokens(note.content) > legacyLimit ? clipTokens(String(note.content), legacyLimit - tokens(marker)).trimEnd() + marker : String(note.content);
         this.run("INSERT OR IGNORE INTO conversation_working_notes(conversation_id,bot_id,content,task_id,version,updated_at) VALUES(?,?,?,?,?,?)", target.id, note.bot_id, content, note.task_id, note.version, note.updated_at);
       }
       this.insert("schema_migrations", { version: 34, checksum: hash(recallSchema), applied_at: now() });
@@ -1420,6 +1422,42 @@ CREATE TABLE personal_connector_deliveries (
       applyCliAdditions(matterProjectSchema);
       this.insert("schema_migrations", { version: 134, checksum: hash(matterProjectSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=135")) this.transaction(() => {
+      this.db.exec(noteItemsSchema);
+      if (this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_working_notes'")) {
+        for (const note of this.all("SELECT * FROM conversation_working_notes")) {
+          const raw = String(note.content ?? "").trim();
+          if (!raw) continue;
+          const ts = Number(note.updated_at) || now();
+          this.run(
+            "INSERT OR IGNORE INTO conversation_note_items(conversation_id,id,seq,bot_id,kind,text,source,task_id,created_at,updated_at,deleted_at,delete_reason,deleted_by_task_id,delete_source) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",
+            note.conversation_id,
+            "f1",
+            1,
+            note.bot_id,
+            "fact",
+            `${LEGACY_NOTE_PREFIX}\n${raw}`,
+            null,
+            note.task_id,
+            ts,
+            ts,
+          );
+          this.run(
+            "INSERT INTO conversation_note_counters(conversation_id,bot_id,next_seq) VALUES(?,?,2) ON CONFLICT(conversation_id) DO UPDATE SET next_seq=MAX(next_seq,2)",
+            note.conversation_id,
+            note.bot_id,
+          );
+        }
+        this.db.exec("DROP TABLE IF EXISTS conversation_working_notes;");
+      }
+      if (this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_job_reports'") && !this.get("SELECT 1 FROM pragma_table_info('agent_job_reports') WHERE name='detail'")) {
+        this.db.exec("ALTER TABLE agent_job_reports ADD COLUMN detail TEXT;");
+      }
+      this.insert("schema_migrations", { version: 135, checksum: hash(noteItemsSchema + "agent_job_reports.detail"), applied_at: now() });
+    });
+    if (this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_job_reports'") && !this.get("SELECT 1 FROM pragma_table_info('agent_job_reports') WHERE name='detail'")) {
+      this.db.exec("ALTER TABLE agent_job_reports ADD COLUMN detail TEXT;");
+    }
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

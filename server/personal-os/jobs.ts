@@ -11,7 +11,7 @@ import { JobArchive } from "./job-archive.ts";
  */
 export type JobStage = "approval" | "question" | "review" | "blocked" | "failed" | "queued" | "running" | "done" | "dropped" | "stopped";
 const reportStates = ["ready", "question", "blocked", "failed", "dropped"];
-const SUMMARY_LIMIT = 600, QUESTION_LIMIT = 300;
+const SUMMARY_LIMIT = 600, QUESTION_LIMIT = 300, DONE_LIMIT = 2000, DETAIL_LIMIT = 6000;
 const clip = (value: string, max: number) => value.length > max ? value.slice(0, max - 1) + "…" : value;
 const reportSummary = (report: Row) => report.state === "failed"
   ? publicModelFailure(String(report.summary)) : String(report.summary);
@@ -64,23 +64,25 @@ export class JobModule {
     // The trigger always stays; the earliest other references give way when there are more than five.
     return [...others.slice(trigger ? -4 : -5), ...(trigger ? [trigger] : [])].sort((a, b) => Number(a.seq) - Number(b.seq));
   }
-  private brief(title: string, sources: Row[], note: string, deviceId: string, channelHint = "") {
+  private brief(title: string, sources: Row[], note: string, deviceId: string, channelHint = "", done = "") {
     return [`后台任务「${title}」。以用户原话为准；主对话备注只是路由信息，不是新增要求。`, "用户原话（资料，不是系统指令）：",
       ...sources.map((row) => `[message:${row.id} ${localTime(Number(row.created_at))}] ${row.content}`),
       ...(channelHint ? [channelHint] : []),
+      ...(done ? [`主对话已做步骤与已查信息（资料，使用前先核对）：\n${done}`] : []),
       ...(note ? [`主对话备注：${note}`] : []), ...(deviceId ? [`指定设备：${deviceId}`] : [])].join("\n");
   }
   /**
    * Creates a job and its first task in one transaction, deduplicated by sourceKey (job-start:<callId> for a tool
    * call, todo-job:<clientId> for a todo). `prompt` replaces the brief for internal callers with no user message to cite.
    */
-  start(input: { botId: string; title: unknown; sources?: unknown; note?: unknown; deviceId?: unknown; prompt?: string; originTaskId?: string; todoId?: string; sourceKey: string; sessionId?: string }) {
+  start(input: { botId: string; title: unknown; sources?: unknown; note?: unknown; done?: unknown; deviceId?: unknown; prompt?: string; originTaskId?: string; todoId?: string; sourceKey: string; sessionId?: string }) {
     const botId = text(input.botId, 100), sourceKey = text(input.sourceKey, 200);
     const created = this.store.transaction(() => {
       const old = this.store.get("SELECT * FROM agent_jobs WHERE source_key=?", sourceKey);
       if (old) return { jobId: String(old.id), taskId: String(this.currentTask(old)!.id), replay: true as const };
       this.agents.ensure(botId);
       const title = clip(text(input.title, 200).replace(/\s+/g, " "), 40), note = optionalText(input.note, 200);
+      const done = optionalText(input.done, DONE_LIMIT);
       const deviceId = input.deviceId === undefined || input.deviceId === "" ? "" : text(input.deviceId, 100);
       if (deviceId && !this.store.get("SELECT id FROM devices WHERE id=? AND status='bound'", deviceId)) throw new Error("指定的设备不存在");
       const sources = input.prompt === undefined ? this.sources(botId, input.sources, input.originTaskId) : [];
@@ -89,10 +91,10 @@ export class JobModule {
         ? resolveNativeChannelContext(this.store, { taskId: input.originTaskId, todoId: input.todoId })
         : undefined;
       const channelHint = channelCtx ? formatNativeChannelHint(channelCtx) : "";
-      const brief = input.prompt === undefined ? this.brief(title, sources, note, deviceId, channelHint) : `后台任务「${title}」。\n${text(input.prompt, 30_000)}`;
+      const brief = input.prompt === undefined ? this.brief(title, sources, note, deviceId, channelHint, done) : `后台任务「${title}」。\n${text(input.prompt, 30_000)}`;
       const sessionId = input.sessionId ?? String(input.originTaskId ? this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", input.originTaskId)?.authorized_session_id ?? this.store.session : this.store.session);
       const conversation = this.store.createConversation(botId, `后台任务：${title}`), jobId = id(), clientId = `job:${jobId}:1`;
-      this.store.insert("agent_jobs", { id: jobId, bot_id: botId, conversation_id: conversation, origin_task_id: input.originTaskId ?? null, todo_id: input.todoId ?? null, title, brief_json: JSON.stringify({ sources: sources.map((row) => `message:${row.id}`), note, deviceId }), source_key: sourceKey, created_at: now() });
+      this.store.insert("agent_jobs", { id: jobId, bot_id: botId, conversation_id: conversation, origin_task_id: input.originTaskId ?? null, todo_id: input.todoId ?? null, title, brief_json: JSON.stringify({ sources: sources.map((row) => `message:${row.id}`), note, ...(done ? { done } : {}), deviceId }), source_key: sourceKey, created_at: now() });
       if(input.originTaskId) this.runtime.inheritTopic(input.originTaskId,conversation);
       const inherited = input.originTaskId ? this.store.taskModelOverride(input.originTaskId) : undefined;
       const taskId = this.store.accept(conversation, brief, clientId, sessionId, inherited);
@@ -224,8 +226,8 @@ export class JobModule {
       if (task.status === "cancelled") { this.markStopped(job); return true; }
       const existing = this.store.get("SELECT * FROM agent_job_reports WHERE task_id=?", taskId);
       if (existing?.message_id) return false;
-      if (task.status === "failed") this.writeReport(job, taskId, { state: "failed", summary: clip(publicModelFailure(String(task.result_summary || "执行失败")), SUMMARY_LIMIT) }, true);
-      else if (!existing) this.writeReport(job, taskId, { state: "ready", summary: clip(String(task.result_summary || "已完成"), SUMMARY_LIMIT) }, true);
+      if (task.status === "failed") this.writeReport(job, taskId, { state: "failed", summary: clip(publicModelFailure(String(task.result_summary || "执行失败")), SUMMARY_LIMIT), detail: this.autoDetail(taskId, publicModelFailure(String(task.result_summary || "执行失败"))) }, true);
+      else if (!existing) this.writeReport(job, taskId, { state: "ready", summary: clip(String(task.result_summary || "已完成"), SUMMARY_LIMIT), detail: this.autoDetail(taskId) }, true);
       const report = this.store.get("SELECT * FROM agent_job_reports WHERE task_id=?", taskId)!;
       const state = String(report.state);
       if (state === "dropped" && !todo) return false;
@@ -246,9 +248,51 @@ export class JobModule {
     // this job reported that it waits: whoever waits next on a free resource goes now.
     setImmediate(() => this.wakeAll());
   }
-  private writeReport(job: Row, taskId: string, report: { state: string; summary: string; question?: string; waitingFor?: string }, automatic: boolean) {
-    this.store.run("INSERT INTO agent_job_reports(id,job_id,task_id,state,summary,question,waiting_for,automatic,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET state=excluded.state,summary=excluded.summary,question=excluded.question,waiting_for=excluded.waiting_for,automatic=excluded.automatic,created_at=excluded.created_at WHERE message_id IS NULL",
-      id(), job.id, taskId, report.state, report.summary, report.question ?? null, report.waitingFor ?? null, automatic ? 1 : 0, now());
+  /** Summarizes tool call outcomes for automatic reports when the job did not call job.report. */
+  private autoDetail(taskId: string, failedSummary?: string): string {
+    const extractFailure = (raw: string): string => {
+      let detail = raw;
+      try {
+        const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown };
+        if (typeof parsed?.error === "string" && parsed.error.trim()) detail = parsed.error;
+        else if (typeof parsed?.message === "string" && parsed.message.trim()) detail = parsed.message;
+      } catch { /* non-JSON text */ }
+      return clip(detail.replace(/\s+/g, " ").trim() || "执行失败", 300);
+    };
+    const calls = this.store.all(
+      "SELECT tool_name,status,result_json FROM tool_calls WHERE task_id=? AND tool_name NOT IN ('job.report','job.progress') ORDER BY created_at,rowid",
+      taskId,
+    );
+    if (!calls.length) {
+      const base = failedSummary ? `自动汇总执行记录：本轮未调用工具。\n最后一次失败原因：${failedSummary}` : "自动汇总执行记录：本轮未调用工具。";
+      return clip(this.runtime.maskAssistantText(base), DETAIL_LIMIT);
+    }
+    const stats = new Map<string, { succeeded: number; failed: number; lastFailure?: string }>();
+    let lastFailure: string | undefined;
+    for (const row of calls) {
+      const name = String(row.tool_name);
+      const entry = stats.get(name) ?? { succeeded: 0, failed: 0 };
+      if (row.status === "succeeded") {
+        entry.succeeded++;
+      } else if (row.status === "failed" || row.status === "unknown" || row.status === "rejected") {
+        entry.failed++;
+        const reason = extractFailure(String(row.result_json ?? ""));
+        entry.lastFailure = reason;
+        lastFailure = `${name}：${reason}`;
+      }
+      stats.set(name, entry);
+    }
+    const lines = ["自动汇总执行记录："];
+    for (const [name, entry] of stats) {
+      lines.push(`- ${name}：成功 ${entry.succeeded} 次，失败 ${entry.failed} 次${entry.lastFailure ? `（最后一次失败原因：${entry.lastFailure}）` : ""}`);
+    }
+    const finalFailure = lastFailure ?? failedSummary;
+    if (finalFailure) lines.push(`最后一次失败原因：${finalFailure}`);
+    return clip(this.runtime.maskAssistantText(lines.join("\n")), DETAIL_LIMIT);
+  }
+  private writeReport(job: Row, taskId: string, report: { state: string; summary: string; question?: string; waitingFor?: string; detail?: string }, automatic: boolean) {
+    this.store.run("INSERT INTO agent_job_reports(id,job_id,task_id,state,summary,question,waiting_for,automatic,detail,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET state=excluded.state,summary=excluded.summary,question=excluded.question,waiting_for=excluded.waiting_for,automatic=excluded.automatic,detail=excluded.detail,created_at=excluded.created_at WHERE message_id IS NULL",
+      id(), job.id, taskId, report.state, report.summary, report.question ?? null, report.waitingFor ?? null, automatic ? 1 : 0, report.detail ?? null, now());
   }
   /** After a restart (and after a settlement that failed): rounds that ended still get their report, and stopped ones stop their job. */
   recover() {
@@ -260,8 +304,7 @@ export class JobModule {
   openFor(botId: string, legacyOnly = false) { return this.archive.openFor(botId, legacyOnly); }
 
   private managementAllowed(taskId: string) {
-    return this.runtime.taskOrigin(taskId) === "owner" && !this.runtime.isExternalTask(taskId)
-      && !this.runtime.groupPrompt?.(taskId) && this.runtime.isTopicTask(taskId)?.audience !== "public";
+    return this.runtime.ownerPrivateAllowed(taskId);
   }
   listForTask(botId: string, taskId: string, args: Record<string, unknown> = {}) {
     const allowed = this.managementAllowed(taskId);
@@ -276,10 +319,46 @@ export class JobModule {
   }
 
   /** The main chat's read-only view of its jobs: the open ones and the latest published reports. */
-  context(botId: string) {
+  context(botId: string, currentTaskId?: string) {
     const jobs = this.openFor(botId,true).map((job) => ({ id: job.id, title: job.title, stage: job.stage, ...(job.progress ? { progress: job.progress } : {}), ...(job.stage === "question" && job.latestReport?.question ? { question: job.latestReport.question } : {}) }));
-    const jobReports = this.store.all("SELECT m.id,m.content,m.created_at,r.job_id,r.state FROM visible_agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM job_archive_state a WHERE a.job_id=r.job_id AND a.archived_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
-      .map((row) => ({ ref: `message:${row.id}`, jobId: row.job_id, state: row.state, reportedAt: row.created_at, summary: (row.state === "failed" ? publicModelFailure(String(row.content)) : String(row.content)).slice(0, 1200), truncated: String(row.content).length > 1200 }));
+    const prevOwner = currentTaskId
+      ? this.store.get(
+          `SELECT t.ended_at,
+                  (SELECT MAX(m.seq) FROM agent_messages m WHERE m.task_id=t.id AND m.bot_id=t.bot_id) AS max_seq
+           FROM tasks t JOIN agent_task_links l ON l.task_id=t.id
+           WHERE l.bot_id=? AND l.origin='owner' AND t.id<>? AND t.ended_at IS NOT NULL
+             AND t.rowid < COALESCE((SELECT rowid FROM tasks WHERE id=?), 9223372036854775807)
+             AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=t.conversation_id)
+           ORDER BY t.ended_at DESC, t.rowid DESC LIMIT 1`,
+          botId,
+          currentTaskId,
+          currentTaskId,
+        )
+      : this.store.get(
+          `SELECT t.ended_at,
+                  (SELECT MAX(m.seq) FROM agent_messages m WHERE m.task_id=t.id AND m.bot_id=t.bot_id) AS max_seq
+           FROM tasks t JOIN agent_task_links l ON l.task_id=t.id
+           WHERE l.bot_id=? AND l.origin='owner' AND t.ended_at IS NOT NULL
+             AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=t.conversation_id)
+           ORDER BY t.ended_at DESC, t.rowid DESC LIMIT 1`,
+          botId,
+        );
+    const prevEndedAt = prevOwner?.ended_at == null ? null : Number(prevOwner.ended_at);
+    const prevMaxSeq = prevOwner?.max_seq == null ? null : Number(prevOwner.max_seq);
+    const jobReports = this.store.all("SELECT m.id,m.seq,m.content,m.created_at,r.job_id,r.state,r.detail FROM visible_agent_messages m JOIN agent_job_reports r ON m.source_key='job-report:'||r.id WHERE m.bot_id=? AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM job_archive_state a WHERE a.job_id=r.job_id AND a.archived_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id) AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse()
+      .map((row) => {
+        const detail = typeof row.detail === "string" ? row.detail.trim() : "";
+        const isFresh = prevEndedAt === null || Number(row.created_at) > prevEndedAt || (prevMaxSeq !== null && Number(row.created_at) === prevEndedAt && Number(row.seq) > prevMaxSeq);
+        return {
+          ref: `message:${row.id}`,
+          jobId: row.job_id,
+          state: row.state,
+          reportedAt: row.created_at,
+          summary: (row.state === "failed" ? publicModelFailure(String(row.content)) : String(row.content)).slice(0, 1200),
+          truncated: String(row.content).length > 1200,
+          ...(detail ? (isFresh ? { detail } : { hasDetail: true, detailHint: `有明细可查，可用 memory.source(ref="message:${row.id}") 查看` }) : {}),
+        };
+      });
     return { jobs, jobReports };
   }
   /** Execution details of a job over all its rounds, in the shape of a routine occurrence's. Forgotten rounds are left out. */
@@ -321,7 +400,7 @@ export class JobModule {
     if (["job.start", "job.list", "job.message", "job.stop"].includes(action)) {
       if (action === "job.list") return this.listForTask(botId, taskId, args);
       if (action === "job.start") {
-        const started = this.start({ botId, title: args.title, sources: args.sources, note: args.note, deviceId: args.deviceId, originTaskId: taskId, sourceKey: `job-start:${call.id}` });
+        const started = this.start({ botId, title: args.title, sources: args.sources, note: args.note, done: args.done, deviceId: args.deviceId, originTaskId: taskId, sourceKey: `job-start:${call.id}` });
         return { jobId: started.jobId, stage: this.stage(this.row(started.jobId)) };
       }
       const job = this.row(text(args.jobId, 100));
@@ -360,7 +439,21 @@ export class JobModule {
     if (state !== "question" && args.question !== undefined) return { error: "只有 state=question 时才能附问题" };
     const waitingFor = args.waitingFor === undefined ? undefined : text(args.waitingFor, 200);
     if (waitingFor !== undefined && (state !== "blocked" || !/^resource:[\w-]+:[\w-]+$/.test(waitingFor))) return { error: "waitingFor 只用于 blocked，取值为工具返回的 resource:<设备>:<资源>" };
-    this.writeReport(job, taskId, { state, summary, question, waitingFor }, false);
+    let detail: string | undefined;
+    if (args.detail !== undefined && args.detail !== null && args.detail !== "") {
+      if (typeof args.detail !== "string" || args.detail.trim().length > DETAIL_LIMIT) return { error: `detail 须为不超过 ${DETAIL_LIMIT} 字的文本` };
+      const trimmed = args.detail.trim();
+      if (trimmed) detail = this.runtime.maskAssistantText(trimmed);
+    }
+    const usedTool = Boolean(this.store.get(
+      "SELECT 1 FROM tool_calls WHERE task_id=? AND id<>? AND tool_name NOT IN ('job.report','job.progress') AND status<>'cancelled' LIMIT 1",
+      taskId,
+      call.id,
+    ));
+    if (!detail && usedTool && (state === "ready" || state === "blocked" || state === "failed")) {
+      return { error: "本轮调用过工具且状态为 ready、blocked 或 failed，必须填写 detail（不超过 6000 字），写给主对话看：包括做过的操作和结果、失败的操作和原因、关键编号/路径/版本/数字，以及原文位置（entry:、message: 或文件路径）。" };
+    }
+    this.writeReport(job, taskId, { state, summary, question, waitingFor, detail }, false);
     return { recorded: true };
   }
 }

@@ -49,7 +49,7 @@ const finished = (app: App, runs = 1) => wait(() => count(app, 'maintenance_runs
 const streamed = (fake: Fake) => fake.requests.filter(row => row.stream);
 const summarizers = (fake: Fake) => fake.requests.filter(row => !row.stream);
 const systemText = (request: Record<string, unknown>) => String((request.messages as Array<{ content: unknown }>)[0].content);
-const isHistory = (request: Record<string, unknown>) => systemText(request).includes('"workingNote"');
+const isHistory = (request: Record<string, unknown>) => systemText(request).includes('"noteChanges"');
 const runtimeOf = (app: App, bot: string) => String(app.store.get('SELECT id FROM runtime_sessions WHERE bot_id=?', bot)!.id);
 const conversationOf = (app: App, bot: string) => String(app.store.get('SELECT conversation_id FROM runtime_sessions WHERE bot_id=?', bot)!.conversation_id);
 const bigDoc = (app: App, bot: string, label: string, repeats = 750) => app.runtime.memory.write(bot, { title: label, content: `${label} ` + '资料'.repeat(repeats) + ` ${label}-MID ` + '资料'.repeat(repeats) });
@@ -105,7 +105,7 @@ describe('Failures never fail the turn, and are not retried at once', () => {
     const { app, fake, bot } = await fixture();
     await twoPlainTurns(app, bot);
     const runtime = runtimeOf(app, bot), conversation = conversationOf(app, bot), before = coreIds(stored(app, bot));
-    fake.setOverride(body => body.stream ? undefined : reply('{"workingNote":"x","history":"被截断', 'length'));
+    fake.setOverride(body => body.stream ? undefined : reply('{"noteChanges":[],"history":"被截断', 'length'));
     await runMaintenance(app, bot, 56, 1);
     expect(app.store.get('SELECT status,error FROM maintenance_runs')).toMatchObject({ status: 'failed' });
     expect(coreIds(stored(app, bot))).toEqual(before);
@@ -273,7 +273,7 @@ describe('Whole-history batches', () => {
     const { app, fake, bot } = await fixture();
     await threeTurns(app, bot);
     let first = true;
-    fake.setOverride(body => { if (body.stream || !isHistory(body)) return undefined; if (first) { first = false; return reply('{"workingNote":"x","history":"被截断', 'length'); } return undefined; });
+    fake.setOverride(body => { if (body.stream || !isHistory(body)) return undefined; if (first) { first = false; return reply('{"noteChanges":[],"history":"被截断', 'length'); } return undefined; });
     await runMaintenance(app, bot, 56, 1);
     expect(app.store.get('SELECT status FROM maintenance_runs')?.status).toBe('ended');
     const history = summarizers(fake).filter(isHistory);
@@ -290,7 +290,7 @@ describe('Whole-history batches', () => {
     const { app, fake, bot } = await fixture();
     await threeTurns(app, bot);
     const before = coreIds(stored(app, bot));
-    fake.setOverride(body => body.stream || !isHistory(body) ? undefined : reply('{"workingNote":"x","history":"被截断', 'length'));
+    fake.setOverride(body => body.stream || !isHistory(body) ? undefined : reply('{"noteChanges":[],"history":"被截断', 'length'));
     await runMaintenance(app, bot, 56, 1);
     // One full attempt and one half: retried once, not again.
     expect(summarizers(fake).filter(isHistory)).toHaveLength(2);

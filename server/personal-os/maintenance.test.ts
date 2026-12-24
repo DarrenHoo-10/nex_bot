@@ -248,7 +248,7 @@ describe('Background maintenance of the projection', () => {
     const calls = summarizers(fake);
     // Tool results are collapsed locally; only the history fold calls the summarizer.
     expect(calls.length).toBeGreaterThanOrEqual(1);
-    expect(calls.every(row => JSON.stringify(row.messages).includes('"workingNote"'))).toBe(true);
+    expect(calls.every(row => JSON.stringify(row.messages).includes('"noteChanges"'))).toBe(true);
     expect(edits(app, bot).length).toBeGreaterThanOrEqual(3);
     expect(edits(app, bot).every(entry => JSON.stringify(entry).includes('工具结果已收起'))).toBe(true);
     expect(stored(app, bot).some(entry => entry.type === 'compaction')).toBe(true);

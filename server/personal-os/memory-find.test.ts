@@ -1037,7 +1037,7 @@ describe('unified memory commands — Bot forwarding, note mutations, and wrong-
     expect(normalizeMemoryAction({ action: 'memory.find', query: '统一命令', limit: 10, offset: 0 })).toEqual({ action: 'memory.search', query: '统一命令' });
     expect(normalizeMemoryAction({ action: 'memory.open', ref: `memory:${docId}`, limit: 50, offset: 0 })).toEqual({ action: 'memory.read', documentId: `memory:${docId}` });
     expect(() => normalizeMemoryAction({ action: 'memory.source', ref: `message:${msg.messageId}`, limit: 10 })).toThrow('分页仅支持 entry:<id> 原文查询');
-    expect(() => evaluateTool(store, botA, { action: 'memory.write', scope: 'context', title: '工作笔记', content: '当前进展', documentId: 'nonexistent-doc', expectedVersion: 0 })).not.toThrow();
+    expect(() => evaluateTool(store, botA, { action: 'memory.write', scope: 'context', changes: [{ op: 'add', kind: 'fact', text: '当前进展' }], documentId: 'nonexistent-doc' })).not.toThrow();
 
     // Real turn exercising all 5 unified actions (including limit/offset passed to find/open)
     chat.scripts.push(

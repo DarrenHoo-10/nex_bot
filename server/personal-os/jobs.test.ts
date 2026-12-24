@@ -558,7 +558,7 @@ describe('Background jobs: review fixes', () => {
     await wait(() => holderLane.requests.length === 1, () => app);
     app.store.run('INSERT INTO device_resource_leases(device_id,resource,task_id,acquired_at) VALUES(?,?,?,?)', device, 'screen', holder.taskId, Date.now());
     const click = (id: string) => tool(id, { action: 'device.computer', deviceId: device, operation: 'click', parameters: { x: 1, y: 1 } });
-    const blocked = (id: string) => tool(id, { action: 'job.report', state: 'blocked', summary: '屏幕被占用', waitingFor: key });
+    const blocked = (id: string) => tool(id, { action: 'job.report', state: 'blocked', summary: '屏幕被占用', detail: '调用 device.computer 失败：屏幕正被其他任务占用', waitingFor: key });
     // The earliest job claims to wait without a conflict of its own: it is never woken for the resource.
     await model.lane('声称等待', blocked('claim-block'), say('等待'));
     const claimed = app.jobs.start({ botId: bot, title: '声称等待', prompt: '直接回报受阻', sourceKey: 'claimed' });
