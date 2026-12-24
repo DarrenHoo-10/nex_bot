@@ -155,10 +155,7 @@ struct GlassSurface<S: InsettableShape>: ViewModifier {
     var strong = false
     var lift: GlassLift = .float
     @Environment(\.accessibilityReduceTransparency) private var reduce
-    @Environment(\.colorScheme) private var scheme
-
     func body(content: Content) -> some View {
-        let dark = scheme == .dark
         content
             .background {
                 if reduce {
@@ -172,6 +169,17 @@ struct GlassSurface<S: InsettableShape>: ViewModifier {
                 shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
+            .modifier(FloatingShadow(lift: lift))
+    }
+}
+
+struct FloatingShadow: ViewModifier {
+    var lift: GlassLift = .float
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let dark = scheme == .dark
+        content
             .shadow(color: Theme.shadowInk.opacity(lift == .float ? (dark ? 0.52 : 0.14) : 0), radius: 20, y: 12)
             .shadow(color: Theme.shadowInk.opacity(lift == .float ? (dark ? 0.30 : 0.06) : 0), radius: 2.5, y: 1.5)
     }

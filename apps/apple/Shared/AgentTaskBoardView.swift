@@ -73,9 +73,9 @@ struct AgentTaskBoardView: View {
                 errorRow(error)
             }
             #if os(iOS)
-            if isPhoneLayout, let board = model.board {
+            if isPhoneLayout, model.board != nil || AgentSessionLayout.isPhone {
                 PhoneTaskList(
-                    model: model, board: board, tab: tab, snoozed: snoozedWaiting,
+                    model: model, board: model.board ?? .empty, tab: tab, snoozed: snoozedWaiting,
                     busy: busyWaiting, errors: waitingErrors, accepting: acceptingDispatches,
                     open: onOpenSession, peek: peekAction, snooze: snoozeWaiting, restore: restoreWaiting,
                     answer: answerWaiting, accept: acceptDispatch, cancel: { confirmingCancelDispatch = $0 }

@@ -7,7 +7,7 @@ let package = Package(
     products: [.library(name: "NexClientKit", targets: ["NexClientKit"])],
     targets: [
         .target(name: "NexClientKit", resources: [.copy("Resources/file-formats.json")]),
-        .testTarget(name: "NexClientKitTests", dependencies: ["NexClientKit"]),
+        .testTarget(name: "NexClientKitTests", dependencies: ["NexClientKit"], resources: [.copy("Resources/approval-cases.json")]),
     ],
     swiftLanguageModes: [.v6]
 )

@@ -17,6 +17,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 /// Root is the contacts list; chats, the approvals list, settings and the other pages are pushed on top.
 @MainActor @Observable
 final class Navigation {
+    let inbox = PhoneWaitingInbox()
     enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
     enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
     var groupTarget: NativeGroupTarget?
@@ -69,7 +70,7 @@ final class Navigation {
         }
     }
     private let workspace: WorkspaceStore
-    private let agents: CliAgentsModel
+    let agents: CliAgentsModel
     private var history = ConversationTabHistory()
     /// The Agent list is unmounted while another tab is in front. Its grouped directory waits here for the return.
     @ObservationIgnored private(set) var agentDirectory = AgentSessionList.DirectoryCache()

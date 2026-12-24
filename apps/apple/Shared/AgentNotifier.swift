@@ -153,7 +153,8 @@ final class AgentNotifier: NSObject, CliNotifying {
         return look.style(content)
     }
 
-    private var pending: (session: String, cliKey: String?, botID: String?)?
+    var onOpenWaiting: ((WaitingNotification) -> Bool)?
+    private var pending: (session: String, cliKey: String?, botID: String?, waiting: WaitingNotification?)?
 
     // A cold-start tap can arrive before login resumes and the navigation handlers exist.
     func ready(session: String) {
@@ -170,7 +171,7 @@ final class AgentNotifier: NSObject, CliNotifying {
         }
         guard let target = pending else { return }
         pending = nil
-        open(session: target.session, cliKey: target.cliKey, botID: target.botID)
+        open(session: target.session, cliKey: target.cliKey, botID: target.botID, waiting: target.waiting)
     }
 
     func disconnect() {
@@ -184,18 +185,20 @@ final class AgentNotifier: NSObject, CliNotifying {
         pending = nil
         remoteRegistered = false
         currentNotificationPreference = nil
+        onOpenWaiting = nil
         onOpenBot = nil
         onOpenCliSession = nil
         activeBotID = nil
     }
     #endif
 
-    private func open(session: String?, cliKey: String?, botID: String?) {
+    private func open(session: String?, cliKey: String?, botID: String?, waiting: WaitingNotification?) {
         #if os(iOS)
         if let session {
-            guard let sessionID else { pending = (session, cliKey, botID); return }
+            guard let sessionID else { pending = (session, cliKey, botID, waiting); return }
             guard sessionID == session else { return }
         }
+        if let waiting, onOpenWaiting?(waiting) == true { return }
         #else
         NSApp.activate()
         #endif
@@ -228,7 +231,15 @@ final class AgentNotifier: NSObject, CliNotifying {
         #endif
     }
 
+    func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: .request, requestID: id)
+    }
+
     func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: kind, requestID: nil)
+    }
+
+    private func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, requestID: String?) {
         #if os(iOS)
         if remoteRegistered { return }
         if Self.foreground && isViewingCliSession(key) { return }
@@ -243,6 +254,8 @@ final class AgentNotifier: NSObject, CliNotifying {
         content.sound = .default
         content.userInfo = ["cliSessionKey": key]
         #if os(iOS)
+        content.userInfo["kind"] = String(describing: kind)
+        if let requestID { content.userInfo["requestID"] = requestID }
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
         configure(content, thread: "cli:" + key, style: kind == .reply ? .silentActive : .timely)
@@ -345,8 +358,16 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
         let cliKey = info["cliSessionKey"] as? String
         let botID = info["botID"] as? String
         let session = info["pushSession"] as? String
+        let kind = info["kind"] as? String
+        // Older remote CLI pushes carry only a session key. Match live requests,
+        // never infer a decision from the human-readable notification body.
+        let candidate = cliKey != nil ? kind == nil || kind == "request" || kind == "waiting" : kind == "approval"
+        let waiting = candidate ? WaitingNotification(
+            key: cliKey, botID: botID, requestID: info["requestID"] as? String,
+            preview: kind == nil ? response.notification.request.content.body : nil
+        ) : nil
         await MainActor.run {
-            AgentNotifier.shared.open(session: session, cliKey: cliKey, botID: botID)
+            AgentNotifier.shared.open(session: session, cliKey: cliKey, botID: botID, waiting: waiting)
         }
     }
 }

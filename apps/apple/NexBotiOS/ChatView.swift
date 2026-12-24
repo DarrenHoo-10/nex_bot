@@ -47,6 +47,7 @@ struct ChatView: View {
     @State private var dismissedPromptIDs: Set<String> = []
     @State private var sheetError: String?
     @State private var promptPresented = false
+    @State private var armedPlan: String?
     @State private var focusAfterPrompt = false
 
     private enum PendingPrompt: Identifiable, Equatable {
@@ -83,7 +84,7 @@ struct ChatView: View {
         isTopChat && scenePhase == .active && !showMemory && memoryDetail == nil && editingMemory == nil && jobSheet == nil && imagePreview == nil
             && (isPhone || !switchingAssistant) && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
     }
-    private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal && !$0.isExternalGroup } }
+    private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && (AgentSessionLayout.isPhone || !$0.isPlanProposal) && !$0.isExternalGroup } }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
     private var livePlans: [NexBotPlan] {
         let stateTasks = workspace.state?.tasks ?? []
@@ -103,7 +104,12 @@ struct ChatView: View {
         livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
     }
     private var pendingPrompts: [PendingPrompt] {
-        livePlans.filter { $0.status == .waiting }.map { .plan($0.id) } + approvals.map { .approval($0.id) }
+        let plans = livePlans.filter { !AgentSessionLayout.isPhone && $0.status == .waiting }.map { PendingPrompt.plan($0.id) }
+        let requests = approvals.filter { approval in
+            guard AgentSessionLayout.isPhone else { return true }
+            return !CliBoardWaitingSnooze.isSnoozed(WaitingItem(approval).board, in: nav.inbox.snoozed, now: PhoneWaitingInbox.now)
+        }
+        return plans + requests.map { .approval($0.id) }
     }
     private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
     private var activeSheetPrompt: PendingPrompt? {
@@ -111,9 +117,17 @@ struct ChatView: View {
               !showMemory, memoryDetail == nil, editingMemory == nil, jobSheet == nil, imagePreview == nil, computerPreviewTarget == nil, !switchingAssistant else { return nil }
         return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
     }
+    private var phoneApprovals: [WaitingItem] {
+        guard case .approval = activeSheetPrompt else { return [] }
+        return approvals.filter { !dismissedPromptIDs.contains(PendingPrompt.approval($0.id).id) }.map(WaitingItem.init)
+    }
+
     private var activeSheetPromptBinding: Binding<PendingPrompt?> {
         Binding(
-            get: { activeSheetPrompt },
+            get: {
+                if UIDevice.current.userInterfaceIdiom == .phone, case .approval = activeSheetPrompt { return nil }
+                return activeSheetPrompt
+            },
             set: { next in
                 if next == nil, activeSheetPrompt != nil {
                     dismissedPromptIDs.formUnion(pendingPromptIDs)
@@ -367,6 +381,15 @@ struct ChatView: View {
         .toolbarRole(.editor)
         .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
+        .overlay {
+            if UIDevice.current.userInterfaceIdiom == .phone, isTopChat {
+                ConversationWaitingOverlay(agents: nav.agents, workspace: workspace, candidates: phoneApprovals) { _, discuss in
+                    dismissedPromptIDs.formUnion(pendingPromptIDs)
+                    if discuss { nav.composerFocusBotID = botID }
+                }
+                .id(botID)
+            }
+        }
         .sheet(item: activeSheetPromptBinding, onDismiss: {
             promptPresented = false
             if focusAfterPrompt {
@@ -374,7 +397,16 @@ struct ChatView: View {
                 nav.composerFocusBotID = botID
             }
         }) { prompt in
-            pendingPromptSheet(prompt).onAppear { promptPresented = true }
+            pendingPromptSheet(prompt)
+                .disabled(AgentSessionLayout.isPhone && armedPlan != prompt.id)
+                .task(id: prompt.id) {
+                    guard AgentSessionLayout.isPhone else { return }
+                    armedPlan = nil
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if !Task.isCancelled { armedPlan = prompt.id }
+                }
+                .onAppear { promptPresented = true }
+                .onDisappear { armedPlan = nil }
         }
         .onChange(of: pendingPromptIDs) { _, ids in
             dismissedPromptIDs.formIntersection(ids)
@@ -674,7 +706,12 @@ struct ChatView: View {
                         if isPhone && plan.status == .waiting {
                             IOSWaitingPlanSummary(plan: plan) {
                                 sheetError = nil
-                                dismissedPromptIDs.remove(PendingPrompt.plan(plan.id).id)
+                                if AgentSessionLayout.isPhone, let id = plan.approvalID {
+                                    nav.inbox.restore("approval:" + id)
+                                    dismissedPromptIDs.remove(PendingPrompt.approval(id).id)
+                                } else {
+                                    dismissedPromptIDs.remove(PendingPrompt.plan(plan.id).id)
+                                }
                             }
                             .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
                         } else {

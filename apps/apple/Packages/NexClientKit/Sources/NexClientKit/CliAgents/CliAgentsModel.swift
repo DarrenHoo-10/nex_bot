@@ -7,11 +7,16 @@ public enum CliNotificationKind: Sendable {
 
 /// Shows a local notification. The app supplies the implementation.
 public protocol CliNotifying: AnyObject {
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String)
     @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind)
     @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind)
 }
 
 public extension CliNotifying {
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: .request)
+    }
+
     @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
         notify(title: title, body: body, key: key, kind: kind)
     }
@@ -1049,6 +1054,47 @@ public final class CliAgentsModel {
         keyedBox(in: &transcriptBoxes, key: key, initial: defaultTranscript(for: key)).value
     }
     public var connected: Bool { link == .open }
+    public var tracksWaitingSnapshot = false
+    private var waitingConnection = WaitingConnection()
+    @ObservationIgnored private var waitingRetry: Task<Void, Never>?
+    @ObservationIgnored private var waitingBackground = false
+
+    private func resetWaitingConnection() {
+        waitingRetry?.cancel()
+        waitingRetry = nil
+        waitingConnection.reset()
+    }
+
+    public func setWaitingBackground(_ background: Bool) {
+        guard tracksWaitingSnapshot, waitingBackground != background else { return }
+        waitingBackground = background
+        if background {
+            waitingRetry?.cancel()
+            waitingRetry = nil
+        } else if connected && !waitingReady {
+            retryWaitingSnapshot()
+        }
+    }
+
+    public func retryWaitingSnapshot() {
+        guard tracksWaitingSnapshot, !waitingBackground, !waitingReady else { return }
+        guard connected else { reconnect(); return }
+        scheduleWaitingRetry(after: 0)
+    }
+
+    private func scheduleWaitingRetry(after seconds: Int) {
+        guard !waitingBackground, connected, !waitingReady else { return }
+        waitingRetry?.cancel()
+        let epoch = waitingConnection.epoch
+        waitingRetry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self, !Task.isCancelled, self.authorized, self.connected, !self.waitingBackground,
+                  self.waitingConnection.epoch == epoch, !self.waitingReady else { return }
+            await self.refreshSnapshot()
+        }
+    }
+
+    public var waitingReady: Bool { connected && (tracksWaitingSnapshot ? waitingConnection.ready : loaded) }
     public func isSessionOpen(_ key: CliSessionKey) -> Bool { openGeneration[key] != nil }
 
     // MARK: Lifecycle
@@ -1141,6 +1187,7 @@ public final class CliAgentsModel {
         stream = nil
         attention = nil
         clearBoard()
+        resetWaitingConnection()
         link = .idle
     }
 
@@ -1196,6 +1243,7 @@ public final class CliAgentsModel {
     public func reconnect(force: Bool = false) {
         guard let stream else { start(); return }
         if force {
+            resetWaitingConnection()
             attention = nil
             clearBoard()
         }
@@ -1216,12 +1264,20 @@ public final class CliAgentsModel {
     /// Loads the snapshot over HTTP. Native list is ignored if a newer WS list arrived while in flight,
     /// while the workbench tree uses its own independent generation so WS `list` never drops workbench metadata.
     public func refresh() async {
+        waitingRetry?.cancel()
+        waitingRetry = nil
+        await refreshSnapshot()
+    }
+
+    private func refreshSnapshot() async {
         guard authorized else { return }
         snapshotRequest += 1
+        let waitingEpoch = tracksWaitingSnapshot && connected && !waitingConnection.ready ? waitingConnection.beginSnapshot() : nil
         let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
+            if let waitingEpoch, !connected || waitingEpoch != waitingConnection.epoch { return }
             if pauseMine == pauseGeneration, let paused = snapshot.paused {
                 automationPaused = paused
             }
@@ -1238,18 +1294,36 @@ public final class CliAgentsModel {
                     }
                 }
             }
-            guard mine == generation else { return }
+            if let waitingEpoch {
+                var reconciled = requests
+                waitingConnection.apply(snapshot.requests, epoch: waitingEpoch, to: &reconciled)
+                if requests != reconciled { requests = reconciled }
+                scheduleExpiry()
+                // A delta can supersede the HTTP list without supplying a full
+                // directory. A fragment, in contrast, has a final WS frame.
+                if mine != generation && listBatch == nil && !waitingReady {
+                    let delay = waitingConnection.failedAttempt()
+                    scheduleWaitingRetry(after: delay)
+                }
+            }
+            guard mine == generation, !tracksWaitingSnapshot || listBatch == nil else { return }
             touch()
             if devices != snapshot.devices { devices = snapshot.devices }
             if sessions != snapshot.sessions { sessions = snapshot.sessions }
-            requests.mergePending(snapshot.requests)
+            if waitingEpoch != nil { waitingConnection.finishDirectory() }
+            else { requests.mergePending(snapshot.requests) }
             loaded = true; loadError = nil
             directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
             scheduleExpiry()
         } catch {
-            guard authorized, request == snapshotRequest, mine == generation, !loaded else { return }
+            guard authorized, request == snapshotRequest else { return }
+            if let waitingEpoch, connected, waitingEpoch == waitingConnection.epoch, !waitingReady {
+                let delay = waitingConnection.failedAttempt()
+                scheduleWaitingRetry(after: delay)
+            }
+            guard mine == generation, !loaded else { return }
             loadError = CliErrorText.text(for: error, fallback: "读取失败")
         }
     }
@@ -3001,10 +3075,20 @@ public final class CliAgentsModel {
     }
 
     /// Answers a pending request. `selection` holds the chosen labels of a question; `other` holds custom "其他" text; `always` allows such calls for the rest of the session.
-    public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws {
+    @discardableResult public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws -> String? {
         let answers = decision == .allow && request.kind == .question ? CliRequestStore.answers(request.questions ?? [], selection, other: other) : nil
         let forSession = always && decision == .allow && request.offersAlways
-        try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+        return try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+    }
+
+    public func freshWaitingRequest(key: CliSessionKey, id: String, now: Int) -> CliRequest? {
+        guard connected, waitingConnection.updated.contains(key), let session = session(for: key),
+              session.online, !isArchived(session), !isDeleted(session), workbenchMeta(for: key)?.archived != true else { return nil }
+        return requests.pending(key, now: now).first { $0.id == id && $0.view.expiresAt > now }?.view
+    }
+
+    public func permissionRequest(_ key: CliSessionKey, _ id: String) -> CliRequest? {
+        requests.pending(key, now: now).first { $0.id == id && $0.view.kind == .permission && $0.view.expiresAt > now }?.view
     }
 
     public func permissionDetail(_ key: CliSessionKey, _ id: String) -> String? {
@@ -3017,7 +3101,7 @@ public final class CliAgentsModel {
         try await submitAnswer(key: key, id: id, decision: decision, answers: nil, always: false)
     }
 
-    private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws {
+    @discardableResult private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws -> String? {
         let issued = requests.records[key]?.first { $0.id == id }?.view.createdAt
         let outcome: String?
         do {
@@ -3034,6 +3118,7 @@ public final class CliAgentsModel {
         touch()
         requests.markAnswered(key, id, decision, always: always, outcome: outcome)
         scheduleExpiry()
+        return outcome
     }
 
     public nonisolated static func answerErrorText(_ error: Error) -> String {
@@ -3119,7 +3204,7 @@ public final class CliAgentsModel {
             let title = CliNotify.mobileTitle(request.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(request.mobileSubtitle)
             let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
-            notifier.notify(title: title, subtitle: subtitle, body: body, key: request.key, kind: .request)
+            notifier.notifyRequest(title: title, subtitle: subtitle, body: body, key: request.key, id: request.id)
             #else
             let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
             let body = CliNotify.requestBody(request)
@@ -3194,6 +3279,7 @@ public final class CliAgentsModel {
             fragments.removeAll()
             listBatch = nil
             if status != .open {
+                resetWaitingConnection()
                 attention = nil
                 suggestions.removeAll()
                 clearBoard()
@@ -3202,8 +3288,8 @@ public final class CliAgentsModel {
             link = status
             if status == .open {
                 prefetchFailures.removeAll()
-                // Only HTTP carries deletedKeys. The first connection already has a snapshot in flight.
-                if opened || loadError != nil {
+                // A first HTTP request may have started before this socket opened.
+                if tracksWaitingSnapshot || opened || loadError != nil {
                     let revision = streamRevision
                     Task { [weak self] in
                         guard let self, self.streamRevision == revision, self.connected else { return }
@@ -3289,6 +3375,7 @@ public final class CliAgentsModel {
             // The selected session may be in a later frame; publishing the first chunk would unmount it.
             if let devices {
                 generation += 1
+                if tracksWaitingSnapshot { waitingConnection.startDirectory() }
                 listBatch = (devices, sessions)
             } else { listBatch?.sessions.append(contentsOf: sessions) }
         case .list(let newDevices, let newSessions):
@@ -3304,8 +3391,10 @@ public final class CliAgentsModel {
                     suggestions[key] = nil
                 }
             }
-            // the requests of every session that has some follow this list
-            requests.dropOpen()
+            // Reconciliation owns removal on phones. A request push or HTTP
+            // response can precede the last directory fragment.
+            if tracksWaitingSnapshot { waitingConnection.finishDirectory() }
+            else { requests.dropOpen() }
             loaded = true; loadError = nil
             directoryDidUpdate(fromServer: true)
             settleLaunches()
@@ -3467,6 +3556,7 @@ public final class CliAgentsModel {
                 }
             }
         case .requests(let key, let list):
+            if tracksWaitingSnapshot { waitingConnection.receivedRequests(for: key) }
             let before = requests
             requests.setPending(key, list)
             evaluateNotifications()
@@ -3474,6 +3564,7 @@ public final class CliAgentsModel {
                 scheduleBoardRefresh()
             }
         case .requestResolved(let key, let id, let by):
+            if tracksWaitingSnapshot { waitingConnection.receivedResolution(id) }
             let before = requests
             requests.resolve(key, id, by: by)
             if requests != before {
