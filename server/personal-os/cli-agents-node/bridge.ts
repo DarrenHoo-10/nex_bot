@@ -1415,6 +1415,8 @@ export class CliAgentBridge {
       stateFile: path.join(scopedDir, "relay.json"),
       scopeKey,
       disabled: Boolean(this.options.claudeDirs),
+      // Follows the network setting, as launches do. Windows has always read the system proxy here whatever the setting.
+      ...(this.platform === "win32" ? {} : { resolveSystemProxy: () => this.resolveAccountProxyEnv(this.platform, this.options.env ?? process.env) }),
       onTelemetry: (ref, telemetry) => this.pushSessionTelemetry(ref, telemetry),
       log: (level, message) => this.log(level, message),
     });
@@ -1810,7 +1812,7 @@ export class CliAgentBridge {
     return ids.length;
   }
 
-  /** Invalidates cached Windows system proxy in StreamObserver on network recovery / wake (R09). */
+  /** Invalidates the cached system proxy in StreamObserver on network recovery / wake (R09). */
   notifyNetworkChange(online: boolean): void {
     if (online) this.streamObserver.invalidateProxyCache();
   }

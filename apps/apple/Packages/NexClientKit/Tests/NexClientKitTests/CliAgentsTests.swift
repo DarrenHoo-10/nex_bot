@@ -109,6 +109,7 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertFalse(CliTranscript.isCommandRecord("what does <command-name> mean?"))
         XCTAssertEqual(CliTranscript.modelFailureReason("API Error: 529 {\"type\":\"overloaded_error\"}"), "模型服务暂时不可用")
         XCTAssertEqual(CliTranscript.modelFailureReason("Connection error."), "连接不上模型服务")
+        XCTAssertEqual(CliTranscript.modelFailureReason("API Error: 403 Request not allowed"), "模型服务拒绝了当前网络，请检查代理")
         XCTAssertEqual(CliTranscript.modelFailureReason("HTTP 500: boom"), "模型服务暂时不可用")
         XCTAssertEqual(CliTranscript.modelFailureReason("Request timed out"), "模型服务响应超时")
     }
