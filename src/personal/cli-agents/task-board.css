@@ -844,6 +844,9 @@
     overflow: hidden;
     overflow-wrap: anywhere;
   }
+  .tb-waiting-compact-item[data-kind="error"] .tb-waiting-compact-line {
+    color: var(--tb-red);
+  }
 
   /* One disclosure target per row. Keep quick actions out of the reading column. */
   .tb-dispatch-list, .tb-run-list { gap: 0; }

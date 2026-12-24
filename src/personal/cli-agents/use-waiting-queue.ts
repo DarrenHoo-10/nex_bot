@@ -19,6 +19,7 @@ import {
 } from "./board";
 import {
   buildWaitingQueue,
+  nextAutoAdvanceSheetItem,
   resolvePinnedWaitingId,
   shouldFetchAgentWaiting,
   snoozeQueueItem,
@@ -351,6 +352,8 @@ export function useWaitingQueue({
     snoozes,
     now: Date.now(),
   }), [activeAgentData, approvals, bots, jobs, snoozes]);
+  const queueItemsRef = useRef(queue.items);
+  queueItemsRef.current = queue.items;
 
   // Keep tray item pinned until resolved/snoozed.
   // Do not lock onto a Bot approval before the initial Agent fetch settles, so the true oldest item wins.
@@ -410,7 +413,8 @@ export function useWaitingQueue({
   }, [clearElsewhereTimer]);
 
   // When the pinned item disappears while the sheet is open:
-  // - If we handled it locally: jump directly to next actionable item (or close).
+  // - If we handled it locally: advance only if the next queued item can be handled in-sheet
+  //   (never auto-jump or skip past secret/decide/error; close so the tray surfaces it).
   // - If resolved elsewhere: show result for ~1s, then advance or close.
   useEffect(() => {
     if (!sheetOpen || !sheetPinnedId || liveSheetItem || sheetResolvedElsewhere) return;
@@ -418,7 +422,7 @@ export function useWaitingQueue({
     const wasLocal = locallyHandledIdsRef.current.has(sheetPinnedId);
     if (wasLocal) {
       locallyHandledIdsRef.current.delete(sheetPinnedId);
-      const next = queue.items.find((entry) => entry.canHandleInSheet);
+      const next = nextAutoAdvanceSheetItem(queue.items);
       if (next) {
         setSheetPinnedId(next.id);
       } else {
@@ -435,7 +439,7 @@ export function useWaitingQueue({
         elsewhereTimerRef.current = undefined;
         setSheetResolvedElsewhere(null);
         lastSheetItemRef.current = null;
-        const next = queue.items.find((entry) => entry.canHandleInSheet);
+        const next = nextAutoAdvanceSheetItem(queueItemsRef.current);
         if (next) {
           setSheetPinnedId(next.id);
         } else {
@@ -445,7 +449,7 @@ export function useWaitingQueue({
       return;
     }
 
-    const next = queue.items.find((entry) => entry.canHandleInSheet);
+    const next = nextAutoAdvanceSheetItem(queue.items);
     if (next) setSheetPinnedId(next.id);
     else closeSheet();
   }, [sheetOpen, sheetPinnedId, liveSheetItem, sheetResolvedElsewhere, queue.items, closeSheet, clearElsewhereTimer]);

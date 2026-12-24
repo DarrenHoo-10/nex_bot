@@ -30,6 +30,7 @@
   .na-stage .cli-app .cli-list .na-row-copy { flex: 1; min-width: 4em; overflow: hidden; }
   .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 13px; line-height: 18px; color: var(--na-muted); }
   .na-stage .cli-app .cli-list .na-row-sub.is-waiting-line { color: var(--na-warn); }
+  .na-stage .cli-app .cli-list .na-row-sub.is-error-line { color: var(--na-danger); }
   .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: 12px; height: auto; }
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
     position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 0; overflow: visible; flex: none; font-size: 12px;
@@ -196,6 +197,7 @@
   }
   .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }
+  .na-stage .cli-app .cli-list .na-engine[data-tone="failed"]::after { background: var(--na-danger); }
 
   /* Plan A: mobile recent/directory switch, device scope pills, section labels & grouped project cards */
   .na-stage .cli-app .cli-list .na-nav-icons { gap: 4px; align-items: center; }

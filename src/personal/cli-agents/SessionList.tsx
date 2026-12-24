@@ -261,12 +261,21 @@ const SessionRow = memo(function SessionRow({
   const guides = guidesKey ? guidesKey.split(",").map(Number) : undefined;
   const titleNode = <span className="cli-row-title">{title}</span>;
   const rowClass = "cli-row " + (selected ? "is-selected" : "") + (hasBinding ? " is-worker" : "") + (historyStyle ? " is-team-history" : "");
-  const engineTone = narrow && mobileWaitingLine && tone !== "waiting" ? "waiting" : tone;
+  const showMobileWaitingLine = narrow && Boolean(mobileWaitingLine);
+  const isMobileErrorLine = showMobileWaitingLine && (
+    attentionPhase === "error"
+    || (tone === "failed" && !waiting)
+    || Boolean(mobileWaitingLine?.startsWith("出错了："))
+  );
+  const engineTone = isMobileErrorLine
+    ? "failed"
+    : narrow && mobileWaitingLine && tone !== "waiting"
+      ? "waiting"
+      : tone;
   const engineMark = <span className={"na-engine " + engine} data-tone={engineTone} title={AGENT_LABEL[engine] + (status ? " · " + status : "")}>
     <HarnessMark agentId={engine} size={!depth ? "md" : "sm"}/>
   </span>;
   const rowLabel = context ? `${title} · ${context}` : remoteDeviceName ? `${title} · ${remoteDeviceName}` : undefined;
-  const showMobileWaitingLine = narrow && Boolean(mobileWaitingLine);
   const attentionView = !showMobileWaitingLine && attentionPhase && attentionPhase !== "idle" && attentionPhase !== "working" && (!waiting || attentionCounted)
     ? {
       key: sessionKey,
@@ -340,7 +349,7 @@ const SessionRow = memo(function SessionRow({
             {titleNode}
             {showMobileWaitingLine ? (
               <span className="na-row-bottom">
-                <span className="na-row-sub is-waiting-line">{mobileWaitingLine}</span>
+                <span className={`na-row-sub ${isMobileErrorLine ? "is-error-line" : "is-waiting-line"}`}>{mobileWaitingLine}</span>
               </span>
             ) : (
               <span className="na-worker-line">
@@ -363,7 +372,9 @@ const SessionRow = memo(function SessionRow({
               <span className="na-row-bottom">
                 {attentionTag}
                 {statusChip}
-                {subline ? <span className={`na-row-sub${showMobileWaitingLine ? " is-waiting-line" : ""}`}>{subline}</span> : null}
+                {subline ? (
+                  <span className={`na-row-sub${isMobileErrorLine ? " is-error-line" : showMobileWaitingLine ? " is-waiting-line" : ""}`}>{subline}</span>
+                ) : null}
               </span>
             ) : null}
           </span>
@@ -896,7 +907,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
         ? (waitingLines?.get(s.key)
           ?? (hasChildWaiting ? branchWaitingLineByRoot.get(s.key) : undefined)
           ?? (view?.phase === "decide" && view.dispatch?.question ? view.dispatch.question : undefined)
-          ?? (view?.phase === "error" && detail ? `出错了：${detail}` : undefined)
+          ?? (view?.phase === "error" ? (detail ? `出错了：${detail}` : "出错了：上一轮执行出错") : undefined)
           ?? (waiting && detail ? detail : undefined))
         : undefined;
       return <SessionRow

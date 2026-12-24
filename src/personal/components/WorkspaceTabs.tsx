@@ -13,6 +13,8 @@ export interface WorkspaceTabsProps {
   showAgent: boolean;
   botUnread?: number;
   agentWaiting: number;
+  /** Hide the Agent tab numeric badge while the floating waiting tray is displayed. */
+  hideAgentBadge?: boolean;
   userName: string;
   nicknameQuota?: UserNicknameQuota;
   onUpdateNickname?(nickname: string): Promise<UserProfile>;
@@ -85,6 +87,7 @@ export function WorkspaceTabs({
   showAgent,
   botUnread = 0,
   agentWaiting,
+  hideAgentBadge = false,
   userName,
   nicknameQuota,
   onUpdateNickname,
@@ -101,7 +104,7 @@ export function WorkspaceTabs({
   const canEdit = useEditUserAvatar();
   const iconSize = 28;
   const showBotBadge = active !== "bot" && botUnread > 0;
-  const showAgentBadge = active !== "agent" && agentWaiting > 0;
+  const showAgentBadge = active !== "agent" && !hideAgentBadge && agentWaiting > 0;
 
   return (
     <nav hidden={hidden} className="workspace-tabs workspace-tabs-top" aria-label="主导航" data-active={active}>
