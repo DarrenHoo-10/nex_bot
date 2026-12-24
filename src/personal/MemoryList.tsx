@@ -88,7 +88,7 @@ export function MemoryList({ feed, selected, select, actions, open }: {
         <strong translate="no">{p.name}</strong><small>{p.count}</small>
       </button>)}
     </div>
-    {selected?.kind === "project" && <div className="lib-project-title"><h2 translate="no">{selected.name}</h2>
+    {(selected?.kind === "project" || (selected?.kind === "daily" && !!selected.merged?.length)) && <div className="lib-project-title"><h2 translate="no">{selected.name}</h2>
       {actions.more({ project: selected })}</div>}
     {!rows.length ? <EmptyLibrary text="还没有记忆"/> : selected ? rows.map(row) :
       Object.entries(groups).map(([title, items]) => items.length > 0 && <section key={title}>

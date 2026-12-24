@@ -285,6 +285,38 @@ export function emptyBook(kb: WikiKnowledgeService, book: ProjectBook, into: str
   if (store.get("SELECT 1 FROM kb_books WHERE id=? AND status='active'", book.id)) settleBook(store, book);
 }
 
+/** Moves active project-scoped `workspace_memories` from `key` to `into` (or workspace scope when `into === DAILY`). */
+export function moveProjectNotes(store: CoreStore, key: string, into: string, options?: { before?: number }): string[] {
+  if (!key || key === into) return [];
+  return store.transaction(() => {
+    const before = options?.before;
+    const rows = before === undefined
+      ? store.all(
+          "SELECT id FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key=? ORDER BY created_at,id",
+          store.workspace, store.owner, key,
+        )
+      : store.all(
+          "SELECT id FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key=? AND created_at<? ORDER BY created_at,id",
+          store.workspace, store.owner, key, before,
+        );
+    const ids = rows.map((row) => String(row.id));
+    if (!ids.length) return [];
+    const scope = into === DAILY ? 'workspace' : 'project';
+    const nextKey = into === DAILY ? null : into;
+    const searchKey = into === DAILY ? '' : into;
+    const jsonIds = JSON.stringify(ids);
+    store.run(
+      'UPDATE workspace_memories SET scope=?,project_key=? WHERE id IN (SELECT value FROM json_each(?))',
+      scope, nextKey, jsonIds,
+    );
+    store.run(
+      'UPDATE workspace_memory_search SET project_key=? WHERE memory_id IN (SELECT value FROM json_each(?))',
+      searchKey, jsonIds,
+    );
+    return ids;
+  });
+}
+
 /** Makes one project of two. What is learned later in the folders of the first goes to the second as well. */
 export function mergeProjects(kb: WikiKnowledgeService, key: string, into: string) {
   const { store } = kb;
@@ -292,20 +324,141 @@ export function mergeProjects(kb: WikiKnowledgeService, key: string, into: strin
     if (key === into || key === DAILY) throw new Error('不能并入这个项目');
     const book = projectBooks(store).find((entry) => entry.key === key);
     if (!matterBook(store, into) && into !== DAILY) throw new Error('要并入的项目不存在');
+    const name = book?.name ?? key;
+    const cover = book?.cover ?? null;
+    const documents = book
+      ? store.all("SELECT id FROM memory_documents WHERE book_id=? AND status='active' AND page_slug<>'index' ORDER BY created_at,id", book.id)
+          .map((row) => String(row.id))
+      : [];
+    const aliases = store.all('SELECT project_key FROM matter_aliases WHERE target=? ORDER BY project_key', key)
+      .map((row) => String(row.project_key));
     if (book) emptyBook(kb, book, into);
-    store.run(
-      "UPDATE workspace_memories SET scope=?,project_key=? WHERE workspace_id=? AND owner_user_id=? AND status='active' AND project_key=? AND scope='project'",
-      into === DAILY ? 'workspace' : 'project', into === DAILY ? null : into, store.workspace, store.owner, key,
-    );
-    store.run(
-      `UPDATE workspace_memory_search SET project_key=? WHERE project_key=? AND memory_id IN (
-        SELECT id FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
-      )`,
-      into === DAILY ? '' : into, key, store.workspace, store.owner,
-    );
+    const notes = moveProjectNotes(store, key, into);
     store.run('UPDATE matter_aliases SET target=? WHERE target=?', into, key);
     store.run('DELETE FROM matter_aliases WHERE project_key=?', into);
     store.run('INSERT INTO matter_aliases(project_key,target) VALUES(?,?) ON CONFLICT(project_key) DO UPDATE SET target=excluded.target', key, into);
-    store.audit('memory.project.merge', 'memory_project', key, { into });
+    store.audit('memory.project.merge', 'memory_project', key, { into, name, cover, documents, notes, aliases });
+    return { key, into, name };
+  });
+}
+
+/** Projects that have been merged into each target key, paired with their previous display name. */
+export function mergedInto(store: CoreStore): Map<string, { key: string; name: string }[]> {
+  const rows = store.all('SELECT project_key,target FROM matter_aliases ORDER BY project_key');
+  const map = new Map<string, { key: string; name: string }[]>();
+  for (const row of rows) {
+    const key = String(row.project_key), into = String(row.target);
+    const audit = store.get(
+      `SELECT details_json FROM audit_records WHERE workspace_id=? AND action='memory.project.merge' AND entity_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`,
+      store.workspace, key,
+    );
+    let name = key;
+    if (audit?.details_json) {
+      try {
+        const parsed = JSON.parse(String(audit.details_json)) as { name?: unknown };
+        if (typeof parsed.name === 'string' && parsed.name.trim()) name = parsed.name.trim();
+      } catch { /* fallback to key */ }
+    }
+    const list = map.get(into);
+    if (list) list.push({ key, name });
+    else map.set(into, [{ key, name }]);
+  }
+  return map;
+}
+
+/** Splits a previously merged project back out, restoring its alias, pages, notes, cover and child aliases when still present. */
+export function unmergeProject(kb: WikiKnowledgeService, key: string) {
+  const { store } = kb;
+  return store.transaction(() => {
+    const aliasRow = store.get('SELECT target FROM matter_aliases WHERE project_key=?', key);
+    if (!aliasRow) throw new Error('没有可拆开的合并记录');
+    const into = String(aliasRow.target);
+    store.run('DELETE FROM matter_aliases WHERE project_key=?', key);
+    const audit = store.get(
+      `SELECT details_json FROM audit_records WHERE workspace_id=? AND action='memory.project.merge' AND entity_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`,
+      store.workspace, key,
+    );
+    let details: { into?: unknown; name?: unknown; cover?: unknown; documents?: unknown; notes?: unknown; aliases?: unknown } = {};
+    if (audit?.details_json) {
+      try {
+        const parsed = JSON.parse(String(audit.details_json));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) details = parsed;
+      } catch { /* ignore malformed details */ }
+    }
+    const subAliases = Array.isArray(details.aliases)
+      ? details.aliases.filter((v): v is string => typeof v === 'string' && !!v && v !== key && v !== into)
+      : [];
+    for (const child of subAliases) {
+      store.run('UPDATE matter_aliases SET target=? WHERE project_key=? AND target=?', key, child, into);
+    }
+    const rawName = typeof details.name === 'string' ? details.name.replace(/\s+/g, ' ').trim() : '';
+    const wanted = plainName(rawName);
+    const activeBooks = projectBooks(store);
+    const activeBookKeys = new Set(activeBooks.map((book) => book.key));
+    const activeNoteKeys = store.all(
+      "SELECT DISTINCT project_key FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key IS NOT NULL",
+      store.workspace, store.owner,
+    ).map((row) => String(row.project_key)).filter((k) => !activeBookKeys.has(k));
+    const nameValid = !!rawName && rawName.length <= NAME_CHARS && !!wanted && wanted !== DAILY;
+    const nameTaken = nameValid && (
+      activeBooks.some((book) => book.key !== key && plainName(book.name) === wanted) ||
+      activeNoteKeys.some((noteKey) => noteKey !== key && plainName(noteKey) === wanted)
+    );
+    const restoreName = nameValid && !nameTaken ? rawName : key;
+
+    const intoBook = matterBook(store, into);
+    const hadBook = !!matterBook(store, key);
+    const docIds = Array.isArray(details.documents)
+      ? details.documents.filter((v): v is string => typeof v === 'string' && !!v)
+      : [];
+    const restoredDocs: string[] = [];
+    for (const docId of docIds) {
+      const live = intoBook && store.get(
+        "SELECT 1 FROM memory_documents WHERE id=? AND book_id=? AND workspace_id=? AND owner_user_id=? AND status='active' AND page_slug<>'index'",
+        docId, intoBook.id, store.workspace, store.owner,
+      );
+      if (!live) continue;
+      moveMatter(kb, docId, key, restoreName);
+      restoredDocs.push(docId);
+    }
+    const rawCover = typeof details.cover === 'string' && VALID_COVERS.has(details.cover as LibraryCover)
+      ? (details.cover as LibraryCover) : undefined;
+    if (rawCover && restoredDocs.length > 0 && !hadBook) {
+      const restoredBook = matterBook(store, key);
+      if (restoredBook) store.run('UPDATE kb_books SET cover=? WHERE id=?', rawCover, restoredBook.id);
+    }
+
+    const noteIds = Array.isArray(details.notes)
+      ? details.notes.filter((v): v is string => typeof v === 'string' && !!v)
+      : [];
+    const restoredNotes: string[] = [];
+    if (noteIds.length) {
+      const liveNotes = into === DAILY
+        ? store.all(
+            `SELECT id FROM workspace_memories WHERE id IN (SELECT value FROM json_each(?))
+             AND workspace_id=? AND owner_user_id=? AND status='active' AND scope='workspace' AND project_key IS NULL`,
+            JSON.stringify(noteIds), store.workspace, store.owner,
+          )
+        : store.all(
+            `SELECT id FROM workspace_memories WHERE id IN (SELECT value FROM json_each(?))
+             AND workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key=?`,
+            JSON.stringify(noteIds), store.workspace, store.owner, into,
+          );
+      const moveIds = liveNotes.map((row) => String(row.id));
+      if (moveIds.length) {
+        const jsonIds = JSON.stringify(moveIds);
+        store.run(
+          "UPDATE workspace_memories SET scope='project',project_key=? WHERE id IN (SELECT value FROM json_each(?))",
+          key, jsonIds,
+        );
+        store.run(
+          'UPDATE workspace_memory_search SET project_key=? WHERE memory_id IN (SELECT value FROM json_each(?))',
+          key, jsonIds,
+        );
+        restoredNotes.push(...moveIds);
+      }
+    }
+    store.audit('memory.project.unmerge', 'memory_project', key, { from: into, documents: restoredDocs, notes: restoredNotes });
+    return { key, from: into, documents: restoredDocs, notes: restoredNotes };
   });
 }

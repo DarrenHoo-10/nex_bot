@@ -4,9 +4,9 @@ import type { LibraryCover, LibrarySearchHit, MemoryDetail, MemoryEntry, MemoryF
 import { looksSecret } from '../../shared/secrets.ts';
 import type { CoreContent } from './core-memory.ts';
 import { IdentityError } from './identity-provider.ts';
-import { appendSection, identity, ownerEdits } from './matter-builder.ts';
+import { appendSection, identity, ownerEdits, SECTIONS } from './matter-builder.ts';
 import {
-  DAILY, followAlias, freeSlug, matterBook, matterBookDeleted, mergeProjects, moveMatter, NAME_CHARS, namedProject, plainName, projectBook, projectBooks, projectCovers, renameProject, tombstoneMatterBook,
+  DAILY, followAlias, freeSlug, matterBook, matterBookDeleted, mergedInto, mergeProjects, moveMatter, NAME_CHARS, namedProject, plainName, projectBook, projectBooks, projectCovers, renameProject, tombstoneMatterBook, unmergeProject,
 } from './matter-projects.ts';
 import { matterPages, writeMatter, type SavedMatter } from './matters.ts';
 import { anchor, coverFor, documentBlocks, identify, pageAnchors, type BookInput } from './memory-library-content.ts';
@@ -122,13 +122,18 @@ const wire = ({ id, project, title, conclusion, open, updatedAt, saved, scope, a
 export function memoryFeed(memory: MemoryModule, inventory: MemoryInventory): MemoryFeed {
   const { store } = memory, items = memoryEntries(memory, inventory).map(wire), books = new Map(projectBooks(store).map((book) => [book.key, book]));
   const covers = projectCovers([...books.values()]), counts = new Map<string, number>([[ME, 0]]);
+  const mergedMap = mergedInto(store);
+  const mergedFor = (internalKey: string) => {
+    const list = mergedMap.get(internalKey);
+    return list?.length ? { merged: list.map((entry) => ({ key: wireKey(entry.key), name: entry.name })) } : {};
+  };
   for (const { project } of items) counts.set(project, (counts.get(project) ?? 0) + 1);
   // The items are newest first, so the projects come in the order they were last heard of.
   const projects = [...counts].map(([key, count]): MemoryProject => {
     if (key === ME) return { key, kind: 'me', name: '关于我', cover: 'me', count };
-    if (key === DAILY) return { key, kind: 'daily', name: DAILY, cover: 'notes', count };
+    if (key === DAILY) return { key, kind: 'daily', name: DAILY, cover: 'notes', count, ...mergedFor(DAILY) };
     const own = projectKey(key), book = books.get(own), name = book?.name ?? own;
-    return { key, kind: 'project', name, cover: covers.get(own) ?? coverFor(name, hash(own)), count };
+    return { key, kind: 'project', name, cover: covers.get(own) ?? coverFor(name, hash(own)), count, ...mergedFor(own) };
   });
   const last = projects.findIndex(({ kind }) => kind === 'daily');
   if (last >= 0) projects.push(...projects.splice(last, 1));
@@ -144,8 +149,53 @@ function find(entries: Entry[], id: unknown) {
 
 const TAGS: Record<string, string> = { 用户定: '你定的', 用户同意: '你同意的', 查明: '查明', 实现: '实现', 推测: '推测', '建议，用户未定': '建议', 记录: '' };
 const TAIL = new RegExp(`\\s*[（(]\\s*(?:性质[：:]\\s*)?(${Object.keys(TAGS).join('|')})?[，,、·\\s]*(?:(\\d{2})-(\\d{2}))?\\s*[）)]\\s*$`);
+const EDIT_SUFFIX = new RegExp(`(?:\\s*\\[T\\d+(?:[,，\\s]+T\\d+)*\\]|\\s*[（(]\\s*(?:(?:性质[：:]\\s*)?(?:${Object.keys(TAGS).join('|')})(?:[，,、·\\s]+\\d{2}-\\d{2})?|\\d{2}-\\d{2})\\s*[）)])\\s*$`);
 /** The same tag in the middle of running text, also cut off at its end. */
 const MARKS = new RegExp(`[（(](?:${Object.keys(TAGS).join('|')})(?: \\d{2}-\\d{2})?(?:[）)]|…?$)|[（(]\\d{2}-\\d{2}[）)]`, 'g');
+function stripLineMeta(raw: string): string {
+  let value = raw.trim();
+  while (EDIT_SUFFIX.test(value)) value = value.replace(EDIT_SUFFIX, '').trimEnd();
+  return value;
+}
+
+/** Formats a matter page body as clean editable text without trailing tag/date/turn metadata. */
+export function editableMatter(body: string): string {
+  const sections: { title: string | null; lines: string[] }[] = [];
+  let structured = true;
+  for (const raw of body.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const heading = /^#{1,3}\s+(.+)$/.exec(trimmed);
+    const bullet = /^[-*]\s+(.+)$/.exec(trimmed);
+    if (heading) {
+      sections.push({ title: plain(heading[1]), lines: [] });
+    } else if (bullet) {
+      if (!sections.length) sections.push({ title: null, lines: [] });
+      const item = stripLineMeta(bullet[1]);
+      if (item) sections.at(-1)!.lines.push(`- ${item}`);
+    } else {
+      structured = false;
+      break;
+    }
+  }
+  if (!structured) {
+    return body.split(/\r?\n/).map((raw) => {
+      const bullet = /^(\s*[-*]\s+)(.+)$/.exec(raw);
+      if (!bullet) return raw;
+      const item = stripLineMeta(bullet[2]);
+      return item ? `${bullet[1]}${item}` : '';
+    }).join('\n').trim();
+  }
+  const nonEmpty = sections.filter((section) => section.lines.length > 0);
+  if (!nonEmpty.length) return body.trim();
+  if (nonEmpty.length === 1 && (nonEmpty[0].title === null || nonEmpty[0].title === '已定的')) {
+    return nonEmpty[0].lines.join('\n');
+  }
+  return nonEmpty.map((section) => [
+    ...(section.title ? [`## ${section.title}`] : []),
+    ...section.lines,
+  ].join('\n')).join('\n\n');
+}
 function memoryLine(raw: string): MemoryLine {
   const match = TAIL.exec(raw), tag = match?.[1], date = match?.[2] ? `${Number(match[2])}/${Number(match[3])}` : '';
   if (!match || (!tag && !date)) return { text: plain(raw), label: '', mine: false };
@@ -215,6 +265,7 @@ export function memoryDetail(memory: MemoryModule, inventory: MemoryInventory, i
   if (entry.can.includes('fix')) {
     const single = matter ? singleLineMatter(matter) : undefined;
     if (single) detail.editableText = single.raw;
+    else if (matter) detail.editableText = editableMatter(matter.body);
     else if (note) detail.editableText = String(note.content);
     else if (entry.id.startsWith('memory:') && material) detail.editableText = material.item.content;
     else if (entry.id.startsWith('core:')) detail.editableText = entry.id.includes('#') ? entry.body : material?.item.content;
@@ -294,7 +345,7 @@ export async function writeMemory(memory: MemoryModule, inventory: () => MemoryI
     case 'memory-fix': {
       const found = entry(), raw = checked(body.text);
       if (!found.can.includes('fix')) throw new IdentityError(400, '这条记忆不能直接改');
-      if (found.matter) fixPage(memory, found.matter, raw);
+      if (found.matter) fixPage(memory, found.matter, raw, body.replace === true);
       else if (found.note) await memory.unified.update({ id: String(found.note.id), content: raw, expectedVersion: Number(found.note.version), actor: 'owner', syncEmbed: false });
       else if (found.id.startsWith('memory:')) {
         const { title, content } = found.material!.item, line = raw.replace(/\s*\n\s*/g, ' ');
@@ -358,6 +409,19 @@ export async function writeMemory(memory: MemoryModule, inventory: () => MemoryI
         mergeProjects(kb, from.key, into.key);
       });
       return { ok: true };
+    }
+    case 'project-unmerge': {
+      const raw = text(body.key, 100);
+      if (raw === ME) throw new IdentityError(404, '没有可拆开的合并记录');
+      const key = projectKey(raw);
+      try {
+        unmergeProject(kb, key);
+      } catch (error) {
+        if (error instanceof IdentityError) throw error;
+        if (error instanceof Error && error.message === '没有可拆开的合并记录') throw new IdentityError(404, error.message);
+        throw error;
+      }
+      return { ok: true, key: wireKey(key) };
     }
     case 'project-delete': {
       const { key, name } = project(memory, inventory(), body.key), book = matterBook(store, key);
@@ -446,24 +510,197 @@ function addPage({ store, kb }: MemoryModule, raw: string, key: string) {
   });
 }
 
-function fixPage({ store, kb }: MemoryModule, page: SavedMatter, raw: string) {
-  const items = cleanLines(raw);
-  if (!items.length) throw new IdentityError(400, '请写一句话');
-  const first = plain(items[0]), lines = factLines(items);
+function pruneEmptySections(bodyLines: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    if (/^#{1,3}\s+/.test(line.trim())) {
+      let hasContent = false;
+      for (let j = i + 1; j < bodyLines.length; j++) {
+        const next = bodyLines[j].trim();
+        if (!next) continue;
+        if (/^#{1,3}\s+/.test(next)) break;
+        hasContent = true;
+        break;
+      }
+      if (!hasContent) continue;
+    }
+    if (!line.trim() && (!out.length || !out.at(-1)?.trim())) continue;
+    out.push(line);
+  }
+  while (out.length && !out.at(-1)?.trim()) out.pop();
+  return out;
+}
+
+function fixPage({ store, kb }: MemoryModule, page: SavedMatter, raw: string, replace = false) {
   return store.transaction(() => {
+    const at = now(), dateTag = shanghaiDate(at).slice(5);
     const { kept, deleted } = ownerEdits(store, page);
     const single = !!singleLineMatter(page);
-    let body = page.body.split(/\r?\n/);
+    const oldConclusion = plain(page.conclusion);
+    const origLines = page.body.split(/\r?\n/);
+
     if (single) {
+      const items = cleanLines(raw);
+      if (!items.length) throw new IdentityError(400, '请写一句话');
+      const first = plain(items[0]), lines = items.map((line) => `- ${line}（用户定 ${dateTag}）`);
       // The memory is this one sentence: the old wording goes.
-      for (const line of body) if (line.trim()) { deleted.add(identity(line)); kept.delete(identity(line)); }
-      body = ['## 已定的', ...lines];
-    } else appendSection(body, '已定的', lines);
+      for (const line of origLines) if (line.trim()) { deleted.add(identity(line)); kept.delete(identity(line)); }
+      const body = ['## 已定的', ...lines];
+      for (const line of body) { kept.add(identity(line)); deleted.delete(identity(line)); }
+      if (body.join('\n').length > PAGE_CHARS) throw new IdentityError(400, '这条记忆太长了，请在编辑里精简');
+      writeMatter(kb, page.projectKey, page.bookId, {
+        ...page, title: headline(first), conclusion: clip(first, LINE_CHARS), concludedAt: at, body: body.join('\n'),
+      }, page, { ...page.edits, kept: [...kept], deleted: [...deleted], fixedAt: at }, 'owner');
+      return;
+    }
+
+    const origHeadings = new Set<string>();
+    const oldFacts: { line: string; id: string }[] = [];
+    const oldByKey = new Map<string, { line: string; id: string }>();
+    for (const line of origLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const heading = /^#{1,3}\s+(.+)$/.exec(trimmed);
+      if (heading) {
+        const title = plain(heading[1]);
+        if (title) origHeadings.add(title);
+        continue;
+      }
+      if (/^#{1,6}\s+/.test(trimmed)) continue;
+      const idKey = identity(line);
+      const record = { line, id: idKey };
+      oldFacts.push(record);
+      if (!oldByKey.has(idKey)) oldByKey.set(idKey, record);
+      const bullet = /^[-*]\s+(.+)$/.exec(trimmed);
+      const normalizedKey = identity('- ' + (bullet ? bullet[1] : trimmed));
+      if (!oldByKey.has(normalizedKey)) oldByKey.set(normalizedKey, record);
+    }
+
+    if (replace) {
+      const defaultSection = origHeadings.size === 1 ? [...origHeadings][0] : '已定的';
+      const sections: { title: string; lines: string[] }[] = [];
+      const sectionByTitle = new Map<string, { title: string; lines: string[] }>();
+      const getSection = (title: string) => {
+        let sec = sectionByTitle.get(title);
+        if (!sec) {
+          sec = { title, lines: [] };
+          sections.push(sec);
+          sectionByTitle.set(title, sec);
+        }
+        return sec;
+      };
+      let currentSection: { title: string; lines: string[] } | undefined;
+      const retainedOldIds = new Set<string>();
+      const seenNewKeys = new Set<string>();
+      const changedLines: string[] = [];
+      const remainingLines: string[] = [];
+
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const heading = /^#{1,3}\s+(.+)$/.exec(trimmed);
+        if (heading) {
+          const title = plain(heading[1]);
+          const valid = title && (origHeadings.has(title) || SECTIONS.includes(title)) ? title : defaultSection;
+          currentSection = getSection(valid);
+          continue;
+        }
+        const item = stripLineMeta(stripListPrefix(trimmed));
+        if (!plain(item)) continue;
+        const candidateKey = identity('- ' + item);
+        if (seenNewKeys.has(candidateKey)) continue;
+        seenNewKeys.add(candidateKey);
+        const sec = currentSection ?? getSection(defaultSection);
+        const matched = oldByKey.get(candidateKey);
+        if (matched) {
+          sec.lines.push(matched.line);
+          remainingLines.push(matched.line);
+          retainedOldIds.add(matched.id);
+          deleted.delete(matched.id);
+        } else {
+          const formatted = `- ${item}（用户定 ${dateTag}）`;
+          sec.lines.push(formatted);
+          remainingLines.push(formatted);
+          kept.add(identity(formatted));
+          deleted.delete(identity(formatted));
+          changedLines.push(item);
+        }
+      }
+
+      const nonEmpty = sections.filter((section) => section.lines.length > 0);
+      if (!nonEmpty.length) throw new IdentityError(400, '请写一句话');
+      for (const section of nonEmpty) deleted.delete(identity('## ' + section.title));
+
+      const removedLines: string[] = [];
+      for (const oldFact of oldFacts) {
+        if (!retainedOldIds.has(oldFact.id)) {
+          deleted.add(oldFact.id);
+          kept.delete(oldFact.id);
+          removedLines.push(oldFact.line);
+        }
+      }
+
+      const nextBody = nonEmpty.map((section) => ['## ' + section.title, ...section.lines].join('\n')).join('\n\n');
+      if (nextBody.length > PAGE_CHARS) throw new IdentityError(400, '这条记忆太长了，请在编辑里精简');
+
+      let nextConclusion = page.conclusion;
+      if (changedLines.length) {
+        nextConclusion = clip(plain(changedLines[0]), LINE_CHARS);
+      } else if (removedLines.length) {
+        const stillPresent = remainingLines.some((line) => {
+          const lineText = plain(stripLineMeta(stripListPrefix(line)));
+          return (oldConclusion && (same(lineText, oldConclusion) || same(clip(lineText, LINE_CHARS), oldConclusion))) ||
+            identity(line) === identity('- ' + oldConclusion);
+        });
+        if (!stillPresent) {
+          const fallback = clip(plain(stripLineMeta(stripListPrefix(remainingLines[0]))), LINE_CHARS);
+          if (fallback) nextConclusion = fallback;
+        }
+      }
+
+      let nextOpen = page.open;
+      let nextOngoing = page.ongoing;
+      if (page.open) {
+        const openPlain = plain(page.open);
+        if (
+          deleted.has(identity('- ' + openPlain)) ||
+          removedLines.some((line) => same(plain(stripLineMeta(stripListPrefix(line))), openPlain))
+        ) {
+          nextOpen = '';
+          nextOngoing = false;
+        }
+      }
+
+      writeMatter(kb, page.projectKey, page.bookId, {
+        ...page, conclusion: nextConclusion, open: nextOpen, ongoing: nextOngoing, concludedAt: at, body: nextBody,
+      }, page, { ...page.edits, kept: [...kept], deleted: [...deleted], fixedAt: at }, 'owner');
+      return;
+    }
+
+    const items = cleanLines(raw);
+    if (!items.length) throw new IdentityError(400, '请写一句话');
+    const first = plain(items[0]), lines = items.map((line) => `- ${line}（用户定 ${dateTag}）`);
+    const keptBody: string[] = [];
+    for (const line of origLines) {
+      const trimmed = line.trim();
+      if (trimmed && !/^#{1,6}\s+/.test(trimmed) && oldConclusion) {
+        const lineText = plain(stripLineMeta(stripListPrefix(trimmed)));
+        if (same(lineText, oldConclusion) || same(clip(lineText, LINE_CHARS), oldConclusion) || identity(line) === identity('- ' + oldConclusion)) {
+          deleted.add(identity(line));
+          kept.delete(identity(line));
+          continue;
+        }
+      }
+      keptBody.push(line);
+    }
+    appendSection(keptBody, '已定的', lines);
+    const body = pruneEmptySections(keptBody);
     for (const line of ['## 已定的', ...lines]) { kept.add(identity(line)); deleted.delete(identity(line)); }
     if (body.join('\n').length > PAGE_CHARS) throw new IdentityError(400, '这条记忆太长了，请在编辑里精简');
     writeMatter(kb, page.projectKey, page.bookId, {
-      ...page, title: single ? headline(first) : page.title, conclusion: clip(first, LINE_CHARS), concludedAt: now(), body: body.join('\n'),
-    }, page, { ...page.edits, kept: [...kept], deleted: [...deleted] }, 'owner');
+      ...page, conclusion: clip(first, LINE_CHARS), concludedAt: at, body: body.join('\n'),
+    }, page, { ...page.edits, kept: [...kept], deleted: [...deleted], fixedAt: at }, 'owner');
   });
 }
 

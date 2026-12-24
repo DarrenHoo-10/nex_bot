@@ -8,6 +8,11 @@ struct MemoryMoveUndo: Identifiable {
     let destination: String
 }
 
+struct MemoryMergeUndo: Identifiable {
+    let id = UUID()
+    let mergedKey, mergedName, targetName: String
+}
+
 extension LibraryModel {
     static let dailyProject = MemoryProject(key: "日常", kind: "daily", name: "日常", cover: .notes, count: 0)
 
@@ -90,7 +95,23 @@ extension LibraryModel {
         }
         guard moved else { return false }
         let title = project(destination)?.name ?? name ?? destination
+        mergeUndo = nil
         moveUndo = MemoryMoveUndo(entryID: entry.id, previous: entry.project, previousName: previousName, destination: title)
+        return true
+    }
+
+    @discardableResult
+    func unmerge(_ key: String) async -> Bool {
+        var restoredKey: String?
+        let ok = await write { client in
+            restoredKey = try await client.unmergeMemoryProject(key: key)
+        }
+        guard ok else { return false }
+        moveUndo = nil
+        mergeUndo = nil
+        if let restoredKey, project(restoredKey) != nil {
+            navigation.project = restoredKey
+        }
         return true
     }
 
@@ -106,6 +127,7 @@ struct MemoryUndoBar: View {
     let model: LibraryModel
     let home: Bool
     @State private var undoingMoveID: UUID?
+    @State private var undoingMergeID: UUID?
 
     var body: some View {
         GeometryReader { geo in
@@ -136,6 +158,23 @@ struct MemoryUndoBar: View {
                         guard !undoing else { return }
                         do { try await Task.sleep(for: .seconds(5)) } catch { return }
                         if model.moveUndo?.id == undo.id { model.moveUndo = nil }
+                    }
+                }
+                if let undo = model.mergeUndo {
+                    let undoing = undoingMergeID == undo.id
+                    toast("已并入「\(undo.targetName)」") {
+                        guard !model.writing, undoingMergeID == nil else { return }
+                        undoingMergeID = undo.id
+                        Task {
+                            _ = await model.unmerge(undo.mergedKey)
+                            if undoingMergeID == undo.id { undoingMergeID = nil }
+                        }
+                    }
+                    .disabled(model.writing || undoing)
+                    .task(id: "\(undo.id.uuidString)|\(undoing)") {
+                        guard !undoing else { return }
+                        do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                        if model.mergeUndo?.id == undo.id { model.mergeUndo = nil }
                     }
                 }
             }
@@ -192,28 +231,50 @@ struct MemoryProjectMenu: View {
     let model: LibraryModel
     let project: MemoryProject
     @State private var merging: MemoryProject?
+    @State private var unmerging: MemoryProject.MergedSource?
     @State private var deleting = false
 
     private var targets: [MemoryProject] {
         model.selectableProjects.filter { $0.key != project.key && $0.kind != "me" }
     }
 
+    private var mergedSources: [MemoryProject.MergedSource] {
+        project.merged ?? []
+    }
+
+    private var editableProject: Bool {
+        project.kind == "project"
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             Text(verbatim: project.name).memoryHeading()
-            Menu {
-                Button("改名", systemImage: "pencil") { model.form = .rename(project) }
-                Menu("并入其他项目", systemImage: "arrow.triangle.merge") {
-                    ForEach(targets) { target in
-                        Button(target.name) { merging = target }
+            if editableProject || !mergedSources.isEmpty {
+                Menu {
+                    if editableProject {
+                        Button("改名", systemImage: "pencil") { model.form = .rename(project) }
+                        Menu("并入其他项目", systemImage: "arrow.triangle.merge") {
+                            ForEach(targets) { target in
+                                Button(target.name) { merging = target }
+                            }
+                        }.disabled(targets.isEmpty)
                     }
-                }.disabled(targets.isEmpty)
-                Button("删除", systemImage: "trash", role: .destructive) { deleting = true }
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 36, height: 36).contentShape(Rectangle())
+                    if !mergedSources.isEmpty {
+                        Menu("拆开已合并项目", systemImage: "arrow.triangle.branch") {
+                            ForEach(mergedSources) { source in
+                                Button(source.name) { unmerging = source }
+                            }
+                        }
+                    }
+                    if editableProject {
+                        Button("删除", systemImage: "trash", role: .destructive) { deleting = true }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 36, height: 36).contentShape(Rectangle())
+                }
+                .libraryMenuStyle().accessibilityLabel("项目操作").help("项目操作")
+                .disabled(model.writing || !model.deletions.hidden.isEmpty)
             }
-            .libraryMenuStyle().accessibilityLabel("项目操作").help("项目操作")
-            .disabled(model.writing || !model.deletions.hidden.isEmpty)
         }
         .alert("删除「\(project.name)」？", isPresented: $deleting) {
             Button("取消", role: .cancel) {}
@@ -221,6 +282,7 @@ struct MemoryProjectMenu: View {
                 Task {
                     if await model.write({ try await $0.deleteMemoryProject(key: project.key) }) {
                         model.moveUndo = nil
+                        model.mergeUndo = nil
                         model.navigation.project = nil
                     }
                 }
@@ -233,11 +295,23 @@ struct MemoryProjectMenu: View {
                 Task {
                     if await model.write({ try await $0.mergeMemoryProject(key: project.key, into: target.key) }) {
                         model.moveUndo = nil
-                        model.navigation.project = target.key
+                        model.mergeUndo = MemoryMergeUndo(
+                            mergedKey: project.key,
+                            mergedName: project.name,
+                            targetName: target.name
+                        )
+                        model.navigation.project = model.project(target.key) != nil ? target.key : nil
                     }
                 }
             }
         } message: { target in Text("将「\(project.name)」并入「\(target.name)」。") }
+        .alert("拆开已合并项目？", isPresented: Binding(get: { unmerging != nil }, set: { if !$0 { unmerging = nil } }),
+               presenting: unmerging) { source in
+            Button("取消", role: .cancel) {}
+            Button("拆开") {
+                Task { _ = await model.unmerge(source.key) }
+            }
+        } message: { source in Text("将「\(source.name)」恢复为独立项目。") }
     }
 }
 
@@ -277,10 +351,23 @@ enum MemoryForm: Identifiable {
         }
     }
 
-    var needsDetailForEdit: Bool {
+    var needsFullText: Bool {
         guard case .fix(let item, let editableText) = self else { return false }
         guard editableText == nil else { return false }
-        return item.id.hasPrefix("note:") || item.id.hasPrefix("memory:") || item.id.hasPrefix("core:")
+        return item.id.hasPrefix("document:")
+            || item.id.hasPrefix("note:")
+            || item.id.hasPrefix("memory:")
+            || item.id.hasPrefix("core:")
+    }
+
+    var hasProvidedEditableText: Bool {
+        guard case .fix(_, let editableText) = self, let editableText else { return false }
+        return !editableText.isEmpty
+    }
+
+    var isDocumentFix: Bool {
+        guard case .fix(let item, _) = self else { return false }
+        return item.id.hasPrefix("document:")
     }
 }
 
@@ -291,6 +378,8 @@ struct MemoryFormView: View {
     @State private var selected: String
     @State private var error = ""
     @State private var loadingEditableText: Bool
+    @State private var usedEditableText: Bool
+    @State private var multilineEditor: Bool
     @State private var detailFailed = false
     @State private var loadAttempt = 0
     @FocusState private var focused: Bool
@@ -298,8 +387,11 @@ struct MemoryFormView: View {
     init(model: LibraryModel, form: MemoryForm) {
         self.model = model
         self.form = form
-        _input = State(initialValue: form.needsDetailForEdit ? "" : form.value)
-        _loadingEditableText = State(initialValue: form.needsDetailForEdit)
+        let initial = form.needsFullText ? "" : form.value
+        _input = State(initialValue: initial)
+        _loadingEditableText = State(initialValue: form.needsFullText)
+        _usedEditableText = State(initialValue: form.hasProvidedEditableText)
+        _multilineEditor = State(initialValue: form.isDocumentFix || initial.contains("\n"))
         let fallback = model.selectableProjects.first(where: { $0.kind == "me" })?.key
             ?? model.selectableProjects.first?.key ?? "me"
         let project = model.navigation.tab == .memories ? model.navigation.project : nil
@@ -319,8 +411,9 @@ struct MemoryFormView: View {
                 _ = try await $0.addLibraryMemory(text: value, project: selected)
             }
         case .fix(let item, _):
+            let replace: Bool? = item.id.hasPrefix("document:") && usedEditableText ? true : nil
             ok = await model.write(replacingID: item.id, onError: { error = $0 }) {
-                try await $0.fixLibraryMemory(id: item.id, text: value)
+                try await $0.fixLibraryMemory(id: item.id, text: value, replace: replace)
             }
         case .newProject(let item):
             ok = await model.move(item, name: value, onError: { error = $0 })
@@ -337,13 +430,30 @@ struct MemoryFormView: View {
             Text(form.title).memoryHeading()
             Group {
                 if loadingEditableText {
-                    ProgressView().frame(maxWidth: .infinity, minHeight: 72)
+                    ProgressView().frame(maxWidth: .infinity, minHeight: multilineEditor ? 160 : 72)
+                } else if multilineEditor {
+                    ZStack(alignment: .topLeading) {
+                        if input.isEmpty {
+                            Text("写一句话")
+                                .foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+                        TextEditor(text: $input)
+                            .scrollContentBackground(.hidden)
+                            .focused($focused)
+                            .frame(minHeight: 160, idealHeight: 200, maxHeight: 320)
+                    }
                 } else {
                     switch form {
                     case .add, .fix:
-                        TextField("写一句话", text: $input, axis: .vertical).lineLimit(3...8)
+                        TextField("写一句话", text: $input, axis: .vertical)
+                            .lineLimit(3...8)
+                            .focused($focused)
                     default:
                         TextField("项目名", text: $input)
+                            .focused($focused)
                             .onSubmit { Task { await save() } }
                             #if os(iOS)
                             .submitLabel(.done)
@@ -351,9 +461,10 @@ struct MemoryFormView: View {
                     }
                 }
             }
-            .textFieldStyle(.plain).memoryFont(16).focused($focused)
+            .textFieldStyle(.plain).memoryFont(16)
             .disabled(loadingEditableText || detailFailed)
-            .padding(14).background(Theme.wash, in: RoundedRectangle(cornerRadius: 12))
+            .padding(multilineEditor ? 10 : 14)
+            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12))
             if !error.isEmpty {
                 HStack(spacing: 10) {
                     Text(verbatim: error).foregroundStyle(Theme.danger)
@@ -373,7 +484,8 @@ struct MemoryFormView: View {
                 Spacer(minLength: 0)
                 Button("取消") { model.form = nil }.keyboardShortcut(.cancelAction)
                 Button("保存") { Task { await save() } }
-                    .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .keyboardShortcut(multilineEditor ? KeyboardShortcut(.return, modifiers: .command) : .defaultAction)
+                    .buttonStyle(.borderedProminent)
                     .tint(Theme.ink).foregroundStyle(Theme.onInk)
                     .disabled(loadingEditableText || detailFailed || text.isEmpty || model.writing)
             }
@@ -381,7 +493,7 @@ struct MemoryFormView: View {
         .padding(22).disabled(model.writing).interactiveDismissDisabled(model.writing)
         .onAppear { if !loadingEditableText { focused = true } }
         .task(id: "\(form.id)|\(loadAttempt)") {
-            guard case .fix(let item, _) = form, form.needsDetailForEdit else { return }
+            guard case .fix(let item, _) = form, form.needsFullText else { return }
             loadingEditableText = true
             detailFailed = false
             error = ""
@@ -389,7 +501,9 @@ struct MemoryFormView: View {
                 let detail = try await model.workspace.memoryDetail(id: item.id)
                 guard !Task.isCancelled, model.current else { return }
                 let full = detail.editableText.flatMap { $0.isEmpty ? nil : $0 }
+                usedEditableText = full != nil
                 input = full ?? form.value
+                multilineEditor = form.isDocumentFix || input.contains("\n")
                 loadingEditableText = false
                 focused = true
             } catch {

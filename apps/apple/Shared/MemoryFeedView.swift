@@ -61,7 +61,7 @@ struct MemoryFeedView: View {
             }
             projectStrip
             if let selected {
-                if selected.kind == "project" {
+                if selected.kind == "project" || (selected.kind == "daily" && !(selected.merged ?? []).isEmpty) {
                     MemoryProjectMenu(model: model, project: selected)
                 }
                 let filtered = entries.filter { $0.project == selected.key }

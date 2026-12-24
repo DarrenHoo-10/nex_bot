@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Ellipsis, FolderInput, GitMerge, Pencil, Plus, Shield, Trash2 } from "lucide-react";
+import { Ellipsis, FolderInput, GitMerge, Pencil, Plus, Shield, Split, Trash2, Undo2 } from "lucide-react";
 import type { MemoryDetail, MemoryEntry, MemoryFeed, MemoryProject } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
@@ -18,7 +18,7 @@ const needsEditableText = (item: MemoryEntry | MemoryDetail) => !isDetail(item) 
   item.id.startsWith("note:") ||
   item.id.startsWith("memory:") ||
   item.id.startsWith("core:") ||
-  (item.id.startsWith("document:") && (item.conclusion.endsWith("…") || item.title.endsWith("…")))
+  item.id.startsWith("document:")
 );
 
 type ActionDialog =
@@ -29,7 +29,7 @@ type ActionDialog =
   | { kind: "merge"; project: MemoryProject; into: MemoryProject }
   | { kind: "share"; documentId: string };
 type MenuTarget = { item: MemoryEntry | MemoryDetail; page?: MemoryDetail["page"] } | { project: MemoryProject };
-type Menu = { anchor: HTMLButtonElement; target: MenuTarget; picking?: boolean };
+type Menu = { anchor: HTMLButtonElement; target: MenuTarget; sub?: "pick" | "unmerge" };
 type Notice = { text: string; undo?(): void };
 type Options = {
   feed?: MemoryFeed;
@@ -163,7 +163,15 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
       } };
     }, "name" in to);
   }
-  function save(action: ActionDialog, text: string, project?: string) {
+  function unmerge(source: { key: string; name: string }) {
+    return run(async signal => {
+      await flush();
+      if (signal.aborted) return;
+      await postLibrary("project-unmerge", { key: source.key }, signal);
+      return { text: `已拆出「${source.name}」` };
+    });
+  }
+  function save(action: ActionDialog, text: string, project?: string, replace?: boolean) {
     if (action.kind === "move") return move(action.item, { name: text });
     return run(async signal => {
       switch (action.kind) {
@@ -171,7 +179,7 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
           await postLibrary("memory-add", { text, project }, signal);
           return { text: "已记下" };
         case "fix": {
-          const { id } = await postLibrary("memory-fix", { id: action.item.id, text }, signal);
+          const { id } = await postLibrary("memory-fix", { id: action.item.id, text, ...(replace ? { replace: true } : {}) }, signal);
           if (!signal.aborted) replaced(action.item.id, id);
           return { text: "已改正" };
         }
@@ -182,8 +190,14 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
           await flush();
           if (signal.aborted) return;
           await postLibrary("project-merge", { key: action.project.key, into: action.into.key }, signal);
-          notify(undefined);
-          break;
+          return {
+            text: `已并入「${action.into.name}」`,
+            undo() {
+              void run(async next => {
+                await postLibrary("project-unmerge", { key: action.project.key }, next);
+              });
+            },
+          };
         case "delete":
           await flush();
           if (signal.aborted) return;
@@ -199,7 +213,7 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
     setMenu(undefined);
   }
   function back() {
-    if (menu?.picking) setMenu({ ...menu, picking: false });
+    if (menu?.sub) setMenu({ ...menu, sub: undefined });
     else if (menu) closeMenu();
     else if (dialog) { if (!busy) setDialog(undefined); }
     else return false;
@@ -208,6 +222,7 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
   function more(target: MenuTarget) {
     const label = "item" in target ? "更多" : "项目操作";
     if ("item" in target && !target.item.can.length && !target.page) return null;
+    if ("project" in target && target.project.kind !== "project" && !target.project.merged?.length) return null;
     const expanded = menu && ("item" in target
       ? "item" in menu.target && menu.target.item.id === target.item.id
       : "project" in menu.target && menu.target.project.key === target.project.key);
@@ -233,7 +248,7 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
   }, [dialog]);
   const layers = <>
     {menu && <ActionMenu menu={menu} projects={projects} close={closeMenu} back={back}
-      pick={() => setMenu({ ...menu, picking: true })} remove={remove} move={move} show={show}/>}
+      openSub={sub => setMenu({ ...menu, sub })} remove={remove} move={move} unmerge={unmerge} show={show}/>}
     {dialog && (dialog.kind === "share" ? <LibraryShare documentId={dialog.documentId} close={close} checkAccess={checkAccess}/>
       : <ActionForm key={dialog.kind + ("item" in dialog ? ":" + dialog.item.id : "project" in dialog && dialog.project ? ":" + dialog.project.key : "")}
           action={dialog} projects={projects} busy={busy} error={error} close={close} save={save} checkAccess={checkAccess}/>)}
@@ -249,44 +264,54 @@ export function useMemoryActions({ feed, refresh, replaced, checkAccess }: Optio
   return { layers, hidden, reset, flush, cancelPending, more, back, run, busy, notify, add: (project?: MemoryProject) => show({ kind: "add", project }) };
 }
 
-function ActionMenu({ menu, projects, close, back, pick, remove, move, show }: {
-  menu: Menu; projects: MemoryProject[]; close(): void; back(): void; pick(): void; remove(id: string): void;
-  move(item: MemoryEntry, to: { project: string }): void; show(dialog: ActionDialog): void;
+function ActionMenu({ menu, projects, close, back, openSub, remove, move, unmerge, show }: {
+  menu: Menu; projects: MemoryProject[]; close(): void; back(): void; openSub(sub: "pick" | "unmerge"): void; remove(id: string): void;
+  move(item: MemoryEntry, to: { project: string }): void; unmerge(source: { key: string; name: string }): void; show(dialog: ActionDialog): void;
 }) {
-  const { target, anchor, picking } = menu;
+  const { target, anchor, sub } = menu;
   const panel = useRef<HTMLDivElement>(null);
   useAnchoredPopover(true, panel, () => anchor, () => [anchor], close, 196, "end");
   useLayoutEffect(() => {
     panel.current?.querySelector("button")?.focus({ preventScroll: true });
-  }, [picking]);
-  const entries: { label: string; icon: ReactNode; action(): void; danger?: boolean }[] = [];
+  }, [sub]);
+  const entries: { label: string; icon: ReactNode; action(): void; danger?: boolean; submenu?: boolean }[] = [];
   const item = "item" in target ? target.item : undefined;
   const project = "project" in target ? target.project : undefined;
   const destinations = withDaily(projects).filter(p => p.kind !== "me" && p.key !== (item?.project ?? project?.key));
-  if (picking) {
+  if (sub === "pick") {
     for (const into of destinations) entries.push({ label: into.name, icon: <FeltLibraryMark cover={into.cover} size={22}/>, action() {
       if (item) move(item, { project: into.key });
       if (project) show({ kind: "merge", project, into });
     } });
     if (item) entries.push({ label: "新项目", icon: <Plus size={17}/>, action: () => show({ kind: "move", item }) });
+  } else if (sub === "unmerge") {
+    for (const source of project?.merged ?? []) {
+      entries.push({ label: source.name, icon: <Undo2 size={17}/>, action: () => unmerge(source) });
+    }
   } else if (item) {
     if (item.can.includes("fix")) entries.push({ label: "改正", icon: <Pencil size={17}/>, action: () => show({ kind: "fix", item }) });
-    if (item.can.includes("move")) entries.push({ label: "换项目", icon: <FolderInput size={17}/>, action: pick });
+    if (item.can.includes("move")) entries.push({ label: "换项目", icon: <FolderInput size={17}/>, action: () => openSub("pick"), submenu: true });
     const page = "page" in target && target.page;
     if (page) entries.push({ label: "可用范围", icon: <Shield size={17}/>, action: () => show({ kind: "share", documentId: page.documentId }) });
     if (item.can.includes("delete")) entries.push({ label: "删除", icon: <Trash2 size={17}/>, action: () => remove(item.id), danger: true });
   } else if (project) {
-    entries.push({ label: "改名", icon: <Pencil size={17}/>, action: () => show({ kind: "rename", project }) });
-    if (destinations.length) entries.push({ label: "并入其他项目", icon: <GitMerge size={17}/>, action: pick });
-    entries.push({ label: "删除", icon: <Trash2 size={17}/>, action: () => show({ kind: "delete", project }), danger: true });
+    if (project.kind === "project") {
+      entries.push({ label: "改名", icon: <Pencil size={17}/>, action: () => show({ kind: "rename", project }) });
+      if (destinations.length) entries.push({ label: "并入其他项目", icon: <GitMerge size={17}/>, action: () => openSub("pick"), submenu: true });
+    }
+    if (project.merged?.length) entries.push({ label: "拆开已合并项目", icon: <Split size={17}/>, action: () => openSub("unmerge"), submenu: true });
+    if (project.kind === "project") {
+      entries.push({ label: "删除", icon: <Trash2 size={17}/>, action: () => show({ kind: "delete", project }), danger: true });
+    }
   }
-  return <div ref={panel} popover="manual" className="lib-action-menu" role="menu" aria-label={picking ? "选择项目" : "更多"}
+  const menuLabel = sub === "pick" ? "选择项目" : sub === "unmerge" ? "拆开已合并项目" : "更多";
+  return <div ref={panel} popover="manual" className="lib-action-menu" role="menu" aria-label={menuLabel}
     onKeyDown={event => {
       const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
       const i = buttons.indexOf(event.target as HTMLButtonElement);
       if (event.key === "Tab") { close(); return; }
-      if (event.key === "Escape" || (picking && event.key === "ArrowLeft")) back();
-      else if (event.key === "ArrowRight" && entries[i]?.action === pick) pick();
+      if (event.key === "Escape" || (sub && event.key === "ArrowLeft")) back();
+      else if (event.key === "ArrowRight" && entries[i]?.submenu) entries[i].action();
       else if (event.key === "Home") buttons[0]?.focus();
       else if (event.key === "End") buttons.at(-1)?.focus();
       else if (event.key === "ArrowDown" || event.key === "ArrowUp") buttons[(i + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
@@ -294,18 +319,21 @@ function ActionMenu({ menu, projects, close, back, pick, remove, move, show }: {
       event.preventDefault();
       event.stopPropagation();
     }}>
-    {entries.map(({ label, icon, danger, action }, i) => <button key={i} type="button" tabIndex={-1} role="menuitem"
-      title={label} data-danger={danger} onClick={() => { if (action !== pick) close(); action(); }}>{icon}<span>{label}</span></button>)}
+    {entries.map(({ label, icon, danger, submenu, action }, i) => <button key={i} type="button" tabIndex={-1} role="menuitem"
+      title={label} data-danger={danger} onClick={() => { if (!submenu) close(); action(); }}>{icon}<span>{label}</span></button>)}
   </div>;
 }
 
 function ActionForm({ action, projects, close, save, busy, error, checkAccess }: {
   action: Exclude<ActionDialog, { kind: "share" }>; projects: MemoryProject[]; close(): void; busy: boolean; error: string;
-  save(action: ActionDialog, text: string, project?: string): Promise<void>; checkAccess(error: unknown): boolean;
+  save(action: ActionDialog, text: string, project?: string, replace?: boolean): Promise<void>; checkAccess(error: unknown): boolean;
 }) {
   const choices = withDaily(projects);
   const needsFullText = action.kind === "fix" && needsEditableText(action.item);
   const fixId = action.kind === "fix" ? action.item.id : "";
+  const [hasEditableText, setHasEditableText] = useState(
+    () => action.kind === "fix" && !needsFullText && isDetail(action.item) && action.item.editableText !== undefined,
+  );
   const [text, setText] = useState(() => {
     if (action.kind === "fix") {
       if (needsFullText) return "";
@@ -327,6 +355,7 @@ function ActionForm({ action, projects, close, save, busy, error, checkAccess }:
     void api<MemoryDetail>(`memory/library/memory?id=${encodeURIComponent(fixId)}`, undefined, signal)
       .then(detail => {
         if (signal.aborted) return;
+        setHasEditableText(detail.editableText !== undefined);
         setText(detail.editableText ?? (detail.conclusion || detail.title));
         setLoading(false);
       })
@@ -348,11 +377,13 @@ function ActionForm({ action, projects, close, save, busy, error, checkAccess }:
       onClose={close} busy={busy} error={error}/>;
   }
   const title = { add: "记一条", fix: "改正", move: "新项目", rename: "改名" }[action.kind];
+  const rows = action.kind === "fix" ? Math.min(10, Math.max(4, text.split("\n").length + 1)) : 4;
+  const shouldReplace = action.kind === "fix" && action.item.id.startsWith("document:") && hasEditableText;
   return <Dialog open title={title} className="lib-action-form" busy={busy} onClose={close}>
-    <form ref={form} onSubmit={event => { event.preventDefault(); if (!loading && !loadError && text.trim()) void save(action, text.trim(), project); }}>
+    <form ref={form} onSubmit={event => { event.preventDefault(); if (!loading && !loadError && text.trim()) void save(action, text.trim(), project, shouldReplace); }}>
       {action.kind === "move" || action.kind === "rename"
         ? <input autoFocus aria-label="项目名" placeholder="项目名" maxLength={24} value={text} disabled={busy} onChange={e => setText(e.target.value)}/>
-        : <textarea autoFocus aria-label={title} placeholder={loading ? "正在读取完整内容…" : "写一句话"} value={text} disabled={busy || loading || !!loadError} onChange={e => setText(e.target.value)}/>}
+        : <textarea autoFocus rows={rows} aria-label={title} placeholder={loading ? "正在读取完整内容…" : "写一句话"} value={text} disabled={busy || loading || !!loadError} onChange={e => setText(e.target.value)}/>}
       {(loadError || error) && <p role="alert" className="lib-editor-error">
         {loadError || error}
         {loadError && <> <button type="button" className="lib-link" disabled={loading} onClick={() => retryLoad(n => n + 1)}>重试</button></>}

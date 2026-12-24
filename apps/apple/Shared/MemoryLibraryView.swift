@@ -390,6 +390,7 @@ final class LibraryModel {
     var deletions: LibraryDeletions { workspace.libraryDeletions }
     var form: MemoryForm?
     var moveUndo: MemoryMoveUndo?
+    var mergeUndo: MemoryMergeUndo?
     var writing = false
     var mutation = 0
     @ObservationIgnored var pendingReplacement: (from: String, to: String)?
@@ -423,6 +424,7 @@ final class LibraryModel {
         stopped = true
         form = nil
         moveUndo = nil
+        mergeUndo = nil
         pendingReplacement = nil
         notice = nil
         version += 1
@@ -442,6 +444,7 @@ final class LibraryModel {
         notice = nil
         form = nil
         moveUndo = nil
+        mergeUndo = nil
         pendingReplacement = nil
         failure = denied ? "无权查看知识库" : "知识库已变化，请重新读取"
         feed = nil

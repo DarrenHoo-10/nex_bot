@@ -7,6 +7,7 @@ struct MemoryDetailView: View {
     let back: () -> Void
 
     @State private var detail: MemoryDetail?
+    @State private var loadedRequest: [String] = []
     @State private var failure: String?
     @State private var retry = 0
     @State private var sharing: LibraryShareTarget?
@@ -70,9 +71,11 @@ struct MemoryDetailView: View {
             guard !Task.isCancelled, model.current, key == request else { return }
             guard next.entry.id == summary.id else { failure = "记忆已失效"; return }
             detail = next
+            loadedRequest = key
         } catch {
             guard !model.handle(error), key == request else { return }
             detail = nil
+            loadedRequest = []
             let wrapped = CoreError.wrap(error)
             if wrapped.status == 404 || wrapped.status == 410 {
                 failure = "记忆已失效"
@@ -106,14 +109,15 @@ struct MemoryDetailView: View {
                 .frame(width: 40, height: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(item.saved ? "取消收藏" : "收藏")
             .help(item.saved ? "取消收藏" : "收藏").disabled(model.writing)
+        let editableText = loadedRequest == request ? detail?.editableText : nil
         if let page = detail?.page {
             Button { edit(page) } label: {
                 Image(systemName: "pencil").frame(width: 40, height: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain).disabled(opening || model.writing).accessibilityLabel("编辑").help("编辑")
-            MemoryEntryMenu(model: model, entry: item, editableText: detail?.editableText) { sharing = LibraryShareTarget(id: page.documentId) }
+            MemoryEntryMenu(model: model, entry: item, editableText: editableText) { sharing = LibraryShareTarget(id: page.documentId) }
         } else {
-            MemoryEntryMenu(model: model, entry: item, editableText: detail?.editableText)
+            MemoryEntryMenu(model: model, entry: item, editableText: editableText)
         }
     }
 

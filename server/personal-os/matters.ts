@@ -25,7 +25,7 @@ export interface MatterPage {
 }
 export interface SavedMatter extends MatterPage {
   projectKey: string; bookId: string; bookSlug: string;
-  id: string; version: number; updatedAt: number; autoVersion: number; edits: { kept?: string[]; deleted?: string[]; overflow?: number };
+  id: string; version: number; updatedAt: number; autoVersion: number; edits: { kept?: string[]; deleted?: string[]; overflow?: number; fixedAt?: number };
 }
 
 /** The matter pages of one project, or of all of them. */

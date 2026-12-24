@@ -2,7 +2,7 @@ import { jsonObject } from './assistant-model.ts';
 import type { MemoryModule } from './memory.ts';
 import { RequestDropped } from './memory-organizer.ts';
 import {
-  DAILY, emptyBook, folderKeyOf, matterBookDeleted, mergeProjects, moveMatter, namedProject, newRepositories, plainName, projectBooks, projectResolver, renameProject,
+  DAILY, emptyBook, folderKeyOf, matterBook, matterBookDeleted, mergeProjects, moveMatter, moveProjectNotes, namedProject, newRepositories, plainName, projectBooks, projectResolver, renameProject,
   type ProjectBook,
 } from './matter-projects.ts';
 import { matterPages, unsafeMatter, type SavedMatter } from './matters.ts';
@@ -31,10 +31,8 @@ export function copies(a: string, b: string) {
   return short.length >= 3 && long.startsWith(short) && COPY_SUFFIX.test(long.slice(short.length));
 }
 
-/** The books of that time that still carry their folder's name, with where the sessions of the folder belong now. */
-function formerBooks(store: CoreStore) {
-  const since = Number(store.get('SELECT since FROM matter_sorting WHERE id=1')?.since ?? 0);
-  const old = new Set(store.all('SELECT id FROM kb_books WHERE created_at<?', since).map((row) => String(row.id)));
+/** Counts which project each session folder resolves to now, across all coding sessions. */
+function sessionFolderTargets(store: CoreStore) {
   const resolve = projectResolver(store), folders = new Map<string, Map<string | null, number>>();
   for (const row of store.all('SELECT device_id,cwd,repo_root FROM cli_agent_sessions')) {
     const folder = folderKeyOf(row.cwd), project = resolve(row.cwd, row.repo_root, row.device_id);
@@ -42,6 +40,13 @@ function formerBooks(store: CoreStore) {
     const targets = folders.get(folder) ?? new Map<string | null, number>();
     folders.set(folder, targets.set(project, (targets.get(project) ?? 0) + 1));
   }
+  return folders;
+}
+
+/** The books of that time that still carry their folder's name, with where the sessions of the folder belong now. */
+function formerBooks(store: CoreStore, folders = sessionFolderTargets(store)) {
+  const since = Number(store.get('SELECT since FROM matter_sorting WHERE id=1')?.since ?? 0);
+  const old = new Set(store.all('SELECT id FROM kb_books WHERE created_at<?', since).map((row) => String(row.id)));
   return projectBooks(store).filter((book) => old.has(book.id) && book.key !== DAILY && book.name === book.key)
     .map((book) => ({ book, targets: folders.get(book.key) }));
 }
@@ -51,21 +56,37 @@ export async function regroupMatters(memory: MemoryModule, ask: Ask, at: number,
   const { store, kb } = memory;
   // Which repository a worktree belongs to can become known at any time: the device tells it with its sessions.
   store.transaction(() => {
-    for (const { book, targets } of formerBooks(store)) {
-      if (!targets || targets.has(book.key)) continue;
+    const folders = sessionFolderTargets(store);
+    const oldBooks = new Map(formerBooks(store, folders).map(({ book }) => [book.key, book]));
+    for (const [folder, targets] of folders) {
+      if (folder === DAILY || targets.has(folder)) continue;
       const [target] = [...targets].filter(([key]) => key !== null).sort((a, b) => b[1] - a[1])[0] ?? [];
-      if (target && !matterBookDeleted(store, target)) emptyBook(kb, book, target);
+      if (!target || matterBookDeleted(store, target)) continue;
+      const book = oldBooks.get(folder);
+      if (book) emptyBook(kb, book, target);
+      if (book || !matterBook(store, folder)) moveProjectNotes(store, folder, target);
     }
   });
   const state = store.get('SELECT * FROM matter_sorting WHERE id=1');
   if (!state || state.done_at || Number(state.next_at) > at || !enabled()) return;
-  const former = formerBooks(store);
-  const loose = new Set(former.filter(({ targets }) => targets && [...targets.keys()].every((key) => key === null)).map(({ book }) => book.key));
+  const since = Number(state.since ?? 0);
+  const folders = sessionFolderTargets(store);
+  const looseFolders = new Set([...folders].filter(([folder, targets]) =>
+    folder !== DAILY && targets.size > 0 && [...targets.keys()].every((key) => key === null)
+  ).map(([folder]) => folder));
+  const former = formerBooks(store, folders);
+  const loose = new Set(former.filter(({ book }) => looseFolders.has(book.key)).map(({ book }) => book.key));
   const unknown = new Set(former.filter(({ targets }) => !targets).map(({ book }) => book.key));
   const pages = matterPages(store).filter((page) => (loose.has(page.projectKey) || unknown.has(page.projectKey)) && !unsafeMatter(page.title) && !unsafeMatter(page.conclusion));
   const done = () => store.run('UPDATE matter_sorting SET done_at=?,failures=0,next_at=0 WHERE id=1', at);
   // Pages with nothing the model may see, or that it said nothing about, still leave a book named after a chat folder.
-  const rest = () => store.transaction(() => { for (const { book } of formerBooks(store)) if (loose.has(book.key)) emptyBook(kb, book, DAILY); });
+  const rest = () => store.transaction(() => {
+    const currentFolders = sessionFolderTargets(store);
+    for (const { book } of formerBooks(store, currentFolders)) if (loose.has(book.key)) emptyBook(kb, book, DAILY);
+    for (const folder of looseFolders) {
+      if (!matterBook(store, folder)) moveProjectNotes(store, folder, DAILY, { before: since });
+    }
+  });
   if (!pages.length && former.length < 2) { rest(); done(); return; }
   try {
     for (let from = 0; from === 0 || from < pages.length; from += CHUNK) await sort(memory, ask, pages.slice(from, from + CHUNK), former.map(({ book }) => book), loose, at, enabled);

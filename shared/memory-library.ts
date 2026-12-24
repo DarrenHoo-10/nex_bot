@@ -134,6 +134,7 @@ export interface MemoryProject {
   name: string;
   cover: LibraryCover;
   count: number;
+  merged?: { key: string; name: string }[];
 }
 export type MemoryAction = "fix" | "move" | "delete";
 export interface MemoryEntry {
@@ -177,7 +178,7 @@ export interface MemoryDetail extends MemoryEntry {
   sections: { title: string; lines: MemoryLine[] }[];
   blocks: LibraryBlock[];
   origins: MemoryOrigin[];
-  /** Unclipped text for entries whose `memory-fix` replaces the whole body. */
+  /** Unclipped editable text for fixable entries (all fixable matter pages, notes, memories and core lines). */
   editableText?: string;
   /** Its page in a book: what the editor and sharing work on. */
   page?: { bookId: string; chapterId: string; documentId: string };
@@ -216,7 +217,7 @@ export interface LibraryRequests {
   /** Without `project` it is kept as loose. Key `me` keeps it as a fact about the user. */
   "memory-add": { body: { text: string; project?: string }; response: { ok: true; id: string } };
   /** Replaces what the memory says. The id can change. */
-  "memory-fix": { body: { id: string; text: string }; response: { ok: true; id: string } };
+  "memory-fix": { body: { id: string; text: string; replace?: boolean }; response: { ok: true; id: string } };
   /** To an existing project by key, or to a new one by name. */
   "memory-move": { body: { id: string; project?: string; name?: string }; response: { ok: true; project: string } };
   "memory-save": { body: { id: string; saved: boolean }; response: { ok: true } };
@@ -225,6 +226,7 @@ export interface LibraryRequests {
   "memory-delete": { body: { id: string }; response: { ok: true } };
   "project-update": { body: { key: string; name?: string; cover?: LibraryCover }; response: { ok: true } };
   "project-merge": { body: { key: string; into: string }; response: { ok: true } };
+  "project-unmerge": { body: { key: string }; response: { ok: true; key: string } };
   "project-delete": { body: { key: string }; response: { ok: true } };
   shelf: { response: MemoryShelf };
   book: { query: { bookId: string }; response: LibraryBook };

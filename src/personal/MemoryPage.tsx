@@ -13,7 +13,7 @@ export function MemoryPage({ entry, projects, actions, close, edit, checkAccess,
   entry: MemoryEntry; projects: MemoryProject[]; actions: MemoryActions;
   close(): void; edit(target: EditTarget): void; checkAccess(error: unknown): boolean; openCliSession?(key: string): void;
 }) {
-  const [detail, setDetail] = useState<MemoryDetail>();
+  const [loaded, setLoaded] = useState<{ entry: MemoryEntry; detail: MemoryDetail }>();
   const [error, setError] = useState("");
   const [attempt, retry] = useState(0);
   const [editing, setEditing] = useState(false);
@@ -29,17 +29,17 @@ export function MemoryPage({ entry, projects, actions, close, edit, checkAccess,
     const { signal } = controller;
     setError("");
     void api<MemoryDetail>(`memory/library/memory?id=${encodeURIComponent(id)}`, undefined, signal)
-      .then(value => { if (!signal.aborted) setDetail(value); })
+      .then(value => { if (!signal.aborted) setLoaded({ entry, detail: value }); })
       .catch((failure: unknown) => {
         if (signal.aborted || checkAccess(failure)) return;
-        setDetail(undefined);
+        setLoaded(undefined);
         setError(userErrorText(failure, "记忆读取失败"));
       });
     return () => controller.abort();
   }, [id, entry, attempt, checkAccess]);
+  const detail = loaded?.detail;
   const item = detail ?? entry;
-  const freshDetail = detail && detail.id === entry.id && detail.updatedAt === entry.updatedAt &&
-    detail.title === entry.title && detail.conclusion === entry.conclusion ? detail : undefined;
+  const freshDetail = loaded?.entry === entry ? loaded.detail : undefined;
   const page = detail?.page;
   const name = projects.find(p => p.key === item.project)?.name ?? "记忆";
   async function openEditor() {
@@ -67,7 +67,7 @@ export function MemoryPage({ entry, projects, actions, close, edit, checkAccess,
         <button className="lib-icon lib-star" type="button" aria-pressed={item.saved} aria-label={item.saved ? "取消收藏" : "收藏"}
           disabled={actions.busy} onClick={() => void actions.run(async signal => {
             await postLibrary("memory-save", { id, saved: !item.saved }, signal);
-            if (!signal.aborted) setDetail(value => value && { ...value, saved: !item.saved });
+            if (!signal.aborted) setLoaded(value => value && { ...value, detail: { ...value.detail, saved: !item.saved } });
           })}><Star size={18}/></button>
         {page && <button className="lib-icon" type="button" aria-label="编辑" disabled={editing || actions.busy}
           onClick={() => void openEditor()}><Pencil size={17}/></button>}
@@ -80,7 +80,7 @@ export function MemoryPage({ entry, projects, actions, close, edit, checkAccess,
       {item.open && <div className="lib-outstanding"><span translate="no">还差：{item.open}</span>
         <button type="button" disabled={actions.busy} onClick={() => void actions.run(async signal => {
           await postLibrary("memory-done", { id }, signal);
-          if (!signal.aborted) setDetail(value => value && { ...value, open: "" });
+          if (!signal.aborted) setLoaded(value => value && { ...value, detail: { ...value.detail, open: "" } });
         })}>已解决</button>
       </div>}
       {detail && (detail.sections.length ? detail.sections.map((section, i) => <section key={i} translate="no">

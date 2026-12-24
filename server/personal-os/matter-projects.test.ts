@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { LibraryRequests } from '../../shared/memory-library.ts';
+import { identity, validateMatter } from './matter-builder.ts';
 import { looseFolder, matterBookDeleted, projectBooks, projectOf, projectResolver } from './matter-projects.ts';
 import { copies } from './matter-regroup.ts';
 import { importMatters, matterPages, Matters } from './matters.ts';
@@ -148,11 +149,14 @@ it('lists every kind of memory once and lets the owner correct, move, settle and
   await post('memory-done', { id: page.id });
   const detail = get('memory', { id: page.id });
   expect(detail).toMatchObject({ title: '推送失败', conclusion: '证书和配置都要换', open: '' });
-  expect(detail.sections).toEqual([{ title: '已定的', lines: [
-    { text: '证书过期', label: '你定的', mine: true }, { text: '证书和配置都要换', label: '你定的', mine: true },
-  ] }]);
-  // The correction is the owner's line: automatic upkeep keeps it.
-  expect(matterPages(db, 'shop')[0].edits.kept?.length).toBeGreaterThan(0);
+  expect(detail.sections).toEqual([]);
+  expect(detail.editableText).toBe('- 证书和配置都要换');
+  // The correction removes the old conclusion wording and records kept/deleted/fixedAt.
+  const updatedPage = matterPages(db, 'shop')[0];
+  expect(updatedPage.body).not.toContain('证书过期');
+  expect(updatedPage.edits.kept?.length).toBeGreaterThan(0);
+  expect(updatedPage.edits.deleted?.length).toBeGreaterThan(0);
+  expect(updatedPage.edits.fixedAt).toBeGreaterThan(0);
 
   const { id: line } = await post('memory-add', { text: '回复用中文', project: 'me' });
   const { id: fixed } = await post('memory-fix', { id: line, text: '回复一律用中文' });
@@ -252,9 +256,9 @@ it('preserves multi-fact pages on fix, returns full editableText, handles @me an
   const { id: multi } = await post('memory-add', { text: '1. 第一条\n2. 第二条', project: '日常' });
   const multiDetail = get('memory', { id: multi });
   expect(multiDetail.title).toBe('第一条');
-  expect(multiDetail.editableText).toBeUndefined();
+  expect(multiDetail.editableText).toBe('- 第一条\n- 第二条');
   await post('memory-fix', { id: multi, text: '补充第三条' });
-  expect(get('memory', { id: multi }).sections[0].lines.map(l => l.text)).toEqual(['第一条', '第二条', '补充第三条']);
+  expect(get('memory', { id: multi }).sections[0].lines.map(l => l.text)).toEqual(['第二条', '补充第三条']);
   await expect(post('memory-fix', { id: multi, text: '** **' })).rejects.toThrow('请写一句话');
 
   const longNote = '长笔记'.repeat(60);
@@ -303,4 +307,152 @@ it('preserves multi-fact pages on fix, returns full editableText, handles @me an
   await post('project-delete', { key: 'noteonly' });
   expect(matterBookDeleted(db, 'noteonly')).toBe(true);
   await expect(post('memory-move', { id: alphaEntry.id, project: 'noteonly', name: 'noteonly' })).rejects.toThrow('已删除');
+});
+
+it('replaces multi-fact pages cleanly on memory-fix(replace:true) and blocks auto-upkeep rollback', async () => {
+  const { db, get, post } = fixture();
+  db.run('UPDATE matter_sorting SET done_at=1');
+  importMatters(db, { projectKey: 'shop', coveredUntil: at, pages: [{
+    slug: 'deploy', title: '发布策略', aliases: [], conclusion: '端口用 8080',
+    open: '确认是否启用重试', ongoing: true, concludedAt: at - 1000, turns: [], absorbed: [],
+    body: [
+      '## 已定的',
+      '- 先做隔离演练（查明 12-18）[T1]',
+      '- 端口用 8080（查明 12-19）',
+      '',
+      '## 没定的',
+      '- 确认是否启用重试（建议，用户未定 12-19）',
+    ].join('\n'),
+  }] });
+
+  const entry = get('memories').items.find(item => item.title === '发布策略')!;
+  const before = get('memory', { id: entry.id });
+  expect(before.editableText).toBe([
+    '## 已定的',
+    '- 先做隔离演练',
+    '- 端口用 8080',
+    '',
+    '## 没定的',
+    '- 确认是否启用重试',
+  ].join('\n'));
+
+  await post('memory-fix', {
+    id: entry.id,
+    replace: true,
+    text: '## 已定的\n- 先做隔离演练\n- 端口改为 443\n\n## 没定的\n',
+  });
+
+  const saved = matterPages(db, 'shop').find(page => page.slug === 'deploy')!;
+  expect(saved.body).toContain('- 先做隔离演练（查明 12-18）[T1]');
+  expect(saved.body).toContain('- 端口改为 443（用户定 ');
+  expect(saved.body).not.toContain('端口用 8080');
+  expect(saved.body).not.toContain('确认是否启用重试');
+  expect(saved.body).not.toContain('## 没定的');
+  expect(saved.conclusion).toBe('端口改为 443');
+  expect(saved.open).toBe('');
+  expect(saved.ongoing).toBe(false);
+  expect(saved.edits.deleted).toContain(identity('- 端口用 8080'));
+  expect(saved.edits.deleted).toContain(identity('- 确认是否启用重试'));
+  expect(saved.edits.kept).toContain(identity('- 端口改为 443'));
+  expect(saved.edits.fixedAt).toBeGreaterThan(0);
+
+  // Subsequent auto-upkeep cannot re-add deleted facts or roll back the fixed conclusion/open.
+  const fixedAt = saved.edits.fixedAt!;
+  const attempt = validateMatter(
+    {
+      action: 'update', slug: 'deploy', conclusion: '端口用 8080', open: '确认是否启用重试', ongoing: true,
+      edits: [{ op: 'add', section: '已定的', text: '端口用 8080', label: '查明', turns: ['T1'], quote: '' }],
+    },
+    new Map([['T1', { ref: 'cli:s:t1', at: fixedAt + 1000 }]]),
+    saved,
+  );
+  expect(attempt.changed).toBe(false);
+  expect(attempt.page.conclusion).toBe('端口改为 443');
+  expect(attempt.page.open).toBe('');
+  expect(attempt.page.ongoing).toBe(false);
+  expect(attempt.page.body).toBe(saved.body);
+
+  // Delete-only fix that removes the current conclusion falls back to the first remaining fact.
+  await post('memory-fix', { id: entry.id, replace: true, text: '- 先做隔离演练' });
+  const afterDeleteOnly = matterPages(db, 'shop').find(page => page.slug === 'deploy')!;
+  expect(afterDeleteOnly.conclusion).toBe('先做隔离演练');
+  expect(afterDeleteOnly.edits.deleted).toContain(identity('- 端口改为 443'));
+});
+
+it('migrates workspace_memories rules from worktree and loose folders during regroup and surfaces them in autoContext', async () => {
+  const { db, memory, session, tick } = fixture();
+  session('repo', '/Users/me/work/shop', '/Users/me/work/shop');
+  session('wt', '/Users/me/wt/feat-rules', '/Users/me/work/shop');
+  session('loose', '/Users/me');
+
+  // Worktree folder has no kb_books at all, only a legacy project rule.
+  const wtRule = memory.unified.createSync({ scope: 'project', projectKey: 'feat-rules', kind: 'rule', title: '先跑静态检查', content: '推送前先跑静态检查' }).item.id;
+  // Loose folder has a pre-upgrade rule (created_at < since) and a post-upgrade note.
+  const oldLooseRule = memory.unified.createSync({ scope: 'project', projectKey: 'me', kind: 'rule', title: '回复一律用中文', content: '所有回复一律用中文' }).item.id;
+  db.run('UPDATE workspace_memories SET created_at=1 WHERE id=?', oldLooseRule);
+  const newLooseRule = memory.unified.createSync({ scope: 'project', projectKey: 'me', kind: 'rule', title: '新规则不动', content: '升级后的笔记保留' }).item.id;
+  const since = Number(db.get('SELECT since FROM matter_sorting WHERE id=1')?.since ?? 0);
+  db.run('UPDATE workspace_memories SET created_at=? WHERE id=?', since + 10_000, newLooseRule);
+
+  await tick(() => '{"projects":[],"items":[]}');
+
+  expect(db.get('SELECT scope,project_key FROM workspace_memories WHERE id=?', wtRule)).toEqual({ scope: 'project', project_key: 'shop' });
+  expect(db.get('SELECT project_key FROM workspace_memory_search WHERE memory_id=?', wtRule)).toEqual({ project_key: 'shop' });
+  expect(db.get('SELECT scope,project_key FROM workspace_memories WHERE id=?', oldLooseRule)).toEqual({ scope: 'workspace', project_key: null });
+  expect(db.get('SELECT project_key FROM workspace_memory_search WHERE memory_id=?', oldLooseRule)).toEqual({ project_key: '' });
+  expect(db.get('SELECT scope,project_key FROM workspace_memories WHERE id=?', newLooseRule)).toEqual({ scope: 'project', project_key: 'me' });
+
+  const ctx = await new NexAgentMemory(db, memory).autoContext('/Users/me/work/shop');
+  expect(ctx).toContain('先跑静态检查');
+  expect(ctx).toContain('回复一律用中文');
+});
+
+it('exposes merged sources in memoryFeed and unmerges projects with pages, notes, cover and child aliases', async () => {
+  const { db, memory, former, get, post, titles } = fixture();
+  former('shop', { slug: 'push', title: '推送失败', conclusion: '证书过期' });
+  former('barko', { slug: 'walk', title: '遛狗', conclusion: '早晚各一次' });
+  former('puppy', { slug: 'food', title: '狗粮', conclusion: '换低敏配方' });
+  former('solo', { slug: 'misc', title: '临时备忘', conclusion: '周五整理' });
+  db.run('UPDATE matter_sorting SET done_at=1');
+
+  await post('project-update', { key: 'shop', name: '小店' });
+  await post('project-update', { key: 'barko', name: '巴克', cover: 'tech' });
+  const barkoNote = memory.unified.createSync({ scope: 'project', projectKey: 'barko', kind: 'rule', title: '牵绳规则', content: '出门必牵绳' }).item.id;
+  const soloNote = memory.unified.createSync({ scope: 'project', projectKey: 'solo', kind: 'rule', title: '备忘规则', content: '每天清理' }).item.id;
+
+  // Chained merge: puppy -> barko -> shop
+  await post('project-merge', { key: 'puppy', into: 'barko' });
+  expect(get('memories').projects.find(p => p.key === 'barko')?.merged).toEqual([{ key: 'puppy', name: 'puppy' }]);
+
+  await post('project-merge', { key: 'barko', into: 'shop' });
+  expect(get('memories').projects.find(p => p.key === 'shop')?.merged).toEqual([
+    { key: 'barko', name: '巴克' },
+    { key: 'puppy', name: 'puppy' },
+  ]);
+  expect(db.get('SELECT scope,project_key FROM workspace_memories WHERE id=?', barkoNote)).toEqual({ scope: 'project', project_key: 'shop' });
+
+  // Unmerge barko from shop: restores book name, cover, pages, notes and child alias puppy -> barko.
+  const unmerged = await post('project-unmerge', { key: 'barko' });
+  expect(unmerged).toEqual({ ok: true, key: 'barko' });
+  expect(db.get("SELECT target FROM matter_aliases WHERE project_key='barko'")).toBeUndefined();
+  expect(db.get("SELECT target FROM matter_aliases WHERE project_key='puppy'")).toEqual({ target: 'barko' });
+  expect(projectBooks(db).find(book => book.key === 'barko')).toMatchObject({ name: '巴克', cover: 'tech' });
+  expect(titles('shop')).toEqual(['推送失败']);
+  expect(titles('barko')).toEqual(['狗粮', '遛狗'].sort());
+  expect(db.get('SELECT scope,project_key FROM workspace_memories WHERE id=?', barkoNote)).toEqual({ scope: 'project', project_key: 'barko' });
+  expect(db.get('SELECT project_key FROM workspace_memory_search WHERE memory_id=?', barkoNote)).toEqual({ project_key: 'barko' });
+  expect(get('memories').projects.find(p => p.key === 'shop')?.merged).toBeUndefined();
+  expect(get('memories').projects.find(p => p.key === 'barko')?.merged).toEqual([{ key: 'puppy', name: 'puppy' }]);
+
+  // Merge into 日常 and unmerge back out.
+  await post('project-merge', { key: 'solo', into: '日常' });
+  expect(get('memories').projects.find(p => p.kind === 'daily')?.merged).toEqual([{ key: 'solo', name: 'solo' }]);
+  expect(db.get('SELECT scope,project_key FROM workspace_memories WHERE id=?', soloNote)).toEqual({ scope: 'workspace', project_key: null });
+  await post('project-unmerge', { key: 'solo' });
+  expect(get('memories').projects.find(p => p.kind === 'daily')?.merged).toBeUndefined();
+  expect(titles('solo')).toEqual(['临时备忘']);
+  expect(db.get('SELECT scope,project_key FROM workspace_memories WHERE id=?', soloNote)).toEqual({ scope: 'project', project_key: 'solo' });
+  expect(db.get('SELECT project_key FROM workspace_memory_search WHERE memory_id=?', soloNote)).toEqual({ project_key: 'solo' });
+
+  await expect(post('project-unmerge', { key: 'nonexistent' })).rejects.toMatchObject({ status: 404, message: '没有可拆开的合并记录' });
 });
