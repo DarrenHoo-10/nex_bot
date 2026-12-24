@@ -26,7 +26,7 @@ import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchBranches, probeDevice } from "./api";
 import { useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { Composer, type ComposerStarter } from "./Composer";
-import { getNewSessionPermissions, saveNewSessionPermission } from "./composer-additions";
+import { getNewSessionAccounts, getNewSessionPermissions, saveNewSessionAccount, saveNewSessionPermission } from "./composer-additions";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
 import { AccountPicker, HarnessPicker, STARTABLE } from "./HarnessPicker";
 import type { DirectorySource } from "./directory-source";
@@ -131,7 +131,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
     return STARTABLE.filter((engine) => device?.cliAgents?.engines.includes(engine) && !deviceBlocker(device, engine));
   }, [device]);
   const [engine, setEngine] = useState<CliEngine>(resumed?.engine ?? engines[0] ?? "claude");
-  const [accountByKey, setAccountByKey] = useState<Record<string, string>>(resumed?.accountByKey ?? {});
+  const [accountByKey, setAccountByKey] = useState<Record<string, string>>(() => resumed?.accountByKey ?? getNewSessionAccounts());
   const supportsAccounts = !!device?.cliAgents?.features?.includes("accounts");
   const currentEngineAccounts = useMemo(
     () => (supportsAccounts ? engineAccounts(device?.accounts, engine) : []),
@@ -428,7 +428,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
   };
 
   const accountError = accountUnauth && activeAccount
-    ? `${AGENT_LABEL[engine]}「${activeAccount.name}」${activeAccount.status === "unauth" ? "未登录" : activeAccount.status === "missing" ? "目录缺失" : "配置冲突"}`
+    ? `${AGENT_LABEL[engine]}「${activeAccount.name}」${activeAccount.api ? activeAccount.statusDetail ?? "配置不可用" : activeAccount.status === "unauth" ? "未登录" : activeAccount.status === "missing" ? "目录缺失" : "配置冲突"}`
     : null;
   const status = deviceId ? blocker ?? accountError ?? branchError ?? (dir ? null : "先选择工作目录") : "等待电脑连接";
   const reprobable = !!status && status === blocker && canReprobe(device, engine);
@@ -537,7 +537,11 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
       activeAccount={activeAccount}
       onSelect={(nextAccountId) => {
         touched.current = true;
+        // Another account can serve other models.
+        if (nextAccountId !== activeAccount.id) setChoice({ model: "", effort: "" });
         setAccountByKey((prev) => ({ ...prev, [`${deviceId}\n${engine}`]: nextAccountId }));
+        // The default is not a pick: a later change of default should reach this form too.
+        saveNewSessionAccount(deviceId, engine, currentEngineAccounts.some((acc) => acc.id === nextAccountId && acc.isDefault) ? undefined : nextAccountId);
       }}
       onManageAccounts={manageAccountsCb}
       disabled={toolDisabled}
@@ -645,7 +649,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
             <span className="na-new-path" role="alert">{probeError || status}</span>
             {reprobable ? <button type="button" className="na-new-probe" disabled={probing} onClick={() => void reprobe()}>{probing ? "正在检测…" : "重新检测"}</button> : null}
             {!reprobable && accountUnauth && activeAccount && deviceId && onManageAccounts ? (
-              <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>前往登录</button>
+              <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>{activeAccount.api ? "编辑配置" : "前往登录"}</button>
             ) : null}
           </div> : null}
           <Composer key={draft.key} session={draft} features={features} launch={launchChoice} onLaunch={(next) => { touched.current = true; setChoice(next); }}

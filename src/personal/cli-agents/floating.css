@@ -25,7 +25,7 @@ html.nex-float-host, .nex-float-host body, .nex-float-host #root, .float-stage.w
 .float-stage :is(.float-header, .float-preview, .float-list, .float-error) button, .float-dock, .float-inline {
   border: none; background: transparent; color: inherit; margin: 0; padding: 0; box-shadow: none; min-width: 0;
 }
-.float-stage .nex-brand-mark, .float-stage svg { flex-shrink: 0; }
+.float-stage svg { flex-shrink: 0; }
 .float-panel, .float-pill, .float-preview > .float-surface {
   background: var(--float-paper); color: var(--float-ink); border: 1px solid var(--float-line);
   box-shadow: 0 2px 5px #091a3933, inset 0 1px #ffffff15; border-radius: 18px;

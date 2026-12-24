@@ -15,6 +15,7 @@ import {
   cliKey,
   cliPermissionModes,
   isAbsoluteCwd,
+  isCliAccountId,
   isCliBranchName,
   isCliEffort,
   isCliEngine,
@@ -25,6 +26,7 @@ import {
   type CliDispatchLink,
   type CliEngine,
   type CliLaunchOptions,
+  type CliAccountView,
   type CliModelCatalog,
   type CliModelOption,
   type CliOpArgs,
@@ -213,6 +215,8 @@ interface PlannedLaunchSpec {
   /** Freeze the first worktree request, including the device-default base, for retries. */
   worktree?: CliOpArgs["start"]["worktree"];
   permissions?: CliPermissionMode;
+  /** Account on the target device; absent means that device's default. */
+  accountId?: string;
   model?: string;
   effort?: string;
   goal?: string;
@@ -1245,6 +1249,7 @@ export class CliAgentTeamScheduler {
         reviewEffort: (retryReviewer && options.effort) || (reviewEngine === reviewer.engine ? reviewer.effort : undefined) || undefined,
       }),
       in: launch.inTarget,
+      ...(launch.accountId && engine === launch.engine ? { account: launch.accountId } : {}),
       ...(launch.cwd ? { cwd: launch.cwd } : {}),
       after: this.parseJson<string[]>(task.after_json),
       goal: followUp ? followUp.goal : launch.goal, brief: followUp ? followUp.brief : launch.brief,
@@ -1800,9 +1805,9 @@ export class CliAgentTeamScheduler {
       "",
       "## 基本命令（主会话）",
       "- `nex devices` — 查看同账号下在线电脑的设备 ID、平台与可用协作工具",
-      "- `nex agents [--device <设备ID或唯一名称>]` — 查看本机或目标设备可派活的 Agent 与各引擎当前可用模型 ID",
-      "- `nex models [agent] [--device <设备ID或唯一名称>]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
-      "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认在线设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；`--in <工人>` 自动跟随该工人的设备与目录）",
+      "- `nex agents [--device <设备ID或唯一名称>]` — 查看本机或目标设备可派活的 Agent、可用账号与各引擎当前可用模型 ID",
+      "- `nex models [agent] [--account <账号名>] [--device <设备ID或唯一名称>]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
+      "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--account <账号名>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认在线设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；`--in <工人>` 自动跟随该工人的设备与目录）",
       "- `nex status` — 查看所有工人状态、最近汇报摘要和未读消息数",
       "- `nex inbox` — 读取新消息并标记已读",
       "- `nex send <工人> --file <正文文件>` — 给工人补充说明、派回修复或请审查员复审",
@@ -1823,6 +1828,7 @@ export class CliAgentTeamScheduler {
       "- **严禁绕过协作模式**：不要在终端/PowerShell 直接执行 `claude`/`codex`/`agy` CLI 来做评审或协作；跨仓库或已有工作树请传 `--cwd <本机绝对目录>`。",
       "- **跨设备派发**：先用 `nex devices` 查看同账号在线设备，再用 `nex agents --device <设备>` / `nex models --device <设备>` 确认目标设备的工具与模型，最后用 `nex start <agent> --device <设备> --cwd \"<目标目录>\"` 派发（`--in here|worktree` 均可用，`--in <工人>` 跟随该工人的设备与目录）。跨设备工人看不到主会话本机文件，任务说明要写全所需背景与上下文，不要假设目标电脑上有本机未提交文件。",
       "- 所有协作工人均以最高权限（full）启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则软约束为只读，仅阅读与分析代码，不得修改代码。",
+      "- `--account` 只能用 `nex agents` 列出的账号；其中带 API 标记的按量计费，用户没指定时用默认账号。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       wakeupRule,
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
@@ -1843,10 +1849,33 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private async fetchModelsForEngine(deviceId: string, engine: CliEngine): Promise<CliModelCatalog | null> {
+  /** The accounts of one CLI a lead may start workers with: the device's default and those the user allowed. */
+  private teamAccounts(deviceId: string, engine: CliEngine): CliAccountView[] {
+    if (!this.hub.hasFeature(deviceId, "accountApi")) return [];
+    return this.hub.accounts(deviceId).filter((account) => account.engine === engine && (account.isDefault || account.team));
+  }
+
+  /** Finds `--account <name or ID>`. An account the user has not allowed is refused by name, so the lead can say so. */
+  private selectAccount(deviceId: string, engine: CliEngine, raw: unknown): { ok: true; account?: CliAccountView } | { ok: false; error: string } {
+    const wanted = asStr(raw, 128).trim();
+    if (!wanted) return { ok: true };
+    if (!this.hub.hasFeature(deviceId, "accountApi")) return { ok: false, error: CLI_OUTDATED_TEXT };
+    const matches = (account: CliAccountView) => account.id === wanted || account.name.toLowerCase() === wanted.toLowerCase();
+    const account = this.teamAccounts(deviceId, engine).find(matches);
+    if (account) return { ok: true, account };
+    const closed = this.hub.accounts(deviceId).some((entry) => entry.engine === engine && matches(entry));
+    return {
+      ok: false,
+      error: closed
+        ? `「${wanted}」没有开启「允许协作使用」。请让用户在该电脑的账号管理里开启，不要改用其他方式启动。`
+        : `${ENGINE_DISPLAY[engine]} 没有名为「${wanted}」的账号。运行 \`nex agents\` 查看可用账号。`,
+    };
+  }
+
+  private async fetchModelsForEngine(deviceId: string, engine: CliEngine, accountId?: string): Promise<CliModelCatalog | null> {
     if (!this.hub.hasFeature(deviceId, "models")) return null;
     try {
-      return await this.hub.models("team:models", deviceId, engine);
+      return await this.hub.models("team:models", deviceId, engine, accountId);
     } catch {
       return null;
     }
@@ -1881,6 +1910,9 @@ export class CliAgentTeamScheduler {
     } else {
       targets = [...target.engines];
     }
+    if (args.account !== undefined && !rawEngine) return { ok: false, error: "`--account` 需要同时指定 Agent，例如 `nex models claude --account <账号名>`" };
+    const chosen = rawEngine ? this.selectAccount(targetDeviceId, targets[0]!, args.account) : { ok: true as const, account: undefined };
+    if (!chosen.ok) return chosen;
     if (!targets.length) {
       return {
         ok: true,
@@ -1891,7 +1923,7 @@ export class CliAgentTeamScheduler {
       };
     }
     const results = await Promise.all(
-      targets.map(async (engine) => ({ engine, catalog: await this.fetchModelsForEngine(targetDeviceId, engine) })),
+      targets.map(async (engine) => ({ engine, catalog: await this.fetchModelsForEngine(targetDeviceId, engine, chosen.account?.id) })),
     );
     const lines: string[] = [];
     const payload: Array<Record<string, unknown>> = [];
@@ -1909,7 +1941,7 @@ export class CliAgentTeamScheduler {
         })),
       });
       const currentNote = catalog?.current ? `（当前默认：${catalog.current}）` : "";
-      lines.push(`## ${engine} (${ENGINE_DISPLAY[engine]})${currentNote}`);
+      lines.push(`## ${engine} (${ENGINE_DISPLAY[engine]})${chosen.account ? ` · 账号 ${chosen.account.name}` : ""}${currentNote}`);
       if (!models.length) {
         lines.push("- 未获取到模型列表（启动时可省略 `--model` 使用引擎默认模型）");
       } else {
@@ -1961,6 +1993,11 @@ export class CliAgentTeamScheduler {
       enabled,
       permissions: [DISPATCH_PERMISSIONS],
       defaultPermission: DISPATCH_PERMISSIONS,
+      ...(enabled ? { accounts: this.teamAccounts(targetDeviceId, engine).map((account) => ({
+        name: account.name,
+        ...(account.isDefault ? { default: true } : {}),
+        ...(account.api ? { api: new URL(account.api.baseUrl).host, ...(account.api.model ? { model: account.api.model } : {}) } : {}),
+      })) } : {}),
       ...(catalog?.current ? { currentModel: catalog.current } : {}),
       ...(catalog?.models.length
         ? {
@@ -1991,6 +2028,10 @@ export class CliAgentTeamScheduler {
         const preview = row.models.slice(0, 15).map((m) => formatModelEntry(m)).join(", ");
         const extra = row.models.length > 15 ? ` …（共 ${row.models.length} 个，运行 \`nex models ${row.engine}${isRemote ? ` --device ${targetArg}` : ""}\` 查看全部）` : "";
         lines.push(`  可用模型: ${preview}${extra}`);
+      }
+      if (row.accounts && row.accounts.length > 1) {
+        const names = row.accounts.map((account) => `${account.name}${account.default ? "（默认）" : ""}${account.api ? ` [API ${account.api}${account.model ? ` · ${account.model}` : ""}]` : ""}`);
+        lines.push(`  可用账号: ${names.join("、")}（启动时加 \`--account <名称>\`，不加用默认；模型用 \`nex models ${row.engine} --account <名称>\` 查看）`);
       }
     }
     const scriptBlock = leadKey ? this.consumeUnseenScript(leadKey, current) : "";
@@ -2139,6 +2180,10 @@ export class CliAgentTeamScheduler {
     const targetDeviceId = initialTarget.id;
     const targetPlatform = initialTarget.platform;
 
+    const chosenAccount = this.selectAccount(targetDeviceId, engine, args.account);
+    if (!chosenAccount.ok) return chosenAccount;
+    const accountId = chosenAccount.account?.id;
+
     let resolvedCwd: string | undefined;
     let needsRemoteHome = false;
     if (!inWorkerMode) {
@@ -2240,7 +2285,7 @@ export class CliAgentTeamScheduler {
       resolvedCwd = expanded;
     }
     if (requestedModel) {
-      const catalog = await this.fetchModelsForEngine(targetDeviceId, engine);
+      const catalog = await this.fetchModelsForEngine(targetDeviceId, engine, accountId);
       const check = revalidateAfterAsync();
       if (!check.ok) return check;
       activeSettings = check.freshSettings;
@@ -2333,6 +2378,7 @@ export class CliAgentTeamScheduler {
       deviceId: targetDeviceId,
       ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
       permissions: effectivePermissions,
+      ...(accountId ? { accountId } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
       ...(explicitGoal ? { goal: explicitGoal } : {}),
@@ -2571,6 +2617,7 @@ export class CliAgentTeamScheduler {
     workerDeviceId: string,
     engine: CliEngine,
     currentSettings: CliTeamSettings,
+    accountId?: string,
   ): { ok: true } | { ok: false; error: string; deferred?: boolean } {
     if (currentSettings.dispatchMode === "off") {
       return { ok: false, error: "协作派活已在设置中关闭", deferred: true };
@@ -2598,6 +2645,11 @@ export class CliAgentTeamScheduler {
     );
     if (!checked.ok) {
       return { ok: false, error: checked.error, deferred: true };
+    }
+    // The user can turn an account off, or remove it, while its worker is still waiting to start.
+    if (accountId) {
+      const account = this.selectAccount(workerDeviceId, engine, accountId);
+      if (!account.ok) return { ok: false, error: "所选账号已移除或不再允许协作使用" };
     }
     return { ok: true };
   }
@@ -2753,7 +2805,7 @@ export class CliAgentTeamScheduler {
       const launchSpec = this.parseLaunchSpec(task.launch_json, worker);
       // Persisted target device must never silently fall back to the lead's device when missing or offline.
       const workerDeviceId = String(worker.device_id ?? launchSpec.deviceId ?? "");
-      const targetCheck = this.checkLaunchTarget(String(run.device_id), workerDeviceId, launchSpec.engine, this.settings());
+      const targetCheck = this.checkLaunchTarget(String(run.device_id), workerDeviceId, launchSpec.engine, this.settings(), launchSpec.accountId);
       if (!targetCheck.ok) {
         return targetCheck;
       }
@@ -2851,7 +2903,7 @@ export class CliAgentTeamScheduler {
       releaseUnsentClaim();
       return { ok: false, deferred: true, error: "协作已暂停，待恢复后再启动" };
     }
-    const postGitCheck = this.checkLaunchTarget(String(run.device_id), deviceId, launchSpec.engine, this.settings());
+    const postGitCheck = this.checkLaunchTarget(String(run.device_id), deviceId, launchSpec.engine, this.settings(), launchSpec.accountId);
     if (!postGitCheck.ok) {
       releaseUnsentClaim();
       return postGitCheck;
@@ -2931,8 +2983,9 @@ export class CliAgentTeamScheduler {
             worktree.baseBranch,
             teamMeta,
             recordStartOpId,
+            launchSpec.accountId,
           )
-        : await this.hub.start(actor, deviceId, launchSpec.engine, targetCwd, undefined, launchOptions, false, undefined, teamMeta, recordStartOpId);
+        : await this.hub.start(actor, deviceId, launchSpec.engine, targetCwd, undefined, launchOptions, false, undefined, teamMeta, recordStartOpId, undefined, false, launchSpec.accountId);
 
       const finalCwd = started.cwd || targetCwd;
       const doneAt = this.clock();
@@ -6568,6 +6621,7 @@ export class CliAgentTeamScheduler {
       ...(typeof parsed?.cwd === "string" && parsed.cwd.trim() ? { cwd: parsed.cwd.trim() } : {}),
       ...(parsed?.inTarget === "worktree" && parsed.worktree ? { worktree: parsed.worktree } : {}),
       ...(permissions ? { permissions } : {}),
+      ...(isCliAccountId(parsed?.accountId) ? { accountId: parsed.accountId } : {}),
       ...(parsed?.model ? { model: parsed.model } : worker.model ? { model: String(worker.model) } : {}),
       ...(parsed?.effort ? { effort: parsed.effort } : worker.effort ? { effort: String(worker.effort) } : {}),
       ...(typeof parsed?.goal === "string" && parsed.goal.trim() ? { goal: parsed.goal.trim() } : {}),

@@ -1,4 +1,4 @@
-import { linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -170,6 +170,79 @@ describe("cli account env isolation and config serialization", () => {
     const strict = manager.matchByConfigDirStrict("codex", defaultCodex);
     expect(strict.kind).toBe("ambiguous");
     if (strict.kind === "ambiguous") expect(strict.accounts).toHaveLength(2);
+  });
+});
+
+describe("API accounts", () => {
+  const KEY = "sk-synthetic-000000000abcd";
+  const manager = (extra: Partial<ConstructorParameters<typeof CliAccountManager>[0]> = {}) => new CliAccountManager({
+    store, dataDir: path.join(root, "data"), homedir: root, env: {}, findCli: async () => null, systemProxy: async () => ({}),
+    checkApi: async () => ({ ok: true, models: ["glm-5"] }), ...extra,
+  });
+
+  it("keeps the key in one private file and out of the view and the database", async () => {
+    const accounts = manager();
+    const view = await accounts.upsert({ engine: "claude", name: "GLM", team: true, api: { baseUrl: "https://glm.example.com", key: KEY, model: "glm-5" } });
+    expect(view).toMatchObject({ status: "ok", team: true, api: { baseUrl: "https://glm.example.com", keyHint: "abcd", model: "glm-5" } });
+    expect(JSON.stringify([accounts.listViews(), store.listAccounts()])).not.toContain(KEY);
+    expect(accounts.apiModels(accounts.resolveById(view.id, "claude")!)).toEqual(["glm-5"]);
+
+    const { env, dir } = accounts.claudeLaunchSettings(accounts.resolveById(view.id, "claude")!)!;
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: "https://glm.example.com", ANTHROPIC_AUTH_TOKEN: KEY, ANTHROPIC_API_KEY: "",
+      ANTHROPIC_CUSTOM_HEADERS: `x-api-key: ${KEY}`, ANTHROPIC_MODEL: "glm-5", ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5",
+    });
+
+    // An omitted key keeps the saved one, and removing the account removes it.
+    await accounts.upsert({ id: view.id, engine: "claude", name: "GLM 2", api: { baseUrl: "https://new.example.com" } });
+    expect(accounts.claudeLaunchSettings(accounts.resolveById(view.id, "claude")!)!.env).toMatchObject({ ANTHROPIC_BASE_URL: "https://new.example.com", ANTHROPIC_AUTH_TOKEN: KEY });
+    await accounts.remove(view.id);
+    expect(existsSync(path.join(dir, "api.json"))).toBe(false);
+  });
+
+  it("works in the default folder without claiming the sign-in's chats", async () => {
+    const accounts = manager();
+    const { id } = await accounts.upsert({ engine: "claude", name: "cc", api: { baseUrl: "https://a.example.com", key: KEY } });
+    await accounts.upsert({ engine: "claude", name: "cc2", api: { baseUrl: "https://b.example.com", key: KEY } });
+    const resolved = accounts.resolveById(id, "claude")!;
+    expect(resolved.continuationKey).toBe(accounts.resolveById(undefined, "claude")!.continuationKey);
+    expect(accounts.matchByConfigDirStrict("claude", path.join(root, ".claude"))).toMatchObject({ kind: "unique", account: { row: { builtIn: true } } });
+  });
+
+  it("gives Codex its key in the account's own home and only moves the built-in provider's address", async () => {
+    const accounts = manager();
+    const { id } = await accounts.upsert({ engine: "codex", name: "cx", api: { baseUrl: "https://c.example.com/v1", key: KEY } });
+    const resolved = accounts.resolveById(id, "codex")!;
+    expect(JSON.parse(readFileSync(path.join(resolved.effectiveDir, "auth.json"), "utf8"))).toEqual({ auth_mode: "apikey", OPENAI_API_KEY: KEY });
+    const args = accounts.extraLaunchArgs(resolved);
+    expect(args).toEqual(expect.arrayContaining(['openai_base_url="https://c.example.com/v1"', 'model_provider="openai"']));
+    expect(args.join(" ")).not.toContain(KEY);
+    expect(accounts.matchByConfigDirStrict("codex", path.join(root, ".codex")).kind).toBe("unique");
+    await accounts.remove(id);
+    expect(existsSync(path.join(resolved.effectiveDir, "auth.json"))).toBe(false);
+  });
+
+  it("warns about a refused key without marking the account signed out", async () => {
+    const view = await manager({ checkApi: async () => ({ ok: false, models: [] }) })
+      .upsert({ engine: "claude", name: "cc", api: { baseUrl: "https://a.example.com", key: KEY } });
+    expect(view).toMatchObject({ status: "unknown", statusDetail: "密钥被拒绝" });
+  });
+
+  it("imports chosen aliases once and never returns their keys", async () => {
+    const accounts = manager({ readShell: async () => ({
+      aliases: `alias cc='API_TIMEOUT_MS=1 ANTHROPIC_BASE_URL=https://a.example.com ANTHROPIC_AUTH_TOKEN=${KEY} claude'`, functions: "", env: {},
+    }) });
+    await accounts.upsert({ engine: "claude", name: "CC", api: { baseUrl: "https://other.example.com", key: "sk-other-00000000" } });
+    const [found] = await accounts.scanShell();
+    expect(found).toMatchObject({ name: "cc", keyHint: "abcd", added: false });
+    const saved = await accounts.importShell([found!.id]);
+    const imported = saved.find((entry) => entry.name === "cc 2")!;
+    expect(JSON.stringify([found, saved])).not.toContain(KEY);
+    const { env } = accounts.claudeLaunchSettings(accounts.resolveById(imported.id, "claude")!)!;
+    expect(env).toMatchObject({ API_TIMEOUT_MS: "1", ANTHROPIC_AUTH_TOKEN: KEY });
+    expect(env).not.toHaveProperty("ANTHROPIC_CUSTOM_HEADERS");
+    expect((await accounts.scanShell())[0]!.added).toBe(true);
+    expect(await accounts.importShell([found!.id])).toHaveLength(saved.length);
   });
 });
 

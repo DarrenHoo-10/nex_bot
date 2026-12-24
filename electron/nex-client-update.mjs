@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { listInstallProfilesStrict, spawnClientDaemon, windowsDaemonPaths } from "./nex-client-daemon.mjs";
@@ -719,7 +719,15 @@ export function preservePreviousRuntimeSnapshot({
   const nonce = randomBytes(4).toString("hex");
   const tempDir = `${targetDir}.tmp-${process.pid}-${nonce}`;
   try {
-    cpSync(src, tempDir, { recursive: true, dereference: false, preserveTimestamps: true });
+    // Electron 39's recursive cpSync can corrupt non-ASCII Windows paths.
+    // Copy only the verified files, as in stageRuntimeAtomicallyTrusted.
+    mkdirSync(tempDir, { mode: 0o700 });
+    for (const rel of Object.keys(verified.manifest.files)) {
+      const dest = path.join(tempDir, rel);
+      mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+      copyFileSync(path.join(src, rel), dest);
+    }
+    copyFileSync(path.join(src, RUNTIME_MANIFEST_FILENAME), path.join(tempDir, RUNTIME_MANIFEST_FILENAME));
     const tempCheck = verifyRuntimeDirectoryTrusted(tempDir, {
       expectedRootDigest: digest,
       expectedPlatform: platform,

@@ -740,7 +740,7 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices",
-    "主会话命令: devices | agents [--device <设备>] | models [agent] [--device <设备>] | start [--device <设备>] [--cwd <目标目录>] | status | inbox | send | reply | approve | read | stop | decide | done | guide",
+    "主会话命令: devices | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send | reply | approve | read | stop | decide | done | guide",
     "跨设备派发: 先用 nex devices 查看在线电脑与设备 ID，再加 --device <设备名或ID> --cwd <目标目录>（目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
@@ -850,8 +850,9 @@ function parseCliArgs(argv) {
         (positional[0] === "start" && name === "review-rounds") ||
         (positional[0] === "report" && name === "verdict") ||
         (["decide", "report"].includes(positional[0]) && name === "assignment") ||
-        (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in")) ||
-        ((positional[0] === "agents" || positional[0] === "models") && name === "device");
+        (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in" || name === "account")) ||
+        ((positional[0] === "agents" || positional[0] === "models") && name === "device") ||
+        (positional[0] === "models" && name === "account");
       if (valueFlags.has(name) || target) {
         if ((target || name === "in") && flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
         const value = eq > 2 ? arg.slice(eq + 1) : argv[++i];
@@ -890,6 +891,7 @@ function buildPayload(command, positional, flags) {
   if (command === "start" || command === "models") {
     if (positional[0]) args.agent = positional[0];
     if (flags.device !== undefined) args.device = flags.device;
+    if (flags.account !== undefined) args.account = flags.account;
     if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
     if (flags["review-rounds"] !== undefined) {
       if (!/^[1-5]$/.test(flags["review-rounds"])) throw new Error("--review-rounds 须为 1–5 的整数");
@@ -2052,6 +2054,7 @@ const TOOLS = [
       type: "object",
       properties: {
         agent: { type: "string", enum: ["claude", "codex", "agy"] },
+        account: { type: "string", description: "可选：nex_agents 列出的账号名，查看该账号的模型（需同时传 agent）" },
         device: { type: "string", description: "可选：同账号电脑的设备 ID 或唯一名称（先通过 nex_devices 查看）" },
       },
     },
@@ -2073,6 +2076,7 @@ const TOOLS = [
         reviewModel: { type: "string" },
         reviewEffort: { type: "string" },
         reviewRounds: { type: "integer", minimum: 1, maximum: 5, description: "启用 review 时默认 3 轮" },
+        account: { type: "string", description: "可选：nex_agents 列出的账号名；不传用该设备的默认账号" },
         model: { type: "string", description: "来自 nex_agents / nex_models 的精确模型 ID" },
         effort: { type: "string" },
       },

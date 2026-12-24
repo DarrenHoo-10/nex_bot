@@ -137,15 +137,21 @@ extension UIColor {
 }
 #endif
 
-/// NexBot uses the light and dark app artwork. NexAgent keeps its green mark.
+/// NexBot uses the light and dark app artwork. NexAgent is the green plush companion.
 struct BrandMark: View {
     var size: CGFloat = 28
     var agent: Bool = false
     var body: some View {
-        Image(agent ? "NexAgentMark" : "NexBotMark")
-            .resizable()
-            .scaledToFit()
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+        Group {
+            if agent {
+                PlushAvatarBody(avatar: .green, state: .idle, size: size, animated: false)
+            } else {
+                Image("NexBotMark")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }

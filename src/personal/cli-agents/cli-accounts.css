@@ -414,6 +414,49 @@
   font-size: 13px;
 }
 
+/* The type picker of a new account fills the form's width. */
+.na-acc-kind {
+  display: flex;
+}
+
+.na-acc-kind > .na-dm-tab {
+  flex: 1;
+  justify-content: center;
+}
+
+.na-acc-shell-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: none;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--na-soft, color-mix(in srgb, var(--primary, #3569e8) 10%, transparent));
+  color: var(--na-accent, var(--primary, #3569e8));
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.na-acc-shell-btn:hover {
+  background: color-mix(in srgb, var(--na-accent, var(--primary, #3569e8)) 16%, transparent);
+}
+
+.na-acc-shell-row {
+  border-color: transparent;
+  background: var(--wash, color-mix(in srgb, currentColor 5%, transparent));
+  align-items: center;
+  justify-content: flex-start;
+  cursor: pointer;
+}
+
+.na-acc-shell-row[data-added] {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .na-acc-toggle {
   display: flex;
   align-items: center;

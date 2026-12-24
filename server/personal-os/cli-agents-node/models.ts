@@ -19,6 +19,10 @@ export interface ModelSourceOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homedir?: string;
+  /** An API account's own model, the models its endpoint lists, and the Claude Code settings it launches with. */
+  apiModel?: string;
+  apiModels?: readonly string[];
+  launchSettings?: Record<string, string>;
 }
 
 const FILE_MAX = 8 * 1024 * 1024;
@@ -74,7 +78,7 @@ export async function claudeModels(options: ModelSourceOptions = {}): Promise<Cl
   const [user, managed] = await Promise.all([readJson(path.join(configDir, "settings.json")), readJson(managedSettingsFile(platform, processEnv))]);
   const envOf = (settings: Json | null) => (settings?.env && typeof settings.env === "object" ? (settings.env as Record<string, unknown>) : {});
   // settings env is applied over the process environment, managed settings last
-  const env: Record<string, unknown> = { ...processEnv, ...envOf(user), ...envOf(managed) };
+  const env: Record<string, unknown> = { ...processEnv, ...envOf(user), ...options.launchSettings, ...envOf(managed) };
   const setting = (key: string): unknown => (managed && key in managed ? managed[key] : user?.[key]);
   const picker = (managed?.modelPicker ?? user?.modelPicker) as { options?: unknown; replaceBuiltInOptions?: unknown } | undefined;
   const capabilities = claudeCapabilities(text(env.CLAUDE_CODE_MODEL_CAPABILITIES));
@@ -108,10 +112,11 @@ export async function claudeModels(options: ModelSourceOptions = {}): Promise<Cl
     const efforts = effortsOf(id, text(row.behavesAs));
     add({ id, label: text(row.label) ?? id, ...(description ? { description } : {}), ...(efforts ? { efforts } : {}) });
   }
+  for (const id of [options.apiModel, ...(options.apiModels ?? [])]) if (id) add({ id, label: id });
   const allowed = setting("availableModels");
   const allow = Array.isArray(allowed) ? new Set(allowed.filter((entry): entry is string => typeof entry === "string").map(baseModel)) : null;
   const models = allow ? rows.filter((row) => allow.has(baseModel(row.id))) : rows;
-  const current = text(setting("model")) ?? text(env.ANTHROPIC_MODEL);
+  const current = options.apiModel ?? text(setting("model")) ?? text(env.ANTHROPIC_MODEL);
   const effort = text(setting("effortLevel"));
   return {
     models,
@@ -159,7 +164,10 @@ export async function codexModels(options: ModelSourceOptions = {}): Promise<Cli
   const models: CliModelOption[] = rows.length
     ? rows.sort((a, b) => a.priority - b.priority).map(({ priority: _priority, ...row }) => row)
     : CLI_MODELS.codex.map((row) => ({ ...row }));
-  const current = tomlTopLevel(config, "model");
+  for (const id of [options.apiModel, ...(options.apiModels ?? [])]) {
+    if (id && isCliModel(id) && !models.some((row) => row.id === id)) models.push({ id, label: id });
+  }
+  const current = options.apiModel ?? tomlTopLevel(config, "model");
   const effort = tomlTopLevel(config, "model_reasoning_effort");
   return {
     models,

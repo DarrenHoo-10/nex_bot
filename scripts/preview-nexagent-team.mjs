@@ -5,6 +5,8 @@ import { createServer as createHttpServer } from "node:http";
 import { createServer as createViteServer } from "vite";
 import { WebSocketServer } from "ws";
 import { projectConversation } from "../server/personal-os/cli-conversation.ts";
+import { parseShellLaunches } from "../server/personal-os/cli-agents-node/shell-accounts.ts";
+import { parseCliAccountUpsertInput } from "../shared/cli-accounts.ts";
 
 const PORT = Number(process.env.NEXAGENT_TEAM_PREVIEW_PORT) || 5299;
 const DEVICE_ID = "dev-win";
@@ -42,11 +44,67 @@ const devices = [
       version: 1,
       engines: ["claude", "codex", "agy"],
       forkEngines: ["claude", "codex"],
-      features: ["search", "launchOptions", "attach", "models", "dirs", "permissions", "permissionModes", "skills", "gitBranch", "sessionManage"],
+      features: ["search", "launchOptions", "attach", "models", "dirs", "permissions", "permissionModes", "skills", "gitBranch", "sessionManage", "accounts", "accountApi", "accountShell"],
       terminal: { name: "herdr-core", version: "0.1.21", ready: true },
     },
   },
 ];
+
+// Accounts of the preview computer. The aliases go through the real parser; every key is synthetic.
+let accountCount = 0;
+const account = (engine, name, more = {}) => ({
+  id: `acc_${++accountCount}`, engine, name, builtIn: false, isDefault: false, sharedHome: engine === "codex",
+  continuationKey: `${engine}:home`, dirLabel: "", status: "ok", ...more,
+});
+let accounts = [
+  account("claude", "默认", { builtIn: true, isDefault: true, dirLabel: "~/.claude", weekly: [{ usedPercent: 38, observedAt: NOW }] }),
+  account("claude", "GLM", { api: { baseUrl: "https://open.example.com/api/anthropic", keyHint: "7f2c", model: "glm-5" }, team: true }),
+  account("codex", "默认", { builtIn: true, isDefault: true, dirLabel: "~/.codex", weekly: [{ usedPercent: 64, observedAt: NOW }] }),
+  account("agy", "默认", { builtIn: true, isDefault: true, dirLabel: "~/.gemini/antigravity-cli" }),
+];
+devices[0].accounts = accounts;
+const setAccounts = (next) => { accounts = devices[0].accounts = next; };
+const shellLaunches = parseShellLaunches({
+  aliases: `alias cc='ENABLE_TOOL_SEARCH=false CLAUDE_CODE_NO_FLICKER=1 ANTHROPIC_BASE_URL=https://api-1.example.com ANTHROPIC_AUTH_TOKEN=sk-synthetic-0000000000jdEA API_TIMEOUT_MS=3000000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1  claude --teammate-mode in-process --dangerously-skip-permissions'
+alias ccglm='ANTHROPIC_BASE_URL=https://open.example.com/api/anthropic ANTHROPIC_AUTH_TOKEN=$GLM_KEY claude --model glm-5'
+alias gs='git status'
+alias cx='OPENAI_API_KEY=sk-synthetic-111111111111b9Qk codex -c openai_base_url="https://relay.example.com/v1" -m gpt-6.2-sol'`,
+  functions: `kimi () {
+\tlocal key=sk-synthetic-2222222222222m3Zp
+\texport ANTHROPIC_BASE_URL=https://api.kimi.example.com/anthropic ANTHROPIC_API_KEY=$key
+\tclaude "$@"
+}
+`,
+  env: { GLM_KEY: "sk-synthetic-3333333333337f2c" },
+}, "/Users/preview");
+
+function handleAccounts(p, body) {
+  if (p === "/api/cli-agents/accounts/probe") return { accounts };
+  if (p === "/api/cli-agents/accounts/shell-scan") return { imports: shellLaunches.map(({ id, name, engine, baseUrl, key, model }) => ({
+    id, name, engine, baseUrl, keyHint: key.slice(-4), ...(model ? { model } : {}),
+    added: accounts.some((entry) => entry.api?.baseUrl === baseUrl && entry.api.keyHint === key.slice(-4)),
+  })) };
+  if (p === "/api/cli-agents/accounts/shell-import") {
+    setAccounts([...accounts, ...shellLaunches.filter((entry) => body.ids.includes(entry.id)).map(({ engine, name, baseUrl, key, model }) => (
+      account(engine, name, { api: { baseUrl, keyHint: key.slice(-4), ...(model ? { model } : {}) } })))]);
+    return { accounts };
+  }
+  if (p === "/api/cli-agents/accounts/default") {
+    const chosen = accounts.find((entry) => entry.id === body.id);
+    setAccounts(accounts.map((entry) => entry.engine === chosen?.engine ? { ...entry, isDefault: entry.id === body.id } : entry));
+    return { ok: true };
+  }
+  if (p === "/api/cli-agents/accounts/remove") { setAccounts(accounts.filter((entry) => entry.id !== body.id)); return { ok: true }; }
+  const input = parseCliAccountUpsertInput(body);
+  if (!input) return null;
+  const old = accounts.find((entry) => entry.id === input.id);
+  const saved = {
+    ...(old ?? account(input.engine, input.name, input.api ? {} : { status: "unauth" })), name: input.name, team: input.team === true,
+    ...(input.api ? { api: { baseUrl: input.api.baseUrl, keyHint: input.api.key?.slice(-4) ?? old?.api?.keyHint ?? "", ...(input.api.model ? { model: input.api.model } : {}) } } : {}),
+  };
+  setAccounts(old ? accounts.map((entry) => entry.id === old.id ? saved : entry) : [...accounts, saved]);
+  return { account: saved };
+}
 
 let sessions = [
   // Lead 1: active run (3 workers) + 1 historical finished run (2 workers)
@@ -953,6 +1011,14 @@ async function handleApi(req, res) {
   if (p === "/api/cli-agents" && req.method === "GET") {
     if (!pendingRequests.some((r) => r.key === TONE)) pendingRequests = [toneQuestion(), ...pendingRequests];
     json(res, 200, { devices, sessions, requests: pendingRequests, workbench, queues: [] });
+    return true;
+  }
+  if (p === "/api/cli-agents/accounts") { json(res, 200, { accounts, api: true, shell: true }); return true; }
+  if (p.startsWith("/api/cli-agents/accounts/") && req.method === "POST") {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const answer = handleAccounts(p, JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+    json(res, answer ? 200 : 400, answer ?? { error: "输入无效" });
     return true;
   }
   if (p === "/api/cli-agents/teams" && req.method === "GET") {
