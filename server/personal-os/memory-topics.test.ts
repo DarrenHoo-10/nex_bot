@@ -674,6 +674,44 @@ describe('owner memory library', () => {
     expect((await read()).items.some(item => item.content === '周五交付')).toBe(false);
     expect(chat.requests).toHaveLength(0);
   });
+
+  it('fills readable assistants when a normal user topic is promoted to restricted by evidence, while preserving a bot topic assistant', async () => {
+    const { app, bot } = await fixture();
+    const memory = app.runtime.memory, db = app.store;
+    const peer = db.createBot('合成研究助手');
+
+    const userFact = legacy(app, bot, 'fact', '体检', '血压偏高');
+    db.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE id=?", userFact);
+    const userRefs = JSON.parse(String(db.get('SELECT refs_json FROM assistant_memories WHERE id=?', userFact)!.refs_json));
+    const userTopicId = memory.personal.put(bot, 'topic', '日常记录', '近期体征摘要', userRefs, undefined, false, true);
+    db.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,sensitivity) VALUES(?,?,?,'user','normal')", userTopicId, bot, '摘要');
+    memory.personal.access.create(userTopicId, bot);
+    db.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,1)', userTopicId, userFact);
+
+    const botFact = legacy(app, bot, 'fact', '私密记录', '私人银行卡备注');
+    db.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE id=?", botFact);
+    const botRefs = JSON.parse(String(db.get('SELECT refs_json FROM assistant_memories WHERE id=?', botFact)!.refs_json));
+    const botTopicId = memory.personal.put(bot, 'topic', '助手私密主题', '私有摘要', botRefs);
+    db.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,sensitivity) VALUES(?,?,?,'bot','normal')", botTopicId, bot, '私有');
+    db.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,1)', botTopicId, botFact);
+
+    const before = libraryMaterials(memory).map((m) => m.item);
+    expect(before.find((i) => i.id === `memory:${userTopicId}`)).toMatchObject({
+      scope: 'restricted',
+      assistants: ['合成个人助手', '合成研究助手'],
+    });
+    expect(before.find((i) => i.id === `memory:${botTopicId}`)).toMatchObject({
+      scope: 'restricted',
+      assistants: ['合成个人助手'],
+    });
+
+    memory.personal.access.set(userTopicId, peer, 'none', bot);
+    const afterRevoke = libraryMaterials(memory).map((m) => m.item);
+    expect(afterRevoke.find((i) => i.id === `memory:${userTopicId}`)).toMatchObject({
+      scope: 'restricted',
+      assistants: ['合成个人助手'],
+    });
+  });
 });
 
 describe('retrieval pool', () => {

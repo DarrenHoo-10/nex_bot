@@ -860,6 +860,67 @@ describe('unified memory find — ranking parity, cache invalidation, optional r
     }
   }, 60_000);
 
+  it('never sends secrets to the reranker: skips secret queries, degrades secret-body candidates to title-only, omits secret-title candidates without shifting scores', async () => {
+    const { app, botA } = await fixture();
+    const fake = await startFakeRetrieval();
+    cleanups.push(() => fake.close());
+    const { store, memory } = app.runtime;
+    const cfg = memory.retrieval.config;
+    await cfg.save({ kind: 'rerank', format: 'cohere', baseUrl: fake.origin, model: 'fake-rerank', enabled: true, version: cfg.view().rerank.version });
+
+    // Create three workspace docs, then inject secrets into doc1's title and doc2's tail body (past 512 tokens)
+    const doc1 = memory.write(botA, { scope: 'workspace', title: '玄武认证凭证说明', content: '玄武认证凭证配置' });
+    const doc2 = memory.write(botA, { scope: 'workspace', title: '玄武服务手册', content: '玄武服务初始正文' });
+    const doc3 = memory.write(botA, { scope: 'workspace', title: '玄武发布指南', content: '玄武完全正常的说明正文' });
+    const doc1Id = String(doc1.documentId), doc2Id = String(doc2.documentId), doc3Id = String(doc3.documentId);
+    const titleSecret = 'sk-proj-111111111111111111111111';
+    const bodySecret = 'sk-proj-222222222222222222222222';
+    store.run('UPDATE memory_documents SET title=? WHERE id=?', `玄武玄武认证 ${titleSecret}`, doc1Id);
+    store.run(
+      'UPDATE memory_content SET content=? WHERE document_id=?',
+      `玄武服务正文开头。\n${'普通说明段落。'.repeat(260)}\ntoken=${bodySecret}`,
+      doc2Id,
+    );
+
+    // 1. Query itself looks secret -> skip rerank completely, preserve original order, do NOT mark degraded
+    const secretQueryRes = await findMemories(
+      { store, retrieval: memory.retrieval, personal: memory.personal },
+      { kind: 'bot', botId: botA, audience: 'private' },
+      `玄武 ${titleSecret}`,
+    );
+    expect(secretQueryRes.reranked).toBe(false);
+    expect(secretQueryRes.degraded).not.toContain('rerank');
+    expect(fake.count('/rerank')).toBe(0);
+    expect(secretQueryRes.hits.length).toBeGreaterThan(0);
+
+    // 2. Normal query -> doc1 (secret title) omitted, doc2 (secret past 512 tokens) sent as title-only, doc3 sent in full; scores align
+    fake.state.scores = (_query, docs) => docs.map((doc) => (doc.includes('玄武完全正常的说明正文') ? 0.95 : 0.4));
+    const safeRes = await findMemories(
+      { store, retrieval: memory.retrieval, personal: memory.personal },
+      { kind: 'bot', botId: botA, audience: 'private' },
+      '玄武',
+    );
+    expect(safeRes.reranked).toBe(true);
+    expect(safeRes.degraded).not.toContain('rerank');
+    expect(fake.count('/rerank')).toBe(1);
+
+    const rerankReq = fake.requests.find((r) => r.path === '/rerank')!;
+    const sentDocs = rerankReq.body.documents as string[];
+    expect(JSON.stringify(rerankReq.body)).not.toContain('sk-proj-');
+    expect(sentDocs).toHaveLength(2);
+    expect(sentDocs).toContain('玄武服务手册');
+    expect(sentDocs.some((d) => d.includes('玄武服务正文开头'))).toBe(false);
+    expect(sentDocs.some((d) => d.includes('玄武完全正常的说明正文'))).toBe(true);
+
+    // doc3 gets 0.95 (#1), doc2 gets 0.40 (#2), omitted doc1 stays at the end (#3, without 'rerank' stage)
+    expect(safeRes.hits.map((h) => h.id)).toEqual([doc3Id, doc2Id, doc1Id]);
+    expect(safeRes.hits[0]).toMatchObject({ id: doc3Id, score: 0.95 });
+    expect(safeRes.hits[0]?.stages).toContain('rerank');
+    expect(safeRes.hits[1]).toMatchObject({ id: doc2Id, score: 0.4 });
+    expect(safeRes.hits[1]?.stages).toContain('rerank');
+    expect(safeRes.hits[2]?.stages).not.toContain('rerank');
+  }, 60_000);
+
   it('keeps matter_vectors hashes aligned when a matter page conclusion contains consecutive spaces', async () => {
     const { app } = await fixture();
     const { store, memory } = app.runtime;

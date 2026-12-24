@@ -1044,43 +1044,53 @@ export async function findMemories(
   let reranked = false;
   let finalEntries = validated;
   if (rerankEnabled && validated.length && !options.signal?.aborted) {
-    const rerankTimeout = AbortSignal.timeout(FIND_RERANK_TIMEOUT_MS);
-    const rerankSignal = options.signal ? AbortSignal.any([rerankTimeout, options.signal]) : rerankTimeout;
-    try {
-      const documents = validated.map((entry) =>
-        clipTokens(`${entry.doc.title}\n${entry.doc.conclusion}\n${entry.doc.body}`, RERANK_DOC_TOKENS),
-      );
-      const scored = await withDeadline(
-        retrieval.scoreRerank(trimmed, documents, {
-          botId: billingBotId,
-          taskId: caller.kind === 'bot' ? caller.taskId : undefined,
-          signal: rerankSignal,
-        }),
-        FIND_RERANK_TIMEOUT_MS,
-      );
-      if (scored) {
-        finalEntries = revalidate(
-          validated
-            .map((entry, index) => {
-              const raw = scored.scores[index];
-              const rerankScore = typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
-              return { entry, index, rerankScore };
-            })
-            .sort((a, b) => {
-              const sa = a.rerankScore ?? -Infinity, sb = b.rerankScore ?? -Infinity;
-              return sa !== sb ? sb - sa : a.index - b.index;
-            })
-            .map(({ entry, rerankScore }) => ({
-              ...entry,
-              score: rerankScore ?? entry.score,
-              stages: rerankScore !== undefined ? [...entry.stages, 'rerank'] : entry.stages,
-            })),
-        );
-        reranked = true;
+    // Never send secrets to the reranker: inspect full text before clipping; fall back to title-only, or omit if title also looks secret.
+    const rerankInputs: Array<{ index: number; document: string }> = [];
+    validated.forEach((entry, index) => {
+      const fullText = `${entry.doc.title}\n${entry.doc.conclusion}\n${entry.doc.body}`;
+      if (!looksSecret(fullText)) {
+        rerankInputs.push({ index, document: clipTokens(fullText, RERANK_DOC_TOKENS) });
+      } else if (entry.doc.title.trim() && !looksSecret(entry.doc.title)) {
+        rerankInputs.push({ index, document: clipTokens(entry.doc.title, RERANK_DOC_TOKENS) });
       }
-    } catch {
-      degraded.push('rerank');
-      finalEntries = revalidate(validated);
+    });
+    if (rerankInputs.length) {
+      const rerankTimeout = AbortSignal.timeout(FIND_RERANK_TIMEOUT_MS);
+      const rerankSignal = options.signal ? AbortSignal.any([rerankTimeout, options.signal]) : rerankTimeout;
+      try {
+        const scored = await withDeadline(
+          retrieval.scoreRerank(trimmed, rerankInputs.map((item) => item.document), {
+            botId: billingBotId,
+            taskId: caller.kind === 'bot' ? caller.taskId : undefined,
+            signal: rerankSignal,
+          }),
+          FIND_RERANK_TIMEOUT_MS,
+        );
+        if (scored) {
+          const scoreByIndex = new Map<number, number>();
+          rerankInputs.forEach(({ index }, sentPos) => {
+            const raw = scored.scores[sentPos];
+            if (typeof raw === 'number' && Number.isFinite(raw)) scoreByIndex.set(index, raw);
+          });
+          finalEntries = revalidate(
+            validated
+              .map((entry, index) => ({ entry, index, rerankScore: scoreByIndex.get(index) }))
+              .sort((a, b) => {
+                const sa = a.rerankScore ?? -Infinity, sb = b.rerankScore ?? -Infinity;
+                return sa !== sb ? sb - sa : a.index - b.index;
+              })
+              .map(({ entry, rerankScore }) => ({
+                ...entry,
+                score: rerankScore ?? entry.score,
+                stages: rerankScore !== undefined ? [...entry.stages, 'rerank'] : entry.stages,
+              })),
+          );
+          reranked = true;
+        }
+      } catch {
+        degraded.push('rerank');
+        finalEntries = revalidate(validated);
+      }
     }
   }
 

@@ -144,14 +144,15 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
         LEFT JOIN conversations c ON c.id=COALESCE(a.conversation_id,e.conversation_id)
         WHERE a.deleted_at IS NOT NULL OR c.status='deleted')
     ORDER BY m.updated_at DESC,m.id`, store.workspace, store.owner);
+  const readableNames = (topicId: string) =>
+    personal.access.readableBots(topicId).flatMap(key => names.has(key) ? [names.get(key)!] : []);
   const entries = new Map<string, LibraryMaterial>();
   for (const row of rows) {
     const botId = String(row.bot_id), id = String(row.id);
     if (!personal.rowValid(botId, row)) continue;
     const shared = row.topic_owner === "user";
     const restricted = row.topic_sensitivity === "restricted" || row.sensitivity === "restricted";
-    const assistants = !shared ? [names.get(botId)!] : restricted
-      ? personal.access.readableBots(id).flatMap(key => names.has(key) ? [names.get(key)!] : []) : [];
+    const assistants = !shared ? [names.get(botId)!] : restricted ? readableNames(id) : [];
     const item: MemoryLibraryItem = {
       id: `memory:${id}`, kind: row.kind === "topic" ? "topic" : row.kind === "experience" ? "experience" : "fact",
       title: String(row.title), content: String(row.content), updatedAt: Number(row.updated_at),
@@ -172,8 +173,8 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
       stale.add(String(link.topic_id)); continue;
     }
     if (fact.item.scope === "restricted" && topic.item.scope !== "restricted") {
+      if (topic.item.scope === "workspace") topic.item.assistants = readableNames(String(link.topic_id));
       topic.item.scope = "restricted";
-      topic.item.assistants = [];
     }
     topic.evidence.push(fact);
     topic.item.evidence.push({ content: fact.item.content, origin: fact.item.origin as MemoryEvidence["origin"],
