@@ -1,4 +1,4 @@
-import { documentBlocks, pageResolver, wikiLabel, type PageResolver } from "../../shared/library-content";
+import { documentBlocks, pageResolver, wikiLabel, type PageResolver, type Passage } from "../../shared/library-content";
 import { type ReactNode } from "react";
 import { Check, Copy, FileText, Info, Pencil, LockKeyhole } from "lucide-react";
 import type { LibraryBlock, LibraryBook, LibraryBookSummary, LibraryChapter } from "../../shared/memory-library";
@@ -207,13 +207,17 @@ export function renderDocument({ book, summary, headings, update, query, sources
 }
 
 export function LibraryPreview({ title, body, book }: { title: string; body: string; book?: LibraryBook }) {
-  const { text } = textRenderer("", pageResolver(book?.chapters ?? []));
   return <>
     <h1 translate="no">{title}</h1>
-    {documentBlocks(body, [], true).map((block, i) => <div className="lib-block" key={i} translate="no">
-      {blockContent({ ...block, id: String(i) }, text, null)}
-    </div>)}
+    <LibraryBlocks blocks={documentBlocks(body, [], true)} book={book}/>
   </>;
+}
+
+export function LibraryBlocks({ blocks, book }: { blocks: Passage[]; book?: LibraryBook }) {
+  const { text } = textRenderer("", pageResolver(book?.chapters ?? []));
+  return blocks.map((block, i) => <div className="lib-block" key={i} translate="no">
+    {blockContent({ ...block, id: String(i) }, text, null)}
+  </div>);
 }
 
 function blockContent(block: LibraryBlock, text: ReturnType<typeof textRenderer>["text"], citations: ReactNode, heading?: string) {

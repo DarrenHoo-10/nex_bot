@@ -106,7 +106,7 @@ export function memoryEntries({ store, core }: MemoryModule, { materials }: Memo
     if (absorbed.has(String(note.id))) continue;
     const content = String(note.content), first = clip(firstLine(content), LINE_CHARS), title = plain(String(note.title)) || headline(first), id = 'note:' + note.id;
     add({
-      id, project: note.project_key ? wireKey(String(note.project_key)) : note.kind === 'rule' ? ME : DAILY,
+      id, project: note.project_key ? wireKey(String(note.project_key)) : DAILY,
       title, conclusion: same(title, first) || first.startsWith(title.replace(/…$/, '')) && content.length <= title.length + 1 ? '' : first, open: '', updatedAt: Number(note.updated_at),
       scope: note.sensitivity === 'restricted' ? 'restricted' : 'workspace', assistants: [], can: ['fix', 'move', 'delete'], body: content, note, chapter: id, loose: true,
     });
@@ -143,6 +143,8 @@ function find(entries: Entry[], id: unknown) {
 
 const TAGS: Record<string, string> = { 用户定: '你定的', 用户同意: '你同意的', 查明: '查明', 实现: '实现', 推测: '推测', '建议，用户未定': '建议', 记录: '' };
 const TAIL = new RegExp(`\\s*[（(]\\s*(?:性质[：:]\\s*)?(${Object.keys(TAGS).join('|')})?[，,、·\\s]*(?:(\\d{2})-(\\d{2}))?\\s*[）)]\\s*$`);
+/** The same tag in the middle of running text, also cut off at its end. */
+const MARKS = new RegExp(`[（(](?:${Object.keys(TAGS).join('|')})(?: \\d{2}-\\d{2})?(?:[）)]|…?$)|[（(]\\d{2}-\\d{2}[）)]`, 'g');
 function memoryLine(raw: string): MemoryLine {
   const match = TAIL.exec(raw), tag = match?.[1], date = match?.[2] ? `${Number(match[2])}/${Number(match[3])}` : '';
   if (!match || (!tag && !date)) return { text: plain(raw), label: '', mine: false };
@@ -223,7 +225,7 @@ export function memoryHits(memory: MemoryModule, inventory: MemoryInventory, que
     const memoryId = line?.id ?? (id && ids.has(id) ? id : undefined);
     if (!memoryId) return [hit];
     seen.add(memoryId);
-    return [{ ...hit, memoryId }];
+    return [{ ...hit, memoryId, snippet: hit.snippet.replace(MARKS, '') }];
   });
   const loose = entries.flatMap((entry) => {
     const rank = entry.loose && !seen.has(entry.id) ? matches(entry.title + '\n' + entry.body) : 0;

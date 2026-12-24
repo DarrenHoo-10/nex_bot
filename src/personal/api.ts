@@ -304,9 +304,9 @@ export async function listModels(settings: { provider: string; endpoint: string;
   if (!result) throw new Error(httpErrorText(502));
   return result;
 }
-export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, method: "POST" | "PUT" = "POST"): Promise<T> {
+export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, method: "POST" | "PUT" = "POST", keepalive = false): Promise<T> {
   const reqVersion = getSessionAuthVersion();
-  const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal });
+  const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal, keepalive });
   // a proxy answers a restart or an outage with an HTML page: never parse that as the reply
   const result = await readJson<T & { error?: string; code?: string; quota?: unknown }>(response);
   if (!response.ok) {

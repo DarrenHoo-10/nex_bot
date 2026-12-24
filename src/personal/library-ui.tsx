@@ -9,7 +9,6 @@ export type ReadingTarget = {
   chapterId?: string;
   blockId?: string;
   sourceId?: string;
-  preferChange?: boolean;
   query?: string;
   notice?: string;
   /** `still`: the page was replaced under the reader, so the keyboard focus stays where it is. */
@@ -26,10 +25,10 @@ export function useLibraryControls(controls: LibraryControls, active: boolean, b
   }, [controls, active, back, find]);
 }
 
-export function postLibrary<K extends Exclude<keyof LibraryRequests, "shelf" | "book" | "collected">>(
+export function postLibrary<K extends Exclude<keyof LibraryRequests, "shelf" | "book" | "collected" | "memories" | "memory">>(
   path: K, body: LibraryRequests[K]["body"], signal?: AbortSignal,
 ) {
-  return api<LibraryRequests[K]["response"]>(`memory/library/${path}`, body, signal);
+  return api<LibraryRequests[K]["response"]>(`memory/library/${path}`, body, signal, "POST", path === "memory-delete");
 }
 
 export function statusOf(error: unknown) {
@@ -87,6 +86,13 @@ export function Highlight({ text, query }: { text: string; query?: string }) {
   const phrase = query?.trim().toLowerCase();
   if (!phrase) return text;
   const lower = text.toLowerCase(), nodes: ReactNode[] = [];
+  // Core also returns partial matches split on punctuation or spaces.
+  if (!lower.includes(phrase)) {
+    const terms = phrase.split(/[\s\p{P}]+/u).filter(Boolean);
+    if (!terms.length || terms[0] === phrase) return text;
+    const parts = terms.sort((a, b) => b.length - a.length).map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    return text.split(new RegExp("(" + parts.join("|") + ")", "iu")).map((part, i) => i % 2 ? <mark key={i}>{part}</mark> : part);
+  }
   let start = 0;
   for (let index = lower.indexOf(phrase); index >= 0; index = lower.indexOf(phrase, start)) {
     nodes.push(text.slice(start, index));
