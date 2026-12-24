@@ -1134,6 +1134,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
   },[groups,pendingOrders]);
   const sessionContext=(s:CliSessionView)=>{
     const proj=projectOf(s,review?.checkouts?.[s.cwd]?.project);
+    if(narrow && !s.online) return proj.label;
     const parts:string[]=[proj.label];
     if(!single&&!activeDeviceId){
       const dev=deviceOf(s.deviceId);

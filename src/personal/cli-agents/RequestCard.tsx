@@ -178,7 +178,7 @@ export function PermissionDetailBody({
         <div className="na-sheet-trunc-note" role="status">内容太长，这里只显示了开头</div>
       ) : null}
 
-      {!diffs?.length && parsed.unknownFieldsRaw ? (
+      {parsed.unknownFieldsRaw ? (
         <div className="na-sheet-other-params">
           <button
             type="button"
@@ -473,6 +473,8 @@ export function RequestCard({
   const [error, setError] = useState("");
   const [detail, setDetail] = useState<DetailSheetState | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreWrapRef = useRef<HTMLDivElement>(null);
   const advanceTimer = useRef<number | undefined>(undefined);
   const viewportRef = useRef<HTMLDivElement>(null);
   const outRef = useRef<HTMLDivElement>(null);
@@ -485,8 +487,20 @@ export function RequestCard({
   useEffect(() => {
     setDetail(null);
     setCustomOpen(false);
+    setMoreOpen(false);
     setError("");
   }, [view.id, stepState.index]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (moreWrapRef.current && event.target instanceof Node && !moreWrapRef.current.contains(event.target)) {
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [moreOpen]);
 
   useEffect(() => () => window.clearTimeout(advanceTimer.current), []);
 
@@ -633,14 +647,15 @@ export function RequestCard({
   useEffect(() => {
     if (!phone || !sheetContext?.fullViewport || !dismissSheet) return;
     return addBackStep(() => {
+      if (moreOpen) { setMoreOpen(false); return true; }
       if (detail) { setDetail(null); return true; }
       dismissSheet();
       return true;
     });
-  }, [phone, sheetContext?.fullViewport, dismissSheet, detail]);
+  }, [phone, sheetContext?.fullViewport, dismissSheet, detail, moreOpen]);
 
   useDialogKeys(!!detail || (pending && !secret && !minimized && !!dismissSheet), detail ? detailRef : cardRef,
-    detail ? undefined : primary, detail ? () => setDetail(null) : dismissSheet);
+    detail ? undefined : primary, detail ? () => setDetail(null) : moreOpen ? () => setMoreOpen(false) : dismissSheet);
 
   if (secret && view.secret) {
     if (phone && sheetContext?.fullViewport) {
@@ -877,24 +892,33 @@ export function RequestCard({
               </div>
 
               {truncatedOutsideSession ? (
-                <div className="na-sheet-two">
-                  <button
-                    type="button"
-                    className="na-sheet-act is-no"
-                    disabled={!!busy || locked}
-                    onClick={() => void run("deny")}
-                  >
-                    {busy === "deny" ? "拒绝中…" : "拒绝"}
-                  </button>
-                  <button
-                    type="button"
-                    className="na-sheet-act is-yes"
-                    disabled={!!busy}
-                    onClick={sheetContext?.onOpenSession}
-                  >
-                    打开会话
-                  </button>
-                </div>
+                <>
+                  <div className="na-sheet-two">
+                    <button
+                      type="button"
+                      className="na-sheet-act is-no"
+                      disabled={!!busy || locked}
+                      onClick={() => void run("deny")}
+                    >
+                      {busy === "deny" ? "拒绝中…" : "拒绝"}
+                    </button>
+                    <button
+                      type="button"
+                      className="na-sheet-act is-yes"
+                      disabled={!!busy}
+                      onClick={sheetContext?.onOpenSession}
+                    >
+                      打开会话
+                    </button>
+                  </div>
+
+                  <div className="na-sheet-links">
+                    {sheetContext?.onSnooze ? (
+                      <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
+                    ) : null}
+                    <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
+                  </div>
+                </>
               ) : (
                 <>
                   <div className="na-sheet-two">
@@ -917,6 +941,13 @@ export function RequestCard({
                   </div>
 
                   <div className="na-sheet-links">
+                    {sheetContext?.onSnooze ? (
+                      <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
+                    ) : null}
+                    {sheetContext?.onOpenSession ? (
+                      <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
+                    ) : null}
+                    <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
                     {canAlways && !isTruncated ? (
                       <button
                         type="button"
@@ -925,13 +956,6 @@ export function RequestCard({
                       >
                         {busy === "always" ? "处理中…" : "本会话都允许"}
                       </button>
-                    ) : null}
-                    <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
-                    {sheetContext?.onSnooze ? (
-                      <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
-                    ) : null}
-                    {sheetContext?.onOpenSession ? (
-                      <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
                     ) : null}
                   </div>
                 </>
@@ -1200,17 +1224,54 @@ export function RequestCard({
               {allowOther && entry && entry.options.length > 0 && !customOpen ? (
                 <button type="button" disabled={!!busy} onClick={() => setCustomOpen(true)}>自己写</button>
               ) : null}
-              <button type="button" disabled={!!busy || locked} onClick={() => void run("skip")}>跳过</button>
-              <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
-              {isSingleInstant ? (
-                <button type="button" disabled={!!busy || locked} onClick={() => void run("deny")}>拒绝</button>
-              ) : null}
               {sheetContext?.onSnooze ? (
                 <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
               ) : null}
               {sheetContext?.onOpenSession ? (
                 <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
               ) : null}
+              <div className="na-sheet-more-wrap" ref={moreWrapRef}>
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={moreOpen}
+                  disabled={!!busy}
+                  onClick={() => setMoreOpen((open) => !open)}
+                >
+                  更多
+                </button>
+                {moreOpen ? (
+                  <div className="na-sheet-more-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!!busy || locked}
+                      onClick={() => { setMoreOpen(false); void run("discuss"); }}
+                    >
+                      先聊两句
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!!busy || locked}
+                      onClick={() => { setMoreOpen(false); void run("skip"); }}
+                    >
+                      跳过
+                    </button>
+                    {isSingleInstant ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="is-danger"
+                        disabled={!!busy || locked}
+                        onClick={() => { setMoreOpen(false); void run("deny"); }}
+                      >
+                        拒绝
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             </div>
           </article>
         </div>

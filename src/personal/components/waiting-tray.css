@@ -126,7 +126,7 @@
     height: 24px;
     border-radius: 12px;
     padding: 0 8px;
-    background: color-mix(in srgb, var(--warning) 14%, var(--card));
+    background: var(--waiting-count-bg);
     color: var(--warning);
     font-size: 13px;
     line-height: 24px;

@@ -134,6 +134,9 @@
     filter: none;
     opacity: 1;
   }
+  .na-stage .cli-app .cli-list .cli-row .na-more .na-engine[data-tone="offline"] {
+    opacity: 0.45;
+  }
   .na-stage .cli-app .cli-list .cli-row .na-more .harness-mark svg { width: 16px; height: 16px; }
   .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more .na-engine,
   .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more .na-engine .harness-mark {

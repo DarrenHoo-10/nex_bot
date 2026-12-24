@@ -770,9 +770,9 @@
   .tb-section-head small { font-size: 12px; }
   .tb-section:has(.tb-waiting-item, .tb-waiting-compact-item) .tb-section-head small { color: var(--tb-warn-ink); }
 
-  /* Compact one-row-per-item waiting list on phone (spec §3) */
+  /* Compact one-row-per-item waiting list on phone (spec §3, separated by whitespace without divider lines) */
   .tb-waiting-compact-item + .tb-waiting-compact-item {
-    border-top: 1px solid var(--tb-hair);
+    margin-top: 4px;
   }
   .task-board .tb-waiting-compact-row {
     width: 100%;

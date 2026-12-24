@@ -195,14 +195,14 @@ function BotApprovalSheet({
         </div>
 
         <div className="na-sheet-links">
+          <button type="button" disabled={!!busy} onClick={onSnooze}>稍后</button>
+          <button type="button" onClick={() => { onClose(); onOpenBot(item.botId); }}>打开对话</button>
+          <button type="button" disabled={!!busy || locked} onClick={() => void submit("discuss")}>先聊两句</button>
           {!item.rememberDisabled ? (
             <button type="button" disabled={!!busy || locked} onClick={() => void submit("remember")}>
               {busy === "remember" ? "处理中…" : "始终允许"}
             </button>
           ) : null}
-          <button type="button" disabled={!!busy || locked} onClick={() => void submit("discuss")}>先聊两句</button>
-          <button type="button" disabled={!!busy} onClick={onSnooze}>稍后</button>
-          <button type="button" onClick={() => { onClose(); onOpenBot(item.botId); }}>打开对话</button>
         </div>
       </article>
     </div>
