@@ -1054,6 +1054,9 @@ public final class CliAgentsModel {
         keyedBox(in: &transcriptBoxes, key: key, initial: defaultTranscript(for: key)).value
     }
     public var connected: Bool { link == .open }
+    public var tracksWaitingSnapshot = false
+    private var waitingConnection = WaitingConnection()
+    public var waitingReady: Bool { connected && (tracksWaitingSnapshot ? waitingConnection.ready : loaded) }
     public func isSessionOpen(_ key: CliSessionKey) -> Bool { openGeneration[key] != nil }
 
     // MARK: Lifecycle
@@ -1146,6 +1149,7 @@ public final class CliAgentsModel {
         stream = nil
         attention = nil
         clearBoard()
+        waitingConnection.reset()
         link = .idle
     }
 
@@ -1201,6 +1205,7 @@ public final class CliAgentsModel {
     public func reconnect(force: Bool = false) {
         guard let stream else { start(); return }
         if force {
+            waitingConnection.reset()
             attention = nil
             clearBoard()
         }
@@ -1223,6 +1228,7 @@ public final class CliAgentsModel {
     public func refresh() async {
         guard authorized else { return }
         snapshotRequest += 1
+        let waitingEpoch = tracksWaitingSnapshot && connected && !waitingConnection.ready ? waitingConnection.beginSnapshot() : nil
         let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration
         do {
             let snapshot = try await clientProvider().cliSnapshot()
@@ -1243,11 +1249,18 @@ public final class CliAgentsModel {
                     }
                 }
             }
+            if let waitingEpoch {
+                guard connected, waitingEpoch == waitingConnection.epoch else { return }
+                var reconciled = requests
+                waitingConnection.apply(snapshot.requests, epoch: waitingEpoch, to: &reconciled)
+                if requests != reconciled { requests = reconciled }
+                scheduleExpiry()
+            }
             guard mine == generation else { return }
             touch()
             if devices != snapshot.devices { devices = snapshot.devices }
             if sessions != snapshot.sessions { sessions = snapshot.sessions }
-            requests.mergePending(snapshot.requests)
+            if waitingEpoch == nil { requests.mergePending(snapshot.requests) }
             loaded = true; loadError = nil
             directoryDidUpdate(fromServer: true)
             settleLaunches()
@@ -3012,6 +3025,16 @@ public final class CliAgentsModel {
         try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
     }
 
+    public func freshWaitingRequest(key: CliSessionKey, id: String, now: Int) -> CliRequest? {
+        guard connected, waitingConnection.updated.contains(key), let session = session(for: key),
+              session.online, !isArchived(session), !isDeleted(session), workbenchMeta(for: key)?.archived != true else { return nil }
+        return requests.pending(key, now: now).first { $0.id == id && $0.view.expiresAt > now }?.view
+    }
+
+    public func permissionRequest(_ key: CliSessionKey, _ id: String) -> CliRequest? {
+        requests.pending(key, now: now).first { $0.id == id && $0.view.kind == .permission && $0.view.expiresAt > now }?.view
+    }
+
     public func permissionDetail(_ key: CliSessionKey, _ id: String) -> String? {
         let card = requests.pending(key, now: now).first { $0.view.id == id && $0.view.kind == .permission }
         guard let detail = card?.view.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else { return nil }
@@ -3199,6 +3222,7 @@ public final class CliAgentsModel {
             fragments.removeAll()
             listBatch = nil
             if status != .open {
+                waitingConnection.reset()
                 attention = nil
                 suggestions.removeAll()
                 clearBoard()
@@ -3207,8 +3231,8 @@ public final class CliAgentsModel {
             link = status
             if status == .open {
                 prefetchFailures.removeAll()
-                // Only HTTP carries deletedKeys. The first connection already has a snapshot in flight.
-                if opened || loadError != nil {
+                // A first HTTP request may have started before this socket opened.
+                if tracksWaitingSnapshot || opened || loadError != nil {
                     let revision = streamRevision
                     Task { [weak self] in
                         guard let self, self.streamRevision == revision, self.connected else { return }
@@ -3310,7 +3334,7 @@ public final class CliAgentsModel {
                 }
             }
             // the requests of every session that has some follow this list
-            requests.dropOpen()
+            if !tracksWaitingSnapshot || !waitingConnection.ready { requests.dropOpen() }
             loaded = true; loadError = nil
             directoryDidUpdate(fromServer: true)
             settleLaunches()
@@ -3472,6 +3496,7 @@ public final class CliAgentsModel {
                 }
             }
         case .requests(let key, let list):
+            if tracksWaitingSnapshot { waitingConnection.receivedRequests(for: key) }
             let before = requests
             requests.setPending(key, list)
             evaluateNotifications()
@@ -3479,6 +3504,7 @@ public final class CliAgentsModel {
                 scheduleBoardRefresh()
             }
         case .requestResolved(let key, let id, let by):
+            if tracksWaitingSnapshot { waitingConnection.receivedResolution(id) }
             let before = requests
             requests.resolve(key, id, by: by)
             if requests != before {

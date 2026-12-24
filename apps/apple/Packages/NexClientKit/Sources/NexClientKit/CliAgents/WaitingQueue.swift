@@ -116,7 +116,8 @@ public struct WaitingQueue: Equatable, Sendable {
 
     public static func agentItems(sessions: [CliSession], workbench: [CliSessionKey: CliWorkbenchMeta] = [:],
                                   deleted: Set<CliSessionKey> = [], requests: CliRequestStore,
-                                  attention: CliAttentionSnapshot?, now: Int) -> [WaitingItem] {
+                                  attention: CliAttentionSnapshot?, now: Int,
+                                  makeItem: (CliRequest) -> WaitingItem = WaitingItem.init) -> [WaitingItem] {
         var eligible: [CliSessionKey: CliSession] = [:]
         for session in sessions where session.online && !session.hidden && !session.archived {
             let meta = workbench[session.key]
@@ -124,7 +125,7 @@ public struct WaitingQueue: Equatable, Sendable {
             eligible[session.key] = session
         }
         let pending = requests.pendingViews(now: now).filter { eligible[$0.key] != nil && $0.expiresAt > now }
-        var items = pending.map(WaitingItem.init)
+        var items = pending.map(makeItem)
         let withCard = Set(pending.map(\.key))
         if let attention {
             for view in attention.byKey.values {
@@ -163,7 +164,7 @@ public struct WaitingQueue: Equatable, Sendable {
 public extension CliRequest {
     private var toolKey: String { tool.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
     private var shell: Bool {
-        ["bash", "shell", "exec", "terminal", "command", "powershell", "run_command",
+        ["bash", "bash command", "shell", "exec", "terminal", "command", "powershell", "run_command",
          "device.exec", "shell_command", "exec_command", "run_shell_command", "commandexecution"].contains(toolKey)
     }
     private var editsFiles: Bool {
@@ -180,7 +181,7 @@ public extension CliRequest {
         if shell {
             let args = arguments
             let raw = args?["command"] ?? args?["cmd"]
-            let command = raw as? String ?? (raw as? [String])?.joined(separator: " ")
+            let command = raw as? String ?? (raw as? [String])?.joined(separator: " ") ?? (toolKey == "bash command" ? detail : nil)
             return "要运行 " + (command ?? (summary.isEmpty ? detail ?? tool : summary))
         }
         if editsFiles {
@@ -218,15 +219,38 @@ public struct WaitingNotification: Equatable, Sendable {
     }
 
     public func match(in items: [WaitingItem]) -> WaitingItem? {
-        items.first { item in
+        let candidates = items.filter { item in
             if let key {
                 guard let request = item.request, request.key == key else { return false }
                 if let requestID { return request.id == requestID }
-                guard let preview, let original = request.mobilePreview else { return true }
+                guard let preview else { return true }
+                guard let original = request.mobilePreview, !preview.isEmpty else { return false }
                 let line = original.split(whereSeparator: \.isWhitespace).joined(separator: " ")
                 return preview == line || (preview.hasSuffix("…") && line.hasPrefix(preview.dropLast()))
             }
-            return botID != nil && item.approval?.botID == botID
+            guard let botID, let approval = item.approval, approval.botID == botID else { return false }
+            return requestID == nil || requestID == approval.id
         }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+}
+
+/// A deferred or expired permission must not displace a secret in the same session.
+public struct WaitingSessionCards {
+    public let secrets: [CliRequestRecord]
+    public let modal: [CliRequestRecord]
+
+    public init(_ records: [CliRequestRecord], snoozed: [String: CliBoardWaitingSnooze.Entry], now: Int) {
+        let live = records.filter {
+            !$0.closed && !$0.dismissed && $0.view.expiresAt > now &&
+                (snoozed["request:" + $0.id] == nil ||
+                 !CliBoardWaitingSnooze.isSnoozed(WaitingItem($0.view).board, in: snoozed, now: now))
+        }
+        secrets = live.filter { $0.view.kind == .secretFill || $0.view.kind == .secretReveal }
+        modal = live.filter { $0.view.kind == .permission || $0.view.kind == .question }
+    }
+
+    public func selected(_ id: String?) -> CliRequestRecord? {
+        modal.first { $0.id == id } ?? modal.first
     }
 }

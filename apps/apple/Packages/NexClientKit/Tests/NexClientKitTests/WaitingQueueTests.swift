@@ -120,7 +120,7 @@ final class WaitingQueueTests: XCTestCase {
                 XCTAssertEqual(request.permissionHeading, "要修改 a")
             }
             XCTAssertFalse(content.canAllow(inConversation: false))
-            XCTAssertTrue(content.canAllow(inConversation: true))
+            XCTAssertEqual(content.canAllow(inConversation: true), text != prefix)
             XCTAssertFalse(content.canAllow(inConversation: true, always: true))
         }
         request.detail = nil
@@ -175,5 +175,142 @@ final class WaitingQueueTests: XCTestCase {
         let offline = WaitingQueue(agents: live.items, approvals: [], snoozed: saved, now: 51)
         XCTAssertEqual(offline.later.first?.id, "waiting:free")
         XCTAssertEqual(offline.items.first?.id, "request:card")
+    }
+
+    func testScreenPromptsKeepCommandAndPathSeparateFromExplanation() {
+        var request = CliRequest(id: "s", key: "a", tool: "Read",
+            summary: #"C:\Users\Administrator\AppData\Local\Temp\permprobe\outside\x.txt"#,
+            detail: "Read file", expiresAt: 100)
+        XCTAssertEqual(request.permissionContent.raw, request.summary)
+        XCTAssertTrue(request.permissionContent.canAllow(inConversation: false))
+        request.tool = "shell"
+        request.summary = "git init probe2"
+        request.detail = "Would you like to run the following command?\nReason: create the repository"
+        XCTAssertEqual(request.permissionContent.command, "git init probe2")
+        XCTAssertEqual(request.permissionContent.notes, [request.detail!])
+        XCTAssertTrue(request.permissionContent.canAllow(inConversation: false))
+        request.tool = "Bash command"
+        request.summary = "Initialize a new git repository named probe-repo"
+        request.detail = "git init probe-repo\nThis command requires approval"
+        XCTAssertEqual(request.permissionContent.command, "git init probe-repo")
+        XCTAssertTrue(request.permissionContent.notes.contains(request.summary))
+        request.tool = "Bash"
+        request.summary = "pwd"
+        request.detail = nil
+        XCTAssertEqual(request.permissionContent.command, "pwd")
+        request.tool = "shell"
+        request.detail = "Reason: pwd"
+        XCTAssertFalse(request.permissionContent.canAllow(inConversation: true))
+        request.detail = #"{"cwd":"/tmp","reason":"pwd"}"#
+        XCTAssertFalse(request.permissionContent.canAllow(inConversation: true))
+        request.tool = "custom"
+        request.summary = "发布文档"
+        request.detail = #"{"file":"guide.md"}"#
+        XCTAssertTrue(request.permissionContent.notes.contains(request.summary))
+        request.detail = nil
+        XCTAssertFalse(request.permissionContent.canAllow(inConversation: true))
+    }
+
+    func testPatchAccountsForEveryOperationAndFallsBackToSource() {
+        var request = CliRequest(id: "p", key: "a", tool: "apply_patch", expiresAt: 100)
+        request.detail = """
+        *** Begin Patch
+        *** Update File: A
+        @@
+        -old
+        +new
+        *** Delete File: B
+        *** Update File: D
+        *** Move to: C
+        *** End Patch
+        """
+        let patch = request.permissionContent
+        XCTAssertEqual(patch.operations, ["删除 B", "移动 D → C"])
+        XCTAssertEqual(patch.diffs.map(\.path), ["A"])
+        XCTAssertFalse(patch.incomplete)
+        XCTAssertEqual(TextDiff.parsePatch(request.detail!).map(\.path), ["A"])
+        request.detail = "diff --git a/A b/C\nsimilarity index 100%\nrename from A\nrename to C"
+        XCTAssertEqual(request.permissionContent.operations, ["移动 A → C"])
+        request.detail = "*** Begin Patch\n*** Delete File: B\n*** Update File: A\n@@\n*** End Patch"
+        XCTAssertTrue(request.permissionContent.incomplete)
+        XCTAssertEqual(request.permissionContent.raw, request.detail)
+        request.detail = #"{"changes":{"B":{"type":"delete"},"D":{"type":"update","move_path":"C"}}}"#
+        XCTAssertEqual(request.permissionContent.operations, ["删除 B", "移动 D → C"])
+        request.tool = "MultiEdit"
+        request.detail = #"{"file_path":"A","edits":[{"old_string":"x","new_string":"y"},{"oops":true}]}"#
+        XCTAssertTrue(request.permissionContent.incomplete)
+        XCTAssertEqual(request.permissionContent.raw, request.detail)
+        request.tool = "Edit"
+        request.detail = #"{"file_path":"A","old_string":"x","new_string":"y","replace_all":true}"#
+        XCTAssertTrue(request.permissionContent.otherArguments?.contains("replace_all") == true)
+    }
+
+    func testSurrogateBoundaryAndSummaryLimits() {
+        var request = CliRequest(id: "p", key: "a", tool: "Bash", summary: "pwd", expiresAt: 100)
+        for length in [3999, 4000] {
+            request.detail = "pwd" + String(repeating: "x", count: length - 3)
+            XCTAssertTrue(request.permissionContent.incomplete)
+            XCTAssertFalse(request.permissionContent.canAllow(inConversation: false))
+            XCTAssertFalse(request.permissionContent.canAllow(inConversation: true, always: true))
+        }
+        request.detail = #"{"command":"pwd"}"#
+        for text in [String(repeating: "x", count: 2047), String(repeating: "😀", count: 512)] {
+            request.summary = text
+            XCTAssertTrue(request.permissionContent.incomplete)
+        }
+    }
+
+    func testSessionFiltersBeforeChoosingSecretAndMinimizedCard() {
+        let first = CliRequest(id: "first", key: "a", tool: "Bash", expiresAt: 100)
+        let second = CliRequest(id: "second", key: "a", tool: "Read", expiresAt: 100)
+        let third = CliRequest(id: "third", key: "a", kind: .question, expiresAt: 100)
+        let secret = CliRequest(id: "secret", key: "a", kind: .secretFill, expiresAt: 100)
+        let expired = CliRequest(id: "expired", key: "a", kind: .secretReveal, expiresAt: 5)
+        let saved = CliBoardWaitingSnooze.snooze(WaitingItem(first).board, in: [:], now: 2)
+        let group = WaitingSessionCards([first, expired, second, secret, third].map { .init(view: $0) },
+                                        snoozed: saved, now: 6)
+        XCTAssertEqual(group.secrets.map(\.id), ["secret"])
+        XCTAssertEqual(group.modal.map(\.id), ["second", "third"])
+        XCTAssertEqual(group.selected("third")?.id, "third")
+        XCTAssertEqual(group.selected("first")?.id, "second")
+    }
+
+    func testReconnectWaitsForCurrentSnapshotAndPreservesNewerPush() {
+        var state = WaitingConnection()
+        var store = CliRequestStore()
+        let old = CliRequest(id: "old", key: "a", expiresAt: 100)
+        let pushed = CliRequest(id: "new", key: "b", expiresAt: 100)
+        store.mergePending([old])
+        let previous = state.beginSnapshot()
+        state.reset()
+        let current = state.beginSnapshot()
+        state.apply([], epoch: previous, to: &store)
+        XCTAssertFalse(state.ready)
+        XCTAssertEqual(store.pendingViews(now: 5), [old])
+        state.receivedRequests(for: "b")
+        store.setPending("b", [pushed])
+        state.receivedResolution(old.id)
+        state.apply([old], epoch: current, to: &store)
+        XCTAssertTrue(state.ready)
+        XCTAssertEqual(store.pendingViews(now: 5), [pushed])
+        state.reset()
+        XCTAssertFalse(state.ready)
+    }
+
+    func testUnnumberedNotificationRequiresUniqueMatch() {
+        var a = CliRequest(id: "a", key: "s", expiresAt: 100)
+        a.mobilePreview = "git push origin alpha"
+        var b = a
+        b.id = "b"
+        b.mobilePreview = "git push origin beta"
+        let items = [WaitingItem(a), WaitingItem(b)]
+        XCTAssertNil(WaitingNotification(key: "s", botID: nil).match(in: items))
+        XCTAssertNil(WaitingNotification(key: "s", botID: nil, preview: "git push…").match(in: items))
+        XCTAssertEqual(WaitingNotification(key: "s", botID: nil, preview: b.mobilePreview).match(in: items)?.request, b)
+        XCTAssertEqual(WaitingNotification(key: "s", botID: nil, requestID: "a").match(in: items)?.request, a)
+        let approvals = ["one", "two"].map { WaitingItem(Approval(row: ["id": .string($0), "bot_id": "bot"])) }
+        XCTAssertNil(WaitingNotification(key: nil, botID: "bot").match(in: approvals))
+        XCTAssertEqual(WaitingNotification(key: nil, botID: "bot", requestID: "two").match(in: approvals)?.id, "approval:two")
+        XCTAssertNil(WaitingNotification(key: nil, botID: "bot", requestID: "gone").match(in: approvals))
     }
 }
