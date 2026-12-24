@@ -6,6 +6,7 @@ import { IdentityError } from './identity-provider.ts';
 import { assistantCompletion } from './assistant-model.ts';
 import { tokens } from './token-estimate.ts';
 import { entryText, isTurnStart, reductionLimits } from './context-tools.ts';
+import { deleteNotesForConversation } from './note-items.ts';
 export interface HistoryScope {
     instanceId: string;
     issuer: string;
@@ -232,7 +233,7 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
             this.runtime.projection.clear(String(runtime.id));
         }
         this.store.run('DELETE FROM stock_history_compactions WHERE conversation_id=?', conversationId);
-        this.store.run('DELETE FROM conversation_working_notes WHERE conversation_id=?', conversationId);
+        deleteNotesForConversation(this.store, conversationId);
         this.store.run('DELETE FROM context_checkpoints WHERE conversation_id=?', conversationId);
     }
     private removeAlias(alias: Row) {

@@ -11,7 +11,7 @@ import { tokens } from './token-estimate.ts';
 import { evaluateTool } from './policy.ts';
 import { CORE_MEMORY_TOKENS, renderCore } from './core-memory.ts';
 import { RECALL_GUARD_MS, TaskRecall, recallQuery, renderRecall, worthRecalling } from './task-recall.ts';
-import { WORKING_NOTE_TOKENS } from './recall-schema.ts';
+import { LEGACY_NOTE_PREFIX, NOTE_ITEM_MAX_CHARS, NOTE_REMINDER_TOKENS } from './note-items.ts';
 
 type App = Awaited<ReturnType<typeof createPersonalApp>>;
 type Wire = Array<{ role: string; content: string }>;
@@ -56,7 +56,6 @@ const RECALL_HEADER = '可能与本次输入有关的记忆';
 const recallPart = (volatile: string) => volatile.includes(RECALL_HEADER) ? volatile.slice(volatile.indexOf(RECALL_HEADER), volatile.indexOf('</system-reminder>')).trimEnd() : '';
 const instructionOf = (request: Record<string, unknown>) => stableOf(request);
 const reply = (content: string) => ({ choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
-const truncated = { choices: [{ message: { content: 'partial' }, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
 const conversationOf = (app: App, bot: string) => String(app.store.get('SELECT id FROM conversations WHERE bot_id=? ORDER BY created_at,rowid LIMIT 1', bot)!.id);
 const task = (app: App, key: string) => app.store.get('SELECT * FROM task_recall WHERE task_id=?', key);
 
@@ -628,15 +627,16 @@ describe('core memory', () => {
 });
 
 describe('working notes per conversation', () => {
-  const note = (app: App, conversation: string) => app.store.get('SELECT * FROM conversation_working_notes WHERE conversation_id=?', conversation);
-  const write = (content: string, expectedVersion = 0) => ({ action: 'memory.write', args: { scope: 'context', title: '工作笔记', content, expectedVersion } });
+  const items = (app: App, conversation: string) => app.store.all('SELECT * FROM conversation_note_items WHERE conversation_id=? AND deleted_at IS NULL ORDER BY seq', conversation);
+  const write = (changes: Array<Record<string, unknown>>) => ({ action: 'memory.write', args: { scope: 'context', changes } });
 
   it('keeps the notes of two conversations of one assistant apart, and shows only the current one', async () => {
     const { app, chat, bot } = await fixture();
     const a = app.store.createConversation(bot, '甲'), b = app.store.createConversation(bot, '乙');
-    chat.scripts.push(write('NOTE-A：只做甲'), '甲完成', write('NOTE-B：只做乙'), '乙完成', '甲再来', '乙再来');
+    chat.scripts.push(write([{ op: 'add', kind: 'fact', text: 'NOTE-A：只做甲' }]), '甲完成', write([{ op: 'add', kind: 'fact', text: 'NOTE-B：只做乙' }]), '乙完成', '甲再来', '乙再来');
     await turnIn(app, a, '甲会话开始', 'ca-1'); await turnIn(app, b, '乙会话开始', 'cb-1');
-    expect(note(app, a)).toMatchObject({ content: 'NOTE-A：只做甲', version: 1, bot_id: bot }); expect(note(app, b)).toMatchObject({ content: 'NOTE-B：只做乙', version: 1 });
+    expect(items(app, a)).toMatchObject([{ id: 'f1', kind: 'fact', text: 'NOTE-A：只做甲', bot_id: bot }]);
+    expect(items(app, b)).toMatchObject([{ id: 'f1', kind: 'fact', text: 'NOTE-B：只做乙', bot_id: bot }]);
     await turnIn(app, a, '甲会话继续', 'ca-2'); await turnIn(app, b, '乙会话继续', 'cb-2');
     const [, , , , forA, forB] = streamed(chat);
     expect(volatileOf(forA)).toContain('NOTE-A：只做甲'); expect(volatileOf(forA)).not.toContain('NOTE-B');
@@ -647,80 +647,94 @@ describe('working notes per conversation', () => {
     expect(app.store.get('SELECT COUNT(*) n FROM assistant_working_notes')!.n).toBe(0);
   }, 90000);
 
-  it('refuses a model write over 1000 tokens, asks for a shorter one and accepts it', async () => {
+  it('refuses a single item over 1000 chars without truncating, refuses legacy content with an example, and keeps writing over 3000 total tokens with a reminder', async () => {
     const { app, chat, bot } = await fixture();
-    const tooLong = '笔记内容'.repeat(300), fits = '笔记内容'.repeat(100);
-    expect(tokens(tooLong)).toBeGreaterThan(WORKING_NOTE_TOKENS); expect(tokens(fits)).toBeLessThan(WORKING_NOTE_TOKENS);
-    chat.scripts.push(write(tooLong), write(fits), '完成');
+    const tooLong = '字'.repeat(NOTE_ITEM_MAX_CHARS + 1);
+    const chunk = '有效条目内容：'.repeat(120);
+    expect(chunk.length).toBeLessThanOrEqual(NOTE_ITEM_MAX_CHARS);
+    chat.scripts.push(
+      { action: 'memory.write', args: { scope: 'context', title: '工作笔记', content: '旧整篇写法', expectedVersion: 0 } },
+      write([{ op: 'add', kind: 'fact', text: tooLong }]),
+      write(Array.from({ length: 5 }, (_, index) => ({ op: 'add', kind: 'fact', text: `块${index}-${chunk}` }))),
+      '完成',
+    );
     const first = await turn(app, bot, '记一下笔记', 'note-long');
-    const [rejected, accepted] = app.store.all("SELECT status,result_json FROM tool_calls WHERE task_id=? AND tool_name='memory.write' ORDER BY created_at,rowid", first);
-    expect(rejected.status).toBe('failed'); expect(String(rejected.result_json)).toContain('工作笔记超过 1000 Token，请精简后重写');
-    expect(accepted.status).toBe('succeeded');
-    expect(note(app, conversationOf(app, bot))).toMatchObject({ content: fits, version: 1 });
-    expect(app.runtime.systemPrompt(first)).toContain(fits.slice(0, 20));
+    const calls = app.store.all("SELECT status,result_json FROM tool_calls WHERE task_id=? AND tool_name='memory.write' ORDER BY created_at,rowid", first);
+    expect(calls[0].status).toBe('failed');
+    expect(String(calls[0].result_json)).toContain('changes');
+    expect(String(calls[0].result_json)).toContain('"op":"add"');
+    expect(calls[1].status).toBe('failed');
+    expect(String(calls[1].result_json)).toContain(`不能超过 ${NOTE_ITEM_MAX_CHARS} 字`);
+    expect(calls[2].status).toBe('succeeded');
+    const saved = items(app, conversationOf(app, bot));
+    expect(saved).toHaveLength(5);
+    const prompt = app.runtime.systemPrompt(first);
+    expect(tokens(saved.map(row => String(row.text)).join('\n'))).toBeGreaterThan(NOTE_REMINDER_TOKENS);
+    for (let index = 0; index < 5; index++) expect(prompt).toContain(`块${index}-`);
+    expect(prompt).toContain(`超过 ${NOTE_REMINDER_TOKENS} Token`);
   }, 60000);
 
   describe('written by Core', () => {
-    // Core folds older turns only when a request does not fit the input limit H (57,856 for this window), or in the
-    // background after 55 idle minutes (compaction-timing.md). Two inputs of about 25k tokens do not fit together, so
-    // the second turn folds the first into a turn summary, which carries a working note. The small budget keeps the
-    // tail of full turns to the latest one.
     const folding = { contextBudget: 8000 };
     const bulk = (label: string) => label + ' ' + '合成资料'.repeat(4500);
-    const long = '长笔记条目：'.repeat(300);
-    const summarizer = (chat: Fixture['chat'], compression: () => unknown) => chat.setOverride((body) => {
-      if (body.stream) return undefined;
-      const instruction = instructionOf(body);
-      if (instruction.includes('你压缩工作笔记')) return compression();
-      if (instruction.includes('"workingNote"') && !instruction.includes('建立段落档案')) return reply(JSON.stringify({ workingNote: long, history: 'HISTORY-ONLY：旧回合摘要' }));
-      return undefined;
-    });
-    const compressions = (chat: Fixture['chat']) => chat.requests.filter((row) => !row.stream && instructionOf(row).includes('你压缩工作笔记'));
 
-    it('compresses a note over the cap with the tidy-up model instead of cutting it', async () => {
+    it('sends the complete existing note items to the summarizer without truncation and applies valid noteChanges while dropping invalid ones', async () => {
       const { app, chat, bot } = await fixture(folding);
-      expect(tokens(long)).toBeGreaterThan(WORKING_NOTE_TOKENS);
-      summarizer(chat, () => reply('压缩后的笔记：只讨论，不部署；待验证长期记忆。'));
+      const longItem = '完整条目甲：' + '细'.repeat(900);
       await turn(app, bot, bulk('NOTE-ONE：第一轮'), 'core-note-1');
-      const second = await turn(app, bot, bulk('NOTE-TWO：第二轮'), 'core-note-2');
-      expect(compressions(chat).length).toBeGreaterThan(0);
-      expect(String(wire(compressions(chat)[0]).at(-1)!.content)).toBe(long);
-      expect(instructionOf(compressions(chat)[0])).toContain('800 Token');
-      expect(note(app, conversationOf(app, bot))).toMatchObject({ content: '压缩后的笔记：只讨论，不部署；待验证长期记忆。', version: 1, task_id: second });
-      expect(String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', second)!.summary)).toContain('HISTORY-ONLY');
-      expect(Number(app.store.get("SELECT COUNT(*) n FROM assistant_usage WHERE task_id=? AND purpose='compact'", second)!.n)).toBeGreaterThanOrEqual(2);
-    }, 120000);
-
-    it.each([['the compression fails', () => truncated], ['the compressed note is still over the cap', () => reply(long)]])('keeps the old note and the summary when %s', async (_name, compression) => {
-      const { app, chat, bot } = await fixture(folding);
-      summarizer(chat, compression);
-      await turn(app, bot, bulk('KEEP-ONE：第一轮'), 'keep-note-1');
       const conversation = conversationOf(app, bot);
-      app.store.run('INSERT INTO conversation_working_notes(conversation_id,bot_id,content,task_id,version,updated_at) VALUES(?,?,?,?,?,?)', conversation, bot, 'EXISTING-NOTE', 'earlier-task', 3, 1);
-      const second = await turn(app, bot, bulk('KEEP-TWO：第二轮'), 'keep-note-2');
-      expect(compressions(chat).length).toBeGreaterThan(0);
-      expect(note(app, conversation)).toMatchObject({ content: 'EXISTING-NOTE', version: 3, task_id: 'earlier-task' });
+      app.store.run("INSERT INTO conversation_note_items(conversation_id,id,seq,bot_id,kind,text,source,task_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", conversation, 'f1', 1, bot, 'fact', longItem, null, 'seed', 1, 1);
+      app.store.run("INSERT INTO conversation_note_counters(conversation_id,bot_id,next_seq) VALUES(?,?,2)", conversation, bot);
+      chat.setOverride((body) => {
+        if (body.stream) return undefined;
+        const instruction = instructionOf(body);
+        if (instruction.includes('"noteChanges"') && !instruction.includes('建立段落档案')) {
+          return reply(JSON.stringify({
+            noteChanges: [
+              { op: 'add', kind: 'open', text: '待验证长期记忆' },
+              { op: 'add', kind: 'fact', text: '超'.repeat(1001) },
+            ],
+            history: 'HISTORY-ONLY：旧回合摘要',
+          }));
+        }
+        return undefined;
+      });
+      const second = await turn(app, bot, bulk('NOTE-TWO：第二轮'), 'core-note-2');
+      const historyCall = chat.requests.find((row) => !row.stream && instructionOf(row).includes('"noteChanges"'))!;
+      expect(String(wire(historyCall).at(-1)!.content)).toContain(longItem);
+      expect(items(app, conversation).map((row) => ({ id: row.id, kind: row.kind, text: row.text }))).toEqual([
+        { id: 'f1', kind: 'fact', text: longItem },
+        { id: 'o2', kind: 'open', text: '待验证长期记忆' },
+      ]);
       expect(String(app.store.get('SELECT summary FROM context_checkpoints WHERE task_id=?', second)!.summary)).toContain('HISTORY-ONLY');
-      expect(app.store.get('SELECT status FROM tasks WHERE id=?', second)?.status).toBe('succeeded');
     }, 120000);
   });
 
-  it('is removed with the conversation it belongs to when its work is forgotten', async () => {
+  it('is removed with its pre-edit history when its work is forgotten', async () => {
     const { app, chat, bot } = await fixture();
-    chat.scripts.push(write('FORGET-NOTE：这条笔记要被遗忘'), '完成');
+    chat.scripts.push(
+      write([{ op: 'add', kind: 'fact', text: 'FORGET-NOTE-V1：初始内容' }]),
+      write([{ op: 'edit', id: 'f1', text: 'FORGET-NOTE-V2：修改后内容' }]),
+      '完成',
+    );
     const first = await turn(app, bot, 'FORGET-MARK 记一下', 'forget-1');
     const conversation = conversationOf(app, bot);
-    expect(note(app, conversation)).toBeTruthy(); expect(task(app, first)).toBeTruthy();
+    expect(items(app, conversation)).toHaveLength(1);
+    expect(app.store.get('SELECT COUNT(*) n FROM conversation_note_item_history WHERE conversation_id=?', conversation)!.n).toBe(1);
+    expect(task(app, first)).toBeTruthy();
     const plan = app.runtime.memory.privacy.preview(bot, { query: 'forget-mark' });
     expect(plan.tasks).toContain(first);
     app.runtime.memory.forget(bot, { query: 'forget-mark' }, plan.revision);
-    expect(note(app, conversation)).toBeUndefined(); expect(task(app, first)).toBeUndefined();
-    expect(app.store.get('SELECT COUNT(*) n FROM conversation_working_notes')!.n).toBe(0);
+    expect(items(app, conversation)).toHaveLength(0);
+    expect(task(app, first)).toBeUndefined();
+    expect(app.store.get('SELECT COUNT(*) n FROM conversation_note_items')!.n).toBe(0);
+    expect(app.store.get('SELECT COUNT(*) n FROM conversation_note_item_history')!.n).toBe(0);
+    expect(app.store.get('SELECT COUNT(*) n FROM conversation_note_counters')!.n).toBe(0);
   }, 60000);
 });
 
-describe('migration 34', () => {
-  it('copies each assistant\'s working note into its most recently active conversation, keeps the old table, and cuts a note over the cap', async () => {
+describe('migrations 34 and 135', () => {
+  it('upgrades step-by-step from pre-34 assistant_working_notes through 34 to 135 itemized facts and drops conversation_working_notes', async () => {
     const { app, bot } = await fixture();
     const other = app.store.createBot('另一个助手'), spare = app.store.createBot('没有笔记的助手');
     const older = app.store.createConversation(bot, '旧'), newer = app.store.createConversation(bot, '新');
@@ -732,22 +746,30 @@ describe('migration 34', () => {
     const huge = '很长的旧笔记。'.repeat(400);
     app.store.run('INSERT INTO assistant_working_notes(bot_id,content,task_id,version,updated_at) VALUES(?,?,?,?,?)', bot, '旧笔记：只讨论，不部署', 'task-x', 4, 7);
     app.store.run('INSERT INTO assistant_working_notes(bot_id,content,task_id,version,updated_at) VALUES(?,?,?,?,?)', other, huge, 'task-y', 2, 8);
-    app.store.db.exec('DROP TABLE conversation_working_notes; DROP TABLE task_recall; DROP TABLE core_memory_receipts; DROP TABLE assistant_core_memory; DELETE FROM schema_migrations WHERE version=34');
-    for (let round = 0; round < 2; round++) {
-      const reopened = new CoreStore(app.store.dir, app.store.key, 'synthetic-token');
-      try {
-        expect(reopened.get('SELECT COUNT(*) n FROM schema_migrations WHERE version=34')!.n).toBe(1);
-        expect(reopened.get('SELECT * FROM conversation_working_notes WHERE conversation_id=?', older)).toMatchObject({ bot_id: bot, content: '旧笔记：只讨论，不部署', task_id: 'task-x', version: 4, updated_at: 7 });
-        expect(reopened.get('SELECT COUNT(*) n FROM conversation_working_notes WHERE conversation_id=?', newer)!.n).toBe(0);
-        const cut = reopened.get('SELECT content FROM conversation_working_notes WHERE conversation_id=?', lone)!;
-        expect(tokens(cut.content)).toBeLessThanOrEqual(WORKING_NOTE_TOKENS); expect(String(cut.content)).toContain('已截断');
-        expect(reopened.get('SELECT COUNT(*) n FROM conversation_working_notes')!.n).toBe(2);
-        expect(reopened.get('SELECT COUNT(*) n FROM assistant_working_notes')!.n).toBe(2);
-        expect(reopened.get('SELECT COUNT(*) n FROM assistant_core_memory')!.n).toBe(0);
-        // Running it again changes nothing.
-        if (round === 0) reopened.run('DELETE FROM schema_migrations WHERE version=34');
-      } finally { reopened.close(); }
-    }
+    app.store.db.exec('DROP TABLE IF EXISTS conversation_working_notes; DROP TABLE conversation_note_item_history; DROP TABLE conversation_note_items; DROP TABLE conversation_note_counters; DROP TABLE task_recall; DROP TABLE core_memory_receipts; DROP TABLE assistant_core_memory; DELETE FROM schema_migrations WHERE version IN (34,135)');
+    const reopened = new CoreStore(app.store.dir, app.store.key, 'synthetic-token');
+    try {
+      expect(reopened.get('SELECT COUNT(*) n FROM schema_migrations WHERE version=34')!.n).toBe(1);
+      expect(reopened.get('SELECT COUNT(*) n FROM schema_migrations WHERE version=135')!.n).toBe(1);
+      expect(reopened.get("SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_working_notes'")).toBeUndefined();
+      expect(reopened.get('SELECT * FROM conversation_note_items WHERE conversation_id=?', older)).toMatchObject({
+        id: 'f1',
+        seq: 1,
+        bot_id: bot,
+        kind: 'fact',
+        text: `${LEGACY_NOTE_PREFIX}\n旧笔记：只讨论，不部署`,
+        task_id: 'task-x',
+        updated_at: 7,
+      });
+      expect(reopened.get('SELECT COUNT(*) n FROM conversation_note_items WHERE conversation_id=?', newer)!.n).toBe(0);
+      const cut = reopened.get('SELECT text FROM conversation_note_items WHERE conversation_id=?', lone)!;
+      expect(String(cut.text)).toContain(LEGACY_NOTE_PREFIX);
+      expect(String(cut.text)).toContain('已截断');
+      expect(reopened.get('SELECT next_seq FROM conversation_note_counters WHERE conversation_id=?', older)!.next_seq).toBe(2);
+      expect(reopened.get('SELECT COUNT(*) n FROM conversation_note_items')!.n).toBe(2);
+      expect(reopened.get('SELECT COUNT(*) n FROM assistant_working_notes')!.n).toBe(2);
+      expect(reopened.get('SELECT COUNT(*) n FROM assistant_core_memory')!.n).toBe(0);
+    } finally { reopened.close(); }
     void spare;
   });
 });

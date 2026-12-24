@@ -240,9 +240,10 @@ export function evaluateTool(store: CoreStore, botId: string, rawArgs: Record<st
     }
     if (action === "routine.save" && args.routineId !== undefined && !store.get("SELECT id FROM agent_routines WHERE id=? AND deleted_at IS NULL", text(args.routineId, 100))) throw new Error("例行任务不存在");
   } else if (action === "memory.write") {
-    text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
     if (args.scope !== undefined && args.scope !== "bot" && args.scope !== "workspace" && args.scope !== "context") throw new Error("记忆范围无效");
-    if(args.scope==='context')text(args.content,6000);
+    if (args.scope !== "context") {
+      text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
+    }
     if (args.scope !== "context" && args.documentId !== undefined) {
       const rawRef = text(args.documentId, 200).trim();
       if (rawRef.startsWith("episode:")) throw new Error("对话档案不支持修改；如需记录结论，请不传 ref 新记一条记忆");
