@@ -7,6 +7,7 @@
 
 export function parseNexMemoryArgs(rawArgv) {
   const allowedSubs = new Set([
+    "save",
     "recall",
     "search",
     "create",
@@ -36,6 +37,7 @@ export function parseNexMemoryArgs(rawArgv) {
   ]);
   const boolFlags = new Set([
     "supersede",
+    "purge",
     "include-kb",
     "project-only",
     "all",
