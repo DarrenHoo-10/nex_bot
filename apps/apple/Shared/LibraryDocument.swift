@@ -23,7 +23,7 @@ struct LibraryBookmark {
     let chapterID, blockID: String?
     let sourceID: String?
     var openedSource = false
-    let preferChange, fromSearch: Bool
+    let fromSearch: Bool
     var resume: LibraryBookmark?
     var focus = false
     var outline = true
@@ -31,9 +31,9 @@ struct LibraryBookmark {
     var editing = false
 
     init(bookID: String, chapterID: String? = nil, blockID: String? = nil, sourceID: String? = nil,
-         preferChange: Bool = false, fromSearch: Bool = false) {
+         fromSearch: Bool = false) {
         self.bookID = bookID; self.chapterID = chapterID; self.blockID = blockID; self.sourceID = sourceID
-        self.preferChange = preferChange; self.fromSearch = fromSearch
+        self.fromSearch = fromSearch
     }
 }
 
@@ -208,10 +208,6 @@ struct LibraryDocument {
             return LibraryBookmark(location: line.location)
         }
         if let id = route.chapterID {
-            if route.preferChange, let line = lines.first(where: { line in
-                guard let index = line.chapter else { return false }
-                return line.changed && book.chapters[index].id == id
-            }) { return LibraryBookmark(location: line.location) }
             return LibraryBookmark(location: .chapter(id))
         }
         if route.fromSearch { return LibraryBookmark(location: .title) }

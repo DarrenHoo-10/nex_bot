@@ -479,13 +479,6 @@ extension WorkspaceStore {
     public func collectedMemories() async throws -> CollectedMemories {
         try await act(refresh: false) { try await client.collectedMemories() }
     }
-    public func deleteLibraryMemory(id: String) async throws {
-        try await act(refresh: false) { try await client.deleteLibraryMemory(id: id) }
-    }
-    public func memoryLibrary() async throws -> MemoryLibrary {
-        try await act(refresh: false) { try await client.memoryLibrary() }
-    }
-
     // Library changes never invalidate the conversation feed or start a workspace reload.
     public func memoryShelf() async throws -> MemoryShelf {
         try await act(refresh: false) { try await client.memoryShelf() }

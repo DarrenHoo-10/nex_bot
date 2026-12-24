@@ -98,35 +98,6 @@
 [data-dark="1"] .rt-tag[data-tone="ink"] { --rt-tone: #f0f0ec; }
 .rt-tags { display: flex; flex-wrap: nowrap; gap: 4px; overflow: hidden; }
 
-/* ---------- Knowledge library: the table view of all memories ---------- */
-.library-layout[data-view="table"] { grid-template-columns: minmax(0, 1fr) clamp(340px, 36%, 480px); }
-.library-layout[data-view="table"] :is(.library-tools, .library-list) { border-right: 1px solid var(--border); background: var(--card); }
-.library-layout[data-view="table"] .library-list { padding: 0; }
-.library-table .rt-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  max-width: 320px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--foreground);
-  font: inherit;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-}
-.library-table .rt-title > svg { flex: none; color: var(--rt-quiet); }
-.library-table .rt-title > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.library-table tbody tr { cursor: pointer; }
-.library-table time { color: var(--rt-quiet); white-space: nowrap; }
-.library-view .seg > button { height: 26px; padding: 0 8px; }
-.library-view .seg > button > svg { display: block; }
-@container memory (width < 900px) {
-  .library-view { display: none; }
-}
-
 /* ---------- NexAgent statistics ---------- */
 .records-table tbody th { font-weight: 500; color: var(--foreground); white-space: nowrap; }
 .records-table.rt-compact tbody :is(th, td) { height: 34px; }

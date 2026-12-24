@@ -154,6 +154,7 @@ final class TerminationCoordinator {
 /// - Update install & OS logout/shutdown detach GUI IPC non-interactively without prompting (§4.2).
 @MainActor
 final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: AppModel?
     private var powerOffObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -203,20 +204,32 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    // Only enter this path once quitting is confirmed. Let a staged deletion
+    // finish before AppKit tears down URLSession, even if its window closed.
+    private func finishQuit(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let queue = model?.workspace?.libraryDeletions, !queue.hidden.isEmpty else { return .terminateNow }
+        queue.flush()
+        Task {
+            await queue.drain()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let reason = TerminationCoordinator.shared.consumeReason()
         if reason == .appUpdateInstall || reason == .systemLogout {
             // Non-interactive GUI-only detach: NEVER prompt and NEVER kill background Daemon (§4.2).
             FloatingPanelController.shared.close()
             LocalDeviceController.shared.detachForGuiExit()
-            return .terminateNow
+            return finishQuit(sender)
         }
 
         let device = LocalDeviceController.shared
         guard device.hasActiveSessionOrBackgroundDaemon() else {
             FloatingPanelController.shared.close()
             device.detachForGuiExit()
-            return .terminateNow
+            return finishQuit(sender)
         }
 
         // Interactive user quit: ask BEFORE detaching or mutating state; Cancel has ZERO side effects (§4.2).
@@ -234,9 +247,10 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
         case .alertFirstButtonReturn:
             FloatingPanelController.shared.close()
             device.detachForGuiExit()
-            return .terminateNow
+            return finishQuit(sender)
         case .alertSecondButtonReturn:
             Task { @MainActor in
+                await model?.workspace?.libraryDeletions.drain()
                 let result = await device.stopAllAndVerify(timeout: 25, clearSession: false)
                 if result.verified {
                     FloatingPanelController.shared.close()
@@ -316,6 +330,7 @@ struct NexBotMacApp: App {
                 .preferredColorScheme(preferredScheme)
                 .task {
                     guard !LaunchOptions.current.daemonAgent else { return }
+                    appDelegate.model = model
                     guard await MacLaunchGate.shared.waitForNormalLaunch() else { return }
                     // S3.07 / S3.34: Strictly recover any pending/interrupted update handoff BEFORE normal `device.attach` / `model.start`.
                     _ = await AppUpdater.shared.runStartupHandoffGate(forceRetry: false) {

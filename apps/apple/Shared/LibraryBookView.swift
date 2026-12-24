@@ -21,7 +21,7 @@ struct LibraryBookView: View {
             } else {
                 VStack(spacing: 0) {
                     HStack {
-                        Button(action: back) { Label("返回", systemImage: "chevron.left").frame(minHeight: 48) }
+                        Button(action: back) { Label("资料", systemImage: "chevron.left").frame(minHeight: 48) }
                             .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                         Spacer()
                     }.padding(.horizontal, 18)
@@ -52,7 +52,7 @@ struct LibraryBookView: View {
         document = LibraryDocument(book)
     }
 
-    /// An ordinary addition can wait for the reader to choose “有更新”. Never keep
+    /// An ordinary addition can wait for the reader to choose to refresh. Never keep
     /// rendering a removed book/chapter or a changed access boundary behind a prompt.
     private func compatible(_ book: LibraryBook, _ summary: LibraryBookSummary) -> Bool {
         guard book.scope == summary.scope else { return false }
@@ -135,7 +135,7 @@ private struct LibraryReader: View {
                         Divider()
                     }
                     if book.revision != summary.revision {
-                        Button(action: reload) { Label("有更新", systemImage: "arrow.clockwise").padding(7) }
+                        Button(action: reload) { Label("刷新资料", systemImage: "arrow.clockwise").padding(7) }
                             .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                     }
                     LibraryNotice(model: model)
@@ -207,9 +207,9 @@ private struct LibraryReader: View {
             Button(action: stepBack) {
                 HStack(spacing: 7) {
                     Image(systemName: "arrow.left")
-                    if !compact { Text("返回") }
+                    Text("资料").fixedSize()
                 }.frame(minWidth: 34, minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("返回")
+            }.buttonStyle(.plain).accessibilityLabel("返回资料")
             Button { position.move(to: 0) } label: {
                 HStack(spacing: 8) {
                     if !compact { Image(systemName: "doc.text.fill").foregroundStyle(Theme.brand) }

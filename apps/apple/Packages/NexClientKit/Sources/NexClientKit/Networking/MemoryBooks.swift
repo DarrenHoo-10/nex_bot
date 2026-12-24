@@ -1,7 +1,6 @@
 import Foundation
 
-// Mirrors shared/memory-library.ts. Only opaque reading coordinates and preferences
-// are writable; books, excerpts and search results are never persisted.
+// Mirrors shared/memory-library.ts. Books, excerpts and search results are never persisted.
 public struct LibraryPosition: Decodable, Sendable, Equatable {
     public let chapterId, blockId: String
     public let offset: Double
@@ -27,6 +26,10 @@ public struct LibraryChapterSummary: Decodable, Sendable, Identifiable {
 
 public enum LibraryCover: String, Decodable, Sendable {
     case me, nex, invest, work, tech, travel, read, notes
+
+    public init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .notes
+    }
 }
 
 public struct LibraryBookSummary: Decodable, Sendable, Identifiable {
@@ -38,6 +41,7 @@ public struct LibraryBookSummary: Decodable, Sendable, Identifiable {
     public var position: LibraryPosition?
     public let bookSlug: String?
     public let wikiBook, editable: Bool?
+    public let kind, preview: String?
 }
 
 public struct MemoryShelf: Decodable, Sendable {
@@ -53,6 +57,10 @@ public struct MemoryShelf: Decodable, Sendable {
 public struct LibraryBlock: Decodable, Sendable, Identifiable {
     public enum Kind: String, Decodable, Sendable {
         case heading, paragraph, quote, code, list, ordered, table, callout, template, checklist
+
+        public init(from decoder: Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .paragraph
+        }
     }
     public let id, text: String
     public let kind: Kind
@@ -93,6 +101,7 @@ public struct LibraryBook: Decodable, Sendable, Identifiable {
     public let related: [Related]
     public let bookSlug: String?
     public let wikiBook, editable: Bool?
+    public let kind, preview: String?
 }
 
 /// The group chats an assistant is in, and which of them may use one document.
@@ -117,7 +126,66 @@ public struct LibrarySource: Decodable, Sendable, Identifiable {
 
 public struct LibrarySearchHit: Decodable, Sendable {
     public let title, snippet: String
-    public let bookId, chapterId, blockId, sourceId, itemId: String?
+    public let bookId, chapterId, blockId, sourceId, itemId, memoryId: String?
+}
+
+// Keep open sets as strings. Clients only offer actions they recognize.
+public struct MemoryProject: Decodable, Sendable, Identifiable {
+    public let key, kind, name: String
+    public let cover: LibraryCover
+    public let count: Int
+    public var id: String { key }
+}
+
+public struct MemoryEntry: Decodable, Sendable, Identifiable {
+    public let id, project, title, conclusion, open: String
+    public let updatedAt: Double
+    public let saved: Bool
+    public let scope: MemoryLibrary.Scope
+    public let assistants, can: [String]
+}
+
+public struct MemoryFeed: Decodable, Sendable {
+    public let enabled: Bool
+    public let revision: String
+    public let projects: [MemoryProject]
+    public let items: [MemoryEntry]
+}
+
+public struct MemoryOrigin: Decodable, Sendable {
+    public let title: String
+    public let at: Double
+    public let sessionKey: String?
+}
+
+public struct MemoryDetail: Decodable, Sendable {
+    public struct Line: Decodable, Sendable {
+        public let text, label: String
+        public let mine: Bool
+    }
+    public struct Section: Decodable, Sendable {
+        public let title: String
+        public let lines: [Line]
+    }
+    public struct Page: Decodable, Sendable {
+        public let bookId, chapterId, documentId: String
+    }
+    public let entry: MemoryEntry
+    public let sections: [Section]
+    public let blocks: [LibraryBlock]
+    public let origins: [MemoryOrigin]
+    public let page: Page?
+
+    private enum CodingKeys: CodingKey { case sections, blocks, origins, page }
+
+    public init(from decoder: Decoder) throws {
+        entry = try MemoryEntry(from: decoder)
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        sections = try values.decode([Section].self, forKey: .sections)
+        blocks = try values.decode([LibraryBlock].self, forKey: .blocks)
+        origins = try values.decode([MemoryOrigin].self, forKey: .origins)
+        page = try values.decodeIfPresent(Page.self, forKey: .page)
+    }
 }
 
 public struct LibraryReadingUpdate: Encodable, Sendable, Equatable {
@@ -412,10 +480,73 @@ extension CoreClient {
     public func collectedMemories() async throws -> CollectedMemories {
         try await get("/api/memory/library/collected")
     }
-    public func deleteLibraryMemory(id: String) async throws {
-        let receipt: LibraryReceipt = try await post("/api/memory/library/delete-memory", body: ["id": id])
-        guard receipt.ok else { throw CoreError(kind: .decoding, message: "记忆删除失败") }
+    public func memoryFeed() async throws -> MemoryFeed {
+        try await get("/api/memory/library/memories")
     }
+
+    public func memoryDetail(id: String) async throws -> MemoryDetail {
+        try await get("/api/memory/library/memory", query: [("id", id)])
+    }
+
+    private struct EntryReceipt: Decodable, Sendable { let ok: Bool; let id: String }
+
+    public func addLibraryMemory(text: String, project: String?) async throws -> String {
+        var body = ["text": text]
+        body["project"] = project
+        let result: EntryReceipt = try await post("/api/memory/library/memory-add", body: body)
+        guard result.ok else { throw CoreError(kind: .decoding, message: "记忆未保存") }
+        return result.id
+    }
+
+    public func fixLibraryMemory(id: String, text: String) async throws -> String {
+        let result: EntryReceipt = try await post("/api/memory/library/memory-fix", body: ["id": id, "text": text])
+        guard result.ok else { throw CoreError(kind: .decoding, message: "记忆未改正") }
+        return result.id
+    }
+
+    public func moveLibraryMemory(id: String, project: String? = nil, name: String? = nil) async throws -> String {
+        struct Result: Decodable, Sendable { let ok: Bool; let project: String }
+        var body = ["id": id]
+        body["project"] = project
+        body["name"] = name
+        let result: Result = try await post("/api/memory/library/memory-move", body: body)
+        guard result.ok else { throw CoreError(kind: .decoding, message: "记忆未移动") }
+        return result.project
+    }
+
+    private func changeLibrary(_ path: String, _ body: some Encodable & Sendable) async throws {
+        let result: LibraryReceipt = try await post("/api/memory/library/\(path)", body: body)
+        guard result.ok else { throw CoreError(kind: .decoding, message: "修改未保存") }
+    }
+
+    public func saveLibraryMemory(id: String, saved: Bool) async throws {
+        struct Body: Encodable, Sendable { let id: String; let saved: Bool }
+        try await changeLibrary("memory-save", Body(id: id, saved: saved))
+    }
+
+    public func resolveLibraryMemory(id: String) async throws {
+        try await changeLibrary("memory-done", ["id": id])
+    }
+
+    public func deleteLibraryMemory(id: String) async throws {
+        try await changeLibrary("memory-delete", ["id": id])
+    }
+
+    public func updateMemoryProject(key: String, name: String? = nil, cover: LibraryCover? = nil) async throws {
+        var body = ["key": key]
+        body["name"] = name
+        body["cover"] = cover?.rawValue
+        try await changeLibrary("project-update", body)
+    }
+
+    public func mergeMemoryProject(key: String, into: String) async throws {
+        try await changeLibrary("project-merge", ["key": key, "into": into])
+    }
+
+    public func deleteMemoryProject(key: String) async throws {
+        try await changeLibrary("project-delete", ["key": key])
+    }
+
     public func memoryShelf() async throws -> MemoryShelf {
         try await get("/api/memory/library/shelf")
     }

@@ -165,6 +165,7 @@ public final class AppModel {
     /// 改用其他账号登录: cancels any resume and deletes the saved login.
     public func switchAccount() async {
         cancelResume()
+        await workspace?.libraryDeletions.drain()
         await service.forget()
         hasSavedLogin = false
         phase = .loggedOut(error: nil)
@@ -193,6 +194,8 @@ public final class AppModel {
 
     /// Signs out: tells Core (best effort), deletes the credential, drops all cached content.
     public func logout() async {
+        let deletions = workspace?.libraryDeletions
+        deletions?.flush()
         #if os(iOS)
         let pushClient = workspace?.state?.apnsTopic == nil ? nil : workspace?.client
         #endif
@@ -201,6 +204,7 @@ public final class AppModel {
         #if os(iOS)
         try? await pushClient?.unregisterPush()
         #endif
+        await deletions?.drain()
         await service.logout()
         hasSavedLogin = false
         phase = .loggedOut(error: nil)

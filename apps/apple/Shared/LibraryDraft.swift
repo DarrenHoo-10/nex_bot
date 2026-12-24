@@ -11,8 +11,8 @@ final class LibraryEditing {
 
 extension LibraryModel {
     func beginEditing(_ book: LibraryBook? = nil, chapter: LibraryChapter? = nil) {
-        guard current, editor.draft == nil, let epoch = workspace.sync?.privacyEpoch else { return }
-        editor.draft = LibraryDraft(book: book, chapter: chapter, epoch: epoch)
+        guard current, editor.draft == nil else { return }
+        editor.draft = LibraryDraft(book: book, chapter: chapter)
     }
 }
 
@@ -25,7 +25,6 @@ final class LibraryDraft {
         let warning: String?
     }
 
-    let epoch: Int
     let bookID, documentID: String?
     let isBook, wiki: Bool
     private let bookRef, originalTitle, originalContent: String
@@ -42,8 +41,7 @@ final class LibraryDraft {
     var receipt: Receipt?
     @ObservationIgnored var selection: NSRange?
 
-    init(book: LibraryBook?, chapter: LibraryChapter?, epoch: Int) {
-        self.epoch = epoch
+    init(book: LibraryBook?, chapter: LibraryChapter?) {
         bookID = book?.id
         documentID = chapter?.documentId
         originalVersion = chapter?.version
@@ -77,7 +75,7 @@ final class LibraryDraft {
     }
 
     func matches(_ model: LibraryModel) -> Bool {
-        model.current && model.editor.draft === self && model.workspace.sync?.privacyEpoch == epoch
+        model.current && model.editor.draft === self
     }
 
     func latest(in model: LibraryModel) async throws -> LibraryBook {

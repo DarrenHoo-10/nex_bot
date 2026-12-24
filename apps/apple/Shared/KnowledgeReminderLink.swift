@@ -39,9 +39,9 @@ struct KnowledgeReminderLink: View {
                     Text("提醒")
                 }
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(Theme.ink)
+                .foregroundStyle(Theme.memoryAmberInk)
                 .padding(.leading, 9).padding(.trailing, 12).frame(height: 39)
-                .background(Theme.inset, in: RoundedRectangle(cornerRadius: 11))
+                .background(Theme.memoryAmber, in: RoundedRectangle(cornerRadius: 12))
                 .fixedSize().frame(minHeight: 44).contentShape(Rectangle())
                 .accessibilityLabel("回顾与提醒")
             } else {

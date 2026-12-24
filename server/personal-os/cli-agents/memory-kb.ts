@@ -12,7 +12,8 @@ import { shanghaiDate } from "../../../shared/cli-timeline.ts";
 import { cliKey, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../../shared/memory-library.ts";
 import type { MemoryModule } from "../memory.ts";
-import { Matters, matterBook, projectOf, REFERENCE, RELEASE_NOTE } from "../matters.ts";
+import { followAlias, matterBook, namedProject, projectBooks, projectResolver } from "../matter-projects.ts";
+import { Matters, REFERENCE, RELEASE_NOTE, type MatterScope } from "../matters.ts";
 import { now, type CoreStore } from "../store.ts";
 import {
   normalizeProjectKey,
@@ -156,13 +157,21 @@ export class CliMemoryKbService {
     this.confirmWaiters.clear();
   }
 
+  /** Null for a session whose folder does not name a project. */
   private sessionProjectKey(deviceId: string, ref: CliSessionRef): string | null {
-    const key = cliKey(deviceId, ref);
-    const row = this.store.get("SELECT cwd FROM cli_agent_sessions WHERE key=?", key);
-    if (!row?.cwd) return null;
-    const inferred = projectOf(row.cwd);
-    if (!inferred || inferred === "未知项目") return null;
-    return normalizeProjectKey(inferred, { fromPath: true });
+    const row = this.store.get("SELECT cwd,repo_root FROM cli_agent_sessions WHERE key=?", cliKey(deviceId, ref));
+    return row?.cwd ? projectResolver(this.store)(row.cwd, row.repo_root) : null;
+  }
+
+  /** Where matter pages are looked for: everywhere with the session's project first, or in the one project that was named. */
+  private matterScope(deviceId: string, ref: CliSessionRef, args: Record<string, unknown>): MatterScope | undefined {
+    if (args.kind || args.includeKb || !projectBooks(this.store).length) return;
+    const all = args.all === true || args.project === "all", named = typeof args.project === "string" && !["", "auto", "all"].includes(args.project.trim());
+    const key = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
+    // `--project workspace` asks for what belongs to no project, and a project without pages only has single memories.
+    if (named && !(key && matterBook(this.store, key))) return;
+    const projectOnly = args.projectOnly === true && !!key;
+    return { key, others: !named && !projectOnly, projectOnly };
   }
 
   private resolveProjectArg(deviceId: string, ref: CliSessionRef, rawProject: unknown, allFlag: boolean): string | null {
@@ -171,7 +180,8 @@ export class CliMemoryKbService {
       const trimmed = rawProject.trim();
       if (!trimmed || trimmed === "auto") return this.sessionProjectKey(deviceId, ref);
       if (trimmed === "all" || trimmed === "global" || trimmed === "workspace") return null;
-      return normalizeProjectKey(trimmed);
+      const key = normalizeProjectKey(trimmed), named = namedProject(this.store, trimmed);
+      return named?.exists ? named.key : key && followAlias(this.store, key);
     }
     return this.sessionProjectKey(deviceId, ref);
   }
@@ -219,9 +229,8 @@ export class CliMemoryKbService {
             ? [kindRaw as WorkspaceMemoryKind]
             : undefined;
           const limit = asStrictInt(args.limit, "limit") ?? 8;
-          if (projectKey && !kindRaw && !allScopes && !args.includeKb && matterBook(this.store, projectKey)) {
-            return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval).find(query, projectKey, limit, args.projectOnly === true);
-          }
+          const scope = this.matterScope(deviceId, ref, args);
+          if (scope) return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval).find(query, scope, limit);
           const result = await this.memory.unified.recall(query, {
             projectKey,
             projectOnly: args.projectOnly === true,
@@ -330,15 +339,14 @@ export class CliMemoryKbService {
         case "show": {
           const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
           if (!memId) return { ok: false, error: "用法: nex memory show <id>" };
-          const project = this.resolveProjectArg(deviceId, ref, args.project, args.all === true);
-          const matters = project && !args.kind && !args.includeKb && matterBook(this.store, project)
-            ? new Matters(this.store, sessionKey, this.hub, this.memory.retrieval) : undefined;
+          const scope = this.matterScope(deviceId, ref, args);
+          const matters = scope ? new Matters(this.store, sessionKey, this.hub, this.memory.retrieval) : undefined;
           const started = now();
-          if (matters && project && !this.store.get("SELECT 1 FROM workspace_memories WHERE id=?", memId)) {
-            return memId.startsWith("cli:") ? await matters.source(memId, project) : matters.open(memId, project);
+          if (matters && scope && !this.store.get("SELECT 1 FROM workspace_memories WHERE id=?", memId)) {
+            return memId.startsWith("cli:") ? await matters.source(memId, scope) : matters.open(memId, scope);
           }
           const detail = this.memory.unified.get(memId, { excludeBotScope: true });
-          if (matters && project) matters.record(project, "open", memId, [detail.id], started);
+          if (matters && scope) matters.record(scope.key, "open", memId, [detail.id], started);
           const cappedVersions = capVersionsByBytes(detail.versions);
           const cappedSupersedes = capArray(detail.supersedesIds, MAX_LINK_ARRAY);
           const lines = [
@@ -403,7 +411,7 @@ export class CliMemoryKbService {
           let projectKey: string | null = null;
           if (!explicitWorkspace) {
             if (rawProjectArg && rawProjectLower !== "auto") {
-              projectKey = normalizeProjectKey(rawProjectArg);
+              projectKey = this.resolveProjectArg(deviceId, ref, rawProjectArg, false);
               if (!projectKey) return { ok: false, error: `无效的项目标识「${rawProjectArg}」` };
             } else {
               projectKey = this.sessionProjectKey(deviceId, ref);
