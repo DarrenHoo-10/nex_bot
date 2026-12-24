@@ -129,27 +129,41 @@ export function PermissionDetailBody({
   resetKey: string;
 }) {
   const [otherParamsOpen, setOtherParamsOpen] = useState(false);
+  const [cwdExpanded, setCwdExpanded] = useState(false);
 
   useEffect(() => {
     setOtherParamsOpen(false);
+    setCwdExpanded(false);
   }, [resetKey]);
+
+  const editAnalysis = parsed.editAnalysis;
+  const effectiveDiffs = editAnalysis ? editAnalysis.diffs : diffs;
+  const fileOps = editAnalysis?.fileOps ?? [];
+  const hasStructuredEdits = Boolean(effectiveDiffs?.length || fileOps.length);
 
   return (
     <>
-      {diffs?.length ? (
-        <div className="na-sheet-diff-wrap">
-          {diffs.map((file, index) => <DiffBlock key={index} file={file} />)}
-        </div>
-      ) : parsed.mode === "command" ? (
+      {hasStructuredEdits ? (
         <>
-          {parsed.commandText ? <pre className="na-sheet-code">{parsed.commandText}</pre> : null}
-          {parsed.metaLines.length > 0 ? (
-            <div className="na-sheet-meta">
-              {parsed.metaLines.map((line, idx) => (
-                <div key={idx} className="na-sheet-meta-line">{line}</div>
+          {fileOps.length > 0 ? (
+            <div className="na-sheet-file-ops">
+              {fileOps.map((op, idx) => (
+                <div key={idx} className={`na-sheet-file-op is-${op.kind}`}>{op.label}</div>
               ))}
             </div>
           ) : null}
+          {effectiveDiffs && effectiveDiffs.length > 0 ? (
+            <div className="na-sheet-diff-wrap">
+              {effectiveDiffs.map((file, index) => <DiffBlock key={index} file={file} />)}
+            </div>
+          ) : null}
+          {editAnalysis?.incomplete && editAnalysis.rawFallback ? (
+            <pre className="na-sheet-code">{editAnalysis.rawFallback}</pre>
+          ) : null}
+        </>
+      ) : parsed.mode === "command" ? (
+        <>
+          {parsed.commandText ? <pre className="na-sheet-code">{parsed.commandText}</pre> : null}
         </>
       ) : parsed.mode === "fields" ? (
         parsed.fieldRows.length > 0 ? (
@@ -166,6 +180,28 @@ export function PermissionDetailBody({
         <pre className="na-sheet-code">{parsed.rawText}</pre>
       ) : null}
 
+      {(parsed.cwd || parsed.metaLines.length > 0) && parsed.mode !== "fields" ? (
+        <div className="na-sheet-meta">
+          {parsed.cwd ? (
+            parsed.cwd.short !== parsed.cwd.full ? (
+              <button
+                type="button"
+                className="na-sheet-cwd-btn"
+                aria-expanded={cwdExpanded}
+                onClick={() => setCwdExpanded((open) => !open)}
+              >
+                目录 {cwdExpanded ? parsed.cwd.full : parsed.cwd.short}
+              </button>
+            ) : (
+              <div className="na-sheet-meta-line">目录 {parsed.cwd.short}</div>
+            )
+          ) : null}
+          {parsed.metaLines.map((line, idx) => (
+            <div key={idx} className="na-sheet-meta-line">{line}</div>
+          ))}
+        </div>
+      ) : null}
+
       {parsed.extraPermissions.length > 0 ? (
         <div className="na-sheet-extra-perms" role="note">
           {parsed.extraPermissions.map((line, idx) => (
@@ -176,6 +212,10 @@ export function PermissionDetailBody({
 
       {parsed.isTruncated ? (
         <div className="na-sheet-trunc-note" role="status">内容太长，这里只显示了开头</div>
+      ) : parsed.isIncomplete ? (
+        <div className="na-sheet-trunc-note" role="status">部分改动无法解析，已附原文</div>
+      ) : !parsed.hasActionBody ? (
+        <div className="na-sheet-trunc-note" role="status">未收到完整操作内容，请打开会话确认</div>
       ) : null}
 
       {parsed.unknownFieldsRaw ? (
@@ -471,6 +511,7 @@ export function RequestCard({
   const [stepState, setStepState] = useState<{ id: string; index: number }>({ id: view.id, index: saved?.index ?? 0 });
   const [busy, setBusy] = useState<CliAnswerDecision | "always" | null>(null);
   const [error, setError] = useState("");
+  const [guidanceFailed, setGuidanceFailed] = useState(false);
   const [detail, setDetail] = useState<DetailSheetState | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -488,6 +529,7 @@ export function RequestCard({
     setDetail(null);
     setCustomOpen(false);
     setMoreOpen(false);
+    setGuidanceFailed(false);
     setError("");
   }, [view.id, stepState.index]);
 
@@ -550,19 +592,33 @@ export function RequestCard({
   }, [shown.serial, shown.from, shown.back]);
 
   const run = async (decision: CliAnswerDecision, always = false, overrideAnswers?: Record<string, string>) => {
-    if (busy || sheetContext?.locked) return;
+    if (busy || sheetContext?.locked || guidanceFailed) return;
     window.clearTimeout(advanceTimer.current);
     setBusy(always ? "always" : decision);
     setError("");
     try {
-      await onAnswer(
+      const result = await onAnswer(
         view.id,
         decision,
         overrideAnswers ?? (question && decision === "allow" && view.questions ? answersFor(view.questions, selection, other) : undefined),
         always || undefined,
       );
+      if (
+        (decision === "discuss" || decision === "skip")
+        && result
+        && typeof result === "object"
+        && (result as { outcome?: unknown }).outcome === "unknown"
+      ) {
+        setGuidanceFailed(true);
+        setError("请求已拒绝，但你的说明没有送到");
+      }
     } catch (cause) {
-      setError(answerErrorText(cause));
+      if ((decision === "discuss" || decision === "skip") && cause instanceof CliApiError && cause.code === "unknown") {
+        setGuidanceFailed(true);
+        setError("请求已拒绝，但你的说明没有送到");
+      } else {
+        setError(answerErrorText(cause));
+      }
     } finally {
       setBusy(null);
     }
@@ -602,8 +658,9 @@ export function RequestCard({
   const currentAnswered = entry ? questionAnswered(entry, currentStep, selection, other) : false;
   const canAdvance = currentAnswered || entry?.optional === true;
   const parsedDetail = !question && phone ? parsePermissionDetail(view.tool, view.summary, view.detail) : null;
-  const truncatedOutsideSession = Boolean(parsedDetail?.isTruncated && sheetContext?.fullViewport);
-  const primary = !pending || secret || truncatedOutsideSession ? undefined
+  const cannotApproveOutside = Boolean(parsedDetail && (parsedDetail.isIncomplete || !parsedDetail.hasActionBody) && sheetContext?.fullViewport);
+  const cannotApproveInSession = Boolean(parsedDetail && !parsedDetail.hasActionBody);
+  const primary = !pending || secret || guidanceFailed || cannotApproveOutside || cannotApproveInSession ? undefined
     : !question ? () => void run("allow")
     : multiQ && !isLast ? (canAdvance ? () => goTo(currentStep + 1) : undefined)
     : complete ? () => void run("allow") : undefined;
@@ -839,15 +896,9 @@ export function RequestCard({
         { kind: "request", requestKind: "permission", tool: view.tool, text: view.summary },
         view,
       );
-      const hasBody = Boolean(
-        diffs?.length
-        || parsedDetail.commandText
-        || parsedDetail.fieldRows.length > 0
-        || parsedDetail.extraPermissions.length > 0
-        || parsedDetail.rawText,
-      );
       const whoName = sheetContext?.who || view.tool;
-      const isTruncated = parsedDetail.isTruncated;
+      const isIncomplete = parsedDetail.isIncomplete;
+      const canAllowOnce = parsedDetail.hasActionBody && !cannotApproveOutside;
       return (
         <>
           <div
@@ -891,7 +942,17 @@ export function RequestCard({
                 {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
               </div>
 
-              {truncatedOutsideSession ? (
+              {guidanceFailed ? (
+                <div className="na-sheet-single">
+                  <button
+                    type="button"
+                    className="na-sheet-act is-yes"
+                    onClick={sheetContext?.onOpenSession ?? dismissSheet}
+                  >
+                    {sheetContext?.onOpenSession ? "打开会话" : "关闭"}
+                  </button>
+                </div>
+              ) : !canAllowOnce ? (
                 <>
                   <div className="na-sheet-two">
                     <button
@@ -902,21 +963,34 @@ export function RequestCard({
                     >
                       {busy === "deny" ? "拒绝中…" : "拒绝"}
                     </button>
-                    <button
-                      type="button"
-                      className="na-sheet-act is-yes"
-                      disabled={!!busy}
-                      onClick={sheetContext?.onOpenSession}
-                    >
-                      打开会话
-                    </button>
+                    {sheetContext?.onOpenSession ? (
+                      <button
+                        type="button"
+                        className="na-sheet-act is-yes"
+                        disabled={!!busy}
+                        onClick={sheetContext.onOpenSession}
+                      >
+                        打开会话
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="na-sheet-act is-yes"
+                        disabled={!!busy || locked}
+                        onClick={() => void run("discuss")}
+                      >
+                        {busy === "discuss" ? "处理中…" : "先聊两句"}
+                      </button>
+                    )}
                   </div>
 
                   <div className="na-sheet-links">
                     {sheetContext?.onSnooze ? (
                       <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
                     ) : null}
-                    <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
+                    {sheetContext?.onOpenSession ? (
+                      <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
+                    ) : null}
                   </div>
                 </>
               ) : (
@@ -933,7 +1007,7 @@ export function RequestCard({
                     <button
                       type="button"
                       className="na-sheet-act is-yes"
-                      disabled={!!busy || locked || !hasBody}
+                      disabled={!!busy || locked}
                       onClick={() => void run("allow")}
                     >
                       {busy === "allow" ? "允许中…" : "允许一次"}
@@ -948,10 +1022,10 @@ export function RequestCard({
                       <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
                     ) : null}
                     <button type="button" disabled={!!busy || locked} onClick={() => void run("discuss")}>先聊两句</button>
-                    {canAlways && !isTruncated ? (
+                    {canAlways && !isIncomplete ? (
                       <button
                         type="button"
-                        disabled={!!busy || locked || !hasBody}
+                        disabled={!!busy || locked}
                         onClick={() => void run("allow", true)}
                       >
                         {busy === "always" ? "处理中…" : "本会话都允许"}
@@ -1066,8 +1140,9 @@ export function RequestCard({
   const sliding = shown.from !== undefined && !!questions[shown.from];
 
   if (phone) {
-    const isSingleInstant = !multiQ && Boolean(entry) && entry!.multiSelect !== true && entry!.options.length > 0;
-    const allowOther = Boolean(entry && view.tool !== "TerminalPrompt" && entry.allowOther !== false);
+    const isTerminalPrompt = view.tool === "TerminalPrompt";
+    const isSingleInstant = !multiQ && !isTerminalPrompt && Boolean(entry) && entry!.multiSelect !== true && entry!.options.length > 0;
+    const allowOther = Boolean(entry && !isTerminalPrompt && entry.allowOther !== false);
     const heading = entry?.question || view.summary || "Agent 提问";
     const whoName = sheetContext?.who || "Agent 会话";
     const customText = other[currentStep] ?? "";
@@ -1188,91 +1263,105 @@ export function RequestCard({
               {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
             </div>
 
-            {!isSingleInstant ? (
-              <div className="na-sheet-two">
+            {guidanceFailed ? (
+              <div className="na-sheet-single">
                 <button
                   type="button"
-                  className="na-sheet-act is-no"
-                  disabled={!!busy || locked}
-                  onClick={() => void run("deny")}
+                  className="na-sheet-act is-yes"
+                  onClick={sheetContext?.onOpenSession ?? dismissSheet}
                 >
-                  {busy === "deny" ? "拒绝中…" : "拒绝"}
+                  {sheetContext?.onOpenSession ? "打开会话" : "关闭"}
                 </button>
-                {multiQ && !isLast ? (
-                  <button
-                    type="button"
-                    className="na-sheet-act is-yes"
-                    disabled={!!busy || locked || !canAdvance}
-                    onClick={() => goTo(currentStep + 1)}
-                  >
-                    {entry?.optional && !currentAnswered ? "跳过本题" : "继续"}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="na-sheet-act is-yes"
-                    disabled={!!busy || locked || !complete}
-                    onClick={() => void run("allow")}
-                  >
-                    {busy === "allow" ? "提交中…" : "提交"}
-                  </button>
-                )}
               </div>
-            ) : null}
-
-            <div className="na-sheet-links">
-              {allowOther && entry && entry.options.length > 0 && !customOpen ? (
-                <button type="button" disabled={!!busy} onClick={() => setCustomOpen(true)}>自己写</button>
-              ) : null}
-              {sheetContext?.onSnooze ? (
-                <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
-              ) : null}
-              {sheetContext?.onOpenSession ? (
-                <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
-              ) : null}
-              <div className="na-sheet-more-wrap" ref={moreWrapRef}>
-                <button
-                  type="button"
-                  aria-haspopup="menu"
-                  aria-expanded={moreOpen}
-                  disabled={!!busy}
-                  onClick={() => setMoreOpen((open) => !open)}
-                >
-                  更多
-                </button>
-                {moreOpen ? (
-                  <div className="na-sheet-more-menu" role="menu">
+            ) : (
+              <>
+                {!isSingleInstant ? (
+                  <div className="na-sheet-two">
                     <button
                       type="button"
-                      role="menuitem"
+                      className="na-sheet-act is-no"
                       disabled={!!busy || locked}
-                      onClick={() => { setMoreOpen(false); void run("discuss"); }}
+                      onClick={() => void run("deny")}
                     >
-                      先聊两句
+                      {busy === "deny" ? "拒绝中…" : "拒绝"}
                     </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={!!busy || locked}
-                      onClick={() => { setMoreOpen(false); void run("skip"); }}
-                    >
-                      跳过
-                    </button>
-                    {isSingleInstant ? (
+                    {multiQ && !isLast ? (
                       <button
                         type="button"
-                        role="menuitem"
-                        className="is-danger"
-                        disabled={!!busy || locked}
-                        onClick={() => { setMoreOpen(false); void run("deny"); }}
+                        className="na-sheet-act is-yes"
+                        disabled={!!busy || locked || !canAdvance}
+                        onClick={() => goTo(currentStep + 1)}
                       >
-                        拒绝
+                        {entry?.optional && !currentAnswered ? "跳过本题" : "继续"}
                       </button>
-                    ) : null}
+                    ) : (
+                      <button
+                        type="button"
+                        className="na-sheet-act is-yes"
+                        disabled={!!busy || locked || !complete}
+                        onClick={() => void run("allow")}
+                      >
+                        {busy === "allow" ? "提交中…" : isTerminalPrompt ? "确认" : "提交"}
+                      </button>
+                    )}
                   </div>
                 ) : null}
-              </div>
-            </div>
+
+                <div className="na-sheet-links">
+                  {allowOther && entry && entry.options.length > 0 && !customOpen ? (
+                    <button type="button" disabled={!!busy} onClick={() => setCustomOpen(true)}>自己写</button>
+                  ) : null}
+                  {sheetContext?.onSnooze ? (
+                    <button type="button" disabled={!!busy} onClick={sheetContext.onSnooze}>稍后</button>
+                  ) : null}
+                  {sheetContext?.onOpenSession ? (
+                    <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
+                  ) : null}
+                  <div className="na-sheet-more-wrap" ref={moreWrapRef}>
+                    <button
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={moreOpen}
+                      disabled={!!busy}
+                      onClick={() => setMoreOpen((open) => !open)}
+                    >
+                      更多
+                    </button>
+                    {moreOpen ? (
+                      <div className="na-sheet-more-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!!busy || locked}
+                          onClick={() => { setMoreOpen(false); void run("discuss"); }}
+                        >
+                          先聊两句
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!!busy || locked}
+                          onClick={() => { setMoreOpen(false); void run("skip"); }}
+                        >
+                          跳过
+                        </button>
+                        {isSingleInstant ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="is-danger"
+                            disabled={!!busy || locked}
+                            onClick={() => { setMoreOpen(false); void run("deny"); }}
+                          >
+                            拒绝
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </>
+            )}
           </article>
         </div>
         {detailModal}

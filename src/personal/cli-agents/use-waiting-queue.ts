@@ -118,15 +118,20 @@ export interface WaitingQueueController {
   sheetOpen: boolean;
   sheetItem: WaitingQueueItem | null;
   sheetItemResolvedElsewhere: WaitingQueueItem | null;
+  sheetGuidanceFailedItem: WaitingQueueItem | null;
   snapshotLoading: boolean;
   snapshotFailed: boolean;
   transientNotice: WaitingTransientNotice;
   openSheet(item?: WaitingQueueItem, opener?: HTMLElement | null): void;
   openBoardItem(boardItem: CliBoardWaitingItem, request: CliRequestView | undefined, opener?: HTMLElement | null): void;
+  openRequestItem(request: CliRequestView, opener?: HTMLElement | null): void;
   closeSheet(): void;
   snoozeItem(item: WaitingQueueItem): void;
   restoreAllSnoozed(): void;
   markResolvedLocally(item: WaitingQueueItem): void;
+  beginGuidanceAction(itemId: string): void;
+  failGuidanceAction(item: WaitingQueueItem): void;
+  endGuidanceAction(itemId: string): void;
   /** Fetches ONLY board waiting items with deduped in-flight sharing and timeout cap (for Android notification tap). */
   refreshBoardForNotification(timeoutMs?: number): Promise<NotificationBoardOutcome>;
 }
@@ -150,6 +155,7 @@ export function useWaitingQueue({
   const [sheetOpen, setSheetOpen] = useState(false);
   const [sheetPinnedId, setSheetPinnedId] = useState<string | null>(null);
   const [sheetResolvedElsewhere, setSheetResolvedElsewhere] = useState<WaitingQueueItem | null>(null);
+  const [sheetGuidanceFailed, setSheetGuidanceFailed] = useState<WaitingQueueItem | null>(null);
   const [transientNotice, setTransientNotice] = useState<WaitingTransientNotice>(null);
   const [expiryTick, setExpiryTick] = useState(0);
 
@@ -173,6 +179,7 @@ export function useWaitingQueue({
   const noticeTimerRef = useRef<number | undefined>(undefined);
   const elsewhereTimerRef = useRef<number | undefined>(undefined);
   const locallyHandledIdsRef = useRef(new Set<string>());
+  const guidanceInFlightIdRef = useRef<string | null>(null);
   const lastSheetItemRef = useRef<WaitingQueueItem | null>(null);
 
   const clearNoticeTimer = useCallback(() => {
@@ -216,12 +223,14 @@ export function useWaitingQueue({
     clearNoticeTimer();
     clearElsewhereTimer();
     locallyHandledIdsRef.current.clear();
+    guidanceInFlightIdRef.current = null;
     lastSheetItemRef.current = null;
     setAgentData(emptyAgentData(scope));
     setTrayPinnedId(null);
     setSheetOpen(false);
     setSheetPinnedId(null);
     setSheetResolvedElsewhere(null);
+    setSheetGuidanceFailed(null);
     setTransientNotice(null);
     setSnoozes(readWaitingSnoozes(waitingSnoozeStorageKey(scope), Date.now()));
   }, [scope, abortAllInFlight, clearNoticeTimer, clearElsewhereTimer]);
@@ -571,9 +580,11 @@ export function useWaitingQueue({
 
   const closeSheet = useCallback(() => {
     clearElsewhereTimer();
+    guidanceInFlightIdRef.current = null;
     setSheetOpen(false);
     setSheetPinnedId(null);
     setSheetResolvedElsewhere(null);
+    setSheetGuidanceFailed(null);
     lastSheetItemRef.current = null;
     const opener = openerRef.current;
     const wasTray = opener?.classList.contains("waiting-tray") ?? false;
@@ -590,10 +601,12 @@ export function useWaitingQueue({
   }, [clearElsewhereTimer]);
 
   // When the pinned item disappears while the sheet is open:
+  // - If discuss/skip guidance is in-flight or failed (unknown): hold sheet open on that item, never auto-advance.
   // - If handled locally: skip non-sheet items and advance to the next item that can be handled in-sheet (or close if none).
   // - If resolved elsewhere: show result for ~1s, then advance or close.
   useEffect(() => {
-    if (!sheetOpen || !sheetPinnedId || liveSheetItem || sheetResolvedElsewhere) return;
+    if (!sheetOpen || !sheetPinnedId || liveSheetItem || sheetResolvedElsewhere || sheetGuidanceFailed) return;
+    if (guidanceInFlightIdRef.current === sheetPinnedId) return;
 
     const wasLocal = locallyHandledIdsRef.current.has(sheetPinnedId);
     if (wasLocal) {
@@ -628,7 +641,7 @@ export function useWaitingQueue({
     const next = nextAutoAdvanceSheetItem(queue.items);
     if (next) setSheetPinnedId(next.id);
     else closeSheet();
-  }, [sheetOpen, sheetPinnedId, liveSheetItem, sheetResolvedElsewhere, queue.items, closeSheet, clearElsewhereTimer]);
+  }, [sheetOpen, sheetPinnedId, liveSheetItem, sheetResolvedElsewhere, sheetGuidanceFailed, queue.items, closeSheet, clearElsewhereTimer]);
 
   const openSheet = useCallback((item?: WaitingQueueItem, opener?: HTMLElement | null) => {
     const target = item ?? trayItem ?? nextAutoAdvanceSheetItem(queue.items) ?? null;
@@ -637,7 +650,9 @@ export function useWaitingQueue({
     else if (document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
 
     clearElsewhereTimer();
+    guidanceInFlightIdRef.current = null;
     setSheetResolvedElsewhere(null);
+    setSheetGuidanceFailed(null);
     lastSheetItemRef.current = target;
     setSheetPinnedId(target.id);
     setSheetOpen(true);
@@ -669,7 +684,9 @@ export function useWaitingQueue({
     }
 
     clearElsewhereTimer();
+    guidanceInFlightIdRef.current = null;
     setSheetResolvedElsewhere(null);
+    setSheetGuidanceFailed(null);
     setSheetPinnedId(boardItem.id);
     setSheetOpen(true);
 
@@ -677,6 +694,42 @@ export function useWaitingQueue({
       void fetchSnapshotShared();
     }
   }, [clearElsewhereTimer, useLiveFeed, fetchSnapshotShared]);
+
+  const openRequestItem = useCallback((request: CliRequestView, opener?: HTMLElement | null) => {
+    const id = `request:${request.id}`;
+    const existing = queueItemsRef.current.find((entry) => entry.id === id);
+    if (existing) {
+      openSheet(existing, opener);
+      return;
+    }
+    const boardItem: CliBoardWaitingItem = {
+      id,
+      sessionKey: request.key,
+      sessionTitle: request.tool || "Agent 会话",
+      kind: "request",
+      text: request.summary || request.tool || "等待审批",
+      since: request.createdAt,
+      requestId: request.id,
+      requestKind: request.kind,
+      ...(request.tool ? { tool: request.tool } : {}),
+    };
+    openBoardItem(boardItem, request, opener);
+  }, [openSheet, openBoardItem]);
+
+  const beginGuidanceAction = useCallback((itemId: string) => {
+    guidanceInFlightIdRef.current = itemId;
+  }, []);
+
+  const failGuidanceAction = useCallback((item: WaitingQueueItem) => {
+    guidanceInFlightIdRef.current = null;
+    setSheetGuidanceFailed(item);
+  }, []);
+
+  const endGuidanceAction = useCallback((itemId: string) => {
+    if (guidanceInFlightIdRef.current === itemId) {
+      guidanceInFlightIdRef.current = null;
+    }
+  }, []);
 
   const snoozeItem = useCallback((item: WaitingQueueItem) => {
     const currentNow = Date.now();
@@ -730,15 +783,20 @@ export function useWaitingQueue({
     sheetOpen,
     sheetItem: liveSheetItem,
     sheetItemResolvedElsewhere: sheetResolvedElsewhere,
+    sheetGuidanceFailedItem: sheetGuidanceFailed,
     snapshotLoading: !useLiveFeed && snapshotLoading,
     snapshotFailed: !useLiveFeed && activeAgentData.snapshotFailed,
     transientNotice,
     openSheet,
     openBoardItem,
+    openRequestItem,
     closeSheet,
     snoozeItem,
     restoreAllSnoozed,
     markResolvedLocally,
+    beginGuidanceAction,
+    failGuidanceAction,
+    endGuidanceAction,
     refreshBoardForNotification,
   };
 }

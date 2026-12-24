@@ -9,7 +9,7 @@ import { addBackStep } from "../android-back";
 import { useModalFocus } from "../ui/modal-layer";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { PlushTabMark } from "../components/WorkspaceTabs";
-import { answerRequest } from "./api";
+import { answerRequest, CliApiError } from "./api";
 import { PermissionDetailBody, RequestCard, useSheetSwipeDown } from "./RequestCard";
 import type { RequestRecord } from "./requests";
 import {
@@ -26,6 +26,7 @@ export interface WaitingSheetProps {
   dark: boolean;
   item: WaitingQueueItem | null;
   resolvedElsewhere: WaitingQueueItem | null;
+  guidanceFailedItem: WaitingQueueItem | null;
   totalCount: number;
   truncated: boolean;
   snapshotLoading: boolean;
@@ -34,6 +35,9 @@ export interface WaitingSheetProps {
   onClose(): void;
   onSnooze(item: WaitingQueueItem): void;
   onResolvedLocally(item: WaitingQueueItem): void;
+  onBeginGuidance(itemId: string): void;
+  onFailGuidance(item: WaitingQueueItem): void;
+  onEndGuidance(itemId: string): void;
   onOpenCliSession(key: CliSessionKey): void;
   onOpenBot(botId: string, focusComposer?: boolean): void;
   onReloadBotState(): Promise<unknown>;
@@ -221,7 +225,7 @@ function StatusFallbackSheet({
   item: WaitingQueueItem;
   bots: readonly RecordRow[];
   remainingLabel: string;
-  mode: "loading" | "unavailable" | "resolved-elsewhere";
+  mode: "loading" | "unavailable" | "resolved-elsewhere" | "guidance-failed";
   onClose(): void;
   onSnooze(): void;
   onOpenTarget(): void;
@@ -288,6 +292,8 @@ function StatusFallbackSheet({
             <div className="na-sheet-status-box" role="status">正在读取完整内容…</div>
           ) : mode === "resolved-elsewhere" ? (
             <div className="na-sheet-status-box is-resolved" role="status">已在其他设备处理</div>
+          ) : mode === "guidance-failed" ? (
+            <div className="na-sheet-status-box is-error" role="alert">请求已拒绝，但你的说明没有送到</div>
           ) : (
             <div className="na-sheet-status-box" role="status">暂时无法读取完整内容</div>
           )}
@@ -304,6 +310,10 @@ function StatusFallbackSheet({
               <button type="button" onClick={onOpenTarget}>{openLabel}</button>
             </div>
           </>
+        ) : mode === "guidance-failed" ? (
+          <div className="na-sheet-single">
+            <button type="button" className="na-sheet-act is-yes" onClick={onOpenTarget}>{openLabel}</button>
+          </div>
         ) : mode === "unavailable" ? (
           <div className="na-sheet-links">
             <button type="button" onClick={onOpenTarget}>{openLabel}</button>
@@ -319,6 +329,7 @@ export default function WaitingSheet({
   dark,
   item,
   resolvedElsewhere,
+  guidanceFailedItem,
   totalCount,
   truncated,
   snapshotLoading,
@@ -327,12 +338,15 @@ export default function WaitingSheet({
   onClose,
   onSnooze,
   onResolvedLocally,
+  onBeginGuidance,
+  onFailGuidance,
+  onEndGuidance,
   onOpenCliSession,
   onOpenBot,
   onReloadBotState,
 }: WaitingSheetProps) {
   const [locked, setLocked] = useState(false);
-  const activeId = resolvedElsewhere?.id ?? item?.id ?? null;
+  const activeId = guidanceFailedItem?.id ?? resolvedElsewhere?.id ?? item?.id ?? null;
 
   // Lock action buttons for 500ms whenever new content appears so a double tap cannot approve the next item.
   useEffect(() => {
@@ -352,13 +366,29 @@ export default function WaitingSheet({
 
   if (!open) return null;
 
-  const shown = resolvedElsewhere ?? item;
+  const shown = guidanceFailedItem ?? resolvedElsewhere ?? item;
   if (!shown) return null;
 
   const remainingLabel = formatWaitingRemainingLabel(totalCount, truncated);
 
   let content: React.ReactNode;
-  if (resolvedElsewhere) {
+  if (guidanceFailedItem) {
+    content = (
+      <StatusFallbackSheet
+        item={guidanceFailedItem}
+        bots={bots}
+        remainingLabel={remainingLabel}
+        mode="guidance-failed"
+        onClose={onClose}
+        onSnooze={() => onSnooze(guidanceFailedItem)}
+        onOpenTarget={() => {
+          onClose();
+          if (guidanceFailedItem.side === "bot") onOpenBot(guidanceFailedItem.botId);
+          else onOpenCliSession(guidanceFailedItem.sessionKey);
+        }}
+      />
+    );
+  } else if (resolvedElsewhere) {
     content = (
       <StatusFallbackSheet
         item={resolvedElsewhere}
@@ -395,11 +425,28 @@ export default function WaitingSheet({
         record={record}
         now={Date.now()}
         onAnswer={async (id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
-          await answerRequest(id, decision, answers, always);
-          onResolvedLocally(shown);
-          if (decision === "discuss") {
-            onClose();
-            onOpenCliSession(shown.sessionKey);
+          const isGuidance = decision === "discuss" || decision === "skip";
+          if (isGuidance) onBeginGuidance(shown.id);
+          try {
+            const res = await answerRequest(id, decision, answers, always);
+            if (isGuidance && res.outcome === "unknown") {
+              onFailGuidance(shown);
+              return res;
+            }
+            if (isGuidance) onEndGuidance(shown.id);
+            onResolvedLocally(shown);
+            if (decision === "discuss") {
+              onClose();
+              onOpenCliSession(shown.sessionKey);
+            }
+            return res;
+          } catch (cause) {
+            if (isGuidance && cause instanceof CliApiError && cause.code === "unknown") {
+              onFailGuidance(shown);
+              return { outcome: "unknown" };
+            }
+            if (isGuidance) onEndGuidance(shown.id);
+            throw cause;
           }
         }}
         sheetContext={{

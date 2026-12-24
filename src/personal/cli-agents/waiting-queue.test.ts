@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { CLI_LIMITS, type CliDeviceView, type CliRequestView, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_LIMITS, SUMMARY_MAX, type CliDeviceView, type CliRequestView, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { RecordRow } from "../api";
 import {
+  analyzePermissionEdits,
   botApprovalSince,
   botApprovalWaitingId,
   buildLiveBoardWaiting,
@@ -16,6 +17,8 @@ import {
   formatWaitingCountBadge,
   formatWaitingRemainingLabel,
   isDetailTruncated,
+  isPermissionRequestIncomplete,
+  isSummaryTruncated,
   nextAutoAdvanceSheetItem,
   nextWaitingExpiryAt,
   parsePermissionDetail,
@@ -356,21 +359,33 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
     expect(result.items.map((item) => item.canHandleInSheet)).toEqual([false, false, false, true]);
   });
 
-  it("matches notification targets to the oldest actionable waiting item", () => {
+  it("opens notification sheet only when the target session or bot has a unique waiting item", () => {
     const result = buildWaitingQueue({
       boardWaiting: [
         makeBoardItem({ id: "error:e1", kind: "error", sessionKey: KEY_2, requestId: undefined, requestKind: undefined, since: 100 }),
         makeBoardItem({ id: "request:r1", sessionKey: KEY_2, requestId: "r1", since: 200 }),
         makeBoardItem({ id: "request:r2", sessionKey: KEY_3, requestId: "r2", since: 300 }),
       ],
-      approvals: [makeApproval({ id: "a1", bot_id: "bot-1", created_at: 400 })],
-      bots: [{ id: "bot-1", name: "研究伙伴" }],
+      approvals: [
+        makeApproval({ id: "a1", bot_id: "bot-1", created_at: 400 }),
+        makeApproval({ id: "a2", bot_id: "bot-multi", created_at: 410 }),
+        makeApproval({ id: "a3", bot_id: "bot-multi", created_at: 420 }),
+      ],
+      bots: [
+        { id: "bot-1", name: "研究伙伴" },
+        { id: "bot-multi", name: "工作助手" },
+      ],
       snoozes: {},
       now: 5000,
     });
 
-    expect(findWaitingItemForTarget(result.items, { kind: "cli", sessionKey: KEY_2 })?.id).toBe("request:r1");
+    // KEY_2 has 2 waiting items (error + request) -> ambiguous, open session instead of sheet.
+    expect(findWaitingItemForTarget(result.items, { kind: "cli", sessionKey: KEY_2 })).toBeUndefined();
+    // KEY_3 has a unique actionable request -> open sheet.
+    expect(findWaitingItemForTarget(result.items, { kind: "cli", sessionKey: KEY_3 })?.id).toBe("request:r2");
+    // bot-1 has 1 approval -> open sheet; bot-multi has 2 approvals -> open chat.
     expect(findWaitingItemForTarget(result.items, { kind: "bot", botId: "bot-1" })?.id).toBe("approval:a1");
+    expect(findWaitingItemForTarget(result.items, { kind: "bot", botId: "bot-multi" })).toBeUndefined();
     expect(findWaitingItemForTarget(result.items, { kind: "bot", botId: "bot-none" })).toBeUndefined();
   });
 
@@ -512,8 +527,8 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(parsed.isTruncated).toBe(false);
     expect(parsed.mode).toBe("command");
     expect(parsed.commandText).toBe("pnpm run deploy --env staging");
+    expect(parsed.cwd).toEqual({ short: "~/work/nexbot", full: "/Users/fan/work/nexbot" });
     expect(parsed.metaLines).toEqual([
-      "目录 ~/work/nexbot",
       "需要将最新构建部署到预发环境并验证接口",
     ]);
     expect(parsed.extraPermissions).toEqual([
@@ -556,14 +571,116 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     ]);
   });
 
-  it("detects 4000-unit truncation and recovers command prefix from clipped JSON", () => {
+  it("detects 3999 and 4000 truncation as well as summary length limit", () => {
+    expect(isDetailTruncated("a".repeat(3998))).toBe(false);
+    expect(isDetailTruncated("a".repeat(3999))).toBe(true);
+    expect(isDetailTruncated("a".repeat(4000))).toBe(true);
+    expect(isSummaryTruncated("s".repeat(SUMMARY_MAX - 1), "detail")).toBe(true);
+    expect(isSummaryTruncated("s".repeat(CLI_LIMITS.requestDescription - 1), undefined)).toBe(true);
+
     const longCmd = `python3 -c "${"x".repeat(4200)}"`;
     const clipped = JSON.stringify({ command: longCmd, cwd: "/work/app" }).slice(0, CLI_LIMITS.requestDetail);
     expect(isDetailTruncated(clipped)).toBe(true);
     const parsed = parsePermissionDetail("Bash", "python3 -c ...", clipped);
     expect(parsed.isTruncated).toBe(true);
+    expect(parsed.isIncomplete).toBe(true);
     expect(parsed.mode).toBe("command");
     expect(parsed.commandText?.startsWith('python3 -c "xxx')).toBe(true);
     expect(parsed.commandText).not.toContain('{"command"');
+  });
+
+  it("handles real screen-prompts.ts terminal dialogs without dropping summary or commands", () => {
+    // 1) Claude Read terminal prompt: tool="Read", summary=full path, detail="Read file"
+    const claudeRead = parsePermissionDetail(
+      "Read",
+      "C:\\Users\\Administrator\\AppData\\Local\\Temp\\permprobe\\outside\\x.txt",
+      "Read file",
+    );
+    expect(claudeRead.hasActionBody).toBe(true);
+    expect(claudeRead.rawText).toBe("C:\\Users\\Administrator\\AppData\\Local\\Temp\\permprobe\\outside\\x.txt");
+    expect(claudeRead.metaLines).toEqual(["Read file"]);
+
+    // 2) Codex terminal command: tool="shell", summary="git init probe2", detail=question+reason
+    const codexPrompt = parsePermissionDetail(
+      "shell",
+      "git init probe2",
+      "Would you like to run the following command?\nReason: create the repository",
+    );
+    expect(codexPrompt.hasActionBody).toBe(true);
+    expect(codexPrompt.mode).toBe("command");
+    expect(codexPrompt.commandText).toBe("git init probe2");
+    expect(codexPrompt.metaLines).toEqual([
+      "Would you like to run the following command?",
+      "Reason: create the repository",
+    ]);
+
+    // 3) Claude Bash terminal prompt: tool="Bash command", summary=description, detail=command
+    const claudeBash = parsePermissionDetail(
+      "Bash command",
+      "Initialize a new git repository named probe-repo",
+      "git init probe-repo",
+    );
+    expect(claudeBash.hasActionBody).toBe(true);
+    expect(claudeBash.mode).toBe("command");
+    expect(claudeBash.commandText).toBe("git init probe-repo");
+    expect(claudeBash.metaLines).toEqual(["Initialize a new git repository named probe-repo"]);
+
+    // 4) hooks.ts:1478 omits detail when identical to summary
+    const omittedDetail = parsePermissionDetail("Bash", "git status", undefined);
+    expect(omittedDetail.hasActionBody).toBe(true);
+    expect(omittedDetail.commandText).toBe("git status");
+
+    // 5) Description-only command JSON with no executable command -> hasActionBody=false (cannot approve even in-session)
+    const descOnly = parsePermissionDetail(
+      "Bash",
+      "只是一句说明",
+      JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
+    );
+    expect(descOnly.hasActionBody).toBe(false);
+    expect(isPermissionRequestIncomplete({
+      tool: "Bash",
+      summary: "只是一句说明",
+      detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
+    })).toBe(true);
+  });
+
+  it("preserves Delete File, Move to, pure rename, and detects unparseable MultiEdit entries", () => {
+    const patch = [
+      "*** Begin Patch",
+      "*** Delete File: src/legacy/old.ts",
+      "*** Update File: src/auth/a.ts",
+      "*** Move to: src/auth/c.ts",
+      "*** Update File: src/auth/rate.ts",
+      "@@ -1,2 +1,2 @@",
+      "-const limit = 60;",
+      "+const limit = 120;",
+      "*** End Patch",
+    ].join("\n");
+    const analysis = analyzePermissionEdits("apply_patch", patch)!;
+    expect(analysis.incomplete).toBe(false);
+    expect(analysis.sourceOpCount).toBe(3);
+    expect(analysis.displayedOpCount).toBe(3);
+    expect(analysis.fileOps).toEqual([
+      { kind: "delete", label: "删除 src/legacy/old.ts" },
+      { kind: "move", label: "移动 src/auth/a.ts → src/auth/c.ts" },
+    ]);
+    expect(analysis.diffs).toHaveLength(1);
+    expect(analysis.diffs[0]!.path).toBe("src/auth/rate.ts");
+
+    // MultiEdit with an unparseable entry -> marks incomplete and includes raw fallback!
+    const brokenMulti = analyzePermissionEdits(
+      "MultiEdit",
+      JSON.stringify({
+        file_path: "src/app.ts",
+        edits: [
+          { old_string: "a", new_string: "b" },
+          { broken: true },
+        ],
+      }),
+    )!;
+    expect(brokenMulti.sourceOpCount).toBe(2);
+    expect(brokenMulti.displayedOpCount).toBe(1);
+    expect(brokenMulti.incomplete).toBe(true);
+    expect(brokenMulti.rawFallback).toContain('"broken":true');
   });
 });
