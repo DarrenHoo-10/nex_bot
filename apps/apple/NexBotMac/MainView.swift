@@ -604,7 +604,7 @@ private struct EmptyChat: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28)).foregroundStyle(Theme.muted)
-            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(Theme.font(15, weight: .semibold))
+            Text(noAgents ? "还没有助手" : "选择一个助手").font(Theme.font(15, weight: .semibold))
             Text(noAgents ? "先创建一个助手。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

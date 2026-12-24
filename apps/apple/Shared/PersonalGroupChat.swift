@@ -399,7 +399,7 @@ struct NativeGroupPanel: View {
     @ViewBuilder private func dock(_ page: NativeGroupHistory) -> some View {
         if let consent = page.dispatchConsent {
             VStack(alignment: .leading, spacing: 8) {
-                Text("让 Agent 在这个群干活？").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                Text("允许在这个群干活？").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
                 Text(consent.externalIds.map(name).joined(separator: "、") + " 能看到群里的消息").font(Theme.font(13)).foregroundStyle(Theme.muted)
                 HStack(spacing: 8) {
                     CollaborationChoice(title: "允许", primary: true) { decideWork(true) }

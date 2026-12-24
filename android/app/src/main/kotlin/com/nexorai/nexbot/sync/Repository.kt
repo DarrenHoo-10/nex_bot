@@ -1830,7 +1830,7 @@ class Repository(
     /** Marks the selected Agent's conversation so its next message opens a new topic. */
     suspend fun startNewTopic(): Boolean {
         val core = client ?: throw CoreException(0, "连接已断开")
-        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的 Agent")
+        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的助手")
         val marked = core.newTopic(botId)
         requestReload(forceSnapshot = true)
         return marked
@@ -1839,8 +1839,8 @@ class Repository(
     /** The whole transcript as Markdown, fetched page by page from the start. */
     suspend fun exportTranscript(): String {
         val core = client ?: throw CoreException(0, "连接已断开")
-        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的 Agent")
-        val botName = _state.value.selectedBot?.name ?: "Agent"
+        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的助手")
+        val botName = _state.value.selectedBot?.name ?: "助手"
         val initial = loadedSync ?: throw CoreException(0, "状态尚未加载")
         val rows = mutableListOf<MessageRow>()
         var after = 0L

@@ -480,7 +480,7 @@ struct ComposerView: View {
                         workspace.avatar(of: bot, size: 26)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("@\(bot.name)").font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(bot.instructions.isEmpty ? "同伴 Agent" : bot.instructions).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text(bot.instructions.isEmpty ? "同伴助手" : bot.instructions).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                         Spacer()
                     }
@@ -491,7 +491,7 @@ struct ComposerView: View {
         }
         .iosToneFloatingSurface(radius: IOSToneRadius.lg)
         .transition(menuTransition)
-        .accessibilityElement(children: .contain).accessibilityLabel("提及同伴 Agent")
+        .accessibilityElement(children: .contain).accessibilityLabel("提及同伴助手")
     }
 
     private func heading(_ text: String) -> some View {

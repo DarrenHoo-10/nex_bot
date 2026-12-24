@@ -1981,7 +1981,7 @@ CREATE TABLE personal_connector_deliveries (
     return botId;
   }
   createConversation(botId: string, title = "新对话") {
-    if (!this.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("Agent 不存在");
+    if (!this.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("助手不存在");
     const conversationId = id(), runtimeId = id();
     this.transaction(() => {
       this.insert("conversations", { id: conversationId, ...this.scope(), bot_id: botId, title: text(title, 160), status: "open", created_at: now() });

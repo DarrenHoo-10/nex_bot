@@ -423,7 +423,7 @@ export class TodoModule {
         this.store.workspace,
       )
     )
-      throw new Error("请选择可用的 Agent");
+      throw new Error("请选择可用的助手");
     if (
       !Array.isArray(data.steps) ||
       data.steps.length > 50 ||
@@ -537,7 +537,7 @@ export class TodoModule {
         }
         const row = this.checked(data);
         if (!["todo", "review"].includes(String(row.status)) || !row.bot_id)
-          throw new TodoConflict("请选择 Agent，并确认待办尚未完成");
+          throw new TodoConflict("请选择助手，并确认待办尚未完成");
         const feedback = optionalText(data.feedback, 2000);
         const todo = this.get(todoId);
         const previous = todo.result;

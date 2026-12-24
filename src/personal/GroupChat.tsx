@@ -463,7 +463,7 @@ export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }:
         : group.archived ? <p className="group-archived">群已归档</p>
         : <>
           {consenting ? <div className="collab-ask group-consent" role="group" aria-label="允许在这个群派活">
-            <strong>让 Agent 在这个群干活？</strong>
+            <strong>允许在这个群干活？</strong>
             <p>{consenting.externalIds.map(nameOf).join("、")} 能看到群里的消息</p>
             <div>
               <button type="button" data-primary disabled={consent !== undefined} onClick={() => void decideWork(true)}>允许</button>

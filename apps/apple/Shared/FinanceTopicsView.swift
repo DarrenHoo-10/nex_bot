@@ -594,7 +594,7 @@ struct FinanceTopicsView: View {
                 isKeyboardPrimary: approval.id == primaryKeyboardApprovalID
             )
             #else
-            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "助手") : "Agent")
+            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "助手") : "助手")
             ApprovalCard(approval: approval, botName: executingBotName, jobTitle: jobTitle) { decision in
                 do {
                     try await workspace.decide(approval, decision: decision)

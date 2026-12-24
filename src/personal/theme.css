@@ -8199,3 +8199,15 @@
     filter: none;
   }
 }
+
+/* Phones: anchors for the enlarged touch areas in tone.css. Base layer, so any real placement wins. */
+@layer base {
+  @media (max-width: 720px) and (pointer: coarse) {
+    :is(.rk-workspace, dialog) :is(.ask-stack-more, .lib-disabled, .message-references-toggle, .more-content-toggle, .inspector-tabs button,
+    .profile-name-button, .todo-multi-trigger, .ask-quiet, .kr-btn-link, .na-archive-toggle, .na-team-card-jump, .na-team-card-toggle,
+    .na-mode-seg button, .na-ctx-perm-btn, .na-ctx-brand-btn, .na-ctx-hit, .lib-byline, .lib-path button, .cli-term-mode button,
+    .na-tcal-nav-btn, .todo-mobile-nav, .calendar-range .picker-trigger, .model-menu-stops button, .assistant-more, .seg button, .glass-switch button, .ask-connect .primary, .library-page button, .library-empty button, .ext-bot-copy-btn, .ext-bot-refresh-btn, .create-hub-mgr-chip, .group-mgr-chip, .nb-icon-hit) {
+      position: relative;
+    }
+  }
+}

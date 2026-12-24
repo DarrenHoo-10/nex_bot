@@ -1034,17 +1034,12 @@ button:hover > .rail-toggle-icon[data-dir="expand"] .rail-toggle-arrow {
 }
 
 /* ---------- Phones: small controls keep their look but answer a full-size touch ---------- */
+/* Their `position: relative` lives in theme.css, in the base layer, so controls that are already placed stay put. */
 @media (max-width: 720px) and (pointer: coarse) {
-  .rk-workspace :is(.ask-stack-more, .lib-disabled, .message-references-toggle, .more-content-toggle, .inspector-tabs button,
+  :is(.rk-workspace, dialog) :is(.ask-stack-more, .lib-disabled, .message-references-toggle, .more-content-toggle, .inspector-tabs button,
     .profile-name-button, .todo-multi-trigger, .ask-quiet, .kr-btn-link, .na-archive-toggle, .na-team-card-jump, .na-team-card-toggle,
     .na-mode-seg button, .na-ctx-perm-btn, .na-ctx-brand-btn, .na-ctx-hit, .lib-byline, .lib-path button, .cli-term-mode button,
-    .na-tcal-nav-btn, .todo-mobile-nav, .calendar-range .picker-trigger, .model-menu-stops button, .assistant-more, .seg button, .glass-switch button, .ask-connect .primary, .library-page button) {
-    position: relative;
-  }
-  .rk-workspace :is(.ask-stack-more, .lib-disabled, .message-references-toggle, .more-content-toggle, .inspector-tabs button,
-    .profile-name-button, .todo-multi-trigger, .ask-quiet, .kr-btn-link, .na-archive-toggle, .na-team-card-jump, .na-team-card-toggle,
-    .na-mode-seg button, .na-ctx-perm-btn, .na-ctx-brand-btn, .na-ctx-hit, .lib-byline, .lib-path button, .cli-term-mode button,
-    .na-tcal-nav-btn, .todo-mobile-nav, .calendar-range .picker-trigger, .model-menu-stops button, .assistant-more, .seg button, .glass-switch button, .ask-connect .primary, .library-page button)::after {
+    .na-tcal-nav-btn, .todo-mobile-nav, .calendar-range .picker-trigger, .model-menu-stops button, .assistant-more, .seg button, .glass-switch button, .ask-connect .primary, .library-page button, .library-empty button, .ext-bot-copy-btn, .ext-bot-refresh-btn, .create-hub-mgr-chip, .group-mgr-chip, .nb-icon-hit)::after {
     content: "";
     position: absolute;
     top: 50%;
@@ -1053,5 +1048,5 @@ button:hover > .rail-toggle-icon[data-dir="expand"] .rail-toggle-arrow {
     height: 40px;
     transform: translate(-50%, -50%);
   }
-  .rk-workspace :is(.todo-modal-heading, .avatar-dialog-heading, .right-inspector, dialog) .icon-button { min-width: 36px; min-height: 36px; }
+  .rk-workspace :is(.todo-modal-heading, .avatar-dialog-heading, .right-inspector, .header-actions, .group-editor, dialog) .icon-button { min-width: 36px; min-height: 36px; }
 }

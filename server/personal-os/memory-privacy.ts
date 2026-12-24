@@ -21,7 +21,7 @@ export class MemoryPrivacy {
   readonly episodes: Episodes;
   constructor(readonly store: CoreStore) { this.episodes = new Episodes(store); }
   preview(botId: string, selector: Record<string, unknown>): ForgetPlan {
-    if (!this.store.get("SELECT id FROM bots WHERE id=?", botId)) throw new Error("Agent 不存在");
+    if (!this.store.get("SELECT id FROM bots WHERE id=?", botId)) throw new Error("助手不存在");
     const document = typeof selector.documentId === "string" ? memoryId(text(selector.documentId, 100)) : undefined;
     const query = document ? "" : text(selector.query, 200).normalize("NFKC").toLocaleLowerCase();
     const docs = document

@@ -93,8 +93,8 @@ object Copy {
     )
 
     val approvalLabels: Map<String, String> = mapOf(
-        "agent.delegate" to "联系其他 Agent",
-        "agent.create" to "创建新的 Agent",
+        "agent.delegate" to "联系其他助手",
+        "agent.create" to "创建新的助手",
         "agent.update" to "修改助手的名字和身份说明",
         "memory.write" to "写入长期记忆",
         "memory.forget" to "彻底遗忘原文与相关副本（相关工作会停止）",
@@ -133,7 +133,7 @@ object Copy {
     fun senderLabel(message: MessageRow, botName: String, peerName: String?): String = when (message.role) {
         "user" -> "我"
         "system" -> "系统"
-        "peer" -> peerName ?: "同伴 Agent"
+        "peer" -> peerName ?: "同伴助手"
         else -> botName
     }
 

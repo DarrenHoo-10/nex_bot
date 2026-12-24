@@ -132,7 +132,7 @@ export function commonToolPrompt(granted: string[], origin?: TaskOrigin | "group
 }
 export function searchTools(store: CoreStore, botId: string, args: Record<string, unknown>, origin?: TaskOrigin, phoneAllowed = true, userAvatarAllowed = phoneAllowed) {
   const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
-  if (!policy) throw new Error("该 Agent 无权查询工具");
+  if (!policy) throw new Error("该助手无权查询工具");
   const allowed = expandedGrants(policyTools(policy), origin);
   if (!phoneAllowed) allowed.delete("device.phone");
   if (!userAvatarAllowed) allowed.delete("user.avatar");

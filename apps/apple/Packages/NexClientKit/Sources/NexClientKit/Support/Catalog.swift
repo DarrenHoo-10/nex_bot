@@ -120,7 +120,7 @@ public enum MemoryLabels {
         switch value {
         case "user_stated": "用户陈述"
         case "peer_reported": "同伴转述"
-        case "agent_inferred": "Agent 推断"
+        case "agent_inferred": "助手推断"
         case "synthesized": "主题"
         default: value
         }

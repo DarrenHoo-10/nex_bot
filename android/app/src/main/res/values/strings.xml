@@ -4,8 +4,8 @@
     <string name="phone_control">NexBot 手机控制</string>
     <string name="phone_service_description">仅操作你在 NexBot 中授权的应用。助手可读取界面、打开应用、滚动页面，并在你确认后点击、输入或截取当前窗口。可从通知撤销授权。</string>
 
-    <string name="connect_title">连接你的个人 Agent</string>
-    <string name="connect_subtitle">使用 NexorAI 账号登录，连接你的 Agent、消息与记忆。</string>
+    <string name="connect_title">连接你的个人助手</string>
+    <string name="connect_subtitle">使用 NexorAI 账号登录，连接你的助手、消息与记忆。</string>
     <string name="connect_checking">正在检查登录状态…</string>
     <string name="connect_origin">服务器地址</string>
     <string name="connect_origin_hint">https://bot.nexorai.com.cn</string>
@@ -17,8 +17,8 @@
     <string name="connect_unreachable">无法连接 Core，请检查地址与网络</string>
     <string name="connect_local_cleartext">当前为本地明文连接</string>
 
-    <string name="agents_title">你的 Agent</string>
-    <string name="agents_empty">还没有 Agent，请先在桌面创建一个。</string>
+    <string name="agents_title">你的助手</string>
+    <string name="agents_empty">还没有助手，请先在桌面创建一个。</string>
     <string name="agents_refresh">刷新</string>
 
     <string name="chat_placeholder">给 %1$s 发消息…</string>

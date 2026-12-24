@@ -19,7 +19,7 @@ const variantClasses: Record<ButtonVariant, string> = {
   danger:
     "bg-[var(--destructive)] text-[var(--destructive-foreground)] border border-transparent shadow-[0_1px_2px_rgba(185,28,28,0.2)] hover:brightness-95 active:translate-y-px",
   icon:
-    "bg-transparent text-[var(--muted-foreground)] border border-transparent hover:bg-[var(--wash)] hover:text-[var(--foreground)] rounded-full p-0",
+    "nb-icon-hit bg-transparent text-[var(--muted-foreground)] border border-transparent hover:bg-[var(--wash)] hover:text-[var(--foreground)] rounded-full p-0",
 };
 
 const sizeClasses: Record<ButtonSize, string> = {

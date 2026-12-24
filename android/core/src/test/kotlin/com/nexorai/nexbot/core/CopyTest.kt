@@ -39,7 +39,7 @@ class CopyTest {
         assertEquals("我", Copy.senderLabel(MessageRow(role = "user"), botName = "Ada", peerName = null))
         assertEquals("系统", Copy.senderLabel(MessageRow(role = "system"), botName = "Ada", peerName = null))
         assertEquals("Bob", Copy.senderLabel(MessageRow(role = "peer"), botName = "Ada", peerName = "Bob"))
-        assertEquals("同伴 Agent", Copy.senderLabel(MessageRow(role = "peer"), botName = "Ada", peerName = null))
+        assertEquals("同伴助手", Copy.senderLabel(MessageRow(role = "peer"), botName = "Ada", peerName = null))
         assertEquals("Ada", Copy.senderLabel(MessageRow(role = "assistant"), botName = "Ada", peerName = null))
     }
 
@@ -48,6 +48,6 @@ class CopyTest {
         assertEquals("等你批准", Copy.statusLabel("awaiting_approval"))
         assertEquals("需核对结果", Copy.statusLabel("needs_reconciliation"))
         assertEquals("正在安排例行任务", Copy.toolPhrases["routine.save"])
-        assertEquals("联系其他 Agent", Copy.approvalLabels["agent.delegate"])
+        assertEquals("联系其他助手", Copy.approvalLabels["agent.delegate"])
     }
 }

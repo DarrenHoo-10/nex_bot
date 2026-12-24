@@ -226,7 +226,7 @@ final class ActionsTests: XCTestCase {
         j = core.recorded("/api/bots/archive")[0].json; XCTAssertEqual(j["version"] as? Int, 3); XCTAssertEqual(j["id"] as? String, "b1")
         try await store.resumeTask("t9"); XCTAssertEqual(core.recorded("/api/resume")[0].json["taskId"] as? String, "t9")
         XCTAssertGreaterThan(core.recorded("/api/state").count, 6, "every mutation refreshes")
-        do { try await store.updatePolicy(botID: "gone", tools: []); XCTFail() } catch let e as CoreError { XCTAssertEqual(e.message, "Agent 不存在") }
+        do { try await store.updatePolicy(botID: "gone", tools: []); XCTFail() } catch let e as CoreError { XCTAssertEqual(e.message, "助手不存在") }
     }
 
     func testRoutineBodies() async throws {
@@ -527,7 +527,7 @@ final class ActionsTests: XCTestCase {
         let expanded = try await store.expandMemory(botID: "b1", ref: "r1"); XCTAssertEqual(expanded.content, "原文")
         XCTAssertEqual(core.recorded("/api/memory/expand")[0].json["ref"] as? String, "r1")
         let preview = try await store.previewForget(botID: "b1", query: "q")
-        XCTAssertEqual(preview.confirmationDetail(botNames: ["b1": "工作助手"]), "将清理 2 条记忆、1 条消息，并停止及清理 0 项相关工作。受影响的 Agent：工作助手、已归档 Agent。混合多个来源的回复会整条清理。")
+        XCTAssertEqual(preview.confirmationDetail(botNames: ["b1": "工作助手"]), "将清理 2 条记忆、1 条消息，并停止及清理 0 项相关工作。受影响的助手：工作助手、已归档助手。混合多个来源的回复会整条清理。")
         let wmOnlyPreview = ForgetPreview(row: [
             "documents": .array([]),
             "messages": .array([]),
@@ -536,7 +536,7 @@ final class ActionsTests: XCTestCase {
             "workspaceMemories": .array([.string("wm1"), .string("wm2")]),
             "revision": .string("rev-wm"),
         ])
-        XCTAssertEqual(wmOnlyPreview.confirmationDetail(botNames: [:]), "将清理 2 条项目/工作区记忆、0 条消息，并停止及清理 0 项相关工作。受影响的 Agent：无。混合多个来源的回复会整条清理。")
+        XCTAssertEqual(wmOnlyPreview.confirmationDetail(botNames: [:]), "将清理 2 条项目/工作区记忆、0 条消息，并停止及清理 0 项相关工作。受影响的助手：无。混合多个来源的回复会整条清理。")
         let kbOnlyPreview = ForgetPreview(row: [
             "documents": .array([]),
             "messages": .array([]),
@@ -545,7 +545,7 @@ final class ActionsTests: XCTestCase {
             "kbBooks": .array([.string("kb1")]),
             "revision": .string("rev-kb"),
         ])
-        XCTAssertEqual(kbOnlyPreview.confirmationDetail(botNames: [:]), "将清理 1 本知识库、0 条消息，并停止及清理 0 项相关工作。受影响的 Agent：无。混合多个来源的回复会整条清理。")
+        XCTAssertEqual(kbOnlyPreview.confirmationDetail(botNames: [:]), "将清理 1 本知识库、0 条消息，并停止及清理 0 项相关工作。受影响的助手：无。混合多个来源的回复会整条清理。")
         XCTAssertEqual(core.recorded("/api/state").count, stateCalls, "read-only calls do not refresh")
         let result = try await store.forget(botID: "b1", query: "q", preview: preview)
         XCTAssertEqual(result.statusText, "原文已清理，正在清理引擎派生记忆。完成前旧 bank 不可读取。")
@@ -564,9 +564,9 @@ final class ActionsTests: XCTestCase {
     // MARK: Errors
 
     func testErrorsPropagateAndSessionEnds() async throws {
-        let (core, store) = await loaded { r in r.path == "/api/bots/archive" ? .json(["error": "请先停止并核对该 Agent 的未结束工作"], status: 400) : r.path == "/api/devices" ? .json(["error": "登录已失效，请重新登录"], status: 401) : .json(["ok": true]) }
+        let (core, store) = await loaded { r in r.path == "/api/bots/archive" ? .json(["error": "请先停止并核对该助手的未结束工作"], status: 400) : r.path == "/api/devices" ? .json(["error": "登录已失效，请重新登录"], status: 401) : .json(["ok": true]) }
         _ = core
-        do { try await store.archiveAgent(botID: "b1"); XCTFail() } catch let e as CoreError { XCTAssertEqual(e.message, "请先停止并核对该 Agent 的未结束工作"); XCTAssertEqual(e.status, 400) }
+        do { try await store.archiveAgent(botID: "b1"); XCTFail() } catch let e as CoreError { XCTAssertEqual(e.message, "请先停止并核对该助手的未结束工作"); XCTAssertEqual(e.status, 400) }
         XCTAssertFalse(store.ended)
         var ended: SessionEnd?
         store.onSessionEnded = { ended = $0 }
@@ -596,7 +596,7 @@ final class ActionsTests: XCTestCase {
         XCTAssertNil(store.exportTranscript(botID: "b1"))
         store.select("b1"); await store.refresh()
         let text = try XCTUnwrap(store.exportTranscript(botID: "b1", timeZone: tz))
-        XCTAssertEqual(text, "[1/5 09:08] 我: 你好\n\n[1/5 09:09] 工作助手: 收到\n\n[1/5 09:10] 系统: 开始\n\n[1/5 09:11] 研究伙伴: 报告\n\n[1/5 09:12] 同伴 Agent: 未知")
+        XCTAssertEqual(text, "[1/5 09:08] 我: 你好\n\n[1/5 09:09] 工作助手: 收到\n\n[1/5 09:10] 系统: 开始\n\n[1/5 09:11] 研究伙伴: 报告\n\n[1/5 09:12] 同伴助手: 未知")
     }
 
     // MARK: Preferences

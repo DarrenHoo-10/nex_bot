@@ -21,7 +21,7 @@ struct QuoteDraft: Equatable {
     switch message.role {
     case "user": return "我"
     case "system": return "系统"
-    case "peer": return (message.a2aPeerID ?? message.senderBotID).flatMap { workspace.bot($0)?.name } ?? "同伴 Agent"
+    case "peer": return (message.a2aPeerID ?? message.senderBotID).flatMap { workspace.bot($0)?.name } ?? "同伴助手"
     default: return bot?.name ?? "助手"
     }
 }

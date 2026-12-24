@@ -106,7 +106,7 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
     val bot = state.selectedBot
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
-    val botName = bot?.name ?: "Agent"
+    val botName = bot?.name ?: "助手"
     val processing = SyncPolicy.showsProcessing(
         connected = state.connected,
         sending = state.busy,
@@ -673,9 +673,9 @@ private fun MessageBlock(
         val peer = bots.firstOrNull { it.id == (message.a2aPeerId ?: message.senderBotId) }
         Text(
             text = when (message.a2aDirection) {
-                "sent" -> "已发消息给 ${peer?.name ?: "Agent"}"
-                "returned" -> "${peer?.name ?: "Agent"} 返回了结果"
-                else -> "消息来自 ${peer?.name ?: "Agent"}"
+                "sent" -> "已发消息给 ${peer?.name ?: "助手"}"
+                "returned" -> "${peer?.name ?: "助手"} 返回了结果"
+                else -> "消息来自 ${peer?.name ?: "助手"}"
             },
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
             fontSize = 11.sp,
@@ -728,7 +728,7 @@ private fun MessageBlock(
                     Text(timeLabel(message.createdAt), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(9.dp))
                 }
-                TextAction("引用") { onQuote(Copy.senderLabel(message, bot?.name ?: "Agent", null), message.content) }
+                TextAction("引用") { onQuote(Copy.senderLabel(message, bot?.name ?: "助手", null), message.content) }
                 Spacer(Modifier.width(9.dp))
                 TextAction("复制") { onCopy(message.content) }
             }
@@ -825,7 +825,7 @@ private fun ToolSteps(steps: List<ToolStep>) {
 private fun TaskStatusRow(state: Repository.UiState, botName: String, repository: Repository) {
     val extra = LocalNexExtra.current
     val phrase = when {
-        state.pendingApprovals.isNotEmpty() -> "Agent 正在工作·等你批准"
+        state.pendingApprovals.isNotEmpty() -> "助手正在工作·等你批准"
         state.activeTasks.isNotEmpty() -> Copy.taskPhrase(state.activeTasks.first()).ifEmpty { "$botName 正在工作" }
         else -> "$botName 正在工作"
     }
