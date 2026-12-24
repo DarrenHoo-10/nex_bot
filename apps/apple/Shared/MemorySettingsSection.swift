@@ -247,15 +247,14 @@ private struct RecentMemories: View {
     let scope: LibraryScope
     @Environment(\.scenePhase) private var scenePhase
     @State private var collected: CollectedMemories?
-    @State private var destination: Destination?
     @State private var reload = 0
+    #if os(macOS)
+    @Environment(UIState.self) private var ui
+    @Environment(\.dismissWindow) private var dismissWindow
+    #else
+    @Environment(Navigation.self) private var nav
+    #endif
     @State private var error = ""
-
-    private struct Destination: Identifiable {
-        let id = UUID()
-        let itemID: String?
-        let model: LibraryModel
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -286,25 +285,6 @@ private struct RecentMemories: View {
                 let failure = CoreError.wrap(error)
                 if failure.status != 404 { self.error = failure.message }
             }
-        }
-        .sheet(item: $destination, onDismiss: { reload += 1 }) { target in
-            VStack(spacing: 0) {
-                HStack {
-                    Text("全部记忆").font(.headline)
-                    Spacer()
-                    Button("完成") { destination = nil }.keyboardShortcut(.cancelAction)
-                }
-                .padding(16)
-                if let error = target.model.failure {
-                    Text(error).foregroundStyle(Theme.danger)
-                } else if scenePhase != .background && target.model.current {
-                    LibraryBrowser(model: target.model, pendingOnly: false, initialItemID: target.itemID)
-                }
-            }
-            .privacySensitive()
-            #if os(macOS)
-            .frame(width: 640, height: 580)
-            #endif
         }
     }
 
@@ -342,7 +322,11 @@ private struct RecentMemories: View {
 
     private func open(_ itemID: String?) {
         guard scope == LibraryScope(workspace) else { return }
-        let model = LibraryModel(workspace: workspace, scope: scope, editor: LibraryEditing())
-        destination = Destination(itemID: itemID, model: model)
+        #if os(macOS)
+        ui.openLibrary(itemID: itemID)
+        dismissWindow(id: "settings")
+        #else
+        nav.openLibrary(itemID: itemID)
+        #endif
     }
 }
