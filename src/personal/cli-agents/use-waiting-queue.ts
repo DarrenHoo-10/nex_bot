@@ -8,7 +8,7 @@ import type {
   CliSessionKey,
   CliSessionView,
 } from "../../../shared/cli-agents";
-import type { CliBoardWaitingItem } from "../../../shared/cli-board";
+import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { Job, RecordRow, State } from "../api";
 import { fetchBoard, fetchSnapshot } from "./api";
 import { canAct, reduceSheet, sameIssue, type SheetEvent, type SheetItem, type SheetState } from "./waiting-sheet-state";
@@ -36,6 +36,8 @@ export const WAITING_SNOOZE_EVENT = "nex-waiting-snooze-change";
 /** Fired when WaitingSheet resolves an Agent item so an open TaskBoard refreshes once. */
 export const WAITING_CLI_SYNC_EVENT = "nex-cli-waiting-sync";
 
+// Request timestamps are non-negative. A team summary may omit the issue time.
+const UNKNOWN_ISSUE_TIME = -1;
 const LATER_NOTICE_MS = 6_000;
 const DONE_NOTICE_MS = 1_800;
 const MAX_TIMEOUT_MS = 2_147_483_000;
@@ -110,12 +112,12 @@ export interface UseWaitingQueueInput {
   jobs?: readonly Job[];
 }
 
-export type SubmitResult = "submitOk" | "submitFailed" | "submitUnknown";
+export type SubmitResult = "submitOk" | "submitFailed" | "submitUnknown" | "submitGone" | "submitUncertain";
 
 // Both surfaces use this dispatcher. Update the cursor synchronously so two
 // taps in a single React batch cannot start two submissions.
 export function useSheetMachine<T extends SheetItem>(
-  scope: string, items: T[], synced: (item: T) => boolean, closed: string[], autoOpen = false,
+  scope: string, items: T[], synced: (item: T) => boolean, closed: string[], autoOpen = false, allItems = items,
 ) {
   const [state, setState] = useState<SheetState>({ open: false });
   const cursor = useRef(state);
@@ -137,7 +139,7 @@ export function useSheetMachine<T extends SheetItem>(
     }
     const current = cursor.current;
     if (current.open) {
-      send({ type: "queue", items, synced: synced(current.item as T), closed, at: Date.now() });
+      send({ type: "queue", items: allItems, synced: synced(current.item as T), closed, at: Date.now() });
     } else if (autoOpen && items[0]?.inline) {
       send({ type: "open", item: items[0], at: Date.now() });
     }
@@ -151,10 +153,11 @@ export function useSheetMachine<T extends SheetItem>(
     return () => window.clearTimeout(timer);
   }, [state, send]);
 
-  const begin = (token: number, guidance = false) => {
+  const begin = (token: number, guidance = false, verified = false) => {
     const current = cursor.current;
-    if (!current.open || current.token !== token || !canAct(current, Date.now())
-      || !list.current.some(item => sameIssue(current.item, item))) return false;
+    if (!current.open || current.token !== token || !canAct(current, Date.now())) return false;
+    const listed = allItems.find(item => item.id === current.item.id);
+    if (listed ? !sameIssue(current.item, listed) : !verified || synced(current.item as T)) return false;
     send({ type: "submit", token, guidance, at: Date.now() });
     return true;
   };
@@ -164,7 +167,8 @@ export function useSheetMachine<T extends SheetItem>(
     send({ type, token, at: Date.now() });
     return true;
   };
-  return { state, item: state.open ? state.item as T : null, send, begin, finish };
+  const current = useCallback(() => cursor.current, []);
+  return { state, item: state.open ? state.item as T : null, send, begin, finish, current };
 }
 
 // The lazy chunk or a minimized session may reveal the body later than readyAt.
@@ -184,20 +188,31 @@ export function uncertainText(sheet: SheetState): string {
   return sheet.open && sheet.guidance ? GUIDANCE_UNCERTAIN_TEXT : "请求已关闭，但操作结果还不确定";
 }
 
-// Keep transport errors retryable while the request is still open. Only
-// the state machine knows whether a close arrived before or after the reply.
+export function submitErrorResult(cause: unknown, bot = false): SubmitResult {
+  const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+  if (code === "not_found") return "submitGone";
+  if (code === "unknown") return "submitUncertain";
+  if (bot && cause instanceof Error) {
+    // runtime.decide uses a human-readable error instead of a CLI error code.
+    if (cause.message === "审批已失效" || cause.message === "任务、权限或审批已变化"
+        || cause.message === "设备授权已变化，请发送新的要求重新审批") return "submitGone";
+    if (!("status" in cause)) return "submitUnknown";
+  }
+  return isGuidanceUncertainError(cause) ? "submitUnknown" : "submitFailed";
+}
+
 export async function submitSheetAnswer(answer: () => Promise<unknown>, finish: (result: SubmitResult) => boolean) {
   let result;
   try {
     result = await answer();
   } catch (cause) {
-    const unknown = isGuidanceUncertainError(cause);
-    if (!finish(unknown ? "submitUnknown" : "submitFailed")) return false;
-    if (unknown) throw new Error("暂时无法确认是否送达");
+    const type = submitErrorResult(cause);
+    if (!finish(type) || type === "submitGone" || type === "submitUncertain") return false;
+    if (type === "submitUnknown") throw new Error("暂时无法确认是否送达");
     throw cause;
   }
   if (result && typeof result === "object" && "outcome" in result && result.outcome === "unknown") {
-    if (finish("submitUnknown")) throw new Error("暂时无法确认是否送达");
+    finish("submitUncertain");
     return false;
   }
   return finish("submitOk");
@@ -212,10 +227,10 @@ function agentIssue(row: CliBoardWaitingItem) {
   return JSON.stringify([row.sessionKey, row.id, row.since]);
 }
 
-function sheetItemOf(entry: WaitingQueueItem) {
+function sheetItemOf(entry: WaitingQueueItem, verifiedAgainst?: readonly CliBoardWaitingItem[]) {
   const kind = entry.side === "agent" && entry.boardItem.requestKind;
   return {
-    id: entry.id, createdAt: entry.since, entry,
+    id: entry.id, createdAt: entry.since, entry, verifiedAgainst, lookup: entry.since === UNKNOWN_ISSUE_TIME,
     signature: entry.side === "bot" ? botApprovalSignature(entry.approval) : entry.sessionKey,
     inline: entry.canHandleInSheet && kind !== "secret-fill" && kind !== "secret-reveal",
     needsContent: entry.side === "agent" && !!entry.boardItem.requestId
@@ -490,35 +505,75 @@ export function useWaitingQueue({
   const activeAgentData = agentData.scope === scope ? agentData : emptyAgentData(scope);
 
   // Compute current queue; expiryTick wakes this up once at the exact next snooze/request expiry.
-  const { queue, effectiveRequests, now } = useMemo(() => {
-    const currentNow = Date.now();
+  const live = showingAgent ? activeLive : null;
+  const board = showingAgent ? live?.boardWaiting ?? EMPTY_BOARD_WAITING : activeAgentData.boardWaiting;
+  const boardRef = useRef(board);
+  boardRef.current = board;
+  const effectiveRequests = live?.requests ?? EMPTY_REQUESTS;
+  const { queue, allItems, now } = useMemo(() => {
+    const now = Date.now();
     void expiryTick;
-    const live = showingAgent ? activeLive : null;
-    const board = showingAgent ? live?.boardWaiting ?? EMPTY_BOARD_WAITING : activeAgentData.boardWaiting;
-    const effectiveRequests = live?.requests ?? EMPTY_REQUESTS;
-    return {
-      now: currentNow, effectiveRequests,
-      queue: buildWaitingQueue({
-        boardWaiting: board.filter(row => !hidden.has(agentIssue(row))),
-        requests: effectiveRequests,
-        sessions: live?.sessions ?? EMPTY_SESSIONS,
-        devices: live?.devices ?? EMPTY_DEVICES,
-        workbenchTitles: live?.workbenchTitles,
-        approvals, bots, jobs, snoozes, now: currentNow,
-      }),
+    const boardWaiting = board.filter(row => !hidden.has(agentIssue(row)));
+    const input = {
+      boardWaiting, requests: effectiveRequests, sessions: live?.sessions ?? EMPTY_SESSIONS,
+      devices: live?.devices ?? EMPTY_DEVICES, workbenchTitles: live?.workbenchTitles, approvals, bots, jobs, now,
     };
-  }, [showingAgent, activeLive, activeAgentData, approvals, bots, jobs, snoozes, expiryTick, hidden]);
+    // Only the visible queue is capped and snoozed. Explicit opens and
+    // closure checks must also see pending requests outside that window.
+    const queue = buildWaitingQueue({ ...input, boardWaiting: boardWaiting.slice(0, BOARD_MAX_WAITING), snoozes });
+    const all = boardWaiting.length > BOARD_MAX_WAITING || Object.keys(snoozes).length
+      ? buildWaitingQueue({ ...input, snoozes: {} }) : queue;
+    return { now, queue, allItems: all.items.map(entry => sheetItemOf(entry)) };
+  }, [board, live, effectiveRequests, approvals, bots, jobs, snoozes, expiryTick, hidden]);
+
+  const items = useMemo(() => queue.items.map(entry => sheetItemOf(entry)), [queue.items]);
+  const boardComplete = serverReady && board.length < BOARD_MAX_WAITING && (!wantAgentOnBotTab || activeAgentData.boardLoaded);
+  const machine = useSheetMachine(JSON.stringify([enabled, account, scope]), items,
+    ({ entry, verifiedAgainst }) => entry.side === "bot" ? serverReady : verifiedAgainst !== board && (showingAgent
+      ? !!activeLive?.synced && !activeLive.pendingKeys?.includes(entry.sessionKey)
+      : boardComplete),
+    showingAgent ? activeLive?.closed ?? [] : [], false, allItems);
+  const { state: sheet, send } = machine;
+  const sheetItem = machine.item?.entry ?? null;
+  const sheetExpiry = sheet.open && (sheet.status === "ready" || (sheet.status === "submitting" && !sheet.closed))
+    ? sheetItem?.side === "bot" ? Number(sheetItem.approval.expires_at) : sheetItem?.request?.expiresAt
+    : undefined;
+
+  const refreshRef = useRef(workspaceChanged);
+  refreshRef.current = workspaceChanged;
+  const hide = useCallback((signature: string) => {
+    if (scopeRef.current !== scope || accountRef.current !== account) return;
+    const next = new Set(hiddenRef.current).add(signature);
+    hiddenRef.current = next;
+    setHidden(next);
+    refreshRef.current(true);
+  }, [scope, account]);
+  const retire = useCallback((item: WaitingQueueItem) => {
+    hide(item.side === "bot" ? approvalIssue(item.approval) : agentIssue(item.boardItem));
+    if (item.side === "agent") {
+      window.dispatchEvent(new CustomEvent(WAITING_CLI_SYNC_EVENT, {
+        detail: { key: item.sessionKey, id: item.boardItem.requestId, createdAt: item.since },
+      }));
+    }
+  }, [hide]);
+  const expireSheet = useCallback(() => {
+    if (!sheetItem || !sheet.open || machine.current().token !== sheet.token || !machine.current().open) return;
+    send({ type: "queue", items: allItems, synced: false, closed: [sheetItem.id], at: Date.now() });
+    retire(sheetItem);
+  }, [sheetItem, sheet, machine.current, send, allItems, retire]);
 
   // Schedule a single wake-up timer at the exact next snooze or request expiration (never polling every second).
-  const nextExpiry = useMemo(
+  const queueExpiry = useMemo(
     () => nextWaitingExpiryAt({ snoozes: enabled ? snoozes : {}, requests: effectiveRequests, approvals, now }),
     [enabled, snoozes, effectiveRequests, approvals, now],
   );
+  const nextExpiry = sheetExpiry ? Math.min(sheetExpiry, queueExpiry ?? Infinity) : queueExpiry;
   useEffect(() => {
     if (nextExpiry === null) return;
     const delay = Math.min(Math.max(1, nextExpiry - Date.now()), MAX_TIMEOUT_MS);
     const timer = window.setTimeout(() => {
       const currentNow = Date.now();
+      if (sheetExpiry && sheetExpiry <= currentNow) expireSheet();
       const pruned = pruneWaitingSnoozes(snoozesRef.current, currentNow);
       if (enabled && Object.keys(pruned).length !== Object.keys(snoozesRef.current).length) {
         writeWaitingSnoozes(snoozeKeyRef.current, pruned, currentNow);
@@ -528,7 +583,7 @@ export function useWaitingQueue({
       setExpiryTick((tick) => tick + 1);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [enabled, nextExpiry]);
+  }, [enabled, nextExpiry, sheetExpiry, expireSheet]);
 
   // Keep tray item pinned until resolved/snoozed.
   // Do not lock onto a Bot approval before the initial Agent fetch settles, so the true oldest item wins.
@@ -551,14 +606,6 @@ export function useWaitingQueue({
     }
   }, [queue.items.length, transientNotice, showTransientNotice]);
 
-  const items = useMemo(() => queue.items.map(sheetItemOf), [queue.items]);
-  const machine = useSheetMachine(JSON.stringify([enabled, account, scope]), items,
-    ({ entry }) => entry.side === "bot" ? serverReady : showingAgent
-      ? !!activeLive?.synced && !activeLive.pendingKeys?.includes(entry.sessionKey)
-      : serverReady && (!wantAgentOnBotTab || activeAgentData.boardLoaded),
-    showingAgent ? activeLive?.closed ?? [] : []);
-  const { state: sheet, send } = machine;
-  const sheetItem = machine.item?.entry ?? null;
   const loading = sheet.open && sheet.status === "loading" && sheetItem?.side === "agent" ? sheetItem : null;
   const [attempt, retry] = useState(0);
 
@@ -573,17 +620,18 @@ export function useWaitingQueue({
       const snap = await fetchSnapshot(controller.signal);
       if (controller.signal.aborted) return;
       const now = Date.now();
-      const request = snap.requests.find(row => row.id === loading.boardItem.requestId
-        && row.key === loading.sessionKey && row.createdAt === loading.since && row.expiresAt > now);
+      const request = snap.requests.find(row => row.id === loading.boardItem.requestId && row.key === loading.sessionKey
+        && (loading.since === UNKNOWN_ISSUE_TIME || row.createdAt === loading.since) && row.expiresAt > now
+        && !hiddenRef.current.has(agentIssue({ ...loading.boardItem, since: row.createdAt })));
       if (!request) {
         send({ type: "missing", token });
         return;
       }
       const [entry] = buildWaitingQueue({
-        boardWaiting: [loading.boardItem], requests: [request], sessions: snap.sessions, devices: snap.devices,
+        boardWaiting: [{ ...loading.boardItem, since: request.createdAt }], requests: [request], sessions: snap.sessions, devices: snap.devices,
         snoozes: {}, now,
       }).items;
-      send({ type: "content", token, id: loading.id, createdAt: loading.since, at: now }, [sheetItemOf(entry)]);
+      send({ type: "content", token, id: loading.id, createdAt: request.createdAt, at: now }, [sheetItemOf(entry, boardRef.current)]);
     }).catch(() => {
       if (!controller.signal.aborted) setFailedToken(token);
     });
@@ -607,9 +655,14 @@ export function useWaitingQueue({
     openerRef.current = opener === undefined
       ? document.activeElement instanceof HTMLElement ? document.activeElement : null
       : opener;
-    const targets = fresh?.map(sheetItemOf) ?? items;
+    const targets = fresh?.map(row => sheetItemOf(row)) ?? allItems;
     const target = sheetItemOf(entry);
-    const item = targets.find(row => sameIssue(row, target)) ?? target;
+    const existing = targets.find(row => sameIssue(row, target));
+    const item = existing ?? target;
+    if (!existing && entry.side === "agent" && entry.boardItem.requestId && !showingAgent && !boardComplete) {
+      item.lookup = true;
+      item.needsContent = true;
+    }
     send({ type: "open", item, at: Date.now() }, targets);
   };
 
@@ -623,31 +676,23 @@ export function useWaitingQueue({
   const openRequestItem: WaitingQueueController["openRequestItem"] = (request, opener) => {
     openBoardItem({
       id: "request:" + request.id, sessionKey: request.key, sessionTitle: request.tool || "Agent 会话",
-      kind: "request", text: request.summary || request.tool || "等待审批", since: request.createdAt ?? 0,
+      kind: "request", text: request.summary || request.tool || "等待审批", since: request.createdAt ?? UNKNOWN_ISSUE_TIME,
       requestId: request.id, requestKind: request.kind, tool: request.tool,
     }, undefined, opener);
   };
 
-  const refreshRef = useRef(workspaceChanged);
-  refreshRef.current = workspaceChanged;
-  const hide = (signature: string) => {
-    if (scopeRef.current !== scope || accountRef.current !== account) return;
-    const next = new Set(hiddenRef.current).add(signature);
-    hiddenRef.current = next;
-    setHidden(next);
-    refreshRef.current(true);
-  };
   const beginSubmit = (token: number, guidance: boolean) => {
     if (!sheetItem) return false;
-    const expiry = sheetItem.side === "bot" ? Number(sheetItem.approval.expires_at) : sheetItem.request?.expiresAt;
-    if (expiry && expiry <= Date.now()) return false;
-    return machine.begin(token, guidance);
+    if (sheetExpiry && sheetExpiry <= Date.now()) {
+      expireSheet();
+      return false;
+    }
+    return machine.begin(token, guidance, !!machine.item?.verifiedAgainst);
   };
   const finishSubmit = (token: number, result: SubmitResult, discuss = false) => {
     if (!sheetItem || !machine.finish(token, result)) return false;
+    if (result === "submitOk" || result === "submitGone" || result === "submitUncertain") retire(sheetItem);
     if (result === "submitOk") {
-      hide(sheetItem.side === "bot" ? approvalIssue(sheetItem.approval) : agentIssue(sheetItem.boardItem));
-      if (sheetItem.side === "agent") window.dispatchEvent(new Event(WAITING_CLI_SYNC_EVENT));
       if (!queue.items.some(row => row.id !== sheetItem.id)) showTransientNotice({ kind: "done" });
       if (discuss) send({ type: "dismiss" });
     }
@@ -664,6 +709,7 @@ export function useWaitingQueue({
     snoozesRef.current = nextMap;
     setSnoozes(nextMap);
     window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT));
+    workspaceChanged(true);
 
     const remaining = queue.items.filter((entry) => entry.id !== item.id);
     if (remaining.length === 0) {

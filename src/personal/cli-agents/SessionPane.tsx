@@ -352,9 +352,9 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const locked = useSheetLock(sheet, paneVisible && !modalMinimized);
   const uncertain = sheetStatus === "uncertain";
   useEffect(() => {
-    if (!uncertain || !paneVisible) return;
+    if (!uncertain || !paneVisible || inTerminal) return;
     return addBackStep(() => { sendSheet({ type: "dismiss" }); return true; });
-  }, [uncertain, paneVisible, sendSheet]);
+  }, [uncertain, paneVisible, inTerminal, sendSheet]);
   const [scrollPillVisible, setScrollPillVisible] = useState(false);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
@@ -1063,7 +1063,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                   result => modal.finish(sheet.token, result),
                 );
                 if (success && discuss && input === composerInput.current) {
-                  if (pendingCards[1]) setMinimizedRequestId(String(sheet.token + 1));
+                  const next = modal.current();
+                  setMinimizedRequestId(next.open ? String(next.token) : null);
                   input?.focus({ preventScroll: true });
                 }
               }}
@@ -1073,6 +1074,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
               onExpand={() => setMinimizedRequestId(null)}
               sheetContext={{
                 locked,
+                paneVisible,
                 who: heading,
                 meta: formatAgentSessionMeta(session, device),
                 remainingLabel: pendingCards.length > 1 ? `还有 ${pendingCards.length - 1} 件` : undefined,

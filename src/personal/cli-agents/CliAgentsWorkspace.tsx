@@ -54,6 +54,7 @@ import { activeWorkingWorkers, isRunLive, type CliTeamRunView, type CliTeamWorke
 import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
 import { resolveFileRef } from "../../../shared/cli-files";
 import { CliStream } from "./stream";
+import { usePendingRequestKeys } from "./use-requests";
 import type { PastedTextCard } from "../paste-cards";
 import { PastedTextPreviewPane } from "../components/PastedTextCards";
 
@@ -1190,26 +1191,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   // A fresh list clears open cards before its per-session request frames.
   // Until this connection's attention and corresponding frames arrive, an
   // empty store cannot establish that another device answered.
-  const [pendingKeys, setPendingKeys] = useState<CliSessionKey[] | null>(null);
-  useEffect(() => {
-    let awaitingAttention = true;
-    return stream.on(event => {
-      if (event.type === "status" || (event.type === "message" && event.message.type === "list")) {
-        awaitingAttention = true;
-        setPendingKeys(null);
-      } else if (event.type === "message") {
-        const msg = event.message;
-        if (msg.type === "attention") {
-          const waiting = new Set(msg.sessions.filter(row => row.phase === "needs_you").map(row => row.key));
-          if (awaitingAttention) setPendingKeys([...waiting]);
-          else setPendingKeys(keys => keys?.some(key => !waiting.has(key)) ? keys.filter(key => waiting.has(key)) : keys);
-          awaitingAttention = false;
-        } else if (msg.type === "requests" || msg.type === "request.resolved") {
-          setPendingKeys(keys => keys?.includes(msg.key) ? keys.filter(key => key !== msg.key) : keys);
-        }
-      }
-    });
-  }, [stream]);
+  const pendingKeys = usePendingRequestKeys(stream, requests.replacePending);
   const waitingSynced = status === "open" && serverLoaded && pendingKeys !== null;
   const lastSentLiveFeedSigRef = useRef("");
   const onLiveWaitingChangeRef = useRef(onLiveWaitingChange);

@@ -44,7 +44,8 @@ export function isGuidanceUncertainError(cause: unknown): boolean {
   if (!cause) return false;
   if (typeof cause === "object") {
     const rec = cause as { code?: unknown; status?: unknown; name?: unknown };
-    if (rec.code === "unknown" || rec.code === "not_found") return true;
+    if (rec.code === "not_found") return false;
+    if (rec.code === "unknown") return true;
     if (typeof rec.status === "number") {
       return rec.status === 0 || rec.status === 408 || rec.status >= 500;
     }
@@ -2209,7 +2210,8 @@ export function buildLiveBoardWaiting(input: {
   }
 
   items.sort((a, b) => b.since - a.since || a.id.localeCompare(b.id));
-  return items.slice(0, BOARD_MAX_WAITING);
+  // The tray applies the board limit. A hidden row still counts as pending.
+  return items;
 }
 
 /** Deterministic signature of pre-computed live Agent waiting items so CliAgentsWorkspace only notifies AgentDesktop when waiting content truly changes. */

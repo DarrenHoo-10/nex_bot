@@ -11,10 +11,9 @@ import { AgentAvatar } from "../components/AgentAvatar";
 import { PlushTabMark } from "../components/WorkspaceTabs";
 import { answerRequest } from "./api";
 import { PermissionDetailBody, RequestCard, useSheetSwipeDown } from "./RequestCard";
-import { submitSheetAnswer, uncertainText, useSheetLock, type SubmitResult, type WaitingQueueController } from "./use-waiting-queue";
+import { submitErrorResult, submitSheetAnswer, uncertainText, useSheetLock, type SubmitResult, type WaitingQueueController } from "./use-waiting-queue";
 import {
   formatWaitingRemainingLabel,
-  isGuidanceUncertainError,
   parsePermissionDetail,
   type BotWaitingEntry,
   type WaitingQueueItem,
@@ -115,14 +114,17 @@ function BotApprovalSheet({
               : { id: item.approval.id, hash: item.approval.argument_hash, allow: true };
       await api("approvals", payload);
       if (!onFinish("submitOk", kind === "discuss")) return;
-      void onReloadBotState();
+      void onReloadBotState().catch(() => { /* keep the confirmed result until the next sync */ });
       if (kind === "discuss") {
         onOpenBot(item.botId, true);
       }
     } catch (cause) {
-      // safeFetch wraps a transport failure in a plain Error without HTTP status.
-      const unknown = isGuidanceUncertainError(cause) || (cause instanceof Error && !("status" in cause));
-      if (!onFinish(unknown ? "submitUnknown" : "submitFailed")) return;
+      const result = submitErrorResult(cause, true);
+      if (!onFinish(result)) return;
+      if (result === "submitGone" || result === "submitUncertain") {
+        void onReloadBotState().catch(() => { /* keep the confirmed result until the next sync */ });
+        return;
+      }
       setError(userErrorText(cause, "提交失败，请重试"));
     } finally {
       setBusy(null);

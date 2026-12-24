@@ -68,7 +68,7 @@ import { isAndroidPhotoTraySupported, PhotoTray } from "./components/PhotoTray";
 import { MePage } from "./components/MePage";
 import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
 import { WaitingTray } from "./components/WaitingTray";
-import { useWaitingQueue, type LiveAgentWaitingFeed } from "./cli-agents/use-waiting-queue";
+import { submitErrorResult, useWaitingQueue, type LiveAgentWaitingFeed } from "./cli-agents/use-waiting-queue";
 import { findWaitingItemForTarget, shouldFetchAgentWaiting, type WaitingQueueItem } from "./cli-agents/waiting-queue";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import { ModeSwitch } from "./components/ModeSwitch";
@@ -2517,7 +2517,16 @@ export function AgentDesktop() {
     : Number(approval.external_group) !== 1;
   const decideApproval = async (approval: RecordRow, decision: { allow: boolean; remember?: boolean; action?: "discuss" }) => {
     if (Number(approval.expires_at) > 0 && Number(approval.expires_at) <= Date.now()) return;
-    await api("approvals", { id: approval.id, hash: approval.argument_hash, ...decision });
+    try {
+      await api("approvals", { id: approval.id, hash: approval.argument_hash, ...decision });
+    } catch (cause) {
+      const result = submitErrorResult(cause, true);
+      if (result === "submitGone" || result === "submitUncertain") {
+        waitingQueue.hideApproval(approval);
+        void reload().catch(() => { /* retain the original approval error */ });
+      }
+      throw cause;
+    }
     waitingQueue.hideApproval(approval);
   };
   const visibleApprovals = waitingQueue.approvals.filter((a) => a.tool_name !== "plan.propose" && matchesApprovalScope(a) && (conversation || a.bot_id === botId));

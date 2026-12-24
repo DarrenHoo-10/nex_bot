@@ -52,6 +52,7 @@ export interface RequestCardSheetContext {
   heading?: string;
   /** Locks primary buttons for 500ms after switching items to prevent accidental double-tap. */
   locked?: boolean;
+  paneVisible?: boolean;
   /** 1-hour snooze handler ("稍后"). */
   onSnooze?(): void;
   /** Navigates into the underlying session ("打开会话"). */
@@ -512,6 +513,7 @@ export function RequestCard({
   const pending = state === "pending";
   const question = view.kind === "question";
   const secret = (view.kind === "secret-fill" || view.kind === "secret-reveal") && !!view.secret;
+  const sheetVisible = sheetContext?.paneVisible !== false && pending && !minimized && (!secret || !!sheetContext?.fullViewport);
   const saved = keepDraft && pending && question ? drafts.get(record) : undefined;
   const [selection, setSelection] = useState<Selection>(saved?.selection ?? {});
   const [other, setOther] = useState<OtherAnswers>(saved?.other ?? {});
@@ -542,7 +544,7 @@ export function RequestCard({
   }, [view.id, stepState.index]);
 
   useEffect(() => {
-    if (!moreOpen) return;
+    if (!sheetVisible || !moreOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       if (moreWrapRef.current && event.target instanceof Node && !moreWrapRef.current.contains(event.target)) {
         setMoreOpen(false);
@@ -562,7 +564,7 @@ export function RequestCard({
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [moreOpen]);
+  }, [moreOpen, sheetVisible]);
 
   useEffect(() => () => window.clearTimeout(advanceTimer.current), []);
 
@@ -693,7 +695,7 @@ export function RequestCard({
     : complete ? () => void run("allow") : undefined;
   const cardRef = useRef<HTMLElement>(null);
   const [overlayTop, setOverlayTop] = useState<number>();
-  const modalOpen = pending && !secret && !(minimized && onExpand);
+  const modalOpen = sheetVisible && !secret;
   useLayoutEffect(() => {
     if (!modalOpen) { setOverlayTop(undefined); return; }
     const head = cardRef.current?.closest(".cli-pane")?.querySelector<HTMLElement>(":scope > .cli-pane-head");
@@ -720,15 +722,14 @@ export function RequestCard({
     detailOpener.current = opener;
     setDetail(next);
   };
-  useModalFocus(!!detail, detailRef);
+  useModalFocus(sheetVisible && !!detail, detailRef);
   useLayoutEffect(() => {
     if (detail) return;
-    detailOpener.current?.focus({ preventScroll: true });
+    if (sheetVisible) detailOpener.current?.focus({ preventScroll: true });
     detailOpener.current = null;
-  }, [detail]);
+  }, [detail, sheetVisible]);
   const dismissSheet = sheetContext?.onClose ?? onMinimize;
   const swipe = useSheetSwipeDown(phone ? dismissSheet : undefined);
-  const sheetVisible = pending && !minimized && (secret ? outsideSession : true);
   useEffect(() => {
     if (!phone || !sheetVisible || !dismissSheet) return;
     return addBackStep(() => {
@@ -739,7 +740,7 @@ export function RequestCard({
     });
   }, [phone, sheetVisible, dismissSheet, detail, moreOpen]);
 
-  useDialogKeys(!!detail || (pending && !secret && !minimized && !!dismissSheet), detail ? detailRef : cardRef,
+  useDialogKeys(sheetVisible && (!!detail || (!secret && !!dismissSheet)), detail ? detailRef : cardRef,
     detail ? undefined : primary, detail ? () => setDetail(null) : moreOpen ? () => setMoreOpen(false) : dismissSheet);
 
   if (secret && view.secret) {
