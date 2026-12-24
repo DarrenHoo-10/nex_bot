@@ -38,15 +38,14 @@
 .collab-ask > strong { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .collab-ask > strong > span { margin-right: 7px; color: var(--warning); }
 .collab-ask > pre { max-height: 120px; margin: 0; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted-foreground); }
-.collab-ask > div { display: flex; flex-wrap: wrap; gap: 8px; }
-.rk-workspace .collab-ask button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--card); font-size: 14px; font-weight: 500; cursor: pointer; color: var(--foreground); }
-.rk-workspace .collab-ask button[data-primary] { background: var(--primary); color: var(--primary-foreground); }
-.rk-workspace .collab-ask button:disabled { opacity: 0.55; }
+.collab-ask-body { max-height: 280px; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.collab-ask-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.rk-workspace .collab-ask-actions button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--card); font-size: 14px; font-weight: 500; cursor: pointer; color: var(--foreground); display: inline-flex; align-items: center; gap: 6px; transition: opacity 160ms var(--ease-out), scale 160ms var(--ease-out); }
+.rk-workspace .collab-ask-actions button[data-primary] { background: var(--primary); color: var(--primary-foreground); }
+.rk-workspace .collab-ask-actions button:disabled { opacity: 0.55; }
+.rk-workspace .collab-ask-actions button[data-chosen] { opacity: 1; }
+.rk-workspace .collab-ask-actions button:active:not(:disabled) { scale: 0.97; }
 .collab-ask > p { margin: 0; font-size: 13px; color: var(--destructive); }
-
-.rk-workspace .collab-ask button { display: inline-flex; align-items: center; gap: 6px; transition: opacity 160ms var(--ease-out), scale 160ms var(--ease-out); }
-.rk-workspace .collab-ask button[data-chosen] { opacity: 1; }
-.rk-workspace .collab-ask button:active:not(:disabled) { scale: 0.97; }
 .collab-stop { display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-height: 36px; padding: 0 4px; font-size: 13px; color: var(--muted-foreground); }
 .collab-stop > [role="alert"] { margin-right: auto; padding-left: 6px; color: var(--destructive); }
 .rk-workspace .collab-stop button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 10px; border: 0; border-radius: 9px; background: none; font-size: 13px; color: var(--muted-foreground); }

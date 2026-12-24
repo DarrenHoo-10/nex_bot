@@ -2,14 +2,15 @@
 import { Fragment, useEffect, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Square } from "lucide-react";
 import type { BotCollaboration } from "../../../shared/bot-collaboration";
-import type { CliRequestView } from "../../../shared/cli-agents";
+import { parseCliKey, type CliRequestView } from "../../../shared/cli-agents";
 import { userErrorText } from "../../lib/http-errors";
 import {
   collaborationOpen, collaborationState, currentStep, elapsed, MEMBER_LABEL, memberState, requestChoices, requestDetail, requestTitle, reviewRounds, useCollaborations, type RequestChoice,
 } from "../bot-collaborations";
+import { PermissionDetailBody } from "../cli-agents/RequestCard";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
 import { usePhoneWidth } from "../cli-agents/use-phone-width";
-import { permissionRequestResult } from "../cli-agents/waiting-queue";
+import { parsePermissionDetail } from "../cli-agents/waiting-queue";
 import { ReviewIssues } from "./ReviewIssues";
 import "./bot-collaboration.css";
 
@@ -31,9 +32,12 @@ export function CollaborationRequest({ request, who }: { request: CliRequestView
   // The choice stays marked until Core drops the request, so nothing jumps back between the click and the next refresh.
   const [chosen, setChosen] = useState<string>(), [error, setError] = useState("");
   const isPermission = request.kind === "permission";
-  const incompletePerm = isPermission && permissionRequestResult(request) !== "full";
+  const parsedPerm = isPermission
+    ? parsePermissionDetail(request.tool, request.summary, request.detail, parseCliKey(request.key)?.engine)
+    : null;
+  const incompletePerm = Boolean(parsedPerm && parsedPerm.result !== "full");
   const choices = phone && isPermission ? undefined : requestChoices(request);
-  const detail = requestDetail(request);
+  const detail = isPermission ? undefined : requestDetail(request);
   const run = async (choice: RequestChoice) => {
     setChosen(choice.label);
     setError("");
@@ -49,12 +53,16 @@ export function CollaborationRequest({ request, who }: { request: CliRequestView
   };
   return <div className="collab-ask" role="group" aria-label={`${who ?? "助手"} 等你决定`}>
     <strong>{who ? <span>{who}</span> : null}{requestTitle(request)}</strong>
-    {detail && !(phone && isPermission) ? <pre>{detail}</pre> : null}
-    <div>
+    {!phone && parsedPerm ? (
+      <div className="collab-ask-body">
+        <PermissionDetailBody parsed={parsedPerm} resetKey={request.id} />
+      </div>
+    ) : detail ? <pre>{detail}</pre> : null}
+    <div className="collab-ask-actions">
       {choices ? (
         <>
           {choices.map((choice) => <button type="button" key={choice.label} title={choice.hint} disabled={chosen !== undefined} data-chosen={chosen === choice.label || undefined} data-primary={choice.primary || undefined} onClick={() => void run(choice)}>{chosen === choice.label ? <Check size={14} aria-hidden="true"/> : null}{choice.label}</button>)}
-          {incompletePerm ? <button type="button" data-primary onClick={(e) => openAction(e.currentTarget)}>去处理</button> : null}
+          {incompletePerm ? <button type="button" data-primary onClick={(e) => openAction(e.currentTarget)}>打开会话</button> : null}
         </>
       ) : (
         <button type="button" data-primary onClick={(e) => openAction(e.currentTarget)}>去处理</button>

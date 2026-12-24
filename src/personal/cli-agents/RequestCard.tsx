@@ -149,7 +149,7 @@ export function PermissionDetailBody({
   const hasStructuredEdits = Boolean(effectiveDiffs?.length || fileOps.length);
 
   return (
-    <>
+    <div className="na-perm-body">
       {hasStructuredEdits ? (
         <>
           <div className="na-sheet-diff-wrap">
@@ -185,7 +185,7 @@ export function PermissionDetailBody({
         <pre className="na-sheet-code">{parsed.rawText}</pre>
       ) : null}
 
-      {(parsed.cwd || parsed.metaLines.length > 0) && parsed.mode !== "fields" ? (
+      {(parsed.cwd || parsed.metaLines.length > 0) && (parsed.mode !== "fields" || hasStructuredEdits) ? (
         <div className="na-sheet-meta">
           {parsed.cwd ? (
             parsed.cwd.short !== parsed.cwd.full ? (
@@ -240,7 +240,7 @@ export function PermissionDetailBody({
           ) : null}
         </div>
       ) : null}
-    </>
+    </div>
   );
 }
 
@@ -523,6 +523,7 @@ export function RequestCard({
   const [customOpen, setCustomOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const moreWrapRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
   const advanceTimer = useRef<number | undefined>(undefined);
   const viewportRef = useRef<HTMLDivElement>(null);
   const outRef = useRef<HTMLDivElement>(null);
@@ -547,8 +548,20 @@ export function RequestCard({
         setMoreOpen(false);
       }
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        setMoreOpen(false);
+        moreBtnRef.current?.focus({ preventScroll: true });
+      }
+    };
     document.addEventListener("pointerdown", onPointerDown, true);
-    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
   }, [moreOpen]);
 
   useEffect(() => () => window.clearTimeout(advanceTimer.current), []);
@@ -715,15 +728,16 @@ export function RequestCard({
   }, [detail]);
   const dismissSheet = sheetContext?.onClose ?? onMinimize;
   const swipe = useSheetSwipeDown(phone ? dismissSheet : undefined);
+  const sheetVisible = pending && !minimized && (secret ? outsideSession : true);
   useEffect(() => {
-    if (!phone || !sheetContext?.fullViewport || !dismissSheet) return;
+    if (!phone || !sheetVisible || !dismissSheet) return;
     return addBackStep(() => {
       if (moreOpen) { setMoreOpen(false); return true; }
       if (detail) { setDetail(null); return true; }
       dismissSheet();
       return true;
     });
-  }, [phone, sheetContext?.fullViewport, dismissSheet, detail, moreOpen]);
+  }, [phone, sheetVisible, dismissSheet, detail, moreOpen]);
 
   useDialogKeys(!!detail || (pending && !secret && !minimized && !!dismissSheet), detail ? detailRef : cardRef,
     detail ? undefined : primary, detail ? () => setDetail(null) : moreOpen ? () => setMoreOpen(false) : dismissSheet);
@@ -843,11 +857,15 @@ export function RequestCard({
   ) : null;
 
   const overlayStyle = overlayTop ? ({ "--na-request-overlay-top": `${overlayTop}px` } as CSSProperties) : undefined;
+  const isTerminalPrompt = view.tool === "TerminalPrompt";
+  const isSingleInstant = phone && question && !multiQ && !isTerminalPrompt && Boolean(entry) && entry!.multiSelect !== true && entry!.options.length > 0;
+  const locked = Boolean(sheetContext?.locked);
 
   const detailModal = detail ? (
     <div
       className="na-request-detail-overlay"
-      style={overlayStyle}
+      data-full-viewport={outsideSession ? "1" : undefined}
+      style={outsideSession ? undefined : overlayStyle}
       onClick={(event) => {
         if (event.target === event.currentTarget) setDetail(null);
       }}
@@ -877,11 +895,16 @@ export function RequestCard({
         {detail.pickLabel ? (
           <div className="na-request-detail-foot">
             <ConversationActionButton
-              disabled={!!busy}
+              disabled={!!busy || locked}
               onClick={() => {
                 const label = detail.pickLabel!;
                 setDetail(null);
-                if (entry) pick(currentStep, entry, label);
+                if (!entry) return;
+                if (isSingleInstant) {
+                  void run("allow", false, { [entry.question]: label });
+                } else {
+                  pick(currentStep, entry, label);
+                }
               }}
             >
               选择此项
@@ -898,11 +921,9 @@ export function RequestCard({
   </>;
 
   const remainingText = sheetContext?.remainingLabel ?? (showQueue ? `还有 ${queueCount - 1} 件` : "");
-  const locked = Boolean(sheetContext?.locked);
 
   if (!question) {
     const diffs = permissionDiffs(view.tool, view.detail);
-    const summary = view.tool === "permissions" && view.detail ? view.detail : view.summary;
 
     if (phone && parsedDetail) {
       const heading = sheetContext?.heading ?? formatAgentSheetTitle(
@@ -916,6 +937,7 @@ export function RequestCard({
             className="na-request-modal-overlay"
             data-full-viewport={outsideSession ? "1" : undefined}
             style={outsideSession ? undefined : overlayStyle}
+            inert={Boolean(detail)}
             onClick={(event) => {
               if (event.target === event.currentTarget && dismissSheet) dismissSheet();
             }}
@@ -945,9 +967,8 @@ export function RequestCard({
                 </div>
               </div>
 
-              <h2 className="na-sheet-title">{heading}</h2>
-
               <div className="na-sheet-body">
+                <h2 className="na-sheet-title">{heading}</h2>
                 <PermissionDetailBody parsed={parsedDetail} diffs={diffs} resetKey={view.id} />
                 {view.reviewReason ? <small className="na-sheet-note">转人工：{view.reviewReason}</small> : null}
                 {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
@@ -1052,23 +1073,12 @@ export function RequestCard({
       );
     }
 
-    const desktopEditAnalysis = parsedDetail?.editAnalysis;
-    const desktopDiffs = desktopEditAnalysis ? desktopEditAnalysis.diffs : diffs;
-    const desktopFileOps = desktopEditAnalysis?.fileOps ?? [];
-    const desktopCommand = parsedDetail?.commandText;
-    const desktopNote = permResult === "none"
-      ? "没有收到具体内容，请到电脑上确认"
-      : permResult === "partial"
-        ? (desktopEditAnalysis?.unparseable && !parsedDetail?.isTruncated && !parsedDetail?.isSlimmed
-            ? "部分改动无法解析，已附原文"
-            : "内容太长，这里只显示了开头")
-        : "";
-
     return (
       <>
         <div
           className="na-request-modal-overlay"
           style={overlayStyle}
+          inert={Boolean(detail)}
           onClick={(event) => {
             if (event.target === event.currentTarget && onMinimize) onMinimize();
           }}
@@ -1094,32 +1104,7 @@ export function RequestCard({
             </div>
 
             <div className="na-request-modal-body">
-              {desktopFileOps.length > 0 ? (
-                <div className="na-island-file-ops">
-                  {desktopFileOps.map((op, idx) => (
-                    <div key={idx} className={`na-island-file-op is-${op.kind}`}>{op.label}</div>
-                  ))}
-                </div>
-              ) : null}
-              {desktopDiffs?.length ? desktopDiffs.map((file, index) => <DiffBlock key={index} file={file}/>) : null}
-              {desktopEditAnalysis?.unparseable && desktopEditAnalysis.rawFallback ? (
-                <PermissionCommandRow
-                  summary={desktopEditAnalysis.rawFallback}
-                  disabled={!!busy}
-                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: desktopEditAnalysis.rawFallback!, mono: true })}
-                />
-              ) : null}
-              {!desktopDiffs?.length && !desktopFileOps.length && (desktopCommand || (permResult !== "none" && summary)) ? (
-                <PermissionCommandRow
-                  summary={desktopCommand || summary}
-                  disabled={!!busy}
-                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: desktopCommand || summary, mono: true })}
-                />
-              ) : null}
-              {!desktopDiffs?.length && !desktopFileOps.length && permResult === "none" && parsedDetail?.metaLines.length ? (
-                parsedDetail.metaLines.map((line, idx) => <small key={idx}>{line}</small>)
-              ) : null}
-              {desktopNote ? <small role="status" className="na-island-trunc-note">{desktopNote}</small> : null}
+              {parsedDetail ? <PermissionDetailBody parsed={parsedDetail} diffs={diffs} resetKey={view.id} /> : null}
               {view.reviewReason ? <small>转人工：{view.reviewReason}</small> : null}
               {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
             </div>
@@ -1184,8 +1169,6 @@ export function RequestCard({
   const sliding = shown.from !== undefined && !!questions[shown.from];
 
   if (phone) {
-    const isTerminalPrompt = view.tool === "TerminalPrompt";
-    const isSingleInstant = !multiQ && !isTerminalPrompt && Boolean(entry) && entry!.multiSelect !== true && entry!.options.length > 0;
     const allowOther = Boolean(entry && !isTerminalPrompt && entry.allowOther !== false);
     const qHeading = splitQuestionHeading(entry?.question || view.summary || "Agent 提问");
     const heading = qHeading.title || "Agent 提问";
@@ -1199,6 +1182,7 @@ export function RequestCard({
           className="na-request-modal-overlay"
           data-full-viewport={sheetContext?.fullViewport ? "1" : undefined}
           style={sheetContext?.fullViewport ? undefined : overlayStyle}
+          inert={Boolean(detail)}
           onClick={(event) => {
             if (event.target === event.currentTarget && dismissSheet) dismissSheet();
           }}
@@ -1229,29 +1213,29 @@ export function RequestCard({
               </div>
             </div>
 
-            <div className="na-sheet-q-heading">
-              <h2 className="na-sheet-title">{heading}</h2>
-              {multiQ ? (
-                <div className="na-sheet-q-nav">
-                  <button type="button" className="na-sheet-step-btn" aria-label="上一题" disabled={!!busy || isFirst} onClick={() => goTo(currentStep - 1)}>
-                    <ChevronUp size={15} aria-hidden="true" />
-                  </button>
-                  <span className="na-sheet-step-count">{currentStep + 1} / {questions.length}</span>
-                  <button type="button" className="na-sheet-step-btn" aria-label="下一题" disabled={!!busy || isLast || !canAdvance} onClick={() => goTo(currentStep + 1)}>
-                    <ChevronDown size={15} aria-hidden="true" />
-                  </button>
+            <div className="na-sheet-body">
+              <div className="na-sheet-q-heading">
+                <h2 className="na-sheet-title">{heading}</h2>
+                {multiQ ? (
+                  <div className="na-sheet-q-nav">
+                    <button type="button" className="na-sheet-step-btn" aria-label="上一题" disabled={!!busy || isFirst} onClick={() => goTo(currentStep - 1)}>
+                      <ChevronUp size={15} aria-hidden="true" />
+                    </button>
+                    <span className="na-sheet-step-count">{currentStep + 1} / {questions.length}</span>
+                    <button type="button" className="na-sheet-step-btn" aria-label="下一题" disabled={!!busy || isLast || !canAdvance} onClick={() => goTo(currentStep + 1)}>
+                      <ChevronDown size={15} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+              {qHeading.subtitles.length > 0 ? (
+                <div className="na-sheet-q-sub">
+                  {qHeading.subtitles.map((line, idx) => (
+                    <div key={idx} className={`na-sheet-q-subline${line.isPath ? " is-path" : ""}`}>{line.text}</div>
+                  ))}
                 </div>
               ) : null}
-            </div>
-            {qHeading.subtitles.length > 0 ? (
-              <div className="na-sheet-q-sub">
-                {qHeading.subtitles.map((line, idx) => (
-                  <div key={idx} className={`na-sheet-q-subline${line.isPath ? " is-path" : ""}`}>{line.text}</div>
-                ))}
-              </div>
-            ) : null}
 
-            <div className="na-sheet-body">
               {entry && entry.options.length > 0 ? (
                 <div className="na-sheet-options">
                   {entry.options.map((option, optIndex) => {
@@ -1363,6 +1347,7 @@ export function RequestCard({
                   ) : null}
                   <div className="na-sheet-more-wrap" ref={moreWrapRef}>
                     <button
+                      ref={moreBtnRef}
                       type="button"
                       aria-haspopup="menu"
                       aria-expanded={moreOpen}
@@ -1372,7 +1357,18 @@ export function RequestCard({
                       更多
                     </button>
                     {moreOpen ? (
-                      <div className="na-sheet-more-menu" role="menu">
+                      <div
+                        className="na-sheet-more-menu"
+                        role="menu"
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setMoreOpen(false);
+                            moreBtnRef.current?.focus({ preventScroll: true });
+                          }
+                        }}
+                      >
                         <button
                           type="button"
                           role="menuitem"
@@ -1418,6 +1414,7 @@ export function RequestCard({
       <div
         className="na-request-modal-overlay"
         style={overlayStyle}
+        inert={Boolean(detail)}
         onClick={(event) => {
           if (event.target === event.currentTarget && onMinimize) onMinimize();
         }}
@@ -1490,36 +1487,6 @@ export function RequestCard({
       </div>
       {detailModal}
     </>
-  );
-}
-
-function PermissionCommandRow({
-  summary,
-  disabled,
-  onInspect,
-}: {
-  summary: string;
-  disabled: boolean;
-  onInspect(opener: HTMLButtonElement): void;
-}) {
-  const { labelRef, overflows } = useTruncated(summary, undefined, 72);
-  return (
-    <div className="na-island-perm-cmd-row">
-      <div className="na-island-perm-cmd-box">
-        <code ref={labelRef} className="na-island-summary" title={summary}>{summary}</code>
-      </div>
-      {overflows ? (
-        <button
-          type="button"
-          className="na-island-detail-btn"
-          aria-label="查看完整命令详情"
-          disabled={disabled}
-          onClick={(event) => onInspect(event.currentTarget)}
-        >
-          详情
-        </button>
-      ) : null}
-    </div>
   );
 }
 

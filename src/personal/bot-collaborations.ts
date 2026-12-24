@@ -74,6 +74,9 @@ export function useBotCollaborations(enabled: boolean, scope: { botId?: string; 
 }
 
 export async function answerCollaboration(request: CliRequestView, decision: CliAnswerDecision, answers?: Record<string, string>) {
+  if (request.kind === "permission" && decision === "allow" && permissionRequestResult(request) !== "full") {
+    throw new Error("未收到完整操作内容，请打开会话确认");
+  }
   await answerRequest(request.id, decision, answers);
 }
 export const stopCollaboration = (id: string) => api<{ stopped: boolean }>("bots/collaborations/stop", { id });
@@ -107,7 +110,7 @@ const lines = (request: CliRequestView) => (request.questions?.[0]?.question ?? 
 export const requestTitle = (request: CliRequestView) => isTrust(request) ? "信任这个文件夹吗？" : lines(request)[0] || request.summary || request.tool;
 /** What the user should see before answering: the command, the folder, or the rest of a long question. */
 export function requestDetail(request: CliRequestView): string | undefined {
-  if (request.kind === "permission") return request.detail?.slice(0, 600);
+  if (request.kind === "permission") return request.detail;
   if (isTrust(request)) return lines(request).find((text) => /^(?:[\\/~]|[A-Za-z]:[\\/])/.test(text));
   return lines(request).slice(1).join("\n").slice(0, 600) || undefined;
 }

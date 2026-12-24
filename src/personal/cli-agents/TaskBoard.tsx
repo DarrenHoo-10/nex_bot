@@ -18,7 +18,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import type { CliAnswerDecision, CliRequestView, CliSessionKey, CliSessionView, ServerMessage } from "../../../shared/cli-agents";
+import { parseCliKey, type CliAnswerDecision, type CliRequestView, type CliSessionKey, type CliSessionView, type ServerMessage } from "../../../shared/cli-agents";
 import type {
   CliBoard,
   CliBoardDispatch,
@@ -52,7 +52,8 @@ import {
 import { sessionTitle } from "./session-model";
 import type { CliStream } from "./stream";
 import { usePhoneWidth } from "./use-phone-width";
-import { formatAgentWaitingLine } from "./waiting-queue";
+import { formatAgentWaitingLine, parsePermissionDetail, permissionRequestResult } from "./waiting-queue";
+import { PermissionDetailBody } from "./RequestCard";
 import { WAITING_CLI_SYNC_EVENT, WAITING_SNOOZE_EVENT } from "./use-waiting-queue";
 import "./task-board.css";
 
@@ -249,6 +250,7 @@ function WaitingRow({
   item,
   narrow,
   detail,
+  request,
   sessionName,
   relativeTime,
   expanded,
@@ -264,6 +266,7 @@ function WaitingRow({
   item: CliBoardWaitingItem;
   narrow: boolean;
   detail?: string;
+  request?: CliRequestView;
   sessionName: string;
   relativeTime: string;
   expanded: boolean;
@@ -279,6 +282,10 @@ function WaitingRow({
   const kindLabel = waitingKindLabel(item);
   const busy = Boolean(busyAction);
   const isPermission = item.kind === "request" && item.requestKind === "permission" && Boolean(item.requestId);
+  const parsedPerm = isPermission && request
+    ? parsePermissionDetail(request.tool, request.summary, request.detail, parseCliKey(request.key)?.engine)
+    : null;
+  const canApprovePerm = isPermission && Boolean(request) && parsedPerm?.result === "full";
   const isSingleChoice = item.kind === "request"
     && item.requestKind === "question"
     && Boolean(item.requestId)
@@ -287,7 +294,7 @@ function WaitingRow({
     && Boolean(item.options?.length);
   const isSecret = item.kind === "request" && (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal");
   const dotStatus = item.kind === "error" ? "error" : "needs_user";
-  const inline = (isPermission && !!detail) || isSingleChoice;
+  const inline = (isPermission && canApprovePerm) || isSingleChoice;
   const prompt = waitingPrompt(item, narrow);
 
   return (
@@ -332,11 +339,17 @@ function WaitingRow({
           </button>
         </div>}
       </div>
-      {expanded && isPermission && detail && <pre className="tb-approval-detail">{detail}</pre>}
+      {expanded && isPermission && parsedPerm ? (
+        <div className="tb-approval-body">
+          <PermissionDetailBody parsed={parsedPerm} resetKey={request!.id} />
+        </div>
+      ) : expanded && isPermission && detail ? (
+        <pre className="tb-approval-detail">{detail}</pre>
+      ) : null}
       {(!narrow || expanded) && <div className="tb-waiting-actions" data-inline={narrow && inline ? "1" : undefined}>
-        {isPermission && detail && !expanded ? (
+        {isPermission && canApprovePerm && !expanded ? (
           <button type="button" className="tb-waiting-btn" onClick={() => onToggleExpand(item.id)}>查看详情</button>
-        ) : isPermission && detail ? (
+        ) : isPermission && canApprovePerm ? (
           <>
             <button
               type="button"
@@ -355,6 +368,28 @@ function WaitingRow({
               onClick={() => onAnswer(item, "deny", undefined, "deny")}
             >
               {busyAction === "deny" ? "拒绝中…" : "拒绝"}
+            </button>
+          </>
+        ) : isPermission ? (
+          <>
+            {parsedPerm && !expanded ? (
+              <button type="button" className="tb-waiting-btn" onClick={() => onToggleExpand(item.id)}>查看详情</button>
+            ) : null}
+            <button
+              type="button"
+              className="tb-waiting-btn"
+              data-tone="danger"
+              disabled={busy}
+              onClick={() => onAnswer(item, "deny", undefined, "deny")}
+            >
+              {busyAction === "deny" ? "拒绝中…" : "拒绝"}
+            </button>
+            <button
+              type="button"
+              className="tb-waiting-btn"
+              onClick={() => onSelect(item.sessionKey)}
+            >
+              打开会话
             </button>
           </>
         ) : isSingleChoice ? (
@@ -1021,6 +1056,13 @@ export function TaskBoard({
     busyKey?: string,
   ) => {
     if (!item.requestId || busyWaitingRef.current.has(item.id)) return;
+    if (item.requestKind === "permission" && decision === "allow") {
+      const latestReq = requestFor?.(item.sessionKey, item.requestId);
+      if (!latestReq || permissionRequestResult(latestReq) !== "full") {
+        setWaitingErrors((current) => ({ ...current, [item.id]: "未收到完整操作内容，请打开会话确认" }));
+        return;
+      }
+    }
     busyWaitingRef.current.add(item.id);
     setBusyWaiting((current) => ({ ...current, [item.id]: busyKey ?? decision }));
     setWaitingErrors((current) => {
@@ -1051,7 +1093,7 @@ export function TaskBoard({
         return next;
       });
     }
-  }, [onAnswerRequest, load]);
+  }, [onAnswerRequest, load, requestFor]);
 
   const current = tab === "active" ? split.active : split.ended;
   const visibleWaiting = visibleWaitingItems(board?.waiting, snoozes, Date.now());
@@ -1227,13 +1269,15 @@ export function TaskBoard({
                       );
                     }
                     const dispatch = decisions.get(item.id);
+                    const req = item.requestId ? requestFor?.(item.sessionKey, item.requestId) : undefined;
                     return dispatch ? renderDispatch(dispatch, item) : <WaitingRow
                       key={item.id}
                       item={item}
                       narrow={narrow}
                       sessionName={resolveWaitingTitle(item)}
                       relativeTime={formatRelativeTime(item.since, now)}
-                      detail={item.requestKind === "permission" && item.requestId ? permissionDetail?.(item.sessionKey, item.requestId)?.trim() : undefined}
+                      detail={item.requestKind === "permission" && item.requestId ? (req?.detail?.trim() || permissionDetail?.(item.sessionKey, item.requestId)?.trim()) : undefined}
+                      request={req}
                       expanded={expandedWaiting.has(item.id)}
                       busyAction={busyWaiting[item.id]}
                       errorText={waitingErrors[item.id]}

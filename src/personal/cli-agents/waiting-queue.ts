@@ -69,6 +69,17 @@ export const BOT_APPROVAL_TOOL_LABELS: Readonly<Record<string, string>> = {
 
 const COMMAND_TOOL_RE = /^(?:bash|shell|exec|terminal|command|run_command|device\.exec)\b/i;
 const FILE_EDIT_TOOL_RE = /^(?:edit|write|multiedit|multi_edit|patch|apply_patch|applypatch|filechange|file_change|replace|create|edit_file|write_file|notebookedit)\b/i;
+const CORE_BOT_TOOL_RE = /^[a-z][a-z0-9_-]*\.[a-z][a-zA-Z0-9_-]*$/;
+
+/** True for Core assistant (Bot) approval tools whose arguments come complete from Core (never subject to 2000/3999 CLI truncation). */
+export function isBotApprovalTool(tool: string | undefined, engine?: string): boolean {
+  const normEngine = (engine ?? "").trim().toLowerCase();
+  if (normEngine === "bot") return true;
+  if (normEngine) return false;
+  const clean = (tool ?? "").trim();
+  if (!clean) return false;
+  return Object.prototype.hasOwnProperty.call(BOT_APPROVAL_TOOL_LABELS, clean) || CORE_BOT_TOOL_RE.test(clean);
+}
 
 function str(value: unknown): string {
   return value === undefined || value === null ? "" : String(value);
@@ -1209,7 +1220,8 @@ export function parsePermissionDetail(
   engine?: string,
 ): ParsedPermissionDetail {
   const rawDetail = detail ?? "";
-  const detailClipped = isDetailTruncated(rawDetail);
+  const isCoreBot = isBotApprovalTool(tool, engine);
+  const detailClipped = isCoreBot ? false : isDetailTruncated(rawDetail);
   const cleanSummary = (summary ?? "").trim();
   const trimmedDetail = rawDetail.trim();
   // Rule 6: literal "null" detail is treated as absent.
@@ -1217,10 +1229,10 @@ export function parsePermissionDetail(
   const normEngine = (engine ?? "").trim().toLowerCase();
   const normTool = (tool ?? "").trim().toLowerCase();
   const rec = parseJsonRecord(cleanDetail);
-  const jsonSlimmed = rec ? isJsonSlimmed(rec) : false;
+  const jsonSlimmed = isCoreBot ? false : (rec ? isJsonSlimmed(rec) : false);
   const isCmd = isCommandTool(tool);
   const isEdit = isFileEditTool(tool);
-  const editAnalysis = analyzePermissionEdits(tool, detail);
+  const editAnalysis = isCoreBot ? undefined : analyzePermissionEdits(tool, detail);
 
   // Detect Rule 1 (JSON object carrying command/cmd/CommandLine) regardless of tool name (e.g. Antigravity).
   let jsonCommandText = "";
@@ -1561,6 +1573,18 @@ export function parsePermissionDetail(
         metaLines: [...parsed.metaLines, cleanSummary],
       };
     }
+  }
+
+  // Core assistant (Bot) approvals always carry complete arguments from Core and are never subject to CLI 2000/3999 truncation.
+  if (isCoreBot) {
+    return {
+      ...parsed,
+      result: "full",
+      isTruncated: false,
+      isSlimmed: undefined,
+      isIncomplete: false,
+      hasActionBody: true,
+    };
   }
 
   return parsed;
