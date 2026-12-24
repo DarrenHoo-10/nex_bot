@@ -6,7 +6,7 @@ import type { CoreContent } from './core-memory.ts';
 import { IdentityError } from './identity-provider.ts';
 import { appendSection, identity, ownerEdits } from './matter-builder.ts';
 import {
-  DAILY, freeSlug, matterBook, matterBookDeleted, mergeProjects, moveMatter, NAME_CHARS, namedProject, plainName, projectBook, projectBooks, renameProject,
+  DAILY, freeSlug, matterBook, matterBookDeleted, mergeProjects, moveMatter, NAME_CHARS, namedProject, plainName, projectBook, projectBooks, projectCovers, renameProject,
 } from './matter-projects.ts';
 import { matterPages, writeMatter, type SavedMatter } from './matters.ts';
 import { anchor, coverFor, documentBlocks, identify, pageAnchors, type BookInput } from './memory-library-content.ts';
@@ -120,14 +120,14 @@ const wire = ({ id, project, title, conclusion, open, updatedAt, saved, scope, a
 
 export function memoryFeed(memory: MemoryModule, inventory: MemoryInventory): MemoryFeed {
   const { store } = memory, items = memoryEntries(memory, inventory).map(wire), books = new Map(projectBooks(store).map((book) => [book.key, book]));
-  const counts = new Map<string, number>([[ME, 0]]);
+  const covers = projectCovers([...books.values()]), counts = new Map<string, number>([[ME, 0]]);
   for (const { project } of items) counts.set(project, (counts.get(project) ?? 0) + 1);
   // The items are newest first, so the projects come in the order they were last heard of.
   const projects = [...counts].map(([key, count]): MemoryProject => {
     if (key === ME) return { key, kind: 'me', name: '关于我', cover: 'me', count };
     if (key === DAILY) return { key, kind: 'daily', name: DAILY, cover: 'notes', count };
     const own = projectKey(key), book = books.get(own), name = book?.name ?? own;
-    return { key, kind: 'project', name, cover: book?.cover ?? coverFor(name, book?.id ?? hash(own)), count };
+    return { key, kind: 'project', name, cover: covers.get(own) ?? coverFor(name, hash(own)), count };
   });
   const last = projects.findIndex(({ kind }) => kind === 'daily');
   if (last >= 0) projects.push(...projects.splice(last, 1));

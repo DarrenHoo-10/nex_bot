@@ -1,6 +1,6 @@
 import { DAY_MS } from '../../shared/cli-timeline.ts';
 import type { LibraryCover } from '../../shared/memory-library.ts';
-import { coverFor, pageAnchors } from './memory-library-content.ts';
+import { pageAnchors } from './memory-library-content.ts';
 import { dropVectors } from './retrieval-index.ts';
 import { hash, now, type CoreStore, type Row } from './store.ts';
 import { normalizeProjectKey } from './unified-memory.ts';
@@ -83,6 +83,17 @@ export function projectBooks(store: CoreStore): ProjectBook[] {
     cover: row.cover ? String(row.cover) as LibraryCover : null,
   }));
 }
+/** What a project is shown with: the cover it was given, or else the companion the fewest others have. `travel` and `notes` also stand for the user and for loose things. */
+const PALETTE: LibraryCover[] = ['nex', 'tech', 'work', 'read', 'travel', 'notes'];
+export function projectCovers(books: ProjectBook[]) {
+  const used = new Map<LibraryCover, number>([['travel', 1], ['notes', 1]]), covers = new Map<string, LibraryCover>();
+  const take = (key: string, cover: LibraryCover) => { covers.set(key, cover); used.set(cover, (used.get(cover) ?? 0) + 1); };
+  for (const { key, cover } of books) if (cover) take(key, cover);
+  for (const { key, name, cover } of books) if (!cover && key !== DAILY) {
+    take(key, /nex_?bot|nexagent/i.test(name) ? 'nex' : PALETTE.reduce((best, next) => (used.get(next) ?? 0) < (used.get(best) ?? 0) ? next : best));
+  }
+  return covers;
+}
 const projectName = (title: string) => title.startsWith(TITLE) ? title.slice(TITLE.length) : title;
 
 export function matterBook(store: CoreStore, key: string) {
@@ -97,6 +108,8 @@ export function createMatterBook(kb: WikiKnowledgeService, key: string, name = k
     const taken = store.get("SELECT 1 FROM kb_books WHERE workspace_id=? AND owner_user_id=? AND status='active' AND slug=?", store.workspace, store.owner, plain);
     const { book } = kb.createBookSync({ slug: taken ? ownBookSlug(key) : plain, title: TITLE + name, ...(actor ? { actor } : {}) });
     store.run('UPDATE kb_books SET project_key=? WHERE id=?', key, book.id);
+    const cover = projectCovers(projectBooks(store)).get(key);
+    if (cover) store.run('UPDATE kb_books SET cover=? WHERE id=?', cover, book.id);
     return book;
   });
 }
@@ -133,9 +146,9 @@ export function renameProject(kb: WikiKnowledgeService, key: string, raw: string
   if (!name || name.length > NAME_CHARS) throw new Error(`项目名须为 1 到 ${NAME_CHARS} 个字`);
   const taken = projectBooks(store).some((entry) => entry.key !== key && plainName(entry.name) === plainName(name));
   if (taken) throw new Error('已有同名项目');
-  const row = store.get('SELECT title,cover,index_document_id AS page FROM kb_books WHERE id=?', book.id)!;
-  // A cover that was only derived from the name must not change with it.
-  const kept = row.cover ? undefined : coverFor(projectName(String(row.title)), String(book.id));
+  const row = store.get('SELECT cover,index_document_id AS page FROM kb_books WHERE id=?', book.id)!;
+  // The companion it has been shown with stays.
+  const kept = row.cover ? undefined : projectCovers(projectBooks(store)).get(key);
   kb.updatePageSync({ book: String(book.id), targetKind: 'book', page: String(row.page), bookUpdate: { title: TITLE + name, cover: cover ?? kept } });
 }
 

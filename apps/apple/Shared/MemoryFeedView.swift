@@ -88,17 +88,25 @@ struct MemoryFeedView: View {
 
     private var projectStrip: some View {
         let counts = Dictionary(grouping: entries, by: \.project).mapValues(\.count)
-        return ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                tile(nil, count: entries.count)
-                ForEach(feed.projects) { project in
-                    tile(project, count: counts[project.key] ?? 0)
-                }
-            }.padding(.horizontal, compact ? 13 : 2)
+        return Group {
+            if compact {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) { tiles(counts) }.padding(.horizontal, 13)
+                }.scrollIndicators(.hidden)
+            } else {
+                // A mouse cannot scroll sideways: every project stays in sight.
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 6)], spacing: 6) { tiles(counts) }
+            }
         }
-        .scrollIndicators(.hidden)
         .padding(.horizontal, compact ? -19 : -14)
         .padding(.bottom, selected == nil ? 0 : (compact ? 14 : 22))
+    }
+
+    @ViewBuilder private func tiles(_ counts: [String: Int]) -> some View {
+        tile(nil, count: entries.count)
+        ForEach(feed.projects) { project in
+            tile(project, count: counts[project.key] ?? 0)
+        }
     }
 
     private func tile(_ project: MemoryProject?, count: Int) -> some View {
@@ -114,7 +122,7 @@ struct MemoryFeedView: View {
                 Text("\(count)").memoryFont(12).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 4).padding(.vertical, compact ? 10 : 14)
-            .frame(width: compact ? 88 : 112)
+            .frame(minWidth: 88, maxWidth: compact ? 88 : .infinity)
             .background(active ? Theme.ink.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 20))
             .contentShape(Rectangle())
         }
@@ -172,8 +180,6 @@ struct LibrarySummaryRow<MenuContent: View>: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         marked(title).memoryFont(summary.isEmpty ? 16 : 15.5, summary.isEmpty ? .medium : .semibold)
                         if restricted { Image(systemName: "lock.fill").font(.caption).accessibilityLabel("受限") }
-                        Spacer(minLength: 0)
-                        if compact && !dynamicType.isAccessibilitySize { metadata }
                     }
                     if !summary.isEmpty {
                         marked(summary).memoryFont(14).lineSpacing(4).foregroundStyle(Theme.memoryText)
@@ -183,7 +189,7 @@ struct LibrarySummaryRow<MenuContent: View>: View {
                             .padding(.horizontal, 9).padding(.vertical, 4)
                             .background(Theme.memoryAmber, in: RoundedRectangle(cornerRadius: 8)).padding(.top, 3)
                     }
-                    if dynamicType.isAccessibilitySize { metadata }
+                    if compact || dynamicType.isAccessibilitySize { metadata.padding(.top, 3) }
                 }
                 .padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
                 .multilineTextAlignment(.leading).contentShape(Rectangle())
@@ -203,10 +209,10 @@ struct LibrarySummaryRow<MenuContent: View>: View {
                     .accessibilityHidden(true)
             }
             if let label {
-                marked(label).lineLimit(1).frame(maxWidth: compact ? 82 : 155, alignment: .trailing)
+                marked(label).lineLimit(1).frame(maxWidth: compact ? nil : 155, alignment: .trailing)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let date, label == nil || !compact || dynamicType.isAccessibilitySize {
+            if let date {
                 Text((label == nil ? "" : "· ") + MemoryTime.display(date)).fixedSize()
             }
         }.memoryFont(12.5).foregroundStyle(Theme.muted)

@@ -1,5 +1,5 @@
 import { LockKeyhole } from "lucide-react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import type { MemoryEntry, MemoryFeed, MemoryProject } from "../../shared/memory-library";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { FeltLibraryMark } from "./components/FeltLibraryMark";
@@ -64,15 +64,18 @@ export function MemoryList({ feed, selected, select, actions, open }: {
 }) {
   const projects = new Map(feed.projects.map(p => [p.key, p]));
   const now = new Date();
+  // One row of up to eight; more get smaller marks in even rows, so no project hangs alone and the memories stay in sight.
+  const tiles = feed.projects.length + 1, many = tiles > 8;
+  const columns = Math.max(Math.ceil(tiles / Math.ceil(tiles / 9)), 7);
   const groups: Record<ReturnType<typeof dayGroup>, MemoryEntry[]> = { 今天: [], 昨天: [], 更早: [] };
   const rows = selected ? feed.items.filter(item => item.project === selected.key) : feed.items;
   if (!selected) for (const item of rows) groups[dayGroup(item.updatedAt, now)].push(item);
   const row = (item: MemoryEntry) => <MemoryRow key={item.id} item={item} actions={actions} open={open}
     project={selected ? undefined : projects.get(item.project)}/>;
   return <>
-    <div className="lib-projects" aria-label="项目" role="group">
+    <div className="lib-projects" data-many={many || undefined} aria-label="项目" role="group" style={{ "--lib-columns": columns } as CSSProperties}>
       <button type="button" className="lib-tile" aria-pressed={!selected} onClick={() => select()}>
-        <span className="lib-trio" aria-hidden="true">
+        <span className="lib-trio" aria-hidden="true" style={many ? { zoom: 46 / 62 } : undefined}>
           {(["green", "petal", "blue"] as const).map(id => <span key={id}>
             <AgentAvatar appearance={{ kind: "plush", id }} size={id === "blue" ? 39 : 36} showBadge={false}/>
           </span>)}
@@ -81,7 +84,7 @@ export function MemoryList({ feed, selected, select, actions, open }: {
       </button>
       {feed.projects.map(p => <button key={p.key} className="lib-tile" type="button" title={p.name}
         aria-pressed={selected?.key === p.key} onClick={() => select(selected?.key === p.key ? undefined : p.key)}>
-        <FeltLibraryMark cover={p.cover} size={62}/>
+        <FeltLibraryMark cover={p.cover} size={many ? 46 : 62}/>
         <strong translate="no">{p.name}</strong><small>{p.count}</small>
       </button>)}
     </div>
