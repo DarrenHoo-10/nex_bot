@@ -929,6 +929,22 @@ describe("operations", () => {
     expect(device.ops("account_upsert")).toHaveLength(0);
   });
 
+  it("ignores malformed cached api_json when loading accounts", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "corrupt-api", { cap: { ...CAP, features: ["accounts", "accountApi"] } });
+    device.send({
+      type: "cli.accounts",
+      accounts: [{
+        id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false,
+        continuationKey: "k", dirLabel: "", status: "ok", api: { baseUrl: "https://glm.example.com", keyHint: "abcd" },
+      }],
+    });
+    await until(() => f.app.cliHub.accounts(device.id).length === 1, "account stored");
+    f.app.store.run("UPDATE cli_agent_accounts SET api_json=? WHERE device_id=? AND account_id=?", "{bad-json", device.id, "acc_1");
+    expect(f.app.cliHub.accounts(device.id)).toMatchObject([{ id: "acc_1", name: "GLM" }]);
+    expect(f.app.cliHub.accounts(device.id)[0]?.api).toBeUndefined();
+  });
+
   it("returns the device result and maps a device error to its code", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "ops");

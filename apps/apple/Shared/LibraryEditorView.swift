@@ -16,6 +16,7 @@ struct LibraryEditorView: View {
     }
     @State private var review: Review?
     @State private var loading = false
+    @State private var refocusTask: Task<Void, Never>?
     @FocusState private var naming: Bool
     @AppStorage("nexbot.library.font") private var font = 16
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
@@ -36,23 +37,27 @@ struct LibraryEditorView: View {
         }
         .background(Theme.card.ignoresSafeArea()).foregroundStyle(Theme.foreground).tint(Theme.brandInk)
         .disabled(busy || confirming)
-        .libraryBack(cancel)
         #if os(iOS)
+        .libraryBack(cancel)
         .simultaneousGesture(DragGesture(minimumDistance: 32).onEnded { drag in
             guard drag.startLocation.y <= 54, drag.translation.height > 80,
                   drag.translation.height > abs(drag.translation.width) * 1.5 else { return }
             cancel()
         })
         #else
-        .onExitCommand(perform: cancel)
+        .background(MacEditorEscapeMonitor(input: input, active: !busy && !confirming && review == nil, onCancel: cancel))
         #endif
         .libraryDiscardConfirmation($confirming) { model.editor.draft = nil }
         .sheet(item: $review) { page in reviewPage(page) }
         .onChange(of: draft.content) { previous, next in
-            guard !preview, !choosingPage, draft.wiki, !draft.isBook,
+            guard !preview, !choosingPage, !input.composing, draft.wiki,
                   next.utf16.count == previous.utf16.count + 1 else { return }
             choosingPage = input.prepareLink(typed: true)
         }
+        .onChange(of: choosingPage) { wasOpen, isOpen in
+            if wasOpen && !isOpen { input.cancelLink() }
+        }
+        .onDisappear { refocusTask?.cancel() }
         .task {
             if draft.title.isEmpty { naming = true }
             else if !draft.conflict {
@@ -122,12 +127,17 @@ struct LibraryEditorView: View {
             .textFieldStyle(.plain).lineLimit(1)
             .font(Theme.font(size * (width <= 640 ? 1.875 : 2.1875), weight: .semibold))
             .focused($naming).submitLabel(.next).onSubmit { input.focus() }
+            .onChange(of: draft.title) { _, next in
+                let singleLine = next.replacingOccurrences(of: #"[\r\n]+"#, with: " ", options: .regularExpression)
+                let clamped = singleLine.count > 200 ? String(singleLine.prefix(200)) : singleLine
+                if clamped != next { draft.title = clamped }
+            }
         ZStack(alignment: .topLeading) {
-            if draft.content.isEmpty {
+            if draft.content.isEmpty && !input.composing {
                 Text(draft.isBook ? "写点开头，也可以先空着" : "正文")
                     .font(Theme.font(size)).foregroundStyle(Theme.muted.opacity(0.7)).allowsHitTesting(false)
             }
-            LibraryTextEditor(input: input, size: size)
+            LibraryTextEditor(input: input, size: size, onCancel: cancel)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         if draft.content.utf16.count > 45_000 {
@@ -201,7 +211,7 @@ struct LibraryEditorView: View {
                 }
                 .help(format.rawValue).accessibilityLabel(format.rawValue)
             }
-            if draft.bookID != nil {
+            if draft.wiki {
                 Button { choosingPage = input.prepareLink() } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "link")
@@ -215,7 +225,12 @@ struct LibraryEditorView: View {
                 .popover(isPresented: $choosingPage, arrowEdge: .bottom) {
                     LibraryPagePicker(book: book, excluding: draft.documentID) { page in
                         choosingPage = false
-                        if let page { input.link(LibraryPageLinks.markup(page)) }
+                        if let page {
+                            input.link(LibraryPageLinks.markup(page))
+                        } else {
+                            input.cancelLink()
+                        }
+                        refocusEditor()
                     }
                 }
             }
@@ -229,6 +244,18 @@ struct LibraryEditorView: View {
         #else
         .padding(.vertical, 4).background(Theme.card)
         #endif
+    }
+
+    private func refocusEditor() {
+        refocusTask?.cancel()
+        refocusTask = Task { @MainActor in
+            for delay in [80, 220] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, !preview, !choosingPage, review == nil, !confirming,
+                      draft.matches(model) else { return }
+                if input.focus() { return }
+            }
+        }
     }
 }
 

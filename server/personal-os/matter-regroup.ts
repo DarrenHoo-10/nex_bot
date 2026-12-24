@@ -2,7 +2,7 @@ import { jsonObject } from './assistant-model.ts';
 import type { MemoryModule } from './memory.ts';
 import { RequestDropped } from './memory-organizer.ts';
 import {
-  DAILY, emptyBook, folderKeyOf, matterBookDeleted, mergeProjects, moveMatter, namedProject, newRepositories, plainName, projectBooks, projectResolver, renameProject,
+  DAILY, emptyBook, folderKeyOf, matterBook, matterBookDeleted, mergeProjects, moveMatter, moveProjectNotes, namedProject, newRepositories, plainName, projectBooks, projectResolver, renameProject,
   type ProjectBook,
 } from './matter-projects.ts';
 import { matterPages, unsafeMatter, type SavedMatter } from './matters.ts';
@@ -23,23 +23,30 @@ items 每条都要给一个 project。优先用 projects 里已有的项目。�
 projects 里有几个其实是同一个项目的不同副本（名字只差 git、copy、数字、大小写或连字符）时，合成一组，keys 列出它们。name 是给人看的名字，items 里用这个名字；没有更好的叫法就用原来的 key。
 只返回一个 JSON 对象：{"projects":[{"name":"示例商店","keys":["example_shop","example-shop-git"]}],"items":[{"id":"1","project":"示例商店"},{"id":"2","project":"${DAILY}"}]}`;
 
+const COPY_SUFFIX = /^(?:git|copy|bak|backup|old|new|clone|worktree|repo|main|master|dev|v?\d+)*$/;
+
 /** Two keys that can only differ as copies of one repository do: `nex_bot` and `nex_bot_git`. The model alone must not join projects. */
-function copies(a: string, b: string) {
+export function copies(a: string, b: string) {
   const [short, long] = [plainName(a), plainName(b)].sort((x, y) => x.length - y.length);
-  return short.length >= 3 && long.startsWith(short);
+  return short.length >= 3 && long.startsWith(short) && COPY_SUFFIX.test(long.slice(short.length));
 }
 
-/** The books of that time that still carry their folder's name, with where the sessions of the folder belong now. */
-function formerBooks(store: CoreStore) {
-  const since = Number(store.get('SELECT since FROM matter_sorting WHERE id=1')?.since ?? 0);
-  const old = new Set(store.all('SELECT id FROM kb_books WHERE created_at<?', since).map((row) => String(row.id)));
+/** Counts which project each session folder resolves to now, across all coding sessions. */
+function sessionFolderTargets(store: CoreStore) {
   const resolve = projectResolver(store), folders = new Map<string, Map<string | null, number>>();
-  for (const row of store.all('SELECT cwd,repo_root FROM cli_agent_sessions')) {
-    const folder = folderKeyOf(row.cwd), project = resolve(row.cwd, row.repo_root);
+  for (const row of store.all('SELECT device_id,cwd,repo_root FROM cli_agent_sessions')) {
+    const folder = folderKeyOf(row.cwd), project = resolve(row.cwd, row.repo_root, row.device_id);
     if (!folder) continue;
     const targets = folders.get(folder) ?? new Map<string | null, number>();
     folders.set(folder, targets.set(project, (targets.get(project) ?? 0) + 1));
   }
+  return folders;
+}
+
+/** The books of that time that still carry their folder's name, with where the sessions of the folder belong now. */
+function formerBooks(store: CoreStore, folders = sessionFolderTargets(store)) {
+  const since = Number(store.get('SELECT since FROM matter_sorting WHERE id=1')?.since ?? 0);
+  const old = new Set(store.all('SELECT id FROM kb_books WHERE created_at<?', since).map((row) => String(row.id)));
   return projectBooks(store).filter((book) => old.has(book.id) && book.key !== DAILY && book.name === book.key)
     .map((book) => ({ book, targets: folders.get(book.key) }));
 }
@@ -49,21 +56,37 @@ export async function regroupMatters(memory: MemoryModule, ask: Ask, at: number,
   const { store, kb } = memory;
   // Which repository a worktree belongs to can become known at any time: the device tells it with its sessions.
   store.transaction(() => {
-    for (const { book, targets } of formerBooks(store)) {
-      if (!targets || targets.has(book.key)) continue;
+    const folders = sessionFolderTargets(store);
+    const oldBooks = new Map(formerBooks(store, folders).map(({ book }) => [book.key, book]));
+    for (const [folder, targets] of folders) {
+      if (folder === DAILY || targets.has(folder)) continue;
       const [target] = [...targets].filter(([key]) => key !== null).sort((a, b) => b[1] - a[1])[0] ?? [];
-      if (target && !matterBookDeleted(store, target)) emptyBook(kb, book, target);
+      if (!target || matterBookDeleted(store, target)) continue;
+      const book = oldBooks.get(folder);
+      if (book) emptyBook(kb, book, target);
+      if (book || !matterBook(store, folder)) moveProjectNotes(store, folder, target);
     }
   });
   const state = store.get('SELECT * FROM matter_sorting WHERE id=1');
   if (!state || state.done_at || Number(state.next_at) > at || !enabled()) return;
-  const former = formerBooks(store);
-  const loose = new Set(former.filter(({ targets }) => targets && [...targets.keys()].every((key) => key === null)).map(({ book }) => book.key));
+  const since = Number(state.since ?? 0);
+  const folders = sessionFolderTargets(store);
+  const looseFolders = new Set([...folders].filter(([folder, targets]) =>
+    folder !== DAILY && targets.size > 0 && [...targets.keys()].every((key) => key === null)
+  ).map(([folder]) => folder));
+  const former = formerBooks(store, folders);
+  const loose = new Set(former.filter(({ book }) => looseFolders.has(book.key)).map(({ book }) => book.key));
   const unknown = new Set(former.filter(({ targets }) => !targets).map(({ book }) => book.key));
   const pages = matterPages(store).filter((page) => (loose.has(page.projectKey) || unknown.has(page.projectKey)) && !unsafeMatter(page.title) && !unsafeMatter(page.conclusion));
   const done = () => store.run('UPDATE matter_sorting SET done_at=?,failures=0,next_at=0 WHERE id=1', at);
   // Pages with nothing the model may see, or that it said nothing about, still leave a book named after a chat folder.
-  const rest = () => store.transaction(() => { for (const { book } of formerBooks(store)) if (loose.has(book.key)) emptyBook(kb, book, DAILY); });
+  const rest = () => store.transaction(() => {
+    const currentFolders = sessionFolderTargets(store);
+    for (const { book } of formerBooks(store, currentFolders)) if (loose.has(book.key)) emptyBook(kb, book, DAILY);
+    for (const folder of looseFolders) {
+      if (!matterBook(store, folder)) moveProjectNotes(store, folder, DAILY, { before: since });
+    }
+  });
   if (!pages.length && former.length < 2) { rest(); done(); return; }
   try {
     for (let from = 0; from === 0 || from < pages.length; from += CHUNK) await sort(memory, ask, pages.slice(from, from + CHUNK), former.map(({ book }) => book), loose, at, enabled);
@@ -100,24 +123,45 @@ async function sort(memory: MemoryModule, ask: Ask, pages: SavedMatter[], former
     const named = new Map<string, string>();
     for (const { name, keys } of answer.projects) {
       if (typeof name !== 'string' || !Array.isArray(keys)) continue;
-      const books = projectBooks(store), group = keys.flatMap((key) => books.find((book) => book.key === key && !loose.has(book.key)) ?? []);
+      const books = projectBooks(store), seenKeys = new Set<string>();
+      const group = keys.flatMap((key) => {
+        if (typeof key !== 'string' || seenKeys.has(key)) return [];
+        const book = books.find((entry) => entry.key === key && !loose.has(entry.key));
+        if (!book) return [];
+        seenKeys.add(key);
+        return [book];
+      });
       if (!group.length) continue;
       const size = (book: ProjectBook) => titles.get(book.key)?.length ?? 0;
       const [first, ...others] = group.sort((a, b) => size(b) - size(a));
-      named.set(plainName(name), first.key);
       for (const other of others) {
         if (other.key === first.key || !former.some((book) => book.id === other.id) || !copies(first.key, other.key)) continue;
         mergeProjects(kb, other.key, first.key);
-        named.set(plainName(other.key), first.key);
+        const otherPlain = plainName(other.key);
+        if (otherPlain && otherPlain !== DAILY) named.set(otherPlain, first.key);
       }
-      if (first.name === first.key && name !== first.key && !unsafeMatter(name) && copies(name, first.key)) {
-        try { renameProject(kb, first.key, name); } catch { /* the key stays its name */ }
+      const p = plainName(name);
+      const activeBooks = projectBooks(store), activeKeys = new Set(activeBooks.map((book) => book.key));
+      const noteKeys = store.all(
+        "SELECT DISTINCT project_key FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active' AND scope='project' AND project_key IS NOT NULL",
+        store.workspace, store.owner,
+      ).map((row) => String(row.project_key)).filter((k) => !activeKeys.has(k));
+      const otherActive = activeBooks.some((book) => book.key !== first.key && (plainName(book.key) === p || plainName(book.name) === p)) ||
+        noteKeys.some((k) => k !== first.key && plainName(k) === p);
+      const allowedName = !!p && p !== DAILY && !unsafeMatter(name) && !otherActive &&
+        (name === first.key || p === plainName(first.name) || copies(name, first.key));
+      if (allowedName) {
+        let ok = true;
+        if (first.name === first.key && name !== first.key && copies(name, first.key)) {
+          try { renameProject(kb, first.key, name); } catch { ok = false; }
+        }
+        if (ok && (!named.has(p) || named.get(p) === first.key)) named.set(p, first.key);
       }
     }
     const choice = new Map<SavedMatter, { key: string; name: string; exists: boolean }>(), counts = new Map<string, number>();
     for (const { id, project } of answer.items) {
       const page = ids.get(String(id));
-      if (!page || typeof project !== 'string' || unsafeMatter(project)) continue;
+      if (!page || choice.has(page) || typeof project !== 'string' || unsafeMatter(project)) continue;
       const known = named.get(plainName(project)), place = known ? { key: known, name: known, exists: true } : namedProject(store, project);
       if (!place || matterBookDeleted(store, place.key)) continue;
       choice.set(page, place);
@@ -129,7 +173,7 @@ async function sort(memory: MemoryModule, ask: Ask, pages: SavedMatter[], former
       const settled = place && (place.exists || repositories.includes(place.key) || (counts.get(place.key) ?? 0) > 1) && !loose.has(place.key);
       if (!settled && !loose.has(page.projectKey)) continue;
       // Deleted while the model was thinking: nothing to move.
-      if (!store.get("SELECT 1 FROM memory_documents WHERE id=? AND book_id=? AND status='active'", page.id, page.bookId)) continue;
+      if (!store.get("SELECT 1 FROM memory_documents WHERE id=? AND status='active'", page.id)) continue;
       if (settled) moveMatter(kb, page.id, place.key, place.name);
       else moveMatter(kb, page.id, DAILY);
     }

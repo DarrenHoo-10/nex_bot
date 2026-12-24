@@ -869,7 +869,7 @@ struct CliAccountManagerSheet: View {
                     .textInputAutocapitalization(.never)
                     #endif
             }
-            if support.api {
+            if support.api && editing?.isDefault != true {
                 Toggle("允许协作使用", isOn: $formTeam)
             }
             if engine == .codex && !formUsesApi && editing?.builtIn != true {
@@ -1047,13 +1047,44 @@ struct CliAccountManagerSheet: View {
         return api.keyHint.isEmpty ? "已保存，留空不改" : "已保存 …\(api.keyHint)，留空不改"
     }
 
-    /// Adds a missing scheme and drops the request path a copied address ends with; the CLIs add their own.
+    /// Adds a missing scheme for a bare domain host and drops the request path a copied address ends with; the CLIs add their own.
     private func tidiedBaseUrl(_ raw: String, engine: CliEngine) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !value.isEmpty, !value.contains("://") { value = "https://" + value }
+        if value.wholeMatch(of: #/^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}(?::\d+)?(?:\/\S*)?$/#) != nil {
+            value = "https://" + value
+        }
         value = value.replacing(#/\/(chat\/completions|messages|models)\/?$/#.ignoresCase(), with: "")
         if engine == .claude { value = value.replacing(#/\/v1\/?$/#.ignoresCase(), with: "") }
         return value
+    }
+
+    private func apiUrlProblem(_ raw: String) -> String? {
+        guard !raw.isEmpty else { return "请填写接口地址" }
+        guard raw.firstMatch(of: #/[\s&|<>^%!"\r\n]/#) == nil else {
+            return "接口地址包含不支持的字符"
+        }
+        guard let components = URLComponents(string: raw),
+              let url = components.url,
+              let scheme = url.scheme?.lowercased(),
+              let host = (components.host ?? url.host())?.lowercased(),
+              !host.isEmpty else {
+            return "接口地址格式无效，须以 https:// 开头"
+        }
+        let isLocalhost = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        guard scheme == "https" || (scheme == "http" && isLocalhost) else {
+            return "接口地址须以 https:// 开头（本地可用 http://localhost）"
+        }
+        guard components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil,
+              !raw.contains("?"), !raw.contains("#") else {
+            return "接口地址不能包含账号、查询参数或 #"
+        }
+        guard url.absoluteString.firstMatch(of: #/[\s&|<>^%!"\r\n]/#) == nil else {
+            return "接口地址包含不支持的字符"
+        }
+        return nil
     }
 
     private func openForm(engine: CliEngine, editing: CliAccountView?) {
@@ -1097,14 +1128,23 @@ struct CliAccountManagerSheet: View {
     private func saveForm(engine: CliEngine, editing: CliAccountView?) async {
         let usesApi = formUsesApi && engine != .agy
         let key = formKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = formModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if usesApi {
             formBaseUrl = tidiedBaseUrl(formBaseUrl, engine: engine)
-            guard let url = URL(string: formBaseUrl), url.scheme == "https" || ["localhost", "127.0.0.1"].contains(url.host() ?? ""), url.host() != nil else {
-                error = "接口地址须以 https:// 开头"
+            if let urlProblem = apiUrlProblem(formBaseUrl) {
+                error = urlProblem
                 return
             }
             guard !key.isEmpty || editing?.api != nil else {
                 error = "请填写 API Key"
+                return
+            }
+            if !key.isEmpty && !key.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7e }) {
+                error = "API Key 仅支持英文可见字符，不能包含空白"
+                return
+            }
+            if !model.isEmpty && model.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._:/\-\[\]]{0,199}/#) == nil {
+                error = "默认模型名称格式无效"
                 return
             }
         }
@@ -1116,8 +1156,8 @@ struct CliAccountManagerSheet: View {
             sharedHome: engine == .codex && !usesApi ? formSharedHome : nil,
             configDir: formConfigDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
             mainDir: engine == .codex ? formMainDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
-            api: usesApi ? CliAccountApiInput(baseUrl: formBaseUrl, key: key.nilIfEmpty, model: formModel.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
-            team: support.api ? formTeam : nil
+            api: usesApi ? CliAccountApiInput(baseUrl: formBaseUrl, key: key.nilIfEmpty, model: model) : nil,
+            team: support.api && editing?.isDefault != true ? formTeam : nil
         )
         do {
             let saved = try await client.cliUpsertAccount(deviceId: deviceId, input: input)

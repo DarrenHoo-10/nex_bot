@@ -46,9 +46,26 @@ struct LibraryPageLinks {
     }
 
     static func markup(_ chapter: LibraryChapterSummary) -> String {
-        let title = chapter.title
-        guard let slug = chapter.pageSlug, slug != slugify(title) else { return "[[\(title)]]" }
-        return "[[\(slug)|\(title)]]"
+        let title = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSpecial = title.contains { $0 == "|" || $0 == "[" || $0 == "]" || $0.isNewline }
+        if let slug = chapter.pageSlug, !slug.isEmpty {
+            let safeSlug = slug
+                .replacingOccurrences(of: #"[\[\]|\r\n]"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !safeSlug.isEmpty {
+                if hasSpecial || title.isEmpty { return "[[\(safeSlug)]]" }
+                return safeSlug == slugify(title) ? "[[\(title)]]" : "[[\(safeSlug)|\(title)]]"
+            }
+        }
+        if hasSpecial, let id = chapter.documentId, !id.isEmpty,
+           !id.contains(where: { $0 == "|" || $0 == "[" || $0 == "]" || $0.isNewline }) {
+            return "[[\(id)]]"
+        }
+        let safeTitle = title
+            .replacingOccurrences(of: #"[\r\n]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[\[\]|]"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "[[\(safeTitle)]]"
     }
 
     // wiki-kb.ts uses NFKC followed by JS slice(0, 64) (UTF-16).
@@ -65,7 +82,17 @@ enum LibraryMarkdown {
         let firstLine = raw.prefix { !$0.isNewline }
         guard let match = firstLine.wholeMatch(of: /#[ \t]+(.+)/),
               match.1.trimmingCharacters(in: .whitespacesAndNewlines) == title else { return raw }
-        return String(raw[firstLine.endIndex...].drop(while: { $0.isWhitespace }))
+        var rest = raw[firstLine.endIndex...]
+        if let first = rest.first, first.isNewline {
+            rest = rest.dropFirst()
+        }
+        while !rest.isEmpty {
+            let line = rest.prefix { !$0.isNewline }
+            guard line.allSatisfy({ $0 == " " || $0 == "\t" }) else { break }
+            if line.endIndex == rest.endIndex { return "" }
+            rest = rest[rest.index(after: line.endIndex)...]
+        }
+        return String(rest)
     }
 
     /// A labelled link can make Core's wire-format table end prematurely.

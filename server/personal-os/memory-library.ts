@@ -4,6 +4,7 @@ import type { MemoryModule } from "./memory.ts";
 import { sensitivityOf } from "./memory-scope.ts";
 import { hash, type Row } from "./store.ts";
 import { sourceRefs, type Source } from "./topic-memory.ts";
+import { VALID_COVERS } from "./wiki-kb.ts";
 
 export interface LibraryWikiMeta {
   bookId: string;
@@ -109,7 +110,7 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
           bookId: String(doc.book_id),
           bookSlug: String(doc.book_slug ?? doc.book_id),
           bookTitle: String(doc.book_title ?? doc.title),
-          ...(doc.book_cover ? { cover: String(doc.book_cover) as LibraryCover } : {}),
+          ...(doc.book_cover && VALID_COVERS.has(String(doc.book_cover) as LibraryCover) ? { cover: String(doc.book_cover) as LibraryCover } : {}),
           documentId: docId,
           pageSlug: String(doc.page_slug ?? docId),
           pageOrder: Number(doc.page_order ?? 0),

@@ -24,19 +24,20 @@ export function LibraryFontSize() {
   </div>;
 }
 
-function ChapterComposition() {
+function ChapterComposition({ active = true }: { active?: boolean }) {
   // undefined while loading; null when this Core has no bookshelf (then composing has no switch)
   const [shelf, setShelf] = useState<Pick<MemoryShelf, "composeEnabled"> | null>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
     void api<MemoryShelf>("memory/library/shelf", undefined, controller.signal)
       .then(value => { if (!controller.signal.aborted) setShelf({ composeEnabled: value.composeEnabled }); })
       .catch(() => { if (!controller.signal.aborted) setShelf(null); });
     return () => controller.abort();
-  }, []);
+  }, [active]);
 
   const compose = (composeEnabled: boolean) => {
     setSaving(true);
@@ -73,8 +74,7 @@ function RecentMemories({ open }: { open: OpenMemories }) {
     return () => controller.abort();
   }, []);
   if (error) return <p role="alert" className="model-error">{error}</p>;
-  if (!recent) return null;
-  if (!recent.total) return <div className="ms-row"><span className="ms-row-sub">还没有内容，聊过之后会出现在这里</span></div>;
+  if (!recent || !recent.total) return null;
   return <div className="library-recent">
     <div className="library-recent-head"><strong>最近记下</strong>
       <button type="button" className="ms-link" onClick={() => open()}>全部 {recent.total} 条<ChevronRight size={14}/></button>
@@ -181,7 +181,7 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
                 onChange={value => void save({ organizerBotId: value || null })}/>
             </div> : null}
             {field(true)}
-            <ChapterComposition/>
+            <ChapterComposition active={advanced}/>
           </>}
           <RetrievalSettings active={advanced} compact/>
         </Fold>

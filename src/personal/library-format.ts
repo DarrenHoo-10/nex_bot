@@ -1,4 +1,28 @@
+import { titleSlug } from "../../shared/library-content";
+
 export type Format = "标题" | "加粗" | "列表" | "清单" | "引用" | "代码" | "链接页面";
+
+export interface CaretRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export function isZeroRect(rect: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height"> | undefined): boolean {
+  return !rect || (rect.height === 0 && rect.width === 0 && rect.top === 0 && rect.left === 0);
+}
+
+export function wikiLinkMarkup(page: { title: string; pageSlug?: string }): string {
+  const slug = page.pageSlug?.trim() ?? "";
+  if (!slug) return "";
+  const raw = page.title.trim();
+  if (titleSlug(raw) === slug && !/[|[\]\r\n]/.test(raw)) return `[[${raw}]]`;
+  const safe = raw.replace(/[|[\]\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  return safe ? `[[${slug}|${safe}]]` : `[[${slug}]]`;
+}
 
 const prefixes = { 标题: "## ", 列表: "- ", 清单: "- [ ] ", 引用: "> " };
 
@@ -58,17 +82,84 @@ export function replaceSelection(area: HTMLTextAreaElement, change: ReturnType<t
   area.setSelectionRange(from, to);
 }
 
-/** Measure the real, identically wrapped mirror, including the trailing newline sentinel. */
-export function caretBox(mirror: HTMLElement, offset: number) {
-  const walker = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const length = node.nodeValue?.length ?? 0;
-    if (offset < length) {
-      const range = document.createRange();
-      range.setStart(node, offset);
-      range.setEnd(node, offset + 1);
-      return range.getBoundingClientRect?.();
-    }
-    offset -= length;
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+function charBounds(text: string, index: number): [number, number] {
+  let start = index;
+  let end = index + 1;
+  const code = text.charCodeAt(index);
+  if (isHighSurrogate(code) && end < text.length && isLowSurrogate(text.charCodeAt(end))) {
+    end += 1;
+  } else if (isLowSurrogate(code) && start > 0 && isHighSurrogate(text.charCodeAt(start - 1))) {
+    start -= 1;
   }
+  return [start, end];
+}
+
+function measureRange(node: Text, start: number, end: number): CaretRect | undefined {
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+  const rect = range.getBoundingClientRect?.();
+  if (!rect || isZeroRect(rect)) return undefined;
+  return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height };
+}
+
+/** Measure the real, identically wrapped mirror, including newlines and the trailing sentinel. */
+export function caretBox(mirror: HTMLElement, offset: number): CaretRect | undefined {
+  if (offset < 0) return undefined;
+  const walker = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
+  let prevNode: Text | null = null;
+  let remaining = offset;
+
+  const afterChar = (node: Text, index: number): CaretRect | undefined => {
+    const [start, end] = charBounds(node.nodeValue ?? "", index);
+    const rect = measureRange(node, start, end);
+    return rect && { left: rect.right, right: rect.right, top: rect.top, bottom: rect.bottom, width: 0, height: rect.height };
+  };
+
+  const measureWithSentinel = (node: Text, at: number): CaretRect | undefined => {
+    const saved = node.nodeValue ?? "";
+    try {
+      node.nodeValue = saved.slice(0, at) + "\u200b" + saved.slice(at);
+      return measureRange(node, at, at + 1);
+    } finally {
+      node.nodeValue = saved;
+    }
+  };
+
+  for (let current = walker.nextNode() as Text | null; current; current = walker.nextNode() as Text | null) {
+    const text = current.nodeValue ?? "";
+    const length = text.length;
+    if (length === 0) continue;
+    if (remaining < length) {
+      if (text[remaining] === "\n") {
+        if (remaining > 0 && text[remaining - 1] !== "\n") {
+          const rect = afterChar(current, remaining - 1);
+          if (rect) return rect;
+        } else if (remaining === 0 && prevNode) {
+          const prevText = prevNode.nodeValue ?? "";
+          if (prevText.length > 0 && prevText[prevText.length - 1] !== "\n") {
+            const rect = afterChar(prevNode, prevText.length - 1);
+            if (rect) return rect;
+          }
+        }
+        return measureWithSentinel(current, remaining);
+      }
+      const [start, end] = charBounds(text, remaining);
+      return measureRange(current, start, end);
+    }
+    remaining -= length;
+    prevNode = current;
+  }
+
+  if (remaining === 0 && prevNode) {
+    const prevText = prevNode.nodeValue ?? "";
+    if (prevText.length > 0 && prevText[prevText.length - 1] !== "\n") {
+      return afterChar(prevNode, prevText.length - 1);
+    }
+    return measureWithSentinel(prevNode, prevText.length);
+  }
+  return undefined;
 }

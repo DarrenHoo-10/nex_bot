@@ -146,7 +146,13 @@ public struct ModelSettings: Sendable, Hashable, Encodable {
 // MARK: - Responses
 
 public enum MemoryLibrary {
-    public enum Origin: String, Decodable, Sendable { case core, summary, user, assistant, tool, conversation, nexagent, manual }
+    public enum Origin: String, Decodable, Sendable {
+        case core, summary, user, assistant, tool, conversation, nexagent, manual
+
+        public init(from decoder: Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .conversation
+        }
+    }
     public enum Scope: String, Decodable, Sendable {
         case workspace, bot, restricted
 

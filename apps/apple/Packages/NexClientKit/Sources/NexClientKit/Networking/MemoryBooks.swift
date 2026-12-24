@@ -131,10 +131,24 @@ public struct LibrarySearchHit: Decodable, Sendable {
 
 // Keep open sets as strings. Clients only offer actions they recognize.
 public struct MemoryProject: Decodable, Sendable, Identifiable {
+    public struct MergedSource: Decodable, Hashable, Sendable, Identifiable {
+        public let key, name: String
+        public var id: String { key }
+
+        public init(key: String, name: String) {
+            self.key = key; self.name = name
+        }
+    }
+
     public let key, kind, name: String
     public let cover: LibraryCover
     public let count: Int
+    public let merged: [MergedSource]?
     public var id: String { key }
+
+    public init(key: String, kind: String, name: String, cover: LibraryCover, count: Int, merged: [MergedSource]? = nil) {
+        self.key = key; self.kind = kind; self.name = name; self.cover = cover; self.count = count; self.merged = merged
+    }
 }
 
 public struct MemoryEntry: Decodable, Sendable, Identifiable {
@@ -150,6 +164,10 @@ public struct MemoryFeed: Decodable, Sendable {
     public let revision: String
     public let projects: [MemoryProject]
     public let items: [MemoryEntry]
+
+    public init(enabled: Bool, revision: String, projects: [MemoryProject], items: [MemoryEntry]) {
+        self.enabled = enabled; self.revision = revision; self.projects = projects; self.items = items
+    }
 }
 
 public struct MemoryOrigin: Decodable, Sendable {
@@ -175,8 +193,9 @@ public struct MemoryDetail: Decodable, Sendable {
     public let blocks: [LibraryBlock]
     public let origins: [MemoryOrigin]
     public let page: Page?
+    public let editableText: String?
 
-    private enum CodingKeys: CodingKey { case sections, blocks, origins, page }
+    private enum CodingKeys: CodingKey { case sections, blocks, origins, page, editableText }
 
     public init(from decoder: Decoder) throws {
         entry = try MemoryEntry(from: decoder)
@@ -185,6 +204,7 @@ public struct MemoryDetail: Decodable, Sendable {
         blocks = try values.decode([LibraryBlock].self, forKey: .blocks)
         origins = try values.decode([MemoryOrigin].self, forKey: .origins)
         page = try values.decodeIfPresent(Page.self, forKey: .page)
+        editableText = try values.decodeIfPresent(String.self, forKey: .editableText)
     }
 }
 
@@ -498,8 +518,15 @@ extension CoreClient {
         return result.id
     }
 
-    public func fixLibraryMemory(id: String, text: String) async throws -> String {
-        let result: EntryReceipt = try await post("/api/memory/library/memory-fix", body: ["id": id, "text": text])
+    public func fixLibraryMemory(id: String, text: String, replace: Bool? = nil) async throws -> String {
+        struct Body: Encodable, Sendable {
+            let id, text: String
+            let replace: Bool?
+        }
+        let result: EntryReceipt = try await post(
+            "/api/memory/library/memory-fix",
+            body: Body(id: id, text: text, replace: replace)
+        )
         guard result.ok else { throw CoreError(kind: .decoding, message: "记忆未改正") }
         return result.id
     }
@@ -507,8 +534,8 @@ extension CoreClient {
     public func moveLibraryMemory(id: String, project: String? = nil, name: String? = nil) async throws -> String {
         struct Result: Decodable, Sendable { let ok: Bool; let project: String }
         var body = ["id": id]
-        body["project"] = project
-        body["name"] = name
+        if let project { body["project"] = project }
+        if let name { body["name"] = name }
         let result: Result = try await post("/api/memory/library/memory-move", body: body)
         guard result.ok else { throw CoreError(kind: .decoding, message: "记忆未移动") }
         return result.project
@@ -541,6 +568,13 @@ extension CoreClient {
 
     public func mergeMemoryProject(key: String, into: String) async throws {
         try await changeLibrary("project-merge", ["key": key, "into": into])
+    }
+
+    public func unmergeMemoryProject(key: String) async throws -> String {
+        struct Result: Decodable, Sendable { let ok: Bool; let key: String }
+        let result: Result = try await post("/api/memory/library/project-unmerge", body: ["key": key])
+        guard result.ok else { throw CoreError(kind: .decoding, message: "项目未拆开") }
+        return result.key
     }
 
     public func deleteMemoryProject(key: String) async throws {

@@ -495,6 +495,10 @@ export function AgentDesktop() {
     return "agent";
   });
   const libraryLeave = useRef<((leave: () => void) => void) | undefined>(undefined);
+  const guardLibraryLeave = useCallback((action: () => void) => {
+    if (libraryLeave.current) libraryLeave.current(action);
+    else action();
+  }, []);
   const setPage = useCallback<typeof changePage>(next => {
     if (next !== "library" && libraryLeave.current) libraryLeave.current(() => changePage(next));
     else changePage(next);
@@ -517,7 +521,7 @@ export function AgentDesktop() {
   const [meSheetOpen, setMeSheetOpen] = useState(false);
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const [secretFocusTarget, setSecretFocusTarget] = useState<{ itemId: string | null; nonce: number }>({ itemId: null, nonce: 0 });
-  const openSettings = useEventCallback((category?: SettingsCategory, statsDate: string | null = null) => {
+  const enterSettings = useEventCallback((category?: SettingsCategory, statsDate: string | null = null) => {
     // A heatmap date belongs to this navigation, not the next visit to Settings.
     setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
     const enteringFromOutside = page !== "settings";
@@ -533,8 +537,11 @@ export function AgentDesktop() {
       setSettingsDetailOpen(false);
       setSettingsDirectOpen(false);
     }
-    setPage("settings");
+    changePage("settings");
     setSidebarOpen(false);
+  });
+  const openSettings = useEventCallback((category?: SettingsCategory, statsDate: string | null = null) => {
+    guardLibraryLeave(() => enterSettings(category, statsDate));
   });
   const openLibrarySettings = useEventCallback(() => openSettings("library"));
   const openStatsDate = (date: string) => openSettings("stats", date);
@@ -542,8 +549,10 @@ export function AgentDesktop() {
   openGeneralRef.current = () => openSettings("general");
   const openSecretsVaultRef = useRef<(itemId?: string | null) => void>(() => {});
   openSecretsVaultRef.current = (itemId?: string | null) => {
-    setSecretFocusTarget((current) => ({ itemId: itemId ?? null, nonce: current.nonce + 1 }));
-    openSettings("secrets");
+    guardLibraryLeave(() => {
+      setSecretFocusTarget((current) => ({ itemId: itemId ?? null, nonce: current.nonce + 1 }));
+      enterSettings("secrets");
+    });
   };
   const openSecretsVault = useCallback((itemId?: string | null) => {
     openSecretsVaultRef.current(itemId);
@@ -978,11 +987,13 @@ export function AgentDesktop() {
   const todoBackRef = useRef<(() => boolean) | undefined>(undefined);
   const libraryBackRef = useRef<(() => boolean) | undefined>(undefined);
   const openTodo = useCallback((item?: TodoItem) => {
-    setDaily(current => ({ ...current, open: false }));
-    setTodoTarget(current => ({ scope: workspaceScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
-    setPage("todo");
-    setSidebarOpen(false);
-  }, [workspaceScope]);
+    guardLibraryLeave(() => {
+      setDaily(current => ({ ...current, open: false }));
+      setTodoTarget(current => ({ scope: workspaceScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
+      changePage("todo");
+      setSidebarOpen(false);
+    });
+  }, [workspaceScope, guardLibraryLeave]);
   const supportsTodos = !!summary;
   const todoNavigation = useMemo(() => supportsTodos ? { cache: todoCache, openTodo } : undefined, [supportsTodos, todoCache, openTodo]);
 
@@ -1045,28 +1056,32 @@ export function AgentDesktop() {
     const select = (event: Event) => {
       const targetBot = String((event as CustomEvent).detail ?? "");
       if (!targetBot) return;
-      historyTarget.current = undefined;
-      setFocusedMessage("");
-      loaded.current = undefined;
-      setTopicId(undefined);
-      setMeSheetOpen(false);
-      setDialog(null);
-      setPreview(undefined);
-      setDetail(false);
-      setBotId(targetBot);
-      setPage("agent");
-      setSidebarOpen(false);
+      guardLibraryLeave(() => {
+        historyTarget.current = undefined;
+        setFocusedMessage("");
+        loaded.current = undefined;
+        setTopicId(undefined);
+        setMeSheetOpen(false);
+        setDialog(null);
+        setPreview(undefined);
+        setDetail(false);
+        setBotId(targetBot);
+        changePage("agent");
+        setSidebarOpen(false);
+      });
     };
     const selectCliSession = (event: Event) => {
       const targetKey = String((event as CustomEvent).detail ?? "");
       if (!agentSection || !isCliKey(targetKey)) return;
-      setMeSheetOpen(false);
-      setDialog(null);
-      setPreview(undefined);
-      setDetail(false);
-      setSidebarOpen(false);
-      setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1 }));
-      setPage("cli");
+      guardLibraryLeave(() => {
+        setMeSheetOpen(false);
+        setDialog(null);
+        setPreview(undefined);
+        setDetail(false);
+        setSidebarOpen(false);
+        setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1 }));
+        changePage("cli");
+      });
     };
     const downloadError = () => setError("附件下载失败，请重试");
     window.addEventListener("nex-android-back", back);
@@ -1079,7 +1094,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-cli-session", selectCliSession);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen]);
+  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen, guardLibraryLeave]);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
     syncAndroidCliNotifyPreference();
@@ -2061,7 +2076,7 @@ export function AgentDesktop() {
     const back = () => {
       if (history.state?.library === marker) return;
       if (closeTopLayer() || libraryBackRef.current?.()) keep();
-      else { setPage("agent"); setSidebarOpen(true); }
+      else guardLibraryLeave(() => { changePage("agent"); setSidebarOpen(true); });
     };
     keep();
     window.addEventListener("popstate", back);
@@ -2069,7 +2084,7 @@ export function AgentDesktop() {
       window.removeEventListener("popstate", back);
       if (history.state?.library === marker) history.back();
     };
-  }, [page]);
+  }, [page, guardLibraryLeave]);
   const fileHistoryEntry = useRef<string | undefined>(undefined);
   const openFilePreview = useCallback((target: ChatPreviewTarget) => {
     if (!desktop && !window.matchMedia("(min-width: 721px)").matches && !fileHistoryEntry.current) {
@@ -2497,12 +2512,14 @@ export function AgentDesktop() {
   },[focusedMessage,messages,page]);
   const latestMessages=useCallback(()=>{historyTarget.current=undefined;scrolledTarget.current='';scrolledBottomKey.current='';setFocusedMessage('');setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=true;setShowScrollPill(false);setMessages([]);setHistoryLoading(true);setChatEntrySeq((value) => value + 1);void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});}, [reload]);
   const openSearchResult = useEventCallback((match: ConversationMatch) => {
-    setTopicId(undefined);
-    ++serial.current;
-    historyTarget.current={botId:match.botId,id:match.id};scrolledTarget.current='';setFocusedMessage(match.id);setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=false;
-    setMessages([]);clearStreaming();setHistoryLoading(true);setError('');setPage('agent');setSidebarOpen(false);
-    if(selected.current===match.botId && !conversation && !directoryOnly.current)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
-    else setBotId(match.botId);
+    guardLibraryLeave(() => {
+      setTopicId(undefined);
+      ++serial.current;
+      historyTarget.current={botId:match.botId,id:match.id};scrolledTarget.current='';setFocusedMessage(match.id);setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=false;
+      setMessages([]);clearStreaming();setHistoryLoading(true);setError('');changePage('agent');setSidebarOpen(false);
+      if(selected.current===match.botId && !conversation && !directoryOnly.current)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
+      else setBotId(match.botId);
+    });
   });
   const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceMenu(null); setExternalBotLaunch(null); setDialog(null); }, []);
   useEffect(() => {
@@ -2572,22 +2589,24 @@ export function AgentDesktop() {
     );
   }, [state?.bots]);
   const select = useCallback((target: string) => {
-    const hadHistoryTarget = !!historyTarget.current;
-    setTopicId(undefined);
-    if (hadHistoryTarget && target === selected.current) latestMessages();
-    historyTarget.current = undefined;
-    scrolledTarget.current = "";
-    setFocusedMessage("");
-    if (target === selected.current && !hadHistoryTarget && !conversation && pageRef.current === "agent" && !jobView) {
-      armChatEntry(target, undefined, target);
-    }
-    setJobView(undefined);
-    setBotId(target);
-    setPage("agent");
-    setSidebarOpen(false);
-    setExternalDeviceMenu(null);
-    setError("");
-  }, [latestMessages, conversation, jobView, armChatEntry]);
+    guardLibraryLeave(() => {
+      const hadHistoryTarget = !!historyTarget.current;
+      setTopicId(undefined);
+      if (hadHistoryTarget && target === selected.current) latestMessages();
+      historyTarget.current = undefined;
+      scrolledTarget.current = "";
+      setFocusedMessage("");
+      if (target === selected.current && !hadHistoryTarget && !conversation && pageRef.current === "agent" && !jobView) {
+        armChatEntry(target, undefined, target);
+      }
+      setJobView(undefined);
+      setBotId(target);
+      changePage("agent");
+      setSidebarOpen(false);
+      setExternalDeviceMenu(null);
+      setError("");
+    });
+  }, [latestMessages, conversation, jobView, armChatEntry, guardLibraryLeave]);
   const assistantAction = useCallback((id: string, action: "reset_memory" | "delete") => setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>), [reload, closeDialog]);
   const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={firstCreatedBotId(state.bots)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
   const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="Agent 身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
@@ -2902,9 +2921,11 @@ export function AgentDesktop() {
   }, []);
   const openCliSession = useCallback((key: CliSessionKey) => {
     if (!agentSection) return;
-    setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
-    startTransition(() => { setPage("cli"); setSidebarOpen(false); });
-  }, []);
+    guardLibraryLeave(() => {
+      setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
+      startTransition(() => { changePage("cli"); setSidebarOpen(false); });
+    });
+  }, [guardLibraryLeave]);
 
   const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
   const collaborations = useBotCollaborations(agentSection, page === "groups" ? { groupId: groupSelection.id } : { botId }, state?.sync.revision);
@@ -3009,28 +3030,52 @@ export function AgentDesktop() {
       }
     : undefined, [updateNickname]);
   const navigate = useCallback((target: string) => {
+    if (target === "library") {
+      changePage("library");
+      setSidebarOpen(false);
+      return;
+    }
     if (target === "agent") {
-      setPage("agent");
-      setSidebarOpen(!wide);
-      if (!wide) setDetail(false);
+      guardLibraryLeave(() => {
+        changePage("agent");
+        setSidebarOpen(!wide);
+        if (!wide) setDetail(false);
+      });
       return;
     }
     if (target === "cli" && agentSection) {
       // Leave the current directory on screen until the lazy workspace is ready.
-      startTransition(() => { setPage("cli"); setSidebarOpen(false); });
+      guardLibraryLeave(() => {
+        startTransition(() => { changePage("cli"); setSidebarOpen(false); });
+      });
       return;
     }
     if (target === "me") {
-      setPage("me");
-      setSidebarOpen(false);
-      if (!wide) setDetail(false);
+      guardLibraryLeave(() => {
+        changePage("me");
+        setSidebarOpen(false);
+        if (!wide) setDetail(false);
+      });
       return;
     }
-    if (target === "todo") setTodoTarget(undefined);
-    if (target === "todo" || target === "library") { setPage(target); setSidebarOpen(false); }
-    else openSettings();
-  }, [wide, openSettings]);
-  const openGroup = useCallback((id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); }, []);
+    if (target === "todo") {
+      guardLibraryLeave(() => {
+        setTodoTarget(undefined);
+        changePage("todo");
+        setSidebarOpen(false);
+      });
+      return;
+    }
+    openSettings();
+  }, [wide, openSettings, guardLibraryLeave]);
+  const openGroup = useCallback((id?: string, seq?: number) => {
+    guardLibraryLeave(() => {
+      setGroupSelection({ id, seq });
+      changePage("groups");
+      setSidebarOpen(false);
+      setSearch("");
+    });
+  }, [guardLibraryLeave]);
   const botUnread = useMemo(() => state?.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0) ?? 0, [state?.bots]);
   const agentWaiting = state?.cliAgents?.needsYou ?? state?.cliAgents?.waiting ?? 0;
   const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
@@ -3168,7 +3213,7 @@ export function AgentDesktop() {
       {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} leaveRef={libraryLeave} dark={dark} initialTarget={libraryTarget} privacyEpoch={state.sync.privacyEpoch}
         openCliSession={agentSection ? key => openCliSession(key as CliSessionKey) : undefined}
         account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
-          onSettings={openLibrarySettings} onTheme={chooseTheme} onLogout={signOut}/>}
+          onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={openLibrarySettings}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>

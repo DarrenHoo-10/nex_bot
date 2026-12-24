@@ -23,6 +23,10 @@ export function overviewBody(title: string, raw: string) {
   return match?.[1].trim() === title ? raw.slice(match[0].length).replace(/^(?:[ \t]*\r?\n)+/, "") : raw;
 }
 
+function blockSignature(block: Pick<LibraryBlock, "kind" | "text" | "rows">) {
+  return [block.text, ...(block.rows?.flat() ?? [])].join(" ").normalize("NFKC").replace(/\s+/g, " ").trim();
+}
+
 /** Display-only repairs keep the original anchors, revision and raw manuscript intact. */
 export function readingCopy(book: LibraryBook): LibraryBook {
   if (!book.wikiBook) return book;
@@ -30,17 +34,48 @@ export function readingCopy(book: LibraryBook): LibraryBook {
     const raw = chapter.rawContent;
     if (raw === undefined || !chapter.blocks.length) return chapter;
     const body = chapter.isIndex ? overviewBody(book.title, raw) : raw;
-    if (body === raw && !(chapter.blocks.some(block => block.kind === "table") && /\[\[[^\]\n]*\|/.test(body))) return chapter;
+    if (body === raw && !(chapter.blocks.some(block => block.kind === "table") && /(?:\[\[[^[\]\n]*\||`[^`\n]*\|)/.test(body))) return chapter;
     const originals = chapter.blocks.slice(body !== raw && chapter.blocks[0]?.kind === "heading" ? 1 : 0);
-    let index = 0;
-    const blocks = documentBlocks(body, [], true).map(block => {
-      // A labelled link in a table can have split a row into a separate paragraph on the wire.
-      while (index + 1 < originals.length && originals[index].kind !== block.kind && originals[index + 1].kind === block.kind) index++;
-      const original = originals[index++] ?? chapter.blocks[0];
-      return { ...block, id: original.id, sourceIds: original.sourceIds };
-    });
+    const parsed = documentBlocks(body, [], true);
     const changed = new Set(chapter.changedBlockIds);
-    const visible = blocks.filter(block => changed.has(block.id)).map(block => block.id);
+    const absorbedChanged = new Set<string>();
+    const blocks: LibraryBlock[] = [];
+    let index = 0;
+    for (let p = 0; p < parsed.length; p++) {
+      const block = parsed[p];
+      const extra = Math.max(0, (originals.length - index) - (parsed.length - p));
+      const limit = Math.min(originals.length - 1, index + extra);
+      const sig = blockSignature(block);
+      let match = -1;
+      for (let k = index; k <= limit; k++) {
+        if (originals[k].kind === block.kind && blockSignature(originals[k]) === sig) {
+          match = k;
+          break;
+        }
+      }
+      if (match < 0) {
+        for (let k = index; k <= limit; k++) {
+          if (originals[k].kind === block.kind) {
+            match = k;
+            break;
+          }
+        }
+      }
+      if (match > index && blocks.length) {
+        for (let s = index; s < match; s++) {
+          if (changed.has(originals[s].id)) absorbedChanged.add(blocks[blocks.length - 1].id);
+        }
+      }
+      if (match >= 0) index = match;
+      const original = originals[index++] ?? chapter.blocks[0];
+      blocks.push({ ...block, id: original.id, sourceIds: original.sourceIds });
+    }
+    if (index < originals.length && blocks.length) {
+      for (let s = index; s < originals.length; s++) {
+        if (changed.has(originals[s].id)) absorbedChanged.add(blocks[blocks.length - 1].id);
+      }
+    }
+    const visible = blocks.filter(block => changed.has(block.id) || absorbedChanged.has(block.id)).map(block => block.id);
     const changedBlockIds = changed.size && !visible.length && blocks.length ? [blocks[0].id]
       : blocks.length ? visible : chapter.changedBlockIds;
     return { ...chapter, blocks, changedBlockIds };

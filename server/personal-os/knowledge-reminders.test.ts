@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
 import { createPersonalApp } from "./index.ts";
 import { KnowledgeReminders } from "./knowledge-reminders.ts";
@@ -359,5 +359,29 @@ describe("knowledge discovery and review", () => {
     store.run("UPDATE assistant_memory_settings SET enabled=1 WHERE bot_id=?", botId);
     app.runtime.memory.remove(String(documentId), 1);
     expect(shelf.insightSources(botId, true)).toEqual([]);
+  });
+
+  it("skips insight computation and daily audit writes when connection or audit is muted", async () => {
+    const { app, enable, store } = await fixture();
+    const insightSources = vi.fn((_botId: string, _useTopics: boolean) => [pinned, recent, saved]);
+    const r = new KnowledgeReminders(store, {
+      savedChanges: () => [], reminderTopics: () => ["NexBot"], insightSources,
+    }, app.agents);
+
+    const mutedConn = r.update({ ...enable, discover: true, audit: false, focus: "发布", mutedKinds: ["connection"] }, morning);
+    expect(mutedConn.items).toEqual([]);
+    expect(await r.tick(allowed, () => morning)).toBe(false);
+    expect(insightSources).not.toHaveBeenCalled();
+
+    const mutedAudit = r.update({ ...enable, version: mutedConn.version, discover: false, audit: true, mutedKinds: ["audit"] }, morning);
+    expect(mutedAudit.items).toEqual([]);
+    expect(await r.tick(allowed, () => morning)).toBe(false);
+    expect(insightSources).not.toHaveBeenCalled();
+    expect(store.all("SELECT id FROM audit_records WHERE action='memory.library.review'")).toEqual([]);
+
+    const auditOnly = r.update({ ...enable, version: mutedAudit.version, discover: true, audit: true, focus: "发布", mutedKinds: ["connection"] }, morning);
+    expect(auditOnly.items.map(item => item.kind)).toEqual(["audit"]);
+    expect(insightSources).toHaveBeenCalled();
+    expect(insightSources.mock.calls.every(call => call[1] === false)).toBe(true);
   });
 });

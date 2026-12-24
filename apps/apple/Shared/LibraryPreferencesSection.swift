@@ -111,24 +111,45 @@ struct RetrievalSection: View {
     let active: Bool
     @State private var view: RetrievalView?
     @State private var error = ""
+    @State private var generation = 0
+
+    private var scope: String {
+        "\(active)|\(ObjectIdentifier(workspace))|\(workspace.connection == .connected)|\(workspace.workspaceGeneration)|\(workspace.currentSessionID ?? "")|\(workspace.state?.sync.coreId ?? "")|\(workspace.state?.sync.bootId ?? "")|\(workspace.state?.sync.privacyEpoch ?? 0)"
+    }
 
     var body: some View {
+        let mine = generation
         VStack(alignment: .leading, spacing: 16) {
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger).textSelection(.enabled) }
             if let view {
                 ForEach(RetrievalKind.allCases, id: \.self) { kind in
-                    RetrievalSettingsRow(workspace: workspace, kind: kind, item: view.item(kind)) { self.view = $0 }
+                    RetrievalSettingsRow(workspace: workspace, kind: kind, item: view.item(kind)) { updated in
+                        if active && generation == mine { self.view = updated }
+                    }
+                    .id("\(mine)|\(kind.rawValue)")
                 }
             }
         }
-        .task(id: active) {
-            guard active else { return }
+        .task(id: scope) {
+            generation += 1
+            view = nil
+            error = ""
+            guard active, workspace.connection == .connected else { return }
+            let current = generation
             do {
                 let result = try await workspace.retrievalSettings()
-                if !Task.isCancelled { view = result; error = "" }
+                guard !Task.isCancelled, generation == current else { return }
+                view = result
+                error = ""
             } catch {
-                if !Task.isCancelled { self.error = CoreError.wrap(error).message }
+                guard !Task.isCancelled, generation == current else { return }
+                self.error = CoreError.wrap(error).message
             }
+        }
+        .onDisappear {
+            generation += 1
+            view = nil
+            error = ""
         }
     }
 }

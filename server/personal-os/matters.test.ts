@@ -179,3 +179,32 @@ it('opens only cited visible turns, prefers the start of the full final answer, 
   store.run('UPDATE cli_agent_sessions SET hidden=1');
   await expect(api.source('cli:s:t', everywhere)).rejects.toThrow();
 });
+
+it('stops excluding absorbed workspace memories after the absorbing matter page is deleted', async () => {
+  const memory = fixture();
+  const noteId = memory.unified.createSync({ scope: 'workspace', content: '演练已被收录' }).item.id;
+  const { documents: [docId] } = importMatters(store, { projectKey, coveredUntil, pages: [{ ...page, absorbed: [noteId] }] });
+  const api = new Matters(store, 's');
+  expect((await api.find('已被收录', here)).data.hits.some(hit => hit.id === noteId)).toBe(false);
+  store.run("UPDATE memory_documents SET status='deleted' WHERE id=?", docId);
+  expect((await api.find('已被收录', here)).data.hits.some(hit => hit.id === noteId)).toBe(true);
+});
+
+it('backfills project_key in migration 134 for empty or hand-written matters books', () => {
+  fixture();
+  store.insert('kb_books', {
+    id: 'b-titled', ...store.scope(), slug: 'matters-legacy-repo', title: '事项 · Legacy.Repo', description: '',
+    scope: 'workspace', bot_id: null, cover: null, index_document_id: null, status: 'active',
+    version: 1, created_at: at, updated_at: at, project_key: null,
+  });
+  store.insert('kb_books', {
+    id: 'b-custom', ...store.scope(), slug: 'matters-custom-key', title: '手写书名', description: '',
+    scope: 'workspace', bot_id: null, cover: null, index_document_id: null, status: 'active',
+    version: 1, created_at: at, updated_at: at, project_key: null,
+  });
+  store.run('DELETE FROM schema_migrations WHERE version=134');
+  store.close();
+  store = new CoreStore(dir, key, null);
+  expect(store.get('SELECT project_key FROM kb_books WHERE id=?', 'b-titled')?.project_key).toBe('Legacy.Repo');
+  expect(store.get('SELECT project_key FROM kb_books WHERE id=?', 'b-custom')?.project_key).toBe('custom-key');
+});

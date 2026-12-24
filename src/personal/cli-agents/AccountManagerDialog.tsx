@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, Copy, ExternalLink, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, SquareTerminal, Trash2, X } from "lucide-react";
 import {
   CLI_ACCOUNT_ENGINES,
+  cliApiBaseUrl,
+  isCliModel,
   supportsCliApi,
   type CliAccountEngine,
   type CliAccountView,
@@ -234,12 +236,18 @@ export function AccountManagerDialog({
     }
     const isApi = useApi && supportsCliApi(view.engine);
     let endpoint = baseUrl.trim();
+    const trimmedKey = apiKey.trim();
+    const trimmedModel = model.trim();
     if (isApi) {
       endpoint = tidyEndpoint(endpoint, "").endpoint;
       // Claude Code adds /v1/messages itself.
       if (view.engine === "claude") endpoint = endpoint.replace(/\/v1\/?$/i, "");
       setBaseUrl(endpoint);
-      const problem = providerProblem("endpoint", endpoint) ?? providerProblem("apiKey", apiKey, Boolean(view.editing?.api));
+      const problem = providerProblem("endpoint", endpoint)
+        ?? (cliApiBaseUrl(endpoint) ? undefined : "接口地址包含不支持的字符")
+        ?? providerProblem("apiKey", apiKey, Boolean(view.editing?.api))
+        ?? (trimmedKey && !/^[\x21-\x7e]+$/.test(trimmedKey) ? "API Key 仅支持英文可见字符" : undefined)
+        ?? (trimmedModel && !isCliModel(trimmedModel) ? "默认模型名称格式无效" : undefined);
       if (problem) {
         setError(problem);
         return;
@@ -252,8 +260,8 @@ export function AccountManagerDialog({
         ...(view.editing ? { id: view.editing.id } : {}),
         engine: view.engine,
         name: trimmed,
-        ...(isApi ? { api: { baseUrl: endpoint, ...(apiKey.trim() ? { key: apiKey.trim() } : {}), model: model.trim() } } : {}),
-        ...(support.api ? { team } : {}),
+        ...(isApi ? { api: { baseUrl: endpoint, ...(trimmedKey ? { key: trimmedKey } : {}), model: trimmedModel } } : {}),
+        ...(support.api && !view.editing?.isDefault ? { team } : {}),
         ...(view.engine === "codex" && !isApi ? { sharedHome } : {}),
         ...(configDir.trim() ? { configDir: configDir.trim() } : {}),
         ...(view.engine === "codex" && mainDir.trim() ? { mainDir: mainDir.trim() } : {}),
@@ -524,7 +532,7 @@ export function AccountManagerDialog({
                   </label>
                 </>
               )}
-              {support.api && (
+              {support.api && !view.editing?.isDefault && (
                 <div className="na-acc-toggle">
                   <span id="na-acc-team">允许协作使用</span>
                   <Switch size="sm" aria-labelledby="na-acc-team" checked={team} onChange={(e) => setTeam(e.target.checked)} />

@@ -100,5 +100,20 @@ export function wikiLabel(inner: string, resolve?: PageResolver) {
 }
 
 export function withoutWikiMarkup(value: string, resolve?: PageResolver) {
-  return value.replace(/\[\[([^[\]\r\n]+)\]\]/g, (_, inner: string) => wikiLabel(inner, resolve).content);
+  const parts = value.split(/(\r?\n)/);
+  let openFence = "";
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i];
+    const mark = fence.exec(line)?.[1];
+    if (mark) {
+      if (!openFence) openFence = mark;
+      else if (mark.startsWith(openFence)) openFence = "";
+      continue;
+    }
+    if (openFence) continue;
+    parts[i] = line.replace(/`[^`\n]+`|\[\[([^[\]\r\n]+)\]\]/g, (token, inner?: string) =>
+      inner === undefined ? token : wikiLabel(inner, resolve).content,
+    );
+  }
+  return parts.join("");
 }

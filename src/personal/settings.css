@@ -586,9 +586,33 @@ dl.pref-card { margin: 0; }
 @keyframes kr-spin { to { transform: rotate(360deg); } }
 
 @container (max-width: 520px) {
+  .knowledge-reminders .kr-item {
+    padding-inline: 14px;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
+  .knowledge-reminders .kr-item[data-has-insight="true"] { align-items: stretch; }
+  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
+  .knowledge-reminders .kr-item-main,
+  .knowledge-reminders .kr-item-actions,
+  .knowledge-reminders .kr-evidence { grid-column: 1; grid-row: auto; }
+  .knowledge-reminders .kr-item-actions { flex-wrap: wrap; justify-content: flex-end; padding-top: 2px; }
   .knowledge-reminders button.kr-btn { min-height: 36px; padding: 7px 12px; }
   :is(.knowledge-reminders, .library-preferences) button.kr-btn-link { min-height: 30px; padding: 3px 4px; }
   .knowledge-reminders button.kr-refresh { min-height: 34px; padding: 5px 10px; }
+}
+@media (max-width: 560px) {
+  .knowledge-reminders .kr-item {
+    padding-inline: 14px;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
+  .knowledge-reminders .kr-item[data-has-insight="true"] { align-items: stretch; }
+  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
+  .knowledge-reminders .kr-item-main,
+  .knowledge-reminders .kr-item-actions,
+  .knowledge-reminders .kr-evidence { grid-column: 1; grid-row: auto; }
+  .knowledge-reminders .kr-item-actions { flex-wrap: wrap; justify-content: flex-end; padding-top: 2px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .knowledge-reminders button.kr-btn,

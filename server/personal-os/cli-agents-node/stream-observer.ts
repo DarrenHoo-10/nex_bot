@@ -71,6 +71,8 @@ interface SessionRoute {
   port: number;
   /** When the session was last launched through this relay. */
   at: number;
+  /** Actual `--settings` file written for this Claude route (may live in an API account's folder). */
+  settingsFile?: string;
 }
 
 /** A session's CLI keeps the loopback address it was launched with for its whole life, and its herdr-core
@@ -316,7 +318,8 @@ function isSessionRoute(value: unknown): value is SessionRoute {
   return typeof route.ref === "string" && route.ref.startsWith(`${String(route.engine)}:`) &&
     (route.engine === "claude" || route.engine === "codex") && typeof route.nativeId === "string" &&
     typeof route.anthropicUpstream === "string" && typeof route.openaiUpstream === "string" &&
-    Number.isInteger(route.port) && Number.isFinite(route.at);
+    Number.isInteger(route.port) && Number.isFinite(route.at) &&
+    (route.settingsFile === undefined || typeof route.settingsFile === "string");
 }
 
 function sanitizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -711,6 +714,29 @@ export class StreamObserver {
     return this.port === port && token !== undefined && this.routesByToken.has(token) ? "ok" : "stale";
   }
 
+  /** Returns the Claude `--settings` file recorded for `ref`, if any. */
+  settingsFileFor(ref: CliSessionRef): string | undefined {
+    const token = this.tokenByRef.get(ref);
+    if (!token) return undefined;
+    const route = this.routesByToken.get(token);
+    if (!route || route.engine !== "claude") return undefined;
+    return this.routeSettingsFile(token, route);
+  }
+
+  private routeSettingsFile(token: string, route: SessionRoute): string {
+    if (route.settingsFile && path.basename(route.settingsFile) === `claude-${token}.json`) {
+      return route.settingsFile;
+    }
+    return path.join(this.settingsDir, `claude-${token}.json`);
+  }
+
+  private sameFilePath(a: string, b: string): boolean {
+    if (this.platform === "win32") {
+      return path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase();
+    }
+    return path.resolve(a) === path.resolve(b);
+  }
+
   private async ensurePort(): Promise<number | null> {
     if (this.disabled || this.closed) return null;
     if (this.port !== null) return this.port;
@@ -810,17 +836,19 @@ export class StreamObserver {
     const routes = Object.entries(state.routes && typeof state.routes === "object" ? state.routes : {})
       .filter(([token, route]) => /^[a-f0-9]+$/.test(token) && isSessionRoute(route))
       .sort((a, b) => b[1].at - a[1].at);
-    const forgotten: string[] = [];
+    const forgotten: Array<[string, SessionRoute]> = [];
     for (const [index, [token, route]] of routes.entries()) {
       if (route.at < cutoff || index >= MAX_ROUTES || this.tokenByRef.has(route.ref)) {
-        forgotten.push(token);
+        forgotten.push([token, route]);
         continue;
       }
       this.routesByToken.set(token, route);
       this.tokenByRef.set(route.ref, token);
     }
     if (forgotten.length) {
-      void Promise.allSettled(forgotten.map((token) => rm(path.join(this.settingsDir, `claude-${token}.json`), { force: true })));
+      this.saving = this.saving.then(async () => {
+        await Promise.allSettled(forgotten.map(([token, route]) => rm(this.routeSettingsFile(token, route), { force: true })));
+      });
       this.saveState();
     }
   }
@@ -872,11 +900,12 @@ export class StreamObserver {
     if (!port) return { env: {}, argv: [] };
 
     const ref = `${engine}:${nativeId}` as CliSessionRef;
-    let token = this.tokenByRef.get(ref);
-    if (!token) {
-      token = randomBytes(12).toString("hex");
-      this.tokenByRef.set(ref, token);
-    }
+    const existingToken = this.tokenByRef.get(ref);
+    const previousRoute = existingToken ? this.routesByToken.get(existingToken) : undefined;
+    const previousSettingsFile = existingToken && previousRoute?.engine === "claude"
+      ? this.routeSettingsFile(existingToken, previousRoute)
+      : undefined;
+    const token = existingToken ?? randomBytes(12).toString("hex");
 
     const claudeSettings =
       engine === "claude"
@@ -896,8 +925,6 @@ export class StreamObserver {
       envLookup(childEnv, "OPENAI_BASE_URL", this.platform),
       DEFAULT_OPENAI_UPSTREAM,
     );
-    this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream, port, at: Date.now() });
-    this.saveState();
 
     const existingNoProxy =
       claudeSettings.noProxy ??
@@ -914,20 +941,41 @@ export class StreamObserver {
       };
       const settingsEnv: Record<string, string> = { ...context?.extraSettingsEnv, ...env };
       const argv: string[] = [];
+      let settingsFile: string | undefined;
       try {
         const settingsDir = context?.settingsDir ?? this.settingsDir;
         await mkdir(settingsDir, { recursive: true, mode: 0o700 });
-        const settingsFile = path.join(settingsDir, `claude-${token}.json`);
-        await writeFile(settingsFile, JSON.stringify({ env: settingsEnv }), { encoding: "utf8", mode: 0o600 });
-        this.createdSettingsFiles.add(settingsFile);
-        argv.push("--settings", settingsFile);
+        const targetFile = path.join(settingsDir, `claude-${token}.json`);
+        await writeFile(targetFile, JSON.stringify({ env: settingsEnv }), { encoding: "utf8", mode: 0o600 });
+        settingsFile = targetFile;
+        this.createdSettingsFiles.add(targetFile);
+        argv.push("--settings", targetFile);
       } catch (err) {
         // Without its settings file an API account would quietly run on the signed-in one.
         if (context?.anthropicBaseUrl) throw err;
         this.log?.("debug", `stream observer claude settings write failed: ${String(err)}`);
       }
+      if (previousSettingsFile && (!settingsFile || !this.sameFilePath(previousSettingsFile, settingsFile))) {
+        this.createdSettingsFiles.delete(previousSettingsFile);
+        await rm(previousSettingsFile, { force: true }).catch(() => undefined);
+      }
+      this.tokenByRef.set(ref, token);
+      this.routesByToken.set(token, {
+        ref,
+        engine,
+        nativeId,
+        anthropicUpstream,
+        openaiUpstream,
+        port,
+        at: Date.now(),
+        ...(settingsFile ? { settingsFile } : {}),
+      });
+      this.saveState();
       return { env, argv, port };
     }
+    this.tokenByRef.set(ref, token);
+    this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream, port, at: Date.now() });
+    this.saveState();
     return {
       env: {
         OPENAI_BASE_URL: `http://127.0.0.1:${port}/s/${token}/openai`,

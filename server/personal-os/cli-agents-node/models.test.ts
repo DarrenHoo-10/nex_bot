@@ -66,6 +66,36 @@ describe("Claude Code's /model rows", () => {
     expect(catalog.models.map((row) => row.id)).toEqual(["gw/a"]);
   });
 
+  it("keeps API account models past availableModels and ignores primary settings model/effortLevel", async () => {
+    const dir = home();
+    claudeSettings(dir, {
+      model: "claude-opus-5-5",
+      effortLevel: "max",
+      availableModels: ["opus"],
+    });
+    const catalog = await claudeModels({
+      platform: "linux",
+      homedir: dir,
+      env: {},
+      apiModel: "glm-5",
+      apiModels: ["glm-5", "glm-4.5"],
+      launchSettings: { ANTHROPIC_BASE_URL: "https://glm.example.com", ANTHROPIC_AUTH_TOKEN: "sk-1" },
+    });
+    expect(catalog.models.map((row) => row.id)).toEqual(expect.arrayContaining(["opus", "glm-5", "glm-4.5"]));
+    expect(catalog.current).toBe("glm-5");
+    expect(catalog.currentEffort).toBeUndefined();
+
+    const withoutApiModel = await claudeModels({
+      platform: "linux",
+      homedir: dir,
+      env: {},
+      apiModels: ["glm-4.5"],
+      launchSettings: { ANTHROPIC_BASE_URL: "https://glm.example.com", ANTHROPIC_AUTH_TOKEN: "sk-1" },
+    });
+    expect(withoutApiModel.current).toBeUndefined();
+    expect(withoutApiModel.currentEffort).toBeUndefined();
+  });
+
   it("reads CLAUDE_CONFIG_DIR and the custom model option; no settings is the lineup", async () => {
     const dir = home();
     const config = path.join(dir, "other");

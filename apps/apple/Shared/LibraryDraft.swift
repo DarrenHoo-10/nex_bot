@@ -35,6 +35,7 @@ final class LibraryDraft {
     var content: String
     var cover: LibraryCover
     var saving = false
+    var composing = false
     var conflict = false
     var error: String?
     var receipt: Receipt?
@@ -51,7 +52,9 @@ final class LibraryDraft {
         let ref = book?.chapters.compactMap(\.documentId).first
         bookRef = (isWiki ? book?.id : ref) ?? ""
         let pageTitle = chapter == nil ? "" : ((overview || !isWiki) ? book?.title : chapter?.title) ?? ""
-        let raw = chapter?.rawContent ?? ""
+        let raw = (chapter?.rawContent ?? "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
         let body = overview ? LibraryMarkdown.overview(raw, title: pageTitle) : raw
         let selected: LibraryCover
         switch book?.cover ?? .nex {
@@ -67,7 +70,7 @@ final class LibraryDraft {
     var dirty: Bool { title != originalTitle || content != originalContent || cover != originalCover }
     var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     var canSave: Bool {
-        dirty && !trimmedTitle.isEmpty && !saving && receipt == nil && content.utf16.count <= 50_000
+        !composing && dirty && !trimmedTitle.isEmpty && !saving && receipt == nil && content.utf16.count <= 50_000
             && (isBook || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
@@ -106,6 +109,7 @@ final class LibraryDraft {
                 if failure.status == 409 && documentID != nil && failure.kind != .identityChanged {
                     viewedVersion = nil
                     conflict = true
+                    if overwrite { self.error = "期间又有新修改，请再次确认覆盖" }
                 } else if !model.handle(error) || !model.current {
                     self.error = failure.message
                 }

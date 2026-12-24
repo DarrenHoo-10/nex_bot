@@ -47,6 +47,7 @@ import {
   parseCliRef,
   isGitObjectId,
   parseCliOpArgs,
+  parseCliAccountApi,
   parseCliAccountWeeklyWindow,
   CLI_BASIC_PERMISSION_MODES,
   CLI_PERMISSION_MODES,
@@ -3913,6 +3914,12 @@ export class CliAgentHub {
           }
         } catch { /* ignore malformed cached quota */ }
       }
+      let api: CliAccountApi | undefined;
+      if (typeof row.api_json === "string" && row.api_json) {
+        try {
+          api = parseCliAccountApi(JSON.parse(row.api_json)) ?? undefined;
+        } catch { /* ignore malformed cached api metadata */ }
+      }
       return {
         id: String(row.account_id),
         deviceId,
@@ -3926,7 +3933,7 @@ export class CliAgentHub {
         status: row.status as CliAccountView["status"],
         ...(row.status_detail !== null && row.status_detail !== undefined ? { statusDetail: String(row.status_detail) } : {}),
         ...(weekly ? { weekly } : {}),
-        ...(typeof row.api_json === "string" ? { api: JSON.parse(row.api_json) as CliAccountApi } : {}),
+        ...(api ? { api } : {}),
         ...(row.team === 1 ? { team: true } : {}),
       };
     });

@@ -221,7 +221,9 @@ function search(query: string, books: Rendered[], pending: LibraryMaterial[], se
     const clean = (s: string) => withoutWikiMarkup(s, resolve).replace(/\*\*|`/g, "");
     book.chapters.forEach((chapter, index) => {
       const target = { bookId: book.id, chapterId: chapter.id, title: book.title + " · " + chapter.title };
-      const blocks = chapter.blocks.map(block => clean(blockText(block)));
+      const blocks = chapter.blocks.map(block =>
+        block.kind === "code" || block.kind === "template" ? blockText(block) : clean(blockText(block)),
+      );
       const sources = input.chapters[index].sources.map(source => ({
         id: source.id, content: clean(source.content), title: source.title, contributor: source.contributor ?? "",
       }));
@@ -261,7 +263,7 @@ async function semanticDocuments(memory: MemoryModule, query: string) {
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
     const result = await Promise.race([
-      memory.kb.search(query, undefined, 10, controller.signal, "all"),
+      memory.kb.search(query, undefined, 10, controller.signal, "all").catch(() => undefined),
       new Promise<undefined>(resolve => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true })),
     ]);
     return result?.vector ? result.hits.map(hit => hit.documentId) : [];
@@ -558,9 +560,14 @@ export class MemoryBookshelf {
       return semanticDocuments(this.memory, query).then(ids => {
         // Recheck visibility after asynchronous retrieval, even if it timed out.
         const current = this.inventory();
-        if (current.books === books) return complete(ids.length ? search(query, views, loose, ids) : result);
+        const latestSettings = librarySettings(store);
+        if (current.books === books && latestSettings.composeEnabled === settings.composeEnabled &&
+            latestSettings.initialized === settings.initialized) {
+          return complete(ids.length ? search(query, views, loose, ids) : result);
+        }
+        const latestReadings = new Map(store.all("SELECT * FROM library_reading").map(row => [String(row.chapter_id), row]));
         const lookup = buildLinkLookup(current.books);
-        return complete(search(query, current.books.map(b => renderBook(store, b, readings, settings, lookup)),
+        return complete(search(query, current.books.map(b => renderBook(store, b, latestReadings, latestSettings, lookup)),
           current.materials.filter(m => current.pending.has(m.item.id)), ids));
       });
     }
