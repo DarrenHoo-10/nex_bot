@@ -209,7 +209,7 @@ export class AssistantMemory {
     const primary = this.saveSelection(data, old, false);
     const fallback = this.saveSelection(data, old, true);
     const organizer = String((data.organizerBotId === undefined ? old.organizerBotId : data.organizerBotId) ?? '') || null;
-    if (data.organizerBotId && !this.organizers().some(bot => bot.id === organizer)) throw new Error('所选 Bot 不可用，请重新选择');
+    if (data.organizerBotId && !this.organizers().some(bot => bot.id === organizer)) throw new Error('所选助手不可用，请重新选择');
     this.pause();
     this.organizer?.cancel();
     this.store.transaction(() => {
@@ -542,7 +542,7 @@ export class AssistantMemory {
   /** The memory model for background work. Without one the work waits for the external bot chosen for it; that is no failure. */
   private backgroundModels(settings: Row) {
     try { return this.memoryModels(settings); }
-    catch (error) { throw this.globalSettings().organizerBotId ? new RequestDropped('等待整理 Bot') : error; }
+    catch (error) { throw this.globalSettings().organizerBotId ? new RequestDropped('等待整理助手') : error; }
   }
   /** Whether an external bot takes the work of this lane now. Only lanes can wait for it. */
   organizing(lane: string) { return this.lanes.has(lane) && !!this.organizer?.ready(); }

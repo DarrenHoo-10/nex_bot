@@ -186,7 +186,7 @@ export function evaluateTool(store: CoreStore, botId: string, rawArgs: Record<st
   const args = normalizeMemoryAction(rawArgs);
   const action = text(args.action, 40);
   const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.id NOT IN (SELECT bot_id FROM external_bots) AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
-  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command" || action === "device.phone")) throw new Error("该 Agent 无权调用此能力");
+  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command" || action === "device.phone")) throw new Error("该助手无权调用此能力");
   let local: Row | undefined;
   let connectorTool: ConnectorTool | undefined;
   let resourceVersion = 0;
@@ -218,7 +218,7 @@ export function evaluateTool(store: CoreStore, botId: string, rawArgs: Record<st
   } else if (action === "agent.delegate") {
     text(args.message, 16_000);
     if (args.topic !== undefined) text(args.topic, 200);
-    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", text(args.botId, 100), store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
+    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", text(args.botId, 100), store.workspace, store.owner)) throw new Error("目标助手不存在或已停用");
   } else if (action === 'agent.feishuDelivery') {
     if(!['list','upsert'].includes(String(args.operation))) throw new Error('投递操作无效');
     if(args.operation==='upsert') {text(args.appId,200);text(args.chatId,200);text(args.instanceId,200);}
@@ -230,7 +230,7 @@ export function evaluateTool(store: CoreStore, botId: string, rawArgs: Record<st
     avatarRequest(args);
   } else if (action === "agent.update") {
     const targetId = text(args.botId, 100);
-    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", targetId, store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
+    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", targetId, store.workspace, store.owner)) throw new Error("目标助手不存在或已停用");
     if (args.name !== undefined) text(args.name, 80);
     if (args.instructions !== undefined) optionalText(args.instructions, 8000);
     if (args.expertise !== undefined && (!Array.isArray(args.expertise) || args.expertise.length > 20 || args.expertise.some((item) => typeof item !== "string" || !item.trim() || item.length > 80))) throw new Error("专长标签无效");

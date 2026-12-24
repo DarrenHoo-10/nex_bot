@@ -233,7 +233,7 @@ export class MemoryModule {
   async reflect(botId: string, query: string, taskId?: string) {
     query = text(query, 1000);
     const policy = this.store.get("SELECT * FROM bot_policies WHERE bot_id=?", botId);
-    if (!policy || !policyTools(policy).includes("memory.search") || (taskId && this.store.get("SELECT bot_id FROM tasks WHERE id=? AND ended_at IS NULL", taskId)?.bot_id !== botId)) throw new Error("该 Agent 无权综合记忆");
+    if (!policy || !policyTools(policy).includes("memory.search") || (taskId && this.store.get("SELECT bot_id FROM tasks WHERE id=? AND ended_at IS NULL", taskId)?.bot_id !== botId)) throw new Error("该助手无权综合记忆");
     if(this.personal.settings(botId).version) return this.personal.reflect(botId,query,taskId);
     return {status:'disabled',answers:[]};
   }

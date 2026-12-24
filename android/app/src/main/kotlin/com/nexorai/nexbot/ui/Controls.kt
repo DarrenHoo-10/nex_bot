@@ -39,7 +39,7 @@ import androidx.compose.ui.unit.sp
 
 @Composable
 fun FieldLabel(text: String) {
-    Text(text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onBackground)
+    Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onBackground)
 }
 
 @Composable

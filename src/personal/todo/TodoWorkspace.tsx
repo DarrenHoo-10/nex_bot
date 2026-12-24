@@ -1206,16 +1206,11 @@ function TodoCalendar({
                           {supportsInbox && (
                             <button type="button" role="menuitem" onClick={() => void runBatchDate(null)}>无日期（收件箱）</button>
                           )}
-                          <label className="todo-batch-date-custom">
+                          <div className="todo-batch-date-custom">
                             <span>指定日期</span>
-                            <input
-                              type="date"
-                              defaultValue={today}
-                              onChange={(e) => {
-                                if (e.target.value) void runBatchDate(e.target.value);
-                              }}
-                            />
-                          </label>
+                            <DatePicker label="指定日期" clearable={false} today={today} value={today}
+                              onChange={(date) => { if (date) void runBatchDate(date); }}/>
+                          </div>
                         </div>
                       )}
                     </div>

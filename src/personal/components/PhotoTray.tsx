@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Camera, Check, Images } from "lucide-react";
 import { desktop, type NativeEncodedPhoto, type NativePhotoItem } from "../api";
 import { userErrorText } from "../../lib/http-errors";
+import { addBackStep } from "../android-back";
+import { isExposed } from "../ui/overlay";
 
 export function isAndroidPhotoTraySupported(): boolean {
   return desktop?.platform === "android" && typeof desktop.recentPhotos === "function";
@@ -34,6 +36,7 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
   const [original, setOriginal] = useState(false);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(true);
+  const tray = useRef<HTMLElement>(null);
 
   const loadRecent = useCallback(async (requestPermission: boolean) => {
     if (!desktop?.recentPhotos) return;
@@ -58,18 +61,18 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
     mounted.current = true;
     void loadRecent(true);
     const handleFocus = () => { void loadRecent(false); };
-    const handleBack = (event: Event) => {
-      event.stopImmediatePropagation();
-      onClose();
-    };
     window.addEventListener("focus", handleFocus);
-    window.addEventListener("nex-android-back", handleBack, true);
     return () => {
       mounted.current = false;
       window.removeEventListener("focus", handleFocus);
-      window.removeEventListener("nex-android-back", handleBack, true);
     };
-  }, [loadRecent, onClose]);
+  }, [loadRecent]);
+  // Covered or on a hidden tab, the tray leaves the gesture to whatever is on top.
+  useEffect(() => addBackStep(() => {
+    if (!tray.current || !isExposed(tray.current)) return false;
+    onClose();
+    return true;
+  }), [onClose]);
 
   const toggleItem = (id: string) => {
     if (busy || disabled) return;
@@ -158,7 +161,7 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
   const sendDisabled = disabled || busy || selected.length === 0;
 
   return (
-    <section className="photo-tray" aria-label="图片选择">
+    <section ref={tray} className="photo-tray" aria-label="图片选择">
       <div className="photo-tray-stage">
         <div className="photo-tray-rail">
           <button

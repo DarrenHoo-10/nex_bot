@@ -185,6 +185,8 @@ targets:
         buildPhase: resources
       - path: ../../public/companions/plush/green.webp
         buildPhase: resources
+      - path: ../../public/companions/plush/green-eyes.webp
+        buildPhase: resources
       - path: ../../public/companions/plush/apricot.webp
         buildPhase: resources
       - path: ../../public/companions/plush/iris.webp

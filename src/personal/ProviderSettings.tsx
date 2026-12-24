@@ -1,3 +1,4 @@
+import { useEscape } from "./ui/overlay";
 import { userErrorText } from "../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { Box, Check, ChevronLeft, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
@@ -71,6 +72,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
     const outside = (event: PointerEvent) => { if (!menuRoot.current?.contains(event.target as Node)) setMenu(false); };
     document.addEventListener("pointerdown", outside); return () => document.removeEventListener("pointerdown", outside);
   }, [menu]);
+  useEscape(menu, () => setMenu(false));
   const changed = !connection || name !== connection.name || provider !== connection.provider || endpoint.replace(/\/+$/, "") !== connection.endpoint || !!apiKey.trim();
   const act = async (fn: () => Promise<unknown>) => {
     setPending(true); setError(""); setSaved(false);

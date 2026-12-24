@@ -550,7 +550,7 @@ struct NexBotThinkingRow: View {
     let phrase: String
 
     var body: some View {
-        let name = bot?.name ?? "Agent"
+        let name = bot?.name ?? "助手"
         let appearance = bot.map { AgentAppearance.of($0, in: bots) } ?? .plush(.blue)
         HStack(spacing: 10) {
             ThinkingAvatar(appearance: appearance, size: 24)

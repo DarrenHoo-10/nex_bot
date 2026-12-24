@@ -186,6 +186,7 @@ struct LoginView: View {
             HStack(spacing: 10) {
                 TextField("输入验证码", text: $code)
                     .textContentType(.oneTimeCode).keyboardType(.numberPad)
+                    .onChange(of: code) { _, value in code = AppModel.smsCodeInput(value) }
                     .focused($focus, equals: .code)
                 SMSCodeButton(model: model, phone: phone, action: sendCode)
             }
@@ -198,9 +199,9 @@ struct LoginView: View {
         }
     }
 
-    /// The code was sent to the number in the field, and one was typed.
     private var phoneDisabled: Bool {
-        model.isLoggingIn || model.isSendingCode || model.smsLogin?.phone != phone.trimmingCharacters(in: .whitespaces) || code.trimmingCharacters(in: .whitespaces).isEmpty
+        model.isLoggingIn || model.isSendingCode || !AppModel.isValidSMSCode(code)
+            || model.smsLogin?.phone != phone.trimmingCharacters(in: .whitespaces)
     }
 
     private func sendCode() {

@@ -34,29 +34,42 @@ import org.json.JSONObject
 
 // The old Compose reference screens share the workspace artwork and default ID order.
 // Production selection, motion and custom images are handled by WorkspaceScreen's WebView.
-enum class CompanionLook(val file: String, val x: Float, val y: Float, val width: Float, val tilt: Float) {
+enum class CompanionLook(
+    val file: String,
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val width: Float = 0f,
+    val tilt: Float = 0f,
+    val externalAsset: String? = null,
+) {
     Blue("blue", .414f, .542f, .42f, -9.4f),
     Green("green", .4553f, .5027f, .421f, 8.6f),
     Apricot("apricot", .53f, .55f, .41f, -5.7f),
     Iris("iris", .46f, .56f, .41f, 4.9f),
     Petal("petal", .52f, .62f, .38f, 6.6f),
-    Slate("slate", .54f, .56f, .41f, -2f);
+    Slate("slate", .54f, .56f, .41f, -2f),
+    Grok("grok", externalAsset = "grok-bot.png"),
+    Muse("muse", externalAsset = "muse-jolly.png"),
+    Dot("dot", externalAsset = "openai-dot.png");
 
     companion object {
+        private val plush = entries.filter { it.externalAsset == null }
+
         fun appearanceOf(bot: BotRow?, firstId: String?): CompanionLook {
             if (bot == null || bot.id.isEmpty() || bot.id == firstId) return Blue
-            return entries[(bot.id.hashCode().toUInt() % entries.size.toUInt()).toInt()]
+            return plush[(bot.id.hashCode().toUInt() % plush.size.toUInt()).toInt()]
         }
 
-        /**
-         * The avatar shown in the workspace (`shared/personal-appearance.ts`). Null for an uploaded or
-         * external one: the app has no bundled artwork for it, and another Bot's plush would mislead.
-         */
+        /** Match the workspace avatar. Uploaded and unknown external images have no bundled artwork. */
         fun chosen(bot: BotRow?, bots: List<BotRow>): CompanionLook? {
             val saved = bot?.appearanceJson?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (saved != null) {
-                if (saved.optString("kind") != "plush") return null
-                entries.firstOrNull { it.file == saved.optString("id") }?.let { return it }
+                val id = saved.optString("id")
+                when (saved.optString("kind")) {
+                    "external" -> return entries.firstOrNull { it.externalAsset != null && it.file == id }
+                    "plush" -> plush.firstOrNull { it.file == id }?.let { return it }
+                    else -> return null
+                }
             }
             val first = bots.filter { it.createdAt != null }.minWithOrNull(compareBy<BotRow>({ it.createdAt }, { it.id }))
             return appearanceOf(bot, (first ?: bots.firstOrNull())?.id)

@@ -220,3 +220,10 @@
 .rk-workspace .group-consent > p { font-size: 13px; color: var(--muted-foreground); }
 .group-workspace .message-body:has(> .collab-card) { width: 100%; max-width: 600px; }
 .rk-workspace.group-workspace .collab-card { width: 100%; margin: 0; }
+
+.group-empty .text-button { margin-left: 8px; }
+/* Most groups open at once; only a slow one says so. */
+.group-empty.is-loading { animation: group-loading .2s ease-out .5s both; }
+@keyframes group-loading { from { opacity: 0; } to { opacity: 1; } }
+/* While searching, a group hit is a result too: do not say nothing was found. */
+.contact-groups:has(> .contact-item, > section .contact-item) .search-empty { display: none; }

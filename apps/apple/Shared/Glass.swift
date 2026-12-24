@@ -659,12 +659,14 @@ struct PillTabs<T: Hashable>: View {
 /// A key decides a request, so the monitor only acts when nothing else can want it: the key goes to the card's own
 /// window (set by `ToneRequestKeyWindow`), that window is key with no sheet on it, keyboard focus is not in any text
 /// input or control (an empty composer, the terminal, a web view or a search field all keep Return and Esc), and the
-/// card is the only one listening in that window. Otherwise the key passes through untouched.
+/// card is the only one listening in that window with its buttons in view. Otherwise the key passes through untouched.
 @MainActor
 final class ToneRequestKeyMonitor {
     private var token: Any?
     /// The window the card is in; only keys sent to it count.
     weak var window: NSWindow?
+    /// Fills the card's background, so its bottom edge is where the buttons are.
+    fileprivate weak var anchor: NSView?
     private static var live: [WeakMonitor] = []
     private struct WeakMonitor { weak var monitor: ToneRequestKeyMonitor? }
 
@@ -685,6 +687,11 @@ final class ToneRequestKeyMonitor {
                 }
                 let listening = Self.live.filter { $0.monitor?.token != nil && $0.monitor?.window === window }
                 guard listening.count == 1 else { return false }
+                // Scrolled away, the buttons cannot be seen: the key must not decide for them.
+                if let anchor = self.anchor {
+                    let buttons = NSPoint(x: anchor.bounds.midX, y: min(18, anchor.bounds.midY))
+                    guard anchor.visibleRect.contains(buttons) else { return false }
+                }
                 return handler(code)
             }
             return handled ? nil : event
@@ -711,6 +718,7 @@ struct ToneRequestKeyWindow: NSViewRepresentable {
     func updateNSView(_ nsView: Reader, context: Context) {
         nsView.monitor = monitor
         monitor.window = nsView.window
+        monitor.anchor = nsView
     }
 
     final class Reader: NSView {
@@ -718,7 +726,20 @@ struct ToneRequestKeyWindow: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             monitor?.window = window
+            monitor?.anchor = self
         }
+    }
+}
+
+/// An image or video viewer covers the cards of its window without being a sheet. Mounted in the viewer, this counts
+/// as a second listener there, and with two listeners no card answers Return or Esc.
+struct ApprovalKeyShield: View {
+    @State private var monitor = ToneRequestKeyMonitor()
+
+    var body: some View {
+        ToneRequestKeyWindow(monitor: monitor)
+            .onAppear { monitor.install { _ in false } }
+            .onDisappear { monitor.remove() }
     }
 }
 #endif

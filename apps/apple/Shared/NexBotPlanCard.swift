@@ -9,12 +9,13 @@ struct NexBotPlanCard: View {
     var onDecide: (@MainActor (Bool) async throws -> Void)? = nil
     var onStop: (@MainActor () async throws -> Void)? = nil
     var onError: ((String) -> Void)? = nil
+    var isKeyboardPrimary = false
 
     var body: some View {
         Group {
             switch plan.status {
             case .waiting:
-                WaitingPlanCard(plan: plan, onDecide: onDecide, onError: onError)
+                WaitingPlanCard(plan: plan, onDecide: onDecide, onError: onError, isKeyboardPrimary: isKeyboardPrimary)
             case .running:
                 RunningPlanCard(plan: plan, onStop: onStop, onError: onError)
             case .done, .stopped, .rejected, .failed:
@@ -38,6 +39,7 @@ private struct WaitingPlanCard: View {
     let plan: NexBotPlan
     let onDecide: (@MainActor (Bool) async throws -> Void)?
     let onError: ((String) -> Void)?
+    let isKeyboardPrimary: Bool
     @State private var deciding: Bool? = nil // true = allow, false = reject
     @State private var localError: String?
 
@@ -73,6 +75,18 @@ private struct WaitingPlanCard: View {
                 }
             }
         }
+        #if os(macOS)
+        .background {
+            if isKeyboardPrimary, onDecide != nil {
+                ApprovalKeys { allow in
+                    guard deciding == nil else { return false }
+                    decide(allow)
+                    return true
+                }
+                .id([plan.approvalID, plan.argumentHash])
+            }
+        }
+        #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nexbot-plan-waiting")
     }
@@ -88,25 +102,42 @@ private struct WaitingPlanCard: View {
         .foregroundStyle(Theme.muted)
     }
 
+    private func actionLabel(allow: Bool) -> some View {
+        let color = allow ? Theme.primaryForeground : Theme.muted
+        return HStack(spacing: 5) {
+            Text(allow ? "批准" : "拒绝")
+                .font(Theme.font(13, weight: allow ? .semibold : .medium))
+            #if os(macOS)
+            if isKeyboardPrimary {
+                Text(allow ? "↩" : "Esc")
+                    .font(Theme.font(12))
+                    .opacity(0.7)
+            }
+            #endif
+        }
+        .foregroundStyle(color)
+        .opacity(deciding == allow ? 0 : 1)
+        .overlay {
+            if deciding == allow {
+                ProgressView().controlSize(.small).tint(color)
+            }
+        }
+        .padding(.horizontal, allow ? 14 : 12)
+        .frame(height: 32)
+        .accessibilityLabel(allow ? "批准" : "拒绝")
+    }
+
     private var actionButtons: some View {
         HStack(spacing: 8) {
             Button { decide(false) } label: {
-                Text(deciding == false ? "正在拒绝…" : "拒绝")
-                    .font(Theme.font(13, weight: .medium))
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 12)
-                    .frame(height: 32)
+                actionLabel(allow: false)
                     .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
             .buttonStyle(TonePressStyle(.button, expandTarget: true))
             .disabled(deciding != nil || onDecide == nil)
 
             Button { decide(true) } label: {
-                Text(deciding == true ? "正在批准…" : "批准")
-                    .font(Theme.font(13, weight: .semibold))
-                    .foregroundStyle(Theme.primaryForeground)
-                    .padding(.horizontal, 14)
-                    .frame(height: 32)
+                actionLabel(allow: true)
                     .background(Theme.primary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
@@ -241,7 +272,7 @@ private struct EndedPlanCard: View {
                         Text("\(plan.steps.count) 步")
                             .monospacedDigit()
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .rotationEffect(.degrees(open ? 180 : 0))
                     }
                     .font(Theme.font(13))
@@ -283,11 +314,11 @@ private struct EndedPlanCard: View {
             switch plan.status {
             case .done:
                 Image(systemName: "checkmark")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.done)
             case .rejected:
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.muted)
             default:
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
@@ -413,12 +444,12 @@ private struct PlanStepMark: View {
             case .done:
                 Circle().fill(PlanPalette.doneFill)
                 Image(systemName: "checkmark")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.done)
             case .running:
                 cometRing
                 Text("\(number)")
-                    .font(Theme.font(11, weight: .semibold).monospacedDigit())
+                    .font(Theme.font(12, weight: .semibold).monospacedDigit())
                     .foregroundStyle(Theme.foreground)
             case .todo:
                 Circle()
@@ -426,7 +457,7 @@ private struct PlanStepMark: View {
             case .failed:
                 Circle().fill(Theme.danger)
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.onDanger)
             case .stopped:
                 Circle().fill(PlanPalette.stoppedFill)

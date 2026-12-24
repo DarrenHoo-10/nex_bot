@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#endif
 import NexClientKit
 
 private struct GroupDownload: Decodable, Sendable { let data: Data }
@@ -98,6 +101,9 @@ private struct GroupDocument: FileDocument {
 struct NativeGroupPanel: View {
     let workspace: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
+    #if os(macOS)
+    @Environment(MacGroupPresentation.self) private var groupPresentation
+    #endif
     @State private var groupID: String
     @State private var before: Int?
     @State private var history: NativeGroupHistory?
@@ -105,7 +111,12 @@ struct NativeGroupPanel: View {
     @State private var actionMessageID: String?
     @State private var editing: NativeGroup?
     @State private var draft = ""
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
+    @State private var caret = 0
+    @State private var draftHeight: CGFloat = 24
+    @State private var composing = false
+    @State private var mentionIndex = 0
+    @State private var dismissedMention: GroupMentions.Query?
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
     @State private var picked: [String] = []
@@ -153,7 +164,7 @@ struct NativeGroupPanel: View {
                     Button { editing = group } label: {
                         VStack(alignment: .leading) {
                             Text(group.name).font(.headline).lineLimit(1)
-                            Text("\(group.memberIds.count + 1) 位成员").font(.caption2).foregroundStyle(.secondary)
+                            Text("\(group.memberIds.count + 1) 位成员").font(Theme.font(12)).foregroundStyle(Theme.muted)
                         }
                     }.buttonStyle(.plain)
                 } else if groupID.isEmpty { Text("新建群组").font(.headline) }
@@ -189,6 +200,8 @@ struct NativeGroupPanel: View {
         }
         #if os(macOS)
         .frame(minWidth: 540, idealWidth: 680, minHeight: 480, idealHeight: 670)
+        .onAppear { groupPresentation.isPresented = true }
+        .onDisappear { groupPresentation.isPresented = false }
         #endif
         .onChange(of: workspace.pendingGeneration ?? workspace.sync) { previous, next in
             guard let previous, let next, previous.privacyEpoch != next.privacyEpoch else { return }
@@ -289,7 +302,10 @@ struct NativeGroupPanel: View {
                 }.padding().frame(maxWidth: 760).frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
-            .onTapGesture { actionMessageID = nil }
+            .onTapGesture {
+                actionMessageID = nil
+                dismissedMention = mentionQuery(members(page.group))
+            }
             .onChange(of: messageSelection != nil) { actionMessageID = nil }
             .onChange(of: groupID) { actionMessageID = nil }
             .onChange(of: cardTarget) { _, target in
@@ -349,14 +365,17 @@ struct NativeGroupPanel: View {
             if let pending, let error = pending.error {
                 HStack(spacing: 10) {
                     Text(error).foregroundStyle(Theme.danger)
-                    Button("重试") { retry(pending) }
-                    Button("删除") { outgoing.removeAll { $0.id == pending.id } }
+                    Button { retry(pending) } label: { Text("重试").chatHitTarget() }
+                    Button { outgoing.removeAll { $0.id == pending.id } } label: { Text("删除").chatHitTarget() }
                 }.font(Theme.font(12)).buttonStyle(.plain)
             }
             ForEach(page.deliveries.filter { $0.messageId == m.id && $0.status == "failed" }) { delivery in
                 HStack(spacing: 10) {
                     Text(name(delivery.botId) + (delivery.detail.isEmpty ? " 没有回复" : "：" + delivery.detail)).foregroundStyle(Theme.danger)
-                    if !page.group.archived { Button("重试") { action("retry", m.id, delivery) }.disabled(busy) }
+                    if !page.group.archived {
+                        Button { action("retry", m.id, delivery) } label: { Text("重试").chatHitTarget() }
+                            .disabled(busy)
+                    }
                 }.font(Theme.font(12)).buttonStyle(.plain)
             }
             if !m.note.isEmpty { Text(m.note).font(Theme.font(12)).foregroundStyle(Theme.muted) }
@@ -364,17 +383,18 @@ struct NativeGroupPanel: View {
                 HStack(spacing: 10) {
                     if let date = m.date { Text(date, style: .time) }
                     if actionMessageID == m.id && !page.group.archived {
-                        Button("引用") { actionMessageID = nil; reply = m; composerFocused = true }
+                        Button { actionMessageID = nil; reply = m; composerFocused = true } label: { Text("引用").chatHitTarget() }
                     }
                 }.font(Theme.font(12)).foregroundStyle(Theme.muted).buttonStyle(.plain)
             }
         }
         return HStack(alignment: .top, spacing: 8) {
             if mine { Spacer(minLength: 44) } else {
-                if joined { Color.clear.frame(width: 28, height: 1) }
+                if joined { Color.clear.frame(width: avatarColumnWidth, height: 1) }
                 else if let sender = bot(m.senderId), !page.group.archived {
-                    Button { mention(sender) } label: { avatar(sender) }.plainActionFeedback().accessibilityLabel("@\(sender.name)")
-                } else { avatar(bot(m.senderId)) }
+                    Button { mention(sender) } label: { avatar(sender).chatHitTarget() }
+                        .plainActionFeedback().accessibilityLabel("@\(sender.name)")
+                } else { avatar(bot(m.senderId)).frame(width: avatarColumnWidth) }
             }
             if work != nil { bubble } else if pending == nil {
                 bubble.chatActionTrigger(m.id, active: $actionMessageID).chatSelectable(m.id, selection: $messageSelection)
@@ -399,7 +419,7 @@ struct NativeGroupPanel: View {
     @ViewBuilder private func dock(_ page: NativeGroupHistory) -> some View {
         if let consent = page.dispatchConsent {
             VStack(alignment: .leading, spacing: 8) {
-                Text("让 Agent 在这个群干活？").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                Text("允许在这个群干活？").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
                 Text(consent.externalIds.map(name).joined(separator: "、") + " 能看到群里的消息").font(Theme.font(13)).foregroundStyle(Theme.muted)
                 HStack(spacing: 8) {
                     CollaborationChoice(title: "允许", primary: true) { decideWork(true) }
@@ -429,8 +449,16 @@ struct NativeGroupPanel: View {
     }
 
     private var leadBadge: some View {
-        Text("负责").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.muted)
+        Text("负责").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
             .padding(.horizontal, 6).padding(.vertical, 1).background(Theme.inset, in: Capsule())
+    }
+
+    private var avatarColumnWidth: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        28
+        #endif
     }
 
     @ViewBuilder private func avatar(_ bot: Bot?) -> some View {
@@ -443,15 +471,20 @@ struct NativeGroupPanel: View {
         let label = ["paused": "已暂停", "needs_reconciliation": "结果待核对", "awaiting_approval": "等你批准", "waiting": "等待汇总"][delivery.status]
             ?? (bot?.isExternalBot == true ? "等待回复" : delivery.status == "queued" ? "排队中" : "正在回复")
         return HStack(spacing: 8) {
-            avatar(bot)
+            avatar(bot).frame(width: avatarColumnWidth)
             Text(name(delivery.botId)).font(Theme.font(13, weight: .medium))
             TimelineView(.periodic(from: .now, by: 15)) { context in
                 Text(label + (delivery.working ? Self.waited(since, at: context.date) : "")).foregroundStyle(Theme.muted)
             }
             if delivery.working { ProgressView().controlSize(.mini) }
-            if delivery.status == "paused" { Button("继续") { action("resume", delivery.messageId, delivery) } }
-            if delivery.stage == "summary" && delivery.status == "waiting" { Button("汇总已有回复") { action("summarize", delivery.messageId) } }
-            Button("停止") { action("stop", delivery.messageId, delivery) }.accessibilityLabel("停止 \(name(delivery.botId))")
+            if delivery.status == "paused" {
+                Button { action("resume", delivery.messageId, delivery) } label: { Text("继续").chatHitTarget() }
+            }
+            if delivery.stage == "summary" && delivery.status == "waiting" {
+                Button { action("summarize", delivery.messageId) } label: { Text("汇总已有回复").chatHitTarget() }
+            }
+            Button { action("stop", delivery.messageId, delivery) } label: { Text("停止").chatHitTarget() }
+                .accessibilityLabel("停止 \(name(delivery.botId))")
         }
         .font(Theme.font(13)).buttonStyle(.plain).disabled(busy)
     }
@@ -463,14 +496,22 @@ struct NativeGroupPanel: View {
         return minutes < 1 ? "" : " · 已等 " + (minutes >= 60 ? "\(minutes / 60) 小时" : "\(minutes) 分钟")
     }
 
+    private var dictationDraft: Binding<String> {
+        Binding(get: { draft }, set: { next in
+            draft = next
+            caret = next.utf16.count
+        })
+    }
+
     private func composer(_ page: NativeGroupHistory) -> some View {
         let roster = members(page.group)
-        let query = GroupMentions.query(in: draft, members: roster.map { .init(id: $0.id, name: $0.name) })
-        let matches = query.map { query in roster.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) } } ?? []
+        let query = mentionQuery(roster)
+        let matches = mentionMatches(query, roster: roster)
         let open = page.deliveries.filter(\.open)
         let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+        let canSend = !empty && !dictating && !busy && !composing
         return VStack(alignment: .leading, spacing: 8) {
-            if !matches.isEmpty && composerFocused { mentionMenu(matches, lead: page.group.leadId) }
+            if let query, !matches.isEmpty { mentionMenu(matches, query: query, lead: page.group.leadId) }
             if let reply {
                 HStack(spacing: 8) {
                     Text("引用 \(reply.senderId == nil ? "我" : reply.author)：\(reply.content)").lineLimit(1).foregroundStyle(Theme.muted)
@@ -485,14 +526,26 @@ struct NativeGroupPanel: View {
                         Button { attachments.removeAll { $0.id == file.id } } label: { Label(file.name, systemImage: "xmark.circle.fill").lineLimit(1) }
                             .buttonStyle(.plain).font(Theme.font(13)).accessibilityLabel("移除 \(file.name)")
                     }
-                    TextField("给 \(page.group.name) 发消息…", text: $draft, axis: .vertical)
-                        .textFieldStyle(.plain).font(Theme.font(15)).lineLimit(1...6)
-                        .focused($composerFocused)
-                        .onSubmit(send)
+                    GroupDraftField(text: $draft, caret: $caret, focused: $composerFocused, composing: $composing,
+                                    height: $draftHeight, menuOpen: !matches.isEmpty, onKey: { handleKey($0, roster: roster) })
+                        #if os(macOS)
+                        .frame(height: min(120, max(24, draftHeight)))
+                        #endif
+                        .overlay(alignment: .leading) {
+                            if draft.isEmpty && !composing {
+                                Text("给 \(page.group.name) 发消息…").font(Theme.font(15)).foregroundStyle(Theme.muted)
+                                    .lineLimit(1).allowsHitTesting(false)
+                            }
+                        }
+                        .accessibilityLabel("给 \(page.group.name) 发消息")
+                        .onChange(of: query) { _, next in
+                            mentionIndex = 0
+                            if dismissedMention != next { dismissedMention = nil }
+                        }
                         .dictationHoldField(
                             controller: dictation,
                             client: workspace.client,
-                            draft: $draft,
+                            draft: dictationDraft,
                             focused: composerFocused,
                             disabled: busy,
                             onTapToType: { composerFocused = true },
@@ -504,13 +557,13 @@ struct NativeGroupPanel: View {
                         Button { importing = true } label: { ComposerAddIcon() }
                             .buttonStyle(.plain).disabled(attachments.count >= 5 || busy).accessibilityLabel("添加附件")
                         if !roster.isEmpty {
-                            Button { startMention() } label: { Image(systemName: "at").font(.system(size: 15, weight: .medium)).chatHitTarget() }
+                            Button { mention(nil) } label: { Image(systemName: "at").font(.system(size: 15, weight: .medium)).chatHitTarget() }
                                 .buttonStyle(.plain).accessibilityLabel("提及成员")
                         }
                         let responders = answering(roster, lead: page.group.leadId)
                         if responders.isEmpty { Spacer() } else { answerHint(responders).padding(.trailing, 6) }
-                        DictationButton(controller: dictation, client: workspace.client, draft: $draft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
-                        ComposerSendButton(mode: empty && !open.isEmpty ? .stop : empty || dictating || busy ? .disabled : .ready) {
+                        DictationButton(controller: dictation, client: workspace.client, draft: dictationDraft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
+                        ComposerSendButton(mode: empty && !open.isEmpty ? .stop : canSend ? .ready : .disabled) {
                             if empty { stopAll(open) } else { send() }
                         }
                     }
@@ -521,40 +574,77 @@ struct NativeGroupPanel: View {
         }.padding()
     }
 
-    private func mentionMenu(_ matches: [Bot], lead: String?) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(matches) { bot in
-                    Button {
-                        draft = GroupMentions.complete(draft, with: bot.name)
-                        picked.append(bot.id)
-                    } label: {
-                        HStack(spacing: 10) {
-                            avatar(bot)
-                            Text(bot.name).font(Theme.font(14, weight: .medium))
-                            if bot.id == lead { leadBadge }
-                            Spacer(minLength: 0)
+    private func mentionQuery(_ roster: [Bot]) -> GroupMentions.Query? {
+        guard composerFocused, !composing, !dictating else { return nil }
+        return GroupMentions.query(in: draft, caret: caret, members: roster.map { .init(id: $0.id, name: $0.name) })
+    }
+
+    private func mentionMatches(_ query: GroupMentions.Query?, roster: [Bot]) -> [Bot] {
+        guard let query, query != dismissedMention else { return [] }
+        return roster.filter { query.text.isEmpty || $0.name.localizedCaseInsensitiveContains(query.text) }
+    }
+
+    private func mentionMenu(_ matches: [Bot], query: GroupMentions.Query, lead: String?) -> some View {
+        let selected = matches[min(mentionIndex, matches.count - 1)].id
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(matches) { bot in
+                        Button { mention(bot, replacing: query) } label: {
+                            HStack(spacing: 10) {
+                                avatar(bot)
+                                Text(bot.name).font(Theme.font(14, weight: .medium))
+                                if bot.id == lead { leadBadge }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
+                            .background(bot.id == selected ? Theme.brandSoft : .clear, in: RoundedRectangle(cornerRadius: 10))
                         }
-                        .padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
-                    }.buttonStyle(TonePressStyle(.row))
-                }
-            }.padding(4)
+                        .buttonStyle(TonePressStyle(.row))
+                        .accessibilityAddTraits(bot.id == selected ? .isSelected : [])
+                        .id(bot.id)
+                    }
+                }.padding(4)
+            }
+            .onChange(of: selected) { _, id in proxy.scrollTo(id) }
         }
         .frame(maxHeight: min(CGFloat(matches.count) * 46 + 8, 240))
         .background(Theme.popover, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
     }
 
-    private func startMention() {
-        let separated = draft.last.map { !$0.isASCII || $0.isWhitespace } ?? true
-        draft += separated ? "@" : " @"
-        composerFocused = true
+    private func handleKey(_ key: KeyEquivalent, roster: [Bot]) -> Bool {
+        guard !composing else { return false }
+        let query = mentionQuery(roster)
+        let matches = mentionMatches(query, roster: roster)
+        guard let query, !matches.isEmpty else {
+            guard key == .return else { return false }
+            send()
+            return true
+        }
+        let index = min(mentionIndex, matches.count - 1)
+        switch key {
+        case .upArrow: mentionIndex = (index + matches.count - 1) % matches.count
+        case .downArrow: mentionIndex = (index + 1) % matches.count
+        case .return, .tab: mention(matches[index], replacing: query)
+        case .escape: dismissedMention = query
+        default: return false
+        }
+        return true
     }
 
-    private func mention(_ bot: Bot) {
-        draft = GroupMentions.append(bot.name, to: draft)
-        picked.append(bot.id)
+    private func mention(_ bot: Bot?, replacing query: GroupMentions.Query? = nil) {
+        let range = query?.range ?? NSRange(location: caret, length: 0)
+        guard !composing, let next = GroupMentions.insert(bot?.name, in: draft, range: range) else { return }
+        draft = next.text
+        caret = next.caret
         composerFocused = true
+        dismissedMention = nil
+        if let bot {
+            picked.append(bot.id)
+            // A short name can still be the prefix of another member's name.
+            if let group = history?.group { dismissedMention = mentionQuery(members(group)) }
+        }
     }
 
     /// Who will answer, by the same rule Core uses: the names written, else the quoted Bot, else the lead.
@@ -609,10 +699,11 @@ struct NativeGroupPanel: View {
     }
 
     private func send() {
-        guard !dictating, !busy, let group = history?.group else { return }
+        guard !dictating, !busy, !composing, let group = history?.group else { return }
+        let roster = members(group)
         let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty || !attachments.isEmpty else { return }
-        let mentions = GroupMentions.mentioned(in: content, members: members(group).map { .init(id: $0.id, name: $0.name) }, picked: picked)
+        let mentions = GroupMentions.mentioned(in: content, members: roster.map { .init(id: $0.id, name: $0.name) }, picked: picked)
         let clientID = UUID().uuidString
         var fields: GroupFields = [
             "groupId": .string(groupID), "clientId": .string(clientID), "content": .string(content),
@@ -624,6 +715,7 @@ struct NativeGroupPanel: View {
             quoteId: reply?.id, mentions: mentions, files: attachments, createdAt: Date().timeIntervalSince1970 * 1000)
         let item = Outgoing(id: clientID, message: message, fields: fields)
         outgoing.append(item)
+        caret = 0; dismissedMention = nil
         draft = ""; picked = []; reply = nil; attachments = []; before = nil; errorText = ""
         scrollToBottomTick += 1
         deliver(item)
@@ -705,3 +797,127 @@ struct NativeGroupPanel: View {
         }
     }
 }
+
+/// TextField selection bindings require iOS 18 / macOS 15. Keep native selection,
+/// undo and marked text intact by writing back only edits made outside the field.
+@MainActor
+private struct GroupDraftField {
+    @Binding var text: String
+    @Binding var caret: Int
+    @Binding var focused: Bool
+    @Binding var composing: Bool
+    @Binding var height: CGFloat
+    let menuOpen: Bool
+    let onKey: (KeyEquivalent) -> Bool
+
+    private var selection: NSRange {
+        NSRange(location: min(caret, text.utf16.count), length: 0)
+    }
+
+    #if os(macOS)
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    @MainActor final class Coordinator: NSObject {
+        var field: GroupDraftField
+        var updating = false
+        init(_ field: GroupDraftField) { self.field = field }
+    }
+    #endif
+}
+
+#if os(macOS)
+extension GroupDraftField: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let editor = ComposerNSTextView()
+        editor.isRichText = false
+        editor.drawsBackground = false
+        editor.font = AppFonts.platformFont(15)
+        editor.textColor = NSColor(Theme.foreground)
+        editor.isVerticallyResizable = true
+        editor.isHorizontallyResizable = false
+        editor.autoresizingMask = [.width]
+        editor.textContainer?.widthTracksTextView = true
+        editor.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        editor.textContainer?.lineFragmentPadding = 0
+        editor.delegate = context.coordinator
+        scroll.documentView = editor
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let editor = scroll.documentView as? ComposerNSTextView else { return }
+        context.coordinator.field = self
+        editor.onFocus = { focused = $0 }
+        editor.onComposing = { composing = $0 }
+        editor.onContentHeight = { height = $0 }
+        editor.onKey = { code in
+            if let flags = NSApp.currentEvent?.modifierFlags,
+               !flags.intersection([.command, .control, .option, .shift]).isEmpty { return false }
+            switch code {
+            case 125: return onKey(.downArrow)
+            case 126: return onKey(.upArrow)
+            case 48: return onKey(.tab)
+            case 53: return onKey(.escape)
+            case 36, 76: return onKey(.return)
+            default: return false
+            }
+        }
+        if !editor.hasMarkedText(), editor.string != text {
+            context.coordinator.updating = true
+            editor.string = text
+            editor.setSelectedRange(selection)
+            editor.scrollRangeToVisible(selection)
+            context.coordinator.updating = false
+            DispatchQueue.main.async { [weak editor] in editor?.reportContentHeight() }
+        }
+        if focused, editor.window?.firstResponder !== editor {
+            DispatchQueue.main.async { [weak editor] in
+                guard let editor, focused else { return }
+                editor.window?.makeFirstResponder(editor)
+            }
+        }
+    }
+}
+
+extension GroupDraftField.Coordinator: NSTextViewDelegate {
+    func textDidChange(_ notification: Notification) {
+        guard !updating, let editor = notification.object as? ComposerNSTextView else { return }
+        field.text = editor.string
+        field.caret = editor.selectedRange().location
+        editor.reportContentHeight()
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        guard !updating, let editor = notification.object as? NSTextView else { return }
+        field.caret = editor.selectedRange().location
+    }
+}
+#else
+// iPhone and iPad keep the system field: input methods, dictation and autocorrect behave as everywhere else.
+// It does not report the caret, so a mention is matched at the end of the draft.
+extension GroupDraftField: View {
+    var body: some View { GroupDraftTextField(field: self) }
+}
+
+private struct GroupDraftTextField: View {
+    let field: GroupDraftField
+    @FocusState private var active: Bool
+
+    var body: some View {
+        TextField("", text: field.$text, axis: .vertical)
+            .textFieldStyle(.plain).font(Theme.font(15)).lineLimit(1...6)
+            .focused($active)
+            .onSubmit { _ = field.onKey(.return) }
+            .onKeyPress(keys: [.upArrow, .downArrow, .tab, .escape], phases: .down) { press in
+                field.menuOpen && press.modifiers.isEmpty && field.onKey(press.key) ? .handled : .ignored
+            }
+            .onChange(of: field.text) { _, next in field.caret = next.utf16.count }
+            .onChange(of: active) { _, next in field.focused = next }
+            .onChange(of: field.focused, initial: true) { _, next in if active != next { active = next } }
+    }
+}
+#endif

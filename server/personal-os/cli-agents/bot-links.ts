@@ -494,7 +494,7 @@ export class BotLinks {
   // Agents
 
   private name(botId: string): string {
-    return String(this.store.get("SELECT name FROM bots WHERE id=?", botId)?.name ?? "其他 Agent");
+    return String(this.store.get("SELECT name FROM bots WHERE id=?", botId)?.name ?? "其他助手");
   }
 
   /** An Agent is archived: its open dispatches end. Runs inside the archive transaction. */
@@ -506,8 +506,8 @@ export class BotLinks {
     for (const [key, active] of this.activeBotSessions) {
       if (active.botId === botId) this.activeBotSessions.delete(key);
     }
-    this.releaseBotApprovals(botId, "Agent 已归档，待审批请求已转交用户");
-    this.notifyCancelled(open, "Agent 已归档");
+    this.releaseBotApprovals(botId, "助手已归档，待审批请求已转交用户");
+    this.notifyCancelled(open, "助手已归档");
   }
 
   /** A device is revoked: the open dispatches on its sessions end. */
@@ -534,7 +534,7 @@ export class BotLinks {
 
   checkScope(call: Row, args: Record<string, unknown>) {
     const delivery = checkGroupCli(this.store, call.task_id, String(call.tool_name), args, () => this.hooks.changed());
-    if (delivery && delivery.bot_id !== call.bot_id) throw new Error("请交给本群负责 Bot 操作");
+    if (delivery && delivery.bot_id !== call.bot_id) throw new Error("请交给本群负责助手操作");
     return delivery;
   }
 

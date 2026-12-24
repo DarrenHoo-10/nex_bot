@@ -250,11 +250,19 @@ public final class AppModel {
         }
     }
 
+    public static func smsCodeInput(_ text: String) -> String {
+        String(text.lazy.filter { $0.isASCII && $0.isNumber }.prefix(6))
+    }
+
+    public static func isValidSMSCode(_ code: String) -> Bool {
+        code.count == 6 && smsCodeInput(code) == code
+    }
+
     /// Phone sign-in, step 2: answers the code of ``smsLogin``. A wrong code can be corrected and sent again.
     public func verifySMSCode(_ code: String) async {
-        guard let login = smsLogin, !isLoggingIn, !isSendingCode else { return }
+        guard let login = smsLogin, !isLoggingIn, !isSendingCode, Self.isValidSMSCode(code) else { return }
         isLoggingIn = true; defer { isLoggingIn = false }
-        do { accept(try await service.verifySMS(login, code: code.trimmingCharacters(in: .whitespaces))) } catch { fail(error) }
+        do { accept(try await service.verifySMS(login, code: code)) } catch { fail(error) }
     }
 
     /// Forgets the sent code (another number or server).

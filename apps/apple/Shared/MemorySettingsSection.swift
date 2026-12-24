@@ -88,8 +88,8 @@ struct MemorySettingsSection: View {
                     FeltLibraryMark(size: 44).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("自动收集").font(.subheadline.weight(.semibold))
-                        Text("从 Bot 对话和编程会话里记下重要内容")
-                            .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                        Text("从助手对话和编程会话里记下重要内容")
+                            .font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -126,7 +126,7 @@ struct MemorySettingsSection: View {
 
     @ViewBuilder private var organizer: some View {
         if let summary, !summary.organizers.isEmpty {
-            ToneSelectField(label: "整理 Bot",
+            ToneSelectField(label: "整理助手",
                             selection: Binding(get: { summary.organizerBotId ?? "" }, set: { save(organizerBotId: $0) }),
                             options: [ToneSelectOption(value: "", title: "不使用")] + summary.organizers.map { ToneSelectOption(value: $0.id, title: $0.name) },
                             disabled: saving, identifier: "memory-organizer")

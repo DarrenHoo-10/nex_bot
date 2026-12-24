@@ -34,7 +34,7 @@ export function checkGroupCli(store: CoreStore, task: unknown, action: string, a
   const origin = executionOrigin(store, task);
   const key = typeof args.key === "string" ? args.key : "";
   if (!origin) {
-    if (key && groupSession(store, key)) throw new Error("这是群协作会话，请交给本群负责 Bot");
+    if (key && groupSession(store, key)) throw new Error("这是群协作会话，请交给本群负责助手");
     return;
   }
   const group = String(origin.group_id);
@@ -46,7 +46,7 @@ export function checkGroupCli(store: CoreStore, task: unknown, action: string, a
     JOIN tasks t ON t.id=d.task_id AND t.ended_at IS NULL AND t.bot_id=d.bot_id
     LEFT JOIN group_messages m ON m.group_id=g.id AND m.root_id=d.root_id AND m.sender_id IS NULL AND m.deleted_at IS NULL
     WHERE d.task_id=? AND g.id=? AND d.status='running' AND g.archived=0 AND g.lead_bot_id=d.bot_id`, String(task), group);
-  if (!row || store.isExternalBot(String(row.bot_id))) throw new IdentityError(403, "请交给本群负责 Bot 操作");
+  if (!row || store.isExternalBot(String(row.bot_id))) throw new IdentityError(403, "请交给本群负责助手操作");
   if (!row.owner_message) throw new IdentityError(403, "只能根据主人在本群发起的这一轮消息派活");
   if (action === "cli.approve") throw new Error("群协作的权限请求只能由主人处理");
   if (action !== "cli.list" && action !== "cli.start" &&

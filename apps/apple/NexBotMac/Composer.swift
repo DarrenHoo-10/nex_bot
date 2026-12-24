@@ -398,7 +398,7 @@ struct Composer: View {
                         AgentAvatar(appearance: workspace.appearance(peer), size: 28)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("@\(peer.name)").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.foreground)
-                            Text(peer.instructions.isEmpty ? "同伴 Agent" : peer.instructions).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text(peer.instructions.isEmpty ? "同伴助手" : peer.instructions).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                         Spacer(minLength: 0)
                     }
@@ -414,7 +414,7 @@ struct Composer: View {
         .toneGlideContainer(fill: Theme.wash, cornerRadius: 8, clearsOnExit: false)
         .padding(6)
         .glass(RoundedRectangle(cornerRadius: 16, style: .continuous), strong: true)
-        .accessibilityLabel("提及同伴 Agent")
+        .accessibilityLabel("提及同伴助手")
     }
 
     /// The text after a trailing `@` that starts the draft or follows whitespace (`/(?:^|\s)@([^\s@]*)$/`).

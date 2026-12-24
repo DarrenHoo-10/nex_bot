@@ -1171,7 +1171,7 @@ export class TaskRuntime {
   }
   promptParts(taskId: string, options?: { consumeJobHint?: boolean }) {
     const bot = this.store.get("SELECT b.* FROM bots b JOIN tasks t ON t.bot_id=b.id WHERE t.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", taskId, this.store.workspace, this.store.owner);
-    if (!bot) throw new Error("Agent 不存在");
+    if (!bot) throw new Error("助手不存在");
     const fullAccess = true;
     const profile = { id: bot.id, name: bot.name, instructions: bot.instructions, version: bot.version };
     const allDirectory = directory(this.store);

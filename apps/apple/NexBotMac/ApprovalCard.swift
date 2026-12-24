@@ -2,19 +2,17 @@ import SwiftUI
 import AppKit
 import NexClientKit
 
-/// Pending tool approval shown above the composer (`request-cards.css`):
-/// paper card with 0.5pt hairline and soft shadow; buttons ordered 拒绝 · 始终允许 · 允许一次 (ink).
+/// Pending tool approval shown above the composer.
 /// Responds to Esc (deny) and Return/Enter (allow once) when not actively composing text.
 struct ApprovalCard: View {
     let workspace: WorkspaceStore
     let approval: Approval
     var jobTitle: String? = nil
-    /// Caller-scoped keyboard ownership within the currently visible approval list (defaults to main-chat first non-plan approval).
-    var isKeyboardPrimary: Bool? = nil
-    @State private var busyChoice: String? = nil
+    let isKeyboardPrimary: Bool
+    let onDiscuss: () -> Void
+    @State private var busyChoice: ToolApprovalDecision?
     @State private var error: String?
     @State private var showArguments = false
-    @State private var keyMonitor = ToneRequestKeyMonitor()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var busy: Bool { busyChoice != nil }
@@ -38,7 +36,8 @@ struct ApprovalCard: View {
                 plan: plan,
                 onDecide: { allow in
                     try await workspace.decide(approval, allow: allow, remember: false)
-                }
+                },
+                isKeyboardPrimary: isKeyboardPrimary
             )
             .accessibilityIdentifier("approval-card")
         } else {
@@ -64,7 +63,7 @@ struct ApprovalCard: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(showArguments ? 90 : 0))
+                    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).rotationEffect(.degrees(showArguments ? 90 : 0))
                     Text("查看具体操作").font(Theme.font(12.5))
                 }
                 .foregroundStyle(Theme.muted).contentShape(Rectangle())
@@ -82,20 +81,23 @@ struct ApprovalCard: View {
                 .background(Theme.secondary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
                 .padding(.top, 2)
             }
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                Button { decide(false, key: "deny") } label: {
-                    actionLabel("拒绝", hint: "Esc", spinning: busyChoice == "deny")
+            OutlineFlow(spacing: 6, trailing: true) {
+                Button { decide(.discuss) } label: {
+                    actionLabel("先聊两句", hint: nil, spinning: busyChoice == .discuss)
+                }
+                .buttonStyle(ConversationActionButtonStyle(tone: .dark))
+                Button { decide(.deny) } label: {
+                    actionLabel("拒绝", hint: "Esc", spinning: busyChoice == .deny)
                 }
                 .buttonStyle(ConversationActionButtonStyle(tone: .dark))
                 if approval.canRemember {
-                    Button { decide(true, remember: true, key: "always") } label: {
-                        actionLabel("始终允许", hint: nil, spinning: busyChoice == "always")
+                    Button { decide(.allowAlways) } label: {
+                        actionLabel("始终允许", hint: nil, spinning: busyChoice == .allowAlways)
                     }
                     .buttonStyle(ConversationActionButtonStyle(tone: .light))
                 }
-                Button { decide(true, key: "once") } label: {
-                    actionLabel("允许一次", hint: "↩", spinning: busyChoice == "once")
+                Button { decide(.allowOnce) } label: {
+                    actionLabel("允许一次", hint: "↩", spinning: busyChoice == .allowOnce)
                 }
                 .buttonStyle(ConversationActionButtonStyle(tone: .ink))
             }
@@ -106,18 +108,15 @@ struct ApprovalCard: View {
         .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface(shape, fill: Theme.card)
-        .background(ToneRequestKeyWindow(monitor: keyMonitor))
-        .onAppear {
-            keyMonitor.install { code in handleKey(code) }
-        }
-        .onChange(of: approval.id) { _, _ in
-            keyMonitor.install { code in handleKey(code) }
-        }
-        .onChange(of: isKeyboardPrimary) { _, _ in
-            keyMonitor.install { code in handleKey(code) }
-        }
-        .onDisappear {
-            keyMonitor.remove()
+        .background {
+            if isKeyboardPrimary {
+                ApprovalKeys { allow in
+                    guard !busy else { return false }
+                    decide(allow ? .allowOnce : .deny)
+                    return true
+                }
+                .id(approval.argumentHash)
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval-card")
@@ -126,9 +125,9 @@ struct ApprovalCard: View {
     private func actionLabel(_ title: String, hint: String?, spinning: Bool) -> some View {
         HStack(spacing: 5) {
             Text(title)
-            if let hint {
+            if isKeyboardPrimary, let hint {
                 Text(hint)
-                    .font(Theme.font(11.5))
+                    .font(Theme.font(12))
                     .opacity(0.55)
             }
         }
@@ -140,32 +139,38 @@ struct ApprovalCard: View {
         }
     }
 
-    /// The monitor has already checked the window, the focus and that this card is the only one listening there.
-    private func handleKey(_ code: UInt16) -> Bool {
-        guard !busy else { return false }
-        let primary = isKeyboardPrimary
-            ?? (workspace.approvals.first(where: { $0.botID == approval.botID && !$0.isPlanProposal && !$0.isExternalGroup })?.id == approval.id)
-        guard primary else {
-            return false
-        }
-        if code == 53 {
-            decide(false, key: "deny")
-            return true
-        }
-        if code == 36 || code == 76 {
-            decide(true, key: "once")
-            return true
-        }
-        return false
-    }
-
-    private func decide(_ allow: Bool, remember: Bool = false, key: String) {
+    private func decide(_ decision: ToolApprovalDecision) {
         guard !busy else { return }
-        busyChoice = key; error = nil
+        busyChoice = decision
+        error = nil
         Task {
-            do { try await workspace.decide(approval, allow: allow, remember: remember) }
-            catch { self.error = CoreError.wrap(error).message }
+            do {
+                try await workspace.decide(approval, decision: decision)
+                if decision == .discuss { onDiscuss() }
+            } catch {
+                self.error = CoreError.wrap(error).message
+            }
             busyChoice = nil
         }
+    }
+}
+
+/// Only mount this on the primary card. The monitor ignores windows with multiple listeners.
+struct ApprovalKeys: View {
+    let decide: (Bool) -> Bool
+    @State private var monitor = ToneRequestKeyMonitor()
+
+    var body: some View {
+        ToneRequestKeyWindow(monitor: monitor)
+            .onAppear {
+                monitor.install { code in
+                    switch code {
+                    case 53: decide(false)
+                    case 36, 76: decide(true)
+                    default: false
+                    }
+                }
+            }
+            .onDisappear { monitor.remove() }
     }
 }

@@ -57,7 +57,7 @@ struct MessageRow: View {
 
     private var peerID: String? { message.a2aPeerID ?? message.senderBotID }
     private var peer: Bot? { peerID.flatMap { workspace.bot($0) } }
-    private var peerName: String { peer?.name ?? "同伴 Agent" }
+    private var peerName: String { peer?.name ?? "同伴助手" }
     private var author: String {
         switch message.role {
         case "user": "我"

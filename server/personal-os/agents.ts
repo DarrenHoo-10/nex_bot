@@ -151,7 +151,7 @@ export class AgentModule {
   requireLocalBot(botId: string) { this.store.requireLocalBot(botId); }
   ensure(botId: string) {
     const bot = this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='deleted'", botId, this.store.workspace, this.store.owner);
-    if (!bot) throw new IdentityError(404,"Agent 不存在");
+    if (!bot) throw new IdentityError(404,"助手不存在");
     this.store.run("INSERT OR IGNORE INTO agent_inboxes(bot_id,workspace_id,owner_user_id) VALUES(?,?,?)", botId, this.store.workspace, this.store.owner);
   }
   updateProfile(data: Record<string, unknown>) {
@@ -161,7 +161,7 @@ export class AgentModule {
     this.store.transaction(() => {
       this.ensure(botId);
       const previousName = this.store.get("SELECT name FROM bots WHERE id=?", botId)?.name;
-      if (!Number.isSafeInteger(version) || version < 1 || this.store.run("UPDATE bots SET name=?,instructions=?,version=version+1 WHERE id=? AND version=? AND status='active'", name, instructions, botId, version).changes !== 1) throw new Error("Agent 已被更新，请刷新");
+      if (!Number.isSafeInteger(version) || version < 1 || this.store.run("UPDATE bots SET name=?,instructions=?,version=version+1 WHERE id=? AND version=? AND status='active'", name, instructions, botId, version).changes !== 1) throw new Error("助手已被更新，请刷新");
       if (Array.isArray(expertise)) this.store.run("UPDATE bot_public_profiles SET expertise_json=? WHERE bot_id=?", JSON.stringify([...new Set(expertise.map((item: string) => item.trim()))]), botId);
       if (previousName !== name) this.onProfileChanged?.(botId);
       this.store.audit("agent.profile.update", "bot", botId, { version: version + 1 });
@@ -191,7 +191,7 @@ export class AgentModule {
     if (appearance.kind === "external" && this.store.get("SELECT platform FROM external_bots WHERE bot_id=?", botId)?.platform !== appearance.id) throw new Error("请选择有效的头像");
     this.store.transaction(() => {
       this.ensure(botId);
-      if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("Agent 已归档");
+      if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("助手已归档");
       const current = this.store.get("SELECT appearance_json,version FROM bot_appearance WHERE bot_id=?", botId);
       if (!Number.isSafeInteger(version) || version < 0 || Number(current?.version ?? 0) !== version) throw new Error("头像已在其他设备更新，请关闭后重新打开");
       if (appearance.kind === "custom" && !this.store.hasCustomAvatar(appearance.id)) throw new Error("自定义头像不存在或已过期，请重新上传");
@@ -252,8 +252,8 @@ export class AgentModule {
     const botId = text(data.id, 100), version = Number(data.version);
     this.store.transaction(() => {
       this.ensure(botId);
-      if (this.store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", botId)) throw new Error("请先停止并核对该 Agent 的未结束工作");
-      if (this.store.run("UPDATE bots SET status='archived',version=version+1 WHERE id=? AND version=? AND status='active'", botId, version).changes !== 1) throw new Error("Agent 已变化，请刷新");
+      if (this.store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", botId)) throw new Error("请先停止并核对该助手的未结束工作");
+      if (this.store.run("UPDATE bots SET status='archived',version=version+1 WHERE id=? AND version=? AND status='active'", botId, version).changes !== 1) throw new Error("助手已变化，请刷新");
       // Jobs waiting for an answer have no unfinished task; archiving ends them too. Finished jobs keep their outcome.
       for (const job of this.jobs?.openFor(botId) ?? []) this.store.run("UPDATE agent_jobs SET stopped_at=? WHERE id=? AND stopped_at IS NULL", now(), job.id);
       this.store.run("UPDATE agent_routines SET enabled=0,version=version+1 WHERE bot_id=?", botId);
@@ -623,8 +623,8 @@ export class AgentModule {
       return this.store.transaction(() => {
         this.ensure(targetId);
         const current = this.store.get("SELECT * FROM bots WHERE id=? AND status='active'", targetId);
-        if (!current) throw new Error("目标 Agent 不存在或已停用");
-        if (args.expectedVersion !== undefined && Number(args.expectedVersion) !== Number(current.version)) throw new Error("Agent 资料已变化，请刷新后重试");
+        if (!current) throw new Error("目标助手不存在或已停用");
+        if (args.expectedVersion !== undefined && Number(args.expectedVersion) !== Number(current.version)) throw new Error("助手资料已变化，请刷新后重试");
         const nextName = args.name !== undefined ? text(args.name, 80) : String(current.name);
         const nextInstructions = args.instructions !== undefined ? optionalText(args.instructions, 8000) : String(current.instructions ?? "");
         const expertise = Array.isArray(args.expertise) ? [...new Set(args.expertise.map((item) => text(item, 80)))] : undefined;
@@ -717,7 +717,7 @@ export class AgentModule {
   }
   delegation(link: Row, completed: boolean) {
     const sender = String(link.sender_bot_id), receiver = String(link.receiver_bot_id);
-    const name = String(this.store.get("SELECT name FROM bots WHERE id=?", receiver)?.name ?? "Agent");
+    const name = String(this.store.get("SELECT name FROM bots WHERE id=?", receiver)?.name ?? "助手");
     if (!completed) {
       this.publish(sender, "system", "request", `已联系 ${name}：${link.payload}`, `a2a-sent:${link.id}`, link.parent_task_id, receiver, Number(link.created_at));
       this.publish(receiver, "peer", "request", String(link.payload), `a2a-received:${link.id}`, link.child_task_id, sender, Number(link.created_at));

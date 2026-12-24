@@ -127,7 +127,7 @@ export function approvalRules(store: CoreStore) {
 }
 
 export function revokeApprovalRule(store: CoreStore, ruleId: string, botId: string) {
-  if (!store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, store.workspace, store.owner)) throw new Error("Agent 不存在");
+  if (!store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, store.workspace, store.owner)) throw new Error("助手不存在");
   store.transaction(() => {
     if (!store.run("DELETE FROM agent_approval_rules WHERE id=? AND bot_id=?", ruleId, botId).changes) throw new Error("授权已不存在，请刷新");
     store.audit("approval.rule.revoke", "bot", botId, { ruleId });

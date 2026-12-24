@@ -227,6 +227,17 @@
   cursor: default;
 }
 
+/* The buttons stay 32px tall and answer a 44px touch. */
+.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-send) {
+  position: relative;
+}
+
+.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-send)::after {
+  content: "";
+  position: absolute;
+  inset: -6px 0;
+}
+
 .photo-tray-send:active:not(:disabled) {
   opacity: 0.85;
 }

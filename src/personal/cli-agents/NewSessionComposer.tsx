@@ -431,6 +431,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
     ? `${AGENT_LABEL[engine]}「${activeAccount.name}」${activeAccount.api ? activeAccount.statusDetail ?? "配置不可用" : activeAccount.status === "unauth" ? "未登录" : activeAccount.status === "missing" ? "目录缺失" : "配置冲突"}`
     : null;
   const status = deviceId ? blocker ?? accountError ?? branchError ?? (dir ? null : "先选择工作目录") : "等待电脑连接";
+  const problem = probeError || (deviceId ? blocker ?? accountError ?? branchError : null);
   const reprobable = !!status && status === blocker && canReprobe(device, engine);
   // the computer's new row arrives with the device list; the message, folder and options stay as they are
   const reprobe = async () => {
@@ -646,7 +647,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
           {compact ? contextBar : null}
           {/* only what needs attention; the folder's full path is on its trigger */}
           {status || probeError ? <div className="na-new-status">
-            <span className="na-new-path" role="alert">{probeError || status}</span>
+            <span className="na-new-path" role={problem ? "alert" : "status"} data-tone={problem ? "danger" : undefined}>{probeError || status}</span>
             {reprobable ? <button type="button" className="na-new-probe" disabled={probing} onClick={() => void reprobe()}>{probing ? "正在检测…" : "重新检测"}</button> : null}
             {!reprobable && accountUnauth && activeAccount && deviceId && onManageAccounts ? (
               <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>{activeAccount.api ? "编辑配置" : "前往登录"}</button>

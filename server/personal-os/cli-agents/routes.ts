@@ -633,7 +633,7 @@ export class CliAgentRoutes {
   private putDispatchDefaults(data: Record<string, unknown>): CliRouteResult {
     try {
       if (data.botId !== undefined) {
-        if (typeof data.botId !== "string" || !data.botId.trim()) return cliErrorResult("invalid", "Bot ID 无效");
+        if (typeof data.botId !== "string" || !data.botId.trim()) return cliErrorResult("invalid", "助手 ID 无效");
         if (!("config" in data)) return cliErrorResult("invalid", "缺少 config 参数");
         return { status: 200, body: this.dispatchDefaults.saveBot(data.botId, data.config) };
       }

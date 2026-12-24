@@ -1,3 +1,4 @@
+import { useEscape } from "./ui/overlay";
 import { userErrorText } from "../lib/http-errors";
 import { Select } from "./ui";
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
@@ -52,6 +53,7 @@ function AppRow({ app, busy, open, act, userAuth }: { app: FeishuAppView; busy: 
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
   }, [menu]);
+  useEscape(menu, () => { setMenu(false); setConfirm(false); });
   const run = (key: string, operation: () => Promise<unknown>) => { setMenu(false); setConfirm(false); void act(key, operation); };
   const authorizing = userAuth?.id === app.id ? userAuth : undefined;
   return <div className="feishu-app" ref={ref}>

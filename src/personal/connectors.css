@@ -131,7 +131,7 @@
 .feishu-app-note code { padding: 1px 6px; border-radius: 5px; background: var(--secondary); font-size: 13px; letter-spacing: 1px; }
 .feishu-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding: 11px 15px; border-radius: 12px; background: var(--secondary); font-size: 13px; }
 .feishu-banner.is-error { color: var(--destructive); }
-.feishu-banner.is-busy { color: #8a5600; }
+.feishu-banner.is-busy { color: var(--warning-ink); }
 .feishu-empty { margin: 0; padding: 26px 20px; text-align: center; font-size: 13px; }
 .feishu-group-avatar { width: 34px; height: 34px; flex-shrink: 0; display: grid; place-items: center; border-radius: 50%; overflow: hidden; background: var(--secondary); color: var(--muted-foreground); }
 .feishu-group-avatar img { width: 100%; height: 100%; object-fit: cover; }

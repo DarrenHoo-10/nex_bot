@@ -62,6 +62,7 @@ beforeEach(async () => {
   fixture.api.mockReset().mockImplementation(async (route: string) => {
     if (route.startsWith("state?view=workspace")) return state;
     if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+    if (route.startsWith("groups/list")) return { groups: [] };
     return {};
   });
   container = document.createElement("div");
@@ -1306,7 +1307,7 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(composer().value).toBe("再补充");
     expect(container.querySelector(".reply-job-bar")).not.toBeNull();
     expect(cardButtons()).toEqual(["回复"]);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("已停止");
+    expect(container.querySelector('main .error-banner[role="alert"]')?.textContent).toContain("已停止");
     // Cancelling the reply returns to the main chat.
     await act(async () => container.querySelector<HTMLButtonElement>('.reply-job-bar button[aria-label="取消回复"]')!.click());
     await type("主对话的问题"); await enter();

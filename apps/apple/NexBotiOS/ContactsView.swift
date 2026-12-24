@@ -9,14 +9,15 @@ struct ContactsView: View {
     @Bindable var nav: Navigation
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
+    @State private var groupSearch = GroupSearch()
     @State private var searchOpen = false
     @FocusState private var searchFocused: Bool
     @State private var showCreate = false
     @State private var showCreateHub = false
     @State private var pendingCreatedBotID: String?
     @State private var pendingCreatedGroupID: String?
-    @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
     @State private var agentComposing: AgentNewTarget?
     @State private var agentTimeline = false
@@ -30,6 +31,8 @@ struct ContactsView: View {
     private var isWide: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone }
     // The library supplies its own shelf navigation / outline, including on iPad.
     private var isSplit: Bool { isWide && !nav.path.contains(.library) }
+    // The sheet keeps the detail mounted. Its chat and topics must stop advancing read positions.
+    private var detailPhase: ScenePhase { nav.groupTarget == nil ? scenePhase : .inactive }
     private var totalBotUnread: Int { workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) } }
 
     var body: some View {
@@ -50,6 +53,7 @@ struct ContactsView: View {
                                     nav.destination(for: route, model: model, workspace: workspace, agents: agents)
                                 }
                         }
+                        .environment(\.scenePhase, detailPhase)
                     }
                 } else {
                     NavigationStack(path: $nav.path) {
@@ -119,11 +123,11 @@ struct ContactsView: View {
                 MeView(model: model, workspace: workspace, agents: agents, asSheet: true)
             }
         }
-        .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(item: $nav.groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
-                groupTarget = NativeGroupTarget(id: id)
+                nav.groupTarget = NativeGroupTarget(id: id)
             } else {
                 openCreatedBot()
             }
@@ -314,6 +318,7 @@ struct ContactsView: View {
             .toolbar(.hidden, for: .navigationBar, .tabBar)
             .navigationDestination(for: Navigation.Route.self) { route in
                 nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+                    .environment(\.scenePhase, detailPhase)
                     .toolbar(.hidden, for: .tabBar)
             }
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -376,7 +381,9 @@ struct ContactsView: View {
         if nav.rootTab == .agent {
             splitAgentDetail
         } else {
-            if let id = effectiveSelectedBotID {
+            if !hasDirectory || (workspace.bots.isEmpty && workspace.connection != .connected) {
+                connectionStatus
+            } else if let id = effectiveSelectedBotID {
                 if id == workspace.financeBotID {
                     if let topicID = nav.openTopics[id] {
                         FinanceTopicsView(
@@ -473,15 +480,19 @@ struct ContactsView: View {
     /// The live snapshot, or the list saved by the last visit while the first snapshot is on its way.
     private var hasDirectory: Bool { workspace.state != nil || !workspace.bots.isEmpty }
 
+    private var connectionStatus: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text(workspace.notice ?? "正在连接…").font(.footnote).foregroundStyle(Theme.muted)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     @ViewBuilder private var content: some View {
-        if !hasDirectory {
-            VStack(spacing: 12) {
-                ProgressView()
-                Text(workspace.notice ?? "正在连接…").font(.footnote).foregroundStyle(Theme.muted)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
+        if hasDirectory || isSplit {
             list
+        } else {
+            connectionStatus
         }
     }
 
@@ -492,16 +503,20 @@ struct ContactsView: View {
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text("Bot").font(.footnote).foregroundStyle(Theme.muted)
+                    Text("助手").font(.footnote).foregroundStyle(Theme.muted)
                     Spacer()
-                    Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
+                    if hasDirectory {
+                        Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
+                    }
                 }
                 .frame(minHeight: WorkspaceDirectory.labelHeight)
-                if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
-                NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.padding(.top, 2)
+                if hasDirectory {
+                    if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
+                    NativeGroupRows(workspace: workspace, query: trimmedQuery) { nav.groupTarget = $0 }.padding(.top, 2)
+                }
             }
             .listRowInsets(EdgeInsets(top: 0, leading: labelInset, bottom: 4, trailing: labelInset)).plainRow()
-            if searching {
+            if searching && hasDirectory {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
                     nav.closeTopic(botID: match.botID)
@@ -510,7 +525,7 @@ struct ContactsView: View {
                 }
                 .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
             } else {
-                if groups.pinned.isEmpty && groups.rest.isEmpty {
+                if !isSplit && groups.pinned.isEmpty && groups.rest.isEmpty {
                     welcome.plainRow()
                 }
                 if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true) }
@@ -518,6 +533,7 @@ struct ContactsView: View {
             }
         }
         .listStyle(.plain)
+        .environment(groupSearch)
         .scrollContentBackground(.hidden)
         .refreshable { await workspace.refresh() }
     }

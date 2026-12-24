@@ -147,8 +147,8 @@ final class AgentNotifier: NSObject, CliNotifying {
 
     /// Matches what the notification service extension does to a push.
     private func styled(_ content: UNMutableNotificationContent, look: NotificationLook?) -> UNNotificationContent {
-        guard let look else { return content }
         content.categoryIdentifier = NotificationLook.category
+        guard let look else { return content }
         content.userInfo["look"] = look.rawValue
         return look.style(content)
     }

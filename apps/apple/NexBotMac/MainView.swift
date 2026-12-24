@@ -1,6 +1,14 @@
 import SwiftUI
+import Observation
 import AppKit
 import NexClientKit
+
+/// The contacts sheet and the detail column belong to the same window.
+@MainActor @Observable
+final class MacGroupPresentation {
+    var target: NativeGroupTarget?
+    var isPresented = false
+}
 
 struct MainView: View {
     let workspace: WorkspaceStore
@@ -9,6 +17,9 @@ struct MainView: View {
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var groupPresentation = MacGroupPresentation()
+    @State private var groupSearch = GroupSearch()
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
@@ -153,6 +164,8 @@ struct MainView: View {
                     isPeeking: peeking,
                     onToggleRail: toggleRailFromSidebar
                 )
+                    .environment(groupPresentation)
+                    .environment(groupSearch)
                     .frame(width: visualWidth)
                     .padding(.top, topInset)
                     .background {
@@ -314,6 +327,8 @@ struct MainView: View {
                             }
                         }
                     }
+                    // Pause the mounted private chat and topic read markers under the group sheet.
+                    .environment(\.scenePhase, groupPresentation.isPresented ? .inactive : scenePhase)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .clipped()
@@ -523,14 +538,18 @@ struct MainView: View {
                     if ok && workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
-            AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
+            AgentNotifier.shared.activeBotID = {
+                ui.page == .conversation && !groupPresentation.isPresented ? workspace.selectedBotID : nil
+            }
             AgentNotifier.shared.onOpenBot = { botID in
+                groupPresentation.target = nil
                 ui.closeTopic(botID: botID)
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
+                groupPresentation.target = nil
                 ui.page = .agents
                 ui.agentTimeline = false
                 ui.agentBoard = false
@@ -565,6 +584,8 @@ struct MainView: View {
                 AgentUI.shared.reader = nil
                 AgentUI.shared.pastedTextPreview = nil
             }
+        }
+        .onChange(of: ui.page == .conversation && !groupPresentation.isPresented, initial: true) { _, visible in
             workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
@@ -604,7 +625,7 @@ private struct EmptyChat: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28)).foregroundStyle(Theme.muted)
-            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(Theme.font(15, weight: .semibold))
+            Text(noAgents ? "还没有助手" : "选择一个助手").font(Theme.font(15, weight: .semibold))
             Text(noAgents ? "先创建一个助手。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -307,7 +307,7 @@ fun ConnectScreen(
                                     Text(
                                         "已有邮箱账号？用邮箱登录",
                                         fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = extra.link,
                                         modifier = Modifier
                                             .padding(vertical = 2.dp)
                                             .clickable(enabled = !state.busy) { chosenMode = ModePassword },
@@ -333,7 +333,7 @@ fun ConnectScreen(
                                 Text(
                                     "去注册",
                                     fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = extra.link,
                                     modifier = Modifier
                                         .padding(vertical = 2.dp)
                                         .clickable { runCatching { uriHandler.openUri("https://user.nexorai.com.cn/register/nexbot") } },
@@ -370,10 +370,11 @@ fun ConnectScreen(
             ) {
                 Text(
                     "服务器：${originLabel(origin)}",
-                    fontSize = 10.sp,
+                    fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
+                        .weight(1f, fill = false)
                         .semantics { contentDescription = "服务器设置" }
                         .clickable(enabled = !state.busy && state.browserLogin == null && choice == null) {
                             serverDraft = origin
@@ -381,10 +382,10 @@ fun ConnectScreen(
                         }
                         .padding(vertical = 4.dp),
                 )
-                Text("·", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("·", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     "隐私政策",
-                    fontSize = 10.sp,
+                    fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .clickable { runCatching { uriHandler.openUri(privacyUrl(origin)) } }
@@ -548,7 +549,7 @@ private fun OrDivider() {
         Box(Modifier.weight(1f).height(1.dp).background(MaterialTheme.colorScheme.outline))
         Text(
             "或",
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 10.dp),
         )

@@ -100,7 +100,7 @@ export class CliDispatchDefaultsStore {
 
   saveBot(botId: string, input: unknown): CliDispatchDefaults {
     const cleanId = botId.trim();
-    if (!cleanId || cleanId.length > 128) throw new Error("Bot ID 无效");
+    if (!cleanId || cleanId.length > 128) throw new Error("助手 ID 无效");
     const current = this.get();
     const bots = { ...current.bots };
     const exists = input === null || this.store.get(
@@ -109,7 +109,7 @@ export class CliDispatchDefaultsStore {
       this.store.workspace,
       this.store.owner,
     );
-    if (!exists) throw new Error("目标 Bot 不存在");
+    if (!exists) throw new Error("目标助手不存在");
     const config = validateConfig(input, bots[cleanId], true);
     if (isDispatchConfigEmpty(config)) delete bots[cleanId];
     else bots[cleanId] = config;

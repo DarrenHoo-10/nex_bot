@@ -516,6 +516,7 @@ export function CreateHubDialog({
                         tabIndex={0}
                         onClick={() => toggleMember(id)}
                         onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
                           if (event.key === " " || event.key === "Enter") {
                             event.preventDefault();
                             toggleMember(id);

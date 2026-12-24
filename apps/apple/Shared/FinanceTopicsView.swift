@@ -583,7 +583,7 @@ struct FinanceTopicsView: View {
         let topicApprovals = workspace.approvals.filter { approval in
             taskRows.contains { $0.id == approval.taskID } || approval.rootConversationID == topic.id
         }
-        let primaryKeyboardApprovalID = topicApprovals.first(where: { !$0.isPlanProposal })?.id
+        let primaryKeyboardApprovalID = topicApprovals.first(where: { !$0.isPlanProposal })?.id ?? topicApprovals.first?.id
         ForEach(topicApprovals) { approval in
             let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
             #if os(macOS)
@@ -591,10 +591,13 @@ struct FinanceTopicsView: View {
                 workspace: workspace,
                 approval: approval,
                 jobTitle: jobTitle,
-                isKeyboardPrimary: approval.id == primaryKeyboardApprovalID
+                isKeyboardPrimary: approval.id == primaryKeyboardApprovalID,
+                onDiscuss: {
+                    if selected == topic.id { composerFocused = true }
+                }
             )
             #else
-            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "助手") : "Agent")
+            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "助手") : "助手")
             ApprovalCard(approval: approval, botName: executingBotName, jobTitle: jobTitle) { decision in
                 do {
                     try await workspace.decide(approval, decision: decision)

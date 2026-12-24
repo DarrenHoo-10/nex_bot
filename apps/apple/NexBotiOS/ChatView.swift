@@ -1162,7 +1162,7 @@ struct ChatView: View {
     /// The peer an agent-to-agent child task replies to (the delegation's sender), if the task is one.
     private func replyingTo(taskID: String) -> String? {
         guard let d = workspace.state?.delegations.first(where: { $0.childTaskID == taskID && $0.receiverBotID == botID }) else { return nil }
-        return workspace.bot(d.senderBotID)?.name ?? "同伴 Agent"
+        return workspace.bot(d.senderBotID)?.name ?? "同伴助手"
     }
 
     // MARK: Actions
