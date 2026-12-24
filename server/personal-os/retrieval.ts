@@ -7,6 +7,7 @@ import { createPublicFetch } from './net-guard.ts';
 import { POOL_KINDS, describe, embeddingHash, lexicalHits, pendingEmbeddings, sourceRow, storeVector, type Hit, type PendingEmbedding, type PoolKind } from './retrieval-index.ts';
 import { vectorCache } from './vector-cache.ts';
 import { publicItem, publicSource, taskAudience, taskGroup, type Audience, type ChatGroup } from './memory-scope.ts';
+import { publicMemoryAllowed, publicRestrictedBlocked } from './topic-access.ts';
 
 // Hybrid retrieval over one pool: assistant memories, episode archives and memory documents.
 //   BM25 (FTS5 trigram, top 50)  +  vectors (cosine, top 50)  ->  RRF (k=60, top 20)  ->  rerank (>= 0.3)
@@ -102,7 +103,10 @@ export class Retrieval {
     return { kind, refId: String(row.id), ref: item.ref, title: item.title, text: item.text, tokens: tokens(item.text), score, sources, updatedAt: item.updatedAt, row };
   }
   private accept(botId: string, audience: Audience, group?: ChatGroup) {
-    return (kind: PoolKind, row: Row) => (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience))) && (audience === 'private' || publicItem(this.store, kind, row, group));
+    const publicBlocked = audience === 'public' ? publicRestrictedBlocked(this.store, botId) : undefined;
+    return (kind: PoolKind, row: Row) =>
+      (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience) && (!publicBlocked || publicMemoryAllowed(this.store, botId, row, publicBlocked)))) &&
+      (audience === 'private' || publicItem(this.store, kind, row, group));
   }
 
   /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. A public audience opens only what was said in public or what the owner opened to its group. */
@@ -122,7 +126,9 @@ export class Retrieval {
       if (row && (audience === 'private' || publicItem(this.store, 'episode', row))) found.push(this.candidate('episode', row, 1, ['exact']));
     } else {
       const memory = sourceRow(this.store, 'memory', botId, ident);
-      if (memory && this.valid(botId, memory) && (audience === 'private' || publicItem(this.store, 'memory', memory))) found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
+      if (memory && this.valid(botId, memory) && (audience === 'private' || (publicItem(this.store, 'memory', memory) && publicMemoryAllowed(this.store, botId, memory)))) {
+        found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
+      }
       const document = sourceRow(this.store, 'document', botId, ident);
       if (document && (audience === 'private' || publicItem(this.store, 'document', document, group))) found.push(this.candidate('document', document, 1, ['exact']));
     }
@@ -154,6 +160,27 @@ export class Retrieval {
     return vectors[0];
   }
   private trim(cache: Map<string, unknown>) { while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!); }
+
+  /** Runs the configured reranker with short-lived caching and assistant_usage billing; returns null when disabled or aborted. */
+  async scoreRerank(
+    query: string,
+    documents: string[],
+    options: { botId?: string; taskId?: string; signal?: AbortSignal } = {},
+  ): Promise<{ scores: Array<number | undefined> } | null> {
+    const reranker = this.config.rerank();
+    if (!reranker || !documents.length || options.signal?.aborted) return null;
+    const clipped = query.slice(-QUERY_CHARS);
+    // Scores are a pure function of the model, query and texts, so a repeat (e.g. the next model request of a task) needs no call.
+    const key = hash(JSON.stringify([reranker.baseUrl, reranker.model, reranker.format, clipped, documents])), cached = this.reranks.get(key);
+    if (cached && now() - cached.at < CACHE_MS) return { scores: cached.scores };
+    const fetcher = reranker.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const run = () => rerankDocuments(reranker, clipped, documents, options.signal, fetcher);
+    const { scores } = options.botId
+      ? await this.recorded({ botId: options.botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, run)
+      : await run();
+    this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
+    return { scores };
+  }
 
   /** The closest vectors, cosine similarity in memory; vectors of changed text and invalid memories are skipped. */
   private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string, audience: Audience, group?: ChatGroup): Hit[] {
@@ -218,23 +245,16 @@ export class Retrieval {
 
     ranked = revalidate(ranked);
     let reranked = false;
-    const reranker = this.config.rerank();
-    if (reranker && ranked.length && !overall.aborted) {
+    if (this.config.rerank() && ranked.length && !overall.aborted) {
       try {
-        const documents = ranked.map((item) => clipTokens(`${item.title}\n${item.text}`, RERANK_DOC_TOKENS)), clipped = text.slice(-QUERY_CHARS);
-        // Scores are a pure function of the model, query and texts, so a repeat (e.g. the next model request of a task) needs no call.
-        const key = hash(JSON.stringify([reranker.baseUrl, reranker.model, reranker.format, clipped, documents])), cached = this.reranks.get(key);
-        let scores: Array<number | undefined>;
-        if (cached && now() - cached.at < CACHE_MS) scores = cached.scores;
-        else {
-          const fetcher = reranker.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
-          scores = (await this.recorded({ botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, () => rerankDocuments(reranker, clipped, documents, overall, fetcher))).scores;
-          this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
+        const documents = ranked.map((item) => clipTokens(`${item.title}\n${item.text}`, RERANK_DOC_TOKENS));
+        const scored = await this.scoreRerank(text, documents, { botId, taskId: options.taskId, signal: overall });
+        if (scored) {
+          ranked = revalidate(
+            ranked.flatMap((item, index) => scored.scores[index] !== undefined && scored.scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scored.scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score),
+          );
+          reranked = true;
         }
-        ranked = revalidate(
-          ranked.flatMap((item, index) => scores[index] !== undefined && scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score),
-        );
-        reranked = true;
       } catch {
         degraded.push('rerank');
         ranked = revalidate(ranked);

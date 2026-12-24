@@ -67,7 +67,8 @@ import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
 import { KnowledgeReminders } from "./knowledge-reminders.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
-import { projectOf, projectResolver } from "./matter-projects.ts";
+import { followAlias, namedProject, projectOf, projectResolver } from "./matter-projects.ts";
+import { findMemories } from "./memory-find.ts";
 import { NexAgentMemory } from "./nexagent-memory.ts";
 import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
 import { JobModule } from "./jobs.ts";
@@ -302,24 +303,32 @@ export async function createPersonalApp(options: AppOptions) {
   // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
   // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
   const bridge = options.isAdmin === false ? undefined : bridgeFromEnvironment();
-  runtime.projectMemory = async (project, query) => {
-    const localProjectKey = normalizeProjectKey(project, { fromPath: true });
+  runtime.projectMemory = async (project, query, context) => {
+    const normalized = normalizeProjectKey(project, { fromPath: true });
+    const named = namedProject(store, project);
+    const localProjectKey = named?.exists ? named.key : (normalized ? followAlias(store, normalized) : null);
     if (localProjectKey) {
-      const native = await runtime.memory.unified.recall(query, {
-        projectKey: localProjectKey,
-        projectOnly: true,
-        includeKb: false,
-        limit: 8,
-      });
-      if (native.hits.length) {
-        return native.hits.map((h) => {
-          const raw = h.title ? `${h.title}：${h.content}` : h.content;
-          return {
-            text: raw.length > 500 ? `${raw.slice(0, 499)}…` : raw,
-            type: h.kind,
-            when: h.updatedAt ? new Date(h.updatedAt).toISOString().slice(0, 10) : undefined,
-          };
-        });
+      const found = await findMemories(
+        { store, retrieval: runtime.memory.retrieval, personal: runtime.memory.personal },
+        {
+          kind: "bot",
+          botId: context?.botId ?? "",
+          audience: "private",
+          taskId: context?.taskId,
+          projectKey: localProjectKey,
+          projectOnly: true,
+        },
+        query,
+      );
+      if (found.hits.length) {
+        return found.hits.map((h) => ({
+          ref: h.ref,
+          title: h.title,
+          text: h.conclusion ? `${h.title}：${h.conclusion}` : h.title,
+          type: h.subKind,
+          when: h.date,
+          source: h.source,
+        }));
       }
     }
     if (bridge) return await projectKnowledge(bridge, project, query);

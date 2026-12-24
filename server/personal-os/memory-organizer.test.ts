@@ -42,6 +42,8 @@ describe('memory work for an external bot', () => {
     expect(chat).toBe(woken[0]);
     expect(desk.unread('other')).toBeUndefined();
     const texts = readAll(desk, chat);
+    expect(texts[0]).toContain('知识库 › 高级');
+    expect(texts[0]).not.toContain('长期记忆设置');
     expect(texts.filter((text) => text.includes('提取事实'))).toHaveLength(1);
     expect(texts.join('\n')).toContain('第 2 件');
     expect(desk.unread(BOT)).toBeUndefined();

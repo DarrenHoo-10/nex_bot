@@ -130,7 +130,12 @@ it('falls back to weighted bigrams, excludes absorbed and foreign entries and en
   expect(api.open('backup', here).text).toContain(page.body);
   // The same page exists in another project: the own one comes first, and the other says where it is and how to open it.
   const all = await api.find('怎样演练', everywhere);
-  expect(all.data.hits.map(hit => [hit.projectKey, hit.slug])).toEqual([[projectKey, 'matters-example-repo/backup'], ['other', 'matters-other/backup'], ['other', expect.any(String)]]);
+  expect(all.data.hits).toHaveLength(4);
+  expect(all.data.hits.slice(0, 2).map(hit => [hit.projectKey, hit.slug])).toEqual([
+    [projectKey, 'matters-example-repo/backup'],
+    ['other', 'matters-other/backup'],
+  ]);
+  expect(all.data.hits.slice(2).map(hit => hit.projectKey).sort((a, b) => String(a).localeCompare(String(b)))).toEqual([null, 'other']);
   expect(all.text).toContain('项目 other');
   expect(api.open('matters-other/backup', everywhere).data.projectKey).toBe('other');
   expect(api.open('backup', everywhere).data.projectKey).toBe(projectKey);

@@ -1,7 +1,7 @@
 import { CoreStore, hash, id, now, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { CORE_MEMORY_TOKENS, CoreMemory, renderCore, type CoreTopic } from './core-memory.ts';
-import { EVERYONE, TopicAccess, residentCandidates, type Role } from './topic-access.ts';
+import { EVERYONE, TopicAccess, residentCandidates, visibility, type Role } from './topic-access.ts';
 import { embeddingHash, sourceRow, unpackVector, type PoolKind } from './retrieval-index.ts';
 import type { EmbeddingSettings } from './retrieval-config.ts';
 import type { Routing } from './retrieval.ts';
@@ -177,10 +177,10 @@ export class TopicTree {
   /** The leaves under a container that still rest on their sources, in creation order. */
   children(botId: string, key: string, all = true): Row[] {
     const kids = this.store.all("SELECT m.* FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.parent_id=? AND t.role='leaf' AND m.status='active' ORDER BY m.rowid", key).filter((row) => this.memory.rowValid(botId, row));
-    // Of a user container an assistant sees the children it may read.
+    // Of a user container an assistant sees every child it may read (not only those with an explicit role).
     if (all) return kids;
-    const roles = this.memory.access.roles(botId);
-    return kids.filter((row) => (roles.get(String(row.id)) ?? 'reader') !== 'none');
+    const unreadable = new Set(visibility(this.store, botId)?.unreadable ?? []);
+    return kids.filter((row) => !unreadable.has(String(row.id)));
   }
   /** A container stands while at least two valid leaves are its children (the user's own topic stands always). */
   standing(botId: string, row: Row): boolean { return this.meta(String(row.id))?.special != null || this.children(botId, String(row.id)).length >= DISSOLVE_BELOW; }
@@ -194,7 +194,9 @@ export class TopicTree {
   /** The containers the assistant may see: its own and the user containers it may read. */
   private readableContainers(botId: string): Row[] { return this.containersOf(botId, 'reader'); }
   private containersOf(botId: string, least: 'steward' | 'reader'): Row[] {
-    const ids = [...this.memory.access.roles(botId)].filter(([, role]) => role === 'steward' || (least === 'reader' && role === 'reader')).map(([key]) => key);
+    const ids = least === 'reader'
+      ? this.memory.access.readable(botId)
+      : [...this.memory.access.roles(botId)].filter(([, role]) => role === 'steward').map(([key]) => key);
     return this.store.all("SELECT m.*,t.anchor,t.aliases_json,t.placed_by,t.overview_stale,t.overview_at,t.summary,t.owner,t.special FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.role='container' AND m.status='active' AND ((t.owner='bot' AND t.bot_id=?) OR (t.owner='user' AND t.topic_id IN (SELECT value FROM json_each(?)))) ORDER BY m.rowid", botId, JSON.stringify(ids));
   }
   /** The normalized texts a container is recognized by: anchor, aliases and (unless it awaits a rewrite) its name. */
@@ -909,8 +911,8 @@ export class TopicTree {
   private showAccess(botId: string, args: Record<string, unknown>) {
     const access = this.memory.access, row = access.resolve(args.topic), key = String(row.id), role = access.role(key, botId);
     const names = (keys: string[]) => keys.map((bot) => access.name(bot));
-    if (role === 'none') return { topic: row.title, accessible: false, stewards: names(access.stewards(access.top(key))) };
-    return { topic: { id: key, name: row.title }, you: role, resident: Number(row.resident) === 1 || row.special === 'about_me', stewards: names(access.stewards(key)), readers: names(access.readers(key).filter((bot) => !access.stewards(key).includes(bot))), grants: access.rows(key).map((grant) => ({ principal: grant.principal === EVERYONE ? '*' : access.name(String(grant.principal)), role: grant.role })) };
+    if (!access.canRead(key, botId)) return { topic: row.title, accessible: false, stewards: names(access.stewards(access.top(key))) };
+    return { topic: { id: key, name: row.title }, you: role === 'steward' ? 'steward' : 'reader', resident: Number(row.resident) === 1 || row.special === 'about_me', stewards: names(access.stewards(key)), readers: names(access.readers(key).filter((bot) => !access.stewards(key).includes(bot))), grants: access.rows(key).map((grant) => ({ principal: grant.principal === EVERYONE ? '*' : access.name(String(grant.principal)), role: grant.role })) };
   }
 
   private line(role: string, who: string, title: string) {
@@ -941,7 +943,7 @@ export class TopicTree {
   private pruneLines(key: string) {
     const family = new Set([key, ...this.store.all('SELECT topic_id FROM assistant_topics WHERE parent_id=?', key).map((row) => String(row.topic_id))].map((item) => `memory:${item}`));
     for (const bot of this.memory.access.activeBots()) {
-      if (this.memory.access.role(key, bot) !== 'none') continue;
+      if (this.memory.access.canRead(key, bot)) continue;
       this.topics.core.background(bot, (content) => content.topics.some((line) => family.has(line.ref)) ? { about: content.about, topics: content.topics.filter((line) => !family.has(line.ref)) } : content);
     }
   }
