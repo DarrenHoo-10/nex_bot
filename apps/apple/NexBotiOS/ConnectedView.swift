@@ -268,11 +268,13 @@ private struct ConnectedWorkspace: View {
         }
         AgentNotifier.shared.onOpenBot = { botID in
             guard model.workspace === workspace else { return }
+            nav.groupTarget = nil
             nav.selectTab(.bot, target: botID)
             if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
             guard model.workspace === workspace else { return }
+            nav.groupTarget = nil
             agents.start()
             nav.selectTab(.agent, target: key)
         }

@@ -655,6 +655,7 @@ struct ChatImageViewer: View {
                     .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)
             }
         }
+        .background(ApprovalKeyShield())
         .onExitCommand(perform: onClose)
         .task(id: current?.id) {
             await loadCurrentIfNeeded()

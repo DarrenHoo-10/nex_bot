@@ -2448,6 +2448,22 @@ class Repository(
     }
 
     private fun announce(previous: UiState, next: UiState, invalid: Boolean) {
+        val suppressedBotId = if (foreground) {
+            (activeTarget as? NotificationTarget.Bot)?.botId ?: next.selectedBotId.takeIf { nativeChatVisible }
+        } else {
+            null
+        }
+        // Retire a visible approval even during seeding or after notifications are turned off.
+        // A replacement in this snapshot shares the same notification tag and must survive.
+        fun UiState.hasLocalApproval(botId: String) = approvals.any { it.botId == botId && it.externalGroup == 0 }
+        val connection = next.connection
+        if (suppressedBotId != null && previous.hasLocalApproval(suppressedBotId) && !next.hasLocalApproval(suppressedBotId) &&
+            connection != null && previous.connection?.workspaceCoreId == connection.workspaceCoreId &&
+            isSameSession(connection.sessionId, connection.storageEpoch)
+        ) {
+            notifier.cancelBot(suppressedBotId)
+        }
+
         if (invalid) {
             botsAnnounceSeeded = false
             announcedBotSeq.clear()
@@ -2471,11 +2487,6 @@ class Repository(
                 }
             }
             return
-        }
-        val suppressedBotId = if (foreground) {
-            (activeTarget as? NotificationTarget.Bot)?.botId ?: next.selectedBotId.takeIf { nativeChatVisible }
-        } else {
-            null
         }
         fun notificationName(bot: BotRow?): String = bot?.notificationTitle?.takeIf { it.isNotBlank() } ?: "NexBot"
         val knownApprovals = previous.approvals.map { it.id }.toSet()

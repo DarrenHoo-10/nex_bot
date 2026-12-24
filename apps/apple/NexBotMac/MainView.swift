@@ -6,6 +6,7 @@ import NexClientKit
 /// The contacts sheet and the detail column belong to the same window.
 @MainActor @Observable
 final class MacGroupPresentation {
+    var target: NativeGroupTarget?
     var isPresented = false
 }
 
@@ -541,12 +542,14 @@ struct MainView: View {
                 ui.page == .conversation && !groupPresentation.isPresented ? workspace.selectedBotID : nil
             }
             AgentNotifier.shared.onOpenBot = { botID in
+                groupPresentation.target = nil
                 ui.closeTopic(botID: botID)
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
+                groupPresentation.target = nil
                 ui.page = .agents
                 ui.agentTimeline = false
                 ui.agentBoard = false

@@ -103,6 +103,11 @@ class RepositoryTest {
     private class RecordingNotifier : Notifier {
         val approvals = CopyOnWriteArrayList<Pair<String, String>>()
         val replies = CopyOnWriteArrayList<ReplyNotice>()
+        val cancelledBots = CopyOnWriteArrayList<String>()
+
+        override fun cancelBot(botId: String) {
+            cancelledBots.add(botId)
+        }
 
         override fun approval(botId: String, botName: String) {
             approvals.add(botId to botName)
@@ -238,16 +243,17 @@ class RepositoryTest {
         cursor: Long = 1,
         revision: Long? = null,
         coreId: String = "ws-1",
+        bootId: String = "boot-1",
     ): String {
         val rev = revision?.let { ""","revision":$it""" }.orEmpty()
-        return """{"view":"summary","sync":{"cursor":$cursor$rev,"privacyEpoch":1,"coreId":"$coreId","bootId":"boot-1"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
+        return """{"view":"summary","sync":{"cursor":$cursor$rev,"privacyEpoch":1,"coreId":"$coreId","bootId":"$bootId"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
     }
 
     private fun bot(id: String, name: String, unread: Int = 0) =
         """{"id":"$id","name":"$name","version":1,"read_seq":0,"unread_count":$unread,"last_message":"hi"}"""
 
-    private fun approval(id: String, hash: String, botId: String = "bot-1") =
-        """{"id":"$id","argument_hash":"$hash","expires_at":0,"tool_name":"device.exec","arguments_json":"{}","authorization_snapshot_json":"{}","bot_id":"$botId","conversation_id":"c1","task_id":"t1","call_id":"call-1"}"""
+    private fun approval(id: String, hash: String, botId: String = "bot-1", externalGroup: Int = 0) =
+        """{"id":"$id","argument_hash":"$hash","external_group":$externalGroup,"expires_at":0,"tool_name":"device.exec","arguments_json":"{}","authorization_snapshot_json":"{}","bot_id":"$botId","conversation_id":"c1","task_id":"t1","call_id":"call-1"}"""
 
     private fun message(id: String, seq: Long, role: String, content: String) =
         """{"id":"$id","bot_id":"bot-1","seq":$seq,"role":"$role","kind":"message","content":"$content"}"""
@@ -687,6 +693,92 @@ class RepositoryTest {
             }
             assertEquals(listOf("bot-1" to "NexBot"), notifier.approvals.toList())
             assertEquals(listOf("bot-2", "bot-2"), notifier.replies.map { it.id })
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `only the open bot loses its notification when its last local approval disappears`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            notifier.cancelledBots.clear() // Opening the conversation clears its previous notification.
+
+            // A third bot's reply comes after approval handling, unlike the state flow update.
+            suspend fun snapshot(unread: Int, vararg pending: String) {
+                val bots = listOf(bot("bot-1", "Ada"), bot("bot-2", "Beta"), bot("bot-3", "Gamma", unread))
+                fixture.enqueue(json(stateBody(bots = bots, approvals = pending.toList())))
+                repo.retry()
+                notifier.awaitReplies(unread)
+            }
+
+            val first = approval("a1", "h1")
+            val second = approval("a2", "h2")
+            val replacement = approval("a3", "h3")
+            val otherBot = approval("a4", "h4", "bot-2")
+            val external = approval("a5", "h5", externalGroup = 1)
+            snapshot(1, first, second, otherBot, external)
+            assertEquals(listOf("bot-1", "bot-2"), notifier.approvals.map { it.first })
+            snapshot(2, second, external)
+            assertTrue(notifier.cancelledBots.isEmpty()) // One remains and bot-2 is not open.
+
+            snapshot(3, replacement, external)
+            assertEquals(listOf("bot-1", "bot-2", "bot-1"), notifier.approvals.map { it.first })
+            assertTrue(notifier.cancelledBots.isEmpty())
+
+            snapshot(4, external)
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+            snapshot(5)
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `turning off notifications does not strand an open bot approval`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            notifier.cancelledBots.clear()
+            val bots = listOf(bot("bot-1", "Ada"))
+            fixture.enqueue(json(stateBody(bots = bots, approvals = listOf(approval("a1", "h1")))))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.approvals.isEmpty()) delay(5) }
+
+            repo.setCliNotificationsEnabled(false)
+            fixture.enqueue(json(stateBody(bots = bots)))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.cancelledBots.isEmpty()) delay(5) }
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `the seed snapshot after a Core restart can retire an open bot approval without replaying it`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            notifier.cancelledBots.clear()
+            val bots = listOf(bot("bot-1", "Ada"))
+            val pending = listOf(approval("a1", "h1"))
+            fixture.enqueue(json(stateBody(bots = bots, approvals = pending)))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.approvals.isEmpty()) delay(5) }
+
+            // A new boot invalidates the baseline and schedules a second snapshot to seed it.
+            fixture.enqueue(json(stateBody(bots = bots, approvals = pending, bootId = "boot-2")))
+            fixture.enqueue(json(stateBody(bots = bots, bootId = "boot-2")))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.cancelledBots.isEmpty()) delay(5) }
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+            assertEquals(listOf("bot-1" to "NexBot"), notifier.approvals.toList())
         } finally {
             repo.close()
         }

@@ -39,7 +39,7 @@ export function closeAbovePeek(): boolean {
   // A custom dialog may sit on either side of the peek in the stacking order.
   const account = document.querySelector<HTMLElement>(".na-acc-backdrop");
   if (account && isExposed(account)) { account.click(); return true; }
-  for (const sheet of document.querySelectorAll<HTMLElement>('.modal-backdrop :is([role="dialog"], [role="alertdialog"])')) {
+  for (const sheet of document.querySelectorAll<HTMLElement>(':is(.modal-backdrop, .dd-modal-backdrop) :is([role="dialog"], [role="alertdialog"])')) {
     if (!isExposed(sheet)) continue;
     const close = sheet.querySelector<HTMLButtonElement>('button[aria-label^="关闭"]');
     if (close) close.click();
